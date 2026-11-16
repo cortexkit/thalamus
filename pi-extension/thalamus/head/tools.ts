@@ -4,6 +4,7 @@
 // built-in tools are switched off: the plan decides the whole tool set.
 import { argumentCheck, loadPiSchema } from "./arguments.ts";
 import type { PiSchema } from "./arguments.ts";
+import type { Asks } from "./asks.ts";
 import type { HeadSession } from "./bootstrap.ts";
 import type { EntryReader } from "./step.ts";
 import type { AgentMessage, ExtensionAPI, ExtensionContext, ToolDefinition } from "../host.ts";
@@ -162,13 +163,16 @@ export function callKey(manager: Partial<EntryReader> | undefined, sessionId: st
 // them (head/arguments.ts), with pi-schema from the running Pi, which `loadSchema`
 // loads.
 export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {}, confirmRetryMs = CONFIRM_RETRY_MS,
-  loadSchema = loadPiSchema, now = () => performance.now() }: {
+  loadSchema = loadPiSchema, now = () => performance.now(), asks }: {
   session: (id: string | undefined) => HeadSession | undefined;
   onError?: (error: unknown) => void;
   confirmRetryMs?: number;
   loadSchema?: () => Promise<PiSchema>;
   // The clock a call's reply limit is measured by; a test passes its own.
   now?: () => number;
+  // Told what each settled call's answer and each run's surface say about the model
+  // request after them (head/asks.ts).
+  asks?: Asks;
 }) {
   // Each registered tool's definition, so a changed one is registered again (Pi keeps
   // one definition per name for this extension).
@@ -221,6 +225,9 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
           const cancel = () => { void current.connection.cancelTool(ids).catch(onError); };
           if (signal?.aborted) throw new Error("cancelled");
           signal?.addEventListener("abort", cancel, { once: true });
+          // Whether the module's final answer came: a call that ended without one says
+          // nothing about the request after it, which is taken as something waiting.
+          let settled = false;
           try {
             // The tool's own reply limit counts only time the module could answer: an
             // outage the call waits through doesn't use it up.
@@ -240,6 +247,10 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
               }
               reply = await current.connection.waitTool(ids, Math.min(TOOL_REQUEST_MS, remaining));
             }
+            if (reply && typeof reply === "object") {
+              settled = true;
+              asks?.toolSettled(sessionId, typeof reply.step_asks === "string" ? reply.step_asks : undefined);
+            }
             if (reply?.accepted === false) throw new Error(reply.reason ?? "tool_refused");
             const outcome = reply?.result;
             if (outcome?.outcome === "completed") return piResult(outcome.result);
@@ -249,6 +260,7 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
             throw new Error(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
           } finally {
             signal?.removeEventListener("abort", cancel);
+            if (!settled) asks?.toolSettled(sessionId, "tool_answer_unknown");
           }
         },
       });
@@ -286,13 +298,18 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
       const model = ctx.model;
       const body = model && typeof model.provider === "string" && typeof model.id === "string"
         ? { provider: model.provider, model: model.id } : {};
-      const answered = readSurface(await attached.connection.surface(body));
+      const raw = await attached.connection.surface(body);
+      // Whether this run's first request has anything to ask the module for.
+      asks?.runStarted(id!, raw?.run_start);
+      const answered = readSurface(raw);
       if (answered) {
         if (answered.install || answered.generation !== surface.generation) install(answered.tools);
         surface = answered;
         surfaces.set(id, surface);
       }
     } catch (error) {
+      // No answer says nothing about the run's first request: it asks.
+      asks?.runStarted(id!, undefined);
       onError(error);
     }
     return typeof surface.system_text === "string" ? { systemPrompt: surface.system_text } : undefined;

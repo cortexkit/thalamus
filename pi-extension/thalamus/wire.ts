@@ -152,6 +152,12 @@ export type StepHeld = {
   next: number;
 };
 export type StepBody = { at_ms: number; model?: string; held?: StepHeld };
+// What an answered step says about the requests after it, until the next answered one
+// (the module's `runner::step_asks::Asks`): every request asks while the run has a limit
+// (`every_step`); the request may grow by `room_bytes` before its size must be checked
+// again; why this step asked the compaction provider for a view (`rode`); whether it
+// sent the provider a Setup (`set_up`).
+export type StepAsks = { every_step?: boolean; room_bytes?: number; rode?: string[]; set_up?: boolean; act?: boolean };
 export type StepAnswer = {
   // The host lowering rules recorded when this view first applied; absent means 1.
   render_epoch?: number;
@@ -174,6 +180,7 @@ export type StepAnswer = {
   // about the request is keyed with if it has to be queued.
   store_epoch?: string;
   report?: { run_id?: string };
+  asks?: StepAsks;
 };
 // POST /pi/step/refused: a model request the extension refused, and why.
 export type StepRefusedBody = { reason: string; detail?: string };
@@ -192,6 +199,10 @@ export type StepRenderedBody = {
   // not rendered from a plan. `short` is set when the request itself went out joined,
   // from an answer without a plan.
   joined?: { not: string; error?: string } | { tail: number; differ?: { at: number; in: "sent" | "appended" } } | { short: true; tail: number };
+  // Whether the request had anything to ask the module for (head/asks.ts): `must` names
+  // why it had to, and is absent when it had nothing; `bytes` is what it appended; `missed`
+  // names what the answer held that the request would have gone without.
+  asked?: { must?: string; bytes: number; missed?: string };
 };
 
 // POST /pi/surface (`Runner::run_surface`): the tools and system text a run must use.
@@ -205,6 +216,9 @@ export type SurfaceAnswer = {
   tools?: PlanTool[];
   system_text?: string | null;
   install?: boolean;
+  // Whether the run's first request has anything to ask the module for: a reason, or null
+  // for none (the module's `Runner::run_start_asks`).
+  run_start?: { asks?: string | null };
 };
 export type ConfirmBody = { generation: number; verified: boolean; reason?: string };
 // The surface in effect after the confirmation. `abort` names why the run must stop
@@ -225,7 +239,10 @@ export type ToolOutcome =
   | { outcome: "cancelled" }
   | { outcome: "outcome_unknown"; code: string }
   | { outcome: "session_scope_missing" };
-export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome };
+export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome;
+  // For a call that settled: why the model request that follows must ask the module, when
+  // something waits that only a step's answer delivers (the module's `Runner::step_asks`).
+  step_asks?: string };
 
 // POST /bridge/v4/shim/pre_user: the person's text through the session's pre-user hooks.
 export type PreUserBody = { blocks: string[]; deadline_ms: number };

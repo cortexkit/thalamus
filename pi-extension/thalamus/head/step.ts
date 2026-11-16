@@ -10,8 +10,10 @@ import { watched } from "./record.ts";
 import type { Recorder } from "./record.ts";
 import { createJoiner, lastListed } from "./stitch.ts";
 import type { Joined, Prepared } from "./stitch.ts";
+import { factsOf, followsToolResult } from "./asks.ts";
+import type { Asks } from "./asks.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
-import type { HostPlan, PlanItem, Ride, StepHeld, TurnNote } from "../wire.ts";
+import type { HostPlan, PlanItem, Ride, StepAnswer, StepHeld, TurnNote } from "../wire.ts";
 
 // The view library's `clean_reply`, which removes from a reply the numbers the model
 // wrote into it itself.
@@ -24,7 +26,8 @@ export type PiHelpers = { toMessages: ToMessages };
 // `answer_chars` (the answer's length), the holder's `holder_body` and `holder_forward`,
 // then the extension's own work: `rows` (walking Pi's entries the plan names), `plan`
 // (rendering them) and `rides` (placing messages delivered with a tool's result).
-export type Timing = { wait_ms?: number; view_version?: number | null; parts_us?: Record<string, number> };
+export type Timing = { wait_ms?: number; view_version?: number | null; parts_us?: Record<string, number>;
+  asked?: { must?: string; bytes: number; missed?: string } };
 // The parts of a session manager the renderer reads.
 export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 
@@ -231,6 +234,17 @@ function ridesOf(items: readonly PlanItem[] | undefined) {
 // Whether a plan's `items` put any send after a tool result.
 export const carriesRides = (items: readonly PlanItem[] | undefined) => ridesOf(items).size > 0;
 
+// What the module's answer to a step holds that a request with nothing to ask would not
+// have had: the step sent the compaction provider a Setup or asked it for a view, the
+// held request no longer stands (a view applied, the plan changed, the numbers differ),
+// or a send landed on a tool result of the appended entries.
+export function missedByNotAsking(answer: StepAnswer | undefined): string | undefined {
+  if (answer?.asks?.set_up === true) return "setup";
+  if (answer?.asks?.rode?.length) return `rode:${answer.asks.rode.join("+")}`;
+  if (answer?.held?.same !== true) return `held:${answer?.held ? (answer.held as { why: string }).why : "unanswered"}`;
+  return carriesRides(answer.held.tail) ? "ride" : undefined;
+}
+
 // The bytes that follow a result for `rides`, in order: two newlines, then the ride's
 // text, for each one. This is the llm-runner contract's shared `rides` helper, which
 // every runner renders rides with, so every runner sends the same bytes.
@@ -413,7 +427,9 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // is reported to it, so the run ends with its reason. `onTurnNotes(notes)` gets the
 // session's live turn notes from each answer, for the routing accessor's `turn_notes()`.
 // With a `recorder` and the Pi `session` id, a render the recorder's switch asks for is
-// written to disk as a step record (head/record.ts).
+// written to disk as a step record (head/record.ts). With `asks` and the `session` id,
+// each request works out whether it had anything to ask the module for (head/asks.ts);
+// it asks all the same, and the report says what it would have done.
 export type StepOptions = {
   connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "available" | "inOutage" | "outageRecovery">;
   helpers: PiHelpers;
@@ -423,12 +439,13 @@ export type StepOptions = {
   onTurnNotes?: (notes: TurnNote[] | undefined) => void;
   recorder?: Recorder;
   session?: string;
+  asks?: Asks;
 };
 // A model request's `context` event, as far as the renderer reads it.
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
-  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, recorder, session }: StepOptions) {
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, recorder, session, asks }: StepOptions) {
   // The session's last request rendered from a plan, kept to join the next one from
   // (head/stitch.ts), and the comparison the request now going out is owed. A session's
   // requests come one at a time, so one of each is enough.
@@ -476,6 +493,12 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         prepared = { not: "not_held" };
       }
       if (!("not" in prepared)) request.held = prepared.held;
+      // Whether this request has anything to ask the module for, from what the module said
+      // ahead. It asks either way; what it would have missed by not asking is reported.
+      const tail = "not" in prepared ? [] : prepared.fresh.map((row) => row.entry.type === "message" ? row.entry.message : row.entry);
+      const route = typeof model === "string" ? model : "";
+      const decided = asks && session !== undefined ? asks.decide(session, tail, !("not" in prepared), route) : undefined;
+      if (decided) timing.asked = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
       const answer = await bounded(connection.step(request, Math.max(1, limit.at - now())), limit);
       if (gathered) gathered.answer = answer;
       timing.wait_ms = now() - asked;
@@ -494,6 +517,17 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       };
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
+      }
+      if (decided && asks && session !== undefined) {
+        if (decided.must === undefined) {
+          // What the answer held that the request would not have had, and which of the
+          // members it would have used again from the last asked step are no longer the
+          // same. A run's first request belongs to a new run, which is no difference.
+          const changed = asks.changed(session, factsOf(answer)).filter((name) => followsToolResult(tail) || name !== "run");
+          const missed = [missedByNotAsking(answer), changed.length ? `changed:${changed.join("+")}` : undefined].filter((part) => part !== undefined);
+          if (missed.length) timing.asked!.missed = missed.join(",");
+        }
+        asks.sent(session, decided, answer?.asks, route, factsOf(answer));
       }
       comparison = undefined;
       const epoch = Number.isSafeInteger(answer?.render_epoch) ? answer!.render_epoch! : UNRECORDED_RENDER_EPOCH;

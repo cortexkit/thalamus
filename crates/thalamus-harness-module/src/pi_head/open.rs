@@ -111,6 +111,10 @@ pub struct Endpoint {
     /// Whether a model request whose extension still holds the session's last request is
     /// answered without the plan (`pi.short_answers`; [`Self::set_short_answers`]).
     short_answers: std::sync::atomic::AtomicBool,
+    /// The sessions this module instance has answered a model request for. A tool call's
+    /// answer says `fresh` for any other: the next request is the first this instance
+    /// sees of the session (`runner::step_asks`).
+    answered: Mutex<std::collections::BTreeSet<String>>,
     /// This endpoint, for the reads of a journal that run on their own task.
     this: std::sync::Weak<Self>,
 }
@@ -170,6 +174,7 @@ impl Endpoint {
                 closed: std::sync::atomic::AtomicBool::new(false),
                 intake: intake::Intake::default(),
                 short_answers: std::sync::atomic::AtomicBool::new(false),
+                answered: Mutex::new(std::collections::BTreeSet::new()),
                 this: this.clone(),
             }
         })
@@ -482,6 +487,14 @@ impl Endpoint {
                     .runner
                     .run_start_surface(reference)
                     .await
+                    .map(|mut surface| {
+                        // Whether the run's first request has anything to ask the module
+                        // for (`Runner::run_start_asks`); the extension reports what it
+                        // would have done, and still asks.
+                        surface["run_start"] =
+                            json!({"asks": self.runner.run_start_asks(reference)});
+                        surface
+                    })
                     .map_err(|_| "shim_unavailable");
             }
             shim_v4::PI_SURFACE_CONFIRM => {
@@ -501,7 +514,7 @@ impl Endpoint {
                     .map_err(|_| "shim_unavailable")?
                     .ok_or("session_missing")?;
                 let host: Arc<dyn crate::runner::host::Host> = self.host.clone();
-                return self
+                let mut answer = self
                     .tools
                     .call(
                         crate::native_tools::NoticeTarget::Host(host, record.key),
@@ -514,7 +527,26 @@ impl Endpoint {
                         },
                         &value,
                     )
-                    .await;
+                    .await?;
+                // A call that has settled is followed by a model request: its answer says
+                // when that request has something to ask the module for, as OpenCode 2's
+                // does (`runner::step_asks`). `fresh`: this module instance has answered no
+                // model request of the session yet.
+                if path != shim_v4::PI_TOOLS_CANCEL
+                    && answer.is_object()
+                    && answer["pending"] != true
+                {
+                    let fresh = (!self
+                        .answered
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains(reference))
+                    .then_some("fresh");
+                    if let Some(why) = fresh.or_else(|| self.runner.step_asks(reference)) {
+                        answer["step_asks"] = json!(why);
+                    }
+                }
+                return Ok(answer);
             }
             shim_v4::PI_STEP => return self.step(reference, session, &value).await,
             // The extension's queued reports, sent before anything else once it attaches:
@@ -575,10 +607,11 @@ impl Endpoint {
                 self.runner.note_hook_time(crate::pi_head::HARNESS, &value);
                 crate::logging::step_render_parts(session, &value);
                 crate::logging::step_joined(session, &value);
+                crate::logging::step_asked(session, &value);
                 #[cfg(test)]
                 crate::opencode2::retry_observation::record(
                     session,
-                    || json!({"kind": "step_report", "joined": value["joined"]}),
+                    || json!({"kind": "step_report", "joined": value["joined"], "asked": value["asked"]}),
                 );
                 return Ok(json!({}));
             }
@@ -675,9 +708,17 @@ impl Endpoint {
             return Ok(json!({"refused": "tool_result_unrecorded"}));
         }
         phases.mark("rides");
+        // This instance now answers the session's model requests: a tool call's answer no
+        // longer says `fresh` for it.
+        self.answered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(reference.to_owned());
         let planned = self.compaction_step(reference, value).await;
-        phases.provider(self.runner.take_step_waits(reference));
-        let (mut answer, plan) = match planned? {
+        let waits = self.runner.take_step_waits(reference);
+        let set_up = waits.setup_ms.is_some();
+        phases.provider(waits);
+        let (mut answer, plan, sized) = match planned? {
             Ok(answer) => answer,
             Err(refused) => return Ok(refused),
         };
@@ -761,17 +802,37 @@ impl Endpoint {
             self.runner
                 .request_handed(reference, session.baseline.applied_generation);
         }
+        // What the extension can check by itself until the next answered step, as OpenCode
+        // 2's plugin is told (`runner::step_asks`). Pi has no run limits, so no request has
+        // to ask for its counters. The extension still asks every time; it only reports
+        // what it would have done.
+        let (sized, rode) = sized.map_or((None, Vec::new()), |(sized, rode)| (Some(sized), rode));
+        let asks = crate::runner::step_asks::Asks::of(sized, rode, false).set_up(set_up);
+        answer["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
         Ok(answer)
     }
 
-    /// The session's compaction for one model request: `Ok((answer, plan))`, the answer
-    /// holding the request's render plan (also given as `plan`), or nothing to render;
-    /// `Err(refusal answer)` when the step is refused.
+    /// The session's compaction for one model request: `Ok((answer, plan, sized))`, the
+    /// answer holding the request's render plan (also given as `plan`), or nothing to
+    /// render, and for a plan, the request's size and the usable window it was held against
+    /// in tokens, with why the step asked the provider for a view; `Err(refusal answer)`
+    /// when the step is refused.
+    #[allow(clippy::type_complexity)]
     async fn compaction_step(
         &self,
         reference: &str,
         value: &Value,
-    ) -> Result<Result<(Value, Option<crate::neutral::plan::HostPlan>), Value>, &'static str> {
+    ) -> Result<
+        Result<
+            (
+                Value,
+                Option<crate::neutral::plan::HostPlan>,
+                Option<((u64, u64), Vec<String>)>,
+            ),
+            Value,
+        >,
+        &'static str,
+    > {
         let surface = self
             .runner
             .surface_in_effect(reference)
@@ -816,6 +877,7 @@ impl Endpoint {
                         "render_epoch": step.render_epoch,
                     }),
                     Some(step.plan),
+                    Some(((step.request_tokens, step.usable_tokens), step.rode)),
                 )))
             }
             Ok(None) => {
@@ -824,7 +886,7 @@ impl Endpoint {
                 if let Ok(first) = self.runner.transcript_first(reference) {
                     let _ = self.runner.record_request_first(reference, first).await;
                 }
-                Ok(Ok((json!({}), None)))
+                Ok(Ok((json!({}), None, None)))
             }
             Err(refusal) if refusal.code == crate::runner::steps::RECOVERING => {
                 Err(crate::pi_head::RECOVERING)

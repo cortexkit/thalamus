@@ -190,6 +190,64 @@ async fn a_keyed_tool_catalog_away_is_503_and_the_same_request_runs_once_afterwa
         1
     );
 }
+
+/// A settled tool call's answer says what the model request after it must ask the module
+/// for: `fresh` until this module instance has answered a model request of the session,
+/// and then what the runner finds waiting. Each answered step says what the extension can
+/// check by itself (`asks`), and a run's surface whether its first request asks
+/// (`run_start`).
+#[tokio::test]
+async fn a_tool_answer_says_what_the_next_model_request_must_ask_for() {
+    let f = fixture();
+    let token = open(&f, "pi-one").await["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"RAN"}]}),
+    );
+    let call = |id: &str| {
+        json!({"protocol_version":4, "session_id":"pi-one", "request_id":uuid::Uuid::new_v4(),
+            "call_id":id, "call_key":format!("message/{id}"), "tool":"bash", "args":{"command":"true"}})
+    };
+    let (_, first) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call("one"))
+        .await;
+    assert_eq!(first["result"]["outcome"], "completed", "{first}");
+    assert_eq!(first["step_asks"], "fresh", "{first}");
+
+    let step = pi_route(&f, &token, shim_v4::PI_STEP, json!({"at_ms": 1})).await;
+    assert!(step.get("refused").is_none(), "{step}");
+    assert_eq!(step["asks"]["every_step"], false, "{step}");
+
+    let (_, later) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call("two"))
+        .await;
+    assert_eq!(later["result"]["outcome"], "completed", "{later}");
+    assert_eq!(
+        later.get("step_asks").and_then(Value::as_str),
+        f.endpoint.runner.step_asks(&reference("pi-one")),
+        "after a step, the answer says only what waits: {later}"
+    );
+    assert_ne!(later["step_asks"], "fresh", "{later}");
+
+    let surface = pi_route(
+        &f,
+        &token,
+        shim_v4::PI_SURFACE,
+        json!({"provider": "probe", "model": "probe"}),
+    )
+    .await;
+    assert!(
+        surface["run_start"]
+            .as_object()
+            .is_some_and(|run_start| run_start.contains_key("asks")),
+        "{surface}"
+    );
+}
 /// [`fixture`], with the module reaching tool providers through what `serve` makes of the
 /// fake provider's handle, so a test can change what a provider answers.
 /// The endpoint handler must take up an inherited call even when the provider has
@@ -5651,6 +5709,25 @@ async fn real_pi_head_a_short_answers_request_is_the_full_answers_request() {
         }
         received.push(requests);
         joined.push(reports());
+        // What each request worked out about asking the module (head/asks.ts): the
+        // session's first request knows nothing yet; the request after the tool call's
+        // result and each later run's first request had nothing to ask for, and the one
+        // after the tool result would have missed nothing.
+        let asked: Vec<Value> = recording
+            .rows(&session)
+            .into_iter()
+            .filter(|row| row["kind"] == "step_report")
+            .map(|row| row["asked"].clone())
+            .collect();
+        assert_eq!(asked[0]["must"], "no_facts", "{asked:?}");
+        for (n, report) in asked.iter().enumerate().skip(1) {
+            assert!(
+                report.get("must").is_none() && report["bytes"].is_u64(),
+                "request {} had something to ask for: {asked:?}",
+                n + 1
+            );
+        }
+        assert!(asked[1].get("missed").is_none(), "{asked:?}");
     }
     assert_eq!(
         received[0], received[1],

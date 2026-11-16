@@ -1,5 +1,6 @@
 import { registerHead } from "./bootstrap.ts";
 import type { HeadOptions, HeadSession } from "./bootstrap.ts";
+import { createAsks } from "./asks.ts";
 import { MANAGED_HEAD_ENV } from "./connect.ts";
 import { createEvents, registerEvents } from "./events.ts";
 import { registerPreUser } from "./input.ts";
@@ -81,6 +82,10 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // Each session's live turn notes, from the module's answer to its newest model
   // request, for the routing accessor.
   const turnNotes = new Map<string, TurnNote[]>();
+  // What the module said ahead about which of each session's model requests must ask it
+  // (head/asks.ts): the step reports with it, the plan tools' answers and each run's
+  // surface feed it.
+  const asks = createAsks();
   // Each session's attach as this composition finishes it: helpers loaded and the
   // session set up.
   const starts = new Map<string | undefined, Promise<void>>();
@@ -181,7 +186,8 @@ export function registerManagedHead(pi: ExtensionAPI, {
           if (kept.length > 0) turnNotes.set(sessionID, kept);
           else turnNotes.delete(sessionID);
         },
-        ...(clean ? { clean } : {}), ...(records ? { recorder: records, session: sessionID } : {}) }),
+        asks, session: sessionID,
+        ...(clean ? { clean } : {}), ...(records ? { recorder: records } : {}) }),
       // The turn's live lifecycle and text go out before the module reads the entries
       // that store it, so a reader never sees the run end ahead of the reply it
       // streamed. A slow module costs at most a second here.
@@ -249,7 +255,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // A managed session compacts only through its provider's view.
   pi.on("session_before_compact", (_event, ctx) => (managed.session(ctx.sessionManager.getSessionId()) ? refuseOwnCompaction() : undefined));
   // The plan's tools install for a session once it is fully attached (`attached` above).
-  const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError });
+  const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError, asks });
   setUp = { tools: tools.attached, window: windowHooks.attached };
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
   // Auth plugins in Pi ask routing for an account through the same accessor our
@@ -262,6 +268,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     helpers.delete(id);
     markers.delete(id);
     turnNotes.delete(id);
+    asks.forget(id);
   });
   return managed;
 }
