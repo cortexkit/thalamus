@@ -3225,6 +3225,88 @@ async fn a_steer_after_pi_settled_waits_for_the_next_turn_and_joins_it() {
     let ended = run_end(&runner, &core, &next_run).await;
     assert_eq!(ended["state"], "completed", "{ended}");
 }
+
+/// A steer handed to Pi for core's turn that Pi answers but doesn't take in before the
+/// turn ends: Pi holds it queued. Core's next turn still goes to Pi, which takes the steer
+/// in right after that turn's own message; the steer joins that run, Pi's reply after it
+/// is that run's, and the run completes.
+#[tokio::test]
+async fn a_steer_pi_kept_queued_past_its_turn_joins_the_next_run() {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let (key, core) = (handed.key.clone(), handed.core.clone());
+    let runner = f.endpoint.runner.clone();
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    store_entries(&f, &key, &[pi_user("entry-user", 10, "hello")]).await;
+    let steer = json!({"send_id": "late-steer", "prompt": "late steer", "delivery": "steer"});
+    call_as(&runner, &core, "session.send", steer)
+        .await
+        .unwrap_or_else(|refusal| panic!("the steer was refused: {refusal:?}"));
+    assert_eq!(
+        given_to_pi(&f, 2).await[1],
+        ("steer".to_owned(), "late steer".to_owned())
+    );
+    // The turn ends without the steer, which stays in Pi's queue.
+    store_entries(&f, &key, &[pi_reply("entry-reply", 20)]).await;
+    f.pi.emit(json!({"type": "agent_settled"}));
+    f.pi.until_busy(Some(false)).await;
+    runner.host_reported(&key).await;
+    let ended = run_end(&runner, &core, &json!(handed.run)).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+
+    let next = json!({"send_id": "core-next", "prompt": "next"});
+    call_as(&runner, &core, "session.send", next.clone())
+        .await
+        .unwrap_or_else(|refusal| panic!("the next send was refused: {refusal:?}"));
+    for _ in 0..10 {
+        if given_to_pi(&f, 2).await.len() >= 3 {
+            break;
+        }
+        runner.host_reported(&key).await;
+    }
+    assert_eq!(
+        given_to_pi(&f, 3).await[2],
+        ("prompt".to_owned(), "next".to_owned()),
+        "the next turn waited on the steer Pi holds"
+    );
+    // Pi runs the next turn: its message, then the steer it held, then its reply.
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    f.pi.state.lock().unwrap().queued.clear();
+    store_entries(
+        &f,
+        &key,
+        &[
+            pi_user("entry-next", 30, "next"),
+            pi_user("entry-late", 40, "late steer"),
+        ],
+    )
+    .await;
+    let next_run = went_out(&runner, &core, &next).await["run_id"].clone();
+    store_entries(&f, &key, &[pi_reply("entry-next-reply", 50)]).await;
+    f.pi.emit(json!({"type": "agent_settled"}));
+    f.pi.until_busy(Some(false)).await;
+    runner.host_reported(&key).await;
+    let ended = run_end(&runner, &core, &next_run).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let run = next_run.as_str().unwrap().to_owned();
+    assert_eq!(
+        runs_of(&f, &key, &["entry-next", "entry-late", "entry-next-reply"]),
+        [Some(run.clone()), Some(run.clone()), Some(run)]
+    );
+    let status = call_as(
+        &runner,
+        &core,
+        "send.status",
+        json!({"send_id": "late-steer"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("send.status refused: {refusal:?}"));
+    assert_eq!(status["run_id"], next_run, "{status}");
+    assert!(status["delivered"].is_object(), "{status}");
+}
+
 /// Every file under `dir`, recursively.
 fn walkdir_files(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
