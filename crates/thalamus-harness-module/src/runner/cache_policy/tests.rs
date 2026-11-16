@@ -335,6 +335,9 @@ async fn a_refresh_reaches_the_next_run_and_never_the_one_in_progress() {
         .call(&owner(), "session.send", send("next", "queued"))
         .await
         .unwrap();
+    assert_eq!(queued["state"], "pending", "{queued}");
+    assert!(queued["submission_id"].is_string(), "{queued}");
+    assert!(queued.get("run_id").is_none(), "{queued}");
     let mut plan = worker_plan();
     plan["cache"] = second.clone();
     let refreshed = f
@@ -356,7 +359,16 @@ async fn a_refresh_reaches_the_next_run_and_never_the_one_in_progress() {
     f.host.answer(&f.host.only(), "done");
     f.observe(&reference).await;
     f.observe(&reference).await;
-    let next = run(&f, &queued["run_id"]);
+    let status = f
+        .call(
+            &owner(),
+            "session.send_status",
+            json!({"send_id": "queued"}),
+        )
+        .await
+        .unwrap();
+    assert!(status["run_id"].is_string(), "{status}");
+    let next = run(&f, &status["run_id"]);
     assert_eq!(next.state, "active", "{next:?}");
     assert_eq!(serde_json::to_value(next.cache).unwrap(), second);
     assert_eq!(answered(&f, LISTED), second);

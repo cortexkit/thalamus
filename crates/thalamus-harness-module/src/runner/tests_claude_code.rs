@@ -1759,12 +1759,14 @@ fn reported_run_state(runner: &Arc<Runner>, reference: &str, run: &str) -> Optio
 }
 
 /// A turn the host reports it failed ends its run `error` with the host's error. That
-/// holds when the next run's prompt already started, the host busy again (a later run's
+/// holds when a later host prompt already started, the host busy again (a later turn's
 /// start only says the turn is over, not how), and when the idle backstop is due in the
 /// same pass. A run its caller cancelled still ends `cancelled`, and one whose model step
 /// the runner refused ends with that refusal.
 #[tokio::test]
 async fn a_failed_turn_the_host_reports_beats_a_later_start_and_the_idle_backstop() {
+    use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let reporting = Arc::new(ReportingHost::new(ledger.clone()));
@@ -1837,20 +1839,54 @@ async fn a_failed_turn_the_host_reports_beats_a_later_start_and_the_idle_backsto
     let first = send("first").await;
     start_reported_turn(&runner, &reporting, &reference, 0, "m-1", &first).await;
     set_busy(true);
-    let second = send("second").await;
+    let queued = call(
+        "session.send",
+        json!({"prompt": "second", "send_id": "second",
+            "model": {"provider": "anthropic", "model": "claude-haiku-5-5"}}),
+    )
+    .await;
+    assert_eq!(queued["state"], "pending", "{queued}");
+    assert!(queued["submission_id"].is_string(), "{queued}");
+    assert!(queued.get("run_id").is_none(), "{queued}");
     assert_eq!(
         reporting.handed.lock().unwrap().len(),
-        2,
-        "the next prompt was handed over"
+        1,
+        "the runner holds the next prompt"
     );
-    // The host fails the first turn and starts the queued prompt at once: the pass that
-    // sees the second run start is the first to hear of the failure.
+    // The host fails the first turn and starts an unrelated prompt at once: the pass
+    // that sees the later start is the first to hear of the failure. A busy-session
+    // queue send is held by the runner, so it cannot supply this later host start.
     reporting
         .by_prompt
         .lock()
         .unwrap()
         .insert("m-1".into(), failed("the first turn failed"));
-    start_reported_turn(&runner, &reporting, &reference, 1, "m-2", &second).await;
+    let prompt = json!({"role": "user", "content": "an unrelated host prompt"});
+    let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+    runner
+        .batch(
+            &reference,
+            Batch {
+                historical: false,
+                lineage,
+                base: None,
+                messages: vec![Message {
+                    mid: "m-unrelated".into(),
+                    live: false,
+                    point_read: false,
+                    tag_rendered: None,
+                    digest: store::transcript::digest(&prompt),
+                    edit: None,
+                    tags: Vec::new(),
+                    message: prompt,
+                }],
+                steps: Vec::new(),
+                refusal: None,
+            },
+        )
+        .await
+        .unwrap();
+    runner.observe(&reference).await;
     let status = call("run.status", json!({"run_id": first})).await;
     assert_eq!(status["state"], "error", "{status}");
     assert_eq!(
@@ -1859,8 +1895,19 @@ async fn a_failed_turn_the_host_reports_beats_a_later_start_and_the_idle_backsto
     );
     assert!(status["reason"].is_null(), "{status}");
 
-    // The second turn fails as the host has been idle past the backstop.
+    // Once the host is idle, the held send starts its own turn.
     set_busy(false);
+    runner.observe(&reference).await;
+    let status = call("session.send_status", json!({"send_id": "second"})).await;
+    let second = status["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the held send has no run: {status}"))
+        .to_owned();
+    assert_ne!(second, first);
+    assert_eq!(reporting.handed.lock().unwrap().len(), 2);
+    start_reported_turn(&runner, &reporting, &reference, 1, "m-2", &second).await;
+
+    // The second turn fails as the host has been idle past the backstop.
     runner.observe(&reference).await;
     assert_eq!(
         reported_run_state(&runner, &reference, &second).as_deref(),

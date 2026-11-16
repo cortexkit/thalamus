@@ -58,12 +58,12 @@ mod tests {
     use super::super::stand_in::{fixture, owner};
     use super::super::tests::send;
     use crate::session_events::{Notice, Publisher};
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
-    /// When a turn ends and the send queued behind it starts the next run in the same
-    /// write, the publisher holds the first turn's end before the next turn's start, as
-    /// the event log does. A listener that follows one busy flag from these notices must
-    /// end up busy with the new turn, and every notice's `seq` must rise in queue order.
+    /// When a turn ends and the runner starts the send held behind it, the publisher
+    /// holds the first turn's end before the next turn's start, as the event log does.
+    /// A listener that follows one busy flag from these notices must end up busy with
+    /// the new turn, and every notice's `seq` must rise in queue order.
     #[tokio::test]
     async fn a_turns_end_reaches_the_publisher_before_the_next_turns_start() {
         let f = fixture();
@@ -73,17 +73,24 @@ mod tests {
         f.call(&owner(), "session.send", send("hello", "a"))
             .await
             .unwrap();
-        // OpenCode 2 parks a prompt handed over while a turn runs, and starts it once that
-        // turn ends.
-        f.call(&owner(), "session.send", send("then", "b"))
-            .await
-            .unwrap();
-        f.host.answer(&f.host.only(), "first done");
-        let next = f
+        // The runner holds the next prompt until the running turn ends.
+        let queued = f
             .call(&owner(), "session.send", send("then", "b"))
             .await
             .unwrap();
+        assert_eq!(queued["state"], "pending", "{queued}");
+        assert!(queued["submission_id"].is_string(), "{queued}");
+        assert!(queued.get("run_id").is_none(), "{queued}");
+        f.host.answer(&f.host.only(), "first done");
+        let reference = owner().session_ref().unwrap();
+        f.observe(&reference).await;
+        f.observe(&reference).await;
+        let next = f
+            .call(&owner(), "session.send_status", json!({"send_id": "b"}))
+            .await
+            .unwrap();
         assert_eq!(next["state"], "active", "{next}");
+        assert!(next["run_id"].is_string(), "{next}");
         // Every write above has committed and queued its notices; nothing publishes them.
         let queue = tokio::time::timeout(
             std::time::Duration::from_secs(5),

@@ -201,6 +201,22 @@ async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() 
     *f.host.park_next_delivery.lock().unwrap() = true;
     call(&f, "session.send", send("earlier input", "earlier-input")).await;
     let earlier = stored_send(&f, "earlier-input");
+    // The holder ends the earlier run without resolving its unknown delivery. The
+    // next send can then reach the host's blocked-proof path instead of waiting in
+    // the runner's busy-session queue, which would never attempt that hand-over.
+    let ended = f
+        .runner
+        .end_held_runs(
+            &crate::runner::held_ends::HeldHost::Opencode2,
+            crate::runner::held_ends::HOST_GONE_AT_START,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended, vec![earlier.run_id.clone()]);
+    assert_eq!(
+        receipt_of(&f, &earlier.delivery_id).unwrap().state,
+        ReceiptState::OutcomeUnknown
+    );
     *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
         cause: causes::BLOCKED.into(),
         blocked_by: Some(DeliveryId(earlier.delivery_id.clone())),
@@ -208,8 +224,18 @@ async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() 
     call(&f, "session.send", send("blocked input", "blocked-input")).await;
     f.observe(&key()).await;
     let blocked = stored_send(&f, "blocked-input");
+    let receipt = receipt_of(&f, &blocked.delivery_id).expect("the blocked send reached the host");
+    assert!(matches!(receipt.state, ReceiptState::NotSent { .. }));
+    let proof = receipt.not_forwarded.as_ref().unwrap();
+    assert_eq!(proof.cause, causes::BLOCKED);
+    assert_eq!(
+        proof.blocked_by,
+        Some(DeliveryId(earlier.delivery_id.clone()))
+    );
+    assert!(!receipt.blocker_resolved);
     assert!(!blocked.redelivered);
     assert_eq!(status(&f, "blocked-input").await["state"], "pending");
+    assert_eq!(received(&f, "blocked input"), 0);
     assert_eq!(
         receipt_of(&f, &earlier.delivery_id).unwrap().state,
         ReceiptState::OutcomeUnknown
@@ -218,6 +244,8 @@ async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() 
     f.runner.recover().await.unwrap();
     f.observe(&key()).await;
     assert!(!stored_send(&f, "blocked-input").redelivered);
+    assert_eq!(status(&f, "blocked-input").await["state"], "pending");
+    assert_eq!(received(&f, "blocked input"), 0);
     f.ledger
         .lock()
         .unwrap()
@@ -234,6 +262,8 @@ async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() 
     f.observe(&key()).await;
     f.observe(&key()).await;
     f.observe(&key()).await;
+    assert!(stored_send(&f, "blocked-input").redelivered);
+    assert_eq!(status(&f, "blocked-input").await["delivered"]["as"], "turn");
     assert_eq!(received(&f, "blocked input"), 1);
     f.host.answer(&f.host.only(), "done");
     f.observe(&key()).await;

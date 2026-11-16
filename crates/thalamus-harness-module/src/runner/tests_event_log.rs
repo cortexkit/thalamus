@@ -3,7 +3,7 @@
 use super::*;
 use crate::runner::stand_in::{fixture, owner};
 
-/// When a turn ends and the send queued behind it starts the next run in the same pass,
+/// When a turn ends and the runner starts the send held behind it,
 /// the event log ends the first run before it delivers the send or starts the next run.
 /// A subscriber that follows one busy flag must end up busy with the new run.
 #[tokio::test]
@@ -17,27 +17,36 @@ async fn a_run_ends_in_the_event_log_before_the_queued_send_starts_the_next() {
         .call(&owner(), "session.send", send("then", "b"))
         .await
         .unwrap();
-    // OpenCode 2 parks a prompt handed over while a turn runs, and starts it once that
-    // turn ends: the queued send's run is neither delivered nor started yet.
+    // The runner holds the next prompt without a run until the running turn ends.
+    assert_eq!(queued["state"], "pending", "{queued}");
+    assert!(queued["submission_id"].is_string(), "{queued}");
+    assert!(queued.get("run_id").is_none(), "{queued}");
     let key = owner().session_ref().unwrap();
-    let started = |run: &Value| {
-        f.runner
-            .store
-            .events_after(&key, None, 1000)
-            .unwrap()
-            .into_iter()
-            .any(|(_, event)| {
-                matches!(event["event"].as_str(), Some("run_started" | "delivered"))
-                    && (event["run_id"] == *run || event["ref"] == *run)
-            })
-    };
-    assert!(!started(&queued["run_id"]), "{queued}");
+    let started: Vec<_> = f
+        .runner
+        .store
+        .events_after(&key, None, 1000)
+        .unwrap()
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| matches!(event["event"].as_str(), Some("run_started" | "delivered")))
+        .collect();
+    assert_eq!(started.len(), 2, "{started:?}");
+    assert!(
+        started
+            .iter()
+            .all(|event| { event["run_id"] == first["run_id"] || event["ref"] == first["run_id"] }),
+        "{started:?}"
+    );
     f.host.answer(&f.host.only(), "first done");
+    f.observe(&key).await;
+    f.observe(&key).await;
     let next = f
-        .call(&owner(), "session.send", send("then", "b"))
+        .call(&owner(), "session.send_status", json!({"send_id": "b"}))
         .await
         .unwrap();
     assert_eq!(next["state"], "active", "{next}");
+    assert!(next["run_id"].is_string(), "{next}");
     let log: Vec<Value> = f
         .runner
         .store
