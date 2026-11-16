@@ -201,7 +201,7 @@ async fn host_unavailable_never_times_out_a_retry_previously_handed_to_any_host(
             f.store
                 .with_conn_fenced(|tx| {
                     tx.execute(
-                            "UPDATE harness_delivery SET receipt='{}' WHERE id=?1",
+                        "UPDATE harness_delivery SET receipt='{}' WHERE id=?1",
                         [&held.delivery_id],
                     )
                 })
