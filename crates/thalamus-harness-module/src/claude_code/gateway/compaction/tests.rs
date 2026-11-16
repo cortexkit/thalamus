@@ -814,6 +814,86 @@ async fn the_newest_messages_are_waited_for_and_an_unknown_one_refuses_the_step(
     );
 }
 
+/// A request's last message as Claude Code sends it: its last block carrying the cache
+/// marker, string content written as one text block.
+fn marked_last(raw: &str) -> String {
+    let mut value: Value = serde_json::from_str(raw).unwrap();
+    if let Some(text) = value["content"].as_str() {
+        value["content"] = json!([{"type": "text", "text": text}]);
+    }
+    let blocks = value["content"].as_array_mut().unwrap();
+    blocks.last_mut().unwrap()["cache_control"] = json!({"type": "ephemeral"});
+    value.to_string()
+}
+
+/// A stand-in whose history holds the session's first `count` messages under a view that
+/// edits nothing, so its plan numbers every one of them.
+fn plain_host(count: usize) -> Host {
+    let host = Host::default();
+    let mut messages = Vec::new();
+    for (at, raw) in session::ALL[..count].iter().enumerate() {
+        let value: Value = serde_json::from_str(raw).unwrap();
+        let mid = if value["role"] == "assistant" {
+            format!("msg_{at}")
+        } else {
+            hash(raw.as_bytes())
+        };
+        host.knows(
+            raw.as_bytes(),
+            KnownMessage {
+                mid: mid.clone(),
+                ordinal: at as u64 + 1,
+                parts: parts_of(&value),
+            },
+        );
+        messages.push((mid, crate::claude_code::journal::served_form(&value)));
+    }
+    let entries = entries_of(&messages);
+    *host.step.lock().unwrap() = Some(Ok(plan_of(&entries, &View::seal(1, Vec::new()))));
+    host
+}
+
+/// The newest messages the session file didn't hold at the first ask are also numbered by
+/// counting on, beside the request rendered from the plan's numbers for them, and the two
+/// are the same bytes: a tool call's answer and its result, and a prompt after an answer.
+/// Nothing the comparison builds is sent.
+#[tokio::test]
+async fn counting_on_numbers_the_newest_messages_as_the_plan_does() {
+    use session::*;
+    let recording = crate::opencode2::retry_observation::start().await;
+    for (count, late) in [(4, vec![A1, R1]), (6, vec![P2])] {
+        let host = plain_host(count);
+        for raw in &late {
+            host.late
+                .lock()
+                .unwrap()
+                .insert(hash(raw.as_bytes()), Duration::from_millis(100));
+        }
+        let mut messages: Vec<String> = session::ALL[..count - 1]
+            .iter()
+            .map(|raw| (*raw).to_owned())
+            .collect();
+        messages.push(marked_last(session::ALL[count - 1]));
+        let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
+        let body = request("317", &messages);
+        let rendered = sent(&host, &body).await.unwrap().unwrap();
+        // The plan numbered every message, the newest ones too.
+        assert!(rendered.contains("\u{00a7}"), "{rendered}");
+        assert!(host.refused.lock().unwrap().is_empty());
+    }
+    let counted: Vec<Value> = recording
+        .rows("ses_ref_1")
+        .into_iter()
+        .filter(|row| row["kind"] == "step_counted")
+        .collect();
+    assert_eq!(counted.len(), 2, "{counted:?}");
+    assert_eq!(counted[0]["newest"], 2, "{counted:?}");
+    assert_eq!(counted[1]["newest"], 1, "{counted:?}");
+    for row in &counted {
+        assert_eq!(row["outcome"], "same", "{counted:?}");
+    }
+}
+
 /// The runner's refusal reaches Claude Code with the runner's code, which the runner has
 /// already recorded. A session whose plan names no compaction provider has its request
 /// rendered as any other, unless the request holds a marker, which nothing else can take

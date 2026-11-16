@@ -253,15 +253,17 @@ async fn refuse(sessions: &dyn GatewaySessions, session: &str, why: String) -> R
 }
 
 /// What the session's history knows of each of `hashes`, asked again until it knows them
-/// all or [`NEWEST_WAIT`] has passed, with how many times it was asked. `Err` names why
-/// not.
+/// all or [`NEWEST_WAIT`] has passed, with how many times it was asked and the first
+/// message the first ask didn't know, when it didn't know the request's newest ones
+/// (none when it didn't know one amid known ones). `Err` names why not.
 async fn known(
     sessions: &dyn GatewaySessions,
     session: &str,
     hashes: &[String],
-) -> Result<(Vec<KnownMessage>, u32), String> {
+) -> Result<(Vec<KnownMessage>, u32, Option<usize>), String> {
     let started = Instant::now();
     let mut asks = 0u32;
+    let mut newest_unknown = None;
     loop {
         asks = asks.saturating_add(1);
         let known = sessions.known_messages(session, hashes).await?;
@@ -269,8 +271,11 @@ async fn known(
             return Err("the session's history answered for another number of messages".into());
         }
         let unknown = known.iter().position(Option::is_none);
+        if asks == 1 {
+            newest_unknown = unknown.filter(|from| known[*from..].iter().all(Option::is_none));
+        }
         let Some(unknown) = unknown else {
-            return Ok((known.into_iter().flatten().collect(), asks));
+            return Ok((known.into_iter().flatten().collect(), asks, newest_unknown));
         };
         if started.elapsed() >= NEWEST_WAIT {
             return Err(format!(
@@ -327,6 +332,9 @@ struct Ready {
     plan: crate::neutral::plan::HostPlan,
     render_epoch: u32,
     spent: ViewSpent,
+    /// The first of the request's newest messages the session file didn't hold when the
+    /// gateway first asked; `None` when it held them all ([`counted`]).
+    newest_unknown: Option<usize>,
 }
 
 async fn restored(
@@ -368,7 +376,7 @@ async fn restored(
         })
         .collect::<Result<Vec<_>, _>>()?;
     spent.hash = lap(&mut mark);
-    let (known, asks) = known(sessions, session, &hashes).await?;
+    let (known, asks, newest_unknown) = known(sessions, session, &hashes).await?;
     spent.known = lap(&mut mark);
     spent.asks = asks;
     // The tools and messages as the model sees them, and on a session whose host-text
@@ -413,6 +421,7 @@ async fn restored(
         plan,
         render_epoch,
         spent,
+        newest_unknown,
     }))
 }
 
@@ -441,6 +450,9 @@ async fn rendered(
             .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
         anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), &marker)?;
         let messages: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
+        if let Some(from) = ready.newest_unknown {
+            compare_counted(session, &ready, from, rendering, &marker, &messages);
+        }
         let body = spliced(&ready.body, &ready.span, &messages)?;
         Ok(Compacted {
             body,
@@ -456,6 +468,144 @@ async fn rendered(
         Ok(compacted) => Ok(Some(compacted)),
         Err(why) => Err(refuse(sessions, session, why).await),
     }
+}
+
+/// The request rendered again with its newest messages, those the session file didn't
+/// hold when the gateway first asked (from `from` on), numbered by counting on instead of
+/// by the plan, as a request sent without waiting for the file would carry them
+/// (`.cortexkit/internal-docs/designs/step-path.md`, 6.6 (a)). Each of those messages is
+/// mapped to its entry as the runner maps a session file's row, from the message as the
+/// request carries it, and numbered from one above the number the plan gives the first of
+/// them (above the plan's last number when the plan numbers none of them). The plan's
+/// items for them are left out, and with them any message the runner delivered with one
+/// of their tool results (a ride), which counting can't know of. Nothing it builds is
+/// sent: [`compare_counted`] compares it with the request that is.
+fn counted_messages(
+    ready: &Ready,
+    from: usize,
+    rendering: &Rendering,
+    marker: &[u8],
+) -> Result<Vec<Vec<u8>>, String> {
+    use crate::neutral::plan::HostPlan;
+    use cortexkit_compaction_view::render::PlanItem;
+    let newest: std::collections::HashSet<&str> = ready.known[from..]
+        .iter()
+        .map(|known| known.mid.as_str())
+        .collect();
+    let mut rows = Vec::new();
+    let mut parts = Vec::new();
+    for (at, message) in ready.messages.iter().enumerate().skip(from) {
+        let content = message
+            .blocks
+            .iter()
+            .map(|block| serde_json::from_slice::<serde_json::Value>(block))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "a block of the request is not JSON".to_owned())?;
+        let served = serde_json::json!({"role": message.role, "content": content});
+        parts.push(crate::neutral::claude_code::part_ids(&served));
+        rows.push(serde_json::json!({"type": "message", "role": message.role,
+            "id": format!("counted-{at}"), "time": {"created": 0}, "message": served}));
+    }
+    let ordinal = ready.known[from].ordinal;
+    let mut entries =
+        crate::neutral::claude_code::entries(&rows, ordinal, &crate::neutral::Known::default())
+            .map_err(|unreadable| format!("{}: {}", unreadable.message, unreadable.reason))?;
+    let first = ready
+        .plan
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            PlanItem::Entry { mid, parts, .. } if newest.contains(mid.as_str()) => {
+                parts.iter().filter_map(|part| part.tag).min()
+            }
+            _ => None,
+        })
+        .min();
+    let checkpoint = first.map_or(ready.plan.last_tag, |first| first.saturating_sub(1));
+    crate::neutral::number(checkpoint, &mut entries);
+    let counted = cortexkit_compaction_view::render::plan(&entries, &[])
+        .map_err(|refusal| format!("the counted messages can't be planned: {refusal:?}"))?;
+    let mut items: Vec<PlanItem> = ready
+        .plan
+        .items
+        .iter()
+        .filter(
+            |item| !matches!(item, PlanItem::Entry { mid, .. } if newest.contains(mid.as_str())),
+        )
+        .cloned()
+        .collect();
+    items.extend(counted.items);
+    let plan = HostPlan {
+        items,
+        drop: ready
+            .plan
+            .drop
+            .iter()
+            .filter(|(mid, _)| !newest.contains(mid.as_str()))
+            .map(|(mid, parts)| (mid.clone(), parts.clone()))
+            .collect(),
+        through: rows
+            .last()
+            .and_then(|row| row["id"].as_str())
+            .map(str::to_owned),
+        last_tag: ready.plan.last_tag,
+    };
+    let mut known = ready.known[..from].to_vec();
+    for (at, parts) in parts.into_iter().enumerate() {
+        known.push(KnownMessage {
+            mid: format!("counted-{}", from + at),
+            ordinal: ready.known[from + at].ordinal,
+            parts,
+        });
+    }
+    let mut out = anthropic::render_anthropic(&ready.messages, &known, &plan, ready.render_epoch)?;
+    anthropic::place_notes(&mut out, &rendering.notes, &rendering.sends)?;
+    anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), marker)?;
+    Ok(out.into_iter().map(|message| message.bytes).collect())
+}
+
+/// Compare `sent`, the messages of the request the gateway sends, with the same request
+/// with its newest messages numbered by counting on ([`counted_messages`]), and log the
+/// outcome (`step counted`): the same bytes, or the first message that differs, with
+/// whether the plan's items for the newest messages carried a send and whether the
+/// request carries plan notes or sends, which counting doesn't place from the plan. Only
+/// logged; what is sent doesn't change.
+fn compare_counted(
+    session: &str,
+    ready: &Ready,
+    from: usize,
+    rendering: &Rendering,
+    marker: &[u8],
+    sent: &[Vec<u8>],
+) {
+    use cortexkit_compaction_view::render::PlanItem;
+    let newest = ready.messages.len() - from;
+    let rides = ready.plan.items.iter().any(|item| {
+        matches!(item, PlanItem::Entry { mid, parts, .. }
+            if ready.known[from..].iter().any(|known| known.mid == *mid)
+                && parts.iter().any(|part| !part.rides.is_empty()))
+    });
+    let outcome = match counted_messages(ready, from, rendering, marker) {
+        Err(why) => format!("failed: {why}"),
+        Ok(counted) if counted == sent => "same".to_owned(),
+        Ok(counted) => {
+            let at = counted
+                .iter()
+                .zip(sent)
+                .position(|(counted, sent)| counted != sent)
+                .unwrap_or_else(|| counted.len().min(sent.len()));
+            format!("differs at message {} of {}", at + 1, sent.len())
+        }
+    };
+    tracing::info!(target: "claude_code", session, newest, rides,
+        plan_notes = !rendering.notes.is_empty(), sends = !rendering.sends.is_empty(),
+        waited_us = ready.spent.known, asks = ready.spent.asks, outcome = %outcome,
+        "step counted");
+    #[cfg(test)]
+    crate::opencode2::retry_observation::record(session, || {
+        serde_json::json!({"kind": "step_counted", "newest": newest, "rides": rides,
+            "outcome": outcome})
+    });
 }
 
 /// This machine's clock, in milliseconds since the epoch.
