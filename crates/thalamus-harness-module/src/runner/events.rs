@@ -123,6 +123,32 @@ pub(super) fn permanent_handover_error(
     }
 }
 
+/// Only these durable pre-forward refusals prove that changing the host or prompt is
+/// necessary. Unknown codes keep their existing receipt and error interpretation.
+fn host_refused_error(
+    code: &str,
+    detail: Option<&str>,
+) -> Option<cortexkit_role_llm_runner::run::RunError> {
+    use cortexkit_role_llm_runner::{
+        errors::{causes, provider_codes, run_error_classes},
+        run::RunError,
+    };
+    let message = match code {
+        causes::ATTACHMENT_UNREADABLE => "a stored attachment could not be read",
+        causes::HOST_CONFIGURATION_INVALID | causes::HOST_VERSION_UNSUPPORTED => {
+            "the session host could not be started"
+        }
+        causes::HOST_POLICY_REFUSED => detail.unwrap_or("the host's policy refused the prompt"),
+        _ => return None,
+    };
+    let provider_code = if code == causes::HOST_POLICY_REFUSED {
+        provider_codes::HOST_POLICY_REFUSED
+    } else {
+        provider_codes::PROVIDER_ERROR
+    };
+    Some(RunError::new(run_error_classes::HOST_REFUSED, message, provider_code).with_cause(code))
+}
+
 /// The error code of a run whose prompt the host's own turn took and ended without asking
 /// the model ([`unsent_ending`]).
 pub(super) const PROMPT_NOT_SENT: &str = "prompt_not_sent";
@@ -2149,6 +2175,40 @@ impl Runner {
                     )
                 })
                 .map(|code| permanent_handover_error(code, receipt.run_error_detail.as_deref()));
+            if let Some(error) = permanent_refusal
+                .as_ref()
+                .filter(|_| self.host_refused_enabled() && send.delivered.is_none())
+                .and_then(|_| {
+                    host_refused_error(
+                        receipt.run_error.as_deref()?,
+                        receipt.run_error_detail.as_deref(),
+                    )
+                })
+            {
+                let own_run = runs.iter().position(|run| {
+                    run.run_id == send.run_id
+                        && run.send_id == send.send_id
+                        && run.state == "pending"
+                });
+                not_delivered(
+                    send,
+                    &mut runs,
+                    cortexkit_role_llm_runner::send::REASON_HOST_REFUSED,
+                    error.cause.as_deref(),
+                    now,
+                    &mut events,
+                    &mut changed_runs,
+                );
+                if let Some(index) = own_run {
+                    runs[index].error =
+                        Some(serde_json::to_value(error).expect("run error is JSON"));
+                }
+                // Retirement shares the store write with the final send and run, so
+                // recovery can never offer the refused words to another host.
+                retire.push(send.delivery_id.clone());
+                changed_sends.push(index);
+                continue;
+            }
             // Only a typed, understood no-forward proof permits another hand-over.
             // Receipts without this proof, and proofs with unknown causes, keep the
             // ordinary receipt outcome.

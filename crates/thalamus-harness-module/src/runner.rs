@@ -991,6 +991,11 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 /// declare it, so the op stays covered until the fixed kit passes.
 const SEND_PROMOTE_DECLARED: bool = cfg!(test);
 
+/// Older send readers retry unknown refusal reasons. Keep permanent host refusals on
+/// their ordinary receipts until every reader understands that `host_refused` must
+/// never be retried automatically.
+const HOST_REFUSED_ENABLED: bool = false;
+
 /// `list`, a host's ops or capability groups, as this build declares them: without
 /// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`]. Anything that
 /// tells a caller what the runner supports (its `role.describe`, a conformance adapter)
@@ -1817,6 +1822,8 @@ pub struct Runner {
     /// [`HOST_PARTS`] as this runner applies it ([`host_parts_switch`]), unless a unit
     /// test set it otherwise (`Runner::set_host_parts`).
     host_parts: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    host_refused_enabled: std::sync::atomic::AtomicBool,
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     /// The parts each session's signed floor leaves out of a request rendered without a
@@ -2201,6 +2208,8 @@ impl Runner {
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
+            #[cfg(test)]
+            host_refused_enabled: std::sync::atomic::AtomicBool::new(HOST_REFUSED_ENABLED),
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
@@ -2213,6 +2222,18 @@ impl Runner {
             #[cfg(test)]
             transcript_reads_from_start: std::sync::atomic::AtomicU64::new(0),
         }))
+    }
+
+    fn host_refused_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.host_refused_enabled
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            HOST_REFUSED_ENABLED
+        }
     }
 
     /// Whether this runner's OpenCode 2 and Pi sessions name their turn notes

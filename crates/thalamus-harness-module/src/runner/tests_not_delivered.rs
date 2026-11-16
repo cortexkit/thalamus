@@ -77,7 +77,11 @@ async fn holds_through_restarts(
     f.observe(&key()).await;
     f.observe(&key()).await;
     assert_eq!(received(f, text), times, "after a later pass");
+    let host_refused_enabled = f.runner.host_refused_enabled();
     f.restart();
+    f.runner
+        .host_refused_enabled
+        .store(host_refused_enabled, Ordering::SeqCst);
     f.runner.recover().await.unwrap();
     f.observe(&key()).await;
     assert_eq!(received(f, text), times, "after a module restart");
@@ -367,6 +371,181 @@ async fn a_permanent_not_sent_refusal_ends_error_with_its_own_code_and_receipt()
     *f.host.not_forwarded.lock().unwrap() = None;
     *f.host.not_sent_error.lock().unwrap() = None;
     holds_through_restarts(&mut f, "permanent", "bad attachment", 0, &answer).await;
+}
+
+#[tokio::test]
+async fn host_refused_ends_a_proven_unsent_send_and_survives_restarts() {
+    let mut samples = Vec::new();
+    for cause in [
+        "attachment_unreadable",
+        "host_configuration_invalid",
+        "host_version_unsupported",
+        "host_policy_refused",
+    ] {
+        let mut f = fixture();
+        f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
+        *f.host.not_sent_error.lock().unwrap() = Some(cause.into());
+        let params = send("Synthetic prompt refused before forwarding", cause);
+        let reply = call(&f, "session.send", params.clone()).await;
+        assert_eq!(reply["state"], "not_delivered", "{cause}: {reply}");
+        assert_eq!(reply["reason"], "host_refused", "{cause}: {reply}");
+        assert!(reply.get("delivered").is_none(), "{reply}");
+        let answer = status(&f, cause).await;
+        assert_eq!(answer, reply);
+        assert_eq!(call(&f, "session.send", params).await, reply);
+        let stored = stored_send(&f, cause);
+        assert_eq!(stored.prompt, None);
+        assert!(!stored.redelivered);
+        assert!(matches!(
+            receipt_of(&f, &stored.delivery_id).unwrap().state,
+            ReceiptState::NotSent { .. }
+        ));
+        let run_status = call(&f, "run.status", json!({"run_id": stored.run_id})).await;
+        let result = call(&f, "run.result", json!({"run_id": stored.run_id})).await;
+        assert_eq!(run_status["state"], "error", "{run_status}");
+        assert_eq!(result["state"], "error", "{result}");
+        for body in [&run_status, &result] {
+            assert_eq!(body["error"]["class"], "host_refused", "{body}");
+            assert_eq!(body["error"]["cause"], cause, "{body}");
+            assert_eq!(
+                body["error"]["provider_code"],
+                if cause == "host_policy_refused" {
+                    "host_policy_refused"
+                } else {
+                    "provider_error"
+                },
+                "{body}"
+            );
+        }
+        let run: super::super::RunRecord = f
+            .runner
+            .store
+            .read(&key(), |tx| Ok(tx.run(&stored.run_id)?.unwrap()))
+            .unwrap();
+        assert_eq!(run.started_at, None);
+        assert_eq!(run.start_message, None);
+        let _: cortexkit_role_llm_runner::send::SendReply =
+            serde_json::from_value(reply.clone()).unwrap();
+        let _: cortexkit_role_llm_runner::run::RunStatus =
+            serde_json::from_value(run_status.clone()).unwrap();
+        let _: cortexkit_role_llm_runner::run::RunResult =
+            serde_json::from_value(result.clone()).unwrap();
+        for (name, body) in [
+            ("send-reply", reply),
+            ("send-status", answer.clone()),
+            ("run-status", run_status),
+            ("run-result", result),
+        ] {
+            samples.push(json!({"file": format!("{cause}-{name}.json"), "body": body}));
+        }
+        *f.host.not_sent_error.lock().unwrap() = None;
+        holds_through_restarts(
+            &mut f,
+            cause,
+            "Synthetic prompt refused before forwarding",
+            0,
+            &answer,
+        )
+        .await;
+    }
+    // Without THALAMUS_HOST_REFUSED_SAMPLES, the test writes no sample files.
+    if let Some(path) = std::env::var_os("THALAMUS_HOST_REFUSED_SAMPLES") {
+        std::fs::write(path, serde_json::to_vec_pretty(&samples).unwrap()).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn host_refused_disabled_keeps_all_existing_permanent_receipts() {
+    const { assert!(!super::super::HOST_REFUSED_ENABLED) };
+    for (cause, class) in [
+        ("attachment_unreadable", "handover_failed"),
+        ("host_configuration_invalid", "host_relaunch_failed"),
+        ("host_version_unsupported", "host_relaunch_failed"),
+        ("host_policy_refused", "runner"),
+        ("future-permanent", "provider"),
+    ] {
+        let mut f = fixture();
+        assert!(!f.runner.host_refused_enabled());
+        *f.host.not_sent_error.lock().unwrap() = Some(cause.into());
+        let reply = call(&f, "session.send", send("refused", cause)).await;
+        assert_eq!(reply["delivered"]["as"], "unknown", "{reply}");
+        assert_ne!(reply["state"], "not_delivered", "{reply}");
+        let stored = stored_send(&f, cause);
+        let result = call(&f, "run.result", json!({"run_id": stored.run_id})).await;
+        assert_eq!(result["error"]["class"], class, "{result}");
+        *f.host.not_sent_error.lock().unwrap() = None;
+        holds_through_restarts(&mut f, cause, "refused", 0, &reply).await;
+    }
+}
+
+#[tokio::test]
+async fn host_refused_enabled_keeps_unknown_permanent_refusals_on_their_receipt() {
+    let f = fixture();
+    f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
+    *f.host.not_sent_error.lock().unwrap() = Some("future-permanent".into());
+    let reply = call(&f, "session.send", send("unknown refusal", "unknown")).await;
+    assert_eq!(reply["delivered"]["as"], "unknown", "{reply}");
+    assert_ne!(reply["state"], "not_delivered", "{reply}");
+}
+
+#[tokio::test]
+async fn host_refused_recovery_retires_a_refusal_committed_before_observation() {
+    let mut f = fixture();
+    call(&f, "session.send", send("first", "first")).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key()).await;
+    assert!(f.runner.begin_intake(&key()));
+    call(&f, "session.send", send("refused", "crash-refused")).await;
+    let stored = stored_send(&f, "crash-refused");
+    let session = f.runner.session(&key()).unwrap().unwrap();
+    let request = super::super::Runner::delivery_request(&session, &stored, "refused").unwrap();
+    {
+        let mut ledger = f.ledger.lock().unwrap();
+        ledger.accept(request, Timestamp(1)).unwrap();
+        ledger
+            .refuse_for_good(
+                &DeliveryId(stored.delivery_id.clone()),
+                thalamus_harness::contract::DeliverError::NotAdmitted,
+                "host_policy_refused",
+                Some("managed setting forbids this prompt"),
+                Timestamp(2),
+            )
+            .unwrap();
+    }
+    f.restart();
+    f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
+    f.runner.recover().await.unwrap();
+    f.observe(&key()).await;
+    let answer = status(&f, "crash-refused").await;
+    assert_eq!(answer["reason"], "host_refused", "{answer}");
+    let result = call(&f, "run.result", json!({"run_id": stored.run_id})).await;
+    assert_eq!(result["error"]["class"], "host_refused", "{result}");
+    assert_eq!(result["error"]["cause"], "host_policy_refused", "{result}");
+    assert_eq!(
+        result["error"]["message"], "managed setting forbids this prompt",
+        "{result}"
+    );
+    assert!(matches!(
+        receipt_of(&f, &stored.delivery_id).unwrap().state,
+        ReceiptState::NotSent { .. }
+    ));
+    holds_through_restarts(&mut f, "crash-refused", "refused", 0, &answer).await;
+}
+
+#[tokio::test]
+async fn host_refused_steer_does_not_end_the_shared_active_run() {
+    let f = fixture();
+    f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
+    let first = call(&f, "session.send", send("first", "first")).await;
+    *f.host.not_sent_error.lock().unwrap() = Some("attachment_unreadable".into());
+    let mut params = send("bad attachment", "steer-refused");
+    params["delivery"] = json!("steer");
+    let answer = call(&f, "session.send", params).await;
+    assert_eq!(answer["reason"], "host_refused", "{answer}");
+    assert_eq!(answer["run_id"], first["run_id"]);
+    let run = call(&f, "run.status", json!({"run_id": first["run_id"]})).await;
+    assert_eq!(run["state"], "active", "{run}");
+    assert!(run.get("error").is_none(), "{run}");
 }
 
 #[tokio::test]
