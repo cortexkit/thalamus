@@ -6,7 +6,7 @@ async fn real_hosted_pi_host_unavailable_retires_before_reattach_and_never_hands
     let mut rig = rig().await;
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
-    rig.adopt(&runner, true).await;
+    rig.adopt(&runner, false).await;
     let core = rig.core();
     let reference = core.session_ref().unwrap();
     runner.hold_host_handover_for_test(&reference);
