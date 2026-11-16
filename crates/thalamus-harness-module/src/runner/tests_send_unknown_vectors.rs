@@ -107,8 +107,19 @@ async fn send_unknown_reply_bodies_are_pinned() {
     let head_params = send("Synthetic head prompt", "head-unknown");
     *head.host.park_next_delivery.lock().unwrap() = true;
     let head_reply = dispatch(&head, "session.send", head_params.clone()).await;
+    assert_eq!(body(&head_reply)["state"], "pending");
+    assert!(body(&head_reply)["run_id"].is_string());
+    head.handover_finished(&owner().session_ref().unwrap())
+        .await;
     assert_unresolved(&head, "head-unknown");
-    assert_eq!(body(&head_reply)["state"], "active");
+    let handed = dispatch(
+        &head,
+        "session.send_status",
+        json!({"send_id": "head-unknown"}),
+    )
+    .await;
+    assert_eq!(body(&handed)["state"], "active");
+    assert!(body(&handed).get("delivered").is_none());
     assert!(body(&head_reply).get("delivered").is_none());
     exhaust_reconciliation(&head).await;
     let head_status = dispatch(
@@ -129,6 +140,9 @@ async fn send_unknown_reply_bodies_are_pinned() {
         send("Synthetic running prompt", "head-delivered"),
     )
     .await;
+    steer
+        .handover_finished(&owner().session_ref().unwrap())
+        .await;
     steer.observe(&owner().session_ref().unwrap()).await;
     let delivered = dispatch(
         &steer,

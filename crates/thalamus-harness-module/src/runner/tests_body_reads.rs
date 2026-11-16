@@ -74,6 +74,8 @@ async fn hosted(f: &Fixture, turns: usize) -> Served {
         )
         .await
         .unwrap();
+        f.handover_finished(&key()).await;
+        f.observe(&key()).await;
         answer(f, &format!("msg_reply_{turn}"), &format!("answer {turn}"));
         f.observe(&key()).await;
     }
@@ -149,6 +151,7 @@ async fn a_newest_reply_the_harness_cant_serve_yet_holds_up_no_read_and_its_run_
         .call(&owner(), "session.send", send("turn 1", "turn-1"))
         .await
         .unwrap();
+    f.handover_finished(&key()).await;
     store_newest(&f, &served);
     // The host reports its answer before its server can serve it.
     let reply = answer(&f, "msg_reply_late", "late answer");
@@ -207,6 +210,7 @@ async fn a_newest_reply_the_harness_changed_still_lets_its_run_end() {
         .call(&owner(), "session.send", send("turn 1", "turn-1"))
         .await
         .unwrap();
+    f.handover_finished(&key()).await;
     store_newest(&f, &served);
     let mut reply = answer(&f, "msg_reply_changed", "the answer as reported");
     reply["content"][0]["text"] = json!("the answer as stored");
@@ -324,6 +328,8 @@ async fn observation_waits_for_host_startup_then_delivers_on_the_first_ready_pas
     f.host.delivered_steers.store(true, Ordering::SeqCst);
     let served = hosted(&f, 1).await;
     dispatch(&f, "session.send", send("running", "running")).await;
+    f.handover_finished(&key()).await;
+    f.observe(&key()).await;
     f.observe(&key()).await;
     let server = endpoint_key(&f);
     let Some(crate::opencode2::Reach::Direct(endpoint)) =
@@ -511,6 +517,7 @@ async fn no_body_read_waits_on_the_harness_with_a_store_connection_held() {
         .call(&owner(), "session.send", send("turn 10", "turn-10"))
         .await
         .unwrap();
+    f.handover_finished(&key()).await;
     store_newest(&f, &served);
     answer(&f, "msg_reply_10", "answer 10");
     store_newest(&f, &served);

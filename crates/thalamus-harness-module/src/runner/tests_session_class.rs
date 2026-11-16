@@ -68,6 +68,8 @@ async fn a_malformed_session_class_is_refused_naming_it_and_writes_nothing_on_ev
         )
         .await
         .unwrap();
+        f.handover_finished(&owner().session_ref().unwrap()).await;
+        f.observe(&owner().session_ref().unwrap()).await;
         f.host.answer(&f.host.only(), "first answer");
         f.observe(&owner().session_ref().unwrap()).await;
         for label in [

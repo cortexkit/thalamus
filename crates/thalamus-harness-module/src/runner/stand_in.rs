@@ -76,6 +76,14 @@ pub(crate) struct StandInHost {
     /// that can't take one for the session yet (a held Pi whose extension hasn't opened
     /// the session again).
     pub refuse_deliveries: std::sync::atomic::AtomicBool,
+    /// Pause before a delivery touches the ledger, so tests can separate durable
+    /// runner acceptance from the host's hand-over and landing.
+    pub pause_next_delivery: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// Refuse before forwarding, after recording the delivery, with a durable proof.
     pub not_forwarded: Mutex<Option<thalamus_harness::ledger::NotForwarded>>,
     pub not_sent_error: Mutex<Option<String>>,
@@ -186,6 +194,7 @@ impl StandInHost {
             inbox_next_steer: Mutex::new(false),
             step_proven_landings: std::sync::atomic::AtomicBool::new(false),
             refuse_deliveries: std::sync::atomic::AtomicBool::new(false),
+            pause_next_delivery: Mutex::default(),
             not_forwarded: Mutex::new(None),
             not_sent_error: Mutex::new(None),
             pause_next_message: Mutex::new(None),
@@ -591,6 +600,11 @@ impl host::Host for StandInHost {
         })
     }
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        let pause = self.pause_next_delivery.lock().unwrap().take();
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
         if self.refuse_deliveries.load(Ordering::SeqCst) {
             return Err(DeliverError::SessionGone);
         }
@@ -972,6 +986,11 @@ impl Fixture {
             .await
             .map(|text| serde_json::from_str(&text).unwrap())
     }
+    /// Wait for the accepted send's hand-over and observation task to release admission.
+    pub async fn handover_finished(&self, session_ref: &str) {
+        let _gate = self.runner.send_gate(session_ref).await;
+    }
+
     /// Let the host report what it stored, and the runner act on it.
     pub async fn observe(&self, session_ref: &str) {
         self.runner.catch_up(session_ref).await;

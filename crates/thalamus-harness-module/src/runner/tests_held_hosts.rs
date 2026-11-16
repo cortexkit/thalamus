@@ -22,6 +22,7 @@ async fn queued_behind_a_turn(f: &Fixture) -> Value {
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     f.call(&owner(), "session.send", send("queued prompt", "queued"))
         .await
@@ -184,6 +185,7 @@ async fn display_gap_fixture(kind: &str, restart: bool) -> Vec<Value> {
         .await
         .unwrap();
     let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     if kind == "idle" {
         f.host.answer(&f.host.only(), "finished");
@@ -279,6 +281,7 @@ async fn stopped_while_unknown() -> (Fixture, Value) {
         .await
         .unwrap();
     let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     *f.host.held_classification.lock().unwrap() = host::HeldClassification::Unknown;
     f.runner.expect_recovery();
@@ -445,6 +448,7 @@ async fn a_failed_unknown_stop_run_write_rolls_back_its_native_intent_too() {
         .await
         .unwrap();
     let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     let connection = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
     connection.execute_batch("CREATE TRIGGER refuse_stop_insert BEFORE INSERT ON harness_runner_run BEGIN SELECT RAISE(ABORT,'fixture rejects run write'); END; CREATE TRIGGER refuse_stop_update BEFORE UPDATE ON harness_runner_run BEGIN SELECT RAISE(ABORT,'fixture rejects run write'); END;").unwrap();
@@ -681,6 +685,7 @@ async fn a_delivery_in_flight_to_a_held_host_survives_the_restart_sweep_and_land
     // The host's turn ends, and it takes the queued prompt: it stores it and lands it.
     f.host.answer(&f.host.only(), "first answer");
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     assert!(matches!(
         receipt(&f, &sent["run_id"]).state,
@@ -712,11 +717,13 @@ async fn an_unknown_delivery_on_a_held_host_outlives_the_reconcile_deadline() {
         .call(&owner(), "session.send", send("hello", "unknown"))
         .await
         .unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
     assert_eq!(
         receipt(&f, &sent["run_id"]).state,
         ReceiptState::OutcomeUnknown
     );
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     f.clock.fetch_add(
         DELIVERY_RECONCILE_WAIT_MS + 1,
@@ -760,6 +767,7 @@ async fn a_quiet_held_hosts_run_stays_open_and_health_names_it() {
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     assert_eq!(status(&f, &sent["run_id"]).await["state"], "active");
     // The host is idle and wrote no answer.

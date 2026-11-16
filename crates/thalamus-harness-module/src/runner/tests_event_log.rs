@@ -13,6 +13,8 @@ async fn a_run_ends_in_the_event_log_before_the_queued_send_starts_the_next() {
         .call(&owner(), "session.send", send("hello", "a"))
         .await
         .unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    f.observe(&owner().session_ref().unwrap()).await;
     let queued = f
         .call(&owner(), "session.send", send("then", "b"))
         .await

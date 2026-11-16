@@ -8,6 +8,8 @@ async fn admit(f: &Fixture, binding: &Binding) {
     f.call(binding, "session.send", send("hello", "first"))
         .await
         .unwrap();
+    f.handover_finished(&binding.session_ref().unwrap()).await;
+    f.observe(&binding.session_ref().unwrap()).await;
 }
 async fn begin(f: &Fixture, binding: &Binding, bytes: &[u8], hash: &str) -> String {
     f.call(

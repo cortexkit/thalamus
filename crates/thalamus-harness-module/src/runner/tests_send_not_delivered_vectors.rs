@@ -124,6 +124,7 @@ async fn send_not_delivered_bodies_are_pinned() {
     f.host.refuse_deliveries.store(true, Ordering::SeqCst);
     let first_reply = dispatch(&f, "session.send", params.clone()).await;
     assert_eq!(body(&first_reply)["state"], "pending");
+    f.handover_finished(&owner().session_ref().unwrap()).await;
     f.observe(&owner().session_ref().unwrap()).await;
     f.host.refuse_deliveries.store(false, Ordering::SeqCst);
     let status = dispatch(

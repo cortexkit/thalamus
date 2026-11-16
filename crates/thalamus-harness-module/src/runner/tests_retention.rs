@@ -245,6 +245,8 @@ async fn expired_with_delete_pause() -> (
     )
     .await
     .unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    f.observe(&owner().session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "done");
     let reference = owner().session_ref().unwrap();
     f.observe(&reference).await;

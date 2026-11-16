@@ -26,6 +26,8 @@ async fn seed(f: &Fixture) -> SessionRecord {
     f.call(&owner(), "session.send", send("first", "first"))
         .await
         .unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    f.observe(&owner().session_ref().unwrap()).await;
     f.runner
         .session(&owner().session_ref().unwrap())
         .unwrap()

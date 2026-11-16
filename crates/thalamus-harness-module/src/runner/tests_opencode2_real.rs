@@ -22,6 +22,7 @@ mod not_delivered;
 mod number_fill;
 pub(super) mod plan_view_record;
 mod promote;
+mod send_answers_early;
 mod subscribe_replay_reach;
 mod tool_result_views;
 

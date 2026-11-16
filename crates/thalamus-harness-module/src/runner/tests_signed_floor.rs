@@ -71,6 +71,8 @@ async fn thought(f: &Fixture, plan: Option<Value>, send_id: &str, marker: &str) 
         params["plan"] = plan;
     }
     f.call(&owner(), "session.send", params).await.unwrap();
+    f.handover_finished(&key()).await;
+    f.observe(&key()).await;
     f.host.reply(
         &f.host.only(),
         json!([

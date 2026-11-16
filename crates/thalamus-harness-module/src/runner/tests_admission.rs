@@ -131,6 +131,8 @@ async fn every_run_cancel_logs_the_run_it_named_and_the_answer() {
         .await
         .unwrap();
     let running = reply["run_id"].as_str().unwrap().to_owned();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    f.observe(&owner().session_ref().unwrap()).await;
     f.call(
         &owner(),
         "run.cancel",
@@ -331,6 +333,8 @@ mod notice_keep {
         )
         .await
         .unwrap();
+        f.handover_finished(&owner().session_ref().unwrap()).await;
+        f.observe(&owner().session_ref().unwrap()).await;
         f.host.answer(&f.host.only(), "done");
         let [default, facts, history, row] = served(&f, "the person's words").await;
         assert!(default.get("keep").is_none() && default.get("notice").is_none());
@@ -358,6 +362,8 @@ mod notice_keep {
         )
         .await
         .unwrap();
+        f.handover_finished(&owner().session_ref().unwrap()).await;
+        f.observe(&owner().session_ref().unwrap()).await;
         f.host.answer(&f.host.only(), "done");
         for surface in served(&f, "ordinary").await {
             assert!(surface.get("keep").is_none(), "{surface}");
@@ -380,6 +386,8 @@ mod notice_keep {
         f.call(&owner(), "session.send", send("first", "first"))
             .await
             .unwrap();
+        f.handover_finished(&owner().session_ref().unwrap()).await;
+        f.observe(&owner().session_ref().unwrap()).await;
         f.host.answer(&f.host.only(), "done");
         let reference = owner().session_ref().unwrap();
         f.runner
@@ -484,6 +492,8 @@ mod notice_keep {
             f.call(&owner(), "session.send", marked(prompt, send_id, marks))
                 .await
                 .unwrap();
+            f.handover_finished(&owner().session_ref().unwrap()).await;
+            f.observe(&owner().session_ref().unwrap()).await;
             f.host.answer(&f.host.only(), "done");
         }
         // The plain notice's record as a build before `notice_maps` wrote it.

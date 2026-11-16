@@ -34,6 +34,8 @@ async fn started(f: &Fixture, plan: Value) -> Value {
         )
         .await
         .unwrap();
+    f.handover_finished(&key()).await;
+    f.observe(&key()).await;
     f.host.answer(&f.host.only(), "hello back");
     f.observe(&key()).await;
     reply
@@ -356,6 +358,8 @@ async fn a_plan_change_moves_the_tools_providers_and_their_calls() {
         )
         .await
         .unwrap();
+    f.handover_finished(&key()).await;
+    f.observe(&key()).await;
     f.host.answer_calling(&f.host.only(), "done", "call-1");
     f.observe(&key()).await;
     let calls = f

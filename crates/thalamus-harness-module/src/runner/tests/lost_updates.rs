@@ -311,6 +311,8 @@ async fn idle_on(f: &Fixture, plan: Value) -> String {
     let mut params = send("hello", "first");
     params["plan"] = plan;
     f.call(&owner(), "session.send", params).await.unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    f.observe(&owner().session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "answer");
     let reference = owner().session_ref().unwrap();
     f.observe(&reference).await;

@@ -100,6 +100,7 @@ async fn recovery_withdraws_an_unstored_prompt_the_host_still_holds() {
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     let sends: Vec<SendRecord> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
     let handed = sends[0].delivery_id.clone();
     let receipt = |f: &Fixture| {
@@ -286,6 +287,7 @@ async fn a_held_hosts_end_ends_its_taken_runs_with_its_reason() {
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     let run = |f: &Fixture| {
         let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
@@ -367,6 +369,7 @@ async fn a_harness_seal_ends_only_that_harness_runs() {
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     let run = |f: &Fixture| {
         let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
@@ -418,6 +421,7 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     let state = || {
         let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
@@ -471,6 +475,7 @@ async fn a_pending_pi_stop_does_not_keep_the_server_from_stopping_after_sealing(
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     let (started, server_started) = tokio::sync::oneshot::channel();
     let stopped = crate::wire::stop_for(
@@ -514,6 +519,7 @@ async fn a_seal_past_its_budget_still_stops_the_hosts_within_the_stop_bound() {
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
     f.observe(&key).await;
     let state = || {
         let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();

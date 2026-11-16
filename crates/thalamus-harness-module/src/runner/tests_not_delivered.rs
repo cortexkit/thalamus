@@ -65,6 +65,12 @@ async fn status(f: &Fixture, wire_send_id: &str) -> Value {
     call(f, "session.send_status", json!({"send_id": wire_send_id})).await
 }
 
+async fn send_and_wait_for_handover(f: &Fixture, params: Value) -> Value {
+    let reply = call(f, "session.send", params).await;
+    f.handover_finished(&key()).await;
+    reply
+}
+
 /// After every later pass, a module restart and a host restart, `wire_send_id`'s prompt
 /// `text` has reached the host `times` times, and the send still answers `answer`.
 async fn holds_through_restarts(
@@ -99,7 +105,7 @@ async fn holds_through_restarts(
 async fn a_hand_over_refused_before_any_receipt_is_handed_over_once_more_and_lands_once() {
     let mut f = fixture();
     f.host.refuse_deliveries.store(true, Ordering::SeqCst);
-    let reply = call(&f, "session.send", send("only once", "once")).await;
+    let reply = send_and_wait_for_handover(&f, send("only once", "once")).await;
     assert_eq!(reply["state"], "pending", "{reply}");
     let first = stored_send(&f, "once");
     assert!(first.redelivered, "the second hand-over is the send's one");
@@ -135,7 +141,7 @@ async fn a_hand_over_refused_before_any_receipt_is_handed_over_once_more_and_lan
 /// adapter records them. Answers the send as it stands after the second.
 async fn refused_twice(f: &Fixture, text: &str, wire_send_id: &str) -> SendRecord {
     f.host.refuse_deliveries.store(true, Ordering::SeqCst);
-    let original = call(f, "session.send", send(text, wire_send_id)).await;
+    let original = send_and_wait_for_handover(f, send(text, wire_send_id)).await;
     assert_eq!(original["state"], "pending", "{original}");
     f.observe(&key()).await;
     stored_send(f, wire_send_id)
@@ -155,7 +161,7 @@ async fn a_typed_not_forwarded_proof_retries_once_then_never_reaches_the_host() 
             cause: cause.into(),
             blocked_by: None,
         });
-        let reply = call(&f, "session.send", send("never forwarded", cause)).await;
+        let reply = send_and_wait_for_handover(&f, send("never forwarded", cause)).await;
         assert_eq!(reply["state"], "pending", "{cause}: {reply}");
         let retry = stored_send(&f, cause);
         assert!(retry.redelivered, "{cause}: no second hand-over");
@@ -184,7 +190,7 @@ async fn a_typed_not_forwarded_proof_can_land_once_on_the_second_hand_over() {
         cause: causes::HOST_UNREACHABLE.into(),
         blocked_by: None,
     });
-    call(&f, "session.send", send("lands once", "proof-once")).await;
+    send_and_wait_for_handover(&f, send("lands once", "proof-once")).await;
     assert!(stored_send(&f, "proof-once").redelivered);
     *f.host.not_forwarded.lock().unwrap() = None;
     f.observe(&key()).await;
@@ -203,7 +209,7 @@ async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() 
     let mut f = fixture();
     f.host.held.store(true, Ordering::SeqCst);
     *f.host.park_next_delivery.lock().unwrap() = true;
-    call(&f, "session.send", send("earlier input", "earlier-input")).await;
+    send_and_wait_for_handover(&f, send("earlier input", "earlier-input")).await;
     let earlier = stored_send(&f, "earlier-input");
     // The holder ends the earlier run without resolving its unknown delivery. The
     // next send can then reach the host's blocked-proof path instead of waiting in
@@ -225,7 +231,7 @@ async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() 
         cause: causes::BLOCKED.into(),
         blocked_by: Some(DeliveryId(earlier.delivery_id.clone())),
     });
-    call(&f, "session.send", send("blocked input", "blocked-input")).await;
+    send_and_wait_for_handover(&f, send("blocked input", "blocked-input")).await;
     f.observe(&key()).await;
     let blocked = stored_send(&f, "blocked-input");
     let receipt = receipt_of(&f, &blocked.delivery_id).expect("the blocked send reached the host");
@@ -283,7 +289,7 @@ async fn an_unknown_not_forwarded_cause_keeps_the_ordinary_unknown_receipt() {
         cause: "future-cause".into(),
         blocked_by: None,
     });
-    call(&f, "session.send", send("future proof", "future")).await;
+    send_and_wait_for_handover(&f, send("future proof", "future")).await;
     let answer = status(&f, "future").await;
     assert_eq!(answer["delivered"]["as"], "unknown", "{answer}");
     assert!(!stored_send(&f, "future").redelivered);
@@ -298,7 +304,7 @@ async fn a_blocked_not_forwarded_proof_without_an_exact_blocker_keeps_waiting() 
         cause: causes::BLOCKED.into(),
         blocked_by: None,
     });
-    call(&f, "session.send", send("unmapped blocker", "unmapped")).await;
+    send_and_wait_for_handover(&f, send("unmapped blocker", "unmapped")).await;
     f.observe(&key()).await;
     f.restart();
     f.runner.recover().await.unwrap();
@@ -317,13 +323,13 @@ async fn a_landing_alone_does_not_release_a_blocked_not_forwarded_proof() {
     let f = fixture();
     f.host.held.store(true, Ordering::SeqCst);
     *f.host.park_next_delivery.lock().unwrap() = true;
-    call(&f, "session.send", send("earlier", "earlier")).await;
+    send_and_wait_for_handover(&f, send("earlier", "earlier")).await;
     let earlier = stored_send(&f, "earlier");
     *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
         cause: causes::BLOCKED.into(),
         blocked_by: Some(DeliveryId(earlier.delivery_id.clone())),
     });
-    call(&f, "session.send", send("still blocked", "blocked")).await;
+    send_and_wait_for_handover(&f, send("still blocked", "blocked")).await;
     f.ledger
         .lock()
         .unwrap()
@@ -356,7 +362,7 @@ async fn a_permanent_not_sent_refusal_ends_error_with_its_own_code_and_receipt()
         blocked_by: None,
     });
     *f.host.not_sent_error.lock().unwrap() = Some("attachment_unreadable".into());
-    call(&f, "session.send", send("bad attachment", "permanent")).await;
+    send_and_wait_for_handover(&f, send("bad attachment", "permanent")).await;
     let send = stored_send(&f, "permanent");
     assert!(!send.redelivered);
     let result = call(&f, "run.result", json!({"run_id": send.run_id})).await;
@@ -551,11 +557,11 @@ async fn host_refused_steer_does_not_end_the_shared_active_run() {
 #[tokio::test]
 async fn a_permanent_refusal_committed_before_a_module_crash_keeps_its_error_code() {
     let mut f = fixture();
-    call(&f, "session.send", send("first", "first")).await;
+    send_and_wait_for_handover(&f, send("first", "first")).await;
     f.host.answer(&f.host.only(), "done");
     f.observe(&key()).await;
     assert!(f.runner.begin_intake(&key()));
-    call(&f, "session.send", send("unreadable", "crash-refusal")).await;
+    send_and_wait_for_handover(&f, send("unreadable", "crash-refusal")).await;
     let refused = stored_send(&f, "crash-refusal");
     let session = f.runner.session(&key()).unwrap().unwrap();
     let request = super::super::Runner::delivery_request(&session, &refused, "unreadable").unwrap();
@@ -693,7 +699,7 @@ async fn a_hand_over_refused_twice_reads_not_delivered_and_is_never_offered_agai
 #[tokio::test]
 async fn a_prompt_held_when_its_host_was_found_ended_lands_once_on_the_next_host() {
     let mut f = fixture();
-    call(&f, "session.send", send("first turn", "first")).await;
+    send_and_wait_for_handover(&f, send("first turn", "first")).await;
     f.observe(&key()).await;
     f.host.answer(&f.host.only(), "first answer");
     f.observe(&key()).await;
@@ -707,7 +713,7 @@ async fn a_prompt_held_when_its_host_was_found_ended_lands_once_on_the_next_host
         .get_mut(&native)
         .unwrap()
         .ended = true;
-    let reply = call(&f, "session.send", send("held prompt", "held")).await;
+    let reply = send_and_wait_for_handover(&f, send("held prompt", "held")).await;
     assert_ne!(reply["state"], "not_delivered", "{reply}");
     let held = stored_send(&f, "held");
     let earlier = held.delivery_id.replace(":again:start", ":start");
@@ -747,12 +753,12 @@ async fn a_prompt_held_when_its_host_was_found_ended_lands_once_on_the_next_host
 #[tokio::test]
 async fn a_send_queued_behind_a_failed_relaunch_keeps_its_prompt_and_run_and_lands_once() {
     let mut f = fixture();
-    call(&f, "session.send", send("first turn", "first")).await;
+    send_and_wait_for_handover(&f, send("first turn", "first")).await;
     f.observe(&key()).await;
     f.host.answer(&f.host.only(), "first answer");
     f.observe(&key()).await;
     assert!(f.runner.begin_intake(&key()));
-    call(&f, "session.send", send("queued prompt", "queued")).await;
+    send_and_wait_for_handover(&f, send("queued prompt", "queued")).await;
     let queued = stored_send(&f, "queued");
     assert!(receipt_of(&f, &queued.delivery_id).is_none());
 
@@ -773,7 +779,7 @@ async fn a_send_queued_behind_a_failed_relaunch_keeps_its_prompt_and_run_and_lan
 
     // The host can be launched again: the next send wakes the session, and the queued
     // prompt goes over, once.
-    call(&f, "session.send", send("next prompt", "next")).await;
+    send_and_wait_for_handover(&f, send("next prompt", "next")).await;
     f.observe(&key()).await;
     f.observe(&key()).await;
     assert_eq!(received(&f, "queued prompt"), 1);
@@ -787,7 +793,7 @@ async fn a_send_queued_behind_a_failed_relaunch_keeps_its_prompt_and_run_and_lan
 async fn a_written_but_unanswered_hand_over_stays_unknown() {
     let mut f = fixture();
     *f.host.park_next_delivery.lock().unwrap() = true;
-    call(&f, "session.send", send("in doubt", "doubt")).await;
+    send_and_wait_for_handover(&f, send("in doubt", "doubt")).await;
     f.observe(&key()).await;
     f.clock
         .fetch_add(DELIVERY_RECONCILE_WAIT_MS + 1, Ordering::SeqCst);
@@ -813,7 +819,7 @@ async fn a_written_but_unanswered_hand_over_stays_unknown() {
 async fn a_module_restart_after_a_hand_over_leaves_it_unknown() {
     let mut f = fixture();
     *f.host.hold_next_handoff.lock().unwrap() = true;
-    call(&f, "session.send", send("handed before", "handed")).await;
+    send_and_wait_for_handover(&f, send("handed before", "handed")).await;
     let handed = stored_send(&f, "handed");
     assert_eq!(
         receipt_of(&f, &handed.delivery_id).unwrap().state,
@@ -841,7 +847,7 @@ async fn a_module_restart_after_a_hand_over_leaves_it_unknown() {
 #[tokio::test]
 async fn retiring_a_delivery_happens_in_the_sends_own_write() {
     let f = fixture();
-    call(&f, "session.send", send("landed", "landed")).await;
+    send_and_wait_for_handover(&f, send("landed", "landed")).await;
     let landed = stored_send(&f, "landed");
     let request = receipt_of(&f, &landed.delivery_id).unwrap().request;
     let accept = |id: &str| {

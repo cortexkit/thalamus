@@ -19,6 +19,8 @@ async fn session_head_decodes_only_the_newest_runs() {
             .await
             .unwrap();
         let first = first["run_id"].as_str().unwrap().to_owned();
+        f.handover_finished(&key()).await;
+        f.observe(&key()).await;
         f.host.answer(&f.host.only(), "done");
         f.observe(&key()).await;
         // Finished runs stored without a message of their own: the session's run

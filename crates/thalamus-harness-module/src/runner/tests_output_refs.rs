@@ -9,6 +9,8 @@ async fn setup() -> (Fixture, SessionRecord) {
         .await
         .unwrap();
     let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
     let mut session = f.runner.session(&key).unwrap().unwrap();
     session.render_tags = true;
     f.runner

@@ -34,6 +34,8 @@ async fn history(seeds: usize) -> History {
             .await
             .unwrap();
         runs.push(reply["run_id"].as_str().unwrap().to_owned());
+        f.handover_finished(&key()).await;
+        f.observe(&key()).await;
         f.host.answer_calling(
             &f.host.only(),
             &format!("{id} answer"),

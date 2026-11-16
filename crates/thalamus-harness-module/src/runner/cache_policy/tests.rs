@@ -327,6 +327,7 @@ async fn a_refresh_reaches_the_next_run_and_never_the_one_in_progress() {
         .call(&owner(), "session.send", plan_send("first", first.clone()))
         .await
         .unwrap();
+    f.handover_finished(&reference).await;
     f.observe(&reference).await;
     assert_eq!(run(&f, &started["run_id"]).state, "active");
     assert_eq!(answered(&f, LISTED), first);

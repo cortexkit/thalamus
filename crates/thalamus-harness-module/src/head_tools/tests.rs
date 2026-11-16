@@ -1492,6 +1492,8 @@ mod plan_wait {
         )
         .await
         .unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
         f.host.answer(&f.host.only(), "done");
         f.observe(&reference).await;
         assert!(!f.host.session(|s| s.busy), "the first turn still runs");

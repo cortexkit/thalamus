@@ -11,6 +11,7 @@ use std::time::Instant;
 use thalamus_harness::process_identity::read_identity;
 
 mod host_unavailable;
+mod send_answers_early;
 mod turn_end;
 
 /// The stand-in model service, stopped on drop.

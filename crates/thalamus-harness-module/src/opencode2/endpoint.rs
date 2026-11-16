@@ -1584,6 +1584,7 @@ mod tests {
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
         f.call(&owner(), "session.send", send).await.unwrap();
+        f.handover_finished(&owner().session_ref().unwrap()).await;
         f.observe(&owner().session_ref().unwrap()).await;
         f
     }

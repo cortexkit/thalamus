@@ -18,6 +18,8 @@ async fn idle_session() -> (Fixture, String) {
     let mut params = send("hello", "first");
     params["plan"] = worker_plan();
     f.call(&owner(), "session.send", params).await.unwrap();
+    f.handover_finished(&owner().session_ref().unwrap()).await;
+    f.observe(&owner().session_ref().unwrap()).await;
     f.host.answer(&f.host.only(), "answer");
     let reference = owner().session_ref().unwrap();
     f.observe(&reference).await;
@@ -315,6 +317,7 @@ async fn a_first_request_asked_before_its_run_is_recorded_waits_for_its_plan_not
         .await
         .unwrap();
     let run_id = sent["run_id"].as_str().expect("the send's run").to_owned();
+    f.handover_finished(&reference).await;
     let prompt = f.host.session(|session| {
         session.rows.last().unwrap()["id"]
             .as_str()

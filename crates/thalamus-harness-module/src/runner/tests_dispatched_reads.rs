@@ -11,6 +11,8 @@ async fn running(f: &Fixture) -> String {
         .await
         .unwrap();
     let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
     assert!(f.host.session(|s| s.busy), "the prompt started a turn");
     reference
 }

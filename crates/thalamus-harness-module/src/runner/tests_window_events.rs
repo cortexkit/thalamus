@@ -31,6 +31,8 @@ async fn steer_cost(earlier: usize) -> store::records::Cost {
         .await
         .unwrap();
     let active_id = reply["run_id"].as_str().unwrap().to_owned();
+    f.handover_finished(&key()).await;
+    f.observe(&key()).await;
     let session = f.runner.session(&key()).unwrap().unwrap();
     let template: RunRecord = f
         .runner

@@ -707,9 +707,8 @@ impl Runner {
         let mut reply = match run {
             // A send that starts its own run has started once the host has it, even
             // before the landing is confirmed: `active` with its run, and `delivered`
-            // absent until the receipt confirms it (absent means not yet confirmed on
-            // this `confirm` runner). `pending` is only for a send still waiting in the
-            // ledger behind another run, which a retract can still withdraw.
+            // absent until the receipt confirms delivery. Before hand-over, a send can name the
+            // pending run committed with it without claiming that the host has it.
             Some(run)
                 if run.state == "pending" && run.send_id == send.send_id && self.handed(send) =>
             {
@@ -719,6 +718,7 @@ impl Runner {
             Some(run) if run.state == "pending" => {
                 SendReply::new(cortexkit_role_llm_runner::send::states::PENDING)
                     .with_submission_id(Self::submission_id(send))
+                    .with_run_id(&run.run_id)
             }
             Some(run) if run.terminal() => {
                 SendReply::new(cortexkit_role_llm_runner::send::states::FINISHED)
@@ -901,6 +901,14 @@ impl Runner {
         provider_notice: bool,
     ) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
+        if !provider_notice
+            && !super::recovery_reads::local_only()
+            && params.get("template").is_none_or(Value::is_null)
+        {
+            if let Some(reply) = self.replay_recorded_send(binding, &params).await? {
+                return Ok(reply);
+            }
+        }
         // A template's `part_tag` slots render the numbers the session's next request
         // shows. Working them out reads the host's transcript, so it happens before the
         // session's lock is taken, and only for a send that names a template.
@@ -912,7 +920,7 @@ impl Runner {
             None => Ok(None),
         };
         super::send_clock::mark("template");
-        let send_gate = self.send_gate(&session_ref).await;
+        let mut send_gate = Some(self.send_gate(&session_ref).await);
         // The send gate serializes intake even while host I/O releases the session lock.
         let mut _guard = Some(self.lock(&session_ref).await);
         super::send_clock::mark("gate");
@@ -1143,6 +1151,7 @@ impl Runner {
                     ordered,
                     None,
                     &mut _guard,
+                    &mut send_gate,
                 )
                 .await
             }
@@ -1172,6 +1181,7 @@ impl Runner {
                         fields,
                         ordered,
                         &mut _guard,
+                        &mut send_gate,
                     )
                     .await?;
                 if let (Some((host_session, reason)), Some(provider)) =
@@ -1186,10 +1196,93 @@ impl Runner {
                         reason,
                     );
                 }
-                self.await_steer_row(&session_ref, &send_id, &mut _guard, send_gate, reply)
-                    .await
+                match send_gate {
+                    Some(send_gate) => {
+                        self.await_steer_row(&session_ref, &send_id, &mut _guard, send_gate, reply)
+                            .await
+                    }
+                    None => Ok(reply),
+                }
             }
         }
+    }
+
+    /// An accepted prompt can be waiting in the hand-over task while that task owns
+    /// the send gate. Repeating its key reads the receipt, never queues another hand-over.
+    async fn replay_recorded_send(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Option<Value>, Refusal> {
+        let Some(object) = params.as_object() else {
+            return Ok(None);
+        };
+        let Some(wire_send_id) = object
+            .get("send_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        let session_ref = binding.session_ref()?;
+        let _guard = self.lock(&session_ref).await;
+        let record = self.session(&session_ref)?;
+        let Some(session) = record
+            .as_ref()
+            .filter(|session| !session.parked && !session.parked_recovery)
+        else {
+            return Ok(None);
+        };
+        let Some(existing) = self.existing_send(binding, Some(session), wire_send_id)? else {
+            return Ok(None);
+        };
+        let run: Option<RunRecord> = self
+            .store
+            .read(&session_ref, |tx| tx.run(&existing.run_id))?;
+        if existing.ordered.is_some()
+            || !run
+                .as_ref()
+                .is_some_and(|run| run.send_id == existing.send_id)
+        {
+            return Ok(None);
+        }
+        // Validate the same request fields and retraction status as a retry that
+        // takes the send gate before answering from stored records.
+        super::attachments::upload_ids(object)?;
+        let media_only =
+            super::groups_for_harness(binding.harness()).contains(&groups::MEDIA_ONLY_SEND);
+        let mut request = object.clone();
+        request.remove(super::cache_policy::FIELD);
+        delivery::request(&request, media_only)?;
+        message_marks(
+            binding,
+            super::groups_for_harness(binding.harness()),
+            object,
+        )?;
+        if let Some(value) = object.get("retention").filter(|value| !value.is_null()) {
+            value
+                .as_u64()
+                .ok_or_else(|| Refusal::invalid("retention"))?;
+            if !super::declares_group(binding.harness(), groups::RETENTION) {
+                return Err(Refusal::new(
+                    errors::INVALID_PARAMS,
+                    "this session's runner doesn't declare the retention group",
+                    Some(json!(
+                        cortexkit_role_llm_runner::errors::RetentionInvalidDetail::new()
+                    )),
+                ));
+            }
+        }
+        let fields = field_digests(object)?;
+        if let Some(field) = reused_field(&existing.fields, &fields) {
+            return Err(Refusal::new(
+                errors::SEND_ID_REUSE,
+                "send_id was used for a different send",
+                Some(json!({"field": field})),
+            ));
+        }
+        Self::check_retracted(&existing)?;
+        Ok(Some(self.recorded_reply(&session_ref, &existing.send_id)?))
     }
 
     /// An ordered steer chosen for a running turn (say, one waiting on a held tool
@@ -1281,6 +1374,7 @@ impl Runner {
         ordered: Option<delivery::OrderedSend>,
         head: Option<NativeSessionId>,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
+        send_gate: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
         Box::pin(self.admit(
             binding,
@@ -1294,6 +1388,7 @@ impl Runner {
             ordered,
             head,
             guard,
+            send_gate,
         ))
     }
 
@@ -1311,6 +1406,7 @@ impl Runner {
         ordered: Option<delivery::OrderedSend>,
         head: Option<NativeSessionId>,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, Refusal> {
         let selected_host = self.host_for_harness(binding.harness())?;
         let (mut model, mut variant) = parse_model(object.get("model"))?;
@@ -1851,6 +1947,7 @@ impl Runner {
                 &object,
             )?,
             guard,
+            send_gate,
         )
         .await
     }
@@ -1870,6 +1967,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
+        send_gate: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
         Box::pin(self.follow(
             binding,
@@ -1883,6 +1981,7 @@ impl Runner {
             fields,
             ordered,
             guard,
+            send_gate,
         ))
     }
 
@@ -1900,6 +1999,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, Refusal> {
         if let Some(reason) = &session.ended_reason {
             return Err(Refusal::new("session_ended", reason, None));
@@ -2046,6 +2146,7 @@ impl Runner {
                 &object,
             )?,
             guard,
+            send_gate,
         )
         .await
     }
@@ -2071,6 +2172,7 @@ impl Runner {
         uploads: Vec<String>,
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
+        send_gate: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
         Box::pin(self.accept(
             session_ref,
@@ -2090,6 +2192,7 @@ impl Runner {
             uploads,
             marks,
             guard,
+            send_gate,
         ))
     }
 
@@ -2116,6 +2219,7 @@ impl Runner {
         uploads: Vec<String>,
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, Refusal> {
         // `read` is the record a later send read before waiting on the host; the first
         // send of a session makes its record, so it has none.
@@ -2572,6 +2676,26 @@ impl Runner {
             _ => false,
         };
         super::send_clock::mark("routing");
+        if starts_now && !joins && active.is_none() && delivery != "interrupt" && !decision_refused
+        {
+            let reply = self.recorded_reply(session_ref, &send_id)?;
+            let runner = self.self_ref.clone();
+            let session_ref = session_ref.to_owned();
+            let send_gate = send_gate.take().expect("send holds its admission gate");
+            // Keep later admissions behind this hand-over, but let this caller read
+            // its durable pending receipt without waiting for the host to answer.
+            tokio::spawn(async move {
+                let _send_gate = send_gate;
+                let Some(runner) = runner.upgrade() else {
+                    return;
+                };
+                if let Err(error) = runner.hand_over_accepted(&session_ref, &send_id).await {
+                    tracing::warn!(target: "runner", session = %session_ref, send = %send_id,
+                        ?error, "accepted send hand-over task failed; observation will reconcile it");
+                }
+            });
+            return Ok(reply);
+        }
         // Most hosts take the prompt first and then stop the running turn; a host that
         // drops a prompt posted before its interrupt takes it after.
         let interrupt_first = interrupting && self.host_for(&session)?.interrupts_before_delivery();
@@ -2613,6 +2737,51 @@ impl Runner {
         let reply = self.reply_for(&session, &send, run.as_ref());
         super::send_clock::mark("observe");
         Ok(reply)
+    }
+
+    async fn hand_over_accepted(&self, session_ref: &str, send_id: &str) -> Result<(), Refusal> {
+        let mut guard = Some(self.lock(session_ref).await);
+        let (session, send, run) = self.store.read(session_ref, |tx| {
+            let send: Option<SendRecord> = tx.send(send_id)?;
+            let run = send
+                .as_ref()
+                .map(|send| tx.run::<RunRecord>(&send.run_id))
+                .transpose()?
+                .flatten();
+            Ok((tx.session::<SessionRecord>()?, send, run))
+        })?;
+        let (Some(session), Some(send), Some(run)) = (session, send, run) else {
+            return Ok(());
+        };
+        // A stop, retraction or another observation may have settled the send before
+        // this task acquired the lock. Never revive its prompt from an older copy.
+        if run.terminal()
+            || send.prompt.is_none()
+            || session.ended_reason.is_some()
+            || session.expired_at.is_some()
+            || session.lineage != send.lineage
+        {
+            return Ok(());
+        }
+        if let Some(request) = send
+            .prompt
+            .as_deref()
+            .and_then(|prompt| Self::delivery_request(&session, &send, prompt))
+        {
+            let _ = self
+                .session_io(
+                    session_ref,
+                    &mut guard,
+                    self.host_for(&session)?.deliver(&session.key, request),
+                )
+                .await?;
+            #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
+            if super::crash_hook::handoff_matches(send_id) {
+                super::crash_hook::wait_after_handoff(&run.run_id, send_id).await;
+            }
+        }
+        self.observe_locked(session_ref, &mut guard).await;
+        Ok(())
     }
 
     /// Stop the session's running turn on its host, for an interrupting send. A failed
@@ -2701,7 +2870,7 @@ impl Runner {
         // plan's providers and the host as well: a second start under the same `send_id`
         // then finds the first one's head and replays its reply, instead of launching a
         // second host session beside it.
-        let _gate = self.send_gate(&session_ref).await;
+        let mut send_gate = Some(self.send_gate(&session_ref).await);
         let mut guard = Some(self.lock(&session_ref).await);
         if binding.attested().is_none() || binding.stamp.is_none() {
             return Err(Refusal::not_owner(None));
@@ -2750,6 +2919,7 @@ impl Runner {
             None,
             Some(native),
             &mut guard,
+            &mut send_gate,
         )
         .await?;
         let reply = json!({"started": true, "applied_plan_digest": sent});

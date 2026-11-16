@@ -40,6 +40,8 @@ mod recovery;
 mod retention_tests;
 #[path = "tests_rollback_floor.rs"]
 mod rollback_floor;
+#[path = "tests_send_answers_early.rs"]
+mod send_answers_early;
 #[path = "tests_send_host_reads.rs"]
 mod send_host_reads;
 #[path = "tests_send_not_delivered_vectors.rs"]

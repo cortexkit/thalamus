@@ -15,6 +15,8 @@ async fn a_message_stored_while_a_send_reads_its_hosts_model_doesnt_refuse_the_s
         .await
         .unwrap();
     let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
     f.host.answer(&f.host.only(), "answered");
     f.observe(&reference).await;
 
