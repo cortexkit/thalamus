@@ -2388,7 +2388,9 @@ async fn promoted_send_joins_the_turn(delivery: Value) {
     .await
     .unwrap_or_else(|refusal| panic!("the queued send was refused: {refusal:?}"));
     assert_eq!(queued["state"], "pending", "{queued}");
-    assert!(queued["submission_id"].is_string(), "{queued}");
+    // Pi doesn't declare `retract`, so a pending reply names no submission (llm-runner §9);
+    // "Send now" names the send by its `send_id`.
+    assert!(queued.get("submission_id").is_none(), "{queued}");
     let pending = open_tests::call_as(
         &runner,
         &phone,
