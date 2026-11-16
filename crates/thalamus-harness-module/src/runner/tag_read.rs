@@ -219,8 +219,9 @@ impl Runner {
                 match named {
                     Some(named) => named,
                     // Or none has: the part is found by numbering the session's entries
-                    // as the runner numbers them now. A session whose entries can't be
-                    // mapped has no such part to name.
+                    // as the runner numbers them now, those before the window's cut
+                    // through the runner's index. A session whose entries can't be mapped
+                    // has no such part to name.
                     None => {
                         let lineage = session.lineage.clone();
                         let stretches = self
@@ -229,25 +230,23 @@ impl Runner {
                         if stretches.iter().any(|stretch| stretch.covers(request.tag)) {
                             return Err(numbers_unknown_tag());
                         }
-                        let (entries, _) = self
-                            .compaction_entries(&session_ref, &session)
+                        use super::compaction::PartNumbered;
+                        match self
+                            .compaction_part_numbered(&session_ref, &session, request.tag)
                             .await
-                            .map_err(|_| unknown_tag())?;
-                        let mut counted = None;
-                        for entry in &entries {
-                            let Some(part) = entry
-                                .parts
-                                .iter()
-                                .find(|part| part.tag == Some(request.tag))
-                            else {
-                                continue;
-                            };
-                            if before_call(&entry.mid)? {
-                                counted = Some((entry.mid.clone(), part.id.clone()));
+                            .map_err(|_| unknown_tag())?
+                        {
+                            PartNumbered::Found(mid, part) if before_call(&mid)? => (mid, part),
+                            PartNumbered::Found(..) | PartNumbered::Absent => {
+                                return Err(unknown_tag())
                             }
-                            break;
+                            PartNumbered::NumbersUnknown => return Err(numbers_unknown_tag()),
+                            PartNumbered::Filling => {
+                                return Err(Refusal::transient(
+                                    "the part numbers of this history are still being filled",
+                                ))
+                            }
                         }
-                        counted.ok_or_else(unknown_tag)?
                     }
                 }
             }

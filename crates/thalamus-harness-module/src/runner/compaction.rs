@@ -24,6 +24,20 @@ use crate::neutral::session::{Facts, MarkerWrite, StepPlan, SurfaceCounts};
 use crate::neutral::views::WindowBase;
 use crate::runner::store::harness_content::Row;
 
+/// What [`Runner::compaction_part_numbered`] found for a part number.
+pub(super) enum PartNumbered {
+    /// The message's id and the part's.
+    Found(String, String),
+    /// No entry holds the number.
+    Absent,
+    /// The number lies in a stretch of history whose part numbers can't be placed
+    /// ([`crate::runner::store::number_unknown`]).
+    NumbersUnknown,
+    /// The number lies before the window, in messages the fill of old part numbers
+    /// hasn't reached yet: asked again, it may be found.
+    Filling,
+}
+
 /// The text of a compaction marker the runner asks its host for. The model never reads
 /// it: requests render from the view, which leaves the marker out.
 const MARKER_TEXT: &str =
@@ -312,6 +326,63 @@ impl Runner {
             .unwrap_or(0);
         entries.truncate(before);
         Ok(entries)
+    }
+
+    /// The message and part holding part number `tag`, found as a provider's read by that
+    /// number finds them (`select: {by: "tags"}`): among the window's entries after the
+    /// applied view's cut, else through the runner's index before that cut, reading only
+    /// the message that holds it. A session is never read from its start for it.
+    pub(super) async fn compaction_part_numbered(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        tag: u64,
+    ) -> Result<PartNumbered, Refusal> {
+        let held = |entries: &[Entry]| {
+            entries.iter().find_map(|entry| {
+                entry
+                    .parts
+                    .iter()
+                    .find(|part| part.tag == Some(tag))
+                    .map(|part| PartNumbered::Found(entry.mid.clone(), part.id.clone()))
+            })
+        };
+        let (rows, entries, window) = self
+            .compaction_transcript_as(session_ref, session, Read::Render)
+            .await?;
+        if let Some(found) = held(&entries) {
+            return Ok(found);
+        }
+        let (Some(base), Some(compaction)) = (window, self.compaction()) else {
+            return Ok(PartNumbered::Absent);
+        };
+        let beside = before::Window {
+            entries: &entries,
+            rows: &rows,
+            base: &base,
+        };
+        let declared = compaction.sessions.numbers_unknown_declared(session_ref);
+        let params =
+            serde_json::json!({"select": {"by": "tags", "tags": [tag]}, "detail": "compact"});
+        match self
+            .read_before_window(session_ref, session, &params, &beside, declared)
+            .await
+        {
+            Ok(read) => Ok(held(&read.entries).unwrap_or(PartNumbered::Absent)),
+            Err(before::NotRead::NumbersUnknown { .. }) => Ok(PartNumbered::NumbersUnknown),
+            Err(before::NotRead::Filling) => Ok(PartNumbered::Filling),
+            Err(before::NotRead::Failed(why)) => {
+                tracing::warn!(target: "compaction", session = %session_ref, tag, reason = %why,
+                    "a part number before the window couldn't be looked up");
+                Ok(PartNumbered::Absent)
+            }
+            Err(before::NotRead::Invalid(refusal)) => {
+                tracing::warn!(target: "compaction", session = %session_ref, tag,
+                    reason = %refusal.message,
+                    "a part number before the window couldn't be looked up");
+                Ok(PartNumbered::Absent)
+            }
+        }
     }
 
     /// [`Self::compaction_entries`], read as `read` says.
