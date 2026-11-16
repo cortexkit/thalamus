@@ -295,6 +295,10 @@ impl Runner {
                 .store
                 .snapshot(session_ref, |tx| tx.delivery_awaiting_binding())
                 .map_err(unreadable!())?;
+        // A steer the host took in with a later run than its own belongs to that run, and so
+        // does the reply below it in this batch.
+        self.join_late_steers(session_ref, &session)
+            .map_err(unreadable!())?;
         let sends: Vec<super::SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends())

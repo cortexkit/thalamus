@@ -219,6 +219,14 @@ pub trait Host: Send + Sync {
     fn holds_handed(&self, _key: &str, _delivery: &str) -> bool {
         true
     }
+    /// Whether a steer this host was handed for a run that ended without it can still
+    /// reach the model with the host's next run. Pi can: a steer that reaches it as its
+    /// turn ends stays in its queue, and its next run takes it in right after that run's
+    /// own message. Such a steer then joins that run ([`super::Runner::join_late_steers`]),
+    /// so the reply that follows it is that run's.
+    fn runs_late_steers_with_its_next_run(&self) -> bool {
+        false
+    }
     /// Whether a send can start a new session on this host, without a process attaching
     /// first. The runner relies on this to choose where a compaction provider can create
     /// its child sessions, such as summarizers.

@@ -2136,6 +2136,12 @@ impl Host for PiHeadHost {
         true
     }
 
+    /// A steer Pi's turn ended without stays in Pi's queue, and its next run takes it in
+    /// ([`PiHeadHost::settle_unstored_steers`]).
+    fn runs_late_steers_with_its_next_run(&self) -> bool {
+        true
+    }
+
     /// A delivery is given to Pi on a task of its own after its receipt moved past
     /// acceptance; Pi holds it once it answered that command.
     fn holds_handed(&self, key: &str, delivery: &str) -> bool {

@@ -1190,6 +1190,8 @@ impl Runner {
         // known as that delivery's, or, once none is out, as a person's: give it its run
         // before the runs below are read.
         self.settle_deferred_turns(session_ref, &session)?;
+        // A steer the host took in with a later run than its own belongs to that run.
+        self.join_late_steers(session_ref, &session)?;
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.
@@ -3883,6 +3885,86 @@ impl Runner {
             return Err(runs_changed(session_ref));
         };
         *stored_runs = written;
+        Ok(())
+    }
+
+    /// Moves each steer that landed after its own run had ended into the run the host took
+    /// it in with, on a host that runs such a steer with its next run
+    /// ([`host::Host::runs_late_steers_with_its_next_run`]): its message and the reply that
+    /// follows it in the host's history are that run's, so that run ends on that reply.
+    /// That run is the one whose own message the host was given: such a host runs one run
+    /// at a time, and the runs waiting behind it have given the host nothing yet. With no
+    /// such run, or more than one, the steer stays where it is. Only a steer whose landing
+    /// the runner hasn't recorded yet moves, so it moves once.
+    pub(super) fn join_late_steers(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<(), Error> {
+        if !self.host_for(session)?.runs_late_steers_with_its_next_run() {
+            return Ok(());
+        }
+        let (sends, runs): (Vec<SendRecord>, Vec<RunRecord>) = self
+            .store
+            .read(session_ref, |tx| Ok((tx.live_sends()?, tx.live_runs()?)))?;
+        let live = |run_id: &str| {
+            runs.iter().any(|run| {
+                run.run_id == run_id && run.lineage == session.lineage && !run.terminal()
+            })
+        };
+        let mut late = Vec::new();
+        for send in sends.iter().filter(|send| {
+            send.delivery == "steer"
+                && send.lineage == session.lineage
+                && send.delivered.is_none()
+                && !live(&send.run_id)
+        }) {
+            let Some(receipt) = self
+                .receipts
+                .record(&DeliveryId(send.delivery_id.clone()))?
+            else {
+                continue;
+            };
+            if let (ReceiptState::Landed { .. }, Some(ids)) =
+                (&receipt.state, receipt.host_metadata)
+            {
+                late.push((send.clone(), ids.message_id.0));
+            }
+        }
+        if late.is_empty() {
+            return Ok(());
+        }
+        let taking: Vec<&str> = runs
+            .iter()
+            .filter(|run| live(&run.run_id))
+            .filter(|run| {
+                sends.iter().any(|send| {
+                    send.send_id == run.send_id && send.run_id == run.run_id && self.handed(send)
+                })
+            })
+            .map(|run| run.run_id.as_str())
+            .collect();
+        let [joined] = taking.as_slice() else {
+            return Ok(());
+        };
+        for (mut send, mid) in late {
+            let left = std::mem::replace(&mut send.run_id, (*joined).to_owned());
+            self.store.write(session_ref, |tx| {
+                tx.put_send(&send.send_id, &send)?;
+                tx.join_run(joined, &send.send_id)?;
+                tx.bind_mid_owner(&mid, joined, None)?;
+                if let Some(mut run) = tx.run_state::<RunRecord>(&left)? {
+                    if run.steers.contains(&send.send_id) {
+                        run.steers.retain(|id| *id != send.send_id);
+                        tx.put_run_state(&left, &run)?;
+                    }
+                }
+                Ok(())
+            })?;
+            tracing::info!(target: "runner", session = %session_ref, send_id = %send.send_id, from = %left, to = %joined,
+                "a steer whose run had ended went in with the host's next run, and joins it");
+        }
+        self.store.window_changed(session_ref);
         Ok(())
     }
 
