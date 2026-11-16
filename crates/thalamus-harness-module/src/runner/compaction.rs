@@ -2600,10 +2600,6 @@ fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
     )
 }
 
-/// The fill of each step among `rows`, a session's host rows on `harness`, whose usage
-/// isn't how full the window was ([`crate::neutral::session::fill`]): read by that
-/// host's mapping. Pi keeps no step whose usage sums more than one run, so each of its
-/// steps reads its usage.
 /// Whether `error`, a run's stored error, is a model provider's length refusal
 /// (`context_overflow`), and if so the request's size the provider stated in its message,
 /// `None` inside when it stated none (Claude Code keeps only `Prompt is too long`).
@@ -2618,6 +2614,10 @@ pub(super) fn length_refusal_of(error: Option<&Value>) -> Option<Option<u64>> {
         })
 }
 
+/// The fill of each step among `rows`, a session's host rows on `harness`, whose usage
+/// isn't how full the window was ([`crate::neutral::session::fill`]): read by that
+/// host's mapping. Pi keeps no step whose usage sums more than one run, so each of its
+/// steps reads its usage.
 fn step_fills(harness: &str, rows: &[Row]) -> StepFills {
     match harness {
         crate::opencode2::HARNESS => crate::neutral::opencode2::fills(rows),
