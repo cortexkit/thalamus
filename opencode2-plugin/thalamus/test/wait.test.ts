@@ -11,7 +11,7 @@ import { fake } from "./fakes.ts";
 
 const TOKEN = "c".repeat(64);
 // Short pauses, so a test's outage is measured in milliseconds.
-const fast = { retryMs: 5, sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 20))) };
+const fast = { retryMs: 5, attemptMinMs: 1, sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 20))) };
 
 // A stand-in holder in front of the module: `answer(path, body, attempt)` gives each
 // request's status and body, `attempt` counting requests to that path so far, or `null`
@@ -40,6 +40,26 @@ const recovering: [number, unknown] = [503, { error: "recovering" }];
 
 test("the outage's bound is five minutes", () => {
   assert.equal(OUTAGE_MS, 5 * 60_000);
+});
+
+// A caller with almost no budget left (a step's last busy retry) still gets an attempt
+// the module can answer. An attempt that timed out first was taken for an outage, and every
+// retry of it timed out the same way until the outage's bound.
+test("an attempt with a budget shorter than the module's answer still gets the answer", async (t) => {
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    request.resume();
+    request.on("end", () => setTimeout(() => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ accepted: false, reason: "session_busy" }));
+    }, 30));
+  });
+  server.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const call = createClient({ url, token: TOKEN }, fetch, { retryMs: 5, outageMs: 1_000 });
+  const answer = await call("/oc2/surface", { session_id: "ses_1", step: true }, 1);
+  assert.deepEqual(answer, { accepted: false, reason: "session_busy" });
 });
 
 // A route with effects answers a repeat of a request id with the answer it gave, so a

@@ -12,7 +12,7 @@ import { fileQueue } from "../outbox.ts";
 import type { QueuedReport } from "../outbox.ts";
 
 const TOKEN = "c".repeat(64);
-const fast = { retryMs: 5, sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 20))) };
+const fast = { retryMs: 5, attemptMinMs: 1, sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 20))) };
 
 function folder(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "oc2-outbox-"));

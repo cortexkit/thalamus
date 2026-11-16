@@ -77,9 +77,17 @@ export const OUTAGE_MS = 5 * 60_000;
 // so a module that is back is found within a couple of seconds.
 const RETRY_MS = 100;
 const RETRY_MAX_MS = 2_000;
+// The shortest time an attempt waits for the module's answer, whatever budget its caller
+// had left. The module answers in tens of milliseconds, up to a second under load. A
+// shorter attempt would time out while the module was still answering, and a timeout is
+// taken for an outage, whose retries would send the same too-short attempt again until
+// the outage's bound: on 16 Nov one step waited five minutes that way on a module that
+// answered every attempt in 30 ms.
+const ATTEMPT_MIN_MS = 2_000;
 // What a test passes in place of the outage's bound, its pauses and its clock.
 export type Waiting = {
   outageMs?: number; retryMs?: number; now?: () => number; sleep?: (ms: number) => Promise<unknown>;
+  attemptMinMs?: number;
   // Where the plugin keeps each session's report queue (outbox.ts). Given, every request
   // tells the module the plugin keeps one, and step refusals and render reports go through
   // the queue; without it they are sent as before.
@@ -240,7 +248,7 @@ export function linkFromEnv(env: NodeJS.ProcessEnv): Link {
 }
 
 export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
-  outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(),
+  outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(), attemptMinMs = ATTEMPT_MIN_MS,
   sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)), outboxDir,
 }: Waiting = {}): ModuleCall {
   // The outage in progress: when its first failure was seen. One for the link, whatever
@@ -316,7 +324,8 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
       try {
         // During an outage an attempt waits at most what is left of it; past its deadline
         // a request still makes one attempt, which is how the module's return is found.
-        return await attempt(path, text, left > 0 ? Math.min(ms, left) : ms);
+        // Either way it waits at least `attemptMinMs`.
+        return await attempt(path, text, Math.max(attemptMinMs, left > 0 ? Math.min(ms, left) : ms));
       } catch (error) {
         if (!isOutage(error)) throw error;
         failedAt ??= now();
@@ -767,7 +776,9 @@ export function createThalamus({
     const until = now() + (step ? STEP_MS : ROUTE_MS);
     let answer = await call("/oc2/surface", body, until - now());
     let failed = moduleFailure(answer);
-    while (failed !== null && BUSY.has(failed) && until - now() > BUSY_PAUSE_MS) {
+    // Asked again only while a whole attempt still fits after the pause; otherwise the
+    // busy answer is the step's.
+    while (failed !== null && BUSY.has(failed) && until - now() >= BUSY_PAUSE_MS + ATTEMPT_MIN_MS) {
       await new Promise((resolve) => setTimeout(resolve, BUSY_PAUSE_MS));
       answer = await call("/oc2/surface", body, until - now());
       failed = moduleFailure(answer);
