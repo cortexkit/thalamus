@@ -46,6 +46,8 @@ mod send_answers_early;
 mod send_host_reads;
 #[path = "tests_send_not_delivered_vectors.rs"]
 mod send_not_delivered_vectors;
+#[path = "tests_send_pre_user.rs"]
+mod send_pre_user;
 #[path = "tests_send_unknown_vectors.rs"]
 mod send_unknown_vectors;
 #[path = "tests_session_change.rs"]

@@ -13,6 +13,7 @@ mod abandoned_reply;
 mod account_wait;
 mod aft_notices;
 mod agent_streams;
+mod first_send_hooks;
 mod host_unavailable;
 mod length_refusal;
 mod long_session_cost;

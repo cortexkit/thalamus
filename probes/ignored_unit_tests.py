@@ -237,6 +237,8 @@ LOCAL_HOST_BINARY = {
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
+    # The creating send must pass its plan's hook before the real host asks the model.
+    "thalamus-harness-module runner::tests_opencode2_real::first_send_hooks::real_opencode2_first_send_runs_pre_user_before_the_provider_request",
     "thalamus-harness-module runner::tests_opencode2_real::send_answers_early::real_opencode2_first_send_answers_pending_then_runs_the_turn",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
     # session.plan_view on real OpenCode 2: the view against what the model was sent, a

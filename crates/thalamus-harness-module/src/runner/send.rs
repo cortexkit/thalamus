@@ -1141,9 +1141,9 @@ impl Runner {
                 record = None;
             }
         }
-        // A prompt to a running session passes the plan's `pre_user` hooks before the
-        // record holding it is written, and only once: a retried send was answered from
-        // that record above.
+        // An existing session's prompt passes its admitted hooks before the send is
+        // written. A creating send does the same in admission, once its plan is known.
+        // A retried send was answered from its record above.
         super::send_clock::mark("checks");
         let prompt = match &record {
             Some(session) if !session.step_items.is_empty() => {
@@ -1947,6 +1947,30 @@ impl Runner {
             self.publish_billing_change(None, &session)?;
             return Ok(json!({"started": true}));
         }
+        // The session need not be stored to open its scoped provider routes. Use the
+        // admitted record so the first prompt has the same hook identity as later ones,
+        // and undo the launch if a hook refuses before anything is written.
+        let prompt = if session.step_items.is_empty() {
+            prompt
+        } else {
+            let transformed = self
+                .session_io_host(
+                    session_ref,
+                    guard,
+                    self.pre_user_prompt(&session, prompt, Some(delivery.as_str())),
+                )
+                .await
+                .map_err(Refusal::from)
+                .and_then(|prompt| prompt);
+            match transformed {
+                Ok(prompt) => prompt,
+                Err(refusal) => {
+                    self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
+                        .await;
+                    return Err(refusal);
+                }
+            }
+        };
         self.accept_boxed(
             session_ref,
             session,
