@@ -493,15 +493,30 @@ pub trait GatewaySessions: Send + Sync {
 
     /// The session's compaction step for one main-thread request, rendered at `at_ms` by
     /// this machine's clock, asked once every message of the request is known: the render
-    /// plan and its applied view's render epoch, `None` when the session's plan names no
-    /// compaction provider, or the code the runner refused the step with, which it has
-    /// already recorded against the run.
+    /// plan, its applied view's render epoch and version (`None` before the provider's
+    /// first view), `None` when the session's plan names no compaction provider, or the
+    /// code the runner refused the step with, which it has already recorded against the
+    /// run.
     async fn compaction_step(
         &self,
         _session_ref: &str,
         _at_ms: u64,
-    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32)>, String> {
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         Ok(None)
+    }
+
+    /// The gateway couldn't render the edits view `view_version` makes to part `part` of
+    /// entry `mid`. Answers whether the runner now serves that view differently (without
+    /// that part's edits, or with no view), so the request is worth rendering again from
+    /// the step's new plan.
+    async fn render_failed(
+        &self,
+        _session_ref: &str,
+        _view_version: u64,
+        _mid: &str,
+        _part: &str,
+    ) -> bool {
+        false
     }
 
     /// The gateway refused a compaction step of the session itself, for the reason `why`:

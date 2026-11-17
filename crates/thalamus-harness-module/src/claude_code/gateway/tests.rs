@@ -274,13 +274,13 @@ impl GatewaySessions for Sessions {
         &self,
         _session_ref: &str,
         _at_ms: u64,
-    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32)>, String> {
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         self.step
             .lock()
             .unwrap()
             .clone()
             .transpose()
-            .map(|plan| plan.map(|plan| (plan, 1)))
+            .map(|plan| plan.map(|plan| (plan, 1, None)))
     }
 
     async fn compaction_refused(&self, _session_ref: &str, code: &str, why: &str) {
@@ -2049,7 +2049,7 @@ pub(crate) async fn measured_compaction_step(
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
-    let (plan, render_epoch) = sessions
+    let (plan, render_epoch, _) = sessions
         .compaction_step(session, at_ms)
         .await
         .map_err(|code| format!("the runner refused the step: {code}"))?

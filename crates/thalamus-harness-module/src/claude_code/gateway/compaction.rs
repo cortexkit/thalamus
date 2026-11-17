@@ -331,6 +331,9 @@ struct Ready {
     known: Vec<KnownMessage>,
     plan: crate::neutral::plan::HostPlan,
     render_epoch: u32,
+    /// The version of the view the plan applies, `None` before the provider's first: what
+    /// a failed render of it is reported under ([`rendered`]).
+    view_version: Option<u64>,
     spent: ViewSpent,
     /// The first of the request's newest messages the session file didn't hold when the
     /// gateway first asked; `None` when it held them all ([`counted`]).
@@ -396,7 +399,7 @@ async fn restored(
         .map(Message::parse)
         .collect::<Result<Vec<_>, _>>()?;
     spent.prepare = lap(&mut mark);
-    let (plan, render_epoch) = match sessions.compaction_step(session, now_ms()).await {
+    let (plan, render_epoch, view_version) = match sessions.compaction_step(session, now_ms()).await {
         Ok(Some(plan)) => plan,
         Ok(None) if !marked => return Ok(None),
         Ok(None) => {
@@ -420,6 +423,7 @@ async fn restored(
         known,
         plan,
         render_epoch,
+        view_version,
         spent,
         newest_unknown,
     }))
@@ -428,46 +432,94 @@ async fn restored(
 async fn rendered(
     sessions: &dyn GatewaySessions,
     session: &str,
-    ready: Ready,
+    mut ready: Ready,
     rendering: &Rendering,
 ) -> Result<Option<Compacted>, Refused> {
-    let render = || -> Result<Compacted, String> {
-        let mut mark = Instant::now();
-        let mut out = anthropic::render_anthropic(
-            &ready.messages,
-            &ready.known,
-            &ready.plan,
-            ready.render_epoch,
-        )?;
-        let (missing, unplaced) =
-            anthropic::place_notes(&mut out, &rendering.notes, &rendering.sends)?;
-        // Claude Code's own marker, with whatever lifetime it asks for, else the default.
-        let marker = ready
-            .messages
-            .iter()
-            .flat_map(Message::cache_markers)
-            .next_back()
-            .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
-        anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), &marker)?;
-        let messages: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
-        if let Some(from) = ready.newest_unknown {
-            compare_counted(session, &ready, from, rendering, &marker, &messages);
+    // A view edit this host can't render is reported to the runner by its message and
+    // part. When the runner then serves the view differently, the request is rendered
+    // again under the plan it answers now. That happens at most twice: the runner first
+    // serves the view without that part's edits, and after a second failure serves no
+    // view at all, and it never goes back. Any other failure, or one the runner changed
+    // nothing for, refuses the step.
+    let mut round = 0;
+    loop {
+        let failed = match render_once(session, &ready, rendering) {
+            Ok(compacted) => return Ok(Some(compacted)),
+            Err(failed) => failed,
+        };
+        let moved = match (&failed.edit, ready.view_version) {
+            (Some(edit), Some(version)) if round < 2 => {
+                sessions
+                    .render_failed(session, version, &edit.mid, &edit.part)
+                    .await
+            }
+            _ => false,
+        };
+        round += 1;
+        if !moved {
+            return Err(refuse(sessions, session, failed.why).await);
         }
-        let body = spliced(&ready.body, &ready.span, &messages)?;
-        Ok(Compacted {
-            body,
-            missing,
-            unplaced,
-            spent: ViewSpent {
-                render: lap(&mut mark),
-                ..ready.spent
-            },
-        })
-    };
-    match render() {
-        Ok(compacted) => Ok(Some(compacted)),
-        Err(why) => Err(refuse(sessions, session, why).await),
+        match sessions.compaction_step(session, now_ms()).await {
+            Ok(Some((plan, render_epoch, view_version))) => {
+                ready.plan = plan;
+                ready.render_epoch = render_epoch;
+                ready.view_version = view_version;
+            }
+            Ok(None) => {
+                return Err(refuse(
+                    sessions,
+                    session,
+                    "the session's plan named no compaction provider once its view was dropped"
+                        .to_owned(),
+                )
+                .await)
+            }
+            Err(code) => {
+                return Err(Refused {
+                    code,
+                    why: "the session's compaction refused the step".to_owned(),
+                })
+            }
+        }
     }
+}
+
+/// The request rendered once from `ready`'s plan.
+fn render_once(
+    session: &str,
+    ready: &Ready,
+    rendering: &Rendering,
+) -> Result<Compacted, anthropic::RenderFailed> {
+    let mut mark = Instant::now();
+    let mut out = anthropic::render_anthropic(
+        &ready.messages,
+        &ready.known,
+        &ready.plan,
+        ready.render_epoch,
+    )?;
+    let (missing, unplaced) = anthropic::place_notes(&mut out, &rendering.notes, &rendering.sends)?;
+    // Claude Code's own marker, with whatever lifetime it asks for, else the default.
+    let marker = ready
+        .messages
+        .iter()
+        .flat_map(Message::cache_markers)
+        .next_back()
+        .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
+    anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), &marker)?;
+    let messages: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
+    if let Some(from) = ready.newest_unknown {
+        compare_counted(session, ready, from, rendering, &marker, &messages);
+    }
+    let body = spliced(&ready.body, &ready.span, &messages)?;
+    Ok(Compacted {
+        body,
+        missing,
+        unplaced,
+        spent: ViewSpent {
+            render: lap(&mut mark),
+            ..ready.spent
+        },
+    })
 }
 
 /// The request rendered again with its newest messages, those the session file didn't

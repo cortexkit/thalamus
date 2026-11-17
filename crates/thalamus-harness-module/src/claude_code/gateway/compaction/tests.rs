@@ -25,6 +25,13 @@ struct Host {
     marker: Mutex<Option<(WrittenMarker, Vec<Vec<u8>>)>>,
     /// The step's answer; `None` answers no compaction provider.
     step: Mutex<Option<Result<HostPlan, String>>>,
+    /// The render epoch the step answers its plan under; 1 when unset.
+    epoch: Mutex<Option<u32>>,
+    /// Every render failure the gateway reported: the view version, entry and part.
+    failed: Mutex<Vec<(u64, String, String)>>,
+    /// The plan the step answers once a render failure is reported, as the runner's
+    /// fallback serves it; none leaves the view as it is.
+    after_failure: Mutex<Option<HostPlan>>,
     /// Every step the gateway refused itself: its code and why.
     refused: Mutex<Vec<(String, String)>>,
     /// How many times the history was asked.
@@ -94,13 +101,34 @@ impl GatewaySessions for Host {
         &self,
         _session_ref: &str,
         _at_ms: u64,
-    ) -> Result<Option<(HostPlan, u32)>, String> {
+    ) -> Result<Option<(HostPlan, u32, Option<u64>)>, String> {
+        let epoch = self.epoch.lock().unwrap().unwrap_or(1);
         self.step
             .lock()
             .unwrap()
             .clone()
             .transpose()
-            .map(|plan| plan.map(|plan| (plan, 1)))
+            .map(|plan| plan.map(|plan| (plan, epoch, Some(1))))
+    }
+
+    async fn render_failed(
+        &self,
+        _session_ref: &str,
+        view_version: u64,
+        mid: &str,
+        part: &str,
+    ) -> bool {
+        self.failed
+            .lock()
+            .unwrap()
+            .push((view_version, mid.to_owned(), part.to_owned()));
+        match self.after_failure.lock().unwrap().take() {
+            Some(plan) => {
+                *self.step.lock().unwrap() = Some(Ok(plan));
+                true
+            }
+            None => false,
+        }
     }
 
     async fn compaction_refused(&self, _session_ref: &str, code: &str, why: &str) {
@@ -1002,6 +1030,70 @@ async fn a_view_edit_to_a_newest_message_is_not_counted() {
         counted[0]["outcome"], "not counted: the view edits a newest message",
         "{counted:?}"
     );
+}
+
+/// A view edit the gateway can't render is reported to the runner by its entry and part,
+/// and the request is rendered again under the plan the runner answers then (the view
+/// without that part's edits). A runner that serves the view as before leaves the step
+/// refused, as it always was.
+#[tokio::test]
+async fn an_edit_the_gateway_cant_render_is_reported_and_the_request_rendered_again() {
+    use session::*;
+    let answer: Value = serde_json::from_str(A1).unwrap();
+    let call = answer["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["type"] == "tool_use")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut messages: Vec<String> = session::ALL[..3]
+        .iter()
+        .map(|raw| (*raw).to_owned())
+        .collect();
+    messages.push(marked_last(session::ALL[3]));
+    let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
+    let body = request("317", &messages);
+    for retry in [true, false] {
+        let host = plain_host(4);
+        let plain = host.step.lock().unwrap().clone().unwrap().unwrap();
+        // The call's result keeps an attachment it doesn't hold, which no host can render.
+        let mut broken = plain.clone();
+        for item in &mut broken.items {
+            let cortexkit_compaction_view::render::PlanItem::Entry { mid, parts, .. } = item else {
+                continue;
+            };
+            if mid != "msg_2" {
+                continue;
+            }
+            for part in parts.iter_mut().filter(|part| part.id == call) {
+                part.replace =
+                    vec![
+                        serde_json::from_value(json!({"field": "attachments", "value": ["5"]}))
+                            .unwrap(),
+                    ];
+            }
+        }
+        *host.step.lock().unwrap() = Some(Ok(broken));
+        *host.epoch.lock().unwrap() = Some(crate::neutral::views::RENDER_EPOCH_RESULT_EDITS);
+        *host.after_failure.lock().unwrap() = retry.then(|| plain.clone());
+        let outcome = sent(&host, &body).await;
+        assert_eq!(
+            *host.failed.lock().unwrap(),
+            vec![(1, "msg_2".to_owned(), call.clone())]
+        );
+        if retry {
+            assert!(
+                outcome.unwrap().is_some(),
+                "the request wasn't rendered again"
+            );
+            assert!(host.refused.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(outcome.unwrap_err().code, COMPACTION_UNAVAILABLE);
+        }
+    }
 }
 
 /// The runner's refusal reaches Claude Code with the runner's code, which the runner has

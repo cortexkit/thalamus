@@ -1448,7 +1448,7 @@ impl ClaudeCodeHost {
         &self,
         session_ref: &str,
         at_ms: u64,
-    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32)>, String> {
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         let runner = self.runner().ok_or("the runner isn't attached")?;
         let surface = runner
             .surface_in_effect(session_ref)
@@ -1473,13 +1473,42 @@ impl ClaudeCodeHost {
             )
             .await
         {
-            Ok(step) => Ok(step.map(|step| (step.plan, step.render_epoch))),
+            Ok(step) => Ok(step.map(|step| (step.plan, step.render_epoch, step.view_version))),
             Err(refusal) => {
                 tracing::warn!(target: "claude_code", session = %session_ref, code = %refusal.code,
                     message = %refusal.message, "a model step was refused");
                 Err(refusal.code)
             }
         }
+    }
+
+    /// The gateway couldn't render the edits view `view_version` makes to part `part` of
+    /// entry `mid` ([`Runner::render_failed`]): answers whether the runner now serves the
+    /// view differently. A runner that can't take the report serves it as before.
+    pub(crate) async fn render_failed(
+        &self,
+        session_ref: &str,
+        view_version: u64,
+        mid: &str,
+        part: &str,
+    ) -> bool {
+        let Some(runner) = self.runner() else {
+            return false;
+        };
+        let at = crate::neutral::views::FailedAt {
+            mid: Some(mid.to_owned()),
+            part: Some(part.to_owned()),
+            field: None,
+        };
+        runner
+            .render_failed(session_ref, view_version, at)
+            .await
+            .unwrap_or_else(|refusal| {
+                tracing::warn!(target: "claude_code", session = %session_ref, view_version,
+                    code = %refusal.code, message = %refusal.message,
+                    "a view edit the gateway couldn't render couldn't be reported");
+                false
+            })
     }
 
     /// A model request of `session_ref` was refused for its compaction (`code`, `why`):
@@ -3727,8 +3756,18 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         &self,
         session_ref: &str,
         at_ms: u64,
-    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32)>, String> {
+    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         ClaudeCodeHost::compaction_step(self, session_ref, at_ms).await
+    }
+
+    async fn render_failed(
+        &self,
+        session_ref: &str,
+        view_version: u64,
+        mid: &str,
+        part: &str,
+    ) -> bool {
+        ClaudeCodeHost::render_failed(self, session_ref, view_version, mid, part).await
     }
 
     async fn compaction_refused(&self, session_ref: &str, code: &str, why: &str) {

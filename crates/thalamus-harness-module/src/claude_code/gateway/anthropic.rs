@@ -573,11 +573,50 @@ enum Mode<'p> {
     ResultsOnly,
 }
 
-/// What becomes of a block.
+/// What becomes of a block. `Apply` carries the position of the message whose part it
+/// is: a result's part belongs to its call, in the answer before it.
 enum Fate<'p> {
     Keep,
     Drop,
-    Apply(&'p PlanPart),
+    Apply(&'p PlanPart, usize),
+}
+
+/// Why a plan couldn't be rendered over a request. `edit` names the part, by its entry and
+/// part id, whose view edits (its `replace` list) failed to apply, when they did: the
+/// runner can then serve that view without that part's edits, and the request is rendered
+/// again. A failure that isn't one part's edits names none.
+#[derive(Debug)]
+pub(super) struct RenderFailed {
+    pub why: String,
+    pub edit: Option<EditAt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EditAt {
+    pub mid: String,
+    pub part: String,
+}
+
+impl From<String> for RenderFailed {
+    fn from(why: String) -> Self {
+        Self { why, edit: None }
+    }
+}
+
+impl From<RenderFailed> for String {
+    fn from(failed: RenderFailed) -> Self {
+        failed.why
+    }
+}
+
+/// `why`, from rendering `part` of entry `mid`, laid on the part's edits when it has any:
+/// with none, the failure is the request's own, not the view's.
+fn located(why: String, mid: &str, part: &PlanPart) -> RenderFailed {
+    let edit = (!part.replace.is_empty()).then(|| EditAt {
+        mid: mid.to_owned(),
+        part: part.id.clone(),
+    });
+    RenderFailed { why, edit }
 }
 
 /// Render `plan` over `messages`, the request's messages with Claude Code's marker taken
@@ -588,17 +627,16 @@ pub(super) fn render_anthropic(
     known: &[KnownMessage],
     plan: &HostPlan,
     epoch: u32,
-) -> Result<Vec<Out>, String> {
+) -> Result<Vec<Out>, RenderFailed> {
     if messages.len() != known.len() {
-        return Err("the request's messages and their entries don't pair".to_owned());
+        return Err("the request's messages and their entries don't pair"
+            .to_owned()
+            .into());
     }
     let mut by_mid: HashMap<&str, usize> = HashMap::new();
     for (at, message) in known.iter().enumerate() {
         if by_mid.insert(message.mid.as_str(), at).is_some() {
-            return Err(format!(
-                "two of the request's messages are entry {}",
-                message.mid
-            ));
+            return Err(format!("two of the request's messages are entry {}", message.mid).into());
         }
         if message.parts.len() != messages[at].blocks.len() {
             return Err(format!(
@@ -606,7 +644,8 @@ pub(super) fn render_anthropic(
                 message.mid,
                 message.parts.len(),
                 messages[at].blocks.len()
-            ));
+            )
+            .into());
         }
     }
     enum Slot {
@@ -633,7 +672,7 @@ pub(super) fn render_anthropic(
                     .unwrap_or_default();
                 let parts = parts.iter().map(|part| (part.id.as_str(), part)).collect();
                 if modes.insert(at, Mode::Kept { parts, dropped }).is_some() {
-                    return Err(format!("the plan keeps entry {mid} twice"));
+                    return Err(format!("the plan keeps entry {mid} twice").into());
                 }
                 slots.push(Slot::Message(at));
             }
@@ -684,7 +723,8 @@ pub(super) fn render_anthropic(
                 "the plan leaves two answers next to each other ({} and {})",
                 pair[0].mid.as_deref().unwrap_or("an inserted message"),
                 pair[1].mid.as_deref().unwrap_or("an inserted message"),
-            ));
+            )
+            .into());
         }
     }
     Ok(out)
@@ -716,7 +756,7 @@ fn rendered_message(
     modes: &HashMap<usize, Mode<'_>>,
     at: usize,
     epoch: u32,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, RenderFailed> {
     let message = &messages[at];
     let clean = message.role == "assistant";
     let mut prefixed = HashSet::new();
@@ -727,7 +767,10 @@ fn rendered_message(
             match result_fate(messages, known, modes, at, &block)? {
                 Fate::Keep => blocks.push(block),
                 Fate::Drop => {}
-                Fate::Apply(part) => blocks.push(rendered_result(block, part, epoch)?),
+                Fate::Apply(part, owner) => blocks.push(
+                    rendered_result(block, part, epoch)
+                        .map_err(|why| located(why, &known[owner].mid, part))?,
+                ),
             }
             continue;
         }
@@ -739,7 +782,10 @@ fn rendered_message(
                 Some(id) if dropped.contains(id.as_str()) => {}
                 Some(id) => match parts.get(id.as_str()) {
                     None => blocks.push(block),
-                    Some(part) => blocks.push(rendered_part(block, part, clean, &mut prefixed)?),
+                    Some(part) => blocks.push(
+                        rendered_part(block, part, clean, &mut prefixed)
+                            .map_err(|why| located(why, &known[at].mid, part))?,
+                    ),
                 },
             },
         }
@@ -747,7 +793,7 @@ fn rendered_message(
     if blocks.is_empty() && !message.blocks.is_empty() {
         return Ok(None);
     }
-    message.with_blocks(&blocks).map(Some)
+    Ok(message.with_blocks(&blocks).map(Some)?)
 }
 
 /// What becomes of `result`, a `tool_result` block of the message at `at`: it follows its
@@ -789,7 +835,7 @@ fn result_fate<'p>(
             Some(id) if dropped.contains(id.as_str()) => Fate::Drop,
             Some(id) => parts
                 .get(id.as_str())
-                .map_or(Fate::Keep, |part| Fate::Apply(part)),
+                .map_or(Fate::Keep, |part| Fate::Apply(part, owner)),
         },
     })
 }

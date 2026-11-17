@@ -27,15 +27,17 @@ fn walked(raw: &[&str]) -> Vec<Message> {
 
 /// The rendered messages, each as its bytes.
 fn rendered(raw: &[&str], known: &[KnownMessage], plan: &HostPlan) -> Result<Vec<String>, String> {
-    render_anthropic(&walked(raw), known, plan, 1).map(|out| {
-        out.into_iter()
-            .map(|message| {
-                let text = String::from_utf8(message.bytes).unwrap();
-                serde_json::from_str::<Value>(&text).expect("each message is JSON");
-                text
-            })
-            .collect()
-    })
+    render_anthropic(&walked(raw), known, plan, 1)
+        .map_err(String::from)
+        .map(|out| {
+            out.into_iter()
+                .map(|message| {
+                    let text = String::from_utf8(message.bytes).unwrap();
+                    serde_json::from_str::<Value>(&text).expect("each message is JSON");
+                    text
+                })
+                .collect()
+        })
 }
 
 /// The plan's inserted head and the entries it keeps go out in plan order; an entry it
