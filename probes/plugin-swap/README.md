@@ -1,0 +1,102 @@
+# In-place plugin swap probe (Linux only)
+
+An observational rehearsal, **not a deployment mechanism or a hot-swap safety gate**.
+It starts one real OpenCode 2.2.3 server and one real Pi 1.5.0 RPC process in private
+state trees. All model and harness-module replies come from a loopback stand-in;
+no installed login, live store or paid model is used. Production source is never
+edited. OpenCode's plugin is copied from this checkout and instrumented only in
+those copies. Pi uses a small probe extension rather than the Thalamus extension.
+
+Run on the Linux build server with network access for staging, from the repository
+root. When launching through the Agent Foundational Toolkit (AFT) `bash` tool, supply
+`runon: "linux,4c,net"` in that tool call:
+
+```sh
+bash probes/opencode-linux/fetch.sh /tmp/oc2
+npm ci --prefix pi-extension/thalamus --cache "$TMPDIR/npm-cache"
+python3 probes/plugin-swap/probe.py \
+  --opencode /tmp/oc2/opencode \
+  --pi "$PWD/pi-extension/thalamus/node_modules/.bin/pi" \
+  --output "$PWD/probe-results/rehearsal"
+```
+
+The output directory must not exist. Either host argument may be omitted to run
+only the other host. Binary versions must match exactly. The OpenCode fetcher
+checks its pinned archive and binary SHA-256; Pi is installed from the repository
+lockfile. Python 3, Node (Pi requires >=22.19), Linux `renameat2` and the usual npm
+installation prerequisites are needed. Directory swaps use
+`renameat2(RENAME_EXCHANGE)`, not two renames with a missing-path gap. All child
+processes are terminated and reaped at the end, including on a probe exception.
+Do not run against another server or process, or reuse a live host state tree.
+
+## Fresh-start failure control
+
+```sh
+python3 probes/plugin-swap/probe.py --opencode /tmp/oc2/opencode \
+  --opencode-startup-bad --output "$PWD/probe-results/startup-bad"
+```
+
+This starts with a throwing plugin and the shipping module's 15 built-in tool
+removals. It captures the failed `/api/plugin` state that the module's startup
+readiness check refuses, then **deliberately bypasses that module check** to send
+a direct HTTP prompt with production-style delivery metadata. It does not run
+the Rust module or its readiness function. The ordinary swap run leaves native
+tool plugins enabled, so its native-tool count is not shipping-config parity.
+
+## Cases
+
+- OpenCode: baseline; config A-to-B during a multi-tool turn; restore A; edit A's
+  entry file; throwing entry-file update at the same path and recovery; atomic
+  directory exchange; edit the replacement directory; new config path that throws
+  at evaluation; recovery; sign-in stand-in path replacement and throwing path.
+  The sign-in stand-in registers an integration key method and a context hook; it
+  does not sign into an external provider.
+- Pi: idle and mid-turn entry-file edits; idle and mid-turn atomic directory
+  exchanges; a new extension path in settings; and redirecting the explicit path
+  through a symlink. Each reload is invoked over RPC with
+  `{"type":"prompt","message":"/probe-reload"}`. The command calls
+  `await ctx.reload()` and records when the old command frame resumes. The default
+  entrypoint suffix is `.ts`, matching our host. To separately examine native ESM
+  caching, add `--pi-extension-suffix .mjs` and use a fresh output directory.
+
+Each turn requests three `probe_tick` tools and a final `SWAP_DONE` answer. In a
+mid-turn case the model's second request is held before its response, so one tool
+has completed and the turn is demonstrably active when files change. OpenCode
+gets a one-second observation window before the model is released (this is not
+an assertion about debounce latency). Pi reload completes while that response
+is held. The hold has a 20-second safety bound; `hold_deadline` in the log means
+the intended synchronization failed and the observation must not be trusted.
+
+The stand-in OpenCode module supplies a simple numbered append-only render plan
+and enables `asks.act`. A joined request reuses the preceding rendered request's
+system text, tools and message prefix, appending only the new messages. Render
+reports distinguish that reuse from a new generation's full render. It does not implement the complete
+runner, compaction service, billing, outage recovery or provider authentication.
+
+## Evidence and interpretation
+
+- `summary.json`: markers, driver operations, complete model request bodies,
+  bridge requests and render reports for each selected host.
+- `<host>/plugin.jsonl`: generation evaluation/setup/hooks/cleanup with timestamps
+  and the actual runtime PID. OpenCode's cleanup marker is a probe-added setup
+  return callback, observing the host's scope lifecycle.
+- `<host>/driver.jsonl`: raw timestamped requests and mutation boundaries.
+- `<host>/host.log` and `stdout.jsonl`: host stderr and stdout/RPC output.
+- `opencode/session-messages.json`: native messages, including terminal outcomes.
+- `pi/journal.jsonl`: final journal. Before/after byte length and SHA-256 are
+  recorded around each reload, while a mid-turn model response is still held.
+
+When running remotely through AFT's `bash` tool, list the evidence filenames in
+that call's `return_paths` array; the remote job does not copy its runtime
+directories back automatically. Keep
+reports and evidence under `.cortexkit/internal-docs/investigations/`, uncommitted,
+and never commit generated `probe-results/` trees (they include runtime state).
+The investigation report is
+`.cortexkit/internal-docs/investigations/plugin-swap-in-place.md`.
+
+`PROBE_COMPLETED` means the script observed all cases and cleaned up. It does
+**not** mean the hosts successfully hot-swapped, that a turn succeeded, or that a
+failed plugin was retained. Read version markers, terminal outcomes, request
+bodies and host warnings together. An absent reload after a directory exchange
+is not evidence that failed-load retention works. A syntax/protocol error or a
+deadline exits nonzero and still writes the available summary.
