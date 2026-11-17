@@ -475,7 +475,7 @@ async fn snapshot(rig: &Rig, binding: &super::super::Binding) -> (Value, Value, 
 }
 
 /// The conformance kit's `message_marks` cases (`message_marks_served`,
-/// `message_marks_both_refused`, `message_marks_speaks_for_owner_only`) and
+/// `message_marks_speaks_for_owner_only`), relayed and kept notices, and
 /// `client_message_id` cases (`client_message_id_on_display_rows_never_in_read`,
 /// `client_message_id_resend_with_another_id_refused`) on Claude Code. A notice, words
 /// spoken for an agent, and an unmarked send each land as their own user message; a
@@ -483,9 +483,9 @@ async fn snapshot(rig: &Rig, binding: &super::super::Binding) -> (Value, Value, 
 /// exactly the send's marks, leaving the body, its digests and the history version as they
 /// were. Only the display row of the message the send with a `client_message_id` created
 /// shows that id, and no default read mentions it; a re-send with another id or none is
-/// `send_id_reuse` naming it, and an id outside the grammar is refused naming it. Both marks
-/// at once, and words spoken for an agent by a sender that doesn't own the scope, are
-/// refused naming the mark before anything is written.
+/// `send_id_reuse` naming it, and an id outside the grammar is refused naming it. Words
+/// spoken for an agent by a sender that doesn't own the scope are refused naming the
+/// mark before anything is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_landed_as() {
@@ -515,6 +515,18 @@ async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_l
             json!({}),
             "marked plain",
         ),
+        (
+            json!({"prompt": "[[script:plain]] relayed notice", "send_id": "marks-relay",
+                "notice": true, "speaks_for": {"agent_id": "agent-a", "name": "Ada"}}),
+            json!({"notice": true, "speaks_for": {"agent_id": "agent-a", "name": "Ada"}}),
+            "relayed notice",
+        ),
+        (
+            json!({"prompt": "[[script:plain]] kept notice", "send_id": "marks-keep",
+                "notice": true, "keep": true}),
+            json!({"notice": true, "keep": true}),
+            "kept notice",
+        ),
     ];
     for (send, marks, text) in sends {
         let send_id = send["send_id"].clone();
@@ -541,7 +553,7 @@ async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_l
                         .any(|said| said.contains(text))
             })
             .unwrap_or_else(|| panic!("{text}: no user entry: {page}"));
-        for key in ["speaks_for", "notice", "client_message_id"] {
+        for key in ["speaks_for", "notice", "keep", "client_message_id"] {
             assert!(
                 message.get(key).is_none(),
                 "{text}: default read: {message}"
@@ -560,7 +572,7 @@ async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_l
         let landed = rig
             .call(&binding, "session.send_status", json!({"send_id": send_id}))
             .await;
-        for key in ["speaks_for", "notice"] {
+        for key in ["speaks_for", "notice", "keep"] {
             assert_eq!(
                 fact.get(key),
                 marks.get(key),
@@ -580,7 +592,7 @@ async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_l
             let entry = &entries(&page)[0];
             assert_eq!(entry["mid"], message["mid"], "{text}");
             let surface = if display { &entry["row"] } else { entry };
-            for key in ["speaks_for", "notice"] {
+            for key in ["speaks_for", "notice", "keep"] {
                 assert_eq!(
                     surface.get(key),
                     marks.get(key),
@@ -642,14 +654,14 @@ async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_l
     names(
         &refused(
             &rig,
-            &binding,
+            &as_module(&binding, "occipital"),
             "session.send",
             json!({"prompt": "carried words", "send_id": "marks-both", "model": model(),
-                "speaks_for": {"agent_id": "agent-a"}, "notice": true}),
+                "speaks_for": {"agent_id": "agent-a"}, "notice": true, "delivery": ["idle_start"]}),
         )
         .await,
         "invalid_params",
-        "notice",
+        "speaks_for",
     );
     names(
         &refused(

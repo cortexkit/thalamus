@@ -65,6 +65,28 @@ hosted Pi head, while the module's `carry_containment` setting is on (the settin
 keeps hosts running through a restart; see the [module surface](module-surface.md)). A
 Claude Code session never declares it.
 
+### Claude Code citations and marks
+
+Claude Code declares the five groups a citation reader needs: `tag_read`,
+`message_senders`, `message_marks`, `client_message_id` and `read_display_facts`,
+as well as `notice_with_speaks_for` and `notice_keep`. `session.read {tag, call_key}`
+is an owner-only selector on the session's plain route, not a page request. Its
+`call_key` is `<provider message id>/<tool_use id>` for a call this runner dispatched.
+The answer is `{entry, part}`: an ordinary read entry with display facts always on,
+and the zero-based stored top-level part index the tag named. The runner reads the
+message bytes from Claude Code's session file and joins the send receipt for its
+sender, client message id and marks; none of those facts changes the stored body.
+
+Resolution uses the numbers and shown-number set the gateway already recorded for
+the citing call's request under its compaction view, never today's view. An unknown,
+foreign or removed call is `unknown_call`; a number never assigned or not shown to
+that call is `unknown_tag` (with `detail.cause: "numbers_unknown"` when its historical
+number cannot be placed). Other callers are refused `scope_owner_mismatch` before
+lookup. Without a compaction provider the gateway forwards unnumbered messages as
+before; declaring `tag_read` does not add numbering to that path. Reader samples
+from real Claude Code 2.1.318 are in
+[`claude-code-attest-v1`](../crates/thalamus-harness-module/test-vectors/claude-code-attest-v1/).
+
 ## Sessions
 
 - **Folder and scope.** A new session takes its folder from the route's scope stamp
@@ -258,8 +280,11 @@ prompt.
   with the send's mark and served wherever the mark is: reads, raw history, display rows,
   riding `notices` facts and `notice_delivered` events. It is part of the send's retry
   identity: a resend whose name is added, removed or changed is refused `send_id_reuse`
-  naming `speaks_for`. Claude Code doesn't declare the group, so there both marks
-  together are refused naming `notice`, and a name naming `speaks_for.name`.
+  naming `speaks_for`. Claude Code declares this group too: its send record supplies
+  the same marks on the message read back from its session file. All three hosts also
+  declare `notice_keep`: an owner's `notice: true, keep: true` send keeps its own
+  transcript entry and serves both marks on opted-in reads, raw history and display
+  rows. A kept notice cannot ride a tool result.
 - **Provider notices.** A tool provider sends background-command notices as ordinary
   `session.send` calls with the `notice` mark, under its own sender grant. A session's
   tool routes open on demand for tool calls or late-results reads, not for notices.

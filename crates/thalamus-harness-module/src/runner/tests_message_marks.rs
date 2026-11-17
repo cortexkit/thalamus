@@ -316,19 +316,18 @@ async fn an_owners_notice_maps_with_an_origin_and_an_older_record_keeps_its_dige
     assert_ne!(bundle.digest, mapped(inbox, &before).digest);
 }
 
-/// llm-runner `notice_with_speaks_for` (§9.7.3a): OpenCode 2 and Pi declare it, and on
+/// llm-runner `notice_with_speaks_for` (§9.7.3a): all three hosts declare it, and on
 /// them a scope owner's send may carry both marks at once and name the agent, with the
 /// name checked as the contract's grammar says (1 to 64 printable ASCII bytes). Without
-/// the group, as on Claude Code, both marks together are refused naming `notice`, and a
+/// the group, both marks together are refused naming `notice`, and a
 /// name naming `speaks_for.name`, as before.
 #[test]
 fn both_marks_and_an_agents_name_need_notice_with_speaks_for() {
-    for groups in [GROUPS_PI, GROUPS_OPENCODE2] {
+    for groups in [GROUPS_PI, GROUPS_OPENCODE2, GROUPS_CLAUDE_CODE] {
         assert!(groups.contains(&groups::NOTICE_WITH_SPEAKS_FOR));
     }
-    assert!(!GROUPS_CLAUDE_CODE.contains(&groups::NOTICE_WITH_SPEAKS_FOR));
     let both = json!({"notice": true, "speaks_for": {"agent_id": "agent-a", "name": "Ada"}});
-    for groups in [GROUPS_PI, GROUPS_OPENCODE2] {
+    for groups in [GROUPS_PI, GROUPS_OPENCODE2, GROUPS_CLAUDE_CODE] {
         let marks =
             super::send::message_marks(&owner(), groups, both.as_object().unwrap()).unwrap();
         assert_eq!(serde_json::to_value(marks).unwrap(), both);
@@ -357,7 +356,7 @@ fn both_marks_and_an_agents_name_need_notice_with_speaks_for() {
         .copied()
         .filter(|group| *group != groups::NOTICE_WITH_SPEAKS_FOR)
         .collect();
-    for groups in [&without[..], GROUPS_CLAUDE_CODE] {
+    for groups in [&without[..]] {
         for (marks, field) in [
             (
                 json!({"notice": true, "speaks_for": {"agent_id": "agent-a"}}),

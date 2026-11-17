@@ -54,6 +54,7 @@ CORPUS_REPLAYS: set[str] = set()
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    "thalamus-harness-module runner::tests_claude_code_real::attest::real_claude_code_attest_resolves_view_tags_and_keeps_send_marks",
     # A real server killed during streamed output leaves a partial reply for live intake.
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_prompt",
     # Exact first-request HTTP 400 length refusals, then normal replies, with a compaction provider.

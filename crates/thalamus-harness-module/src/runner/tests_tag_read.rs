@@ -462,7 +462,7 @@ async fn the_selector_is_strict_and_needs_the_group() {
         assert_eq!(refused.detail.unwrap()["field"], field, "{params}");
     }
     let mut undeclared = owner();
-    undeclared.identity.harness = crate::claude_code::HARNESS.into();
+    undeclared.identity.harness = "undeclared-harness".into();
     let refused =
         s.f.runner
             .tag_read(&undeclared, &json!({"tag": 7, "call_key": "k"}))
@@ -471,11 +471,11 @@ async fn the_selector_is_strict_and_needs_the_group() {
     assert_eq!(refused.detail.unwrap()["field"], "tag");
 }
 
-/// Both hosts that number parts declare the group, with the groups it requires, and the
+/// All hosts that number parts declare the group, with the groups it requires, and the
 /// contract's own description check accepts them.
 #[test]
-fn opencode2_and_pi_declare_tag_read_and_notice_keep() {
-    for describe in [describe_opencode2(), describe_pi()] {
+fn all_three_hosts_declare_tag_read_and_notice_keep() {
+    for describe in [describe_opencode2(), describe_pi(), describe_claude_code()] {
         cortexkit_role_llm_runner::describe::check_describe(&describe).unwrap();
         let capabilities: Vec<String> =
             serde_json::from_value(describe["capabilities"].clone()).unwrap();
@@ -487,7 +487,6 @@ fn opencode2_and_pi_declare_tag_read_and_notice_keep() {
             assert!(capabilities.iter().any(|c| c == group), "lacks {group}");
         }
     }
-    assert!(!GROUPS_CLAUDE_CODE.contains(&groups::TAG_READ));
 }
 
 /// A number no request recorded that lies in a stretch of the session's history whose

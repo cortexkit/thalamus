@@ -8,6 +8,7 @@ use super::*;
 use crate::claude_code::journal::Journal;
 use thalamus_harness::contract::SessionId;
 
+mod attest;
 mod forks;
 mod host_parts;
 mod kit;
@@ -574,6 +575,9 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::SENDER_SUCCESSION,
         groups::CLIENT_MESSAGE_ID,
         groups::MESSAGE_MARKS,
+        groups::NOTICE_WITH_SPEAKS_FOR,
+        groups::NOTICE_KEEP,
+        groups::TAG_READ,
         groups::TURN_DIRECTIVES,
         groups::RICH_UI_STAMP,
         groups::INTERRUPT,

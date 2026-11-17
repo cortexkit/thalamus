@@ -825,6 +825,12 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::SENDER_SUCCESSION,
     groups::CLIENT_MESSAGE_ID,
     groups::MESSAGE_MARKS,
+    groups::NOTICE_WITH_SPEAKS_FOR,
+    groups::NOTICE_KEEP,
+    // The gateway already records the numbers each rendered request showed. A citation
+    // uses the citing call's provider-message/tool-use key to read that request's number,
+    // not a later view's numbering (`runner::tag_read`).
+    groups::TAG_READ,
     groups::TURN_DIRECTIVES,
     groups::RICH_UI_STAMP,
     groups::INTERRUPT,

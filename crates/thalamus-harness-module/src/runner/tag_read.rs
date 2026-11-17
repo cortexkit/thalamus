@@ -62,7 +62,8 @@ fn numbers_unknown_tag() -> Refusal {
 }
 
 /// The id of the message holding a call this module keyed `key` in `session`: OpenCode
-/// 2 keys a call `<message id>/<call id>`, and Pi `<Pi session id>/<entry id>/<call id>`
+/// 2 and Claude Code key a call `<message id>/<call id>`, and Pi
+/// `<Pi session id>/<entry id>/<call id>`
 /// (`call_identity`). `None` for a key of any other shape, which this module never
 /// gave one of the session's calls.
 fn call_message<'a>(session: &SessionRecord, key: &'a str) -> Option<(&'a str, &'a str)> {
@@ -77,9 +78,9 @@ fn call_message<'a>(session: &SessionRecord, key: &'a str) -> Option<(&'a str, &
 }
 
 /// The zero-based position of part `part` in the entry's stored parts, as a read's
-/// part digests list them (`stored`). A Pi tool call is numbered under its call id but
-/// stored under its content block's position, so a part not found by its id is looked
-/// up as the content block carrying that id.
+/// part digests list them (`stored`). Pi and Claude Code tool calls are numbered under
+/// their call ids but stored under their content blocks' positions, so a part not found
+/// by its id is looked up as the content block carrying that id.
 fn part_index(stored: &[String], part: &str, message: &Value) -> Option<u32> {
     let position = |key: &str| stored.iter().position(|stored| stored == key);
     let found = position(part).or_else(|| {
@@ -192,6 +193,21 @@ impl Runner {
             .map_err(|error| Refusal::transient(&error))?;
         let (mid, part) = match recorded {
             Some(named) => named,
+            // Claude Code forwards unnumbered requests until a compaction provider is
+            // attached. Its numbered requests record every assignment before forwarding,
+            // so numbering the file later would invent a citation the call never saw.
+            None if session.harness == crate::claude_code::HARNESS => {
+                let stretches = self
+                    .store
+                    .snapshot(&session_ref, |tx| tx.numbers_unknown(&session.lineage))?;
+                return Err(
+                    if stretches.iter().any(|stretch| stretch.covers(request.tag)) {
+                        numbers_unknown_tag()
+                    } else {
+                        unknown_tag()
+                    },
+                );
+            }
             // The call's request showed the number, and no request had recorded it by
             // then. Only a request that asks the module records the numbers it shows, and
             // a request that goes out without asking gives what it appends the next
