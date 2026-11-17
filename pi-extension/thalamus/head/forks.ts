@@ -20,6 +20,23 @@ import type { HeadConnection } from "./connect.ts";
 import type { AgentMessage, ExtensionAPI, ExtensionContext, PiModel } from "../host.ts";
 import type { ForkTake, TurnNote } from "../wire.ts";
 
+type ForkEffort = NonNullable<ForkTake["effort"]>;
+const EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+
+// The effort a fork's question asks the auth plugin for: the module's hint when it is
+// below the effort of the head's request the fork answers from, otherwise none. Pi's
+// `minimal` and `off` have no effort to lower from, so they keep the head's.
+export function lowered(hint: ForkEffort | undefined, head: string | undefined): ForkEffort | undefined {
+  const from = EFFORTS.indexOf(head as (typeof EFFORTS)[number]);
+  return hint !== undefined && from > EFFORTS.indexOf(hint) ? hint : undefined;
+}
+
+// The effort the auth plugin says the reply's request carried (`cortexkitFork.effortApplied`).
+export function appliedEffort(message: unknown): ForkEffort | undefined {
+  const applied = (message as { cortexkitFork?: { effortApplied?: unknown } } | null)?.cortexkitFork?.effortApplied;
+  return applied === "low" || applied === "medium" || applied === "high" ? applied : undefined;
+}
+
 // How many of each session's requests are kept. A fork asks soon after it is prepared,
 // so a base older than this many requests is refused.
 export const KEPT_REQUESTS = 8;
@@ -135,7 +152,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     if (!link) return;
     const take = await link.forkTake({ fork_id: forkId, attempt });
     if ("refused" in take) return;
-    const answer = (body: { message: unknown } | ReturnType<typeof refused>) =>
+    const answer = (body: { message: unknown; effort_applied?: ForkEffort } | ReturnType<typeof refused>) =>
       link.forkAnswer({ fork_id: forkId, attempt, ...body });
     const base = kept.sentBy(head, take.based_at_ms);
     const model = base?.model;
@@ -154,11 +171,15 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       const messages = [...sent, ...(after.answer ? [after.answer] : []), ...branch, question];
       const llm = await (await convertToLlm())(messages as AgentMessage[]);
       const settings = pi.getSettings();
+      const effort = lowered(take.effort, base.thinking);
       // `cortexkitFork` is ours, not Pi's: Pi passes unknown options through to the
-      // provider, where the auth plugin reads it.
+      // provider, where the auth plugin reads it. A lowered effort is asked of the auth
+      // plugin, which places it inline before the question and keeps the head's effort
+      // at the top level, only on models where that keeps the head's cached prefix; it
+      // says on the reply whether it did (`effortApplied`).
       const options: Record<string, unknown> = {
         sessionId: take.session,
-        cortexkitFork: { headSessionId: head },
+        cortexkitFork: { headSessionId: head, ...(effort ? { effort } : {}) },
         ...(base.thinking && base.thinking !== "off" ? { reasoning: base.thinking } : {}),
         ...(settings?.thinkingBudgets ? { thinkingBudgets: settings.thinkingBudgets } : {}),
         ...(settings?.transport ? { transport: settings.transport } : {}),
@@ -167,7 +188,8 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       };
       const message = await ctx.modelRegistry.streamSimple(base.model, { messages: llm } as never, options as never).result();
       branches.set(forkId, [...branch, question, message as AgentMessage]);
-      await answer({ message });
+      const applied = effort ? appliedEffort(message) : undefined;
+      await answer({ message, ...(applied ? { effort_applied: applied } : {}) });
     } catch (error) {
       // A request that couldn't be made is answered as a failed one, so the module stops
       // waiting at once rather than at its limit.

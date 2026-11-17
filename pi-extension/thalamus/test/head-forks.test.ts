@@ -2,7 +2,7 @@
 // fork's question answered from the one as of its preparation.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { answerAfter, createKeptRequests, declarations, registerForks } from "../head/forks.ts";
+import { answerAfter, createKeptRequests, declarations, lowered, registerForks } from "../head/forks.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import type { AgentMessage } from "../host.ts";
 import type { ForkAnswerBody, ForkTake } from "../wire.ts";
@@ -44,7 +44,7 @@ test("the head's finished answer joins the base only when it is stored by prepar
 
 // A head with one kept request, a module that hands out one question, and a model that
 // answers it; what each was given.
-async function forked({ take, keptAt = 100, systemText }: { take?: Partial<ForkTake>; keptAt?: number; systemText?: string } = {}) {
+async function forked({ take, keptAt = 100, systemText, reply }: { take?: Partial<ForkTake>; keptAt?: number; systemText?: string; reply?: Record<string, unknown> } = {}) {
   const pi = fakePi();
   const commands = pi.commands;
   Object.assign(pi, { getThinkingLevel: () => "high", getSettings: () => ({}) });
@@ -77,7 +77,7 @@ async function forked({ take, keptAt = 100, systemText }: { take?: Partial<ForkT
       streamSimple(model: unknown, context: { messages: AgentMessage[] }, options: Record<string, unknown>) {
         calls.push({ model, context, options });
         route = forks.route("pi-fork-1");
-        return { result: async () => ({ role: "assistant", content: [{ type: "text", text: "answer" }], stopReason: "stop" }) };
+        return { result: async () => ({ role: "assistant", content: [{ type: "text", text: "answer" }], stopReason: "stop", ...reply }) };
       },
     },
   };
@@ -104,6 +104,30 @@ test("a fork asks the model once with the kept request and the question, naming 
     "while the question is asked, the routing accessor relays the fork on the head's connection with the base's notes");
   assert.equal(answers.length, 1);
   assert.deepEqual((answers[0] as { message: { content: unknown } }).message.content, [{ type: "text", text: "answer" }]);
+  assert.ok(!("effort_applied" in answers[0]!), "no effort asked, none reported");
+});
+
+test("a lowered fork effort is asked of the auth plugin, and reported only as the auth plugin says", async () => {
+  // The head's request ran at high (`getThinkingLevel`), so low lowers it.
+  const applied = await forked({ take: { effort: "low" }, reply: { cortexkitFork: { effortApplied: "low" } } });
+  assert.deepEqual(applied.calls[0]!.options.cortexkitFork, { headSessionId: "ses", effort: "low" });
+  assert.equal(applied.calls[0]!.options.reasoning, "high", "the request's own effort stays the head's");
+  assert.equal((applied.answers[0] as { effort_applied?: string }).effort_applied, "low");
+  const ignored = await forked({ take: { effort: "low" } });
+  assert.ok(!("effort_applied" in ignored.answers[0]!), "an auth plugin that didn't lower it: nothing reported");
+  const same = await forked({ take: { effort: "high" }, reply: { cortexkitFork: { effortApplied: "high" } } });
+  assert.deepEqual(same.calls[0]!.options.cortexkitFork, { headSessionId: "ses" }, "not below the head's: not asked");
+  assert.ok(!("effort_applied" in same.answers[0]!));
+});
+
+test("a fork's effort lowers only from an effort the head's request had", () => {
+  assert.equal(lowered("low", "high"), "low");
+  assert.equal(lowered("high", "xhigh"), "high");
+  assert.equal(lowered("medium", "medium"), undefined);
+  assert.equal(lowered("low", "minimal"), undefined);
+  assert.equal(lowered("low", "off"), undefined);
+  assert.equal(lowered("low", undefined), undefined);
+  assert.equal(lowered(undefined, "high"), undefined);
 });
 
 test("a fork whose base was sent after its preparation is refused, and no model request is made", async () => {

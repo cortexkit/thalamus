@@ -148,14 +148,14 @@ impl ForkLane {
     /// Send a fork's question on `base` and read its reply. `Err` says why nothing was
     /// sent: the request couldn't be built, or no token could be read for its account.
     pub(crate) async fn ask(&self, base: &ForkBase, ask: ForkAsk<'_>) -> Result<ForkSent, String> {
-        tracing::debug!(target: "claude_code", effort_hint = ?ask.effort,
-            "the fork byte builder does not yet apply effort hints");
+        let effort = ask.effort.and_then(|hint| lowered(&base.request, hint));
         let body = fork_body(
             &base.request.body,
             base.answer.as_deref(),
             ask.branch,
             ask.question,
             ask.max_tokens,
+            effort,
         )?;
         let account = match ask.account {
             Some(choice) => credential::routed_account(&self.vault, choice)
@@ -172,7 +172,7 @@ impl ForkLane {
             forward::upstream_headers(&base.request.headers, &lease.token, &lease.upstream)
                 .map_err(|refusal| refusal.message)?;
         let mut sent = ForkSent {
-            effort_applied: None,
+            effort_applied: effort,
             status: None,
             text: String::new(),
             finish: ReplyFinish::ModelError,
@@ -357,17 +357,57 @@ fn user(text: &str) -> Value {
     json!({"role": "user", "content": [{"type": "text", "text": text}]})
 }
 
+/// The beta under which the provider takes an effort change between messages. Claude Code
+/// sends it with every request; the fork's request keeps the head's headers.
+const PER_TURN_BETA: &str = "per-turn-control-2026-07-01";
+
+/// The effort a fork's question on `base` runs at: `hint`'s when it is below the effort the
+/// head's request had (its top-level `output_config.effort`), the request went with the
+/// per-turn beta, and, when the model lowers only under adaptive thinking, the request's
+/// thinking was adaptive. `None` keeps the head's effort.
+fn lowered(base: &KeptRequest, hint: Hint) -> Option<ForkEffort> {
+    const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+    let beta = base
+        .headers
+        .get_all("anthropic-beta")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|beta| beta.trim() == PER_TURN_BETA);
+    let member = |name: &str| -> Option<Value> {
+        let root = scan::root(&base.body).ok()?;
+        let members = scan::object(&base.body, &root).ok()?;
+        let member = scan::member(&members, name)?;
+        serde_json::from_slice(&base.body[member.value.clone()]).ok()
+    };
+    if !beta
+        || (hint.requires_adaptive
+            && member("thinking").is_none_or(|thinking| thinking["type"] != "adaptive"))
+    {
+        return None;
+    }
+    let head = member("output_config")?;
+    let head = EFFORTS.iter().position(|e| head["effort"] == *e)?;
+    let wanted = serde_json::to_value(hint.effort).ok()?;
+    let wanted_at = EFFORTS.iter().position(|e| wanted == *e)?;
+    (wanted_at < head).then_some(hint.effort)
+}
+
 /// The fork's request body: `base` (a kept request's body) with its `messages` extended by
 /// the head's `answer` blocks when given, each earlier question and its answer in `branch`,
-/// and `question`. Every other byte of `base` is kept, but for `max_tokens`, which is
-/// lowered to `max_tokens` when that is lower. An earlier question whose answer has no text
-/// is left out with it: an assistant message needs content.
+/// and `question`. With `effort`, one effort change goes right before the question: the
+/// provider runs the question at it, while the top-level effort stays the head's, so the
+/// head's cached prefix still matches. An earlier question's change is never carried. Every
+/// other byte of `base` is kept, but for `max_tokens`, which is lowered to `max_tokens` when
+/// that is lower. An earlier question whose answer has no text is left out with it: an
+/// assistant message needs content.
 pub(super) fn fork_body(
     base: &[u8],
     answer: Option<&[Value]>,
     branch: &[(String, String)],
     question: &str,
     max_tokens: Option<u64>,
+    effort: Option<ForkEffort>,
 ) -> Result<Vec<u8>, String> {
     let malformed = |_| "the kept request can't be read".to_owned();
     let root = scan::root(base).map_err(malformed)?;
@@ -384,6 +424,10 @@ pub(super) fn fork_body(
         appended.push(user(asked));
         appended
             .push(json!({"role": "assistant", "content": [{"type": "text", "text": answered}]}));
+    }
+    if let Some(effort) = effort {
+        appended
+            .push(json!({"role": "system", "content": [], "output_config": {"effort": effort}}));
     }
     appended.push(user(question));
     let mut text = Vec::new();

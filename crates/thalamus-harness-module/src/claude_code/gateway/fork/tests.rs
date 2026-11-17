@@ -24,7 +24,7 @@ fn a_forks_body_extends_the_bases_messages_and_keeps_every_other_byte() {
         ("First?".to_owned(), "One.".to_owned()),
         ("Empty?".to_owned(), String::new()),
     ];
-    let body = fork_body(BASE.as_bytes(), Some(&answer), &branch, "Now?", None).unwrap();
+    let body = fork_body(BASE.as_bytes(), Some(&answer), &branch, "Now?", None, None).unwrap();
     let end = last_message_end(BASE.as_bytes());
     assert_eq!(&body[..end], &BASE.as_bytes()[..end]);
     let tail = &BASE.as_bytes()[end..];
@@ -53,7 +53,7 @@ fn a_forks_body_extends_the_bases_messages_and_keeps_every_other_byte() {
 /// Without the head's answer, the question follows the base's messages at once.
 #[test]
 fn without_the_answer_the_question_follows_the_base() {
-    let body = fork_body(BASE.as_bytes(), None, &[], "Now?", None).unwrap();
+    let body = fork_body(BASE.as_bytes(), None, &[], "Now?", None, None).unwrap();
     let value: Value = serde_json::from_slice(&body).unwrap();
     let messages = value["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2);
@@ -66,9 +66,9 @@ fn without_the_answer_the_question_follows_the_base() {
 /// `max_tokens` is the lower of the fork's limit and the base's; nothing else changes.
 #[test]
 fn max_tokens_is_the_lower_of_the_forks_and_the_bases() {
-    let lowered = fork_body(BASE.as_bytes(), None, &[], "Q", Some(1000)).unwrap();
-    let kept = fork_body(BASE.as_bytes(), None, &[], "Q", Some(64000)).unwrap();
-    let unset = fork_body(BASE.as_bytes(), None, &[], "Q", None).unwrap();
+    let lowered = fork_body(BASE.as_bytes(), None, &[], "Q", Some(1000), None).unwrap();
+    let kept = fork_body(BASE.as_bytes(), None, &[], "Q", Some(64000), None).unwrap();
+    let unset = fork_body(BASE.as_bytes(), None, &[], "Q", None, None).unwrap();
     assert_eq!(
         String::from_utf8(lowered.clone()).unwrap().replacen(
             "\"max_tokens\":1000",
@@ -83,7 +83,101 @@ fn max_tokens_is_the_lower_of_the_forks_and_the_bases() {
 /// A base without messages is no base.
 #[test]
 fn a_body_without_messages_is_refused() {
-    assert!(fork_body(br#"{"model":"m"}"#, None, &[], "Q", None).is_err());
+    assert!(fork_body(br#"{"model":"m"}"#, None, &[], "Q", None, None).is_err());
+}
+
+/// A lowered question carries one effort change right before it, after the branch, and
+/// the top-level members stay the base's.
+#[test]
+fn a_lowered_question_carries_one_effort_change_right_before_it() {
+    let branch = [("First?".to_owned(), "One.".to_owned())];
+    let body = fork_body(
+        BASE.as_bytes(),
+        None,
+        &branch,
+        "Now?",
+        None,
+        Some(ForkEffort::Low),
+    )
+    .unwrap();
+    let plain = fork_body(BASE.as_bytes(), None, &branch, "Now?", None, None).unwrap();
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let messages = value["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[messages.len() - 2],
+        json!({"role": "system", "content": [], "output_config": {"effort": "low"}})
+    );
+    let mut without: Value = value.clone();
+    without["messages"]
+        .as_array_mut()
+        .unwrap()
+        .remove(messages.len() - 2);
+    assert_eq!(without, serde_json::from_slice::<Value>(&plain).unwrap());
+}
+
+/// A kept request as Claude Code sent it: with `effort` at the top level, `thinking` of
+/// `thinking_type`, and the per-turn beta when `beta`.
+fn kept(effort: &str, thinking_type: &str, beta: bool) -> KeptRequest {
+    let body = format!(
+        r#"{{"model":"claude-opus-5-5","messages":[],"thinking":{{"type":"{thinking_type}"}},"output_config":{{"effort":"{effort}"}}}}"#
+    );
+    let mut headers = hyper::HeaderMap::new();
+    let betas = if beta {
+        "interleaved-thinking-2025-05-14,per-turn-control-2026-07-01,effort-2025-11-24"
+    } else {
+        "interleaved-thinking-2025-05-14,effort-2025-11-24"
+    };
+    headers.insert("anthropic-beta", betas.parse().unwrap());
+    KeptRequest::new(
+        Bytes::from(body),
+        &headers,
+        "/v1/messages?beta=true",
+        "claude-opus-5-5",
+        0,
+        credential::Account {
+            credential_id: "c".to_owned(),
+            account_id: "a".to_owned(),
+            plan_tier: None,
+            routing: None,
+        },
+    )
+}
+
+/// The hint lowers a question only below the head's own effort, under the per-turn beta,
+/// and, for a model that needs it, under adaptive thinking.
+#[test]
+fn a_hint_lowers_only_below_the_heads_effort_under_the_beta_and_adaptive_thinking() {
+    let hint = |effort, requires_adaptive| Hint {
+        effort,
+        requires_adaptive,
+    };
+    let adaptive = kept("high", "adaptive", true);
+    assert_eq!(
+        lowered(&adaptive, hint(ForkEffort::Low, true)),
+        Some(ForkEffort::Low)
+    );
+    assert_eq!(lowered(&adaptive, hint(ForkEffort::High, true)), None);
+    assert_eq!(
+        lowered(&kept("max", "adaptive", true), hint(ForkEffort::High, true)),
+        Some(ForkEffort::High)
+    );
+    assert_eq!(
+        lowered(&kept("high", "enabled", true), hint(ForkEffort::Low, true)),
+        None,
+        "not adaptive"
+    );
+    assert_eq!(
+        lowered(&kept("high", "enabled", true), hint(ForkEffort::Low, false)),
+        Some(ForkEffort::Low)
+    );
+    assert_eq!(
+        lowered(
+            &kept("high", "adaptive", false),
+            hint(ForkEffort::Low, true)
+        ),
+        None,
+        "no per-turn beta"
+    );
 }
 
 fn assembled(stream: &str) -> Assembler {
