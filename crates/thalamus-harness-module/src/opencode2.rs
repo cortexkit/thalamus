@@ -459,6 +459,12 @@ impl crate::runner::held_ends::NextHost for NextServer {
     }
 }
 
+/// The holders folders of the module instances whose endings fail
+/// ([`Opencode2Host::fail_endings_for_test`]).
+#[cfg(test)]
+static FAILING_ENDINGS: Mutex<std::collections::BTreeSet<PathBuf>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
 /// What reaching the server found ([`Opencode2Host::client`]).
 enum Reached {
     Client(Arc<Client>),
@@ -525,9 +531,6 @@ struct TestSeams {
     launch: OnceLock<Box<dyn Fn() -> Result<Arc<Client>, Value> + Send + Sync>>,
     /// How many times a caller started waiting for another caller's ending.
     waits: std::sync::atomic::AtomicUsize,
-    /// While set, ending an ended server's runs fails, as for a module instance that dies
-    /// after reaching the next server and before those runs end.
-    fail_endings: std::sync::atomic::AtomicBool,
     /// How long a stop waits for the server to be proven gone, in place of [`STOP_WITHIN`].
     stop_within: OnceLock<std::time::Duration>,
     /// Run once a server to be replaced has been stopped and its attachment dropped,
@@ -2142,7 +2145,9 @@ impl Opencode2Host {
     /// ([`Self::hand_out`]).
     async fn announce(&self) {
         let server = self.server.lock().await;
-        let Some(current) = server.as_ref().filter(|current| current.held.ended().is_none())
+        let Some(current) = server
+            .as_ref()
+            .filter(|current| current.held.ended().is_none())
         else {
             return;
         };
@@ -2161,11 +2166,7 @@ impl Opencode2Host {
     /// the next server, each prompt the ended one left waiting and never stored.
     async fn end_runs(&self, reason: &str, client: &Arc<Client>) -> Result<(), Value> {
         #[cfg(test)]
-        if self
-            .seams
-            .fail_endings
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if FAILING_ENDINGS.lock().unwrap().contains(&self.holders_dir) {
             return Err(refusal(
                 "host_unavailable",
                 "this instance stopped before ending the ended server's runs",
@@ -2729,13 +2730,18 @@ impl Opencode2Host {
         self.client().await.map(|_| ())
     }
 
-    /// Make every later ending of an ended server's runs fail, as for a module instance
-    /// that dies after reaching the next server and before those runs end.
+    /// While `failing`, every ending of an ended server's runs fails for the module
+    /// instances whose holders live in `holders_dir`, as for an instance that dies after
+    /// reaching the next server and before those runs end. Set before the instance starts:
+    /// its start reaches the server.
     #[cfg(test)]
-    pub(crate) fn fail_endings_for_test(&self) {
-        self.seams
-            .fail_endings
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn fail_endings_for_test(holders_dir: &std::path::Path, failing: bool) {
+        let mut failing_endings = FAILING_ENDINGS.lock().unwrap();
+        if failing {
+            failing_endings.insert(holders_dir.to_owned());
+        } else {
+            failing_endings.remove(holders_dir);
+        }
     }
 
     /// Stop the server and start a new one, which runs the logins again. Dropping the

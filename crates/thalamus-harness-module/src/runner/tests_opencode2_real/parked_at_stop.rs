@@ -1,0 +1,448 @@
+//! A prompt the shared server was handed and had not run when it stopped waits in the
+//! session's inbox, which the next server opens too. The next module instance reaches the
+//! new server before it ends the old server's runs, withdraws each such prompt there, and
+//! hands it over again itself: it runs once, in order, as its own send's run. A steer parked
+//! for a turn the stop ended starts a run of its own. A prompt the old server stored is
+//! left alone, and a restart that keeps the server changes nothing.
+use super::*;
+use crate::runner::{host::AdmissionPause, send::ACCEPTED_OBSERVATION_PAUSES};
+
+/// The text of the newest user message `request` carried, as the model saw it.
+fn newest_user(request: &Value) -> String {
+    request["body"]["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| message["content"].to_string())
+        .unwrap_or_default()
+}
+
+/// The index of each model request since `from` whose newest user message says `text`.
+fn asked(rig: &Rig, from: usize, text: &str) -> Vec<usize> {
+    rig.captures()
+        .iter()
+        .enumerate()
+        .skip(from)
+        .filter(|(_, request)| newest_user(request).contains(text))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The texts waiting in session `native`'s inbox.
+fn inbox(rig: &Rig, native: &str) -> Vec<String> {
+    server_api(rig, "GET", &format!("/api/session/{native}/inbox"), None)["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|item| {
+            item["payload"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+async fn wait_for_inbox(rig: &Rig, native: &str, text: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !inbox(rig, native).iter().any(|waiting| waiting == text) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{text:?} never waited in the inbox: {:?}",
+            inbox(rig, native)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Run `run_id`'s status once it has ended, waiting up to two minutes.
+async fn ended(rig: &Rig, binding: &super::super::Binding, run_id: &Value) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let status = rig
+            .call(binding, "run.status", json!({"run_id": run_id}))
+            .await;
+        if !matches!(
+            status["state"].as_str(),
+            Some("pending" | "active" | "paused")
+        ) {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run never ended: {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+fn runs(rig: &Rig, binding: &super::super::Binding) -> i64 {
+    let reference = binding.session_ref().unwrap();
+    rig.store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM harness_runner_run WHERE session_ref=?1",
+                [&reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+fn ending_recorded(rig: &Rig) -> bool {
+    crate::opencode2::ending::path(
+        &crate::holder::holders_dir(&rig.root),
+        crate::opencode2::held::HOST_ID,
+    )
+    .exists()
+}
+
+/// A session whose first turn ran, then a prompt the server takes into the inbox without
+/// running it: the session is put on an agent the server doesn't have, so OpenCode leaves
+/// the prompt there, and the runner's pass that would withdraw it is held. Answers the
+/// session's native id, the parked send's reply, and the pause holding that pass.
+async fn park_prompt(
+    rig: &Rig,
+    binding: &super::super::Binding,
+    text: &str,
+) -> (String, Value, Arc<AdmissionPause>) {
+    let first = rig
+        .turn(
+            binding,
+            json!({"prompt": "First.", "send_id": "first", "model": model()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let native = native_of(rig, binding);
+    rig._watcher.abort();
+    let switched = server_api(
+        rig,
+        "POST",
+        &format!("/api/session/{native}/agent"),
+        Some(&json!({"agent": "Alfonso"})),
+    );
+    assert!(switched.is_null(), "{switched}");
+    let pause = Arc::new(AdmissionPause::default());
+    ACCEPTED_OBSERVATION_PAUSES
+        .lock()
+        .unwrap()
+        .insert(binding.session_ref().unwrap(), pause.clone());
+    let parked = rig
+        .call(
+            binding,
+            "session.send",
+            json!({"prompt": text, "send_id": "parked"}),
+        )
+        .await;
+    assert!(parked["run_id"].is_string(), "{parked}");
+    tokio::time::timeout(std::time::Duration::from_secs(60), pause.reached.notified())
+        .await
+        .expect("the parked prompt was never handed over");
+    wait_for_inbox(rig, &native, text).await;
+    (native, parked, pause)
+}
+
+/// After the relaunch: the parked prompt ran once, before the next send's, as its own
+/// send's run, and no other run appeared.
+async fn ran_once_in_order(
+    rig: &Rig,
+    binding: &super::super::Binding,
+    native: &str,
+    parked: &Value,
+    from: usize,
+) {
+    assert_eq!(inbox(rig, native), Vec::<String>::new(), "still parked");
+    let after = rig
+        .turn(
+            binding,
+            json!({"prompt": "After the relaunch.", "send_id": "after"}),
+        )
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+    let parked_run = ended(rig, binding, &parked["run_id"]).await;
+    assert_eq!(parked_run["state"], "completed", "{parked_run}");
+    let send = rig
+        .call(binding, "session.send_status", json!({"send_id": "parked"}))
+        .await;
+    assert_eq!(send["delivered"]["as"], "turn", "{send}");
+    assert_eq!(send["run_id"], parked["run_id"], "{send}");
+    let parked_asked = asked(rig, from, "Parked prompt.");
+    let after_asked = asked(rig, from, "After the relaunch.");
+    assert_eq!(
+        parked_asked.len(),
+        1,
+        "the parked prompt ran {parked_asked:?}"
+    );
+    assert!(
+        parked_asked[0] < after_asked[0],
+        "the parked prompt ran after a later one: {parked_asked:?} {after_asked:?}"
+    );
+    assert_eq!(runs(rig, binding), 3, "a run no send owns appeared");
+    assert_eq!(inbox(rig, native), Vec::<String>::new());
+    assert!(!ending_recorded(rig));
+}
+
+/// A prompt parked in the inbox as the module stop ended the server runs once, after the
+/// relaunch, before the next send's, as its own send's run; it is never run twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_prompt_parked_at_a_server_stop_runs_once_in_order() {
+    let mut rig = Rig::start("real-opencode2-parked-prompt").await;
+    let binding = rig.binding("ses_parked_prompt");
+    let (native, parked, pause) = park_prompt(&rig, &binding, "Parked prompt.").await;
+    let from = rig.captures().len();
+    rig.restart().await;
+    // The stopped instance's hand-over goes on, with no server to reach.
+    pause.go.notify_one();
+    ran_once_in_order(&rig, &binding, &native, &parked, from).await;
+    rig.running.shutdown().await;
+}
+
+/// The next instance launches the new server and dies before ending the old server's runs.
+/// The instance after it adopts that server, finds the old server's ending recorded, and
+/// ends those runs through it before anything else reaches it: the parked prompt is
+/// withdrawn and runs once, in order, as without the crash, and no second server starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to_the_next() {
+    let mut rig = Rig::start("real-opencode2-parked-crash").await;
+    let binding = rig.binding("ses_parked_crash");
+    let (native, parked, pause) = park_prompt(&rig, &binding, "Parked prompt.").await;
+    let from = rig.captures().len();
+    rig.running.shutdown().await;
+    pause.go.notify_one();
+
+    // The next instance reaches a new server, and stops before the old runs end.
+    let holders = crate::holder::holders_dir(&rig.root);
+    crate::opencode2::Opencode2Host::fail_endings_for_test(&holders, true);
+    let (dying_runner, dying, dying_watcher) = Rig::open(
+        &rig.store,
+        &rig.ledger,
+        &rig.config,
+        &rig.root,
+        &rig.provider,
+        rig.mc.as_ref(),
+        rig.generation,
+        None,
+        rig.vault.as_ref(),
+    )
+    .await;
+    assert!(
+        dying.host().start_server().await.is_err(),
+        "the server was handed out with the old runs open"
+    );
+    let launched = dying
+        .server_pid()
+        .await
+        .expect("the dying instance reached no server");
+    assert!(
+        ending_recorded(&rig),
+        "the old server's ending isn't recorded"
+    );
+    let send = rig
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id": "parked"}),
+        )
+        .await;
+    assert!(
+        send.get("delivered").is_none(),
+        "settled before its ending: {send}"
+    );
+    dying.host().release().await;
+    dying_watcher.abort();
+    drop((dying_runner, dying));
+    crate::opencode2::Opencode2Host::fail_endings_for_test(&holders, false);
+
+    // The instance after it adopts that server and ends the old runs through it.
+    rig.generation += 1;
+    let (runner, running, watcher) = Rig::open(
+        &rig.store,
+        &rig.ledger,
+        &rig.config,
+        &rig.root,
+        &rig.provider,
+        rig.mc.as_ref(),
+        rig.generation,
+        None,
+        rig.vault.as_ref(),
+    )
+    .await;
+    running.host().start_server().await.unwrap();
+    runner.background_recovery().await;
+    rig.runner = runner;
+    rig.running = running;
+    rig._watcher = watcher;
+    assert_eq!(
+        rig.running.server_pid().await,
+        Some(launched),
+        "a second server started"
+    );
+    ran_once_in_order(&rig, &binding, &native, &parked, from).await;
+    rig.running.shutdown().await;
+}
+
+/// A steer parked for a turn the server's stop ended starts a run of its own and runs once.
+/// The turn's own prompt, which the server had stored, is left alone: it isn't withdrawn or
+/// handed over again, and its run ends with the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run() {
+    let mut rig = Rig::start("real-opencode2-parked-steer").await;
+    let binding = rig.binding("ses_parked_steer");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First.", "send_id": "first", "model": model()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let native = native_of(&rig, &binding);
+    let from = rig.captures().len();
+    // A turn whose model step takes thirty seconds, so the steer waits for its next step.
+    let stalled = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "STALL_TURN Long turn.", "send_id": "stalled"}),
+        )
+        .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while asked(&rig, from, "STALL_TURN Long turn.").is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stalled step never began"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let steer = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "Parked steer.", "send_id": "steer", "delivery": "steer"}),
+        )
+        .await;
+    assert_eq!(steer["run_id"], stalled["run_id"], "{steer}");
+    wait_for_inbox(&rig, &native, "Parked steer.").await;
+    rig.restart().await;
+    assert_eq!(inbox(&rig, &native), Vec::<String>::new(), "still parked");
+    let after = rig
+        .turn(
+            &binding,
+            json!({"prompt": "After the relaunch.", "send_id": "after"}),
+        )
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+
+    let stalled_run = ended(&rig, &binding, &stalled["run_id"]).await;
+    assert_eq!(stalled_run["state"], "interrupted", "{stalled_run}");
+    let steer_send = rig
+        .call(&binding, "session.send_status", json!({"send_id": "steer"}))
+        .await;
+    assert_eq!(steer_send["delivered"]["as"], "turn", "{steer_send}");
+    assert_ne!(steer_send["run_id"], stalled["run_id"], "{steer_send}");
+    let steer_run = ended(&rig, &binding, &steer_send["run_id"]).await;
+    assert_eq!(steer_run["state"], "completed", "{steer_run}");
+    let stalled_send = rig
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id": "stalled"}),
+        )
+        .await;
+    assert_eq!(stalled_send["run_id"], stalled["run_id"], "{stalled_send}");
+
+    let steer_asked = asked(&rig, from, "Parked steer.");
+    let after_asked = asked(&rig, from, "After the relaunch.");
+    assert_eq!(steer_asked.len(), 1, "the steer ran {steer_asked:?}");
+    assert!(
+        steer_asked[0] < after_asked[0],
+        "{steer_asked:?} {after_asked:?}"
+    );
+    assert_eq!(
+        asked(&rig, from, "STALL_TURN Long turn.").len(),
+        1,
+        "the stored prompt was handed over again"
+    );
+    // The steer never went in with a tool result: no request carried a tool message.
+    assert!(rig
+        .captures()
+        .iter()
+        .skip(from)
+        .all(|request| !request.to_string().contains("\"role\":\"tool\"")));
+    assert_eq!(runs(&rig, &binding), 4, "a run no send owns appeared");
+    rig.running.shutdown().await;
+}
+
+/// A restart that keeps the server leaves a steer parked in the inbox to the server, which
+/// takes it into the running turn at its next step: nothing is withdrawn or recorded to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_restart_keeping_the_server_leaves_a_parked_steer_to_it() {
+    let mut rig = Rig::start("real-opencode2-parked-kept").await;
+    let binding = rig.binding("ses_parked_kept");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First.", "send_id": "first", "model": model()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let native = native_of(&rig, &binding);
+    let from = rig.captures().len();
+    let stalled = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "STALL_TURN Long turn.", "send_id": "stalled"}),
+        )
+        .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while asked(&rig, from, "STALL_TURN Long turn.").is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stalled step never began"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let steer = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "Kept steer.", "send_id": "steer", "delivery": "steer"}),
+        )
+        .await;
+    assert_eq!(steer["run_id"], stalled["run_id"], "{steer}");
+    wait_for_inbox(&rig, &native, "Kept steer.").await;
+    let pid = rig.running.server_pid().await;
+    rig.restart_keeping_hosts(None).await.unwrap();
+    assert_eq!(
+        rig.running.server_pid().await,
+        pid,
+        "the server was replaced"
+    );
+    assert!(!ending_recorded(&rig));
+    let run = ended(&rig, &binding, &stalled["run_id"]).await;
+    assert_eq!(run["state"], "completed", "{run}");
+    let steer_send = rig
+        .call(&binding, "session.send_status", json!({"send_id": "steer"}))
+        .await;
+    assert_eq!(steer_send["run_id"], stalled["run_id"], "{steer_send}");
+    assert_eq!(steer_send["delivered"]["as"], "step", "{steer_send}");
+    assert_eq!(inbox(&rig, &native), Vec::<String>::new());
+    assert!(
+        rig.captures()
+            .iter()
+            .skip(from)
+            .any(|request| request.to_string().contains("Kept steer.")),
+        "the server never took the steer in"
+    );
+    assert_eq!(runs(&rig, &binding), 2, "a run no send owns appeared");
+    rig.running.shutdown().await;
+}

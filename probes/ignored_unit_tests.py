@@ -79,6 +79,13 @@ LOCAL_HOST_BINARY = {
     # A real OpenCode server exits while its holder stays available: two typed
     # connection refusals must return the send without a later prompt replay.
     "thalamus-harness-module runner::tests_opencode2_real::not_delivered::real_opencode2_unreachable_server_retries_once_then_never_receives_the_prompt",
+    # A prompt or steer parked in a real OpenCode 2 server's inbox when the server stops
+    # is withdrawn through the next server and runs once, in order; a module dying in
+    # between leaves the old runs to the next instance; a kept server drains its inbox.
+    "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_prompt_parked_at_a_server_stop_runs_once_in_order",
+    "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to_the_next",
+    "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run",
+    "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_restart_keeping_the_server_leaves_a_parked_steer_to_it",
     "thalamus-harness-module runner::tests_opencode2_real::promote::real_opencode2_legacy_queue_promoted_send_joins_the_turn",
     "thalamus-harness-module runner::tests_opencode2_real::host_unavailable::real_opencode2_host_unavailable_retires_before_a_delayed_admission_and_never_posts",
     # A move script's marker must bound the first real OpenCode turn without replacing

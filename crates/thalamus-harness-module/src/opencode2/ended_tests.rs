@@ -182,7 +182,11 @@ async fn an_ending_whose_holder_isnt_proven_gone_ends_nothing() {
         .err()
         .expect("the server was handed out");
     assert_eq!(refused["error"], "host_unknown", "{refused}");
-    assert_eq!(ends.load(SeqCst), 0, "runs ended for a holder not proven gone");
+    assert_eq!(
+        ends.load(SeqCst),
+        0,
+        "runs ended for a holder not proven gone"
+    );
     assert!(host.unknown().is_some());
     assert_eq!(
         ending::read(&host.ending_path()).unwrap(),

@@ -359,10 +359,9 @@ fn hand_over_withdrawn(
     // A send settled otherwise, or on a session that takes nothing more, is left to the
     // observation, which reads the receipt as `not_sent`.
     if session.ended_reason.is_some()
-        || send
-            .delivered
-            .as_ref()
-            .is_some_and(|delivered| delivered.r#as != cortexkit_role_llm_runner::send::delivered_as::PENDING)
+        || send.delivered.as_ref().is_some_and(|delivered| {
+            delivered.r#as != cortexkit_role_llm_runner::send::delivered_as::PENDING
+        })
     {
         return Ok(());
     }
@@ -455,7 +454,9 @@ fn hand_over_withdrawn(
                 };
                 tx.put_run(&run.run_id, &run)?;
                 runs.push(run);
-                tx.event(json!({"event": "send_requeued", "send_id": send.send_id, "run_id": left}));
+                tx.event(
+                    json!({"event": "send_requeued", "send_id": send.send_id, "run_id": left}),
+                );
                 tracing::info!(target: "runner", session_ref, send = %send.send_id, run = %left,
                     next = %send.run_id, "a steer its ended host never took in starts a run of its own");
                 earlier

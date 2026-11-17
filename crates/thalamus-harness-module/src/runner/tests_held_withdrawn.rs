@@ -340,7 +340,10 @@ async fn held_ends_a_parked_steer_whose_turn_ended_starts_its_own_run() {
     assert!(moved.delivery_id.ends_with(":withdrawn:start"));
     assert_eq!(moved.prompt.as_deref(), Some("parked steer"));
     let own = run(&f, &moved.run_id);
-    assert_eq!((own.state.as_str(), own.send_id.as_str()), ("pending", moved.send_id.as_str()));
+    assert_eq!(
+        (own.state.as_str(), own.send_id.as_str()),
+        ("pending", moved.send_id.as_str())
+    );
     assert!(!run(&f, &turn.run_id).steers.contains(&moved.send_id));
     assert_eq!(held_by_host(&f, "parked steer"), (0, 0));
 

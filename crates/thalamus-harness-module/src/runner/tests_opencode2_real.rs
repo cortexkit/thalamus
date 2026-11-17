@@ -22,6 +22,7 @@ mod moved_script_marker;
 mod not_delivered;
 mod number_fill;
 mod oversized_event;
+mod parked_at_stop;
 pub(super) mod plan_view_record;
 mod promote;
 mod send_answers_early;
@@ -10853,8 +10854,14 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
     assert_eq!(inbox["data"], json!([]), "the refused prompt was withdrawn");
     assert_eq!(rig.captures().len(), requests, "no model request was made");
 
-    // Refused again, and the module restarts once the runner has seen the refusal: the
-    // restart and the relaunch after it must not bring the withdrawn prompt back.
+    // Refused again, and the module restarts at once: the restart and the relaunch after
+    // it must not bring a withdrawn prompt back. The send is answered before its
+    // hand-over, so the restart can come before OpenCode refuses the prompt, or before
+    // the runner sees the refusal, with the prompt still in the server's inbox. Refused
+    // and withdrawn by the runner first, it never runs. Still waiting there as the server
+    // stops, the next server withdraws it before anything reaches the session, and it is
+    // handed over again: once the relaunch has put the session back on the server's own
+    // agent, it runs once, before the next send's prompt, as its own send's run.
     let again = rig
         .call(
             &binding,
@@ -10863,33 +10870,6 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
         )
         .await;
     assert!(!again["run_id"].is_null(), "{again}");
-    // The send is answered before its hand-over, and reads `active` as soon as its
-    // receipt says handed, which is before the prompt reaches OpenCode and before
-    // OpenCode refuses it. A restart in that window can stop the server with the prompt
-    // parked in its inbox and not yet refused; the next server keeps the inbox, and the
-    // relaunched session then runs it. That is a separate gap in what a server stop
-    // settles, not what this test checks, so the restart waits for the refusal itself:
-    // `finished`, with the prompt withdrawn.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        let status = rig
-            .call(&binding, "session.send_status", json!({"send_id": "again"}))
-            .await;
-        if status["state"] == "finished" {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the runner never saw the refusal: {status}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    let inbox = server_api(&rig, "GET", &format!("/api/session/{id}/inbox"), None);
-    assert_eq!(
-        inbox["data"],
-        json!([]),
-        "the refused prompt was withdrawn before the restart"
-    );
     rig.restart().await;
     let status = rig
         .turn(
@@ -10900,18 +10880,47 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
     assert_eq!(status["state"], "completed", "{status}");
     let inbox = server_api(&rig, "GET", &format!("/api/session/{id}/inbox"), None);
     assert_eq!(inbox["data"], json!([]), "{inbox}");
-    let prompts: Vec<String> = rig
-        .captures()
-        .iter()
-        .skip(requests)
-        .map(|request| request.to_string())
-        .collect();
+    let captures = rig.captures();
     assert!(
-        prompts
+        captures
             .iter()
-            .all(|request| !request.contains("Refused.") && !request.contains("Refused again.")),
-        "no withdrawn prompt reached the model"
+            .skip(requests)
+            .all(|request| !request.to_string().contains("Refused.")),
+        "the prompt the runner withdrew reached the model"
     );
+    // Each request's newest user message: what that request asked.
+    let asked = |text: &str| -> Vec<usize> {
+        captures
+            .iter()
+            .enumerate()
+            .skip(requests)
+            .filter(|(_, request)| {
+                request["body"]["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.iter().rev().find(|m| m["role"] == "user"))
+                    .is_some_and(|message| message["content"].to_string().contains(text))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let again_asked = asked("Refused again.");
+    let again_send = rig
+        .call(&binding, "session.send_status", json!({"send_id": "again"}))
+        .await;
+    match again_asked.as_slice() {
+        [] => assert_eq!(again_send["state"], "finished", "{again_send}"),
+        [ran] => {
+            assert_eq!(again_send["delivered"]["as"], "turn", "{again_send}");
+            assert_eq!(again_send["run_id"], again["run_id"], "{again_send}");
+            let run = settle(&rig.runner, &binding, &again["run_id"], 120).await;
+            assert_eq!(run["state"], "completed", "{run}");
+            assert!(
+                *ran < asked("After the relaunch.")[0],
+                "the withdrawn prompt ran after a later one"
+            );
+        }
+        twice => panic!("the withdrawn prompt ran more than once: {twice:?}"),
+    }
     rig.running.shutdown().await;
 }
 

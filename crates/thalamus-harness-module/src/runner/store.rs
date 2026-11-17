@@ -972,7 +972,9 @@ impl Tx<'_> {
         id: &str,
         now: u64,
     ) -> rusqlite::Result<Option<thalamus_harness::ledger::ReceiptNotification>> {
-        use thalamus_harness::ledger::{not_forwarded_causes, NotForwarded, ReceiptState, Timestamp};
+        use thalamus_harness::ledger::{
+            not_forwarded_causes, NotForwarded, ReceiptState, Timestamp,
+        };
         let handed = self
             .delivery_receipt(id)?
             .is_some_and(|receipt| receipt.state == ReceiptState::HandedToHost);

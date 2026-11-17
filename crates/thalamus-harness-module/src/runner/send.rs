@@ -2827,9 +2827,9 @@ impl Runner {
                 .collect::<Vec<_>>())
         })?;
         // A receipt that can't be read counts as none: the observation hands it over too.
-        let older_waits = older_waits.into_iter().any(|id| {
-            !matches!(self.receipts.record(&DeliveryId(id)), Ok(Some(_)))
-        });
+        let older_waits = older_waits
+            .into_iter()
+            .any(|id| !matches!(self.receipts.record(&DeliveryId(id)), Ok(Some(_))));
         if let Some(request) = send
             .prompt
             .as_deref()

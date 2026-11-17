@@ -18,10 +18,10 @@ mod dispatched_reads;
 mod event_log;
 #[path = "../../tests/support/runner_fakes.rs"]
 pub(crate) mod fakes;
-#[path = "tests_held_hosts.rs"]
-mod held_hosts;
 #[path = "tests_held_withdrawn.rs"]
 mod held_ends_withdrawn;
+#[path = "tests_held_hosts.rs"]
+mod held_hosts;
 #[path = "tests_host_start.rs"]
 mod host_start_tests;
 #[path = "tests_no_surface.rs"]
