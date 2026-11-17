@@ -564,6 +564,44 @@ fn counted_messages(
     Ok(out.into_iter().map(|message| message.bytes).collect())
 }
 
+/// Whether the plan changes any of the request's messages from `from` on: leaves one out,
+/// drops one of its parts, or rewrites one of its fields.
+fn view_edits(ready: &Ready, from: usize) -> bool {
+    use cortexkit_compaction_view::render::PlanItem;
+    let through = ready.plan.through.as_deref().and_then(|through| {
+        ready
+            .known
+            .iter()
+            .find(|known| known.mid == through)
+            .map(|known| known.ordinal)
+    });
+    ready.known[from..].iter().any(|known| {
+        if ready.plan.drop.contains_key(&known.mid) {
+            return true;
+        }
+        let parts = ready.plan.items.iter().find_map(|item| match item {
+            PlanItem::Entry { mid, parts, .. } if *mid == known.mid => Some(parts),
+            _ => None,
+        });
+        match parts {
+            // A message the plan covers but names nowhere is left out, unless it has no
+            // part of its own (a tool result belongs to its call's part).
+            None => {
+                known.parts.iter().flatten().next().is_some()
+                    && through.is_some_and(|through| known.ordinal <= through)
+            }
+            Some(parts) => {
+                parts.iter().any(|part| !part.replace.is_empty())
+                    || known
+                        .parts
+                        .iter()
+                        .flatten()
+                        .any(|id| !parts.iter().any(|part| part.id == *id))
+            }
+        }
+    })
+}
+
 /// Compare `sent`, the messages of the request the gateway sends, with the same request
 /// with its newest messages numbered by counting on ([`counted_messages`]), and log the
 /// outcome (`step counted`): the same bytes, or the first message that differs, with
@@ -588,9 +626,13 @@ fn compare_counted(
     // With no message known at the first ask (the first request after the session file
     // was read afresh, as after a module restart), counting would number the whole
     // window and leave out the view's edits to it; a request sent without waiting would
-    // be rendered in full there instead, so there is nothing to compare.
+    // be rendered in full there instead, so there is nothing to compare. The same holds
+    // when the view edits any of the newest messages: counting appends new messages as
+    // they are, so such a request is a rebuild, not a numbering to check.
     let outcome = if from == 0 {
         "not counted: no message known at the first ask".to_owned()
+    } else if view_edits(ready, from) {
+        "not counted: the view edits a newest message".to_owned()
     } else {
         match counted_messages(ready, from, rendering, marker) {
             Err(why) => format!("failed: {why}"),

@@ -838,6 +838,11 @@ fn marked_last(raw: &str) -> String {
 /// A stand-in whose history holds the session's first `count` messages under a view that
 /// edits nothing, so its plan numbers every one of them.
 fn plain_host(count: usize) -> Host {
+    host_under(count, Vec::new())
+}
+
+/// A stand-in like [`plain_host`] whose view makes `edits`.
+fn host_under(count: usize, edits: Vec<Edit>) -> Host {
     let host = Host::default();
     let mut messages = Vec::new();
     for (at, raw) in session::ALL[..count].iter().enumerate() {
@@ -858,7 +863,7 @@ fn plain_host(count: usize) -> Host {
         messages.push((mid, crate::claude_code::journal::served_form(&value)));
     }
     let entries = entries_of(&messages);
-    *host.step.lock().unwrap() = Some(Ok(plan_of(&entries, &View::seal(1, Vec::new()))));
+    *host.step.lock().unwrap() = Some(Ok(plan_of(&entries, &View::seal(1, edits))));
     host
 }
 
@@ -945,6 +950,56 @@ async fn a_request_with_no_message_known_at_the_first_ask_is_not_counted() {
     assert_eq!(counted[0]["newest"], 4, "{counted:?}");
     assert_eq!(
         counted[0]["outcome"], "not counted: no message known at the first ask",
+        "{counted:?}"
+    );
+}
+
+/// A view that edits one of the newest messages (here it drops the answer's text) isn't
+/// compared: counting appends new messages as they are, so a view edit there makes the
+/// request a rebuild, not a difference in the numbers.
+#[tokio::test]
+async fn a_view_edit_to_a_newest_message_is_not_counted() {
+    use session::*;
+    let recording = crate::opencode2::retry_observation::start().await;
+    let answer: Value = serde_json::from_str(A1).unwrap();
+    let text = parts_of(&answer)[0].clone().unwrap();
+    let host = host_under(
+        4,
+        vec![Edit::new(
+            1,
+            EditOp::Drop {
+                mid: "msg_2".into(),
+                part: Some(text),
+            },
+        )],
+    );
+    for raw in [A1, R1] {
+        host.late
+            .lock()
+            .unwrap()
+            .insert(hash(raw.as_bytes()), Duration::from_millis(100));
+    }
+    let mut messages: Vec<String> = session::ALL[..3]
+        .iter()
+        .map(|raw| (*raw).to_owned())
+        .collect();
+    messages.push(marked_last(session::ALL[3]));
+    let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
+    let session = HostedSession {
+        session_ref: "ses_ref_view_edits_newest".to_owned(),
+        ..hosted()
+    };
+    let body = request("317", &messages);
+    let compacted = super::messages(&host, &session, body.as_bytes(), &rendering()).await;
+    assert!(matches!(compacted, Ok(Some(_))), "the step was refused");
+    let counted: Vec<Value> = recording
+        .rows("ses_ref_view_edits_newest")
+        .into_iter()
+        .filter(|row| row["kind"] == "step_counted")
+        .collect();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    assert_eq!(
+        counted[0]["outcome"], "not counted: the view edits a newest message",
         "{counted:?}"
     );
 }
