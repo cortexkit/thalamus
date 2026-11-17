@@ -112,7 +112,8 @@ async fn one_start(
         },
     )
     .unwrap();
-    let task = tokio::spawn(run_inner(connection_path, |_| {}));
+    // Each simulated instance is unregistered and uses this fixture's TCP daemon.
+    let task = tokio::spawn(run_inner(connection_path, |_| {}, None));
     let (mut control, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
         .unwrap()

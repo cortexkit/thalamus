@@ -78,7 +78,21 @@ async fn open_inner() -> (SubcConsumer, RouteHandle, TcpStream, tempfile::TempDi
     );
     let consumer = consumer.unwrap();
     let accept_route = async {
-        let request = received(&mut peer).await;
+        let request = loop {
+            let request = received(&mut peer).await;
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            if body["op"] != "server.describe" {
+                break request;
+            }
+            reply(
+                &mut peer,
+                &request,
+                FrameType::Response,
+                json!({"op":"server.describe","protocol_ver":2,"subc_ops":["route.open"],
+                    "capabilities":[],"connected_clients":1}),
+            )
+            .await;
+        };
         assert_eq!(request.header.channel, 0);
         assert_eq!(
             serde_json::from_slice::<Value>(&request.body).unwrap()["op"],

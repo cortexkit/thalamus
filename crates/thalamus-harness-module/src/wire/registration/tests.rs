@@ -310,7 +310,7 @@ async fn supervised_start() {
         return;
     };
     assert!(
-        crate::wire::run_inner(path.into(), |_| {}).await.is_err(),
+        crate::wire::run(path.into()).await.is_err(),
         "unrequested registration loss must fail after the shutdown drain"
     );
 }

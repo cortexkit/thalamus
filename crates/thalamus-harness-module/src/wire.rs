@@ -834,7 +834,10 @@ pub(crate) async fn open_compatible_within(
 }
 
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
-    run_inner(connection_file_path, |_| {}).await
+    // Only online entry points adopt. The inherited descriptor must be close-on-exec
+    // before startup can launch any holder or host; holder/offline modes never get here.
+    let inherited = subc_client_rs::registration::adopt_channel()?;
+    run_inner(connection_file_path, |_| {}, inherited).await
 }
 
 mod registration;
@@ -917,19 +920,23 @@ pub async fn run_with_session_events(
     connection_file_path: PathBuf,
     observe: impl FnOnce(Arc<crate::session_events::Publisher>),
 ) -> Result<(), Error> {
-    run_inner(connection_file_path, observe).await
+    let inherited = subc_client_rs::registration::adopt_channel()?;
+    run_inner(connection_file_path, observe, inherited).await
 }
 
 async fn run_inner(
     connection_file_path: PathBuf,
     observe: impl FnOnce(Arc<crate::session_events::Publisher>),
+    inherited: Option<Box<dyn subc_client_rs::ModuleStream>>,
 ) -> Result<(), Error> {
+    debug_assert!(
+        inherited.is_some() || !subc_os::registration_channel::supervised(),
+        "a supervised start must adopt its registration before initializing hosts"
+    );
     // The path the daemon launches this module from, before a deploy can replace it: a
     // restart's stop asks the build placed there whether it adopts the held hosts.
     crate::holder::digest::note_placed_image();
-    // Adoption marks the inherited connection close-on-exec before any holder or
-    // host can be started. This connection belongs to this launch and is never retried.
-    let inherited = subc_client_rs::registration::adopt_channel()?;
+    // This connection belongs to this launch and is never retried.
     let registered_channel = inherited.is_some();
     // Cache the fallback nonce before any child can inherit its one-read pipe.
     // An adopted connection attests the module without sending that nonce in HELLO.
@@ -2512,7 +2519,8 @@ mod runner_wire_tests {
             },
         )
         .unwrap();
-        let task = tokio::spawn(run_inner(connection_path, |_| {}));
+        // This fixture models an unregistered start over its private TCP connection.
+        let task = tokio::spawn(run_inner(connection_path, |_| {}, None));
         let (mut control, _) = listener.accept().await.unwrap();
         subc_transport::authenticate_server(
             &mut control,
