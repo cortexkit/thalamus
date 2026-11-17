@@ -65,9 +65,8 @@ subc-os = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-role-step-transform-provider = { workspace = true }
 cortexkit-paths = { workspace = true }
-# Pinned for durable EVENT readers. Fact publication stays raw NATS until the client
-# can preserve the required content digest alongside the body.
-cortexkit-bus-client = "=0.1.4"
+# Inline events retain the content digest required by routing's durable reader.
+cortexkit-bus-client = "=0.1.6"
 cortexkit-bus-naming = "=0.4.7"
 cortexkit-bus-nats = "=0.5.1"
 async-nats = "=0.50.0"

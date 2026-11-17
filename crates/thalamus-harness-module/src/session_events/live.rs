@@ -1,6 +1,7 @@
 use super::{Bus, Notice};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use cortexkit_bus_client::{BusClient, BusClientOptions};
 use cortexkit_bus_nats::{ConnectConfig, NatsConnection};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -9,27 +10,64 @@ use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::Mutex;
 
-/// Routing facts keep their body, stable id and digest together. bus-client's
-/// `publish_event` omits Ck-Content-Digest, while `publish_claim_check` empties the
-/// body, so this path still uses the acknowledged raw NATS publisher.
+/// Inline routing facts use the SDK's acknowledged publication and digest codec.
 pub(crate) struct FactBus {
     bus: Arc<LiveBus>,
+    client: Mutex<Option<BusClient>>,
 }
 impl FactBus {
     pub(crate) fn new(bus: Arc<LiveBus>) -> Self {
-        Self { bus }
+        Self {
+            bus,
+            client: Mutex::new(None),
+        }
     }
 }
 #[async_trait]
 impl Bus for FactBus {
     async fn maintain(&self) -> Result<(), &'static str> {
-        self.bus.maintain().await
+        let mut slot = self.client.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|client| client.connection_changes().has_changed().is_err())
+        {
+            *slot = None;
+        }
+        if slot.is_none() {
+            let consumer = self.bus.consumer().await?;
+            let opts = BusClientOptions::new(self.bus.module_id).map_err(|_| "bus_module")?;
+            *slot = Some(
+                BusClient::connect(consumer, opts)
+                    .await
+                    .map_err(|_| "bus_connect")?,
+            );
+        }
+        Ok(())
     }
     async fn publish(&self, notice: &Notice) -> Result<(), &'static str> {
-        if !notice.is_fact() {
+        if notice.event_name != super::ROUTE_FACT {
             return Err("not_a_routing_fact");
         }
-        self.bus.publish(notice).await
+        self.maintain().await?;
+        let mut slot = self.client.lock().await;
+        let client = slot.as_ref().ok_or("bus_connect")?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.publish_event(
+                super::ROUTE_FACT,
+                1,
+                None,
+                &notice.event_key,
+                notice.body.clone(),
+            ),
+        )
+        .await
+        .map_err(|_| "bus_publish_timeout")
+        .and_then(|result| result.map(|_| ()).map_err(|_| "bus_publish"));
+        if result.is_err() {
+            *slot = None;
+        }
+        result
     }
 }
 
@@ -358,7 +396,7 @@ impl Connection for NatsConnection {
     }
 }
 
-/// Step hints, routing facts and send-state notices carry their JSON bodies.
+/// Step hints and send-state notices carry their JSON bodies.
 /// A lifecycle event goes on the bus as a notice: headers and an empty payload. Its body
 /// stays behind `events_get`'s access check, since every subscriber in the account can
 /// read the bus, and consumers refuse a lifecycle notice that carries one. Its headers name the
@@ -372,7 +410,7 @@ fn wire(notice: &Notice) -> (async_nats::HeaderMap, bytes::Bytes) {
     for (key, value) in notice.headers() {
         headers.insert(key.as_str(), value.as_str());
     }
-    let payload = if notice.is_fact() {
+    let payload = if crate::runner::send_events::sender(&notice.event_name).is_some() {
         notice.body.clone().into()
     } else {
         bytes::Bytes::new()
@@ -382,7 +420,7 @@ fn wire(notice: &Notice) -> (async_nats::HeaderMap, bytes::Bytes) {
 
 #[cfg(test)]
 mod tests {
-    mod raw_fact;
+    mod sdk_fact;
     #[test]
     fn send_state_wire_is_the_raw_json_notice_with_a_dedup_id() {
         for sender in ["occipital", "aft", "readerless-module"] {
@@ -404,23 +442,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn durable_fact_wire_carries_exact_body_and_only_id_digest_headers() {
-        use sha2::{Digest, Sha256};
-        let notice = super::Notice::fact(
-            super::super::ROUTE_FACT,
-            "event-1".into(),
-            r#"{"count":1}"#.into(),
-        );
-        let (headers, body) = super::wire(&notice);
-        assert_eq!(body.as_ref(), br#"{"count":1}"#);
-        assert_eq!(headers.len(), 2);
-        assert_eq!(headers.get("Nats-Msg-Id").unwrap().as_str(), "event-1");
-        assert_eq!(
-            headers.get("Ck-Content-Digest").unwrap().as_str(),
-            format!("{:x}", Sha256::digest(body))
-        );
-    }
     use super::*;
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},

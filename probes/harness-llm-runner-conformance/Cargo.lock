@@ -266,9 +266,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-client"
-version = "0.1.4"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f49f294985b669e4440c01ba3b31e0897adc107f0dd3b50454808f8ab833c0e"
+checksum = "cc0918d2141866a2dfc556be5b1d219c81fea190249e977efbfc020e63eeecf0"
 dependencies = [
  "async-nats",
  "async-trait",
