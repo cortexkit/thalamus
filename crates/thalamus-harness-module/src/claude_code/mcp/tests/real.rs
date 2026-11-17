@@ -22,7 +22,7 @@ fn repo() -> PathBuf {
 fn claude() -> PathBuf {
     let claude = PathBuf::from(
         std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
-            .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.318's claude binary"),
+            .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.326's claude binary"),
     );
     let version = Command::new(&claude).arg("--version").output().unwrap();
     let version = String::from_utf8_lossy(&version.stdout).into_owned();
@@ -327,7 +327,7 @@ fn result_event(events: &[Value]) -> &Value {
 /// plan's system text, the plan's tools and the conversation, with none of Claude Code's
 /// own injections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; stand-in model, no quota"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; stand-in model, no quota"]
 async fn real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan() {
     let session = uuid::Uuid::new_v4().to_string();
     let hosted = hosted(&session).await;
@@ -473,7 +473,7 @@ impl PlanTools for Held {
 /// result reaches the model, however long; the tool's long description does too. Claude
 /// Code looks at a running call's idleness every 30 seconds, so the call is held for 40.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; stand-in model, no quota"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; stand-in model, no quota"]
 async fn real_claude_code_waits_out_a_held_call_and_reads_its_whole_result() {
     let session = uuid::Uuid::new_v4().to_string();
     let text = format!("HELD_RESULT {} END", "0123456789".repeat(12_000));
@@ -613,7 +613,7 @@ fn session_rows(run: &Run, session: &str) -> Vec<Value> {
 /// fixed text, which the runner's reader recognises as a refusal. Only the allowed,
 /// offered call runs in the lane.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; stand-in model, no quota"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; stand-in model, no quota"]
 async fn real_claude_code_marks_a_refused_calls_result_row() {
     let session = uuid::Uuid::new_v4().to_string();
     let lane = Arc::new(Refusing::default());

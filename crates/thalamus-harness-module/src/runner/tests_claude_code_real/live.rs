@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.318 tests of a session's live events on `session.subscribe`, its
+//! Real Claude Code 2.1.326 tests of a session's live events on `session.subscribe`, its
 //! model requests going through the module's gateway, which passes each answer's words on
 //! as they stream: a turn as a subscriber follows it, a run whose Claude Code process
 //! dies, the sender of a module's send, and a response cut and retried.
@@ -49,7 +49,7 @@ fn step_hints(
 /// hint under Claude Code's private UUID. Counts include reported zeros and reasoning
 /// already included in output; no cache policy is inferred from those counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
     let rig = Rig::start("real-claude-code-step-hints").await;
     rig.runner.set_step_message_id(true);
@@ -238,7 +238,7 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
 /// An HTTP 500 leaves no provider answer, but Claude Code's API-error row still marks
 /// the observed request's failed step and publishes it before the turn ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_failed_step_publishes_a_failed_hint() {
     let rig = Rig::start("real-claude-code-failed-step-hint").await;
     let routed = rig.route_through_gateway().await;
@@ -465,7 +465,7 @@ impl Watch {
 /// holding its result; and the run's end last. Nothing is told twice, and the words that
 /// streamed are the stored answer's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens() {
     let rig = Rig::start("real-claude-code-live").await;
     let routed = rig.route_through_gateway().await;
@@ -593,7 +593,7 @@ async fn real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens() {
 /// process wrote are stored, after the exit's settle window: its end is published exactly
 /// once, and last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_process_exit_ends_its_run_once_after_its_rows() {
     let rig = Rig::start("real-claude-code-live-exit").await;
     let binding = rig.binding("cc-live-exit");
@@ -651,7 +651,7 @@ async fn real_claude_code_a_process_exit_ends_its_run_once_after_its_rows() {
 /// row, read by the `mid` its `message_started` names as soon as that arrives, and its raw
 /// history entry carry the sender.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_senders_message_names_it_when_it_starts() {
     let rig = Rig::start("real-claude-code-live-senders").await;
     let routed = rig.route_through_gateway().await;
@@ -733,7 +733,7 @@ async fn real_claude_code_a_senders_message_names_it_when_it_starts() {
 /// by that `mid`, is a user row holding the send's words as one text part, naming the
 /// sender and the send's `client_message_id`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
     let rig = Rig::start("real-claude-code-live-two-sends").await;
     let binding = rig.binding("cc-live-two-sends");
@@ -862,7 +862,7 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
 /// Claude Code stored what it got, or are withdrawn by a display reset, and none stream
 /// after that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answer() {
     let rig = Rig::start("real-claude-code-live-cut").await;
     let routed = rig.route_through_gateway().await;
@@ -974,7 +974,7 @@ async fn real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answ
 /// was let return; the module holds the answer before then too. Each round's times, in ms
 /// from the server being asked, are printed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_writes_an_answer_after_running_its_call_and_before_it_returns() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let ms = |at: SystemTime| at.duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
@@ -1085,7 +1085,7 @@ async fn real_claude_code_writes_an_answer_after_running_its_call_and_before_it_
 /// has written its answer, still starts before it finishes: its finish waits for the
 /// answer too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_running_calls_start_reaches_subscribers_while_it_runs() {
     let rig = Rig::start("real-claude-code-live-start").await;
     let routed = rig.route_through_gateway().await;

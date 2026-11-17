@@ -84,7 +84,7 @@ LOCAL_HOST_BINARY = {
     # Private pinned hosts expose the effective bootstrap config/runtime; no operator state or quota.
     "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
-    # PI_BIN (Pi 1.5.0) and python3 (loopback model): a fork of a real Pi head goes out as
+    # PI_BIN (Pi 1.5.2) and python3 (loopback model): a fork of a real Pi head goes out as
     # the head's request as of its preparation, a tool call ends it, a restarted Pi has no
     # base for it, and a routing hold refuses it before any request.
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_extends_the_heads_request_as_of_its_preparation",
@@ -95,7 +95,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_on_a_tool_call_leaves_the_answer_out",
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_held_account_refuses_the_ask",
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_after_a_module_restart_has_no_base",
-    # PI_BIN (Pi 1.5.0) and python3 (loopback model): a real Pi head takes
+    # PI_BIN (Pi 1.5.2) and python3 (loopback model): a real Pi head takes
     # ordered and template sends from a plan-named sender, stops a running turn on a
     # plan sender's interrupt, applies a plan change at its next run, and passes typed
     # and sent prompts through the pre_user hook.
@@ -173,7 +173,7 @@ LOCAL_HOST_BINARY = {
     # before the move keeps its key and names `thalamus-pi` as its carrier, and a call
     # after it has this module's key.
     "thalamus-harness-module pi_head::open::tests::moved::real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls",
-    # PI_BIN (Pi 1.5.0), Node on PATH, python3 (loopback model) and a clean
+    # PI_BIN (Pi 1.5.2), Node on PATH, python3 (loopback model) and a clean
     # build (the extension folder is named by its commit): the module starts a listed head's
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
     # attached again, and `pi-head remove` stops it with no Pi left.
@@ -236,7 +236,7 @@ LOCAL_HOST_BINARY = {
     # and the run keeps Pi's own error.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_limit_report_without_an_admission_leaves_pis_error",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_a_refusal_told_to_the_plugin_ends_the_run_as_an_account_wait",
-    # THALAMUS_OPENCODE2_BIN (2.2.3) and python3 (loopback model): the module starts the
+    # THALAMUS_OPENCODE2_BIN (2.3.0) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
@@ -298,11 +298,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
     "thalamus-harness-module runner::tests_opencode2_real::view_window::real_opencode2_undo_view_reopens_an_earlier_cut_without_a_whole_read",
-    # OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN: an undo behind the applied view's cut
+    # OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN: an undo behind the applied view's cut
     # refuses the view by name, the next view applies, and no read starts at the
     # session's start.
     "thalamus-harness-module runner::tests_opencode2_real::view_window::real_opencode2_an_undo_behind_the_cut_refuses_the_view_and_the_next_view_applies",
-    # OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN and python3: a view edits real
+    # OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN and python3: a view edits real
     # image-bearing tool results, including kept rows restored below a marker.
     "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_then_removes_attachments",
     "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_removes_attachments_only",
@@ -353,7 +353,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_pages_larger_than_one_reply",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_completes_with_its_late_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_outlives_five_minutes",
-    # THALAMUS_OPENCODE2_BIN (OpenCode 2.2.3) or PI_BIN (Pi 1.5.0), and python3: the
+    # THALAMUS_OPENCODE2_BIN (OpenCode 2.3.0) or PI_BIN (Pi 1.5.2), and python3: the
     # person's steer hands back a waiting call, whose late result then comes as a notice,
     # and `session.stop_all` ends the turn and asks every provider to stop.
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
@@ -365,7 +365,7 @@ LOCAL_HOST_BINARY = {
     # call with reason `urgent_notice`, whose late result then comes as a notice.
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call",
     "thalamus-harness-module runner::tests_call_yield::real_pi_the_owners_urgent_message_hands_back_a_waiting_call",
-    # PI_BIN (Pi 1.5.0) and python3: a Stop while a plan tool call is out answers within
+    # PI_BIN (Pi 1.5.2) and python3: a Stop while a plan tool call is out answers within
     # seconds, rather than waiting on Pi's next model step until its deadline.
     "thalamus-harness-module runner::tests_call_yield::real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_on_an_idle_session_cost_a_few_messages",
@@ -584,7 +584,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_children_are_billed_before_they_go",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_payer_rows_join_the_childs_stored_answers",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_gone_or_undeletable_fork_child_is_settled",
-    # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
+    # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.326, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and
     # a placeholder key, runs a plan tool, takes a steer into a running turn, stops a turn,
@@ -891,7 +891,7 @@ LOCAL_HOST_BINARY = {
     # probes/claude-code/fake_provider.mjs; a real subagent calls the session's MCP server
     # without spending API quota.
     "thalamus-harness-claude mcp::tests::live::real_claude_subagent_tool_attribution",
-    # THALAMUS_CLAUDE_CODE_BIN: Claude Code 2.1.318 with private HOME, XDG and config folders, a
+    # THALAMUS_CLAUDE_CODE_BIN: Claude Code 2.1.326 with private HOME and data, cache, state and config folders, a
     # dummy key, and the spike's stand-in model (probes/claude-code-spike/standin.py, python3):
     # a plan tool runs through the module's MCP server and tool lane, and every request carries
     # only the plan's system text and tools; a call held past Claude Code's idle limit is kept
@@ -927,7 +927,7 @@ LOCAL_BENCHMARKS = {
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_by_turns_taken",
     # The plugin's whole hook and module wait for asked and unasked tool-result requests
     # on an OpenCode 2 head, by window size (100, 500 and 1,000 messages), with OpenCode
-    # 2.2.3 in THALAMUS_OPENCODE2_BIN. Release, alone.
+    # 2.3.0 in THALAMUS_OPENCODE2_BIN. Release, alone.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_unasked_step_cost_by_window_size",
     # What each model request's step answer and its compaction part cost on a Pi head
     # through Pi's step route, by the same window sizes. Release mode, --nocapture, alone.

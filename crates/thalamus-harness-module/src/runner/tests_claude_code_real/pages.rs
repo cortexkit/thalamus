@@ -1785,7 +1785,7 @@ async fn stop_all(rig: &Rig, routed: &Routed) -> Case {
 /// Every case, recorded in one run: the stand-in provider's cases on one module, then the
 /// legacy-id upgrade on a module of its own, which it restarts. See the module's comment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_the_pages_apps_read() {
     let rig = Rig::start("real-claude-code-pages").await;
     let routed = rig.route_through_gateway().await;

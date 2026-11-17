@@ -5,7 +5,7 @@ use std::time::Duration;
 /// The real host has undone the newest marker's cut, while a restored provider view
 /// starts at an earlier surviving cut. Only the suffix of that earlier cut is read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_undo_view_reopens_an_earlier_cut_without_a_whole_read() {
     use crate::logging::tests::Lines;
     use crate::neutral::views::WindowBase;
@@ -133,7 +133,7 @@ async fn real_opencode2_undo_view_reopens_an_earlier_cut_without_a_whole_read() 
 /// the change and the view refused, naming the cut, and the next view the provider hands
 /// over applies at the next turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_undo_behind_the_cut_refuses_the_view_and_the_next_view_applies() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};

@@ -221,7 +221,7 @@ pub(crate) fn check(report: &Value, vault: &StandIn) {
 /// The shared OpenCode 2 server, started by the module with the relay switched on, loads
 /// a stand-in auth plugin that reads its share through the accessor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN"]
 async fn real_opencode2_auth_plugin_reads_its_share_through_the_vault_relay() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
@@ -229,7 +229,7 @@ async fn real_opencode2_auth_plugin_reads_its_share_through_the_vault_relay() {
         .try_init();
     let executable = std::path::PathBuf::from(
         std::env::var_os("THALAMUS_OPENCODE2_BIN")
-            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.2.3"),
+            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.3.0"),
     );
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     // A short label: the relay's socket path lives under it.
@@ -407,7 +407,7 @@ fn relayed_host(
 ) -> (crate::opencode2::Opencode2Host, super::Relay, Arc<StandIn>) {
     let executable = std::path::PathBuf::from(
         std::env::var_os("THALAMUS_OPENCODE2_BIN")
-            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.2.3"),
+            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.3.0"),
     );
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     std::fs::write(
@@ -456,7 +456,7 @@ fn relayed_host(
 /// folder as done. A missing method degrades module health until a later start can
 /// sign in with that method too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN"]
 async fn real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
@@ -563,7 +563,7 @@ async fn real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin() 
 /// share. The Thalamus plugin, loading later, installs no second accessor: the one the
 /// auth plugin found is the one every plugin sees after the server is up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN"]
 async fn real_opencode2_auth_plugins_find_the_vault_accessor_while_they_load() {
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)

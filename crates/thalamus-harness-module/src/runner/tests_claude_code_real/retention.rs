@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.318 tests of a Claude Code session's retention (llm-runner
+//! Real Claude Code 2.1.326 tests of a Claude Code session's retention (llm-runner
 //! `retention`): once a session expires, every read answers `expired` and Claude Code's
 //! process stops, while the session's folder, with Claude Code's session file in it, is
 //! kept for Astrocyte, which bills from it. The folder is deleted only once Astrocyte's
@@ -48,7 +48,7 @@ async fn reads_expired(rig: &Rig, binding: &super::super::Binding, expired_at_ms
 /// deletes the folder and the session's entry once the hour has passed, finishing the
 /// runner's cleanup of the session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_keeps_an_expired_sessions_file_until_astrocyte_has_read_it() {
     // The module root sits in a data home of the test's own, where the module looks for
     // Astrocyte's acknowledgement file.

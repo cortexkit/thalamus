@@ -87,7 +87,7 @@ fn assert_account_error(status: &Value, expected: &Value) {
 /// maps routing's code to, routing's code and the times it named; no request reached the
 /// model. The head carries the same code and times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_runs_refused_an_account_end_with_routings_answer() {
     let rig = Rig::start("real-claude-code-account-wait").await;
     let routed = rig.route_through_gateway().await;
@@ -165,7 +165,7 @@ async fn real_claude_code_runs_refused_an_account_end_with_routings_answer() {
 /// refusal, and Claude Code's retries meet the same. The run ends as a selection refused,
 /// an account wait, with no routing code, since routing said nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_run_with_routing_unreachable_ends_as_a_selection_refused() {
     use std::sync::atomic::Ordering::Relaxed;
     let rig = Rig::start("real-claude-code-account-unreachable").await;

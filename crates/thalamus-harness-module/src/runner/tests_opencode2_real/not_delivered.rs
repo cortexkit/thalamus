@@ -4,7 +4,7 @@ use super::*;
 /// The real server stays available for reads. Only the holder's prompt connection is
 /// refused, before forwarding, so the retry rests on its typed answer, not a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_unreachable_server_retries_once_then_never_receives_the_prompt() {
     #[cfg(all(feature = "test-support", debug_assertions))]
     run().await;

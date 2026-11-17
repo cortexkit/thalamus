@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.318 tests of the run limits a Claude Code session honours, all held
+//! Real Claude Code 2.1.326 tests of the run limits a Claude Code session honours, all held
 //! by the module rather than by Claude Code: the step limit (`stop_when.max_steps`) at the
 //! MCP gate and the gateway, the output cap (`generation.max_output_tokens`) as each
 //! request's `max_tokens`, and `tools: []` as a session offered no tool. They use the
@@ -67,7 +67,7 @@ fn retried_429() -> crate::claude_code::gateway::tests::Reply {
 /// wrote for the stopped turn as it wrote them, and that run counts its own steps: its
 /// text answer completes it after one step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_ends_a_run_at_its_step_limit() {
     let rig = Rig::start("real-claude-code-max-steps").await;
     let routed = rig.route_through_gateway().await;
@@ -219,7 +219,7 @@ async fn real_claude_code_ends_a_run_at_its_step_limit() {
 /// A run whose step limit is one and whose only step answers in words completes, as does
 /// one whose limit is three: neither is stopped, and no request follows the answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_completes_a_run_that_answers_within_its_step_limit() {
     let rig = Rig::start("real-claude-code-max-steps-text").await;
     let routed = rig.route_through_gateway().await;
@@ -245,7 +245,7 @@ async fn real_claude_code_completes_a_run_that_answers_within_its_step_limit() {
 /// system block, through the module's gateway, on a fresh launch and after a module
 /// restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_caps_each_request_at_the_sessions_output_cap() {
     let mut rig = Rig::start("real-claude-code-output-cap").await;
     let _gateway = rig.through_gateway().await;
@@ -297,7 +297,7 @@ async fn real_claude_code_caps_each_request_at_the_sessions_output_cap() {
 /// after a module restart each go to the model (the gateway refuses none of them) with
 /// no tool, and complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_offers_a_no_tools_session_no_tool() {
     let mut rig = Rig::start("real-claude-code-no-tools").await;
     let _gateway = rig.through_gateway().await;

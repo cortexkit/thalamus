@@ -407,7 +407,7 @@ pub(super) async fn run() {
     let target = Target::from_env();
     let claude = PathBuf::from(
         std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
-            .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.318"),
+            .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.326"),
     );
     let root = crate::tests::scratch::scratch("real-claude-code-compaction-live");
     let home = if target.live() {
