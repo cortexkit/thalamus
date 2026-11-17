@@ -139,3 +139,43 @@ test("a finished reply is the same bytes under both conversions", () => {
     }
   }
 });
+
+// OpenCode 2.2.3 sent the reasoning of a failed or interrupted reply back as plain text,
+// which Anthropic refuses as reasoning extraction. Neither conversion may do that: the
+// 2.2.3 form leaves such reasoning out, and the 2.3.0 form sends it only as reasoning.
+test("no conversion sends a failed or interrupted reply's reasoning back as text", () => {
+  const failed = fake<StoredRow>({
+    id: "msg_a",
+    type: "assistant",
+    model: { providerID: "anthropic", id: "claude-opus-5-5" },
+    error: { type: "aborted", message: "stopped" },
+    content: [
+      { type: "reasoning", text: "thinking", native: { signature: "s1" }, time: { created: 1, completed: 2 } },
+      { type: "text", text: "ok", native: { id: "t1" } },
+    ],
+  });
+  const interrupted = fake<StoredRow>({
+    id: "msg_i",
+    type: "assistant",
+    model: { providerID: "anthropic", id: "claude-opus-5-5" },
+    finish: "stop",
+    content: [
+      { type: "reasoning", text: "half a thought", time: { created: 1 } },
+      { type: "text", text: "done" },
+    ],
+  });
+  for (const conversion of ["2.2.3", "2.3.0"] as const) {
+    for (const row of [failed, interrupted]) {
+      const messages: Array<{ content: unknown }> = JSON.parse(JSON.stringify(restoreRow(row, model, undefined, "restored", conversion)));
+      const parts = messages.flatMap((message): Array<{ type: string; text?: string }> =>
+        Array.isArray(message.content) ? message.content : [{ type: "text", text: String(message.content) }]);
+      const texts = parts.flatMap((part) => (part.type === "text" ? [part.text ?? ""] : []));
+      assert.ok(!texts.some((text) => text.includes("thinking") || text.includes("half a thought")),
+        `${conversion} sent reasoning as text: ${JSON.stringify(parts)}`);
+    }
+  }
+  // The 2.2.3 form keeps the rest of the reply.
+  assert.deepEqual(JSON.parse(JSON.stringify(restoreRow(failed, model, undefined, "restored", "2.2.3"))), [
+    { id: "msg_a", role: "assistant", content: [{ type: "text", text: "ok" }] },
+  ]);
+});

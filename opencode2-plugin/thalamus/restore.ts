@@ -117,8 +117,9 @@ export type ResultOrder = "handed" | "restored";
  * Which of OpenCode's conversions a restored assistant row follows. They differ only for
  * a reply that failed (`error` other than `aborted`) or was cut off (no `finish`):
  *
- * - `"2.2.3"` keeps every part of such a reply, sends its reasoning back as plain text
- *   and its provider state not at all.
+ * - `"2.2.3"` keeps every part of such a reply except its reasoning, and sends its
+ *   provider state not at all. (OpenCode 2.2.3 itself sent that reasoning back as plain
+ *   text; this form leaves it out, see `restoreRow`.)
  * - `"2.3.0"` keeps a failed reply only up to its last local call that ran, drops calls
  *   that never ran (an input error stays, so the model can reissue the call), drops
  *   reasoning no output followed, and doesn't send back the provider state of the
@@ -203,12 +204,16 @@ export function restoreRow(
       continue;
     }
     if (part.type === "reasoning") {
-      if (part.text !== "" || (reuse && !reasoningInterrupted && native !== undefined)) {
-        content.push({
-          type: row.error === undefined && !reasoningInterrupted ? "reasoning" : "text",
-          text: part.text,
-          providerMetadata: reuse && !reasoningInterrupted ? providerMetadata(native) : undefined,
-        });
+      // OpenCode 2.2.3 sent the reasoning of a failed or interrupted reply back as plain
+      // text. That puts the model's reasoning into the prompt as ordinary text, which
+      // Anthropic refuses as reasoning extraction (copying model output back in, against
+      // its terms; repeated, it can get the signed-in account suspended), so it is left
+      // out instead, whatever the view's epoch. Such a reply's reasoning has no
+      // signature that could be sent back, so leaving it out is the only form that stays
+      // reasoning. Reasoning takes no part number, so numbering is unchanged.
+      if (row.error !== undefined || reasoningInterrupted) continue;
+      if (part.text !== "" || (reuse && native !== undefined)) {
+        content.push({ type: "reasoning", text: part.text, providerMetadata: reuse ? providerMetadata(native) : undefined });
       }
       continue;
     }
