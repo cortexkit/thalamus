@@ -132,3 +132,61 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
     );
     assert!(host.unknown().is_none(), "{:?}", host.unknown());
 }
+
+/// An ending recorded for a holder that isn't proven gone ends nothing: the server stays
+/// Unknown, as when a holder doesn't answer, its runs stay open, no caller is handed the
+/// server, and the ending stays recorded for a later reach.
+#[tokio::test]
+async fn an_ending_whose_holder_isnt_proven_gone_ends_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let (_, ledger) = crate::tests::open(&root.join("store.db"));
+    let host = Arc::new(Opencode2Host::new(
+        ledger,
+        Config {
+            executable: root.join("opencode"),
+            plugin: root.join("plugin"),
+            providers: json!({}),
+            hosts: Default::default(),
+        },
+        &root,
+    ));
+    let ends = Arc::new(AtomicUsize::new(0));
+    let seam_ends = ends.clone();
+    let _ = host.seams.end_runs.set(Box::new(move |_reason| {
+        seam_ends.fetch_add(1, SeqCst);
+        Box::pin(async { Ok(()) })
+    }));
+    let _ = host.seams.launch.set(Box::new(|| {
+        Ok(Arc::new(
+            Client::new(thalamus_harness_opencode::http::ServerEndpoint {
+                base_url: "http://127.0.0.1:9/".into(),
+                password: "unused".into(),
+            })
+            .unwrap(),
+        ))
+    }));
+    // This process stands for the holder: it runs.
+    let running = thalamus_harness::process_identity::read_identity(std::process::id())
+        .unwrap()
+        .unwrap();
+    let recorded = ending::Ending {
+        holder: running,
+        reason: crate::runner::held_ends::HOST_GONE_AT_START.into(),
+    };
+    ending::record(&host.ending_path(), &recorded).unwrap();
+
+    let refused = host
+        .client()
+        .await
+        .err()
+        .expect("the server was handed out");
+    assert_eq!(refused["error"], "host_unknown", "{refused}");
+    assert_eq!(ends.load(SeqCst), 0, "runs ended for a holder not proven gone");
+    assert!(host.unknown().is_some());
+    assert_eq!(
+        ending::read(&host.ending_path()).unwrap(),
+        Some(recorded),
+        "the ending was dropped"
+    );
+}

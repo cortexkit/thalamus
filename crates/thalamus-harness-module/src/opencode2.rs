@@ -525,6 +525,9 @@ struct TestSeams {
     launch: OnceLock<Box<dyn Fn() -> Result<Arc<Client>, Value> + Send + Sync>>,
     /// How many times a caller started waiting for another caller's ending.
     waits: std::sync::atomic::AtomicUsize,
+    /// While set, ending an ended server's runs fails, as for a module instance that dies
+    /// after reaching the next server and before those runs end.
+    fail_endings: std::sync::atomic::AtomicBool,
     /// How long a stop waits for the server to be proven gone, in place of [`STOP_WITHIN`].
     stop_within: OnceLock<std::time::Duration>,
     /// Run once a server to be replaced has been stopped and its attachment dropped,
@@ -2158,6 +2161,17 @@ impl Opencode2Host {
     /// the next server, each prompt the ended one left waiting and never stored.
     async fn end_runs(&self, reason: &str, client: &Arc<Client>) -> Result<(), Value> {
         #[cfg(test)]
+        if self
+            .seams
+            .fail_endings
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(refusal(
+                "host_unavailable",
+                "this instance stopped before ending the ended server's runs",
+            ));
+        }
+        #[cfg(test)]
         if let Some(seam) = self.seams.end_runs.get() {
             return seam(reason.to_owned()).await;
         }
@@ -2713,6 +2727,15 @@ impl Opencode2Host {
     /// when it can't.
     pub async fn start_server(&self) -> Result<(), Value> {
         self.client().await.map(|_| ())
+    }
+
+    /// Make every later ending of an ended server's runs fail, as for a module instance
+    /// that dies after reaching the next server and before those runs end.
+    #[cfg(test)]
+    pub(crate) fn fail_endings_for_test(&self) {
+        self.seams
+            .fail_endings
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Stop the server and start a new one, which runs the logins again. Dropping the
@@ -4156,11 +4179,11 @@ mod tests {
         );
     }
 
-    /// A dead holder's runs end once, by the one caller that claimed the ending. A second
-    /// caller that finds the holder gone meanwhile waits for that ending rather than ending
-    /// the runs again, and no server starts until it is over: a second, late ending would
-    /// end the runs of the server started after the first, since ending a held host's runs
-    /// ends every live OpenCode 2 run.
+    /// A dead holder's runs end once, by the one caller that claimed the ending, through the
+    /// next server, which is reached first and handed to no caller until those runs have
+    /// ended. A second caller that finds the holder gone meanwhile waits for that ending
+    /// rather than ending the runs again: a second, late ending would end the runs begun on
+    /// the next server, since ending a held host's runs ends every live OpenCode 2 run.
     #[tokio::test]
     async fn a_dead_holders_runs_end_once_and_spare_the_next_servers_runs() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -4211,8 +4234,11 @@ mod tests {
         std::fs::create_dir_all(&host.holders_dir).unwrap();
         crate::holder::record::write_record(&host.record_path(), &record).unwrap();
 
-        // The runs on the server, by name: live or ended.
-        let runs = Arc::new(Mutex::new(BTreeMap::<&str, bool>::new()));
+        // The runs on the servers, by name: live or ended.
+        let runs = Arc::new(Mutex::new(BTreeMap::<&str, bool>::from([(
+            "on the dead server",
+            true,
+        )])));
         let ends = Arc::new(AtomicUsize::new(0));
         let launches = Arc::new(AtomicUsize::new(0));
         let (entered, entered_seen) = tokio::sync::oneshot::channel::<()>();
@@ -4239,13 +4265,9 @@ mod tests {
             })
         }));
         assert!(set.is_ok());
-        let seam_runs = runs.clone();
         let seam_launches = launches.clone();
         let set = host.seams.launch.set(Box::new(move || {
-            // A new server starts, and a run begins on it straight away.
-            if seam_launches.fetch_add(1, SeqCst) == 0 {
-                seam_runs.lock().unwrap().insert("on the new server", true);
-            }
+            seam_launches.fetch_add(1, SeqCst);
             Ok(Arc::new(
                 Client::new(thalamus_harness_opencode::http::ServerEndpoint {
                     base_url: "http://127.0.0.1:9/".into(),
@@ -4256,16 +4278,22 @@ mod tests {
         }));
         assert!(set.is_ok());
 
-        let reach = |host: &Arc<Opencode2Host>| {
+        // A caller that gets the server begins a run on it straight away.
+        let reach = |host: &Arc<Opencode2Host>, run: &'static str| {
             let host = host.clone();
-            tokio::spawn(async move { host.client().await.map(|_| ()) })
+            let runs = runs.clone();
+            tokio::spawn(async move {
+                host.client().await.map(|_| {
+                    runs.lock().unwrap().insert(run, true);
+                })
+            })
         };
-        let first_caller = reach(&host);
+        let first_caller = reach(&host, "the first caller's");
         tokio::time::timeout(std::time::Duration::from_secs(10), entered_seen)
             .await
             .expect("the first caller never began ending the runs")
             .unwrap();
-        let second_caller = reach(&host);
+        let second_caller = reach(&host, "the second caller's");
         // The second caller either waits for the first one's ending, or finishes without.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while host.seams.waits.load(SeqCst) == 0 && !second_caller.is_finished() {
@@ -4276,27 +4304,41 @@ mod tests {
         .expect("the second caller neither waited nor finished");
         let second_waited = !second_caller.is_finished();
         let launched_during_the_ending = launches.load(SeqCst);
+        let recorded_during_the_ending = ending::read(&host.ending_path()).unwrap();
         release.send(()).unwrap();
         first_caller.await.unwrap().unwrap();
         second_caller.await.unwrap().unwrap();
         // A later caller reaches a server again, and ends nothing either.
-        host.client().await.unwrap();
+        reach(&host, "a later caller's").await.unwrap().unwrap();
 
         assert_eq!(
-            runs.lock().unwrap().get("on the new server"),
-            Some(&true),
-            "the run on the new server was ended by the dead holder's second ending"
+            *runs.lock().unwrap(),
+            BTreeMap::from([
+                ("on the dead server", false),
+                ("the first caller's", true),
+                ("the second caller's", true),
+                ("a later caller's", true),
+            ]),
+            "a run on the next server was ended by the dead holder's ending"
         );
         assert_eq!(ends.load(SeqCst), 1, "the dead holder's runs ended twice");
         assert!(
             second_waited,
             "the second caller didn't wait for the ending"
         );
+        // The next server is reached before the dead one's runs end, for the prompts the
+        // dead one left waiting to be withdrawn through it, and is handed to no caller
+        // until they have ended.
         assert_eq!(
-            launched_during_the_ending, 0,
-            "a server started while the dead holder's runs were being ended"
+            launched_during_the_ending, 1,
+            "the next server wasn't reached first"
         );
-        assert!(launches.load(SeqCst) >= 1, "no new server started");
+        assert_eq!(
+            recorded_during_the_ending.map(|ended| ended.holder),
+            Some(record.holder.identity.clone()),
+            "the dead holder's ending wasn't recorded while its runs were open"
+        );
+        assert_eq!(ending::read(&host.ending_path()).unwrap(), None);
     }
 
     /// While the vault relay is switched on, the server and its logins load the vault
