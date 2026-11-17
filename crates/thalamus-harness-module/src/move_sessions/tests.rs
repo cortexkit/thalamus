@@ -245,6 +245,12 @@ async fn moved_send_notice_sequences_continue_without_reusing_message_ids() {
         )
         .unwrap();
         conn.execute("DELETE FROM harness_runner_send", []).unwrap();
+        conn.execute_batch(
+            "DELETE FROM harness_send_notice_position;
+            DELETE FROM harness_send_notice_sequence;
+            DELETE FROM harness_fact_outbox; DELETE FROM harness_fact_metrics;",
+        )
+        .unwrap();
     }
     {
         let (db, ledger) = crate::tests::open(&stores.from);
@@ -270,7 +276,7 @@ async fn moved_send_notice_sequences_continue_without_reusing_message_ids() {
         }
         assert_eq!(
             db.with_read(|c| c.query_row(
-                "SELECT seq FROM harness_send_notice_position WHERE session_ref=?1",
+                "SELECT seq FROM harness_send_notice_sequence WHERE session_ref=?1",
                 [&stores.from_ref],
                 |r| r.get::<_, u64>(0)
             ))
@@ -293,7 +299,7 @@ async fn moved_send_notice_sequences_continue_without_reusing_message_ids() {
         .write(&stores.to_ref, |tx| tx.put_run(&run.run_id, &run))
         .unwrap();
     let (seq,id,body): (u64,String,String) = db.with_read(|c|c.query_row(
-        "SELECT p.seq,o.event_id,o.body FROM harness_send_notice_position p CROSS JOIN harness_fact_outbox o WHERE p.session_ref=?1 AND o.event_name='send_state.aft'",
+        "SELECT p.seq,o.event_id,o.body FROM harness_send_notice_sequence p CROSS JOIN harness_fact_outbox o WHERE p.session_ref=?1 AND o.event_name='send_state.aft'",
         [&stores.to_ref], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))).unwrap();
     assert_eq!(seq, 8);
     assert_eq!(id, format!("{}:move-send:8", stores.to_ref));

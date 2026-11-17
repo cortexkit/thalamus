@@ -41,6 +41,74 @@ fn observation(id: &str, kind: &str) -> Value {
 }
 
 #[tokio::test]
+async fn send_state_publishers_discover_new_kinds_without_blocking_other_streams() {
+    let store = store("send-discovery");
+    let health = Arc::new(crate::health::Health::default());
+    let bus = Arc::new(FakeBus::default());
+    *bus.refuse_id.lock().unwrap() = Some("stuck".into());
+    start_send_publishers(store.clone(), bus.clone(), &health);
+    // Discovery is already running when these senders first appear, as on a live start.
+    tokio::task::yield_now().await;
+    store
+        .with_conn_fenced(|tx| {
+            for (kind, id) in [
+                ("send_state.no-consumer", "stuck"),
+                ("send_state.new-reader", "accepted"),
+            ] {
+                queue(
+                    tx,
+                    &Notice::fact(
+                        kind,
+                        id.into(),
+                        r#"{"send_id":"id","seq":1,"session_ref":"s","state":"pending","v":1}"#
+                            .into(),
+                    ),
+                )?;
+            }
+            skipped(tx, "send_state.oversize-only", "body_too_large")?;
+            route(
+                tx,
+                "route-ok",
+                "route.account_observe",
+                &observation("route-ok", "attempt"),
+            )
+        })
+        .unwrap();
+    let route = Publisher::open(store.clone(), ROUTE_FACT).unwrap();
+    assert!(route.flush_batch(bus.as_ref()).await);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, _, metrics) = health.report();
+            if metrics["components"]["send_state.new-reader"]["published"] == 1
+                && metrics["components"]["send_state.no-consumer"]["failures"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+                && metrics["components"]["send_state.oversize-only"]["call_only"]["body_too_large"]
+                    == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a missing consumer must not prevent another sender's publication");
+    let sent = bus.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().any(|n| n.event_key == "accepted"));
+    assert!(sent.iter().any(|n| n.event_key == "route-ok"));
+    let skipped = Arc::new(Mutex::new(BTreeMap::new()));
+    assert_eq!(
+        warn_skipped(&store, "send_state.oversize-only", &skipped, 1).unwrap(),
+        1
+    );
+    assert_eq!(
+        warn_skipped(&store, "send_state.oversize-only", &skipped, 2).unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn bus_failure_is_counted_without_degrading_health() {
     let store = store("fact-health");
     let publisher = Publisher::open(store.clone(), ROUTE_FACT).unwrap();

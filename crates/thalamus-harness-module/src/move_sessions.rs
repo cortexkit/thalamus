@@ -178,6 +178,7 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_session_part", SessionParts),
         ("harness_runner_send", SessionRef),
         ("harness_send_notice_position", SessionRef),
+        ("harness_send_notice_sequence", SessionRef),
         ("harness_runner_run", SessionRef),
         ("harness_runner_adopt", SessionRef),
         ("harness_runner_event", SessionRef),

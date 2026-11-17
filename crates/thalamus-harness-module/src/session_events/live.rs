@@ -353,13 +353,18 @@ fn wire(notice: &Notice) -> (async_nats::HeaderMap, bytes::Bytes) {
 mod tests {
     #[test]
     fn send_state_wire_is_the_raw_json_notice_with_a_dedup_id() {
-        for (sender, kind) in crate::runner::send_events::READERS {
+        for sender in ["occipital", "aft", "readerless-module"] {
+            let kind = format!("send_state.{sender}");
             let body = r#"{"v":1,"session_ref":"s","send_id":"id","seq":1,"state":"pending"}"#;
-            let notice = super::Notice::fact(kind, "s:id:1".into(), body.into());
+            let notice = super::Notice::fact(&kind, "s:id:1".into(), body.into());
             let (headers, payload) = super::wire(&notice);
             assert_eq!(payload.as_ref(), body.as_bytes());
             assert_eq!(headers.get("Nats-Msg-Id").unwrap().as_str(), "s:id:1");
-            assert_eq!(headers.len(), 2);
+            assert_eq!(headers.get("kind").unwrap().as_str(), "send_state");
+            assert_eq!(headers.get("session_ref").unwrap().as_str(), "s");
+            assert_eq!(headers.get("send_id").unwrap().as_str(), "id");
+            assert_eq!(headers.get("seq").unwrap().as_str(), "1");
+            assert_eq!(headers.len(), 6);
             assert_eq!(
                 notice.subject("account").unwrap(),
                 format!("ck.account.event.thalamus-harness.send_state.v1.{sender}")

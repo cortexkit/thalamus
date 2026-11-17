@@ -164,6 +164,20 @@ impl Notice {
         ]);
         if !self.is_fact() {
             headers.insert("session_ref".into(), self.session_ref.clone());
+        } else if crate::runner::send_events::sender(&self.event_name).is_some() {
+            // The labels let subscribers filter without interpreting the JSON body.
+            let body: Value = serde_json::from_str(&self.body).expect("stored send-state body");
+            headers.insert("kind".into(), "send_state".into());
+            for name in ["session_ref", "send_id"] {
+                headers.insert(
+                    name.into(),
+                    body[name].as_str().expect("send-state id").into(),
+                );
+            }
+            headers.insert(
+                "seq".into(),
+                body["seq"].as_u64().expect("send-state seq").to_string(),
+            );
         }
         if let Some(agent) = &self.agent {
             headers.insert("agent".into(), agent.clone());
