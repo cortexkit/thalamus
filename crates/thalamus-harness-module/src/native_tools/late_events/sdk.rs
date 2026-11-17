@@ -2,7 +2,7 @@
 //! beside its reader keeps credential maintenance alive across idle periods.
 use super::{relative_subject, Bus, Delivery, Receipt, DURABLE, RETRY};
 use async_trait::async_trait;
-use cortexkit_bus_client::{BusClient, BusClientOptions, EventDelivery, EventItem, EventReader};
+use cortexkit_bus_client::{BusClient, EventDelivery, EventItem, EventReader};
 use cortexkit_bus_naming::{AccountNames, EventSubject};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -35,11 +35,7 @@ struct Connect(Arc<crate::session_events::live::LiveBus>);
 #[async_trait]
 impl Connector for Connect {
     async fn bind(&self) -> Result<Box<dyn Reader>, &'static str> {
-        let consumer = self.0.consumer().await?;
-        let opts = BusClientOptions::new(crate::MODULE_ID).map_err(|_| "bus_module")?;
-        let client = BusClient::connect(consumer, opts)
-            .await
-            .map_err(|_| "bus_connect")?;
+        let client = self.0.client().await?;
         // The service provisions the durable and filters. The SDK only attaches and
         // rebinds it when the module credential is replaced.
         let reader = client
@@ -50,7 +46,7 @@ impl Connector for Connect {
     }
 }
 struct SdkReader {
-    client: BusClient,
+    client: Arc<BusClient>,
     reader: EventReader,
 }
 #[async_trait]
@@ -113,6 +109,9 @@ impl Receipt for SdkReceipt {
     }
     async fn retry(&self) -> Result<(), &'static str> {
         self.0.nak(RETRY).await.map_err(|_| "bus_nak")
+    }
+    async fn term(&self) -> Result<(), &'static str> {
+        self.0.term().await.map_err(|_| "bus_reader_term")
     }
 }
 #[async_trait]

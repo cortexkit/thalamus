@@ -19,6 +19,7 @@ pub(crate) struct Delivery {
 pub(crate) trait Receipt: Send + Sync {
     async fn ack(&self) -> Result<(), &'static str>;
     async fn retry(&self) -> Result<(), &'static str>;
+    async fn term(&self) -> Result<(), &'static str>;
 }
 
 #[async_trait]
@@ -65,7 +66,16 @@ fn decode(subject: &str, body: &[u8]) -> Result<Ready, &'static str> {
 }
 
 pub(super) async fn receive(ledger: &SharedLedger, delivery: Delivery) -> Result<(), &'static str> {
-    let ready = decode(&delivery.subject, &delivery.body)?;
+    let ready = match decode(&delivery.subject, &delivery.body) {
+        Ok(ready) => ready,
+        Err(reason) => {
+            // Retrying an invalid late-results record can block every later
+            // delivery on the module's late-results durable indefinitely.
+            tracing::warn!(target: "native_tools", reason, subject = %delivery.subject,
+                body_len = delivery.body.len(), "undecodable late-results bus record terminated");
+            return delivery.receipt.term().await;
+        }
+    };
     apply(ledger, &ready, delivery.receipt.as_ref()).await
 }
 
@@ -118,9 +128,25 @@ pub(crate) fn start(ledger: SharedLedger, bus: Arc<dyn Bus>) -> tokio::task::Joi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     const SUBJECT: &str = "event.aft.late_result_ready.v1.thalamus-harness";
+
+    pub(crate) const AFT_BODY: &[u8] = br#"{"call_key":"msg_1eb08a65f001XpUjFVsPmFimXQ/toolu_01DWpfJh551v257o9U6Pg1Dt","outcome":"ok"}"#;
+
+    pub(crate) fn assert_aft_hint(subject: &str, body: &[u8]) {
+        assert_eq!(
+            decode(subject, body),
+            Ok(Ready {
+                provider: "aft".into()
+            })
+        );
+    }
+
+    #[test]
+    fn late_bus_decode_accepts_the_live_aft_inline_body() {
+        assert_aft_hint(SUBJECT, AFT_BODY);
+    }
 
     #[test]
     fn late_bus_decode_validates_the_hint_shape() {

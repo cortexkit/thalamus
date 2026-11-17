@@ -12,6 +12,7 @@ struct BusState {
     pending: VecDeque<String>,
     deliveries: usize,
     acks: usize,
+    terms: usize,
     crash_before_ack: bool,
 }
 struct MemoryReceipt {
@@ -40,6 +41,12 @@ impl Receipt for MemoryReceipt {
         Ok(())
     }
     async fn retry(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+    async fn term(&self) -> Result<(), &'static str> {
+        let mut state = self.state.lock().unwrap();
+        state.pending.pop_front().expect("term without an event");
+        state.terms += 1;
         Ok(())
     }
 }
@@ -86,21 +93,30 @@ impl Reader for MemoryReader {
             state.pending.front().expect("no pending event").clone()
         };
         let names = cortexkit_bus_naming::AccountNames::derive("our_account").unwrap();
+        let event = if provider == "wrong_subject" {
+            "unrelated"
+        } else {
+            "late_result_ready"
+        };
         let subject = names
             .parse_event_subject(&format!(
-                "ck.our_account.event.{provider}.late_result_ready.v1.thalamus-harness"
+                "ck.our_account.event.{provider}.{event}.v1.thalamus-harness"
             ))
             .unwrap();
         sdk::delivery(
             "our_account",
             &subject,
-            serde_json::to_vec(
-                &cortexkit_role_tool_provider::late_result_ready::LateResultReady::new(
-                    "msg_1/call_1",
-                    "ok",
-                ),
-            )
-            .unwrap(),
+            if provider == "invalid" {
+                b"not a late-result hint".to_vec()
+            } else {
+                serde_json::to_vec(
+                    &cortexkit_role_tool_provider::late_result_ready::LateResultReady::new(
+                        "msg_1/call_1",
+                        "ok",
+                    ),
+                )
+                .unwrap()
+            },
             Box::new(MemoryReceipt {
                 state: self.state.clone(),
                 ledger: self.ledger.clone(),
@@ -135,6 +151,49 @@ async fn delivered(rig: &Rig) {
         tokio::task::yield_now().await;
     }
     panic!("the bus wake did not deliver the held call's notice");
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_bus_undecodable_delivery_is_terminated_and_next_valid_delivery_is_applied() {
+    let log = test_log::Log::default();
+    let _guard = log.enter();
+    let rig = held_rig().await;
+    let bus = MemoryBus::default();
+    bus.state
+        .lock()
+        .unwrap()
+        .pending
+        .push_back("invalid".into());
+    bus.state
+        .lock()
+        .unwrap()
+        .pending
+        .push_back("wrong_subject".into());
+    bus.publish();
+    let reads = rig.yielding.named("late_results").len();
+    bus.deliver(&rig.ledger).await.unwrap();
+    bus.deliver(&rig.ledger).await.unwrap();
+    assert_eq!(rig.yielding.named("late_results").len(), reads);
+    assert_eq!(bus.state.lock().unwrap().terms, 2);
+    assert_eq!(bus.state.lock().unwrap().acks, 0);
+    rig.yielding
+        .finish("msg_1/call_1", "after the invalid hint");
+    bus.deliver(&rig.ledger).await.unwrap();
+    delivered(&rig).await;
+    let state = bus.state.lock().unwrap();
+    assert!(state.pending.is_empty());
+    assert_eq!(state.acks, 1);
+    assert_eq!(rig.notices.0.lock().unwrap().len(), 1);
+    assert!(rig.notices.0.lock().unwrap()[0]
+        .1
+        .text
+        .contains("after the invalid hint"));
+    assert_eq!(
+        log.events("undecodable late-results bus record terminated")
+            .len(),
+        2
+    );
+    assert!(log.events("late-results bus reader unavailable").is_empty());
 }
 
 #[tokio::test(start_paused = true)]
