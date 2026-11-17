@@ -309,9 +309,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c7b3e66605237d6dfd8cf230cf1db8505676bf4e7ec809cfffd12fc0a17aac"
+checksum = "588978c8989de0159c9b92489feac4cc425d341c4b890cea4cc2d38b32febce0"
 dependencies = [
  "base64",
  "serde",
@@ -322,6 +322,7 @@ dependencies = [
  "subc-protocol",
  "subc-transport",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3229,6 +3230,21 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "serde",
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
 
 [[package]]
 name = "zerotrie"
