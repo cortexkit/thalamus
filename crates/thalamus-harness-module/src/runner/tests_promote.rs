@@ -309,6 +309,7 @@ async fn a_send_not_held_as_queued_is_answered_by_its_fate() {
     let mut own = send("Own turn", "own-turn");
     own["delivery"] = json!(["idle_start"]);
     f.call(&owner(), "session.send", own).await.unwrap();
+    f.handover_finished(&reference()).await;
     f.observe(&reference()).await;
     assert_eq!(status(&f, "own-turn").await["delivered"]["as"], "turn");
     assert_eq!(

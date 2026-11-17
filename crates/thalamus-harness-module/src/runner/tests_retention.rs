@@ -99,6 +99,7 @@ async fn a_pi_head_refuses_a_sends_retention_before_anything_is_done_for_it() {
     .await
     .unwrap_or_else(|refusal| panic!("the send without retention was refused: {refusal:?}"));
     assert_eq!(mc.calls_to("transform.hook").len(), 1);
+    drop(runner.send_gate(&core.session_ref().unwrap()).await);
     let (_, sends, runs) = stored(&runner, &core);
     assert_eq!((sends.len(), runs.len()), (1, 1), "{sends:?} {runs:?}");
 }
