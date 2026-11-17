@@ -1298,7 +1298,7 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
     drop(gateway);
 }
 
-/// What the stand-in received from the gateway for a session of real Claude Code 2.1.318
+/// What the stand-in received from the gateway for a session of the accepted Claude Code
 /// whose plan names no compaction provider, over three turns (a plain one, a tool turn, a
 /// plain one): each main request's body, with what differs from one run of the test to the
 /// next written as a placeholder: the Claude Code session's id, the device id Claude Code
@@ -1349,17 +1349,18 @@ async fn uncompacted_requests(label: &str) -> Vec<String> {
 }
 
 /// The capture [`real_claude_code_without_a_compaction_provider_forwards_as_before`]
-/// compares with, taken with that test at commit 591b70116, the last build whose gateway
-/// rendered no compaction view for Claude Code: what every session's requests were then.
+/// compares with, recorded on Claude Code 2.1.326 with that test's capture override.
+/// Apart from the billing version and suffix, its four raw requests match the 2.1.318
+/// capture from commit 591b70116, before the gateway rendered compaction views.
 const UNCOMPACTED_CAPTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.318.json"
+    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.326.json"
 );
 
 /// A Claude Code session whose plan names no compaction provider is forwarded exactly as
-/// before the gateway rendered compaction views: every request the stand-in model receives
-/// equals, byte for byte, what it received on that build ([`UNCOMPACTED_CAPTURE`]), so no
-/// existing session's requests change. With `THALAMUS_CC_CAPTURE_TO` naming a file, the
+/// in the recorded baseline: every request the stand-in model receives equals,
+/// byte for byte, the recorded request ([`UNCOMPACTED_CAPTURE`]). With
+/// `THALAMUS_CC_CAPTURE_TO` naming a file, the
 /// test writes what it received there instead, which is how the capture was taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
