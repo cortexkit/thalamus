@@ -25,8 +25,8 @@ import type {
   ToolContext,
   ToolEditor,
 } from "./host.ts";
-import { FORK_BASE_UNAVAILABLE, branchMessages, createBaseFiles, rebuildFromMarker } from "./fork.ts";
-import type { BaseFiles, ForkBase } from "./fork.ts";
+import { FORK_BASE_UNAVAILABLE, createBaseFiles, forkQuestionMessages, rebuildFromMarker } from "./fork.ts";
+import type { BaseFiles, ForkBase, ForkEffortChange } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
 import { createAsks, followsToolResult } from "./asks.ts";
@@ -999,7 +999,7 @@ export function createThalamus({
     if (surface.fork) {
       timing.fork = true;
       stitcher.forget(event.sessionID);
-      return renderFork(ctx, event, surface.fork, timing.record);
+      return renderFork(ctx, event, surface.fork, timing.record, surface.effort);
     }
     // The lowering rules the plan's view renders by. A session without a view's epoch
     // renders by the rules every request was rendered by before epochs were recorded.
@@ -1329,8 +1329,10 @@ export function createThalamus({
   // A fork's model request (llm-runner `fork_answer`), in the head's empty child session:
   // the fork's base (`forkBase`), then the fork's earlier questions and answers and its
   // new question. The base is taken at the fork's first request and kept, so the fork
-  // answers from the same request whatever the head does afterwards.
-  async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep, record?: Gathered) {
+  // answers from the same request whatever the head does afterwards. `effort` is the
+  // question's lowered effort, when the module lowered it (`forkQuestionMessages`).
+  async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep, record?: Gathered,
+    effort?: ForkEffortChange) {
     let base = forkBases.get(fork.id) ?? baseFiles?.load(fork.id);
     if (!base) {
       // A fork that has asked before and lost its base must not be given another one:
@@ -1363,7 +1365,9 @@ export function createThalamus({
       options = { ...options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
     }
     event.system = base.head.system as SessionContext["system"];
-    event.messages = asRequestMessages([...base.messages, ...branchMessages(event.messages, new Set([...fork.branch, fork.question]))]);
+    const asked = forkQuestionMessages(event.messages, new Set([...fork.branch, fork.question]), fork.question, effort);
+    if (!asked) throw failure("thalamus_fork_effort_unplaced");
+    event.messages = asRequestMessages([...base.messages, ...asked]);
     event.tools = tools;
     event.options = options;
   }

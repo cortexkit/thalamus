@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { mkdtempSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BASE_FILE_KEPT_MS, branchMessages, createBaseFiles, notCarriedByJson } from "../fork.ts";
+import { BASE_FILE_KEPT_MS, branchMessages, createBaseFiles, forkQuestionMessages, notCarriedByJson } from "../fork.ts";
 import type { BaseFiles } from "../fork.ts";
 import type { HostContext, ModelRef, SessionContext, StoredRow, ToolCallEvent } from "../host.ts";
 import { createThalamus } from "../index.ts";
@@ -378,4 +378,23 @@ test("a fork's messages are those of its branch and its question, tool results w
   ]);
   const kept = branchMessages(messages, new Set(["q1", "a1", "q2"]));
   assert.deepEqual(kept, [messages[0], messages[1], messages[2], messages[5]]);
+});
+
+test("a lowered fork question carries one effort marker right before it, and no other", () => {
+  const switched = (effort: string, previous: string) => ({ role: "system", content: [{ type: "effort", effort, previous }] });
+  const messages = fake<Message[]>([
+    { id: "q1", role: "user", content: [] },
+    { id: "a1", role: "assistant", content: [] },
+    // OpenCode's own marker from the fork session's switch back to the head's variant.
+    switched("high", "low"),
+    { id: "q2", role: "user", content: [] },
+  ]);
+  const kept = new Set(["q1", "a1", "q2"]);
+  const marker = { role: "system", content: [{ type: "effort", effort: "low", previous: "high" }] };
+  assert.deepEqual(forkQuestionMessages(messages, kept, "q2", { effort: "low", previous: "high" }),
+    [messages[0], messages[1], marker, messages[3]]);
+  // Unlowered: OpenCode's own markers are left out, so an earlier lowering isn't carried.
+  assert.deepEqual(forkQuestionMessages(messages, kept, "q2", undefined), [messages[0], messages[1], messages[3]]);
+  // A question the request doesn't carry can't be lowered: the request is refused.
+  assert.equal(forkQuestionMessages(messages, kept, "q9", { effort: "low", previous: "high" }), undefined);
 });

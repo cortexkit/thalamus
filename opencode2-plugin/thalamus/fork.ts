@@ -53,6 +53,36 @@ export function branchMessages(messages: readonly Message[], kept: ReadonlySet<s
   });
 }
 
+// The effort a fork's question runs at, when the module lowered it (`fork_effort`): the
+// lowered effort and the head's, which the request keeps as its top-level effort.
+export type ForkEffortChange = { effort: string; previous: string };
+
+// Whether `message` is OpenCode's effort marker: a system message whose only item is an
+// effort change.
+function effortOnly(message: Message) {
+  return message.role === "system" && Array.isArray(message.content) && message.content.length === 1
+    && message.content[0]?.type === "effort";
+}
+
+// The fork's own messages for the question `question` (`branchMessages`), without the
+// effort markers OpenCode builds from the fork session's own model switches, and with one
+// marker right before the question when `effort` lowers it. The module switches the fork's
+// session to the lowered variant before it asks. OpenCode keeps a request's markers only when
+// the last one names the request's own effort, and then sends the first one's `previous` as
+// the top-level effort. That is the head's effort, so the head's cached prefix still matches.
+// An earlier question's lowering is never carried: each question runs at its own effort.
+// Undefined when `effort` is given and the question isn't among the messages, so the
+// request is refused rather than sent at an effort the module would report wrongly.
+export function forkQuestionMessages(messages: readonly Message[], kept: ReadonlySet<string>, question: string,
+  effort: ForkEffortChange | undefined): Message[] | undefined {
+  const asked = branchMessages(messages, kept).filter((message) => !effortOnly(message));
+  if (!effort) return asked;
+  const at = asked.findIndex((message) => message.id === question);
+  if (at < 0) return undefined;
+  const marker = { role: "system", content: [{ type: "effort", effort: effort.effort, previous: effort.previous }] } as Message;
+  return [...asked.slice(0, at), marker, ...asked.slice(at)];
+}
+
 // A fork's base as a fork's requests start with it: the system text and tools, the
 // messages, and what the auth plugin writes beside them (the head's turn notes).
 export type ForkBase = { head: { system: unknown; tools: unknown }; messages: readonly Message[]; notes: readonly unknown[] | undefined };

@@ -1,8 +1,9 @@
 use super::*;
 use crate::runner::fork::effort::RecordedModel;
 
-/// The marker renderer is owned by the plugin. This checks its module-side input and
-/// the matching question variant on real OpenCode, not provider-side marker bytes.
+/// The module's hand-off and the plugin's marker, on real OpenCode: the question's request
+/// carries the head's request as its prefix and one inline effort change before the question,
+/// and keeps the head's top-level effort, so the head's cached prefix still matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.3.0 (THALAMUS_OPENCODE2_BIN) and python3"]
 async fn real_opencode2_fork_effort_handoff_lowers_the_question_variant() {
@@ -135,6 +136,41 @@ async fn real_opencode2_fork_effort_handoff_lowers_the_question_variant() {
         request["model"]["variant"], "low",
         "the question's request ran on the lowered variant: {request}"
     );
+    let sent = super::claude_requests(&rig);
+    let last_user = |body: &Value, text: &str| {
+        body["messages"].as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+                .is_some_and(|message| message.to_string().contains(text))
+        })
+    };
+    let head = sent
+        .iter()
+        .rfind(|body| last_user(body, "HEAD_EFFORT"))
+        .expect("the head's request");
+    let lowered = sent
+        .iter()
+        .find(|body| last_user(body, "FORK_EFFORT_QUESTION"))
+        .expect("the fork question's request");
+    let head_messages = head["messages"].as_array().unwrap();
+    let fork_messages = lowered["messages"].as_array().unwrap();
+    assert_eq!(
+        &fork_messages[..head_messages.len()],
+        &head_messages[..],
+        "the fork's request starts with the head's"
+    );
+    assert_eq!(
+        fork_messages[fork_messages.len() - 2],
+        json!({"role":"system","content":[],"output_config":{"effort":"low"}}),
+        "one inline effort change right before the question"
+    );
+    assert_eq!(
+        lowered["output_config"]["effort"], head["output_config"]["effort"],
+        "the top-level effort stays the head's"
+    );
+    assert_eq!(lowered["thinking"], head["thinking"]);
     let replay: Value = serde_json::from_str(
         &rig.runner
             .dispatch(&binding, call.as_bytes())
@@ -151,6 +187,23 @@ async fn real_opencode2_fork_effort_handoff_lowers_the_question_variant() {
     assert_eq!(
         unchanged["usage"]["by_model"][0]["variant"], "high",
         "a hint belongs only to its own ask: {unchanged}"
+    );
+    let sent = super::claude_requests(&rig);
+    let next = sent
+        .iter()
+        .find(|body| last_user(body, "NEXT_QUESTION"))
+        .expect("the unlowered question's request");
+    assert!(
+        !next["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message.get("output_config").is_some()),
+        "an unlowered question carries no effort change, not even the earlier one: {next}"
+    );
+    assert_eq!(
+        next["output_config"]["effort"],
+        head["output_config"]["effort"]
     );
     assert!(forks.take_effort_handoffs().is_empty());
     rig.running.shutdown().await;
