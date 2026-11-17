@@ -1,0 +1,50 @@
+{
+  "head": {
+    "session": "2143f2abd00bf9b6",
+    "sub_index": 0,
+    "wal_seq": 8
+  },
+  "history_version": 0,
+  "incarnation": "inc_1ec789ea794b4d01a2523a67891c9ab4",
+  "messages": [
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "776641af",
+        "message": {
+          "content": [
+            {
+              "text": "Look at this photo.",
+              "type": "text"
+            },
+            {
+              "text": "[media not shown: kind=image mime=image/png bytes=70 sha256=497790947d46 reason=not_requested]",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1794908917869
+        },
+        "parentId": "76ba0f01",
+        "timestamp": "2026-11-17T09:48:37.872Z",
+        "type": "message"
+      },
+      "mid": "776641af",
+      "ordinal": 2,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_7a95dbb1a3dca50c52973aae"
+      },
+      "time": {
+        "created": 1794908917872
+      },
+      "tool_calls": [],
+      "written_at": 1794908917872
+    }
+  ],
+  "next_from_ordinal": 3
+}
