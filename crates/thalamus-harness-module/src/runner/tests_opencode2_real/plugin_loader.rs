@@ -65,7 +65,7 @@ async fn rig_with_vault(
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plugin_loader_starts_with_the_vault_relay_on() {
     // A short label: the vault relay's socket path lives under it.
-    let (mut rig, loader, _report) = rig_with_vault("plv", Some(true)).await;
+    let (rig, loader, _report) = rig_with_vault("plv", Some(true)).await;
     assert!(!loader
         .join(crate::opencode2::VAULT_ACCESSOR_PLUGIN)
         .exists());
