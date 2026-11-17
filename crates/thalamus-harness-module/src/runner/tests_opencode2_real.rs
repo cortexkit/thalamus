@@ -23,6 +23,7 @@ mod number_fill;
 pub(super) mod plan_view_record;
 mod promote;
 mod send_answers_early;
+mod steer_before_start;
 mod subscribe_replay_reach;
 mod tool_result_views;
 

@@ -1377,9 +1377,24 @@ impl Runner {
             })
         })
         .flatten();
-        if starting.is_some() {
-            sends.sort_by_key(|send| send.ordered.is_none());
+        // A host that stages steers takes the steers reserved for that run before the
+        // owner's input starts it. A host that takes steers as deliveries runs a steer
+        // handed to an idle session as a turn of its own, and parks the owner's input behind
+        // that turn (OpenCode 2's inbox), so the run would wait unstarted while a turn runs
+        // without it. There the owner's input goes first, and the steers reserved for its
+        // run follow it in the same pass, joining the turn it started.
+        let steers_delivered =
+            self.host_for(&session)?.steer_handoff() == host::SteerHandoff::Delivered;
+        if let Some((starting_id, _)) = &starting {
+            if steers_delivered {
+                sends.sort_by_key(|send| (&send.send_id != starting_id, send.ordered.is_none()));
+            } else {
+                sends.sort_by_key(|send| send.ordered.is_none());
+            }
         }
+        // Whether this pass found the owner's input that starts the reserved run with its
+        // host: handed over, or landed.
+        let mut start_handed = false;
         for send in &sends {
             let ids = self
                 .receipts
@@ -1744,6 +1759,14 @@ impl Runner {
                     let reserved = starting
                         .as_ref()
                         .is_some_and(|(_, run)| *run == send.run_id);
+                    // Handed alone to an idle session, it would start a turn of its own.
+                    // It waits as it is until the reserved run's own input is with the
+                    // host, handed over earlier in this pass. When that input is never
+                    // handed over, its run ends, and a later pass returns the steer to the
+                    // queue, or expires it, as below.
+                    if reserved && steers_delivered && !start_handed {
+                        continue;
+                    }
                     let run_live = runs
                         .iter()
                         .any(|run| run.run_id == send.run_id && !run.terminal());
@@ -2016,6 +2039,12 @@ impl Runner {
                 .receipts
                 .record(&DeliveryId(send.delivery_id.clone()))?
                 .unwrap_or(receipt);
+            if starting.as_ref().is_some_and(|(id, _)| id == &send.send_id) {
+                start_handed = matches!(
+                    receipt.state,
+                    ReceiptState::HandedToHost | ReceiptState::Landed { .. }
+                );
+            }
             if let Some(ids) = &receipt.host_metadata {
                 let delivery =
                     send.ordered

@@ -126,6 +126,8 @@ mod tests_pi_identity;
 #[cfg(test)]
 mod tests_pi_step_cost;
 #[cfg(test)]
+mod tests_steer_before_start;
+#[cfg(test)]
 mod tests_tag_read;
 #[cfg(test)]
 mod tests_turn_notes;

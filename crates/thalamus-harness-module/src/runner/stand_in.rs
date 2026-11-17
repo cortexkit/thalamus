@@ -76,6 +76,8 @@ pub(crate) struct StandInHost {
     /// that can't take one for the session yet (a held Pi whose extension hasn't opened
     /// the session again).
     pub refuse_deliveries: std::sync::atomic::AtomicBool,
+    /// How many of the next deliveries are refused that way, one each.
+    pub refuse_next_deliveries: Mutex<usize>,
     /// Pause before a delivery touches the ledger, so tests can separate durable
     /// runner acceptance from the host's hand-over and landing.
     pub pause_next_delivery: Mutex<
@@ -194,6 +196,7 @@ impl StandInHost {
             inbox_next_steer: Mutex::new(false),
             step_proven_landings: std::sync::atomic::AtomicBool::new(false),
             refuse_deliveries: std::sync::atomic::AtomicBool::new(false),
+            refuse_next_deliveries: Mutex::new(0),
             pause_next_delivery: Mutex::default(),
             not_forwarded: Mutex::new(None),
             not_sent_error: Mutex::new(None),
@@ -605,7 +608,13 @@ impl host::Host for StandInHost {
             let _ = entered.send(());
             let _ = release.await;
         }
-        if self.refuse_deliveries.load(Ordering::SeqCst) {
+        let refuse_next = {
+            let mut left = self.refuse_next_deliveries.lock().unwrap();
+            let refuse = *left > 0;
+            *left = left.saturating_sub(1);
+            refuse
+        };
+        if self.refuse_deliveries.load(Ordering::SeqCst) || refuse_next {
             return Err(DeliverError::SessionGone);
         }
         if self.keys.lock().unwrap().get(key) != Some(&request.session.0) {
