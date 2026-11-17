@@ -144,7 +144,10 @@ async fn real_claude_code_tool_free_child_answers_two_plain_turns_with_a_long_re
         let system = system_texts(request);
         assert_eq!(system.len(), 3, "{system:?}");
         assert!(
-            system[0].starts_with("x-anthropic-billing-header: cc_version=2.1.318."),
+            system[0].starts_with(&format!(
+                "x-anthropic-billing-header: cc_version={}.",
+                crate::claude_code::process::PINNED_VERSION
+            )),
             "{system:?}"
         );
         assert_eq!(

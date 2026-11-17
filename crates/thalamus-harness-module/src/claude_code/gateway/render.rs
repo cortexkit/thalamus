@@ -488,22 +488,23 @@ enum PlanBlock {
     Absent(Span),
 }
 
-/// The first line of every `system` array Claude Code 2.1.318 sends, up to the build tag
-/// it ends its version with (`x-anthropic-billing-header: cc_version=2.1.318.126;
-/// cc_entrypoint=sdk-cli;`, the `126` varying from request to request).
-const BILLING_HEADER_HEAD: &str = "x-anthropic-billing-header: cc_version=2.1.318.";
+/// The billing line's prefix, followed by the accepted version and a request-variable
+/// alphanumeric suffix separated from that version by a dot.
+const BILLING_HEADER_HEAD: &str = "x-anthropic-billing-header: cc_version=";
 
 /// What the billing header line ends with after its build tag.
 const BILLING_HEADER_TAIL: &str = "; cc_entrypoint=sdk-cli;";
 
-/// The line Claude Code 2.1.318 sends after its billing header in a session started with
+/// The line Claude Code sends after its billing header in a session started with
 /// `--system-prompt-file`, before the file's text.
 const SDK_LINE: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
-/// Whether `text` is the billing header line Claude Code 2.1.318 writes: its fixed head, a
-/// build tag of letters and digits, and its fixed tail.
+/// Whether `text` is the accepted Claude Code version's billing line: its fixed head,
+/// a build tag of letters and digits, and its fixed tail.
 fn billing_header(text: &str) -> bool {
     text.strip_prefix(BILLING_HEADER_HEAD)
+        .and_then(|rest| rest.strip_prefix(crate::claude_code::process::PINNED_VERSION))
+        .and_then(|rest| rest.strip_prefix('.'))
         .and_then(|rest| rest.strip_suffix(BILLING_HEADER_TAIL))
         .is_some_and(|tag| !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
@@ -860,6 +861,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn billing_header_accepts_only_the_pinned_version_and_unchanged_shape() {
+        let head = format!(
+            "x-anthropic-billing-header: cc_version={}.",
+            crate::claude_code::process::PINNED_VERSION
+        );
+        for suffix in ["126", "aB09", "0", "longerSuffix123"] {
+            assert!(billing_header(&format!(
+                "{head}{suffix}{BILLING_HEADER_TAIL}"
+            )));
+        }
+        for suffix in ["", "a.b", "a-b", "a_b", "a b", "é", "126\n"] {
+            assert!(!billing_header(&format!(
+                "{head}{suffix}{BILLING_HEADER_TAIL}"
+            )));
+        }
+        for refused in [
+            format!(" {head}126{BILLING_HEADER_TAIL}"),
+            format!("{head}126{BILLING_HEADER_TAIL} "),
+            format!("{head}126; cc_entrypoint=cli;"),
+            format!("{head}126; cc_entrypoint=sdk-cli"),
+            format!("{head}126"),
+            head.replacen("cc_version=", "cc_version=v", 1) + "126" + BILLING_HEADER_TAIL,
+            head.replacen("cc_version=", "cc_version=0", 1) + "126" + BILLING_HEADER_TAIL,
+            head.trim_end_matches('.').to_owned() + "126" + BILLING_HEADER_TAIL,
+        ] {
+            assert!(!billing_header(&refused), "{refused}");
+        }
+    }
+
     /// A session whose plan names no system text: Claude Code sends no block for it, only
     /// its own billing header and SDK line, and such a request goes out byte for byte; a
     /// plan applied since with a text of its own gets it as a block after those lines. A
@@ -867,8 +898,10 @@ mod tests {
     /// changed, or a billing header of another build.
     #[test]
     fn a_plan_with_no_system_text_takes_only_claude_codes_own_lines() {
-        const HEADER: &str =
-            "x-anthropic-billing-header: cc_version=2.1.318.126; cc_entrypoint=sdk-cli;";
+        let header = format!(
+            "x-anthropic-billing-header: cc_version={}.126; cc_entrypoint=sdk-cli;",
+            crate::claude_code::process::PINNED_VERSION
+        );
         let body = |system: &[&str]| {
             let blocks: Vec<String> = system
                 .iter()
@@ -888,7 +921,7 @@ mod tests {
             plan_text: String::new(),
             ..rendering(system, Vec::new())
         };
-        let own = body(&[HEADER, SDK_LINE]);
+        let own = body(&[&header, SDK_LINE]);
         let (out, _) = rendered(&own, &plain("")).unwrap();
         assert_eq!(out, own);
         let (out, _) = rendered(&own, &plain("Applied since.")).unwrap();
@@ -896,22 +929,25 @@ mod tests {
         assert_eq!(
             sent["system"],
             json!([
-                {"type": "text", "text": HEADER, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": header, "cache_control": {"type": "ephemeral"}},
                 {"type": "text", "text": SDK_LINE, "cache_control": {"type": "ephemeral"}},
                 {"type": "text", "text": "Applied since."},
             ])
         );
         for refused in [
-            body(&[HEADER, SDK_LINE, "Someone's words."]),
-            body(&[HEADER]),
+            body(&[&header, SDK_LINE, "Someone's words."]),
+            body(&[&header]),
             body(&[SDK_LINE]),
-            body(&[HEADER, "You are a Claude agent."]),
+            body(&[&header, "You are a Claude agent."]),
             body(&[
                 "x-anthropic-billing-header: cc_version=2.1.319.126; cc_entrypoint=sdk-cli;",
                 SDK_LINE,
             ]),
             body(&[
-                "x-anthropic-billing-header: cc_version=2.1.318.; cc_entrypoint=sdk-cli;",
+                &format!(
+                    "x-anthropic-billing-header: cc_version={}.; cc_entrypoint=sdk-cli;",
+                    crate::claude_code::process::PINNED_VERSION
+                ),
                 SDK_LINE,
             ]),
             format!(

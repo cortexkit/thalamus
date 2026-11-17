@@ -1765,7 +1765,10 @@ async fn real_claude_code_runs_a_plan_with_no_system_text() {
     let system = system_texts(&sent[0]);
     assert_eq!(system.len(), 2, "{system:?}");
     assert!(
-        system[0].starts_with("x-anthropic-billing-header: cc_version=2.1.318."),
+        system[0].starts_with(&format!(
+            "x-anthropic-billing-header: cc_version={}.",
+            crate::claude_code::process::PINNED_VERSION
+        )),
         "{system:?}"
     );
     assert_eq!(

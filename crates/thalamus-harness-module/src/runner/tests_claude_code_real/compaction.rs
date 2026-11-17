@@ -612,7 +612,7 @@ fn bodies_from(rig: &Rig, from: usize) -> Vec<String> {
 }
 
 /// `body` without its messages and with the billing header's suffix (the three hex
-/// characters after `cc_version=2.1.318.`, which Claude Code derives from its first
+/// characters after the accepted `cc_version`, which Claude Code derives from its first
 /// message) written as `xxx`: what two requests of one session share apart from their
 /// messages.
 fn outside_messages(body: &str) -> String {
@@ -623,14 +623,37 @@ fn outside_messages(body: &str) -> String {
     }
     let messages = serde_json::from_str::<Body>(body).unwrap().messages.get();
     let mut out = body.replacen(messages, "[]", 1);
-    const VERSION: &str = "cc_version=2.1.318.";
+    let version = format!(
+        "cc_version={}.",
+        crate::claude_code::process::PINNED_VERSION
+    );
     let mut from = 0;
-    while let Some(at) = out[from..].find(VERSION) {
-        let start = from + at + VERSION.len();
+    while let Some(at) = out[from..].find(&version) {
+        let start = from + at + version.len();
         out.replace_range(start..start + 3, "xxx");
         from = start + 3;
     }
     out
+}
+
+#[test]
+fn outside_messages_excludes_only_messages_and_the_pinned_billing_suffix() {
+    let body = |suffix: &str, tail: &str, model: &str| {
+        format!(
+            r#"{{"messages":[{{"role":"user","content":"{suffix}"}}],"system":[{{"type":"text","text":"x-anthropic-billing-header: cc_version={}.{suffix}; cc_entrypoint={tail};"}}],"model":"{model}"}}"#,
+            crate::claude_code::process::PINNED_VERSION
+        )
+    };
+    let before = outside_messages(&body("985", "sdk-cli", "m"));
+    let after = outside_messages(&body("242", "sdk-cli", "m"));
+    assert_eq!(before, after);
+    assert!(before.contains("cc_version="));
+    assert!(before.contains(crate::claude_code::process::PINNED_VERSION));
+    assert_ne!(before, outside_messages(&body("242", "other", "m")));
+    assert_ne!(before, outside_messages(&body("242", "sdk-cli", "other")));
+    let other_version =
+        body("242", "sdk-cli", "m").replace(crate::claude_code::process::PINNED_VERSION, "0.0.0");
+    assert_ne!(before, outside_messages(&other_version));
 }
 
 /// The request's bytes up to and with the first cache marker on its messages: the prefix
