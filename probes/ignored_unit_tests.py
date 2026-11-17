@@ -395,6 +395,9 @@ LOCAL_HOST_BINARY = {
     # does a person's turn on a head, which has no send behind it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error",
+    # A steer that leads to one more model request the provider refuses before any stream
+    # event ends the steered run `error` with the provider's message, the steer delivered once.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_steered_turn_whose_extra_request_fails_ends_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
     # The same server: a running tool call's start reaches a subscriber while the call
     # runs, before its finish, and a replay from the start taken mid-call carries it.

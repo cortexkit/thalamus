@@ -8573,6 +8573,142 @@ async fn real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error() {
     rig.running.shutdown().await;
 }
 
+/// A steer that joins a running turn leads OpenCode 2 to one more model request, and the
+/// provider refuses that request outright, before any stream event, so OpenCode may write
+/// no reply for the attempt and records the failure only on the `idle` row that ends the
+/// turn. The run (its prompt and the steer that joined it) ends `error` with the
+/// provider's error within seconds, not left open behind the steer, and the steer is
+/// delivered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_steered_turn_whose_extra_request_fails_ends_with_the_error() {
+    let rig = Rig::start("real-opencode2-steer-fails").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_steerfails00001");
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN before the steer.", "send_id": "owner-turn",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    // The model's one step asked for `bash`, and the call is held in the tool provider.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // An ordered send that may not start a run of its own steers into the running turn.
+    // The stand-in model refuses the request it leads to (`FAIL_TURN` in the newest
+    // prompt) with a 400 and no stream.
+    let steer = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "FAIL_TURN after the steer.", "send_id": "steer",
+                "delivery": ["steer"]}),
+        )
+        .await;
+    assert!(steer.get("code").is_none(), "{steer}");
+    // About twice a second the runner decides again how a waiting send goes out: the
+    // steer goes in while the call is still held.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let released = std::time::Instant::now();
+    gate.add_permits(1);
+    let native = native_of(&rig, &binding);
+    let rows = |rig: &Rig| -> Vec<Value> {
+        server_api(
+            rig,
+            "GET",
+            &format!("/api/session/{native}/message?limit=50&order=asc"),
+            None,
+        )["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                json!({"id": row["id"], "type": row["type"], "created": row["time"]["created"],
+                    "completed": row["time"]["completed"], "finish": row["finish"],
+                    "outcome": row["outcome"], "error": row["error"], "retry": row["retry"]})
+            })
+            .collect()
+    };
+    // The run's end is waited on here rather than by `settle`, so a run left open prints
+    // what OpenCode wrote and what the runner stored before the test fails.
+    let status = loop {
+        let status = rig
+            .call(&binding, "run.status", json!({"run_id": run_id}))
+            .await;
+        if !matches!(status["state"].as_str(), Some("active" | "paused")) {
+            break status;
+        }
+        if released.elapsed() > std::time::Duration::from_secs(60) {
+            let stored = rig.call(&binding, "session.read", json!({})).await;
+            panic!(
+                "the steered run never ended: {status}\nserver rows: {:#?}\nstored: {stored}",
+                rows(&rig)
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let ended_after = released.elapsed();
+    let kinds = rows(&rig);
+    eprintln!("steered failed turn: run {status} after {ended_after:?}\nserver rows: {kinds:#?}");
+    let failed_idle = kinds
+        .iter()
+        .find(|row| row["type"] == "idle" && row["outcome"] == "failed")
+        .unwrap_or_else(|| panic!("OpenCode wrote no failed idle row: {kinds:#?}"));
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(
+        status["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("PROBE_PROVIDER_REFUSED")),
+        "{status}"
+    );
+    assert_eq!(
+        status["error"]["message"], failed_idle["error"]["message"],
+        "{status}"
+    );
+    assert!(
+        ended_after < std::time::Duration::from_secs(30),
+        "the failed run took {ended_after:?} to end"
+    );
+    // The steer joined this run's turn, once.
+    let receipt = rig
+        .call(&binding, "session.send_status", json!({"send_id": "steer"}))
+        .await;
+    assert_eq!(receipt["run_id"], run_id, "{receipt}");
+    assert!(receipt["delivered"].is_object(), "{receipt}");
+    let stored = rig.call(&binding, "session.read", json!({})).await;
+    assert_eq!(
+        stored
+            .to_string()
+            .matches("FAIL_TURN after the steer.")
+            .count(),
+        1,
+        "{stored}"
+    );
+    rig.running.shutdown().await;
+}
+
 /// The same failure in a turn a person started on a head, by a prompt typed in an attached
 /// terminal: the run the head gives that turn has no send behind it, and it still ends
 /// `error` with OpenCode's message within seconds, not at the idle backstop.
