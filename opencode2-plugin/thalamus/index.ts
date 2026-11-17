@@ -52,6 +52,7 @@ import type {
   PlanTool,
   PreUserAnswer,
   Refused,
+  Registered,
   Ride,
   Route,
   StepRenderedBody,
@@ -92,6 +93,11 @@ export type Waiting = {
   // tells the module the plugin keeps one, and step refusals and render reports go through
   // the queue; without it they are sent as before.
   outboxDir?: string;
+  // Under the loader (loader/index.ts): headers every request carries, saying which loader
+  // and version sent it, and a look at every answer, where the module names the version it
+  // wants.
+  headers?: () => Readonly<Record<string, string>>;
+  observe?: (answer: object) => void;
 };
 
 // Where the plugin keeps its sessions' report queues: in the server's own state folder,
@@ -249,7 +255,7 @@ export function linkFromEnv(env: NodeJS.ProcessEnv): Link {
 
 export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
   outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(), attemptMinMs = ATTEMPT_MIN_MS,
-  sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)), outboxDir,
+  sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)), outboxDir, headers: extra, observe,
 }: Waiting = {}): ModuleCall {
   // The outage in progress: when its first failure was seen. One for the link, whatever
   // route met it.
@@ -272,7 +278,7 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     try {
       response = await fetchImpl(link.url + path, {
         method: "POST",
-        headers: { authorization: `Bearer ${link.token}`, "content-type": "application/json" },
+        headers: { ...extra?.(), authorization: `Bearer ${link.token}`, "content-type": "application/json" },
         body: text,
         signal,
       });
@@ -293,6 +299,7 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
       const parsing = performance.now();
       const answer = JSON.parse(body);
       if (answer !== null && typeof answer === "object") {
+        observe?.(answer);
         const exchange: Exchange = { headers_us, body_us, parse_us: microsSince(parsing), chars: body.length };
         const [held, forwarded] = [micros(response, "x-thalamus-holder-body-us"), micros(response, "x-thalamus-holder-forward-us")];
         if (held !== undefined && forwarded !== undefined) exchange.holder = { body_us: held, forward_us: forwarded };
@@ -562,6 +569,11 @@ export type ThalamusOptions = {
   // Where fork bases are written so a fork outlives this server (fork.ts); none writes
   // nothing.
   baseFiles?: BaseFiles;
+  // The permission action plan tools are registered under. Under the loader the server's
+  // permission rules deny every action but this one, so a project folder that lost this
+  // plugin is offered no tool at all; without the loader no rule names it, and tools
+  // register as before.
+  toolPermission?: string;
 };
 
 // A registration OpenCode answers for a tool transform, which removes it.
@@ -576,6 +588,7 @@ export function createThalamus({
   now = Date.now,
   recorder,
   baseFiles,
+  toolPermission,
 }: ThalamusOptions) {
   // Each tool's definition as the server offers it, so a changed one is registered
   // again. OpenCode keeps one definition per name for the whole server. A definition is
@@ -649,7 +662,7 @@ export function createThalamus({
       description: typeof tool.description === "string" ? tool.description : "",
       // The provider's own JSON schema for the tool's input, passed through.
       input: inputSchema(tool) as Executable["input"],
-      options: { ...TOOL_OPTIONS },
+      options: toolPermission === undefined ? { ...TOOL_OPTIONS } : { ...TOOL_OPTIONS, permission: toolPermission },
       async execute(input: unknown, context: ToolContext | undefined) {
         const session_id = context?.sessionID;
         const call_id = context?.id;
@@ -1424,7 +1437,40 @@ export function createThalamus({
     throw failure("pre_user_unavailable");
   }
 
-  return { context, gate, prompt, ensure, compaction, toolAnswered, promptAdmitted };
+  // Taking over the sessions an instance finds running: a newer version the loader is
+  // about to switch to, or this plugin set up again by OpenCode. Each live session's plan
+  // tools are registered, so a call already in flight finds its tool, and become the
+  // session's allowed set, so the gate lets them through. Everything else is rebuilt the
+  // way a first request rebuilds it: with no kept request, a session's next request asks
+  // the module and renders in full, which gives the same bytes.
+  async function hydrate(ctx: HostContext, sessions: readonly Registered[]) {
+    const tools = new Map<string, PlanTool>();
+    for (const session of sessions) {
+      const names = new Set(session.allowed);
+      const own = session.tools.filter((tool) => names.has(tool.name));
+      allowed.set(session.session_id, new Map(own.map((tool) => [tool.name, tool])));
+      for (const tool of session.tools) tools.set(tool.name, tool);
+    }
+    if (tools.size > 0) await ensure(ctx, [...tools.values()]);
+  }
+
+  // Removes this instance's tool registrations, once a newer instance's are in place.
+  // OpenCode applies registrations in the order they were added, and the newer instance
+  // registered every tool under the same names, so the server already offers its
+  // executables; this only stops the older ones from staying around.
+  async function retire() {
+    await registering;
+    for (const old of [...superseded.splice(0), registration]) {
+      try {
+        await old?.dispose?.();
+      } catch (error) {
+        onError(error);
+      }
+    }
+    registration = undefined;
+  }
+
+  return { context, gate, prompt, ensure, compaction, toolAnswered, promptAdmitted, hydrate, retire };
 }
 
 // What a permission prompt is answered with on a hosted session. Nobody watches the
@@ -1486,3 +1532,50 @@ export default {
     await Promise.all(setupWith(ctx, () => createClient(linkFromEnv(process.env), fetch, { outboxDir: outboxDirOf(process.env) })));
   },
 } satisfies PluginDefinition;
+
+// The version of the loader's interface this entry serves (loader/index.ts). The loader
+// switches only to a version that names the one it speaks.
+export const LOADER_API = 1;
+
+// What the loader gives a version it loads.
+export type VersionHost = {
+  // Headers every module request carries: which loader and version sent it.
+  headers(): Readonly<Record<string, string>>;
+  // A look at every module answer, where the module names the version it wants.
+  observe(answer: object): void;
+  // The permission action plan tools register under (`ThalamusOptions.toolPermission`).
+  toolPermission: string;
+};
+
+// This version for one project folder, as the loader runs it: the bodies of the hooks the
+// loader registered once, `hydrate` to take over the folder's running sessions before the
+// loader switches to it, and `retire` to remove its tool registrations once a newer
+// version's are in place. The loader registers the hooks itself, so a version can be
+// replaced without OpenCode loading the plugin again.
+export function instance(ctx: HostContext, host: VersionHost) {
+  installVaultOnce(process.env);
+  const call = createClient(linkFromEnv(process.env), fetch, {
+    outboxDir: outboxDirOf(process.env), headers: host.headers, observe: host.observe,
+  });
+  const state = stateDirOf(process.env);
+  const thalamus = createThalamus({
+    call,
+    recorder: createRecorder(state),
+    baseFiles: createBaseFiles(state === undefined ? undefined : join(state, "thalamus-fork-bases")),
+    toolPermission: host.toolPermission,
+  });
+  installRouting(call);
+  return {
+    context: (event: SessionContext) => thalamus.context(ctx, event),
+    prompt: (event: Parameters<typeof thalamus.prompt>[1]) => thalamus.prompt(ctx, event),
+    compaction: (event: Parameters<typeof thalamus.compaction>[0]) => thalamus.compaction(event),
+    gate: (event: ToolCallEvent) => thalamus.gate(event),
+    hydrate: (sessions: readonly Registered[]) => thalamus.hydrate(ctx, sessions),
+    retire: () => thalamus.retire(),
+  };
+}
+
+// Set by this file's last statement. The loader counts a version as loaded only when this
+// is present: Pi's module loader can hand back the exports of an entry whose evaluation
+// threw part way, and those lack it.
+export const complete = "thalamus-opencode2";

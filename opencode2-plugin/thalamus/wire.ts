@@ -201,6 +201,10 @@ export type ToolOutcome =
 // the result appends each one's text to it, whether or not that request asks.
 export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome; step_asks?: string; rides?: Ride[] };
 
+// One live session of a project folder, as `/oc2/registrations` answers it: its plan tools
+// as `/oc2/surface` gives them, and the names its gate lets through.
+export type Registered = { session_id: string; tools: PlanTool[]; allowed: string[] };
+
 // POST /oc2/pre_user (bridge::shim_v4, the pre-user route): the person's text through
 // the session's pre-user hooks. `blocks` is null when the module's deadline passed before
 // the hooks answered, and `refused` names why a hook refused the text.

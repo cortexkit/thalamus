@@ -8,7 +8,7 @@ import type {
   ToolCallEvent,
   ToolResultPart,
 } from "../host.ts";
-import { DELIVERY_KEY, createThalamus, setupWith, toolResult } from "../index.ts";
+import { DELIVERY_KEY, createClient, createThalamus, setupWith, toolResult } from "../index.ts";
 import type { RoutingAccessor } from "../routing.ts";
 import { installRouting } from "../routing.ts";
 import type { ModuleCall } from "../wire.ts";
@@ -851,4 +851,45 @@ test("a held call waits as long as its own session's plan allows, whichever sess
   // quick one with what is left of its second and the reply margin.
   assert.deepEqual(waits.ses_1, [120_000, 120_000]);
   assert.ok(waits.ses_2!.length === 2 && waits.ses_2!.every((ms) => ms <= 31_000), JSON.stringify(waits.ses_2));
+});
+
+// Under the loader, a version takes over a folder's running sessions (`hydrate`): their
+// plan tools are registered under the loader's permission action, so a call already in
+// flight finds its tool, and the gate lets each session's own tools through.
+test("hydrate registers the running sessions' tools under the loader's permission, and the gate admits them", async () => {
+  const ctx = context();
+  const thalamus = createThalamus({ call: module({}).call, toolPermission: "thalamus" });
+  const board = plan.tools[0]!;
+  await thalamus.hydrate(ctx, [
+    { session_id: "ses_1", tools: [board], allowed: ["board"] },
+    { session_id: "ses_2", tools: [board], allowed: [] },
+  ]);
+  assert.deepEqual(ctx.registered.get("board")!.options, { codemode: false, permission: "thalamus" });
+  assert.equal(ctx.reloads, 1);
+  thalamus.gate(fake({ sessionID: "ses_1", tool: "board" }));
+  assert.throws(() => thalamus.gate(fake({ sessionID: "ses_2", tool: "board" })), { code: "tool_not_selected" });
+  // Without the loader, tools register as before.
+  const plain = context();
+  const old = createThalamus({ call: module({}).call });
+  await old.hydrate(plain, [{ session_id: "ses_1", tools: [board], allowed: ["board"] }]);
+  assert.deepEqual(plain.registered.get("board")!.options, { codemode: false });
+});
+
+test("under the loader every module request names the loader and version, and every answer is shown to it", async () => {
+  const sent: Record<string, string>[] = [];
+  const seen: object[] = [];
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    sent.push(init.headers as Record<string, string>);
+    return new Response(JSON.stringify({ plugin: { version: "v2", entry: "/v/2" } }));
+  }) as typeof fetch;
+  const call = createClient({ url: "http://127.0.0.1:1", token: "t" }, fetchImpl, {
+    headers: () => ({ "x-thalamus-loader": "l1", "x-thalamus-plugin": "v1", authorization: "Bearer forged" }),
+    observe: (answer) => seen.push(answer),
+  });
+  await call("/oc2/surface", { session_id: "ses_1" });
+  assert.equal(sent[0]!["x-thalamus-loader"], "l1");
+  assert.equal(sent[0]!["x-thalamus-plugin"], "v1");
+  // The loader's headers can't replace the link's own token.
+  assert.equal(sent[0]!.authorization, "Bearer t");
+  assert.deepEqual(seen, [{ plugin: { version: "v2", entry: "/v/2" } }]);
 });
