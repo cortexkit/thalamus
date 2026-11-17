@@ -195,6 +195,122 @@ fn held(path: &Path, reference: &str) -> BTreeMap<String, usize> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn moved_send_notice_sequences_continue_without_reusing_message_ids() {
+    use crate::runner::{
+        stand_in::{fixture, owner},
+        store::Store,
+        RunRecord, SendRecord, SessionRecord,
+    };
+    let stores = stores("thalamus-pi");
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt":"Synthetic move prompt","send_id":"move-send","model":{"provider":"anthropic","model":"claude-opus-5"}}),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&reference).await;
+    let template = Store::open(f.store.clone()).unwrap();
+    let (session, mut send, mut run): (SessionRecord, SendRecord, RunRecord) = template
+        .read(&reference, |tx| {
+            let send: SendRecord = tx
+                .send(&json!(["prefrontal-core", "move-send"]).to_string())?
+                .unwrap();
+            Ok((
+                tx.session()?.unwrap(),
+                send.clone(),
+                tx.run(&send.run_id)?.unwrap(),
+            ))
+        })
+        .unwrap();
+    let mut session = serde_json::to_value(session).unwrap();
+    session["harness"] = json!("pi");
+    session["session"] = json!(SESSION);
+    session["launch"]["session_ref"] = json!(stores.from_ref);
+    send.sender = Some("aft".into());
+    send.send_id = json!(["aft", "move-send"]).to_string();
+    send.delivery_id = "unadmitted-move-delivery".into();
+    send.run_id = "move-run".into();
+    send.delivered = None;
+    run.run_id = send.run_id.clone();
+    run.send_id = send.send_id.clone();
+    run.state = "pending".into();
+    {
+        let conn = Connection::open(&stores.from).unwrap();
+        conn.execute(
+            "UPDATE harness_runner_session SET record=?2 WHERE session_ref=?1",
+            params![stores.from_ref, session.to_string()],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM harness_runner_send", []).unwrap();
+    }
+    {
+        let (db, ledger) = crate::tests::open(&stores.from);
+        let store = Store::open(db.clone()).unwrap();
+        store
+            .write(&stores.from_ref, |tx| {
+                tx.put_send(&send.send_id, &send)?;
+                tx.put_run(&run.run_id, &run)
+            })
+            .unwrap();
+        for state in [
+            "active",
+            "completed",
+            "pending",
+            "active",
+            "completed",
+            "pending",
+        ] {
+            run.state = state.into();
+            store
+                .write(&stores.from_ref, |tx| tx.put_run(&run.run_id, &run))
+                .unwrap();
+        }
+        assert_eq!(
+            db.with_read(|c| c.query_row(
+                "SELECT seq FROM harness_send_notice_position WHERE session_ref=?1",
+                [&stores.from_ref],
+                |r| r.get::<_, u64>(0)
+            ))
+            .unwrap(),
+            7
+        );
+        ledger
+            .lock()
+            .unwrap()
+            .high_water()
+            .unwrap()
+            .close()
+            .unwrap();
+    }
+    move_sessions(&args(&stores, false)).unwrap();
+    let (db, ledger) = crate::tests::open(&stores.to);
+    let store = Store::open(db.clone()).unwrap();
+    run.state = "active".into();
+    store
+        .write(&stores.to_ref, |tx| tx.put_run(&run.run_id, &run))
+        .unwrap();
+    let (seq,id,body): (u64,String,String) = db.with_read(|c|c.query_row(
+        "SELECT p.seq,o.event_id,o.body FROM harness_send_notice_position p CROSS JOIN harness_fact_outbox o WHERE p.session_ref=?1 AND o.event_name='send_state.aft'",
+        [&stores.to_ref], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))).unwrap();
+    assert_eq!(seq, 8);
+    assert_eq!(id, format!("{}:move-send:8", stores.to_ref));
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["seq"], 8);
+    assert_eq!(body["send_id"], "move-send");
+    assert_eq!(body["state"], "active");
+    ledger
+        .lock()
+        .unwrap()
+        .high_water()
+        .unwrap()
+        .close()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
     let stores = stores("thalamus-pi");
     let source_bytes = std::fs::read(&stores.from).unwrap();

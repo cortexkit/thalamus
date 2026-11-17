@@ -330,6 +330,73 @@ async fn send_state_republish_after_restart_keeps_the_same_message_id() {
 }
 
 #[tokio::test]
+async fn send_state_retirement_erases_positions_and_late_receipts_cannot_recreate_them() {
+    let mut s = seed("aft", "retired", "active", false).await;
+    s.f.ledger
+        .lock()
+        .unwrap()
+        .accept(s.request.clone(), Timestamp(1))
+        .unwrap();
+    s.f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &s.request.delivery_id,
+            ReceiptState::HandedToHost,
+            Timestamp(2),
+        )
+        .unwrap();
+    let before = pending(&s.f);
+    let mut session = s.f.runner.session(&s.session).unwrap().unwrap();
+    s.f.runner
+        .retire(&s.session, &mut session, s.f.runner.now())
+        .unwrap();
+    assert_eq!(
+        s.f.store
+            .with_read(|c| c.query_row(
+                "SELECT count(*) FROM harness_send_notice_position WHERE session_ref=?1",
+                [&s.session],
+                |r| r.get::<_, u64>(0)
+            ))
+            .unwrap(),
+        0
+    );
+    assert!(
+        s.f.runner
+            .store
+            .read(&s.session, |tx| tx.send::<SendRecord>(&s.send.send_id))
+            .unwrap()
+            .is_some(),
+        "retirement keeps the scrubbed send identity"
+    );
+    s.f.restart();
+    s.f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &s.request.delivery_id,
+            ReceiptState::OutcomeUnknown,
+            Timestamp(3),
+        )
+        .unwrap();
+    assert_eq!(
+        pending(&s.f),
+        before,
+        "a late receipt cannot enqueue a duplicate sequence"
+    );
+    assert_eq!(
+        s.f.store
+            .with_read(|c| c.query_row(
+                "SELECT count(*) FROM harness_send_notice_position WHERE session_ref=?1",
+                [&s.session],
+                |r| r.get::<_, u64>(0)
+            ))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn send_state_terminal_changes_and_legacy_plain_id_are_notices() {
     let mut s = seed("aft", "plain-legacy", "active", true).await;
     for state in [
@@ -454,7 +521,7 @@ fn pin_samples(samples: &[(&str, Notice)]) {
     if let Some(dir) = &recording {
         let commit =
             std::env::var("THALAMUS_RECORD_COMMIT").expect("recordings name their source commit");
-        let readme = format!("# Send-state bus notices, version 1\n\nRecorded from commit `{commit}` by\n`send_state_delivery_reconciliation_and_not_delivered_are_recorded`.\nThe test commits send/run changes through the runner store, then records the raw\nJSON bodies from the durable fact outbox. No wrapper or trailing newline is added.\n\nReaders: Occipital (`m_occipital`) and AFT (`m_aft_sendstate`). Subjects are\n`ck.{{account}}.event.thalamus-harness.send_state.v1.{{sender}}`; the sender is\nthe filename prefix. Each sample has seq 2 after its initial notice. The delivered\nsend still has an active run: delivery is a receipt, not a state. The retracted\nnotice leads to the existing send_status refusal. Nats-Msg-Id is\n`{{session_ref}}:{{send_id}}:{{seq}}`, using the caller's wire send id.\n\nRe-record into a new sample version with `THALAMUS_RECORD_DIR` and\n`THALAMUS_RECORD_COMMIT` set when running the named test. SHA256SUMS covers\nthe three JSON bodies and this README.\n");
+        let readme = format!("# Send-state bus notices, version 1\n\nRecorded from commit `{commit}` by\n`send_state_delivery_reconciliation_and_not_delivered_are_recorded`.\nThe test commits send/run changes through the runner store, then records the raw\nJSON bodies from the durable fact outbox. No wrapper or trailing newline is added.\n\nReaders: Occipital (`m_occipital`) and AFT (`m_aft_sendstate`). Subjects are\n`ck.{{account}}.event.thalamus-harness.send_state.v1.{{sender}}`; the sender is\nthe filename prefix. Each sample has seq 2 after its initial notice. The delivered\nsend still has an active run: delivery is a receipt, not a state. A retracted\nsend has a notice-only state: send_status refuses to return its status with\n`send_retracted`. Nats-Msg-Id is `{{session_ref}}:{{send_id}}:{{seq}}`, using the\ncaller's wire send id.\n\nRe-record into a new sample version with `THALAMUS_RECORD_DIR` and\n`THALAMUS_RECORD_COMMIT` set when running the named test. SHA256SUMS covers\nthe three JSON bodies and this README.\n");
         std::fs::write(dir.join("README.md"), readme).unwrap();
     }
     let readme = std::fs::read(recording.as_ref().unwrap_or(&published).join("README.md")).unwrap();

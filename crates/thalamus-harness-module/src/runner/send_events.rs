@@ -66,6 +66,16 @@ pub(super) fn record(tx: &Tx<'_>, id: &str) -> rusqlite::Result<()> {
     let Some(send) = tx.send::<SendRecord>(id)? else {
         return Ok(());
     };
+    // Retirement erases sequence positions but keeps scrubbed send identities. A
+    // late receipt for that lineage must not recreate a position starting at one.
+    let retired: bool = tx.tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2)",
+        params![tx.session_ref, send.lineage],
+        |r| r.get(0),
+    )?;
+    if retired {
+        return Ok(());
+    }
     let Some(session) = tx.session::<SessionRecord>()? else {
         return Ok(());
     };

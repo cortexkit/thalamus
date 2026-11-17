@@ -2,6 +2,7 @@
 use super::*;
 
 const CONTENT_TABLES: &[&str] = &[
+    "harness_send_notice_position",
     "harness_runner_output_ref_set",
     "harness_runner_output_ref_content",
     "harness_runner_output_ref_request",
