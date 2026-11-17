@@ -204,7 +204,10 @@ function headerMicros(response: Response, name: string): number | undefined {
 // fields each caller checks before use. `answered` is told when an answer came at all,
 // whatever it says.
 async function post(credentials: Credentials, request: Prepared,
-  { fetchImpl, deadlineMs, answered = () => {} }: { fetchImpl: typeof fetch; deadlineMs: number; answered?: () => void },
+  { fetchImpl, deadlineMs, answered = () => {}, headers, observe }: {
+    fetchImpl: typeof fetch; deadlineMs: number; answered?: () => void;
+    headers?: () => Readonly<Record<string, string>>; observe?: (answer: object) => void;
+  },
   path = "/pi/open"): Promise<any> {
   const controller = new AbortController();
   const deadline = performance.now() + deadlineMs;
@@ -216,7 +219,7 @@ async function post(credentials: Credentials, request: Prepared,
       try {
         response = await fetchImpl(credentials.origin + path, {
           method: "POST", redirect: "error", signal: controller.signal,
-          headers: { Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json", Accept: "application/json" },
+          headers: { ...headers?.(), Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json", Accept: "application/json" },
           body: request.text,
         });
       } catch (error) {
@@ -256,6 +259,7 @@ async function post(credentials: Credentials, request: Prepared,
       const parsing = performance.now();
       const reply = JSON.parse(text);
       if (reply !== null && typeof reply === "object") {
+        observe?.(reply);
         const exchange: Exchange = { headers_us, body_us, parse_us: microsSince(parsing), chars: text.length };
         const [held, forwarded] = [headerMicros(response, "x-thalamus-holder-body-us"), headerMicros(response, "x-thalamus-holder-forward-us")];
         if (held !== undefined && forwarded !== undefined) exchange.holder = { body_us: held, forward_us: forwarded };
@@ -303,6 +307,11 @@ export type ConnectorOptions = {
   // The attach's own deadline for each attempt; without it, `deadlineMs` when given, else
   // ATTACH_DEADLINE_MS.
   attachDeadlineMs?: number;
+  // Under the loader (loader/index.ts): headers every request carries, saying which loader
+  // and version sent it, and a look at every answer, where the module names the version it
+  // wants. Neither can change the request's credential.
+  headers?: () => Readonly<Record<string, string>>;
+  observe?: (answer: object) => void;
 };
 
 // One session's connection to the module, as the connector answers it.
@@ -357,7 +366,7 @@ type Retry = "wait" | "once" | "queue";
 export function createHeadConnector({
   path = discoveryPath(), discover = readDiscovery, link, fetchImpl = fetch, deadlineMs: routeDeadlineMs, attachDeadlineMs,
   outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(),
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), outboxDir,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), outboxDir, headers, observe,
 }: ConnectorOptions = {}): HeadConnection {
   const deadlineMs = routeDeadlineMs ?? OPEN_DEADLINE_MS;
   const attachDeadline = attachDeadlineMs ?? routeDeadlineMs ?? ATTACH_DEADLINE_MS;
@@ -434,7 +443,7 @@ export function createHeadConnector({
       const since = report ? outage?.since : failedAt;
       const left = since === undefined ? Infinity : requestDeadline() - now();
       try {
-        return await post(credentials!, request, { fetchImpl, deadlineMs: left > 0 ? Math.min(deadline, left) : deadline, answered }, path);
+        return await post(credentials!, request, { fetchImpl, deadlineMs: left > 0 ? Math.min(deadline, left) : deadline, answered, headers, observe }, path);
       } catch (error) {
         if (!waits || !isOutage(error)) throw error;
         failedAt ??= now();

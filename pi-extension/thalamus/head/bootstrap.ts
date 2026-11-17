@@ -2,8 +2,9 @@ import { readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { createHeadConnector, takeHolderLink } from "./connect.ts";
 import type { ConnectorOptions, HeadConnection, HolderLink } from "./connect.ts";
+import { failure } from "../transport.ts";
 import type { ExtensionAPI, ExtensionContext, PiModel, PiSettings } from "../host.ts";
-import type { OpenState, ReportedModel } from "../wire.ts";
+import type { OpenBody, OpenState, ReportedModel } from "../wire.ts";
 
 // The Pi versions a head attaches from: those whose session journal, extension events
 // and exported helpers this extension has been proven against on real Pi. The module
@@ -109,6 +110,14 @@ export function takeLaunchToken(env: NodeJS.ProcessEnv = process.env) {
 
 // An attached session: its connection to the module and the module's open answer.
 export type HeadSession = { connection: HeadConnection; initial: OpenState };
+
+// Each attached session's open request, kept for the life of the process. A later version
+// of this extension, switched to by the loader (loader/index.ts) after Pi started the
+// session, sees no session_start and finds no launch token (it is read from the
+// environment once), so it opens the same session again with this request. The module
+// answers a second open of an attached session with its current state, keeping its plan.
+const OPENED = Symbol.for("thalamus.pi.opened.v1");
+const openedRequests = ((globalThis as { [OPENED]?: Map<string, Omit<OpenBody, "model">> })[OPENED] ??= new Map());
 // What a test passes in place of the running Pi's version, the module connection, the
 // environment, the launch token and the holder link.
 export type HeadOptions = {
@@ -190,10 +199,8 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
         asked = true;
         const queues = outboxDir(env);
         connection = connect(holder?.link ? { link: holder.link, ...(queues ? { outboxDir: queues } : {}) } : {});
-        const initial = await connection.open({
-          session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version,
-          model: reportedModel(ctx.model), launch, forks: 1,
-        });
+        const request = { session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version, launch, forks: 1 as const };
+        const initial = await connection.open({ ...request, model: reportedModel(ctx.model) });
         if (sessions.get(id) !== session) { connection.close(); return; }
         if (initial?.run_control !== RUN_CONTROL) {
           // The module expects an extension that reports and stops turns itself. Half
@@ -206,6 +213,7 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
         }
         session.connection = connection;
         session.initial = initial;
+        openedRequests.set(id, request);
       } catch (error) {
         connection?.close();
         const thrown = error as { code?: unknown; name?: unknown } | null | undefined;
@@ -239,8 +247,41 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
     const id = ctx.sessionManager.getSessionId();
     sessions.get(id)?.connection?.close();
     sessions.delete(id);
+    if (typeof id === "string") openedRequests.delete(id);
   });
+
+  // Takes over a session an earlier version of this extension attached, for the loader's
+  // switch: opens it again through the holder with the earlier version's open request and
+  // the model in use now. Rejects when the session wasn't attached here or the module
+  // won't answer; the earlier version then keeps serving it.
+  async function adopt(id: string, ctx: ExtensionContext) {
+    const request = openedRequests.get(id);
+    if (!request || !holder?.link) throw failure("pi_session_not_attached");
+    const queues = outboxDir(env);
+    const connection = connect({ link: holder.link, ...(queues ? { outboxDir: queues } : {}) });
+    let initial: OpenState;
+    try {
+      initial = await connection.open({ ...request, model: reportedModel(ctx.model) });
+      if (initial?.run_control !== RUN_CONTROL) throw failure("pi_run_control_changed");
+    } catch (error) {
+      connection.close();
+      throw error;
+    }
+    sessions.get(id)?.connection?.close();
+    sessions.set(id, { connection, initial, opening: Promise.resolve() });
+  }
+
+  // Lets go of every session this version serves, once a newer version took them over.
+  // Only the connections close here: the module is told nothing, since the newer version
+  // serves the same sessions under the same holder.
+  function close() {
+    for (const session of sessions.values()) session.connection?.close();
+    sessions.clear();
+  }
+
   return {
+    adopt,
+    close,
     session: (id: string | undefined): HeadSession | undefined => {
       const session = sessions.get(id);
       return session?.connection ? { connection: session.connection, initial: session.initial! } : undefined;

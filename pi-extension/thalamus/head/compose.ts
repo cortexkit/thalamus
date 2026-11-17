@@ -66,12 +66,16 @@ export type ComposeOptions = {
   retryMs?: number;
   sleep?: (ms: number) => Promise<unknown>;
   recorder?: Recorder;
+  // Under the loader: leave the process-wide routing accessor to `activate`, which the
+  // loader calls once this version is the one in use. Auth plugins read that accessor for
+  // every model request, so it must never point at a version that isn't serving.
+  deferActivation?: boolean;
 };
 export type { HeadOptions };
 
 export function registerManagedHead(pi: ExtensionAPI, {
   headOptions, loadHelpers = loadPiHelpers, clean, onError = () => {}, retryMs = 100,
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), recorder,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), recorder, deferActivation = false,
 }: ComposeOptions = {}) {
   const head = registerHead(pi, headOptions);
   // Step records are switched by a file beside the module's discovery file, so only a
@@ -208,9 +212,12 @@ export function registerManagedHead(pi: ExtensionAPI, {
     // The watch ends with the window, which closes when its connection is replaced.
     const unsubscribe = subscribe(session);
     const close = window.close;
-    window.close = () => { unsubscribe(); close(); };
+    window.close = () => { unsubscribe(); close(); windows.delete(window); };
+    windows.add(window);
     return window;
   }
+  // Every window this version made and hasn't closed, so `retire` can stop their watches.
+  const windows = new Set<ReturnType<typeof createWindow>>();
 
   // One long poll per attached session. A reply newer than the last one installs the
   // marker the module asks for.
@@ -276,7 +283,8 @@ export function registerManagedHead(pi: ExtensionAPI, {
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
   // Auth plugins in Pi ask routing for an account through the same accessor our
   // OpenCode bridge plugin exposes, and read the session's turn notes there.
-  installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [], fork: forks.route });
+  const activate = () => installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [], fork: forks.route });
+  if (!deferActivation) activate();
 
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
@@ -287,5 +295,27 @@ export function registerManagedHead(pi: ExtensionAPI, {
     asks.forget(id);
     kept.forget(id);
   });
-  return managed;
+
+  // Takes over a session an earlier version attached (the loader's switch, at a run's
+  // start, with nothing in flight): opens it again, loads Pi's helpers and sets it up as
+  // an attach does. Rejects if any of it fails, so the earlier version keeps serving.
+  async function adopt(id: string, ctx: ExtensionContext) {
+    const done = (async () => {
+      await head.adopt(id, ctx);
+      helpers.set(id, await loadHelpers());
+      attached(id, ctx);
+    })();
+    starts.set(id, done.catch(() => {}));
+    await done;
+  }
+
+  // Stops this version's watches and closes its connections, once a newer version serves
+  // its sessions. The newer version's hooks run from now on; this one's are no longer
+  // called.
+  function retire() {
+    for (const window of [...windows]) window.close();
+    head.close();
+  }
+
+  return Object.assign(managed, { adopt, retire, activate });
 }
