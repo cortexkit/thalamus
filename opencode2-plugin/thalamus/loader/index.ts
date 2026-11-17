@@ -218,11 +218,17 @@ export function createLoader(ctx: Context, {
     if (old) void old.instance.retire().catch((error) => onError(`retiring ${old.version}: ${(error as Error | undefined)?.message ?? error}`));
   }
 
-  // The first load: the module says which version and which sessions in one answer.
+  // The first load: Agent Runner's module (the process behind the registrations route)
+  // names the version and the folder's sessions in one answer. It hands this folder a
+  // prompt only once it knows a version runs here, and nothing else calls it before a
+  // prompt, so the first load's outcome is reported at once, before setup returns: the
+  // version now in use, or the one that failed.
   async function start() {
     const answer = await registrations();
     const want = answer ? wantedOf(answer) : undefined;
-    if (want && answer?.sessions) await switchTo(want, answer.sessions);
+    if (!want || !answer?.sessions) return;
+    await switchTo(want, answer.sessions);
+    await registrations();
   }
 
   function settle(work: () => Promise<void>) {

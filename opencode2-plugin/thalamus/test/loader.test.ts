@@ -76,9 +76,26 @@ test("setup registers every hook, then the first version takes over the folder's
   assert.deepEqual(seen, ["a:instance", "a:hydrate:ses_a"]);
   assert.equal(calls[0]!.body && (calls[0]!.body as { location: string }).location, "/work/folder");
   assert.equal(calls[0]!.headers["x-thalamus-loader"], LOADER_ID);
+  // Agent Runner's module learns the loaded version before setup returns: it hands this
+  // folder no prompt until then, and no hook runs before a prompt.
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]!.headers["x-thalamus-plugin"], "none");
+  assert.equal(calls[1]!.headers["x-thalamus-plugin"], "va");
   await hooks.get("session.context")!({});
   await hooks.get("tool.execute.before")!({});
   assert.deepEqual(seen.slice(2), ["a:context", "a:gate"]);
+});
+
+test("a first version that fails to load is reported before setup returns", async () => {
+  const { ctx } = context();
+  const errors: string[] = [];
+  const { fetchImpl, calls } = module({ version: "vbroken", entry: "/v/broken-first" });
+  const loader = createLoader(ctx, options(async () => { throw new Error("boom"); }, fetchImpl, errors));
+  await loader.start();
+  assert.equal(loader.version(), undefined);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]!.headers["x-thalamus-plugin"], "none");
+  assert.equal(calls[1]!.headers["x-thalamus-plugin-failed"], "vbroken");
 });
 
 test("an answer naming a new version moves the next hook call to it and retires the old one", async () => {
