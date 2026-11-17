@@ -103,11 +103,22 @@ impl Rig {
     }
 
     /// Launch from this test process, which plays the module, and reap the holder when it
-    /// exits.
+    /// exits. Its exit status goes to `holder-exits`, which a failing case prints: a holder
+    /// whose log can't be read leaves no other trace of how it ended.
     pub fn launch(&self, spec: &LaunchSpec) -> Result<HolderRecord, LaunchError> {
         let mut launched = client::launch(&self.data, &self.image, spec)?;
+        let exits = self.root.join("holder-exits");
         std::thread::spawn(move || {
-            let _ = launched.child.wait();
+            let pid = launched.child.id();
+            let status = launched.child.wait();
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(exits)
+            {
+                use std::io::Write as _;
+                let _ = writeln!(file, "holder {pid}: {status:?}");
+            }
         });
         Ok(launched.record)
     }
@@ -394,10 +405,11 @@ impl Drop for Rig {
                 format!("--- {}:\n{}", path.display(), &text[start..])
             };
             eprintln!(
-                "{}\n{}\n{}\nrecord: {:?}\nprocesses: {:?}",
+                "{}\n{}\n{}\n{}\nrecord: {:?}\nprocesses: {:?}",
                 tail(record::holder_log_path(&self.dir(), HOST_ID)),
                 tail(record::host_log_path(&self.dir(), HOST_ID)),
                 tail(self.root.join("standin.log")),
+                tail(self.root.join("holder-exits")),
                 self.record(),
                 self.ours()
             );
@@ -1235,6 +1247,22 @@ fn a_holder_with_a_full_log_still_stops_its_host_when_its_keeper_dies() {
     wait_until(Duration::from_secs(10), "the host to run", || {
         std::fs::read_link(format!("/proc/{}/exe", host.pid)).is_ok_and(|exe| exe == rig.host)
     });
+    // The host runs before its keeper's acknowledgement of the start reaches the holder. A
+    // keeper killed in that gap ends the holder's start sequence instead: the holder stops
+    // the host and exits at once (the case of
+    // `a_keeper_lost_before_its_start_acknowledgement_leaves_no_host_running`), and no
+    // instance is left to hear the end. Under load the kill landed there. This case is about
+    // a serving holder, so it kills the keeper only once the holder answers, which it does
+    // only after its start sequence finished and it watches its keeper.
+    let credentials = rig.credentials();
+    let described = runtime()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), client::describe(&credentials)).await
+        })
+        .expect("the holder never answered: its start sequence didn't finish")
+        .unwrap();
+    assert!(described.host_alive, "{described:?}");
+    assert_eq!(described.exit, None);
     assert!(signal_process(&keeper, KILL).unwrap());
     wait_until(
         thalamus_host_supervisor::NOTICE_MARGIN
@@ -1249,7 +1277,6 @@ fn a_holder_with_a_full_log_still_stops_its_host_when_its_keeper_dies() {
         rig.record()
             .is_some_and(|record| record.exit_reason == Some(ExitReason::KeeperLost))
     });
-    let credentials = rig.credentials();
     runtime().block_on(async {
         let attached = client::hello(&credentials, "instance-a", 1).await.unwrap();
         assert_eq!(
