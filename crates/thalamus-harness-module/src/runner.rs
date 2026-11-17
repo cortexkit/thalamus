@@ -2657,6 +2657,16 @@ impl Runner {
         &self,
         session_ref: &str,
     ) -> impl std::future::Future<Output = session_lock::SessionGuard> + Send + 'static {
+        self.lock_at(session_ref, std::panic::Location::caller())
+    }
+
+    /// [`Self::lock`], with the hold recorded at `caller`: a wrapper that takes the lock
+    /// again for its own caller names that caller, not itself, in a long hold's log line.
+    fn lock_at(
+        &self,
+        session_ref: &str,
+        caller: &'static std::panic::Location<'static>,
+    ) -> impl std::future::Future<Output = session_lock::SessionGuard> + Send + 'static {
         let lock = self
             .locks
             .lock()
@@ -2664,7 +2674,7 @@ impl Runner {
             .entry(session_ref.to_owned())
             .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
             .clone();
-        lock.lock(std::panic::Location::caller())
+        lock.lock(caller)
     }
 
     /// Serve one request. The reply is JSON text, so host message bodies pass through

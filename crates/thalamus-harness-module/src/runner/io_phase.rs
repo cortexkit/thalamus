@@ -21,6 +21,37 @@ mod tests {
     use crate::runner::{stand_in, tests_sweep_cost};
     use serde_json::json;
 
+    /// The guard a wrapper takes again after host work is recorded at the wrapper's
+    /// caller, so a long hold after a host wait names the code that held it.
+    #[tokio::test]
+    async fn a_guard_taken_again_after_host_work_is_recorded_at_the_caller() {
+        let rig = stand_in::fixture();
+        let owner = stand_in::owner();
+        rig.call(
+            &owner,
+            "session.send",
+            crate::runner::tests::send("hello", "first"),
+        )
+        .await
+        .unwrap();
+        let reference = owner.session_ref().unwrap();
+        rig.handover_finished(&reference).await;
+        let (r, s) = (&rig.runner, reference.as_str());
+        let mut g = Some(r.lock(s).await);
+        let (done, line) = (r.session_io(s, &mut g, async {}).await, line!());
+        done.unwrap();
+        let at = g.as_ref().unwrap().held_at();
+        assert_eq!((at.file(), at.line()), (file!(), line));
+        let (done, line) = (r.session_io_identity(s, &mut g, async {}).await, line!());
+        done.unwrap();
+        let at = g.as_ref().unwrap().held_at();
+        assert_eq!((at.file(), at.line()), (file!(), line));
+        let (done, line) = (r.session_io_host(s, &mut g, async {}).await, line!());
+        done.unwrap();
+        let at = g.as_ref().unwrap().held_at();
+        assert_eq!((at.file(), at.line()), (file!(), line));
+    }
+
     #[tokio::test]
     async fn io_identity_projects_the_same_members_without_the_large_change_payload() {
         let rig = stand_in::fixture();
@@ -173,36 +204,55 @@ impl Runner {
 
     /// External work runs without the mutation guard. Its answer is usable only
     /// while the lineage, window and durable progress still match its snapshot.
-    pub(super) async fn session_io<T>(
-        &self,
-        reference: &str,
-        guard: &mut Option<SessionGuard>,
-        work: impl std::future::Future<Output = T>,
-    ) -> Result<T, crate::Error> {
-        self.session_io_check(reference, guard, work, Scope::Window)
-            .await
+    ///
+    /// Not an `async fn`, so that `#[track_caller]` takes effect: the guard taken again
+    /// after the work is recorded at this function's caller, and a long hold after a host
+    /// wait is logged at the code that held it, not here.
+    #[track_caller]
+    pub(super) fn session_io<'a, T, W>(
+        &'a self,
+        reference: &'a str,
+        guard: &'a mut Option<SessionGuard>,
+        work: W,
+    ) -> impl std::future::Future<Output = Result<T, crate::Error>> + 'a
+    where
+        T: 'a,
+        W: std::future::Future<Output = T> + 'a,
+    {
+        let caller = std::panic::Location::caller();
+        self.session_io_check(reference, guard, work, Scope::Window, caller)
     }
 
-    pub(super) async fn session_io_identity<T>(
-        &self,
-        reference: &str,
-        guard: &mut Option<SessionGuard>,
-        work: impl std::future::Future<Output = T>,
-    ) -> Result<T, crate::Error> {
-        self.session_io_check(reference, guard, work, Scope::Setup)
-            .await
+    #[track_caller]
+    pub(super) fn session_io_identity<'a, T, W>(
+        &'a self,
+        reference: &'a str,
+        guard: &'a mut Option<SessionGuard>,
+        work: W,
+    ) -> impl std::future::Future<Output = Result<T, crate::Error>> + 'a
+    where
+        T: 'a,
+        W: std::future::Future<Output = T> + 'a,
+    {
+        let caller = std::panic::Location::caller();
+        self.session_io_check(reference, guard, work, Scope::Setup, caller)
     }
 
     /// Host policy reads do not depend on a rendered view or its publication
     /// progress. Their target must still be the same live session when they finish.
-    pub(super) async fn session_io_host<T>(
-        &self,
-        reference: &str,
-        guard: &mut Option<SessionGuard>,
-        work: impl std::future::Future<Output = T>,
-    ) -> Result<T, crate::Error> {
-        self.session_io_check(reference, guard, work, Scope::Host)
-            .await
+    #[track_caller]
+    pub(super) fn session_io_host<'a, T, W>(
+        &'a self,
+        reference: &'a str,
+        guard: &'a mut Option<SessionGuard>,
+        work: W,
+    ) -> impl std::future::Future<Output = Result<T, crate::Error>> + 'a
+    where
+        T: 'a,
+        W: std::future::Future<Output = T> + 'a,
+    {
+        let caller = std::panic::Location::caller();
+        self.session_io_check(reference, guard, work, Scope::Host, caller)
     }
 
     async fn session_io_check<T>(
@@ -211,6 +261,7 @@ impl Runner {
         guard: &mut Option<SessionGuard>,
         work: impl std::future::Future<Output = T>,
         scope: Scope,
+        caller: &'static std::panic::Location<'static>,
     ) -> Result<T, crate::Error> {
         assert!(
             guard.is_some(),
@@ -227,7 +278,7 @@ impl Runner {
         }
         drop(guard.take());
         let value = work.await;
-        *guard = Some(self.lock(reference).await);
+        *guard = Some(self.lock_at(reference, caller).await);
         let after = self.io_version(reference)?;
         let changed = match scope {
             Scope::Window => after != before,

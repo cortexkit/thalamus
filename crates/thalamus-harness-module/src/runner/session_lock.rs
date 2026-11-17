@@ -133,6 +133,14 @@ pub(super) struct SessionGuard {
     held: Held,
 }
 
+#[cfg(test)]
+impl SessionGuard {
+    /// Where the hold this guard measures was taken.
+    pub(super) fn held_at(&self) -> &'static Location<'static> {
+        self.held.caller
+    }
+}
+
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         let elapsed = self.held.started.elapsed();
