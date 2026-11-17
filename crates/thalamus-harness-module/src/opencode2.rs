@@ -2648,21 +2648,19 @@ impl Opencode2Host {
         info.get("model").filter(|model| model.is_object()).cloned()
     }
 
-    /// Create fork session `child` as an empty child of head session `head`, in the
-    /// head's folder `directory` and on `model`, the model the head is on
-    /// (`{providerID, id, variant?}`). The server gives a child its parent's prompt-cache
-    /// identity, and every session on this server runs under its one default agent, as
-    /// the head does.
+    /// Create fork session `child` as an empty root session in the head's folder
+    /// `directory` and on `model` (`{providerID, id, variant?}`). A parented session on
+    /// OpenCode 2.3.0 reports its answer to the head and wakes it, so the fork must have
+    /// no parent. Every session runs under this server's one default agent.
     pub(crate) async fn create_fork_child(
         &self,
         directory: &str,
-        head: &str,
         child: &str,
         model: Value,
     ) -> Result<(), String> {
         let client = self.client().await.map_err(|error| error.to_string())?;
         client
-            .create_child_session(child, directory, head, model)
+            .create_child_session(child, directory, model)
             .await
             .map(drop)
             .map_err(|error| error.to_string())

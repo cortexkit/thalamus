@@ -13739,10 +13739,7 @@ fn appended_to(head: &str, fork: &str) -> Result<(Vec<Value>, Option<usize>), St
     Err("no messages".into())
 }
 
-/// The headers that carry a session's prompt-cache identity: OpenCode 2.2.3 takes them
-/// from the session's affinity, which is the parent's for a child session, so a fork's
-/// requests reach the head's cache shard. Only `x-opencode-session-id` and
-/// `x-opencode-parent-session-id` name the child itself.
+/// The headers that carry a session's affinity identity on the provider request.
 const AFFINITY_HEADERS: &[&str] = &["x-session-affinity", "x-session-id", "x-opencode-session"];
 
 /// What a fork must never change about its head: its transcript and its head read, its
@@ -13812,6 +13809,9 @@ async fn fork_proof(
     assert_eq!(status["state"], "completed", "{status}");
     let reference = binding.session_ref().unwrap();
     let before = head_state(rig, binding).await;
+    let native = native_of(rig, binding);
+    let history_path = format!("/api/session/{native}/message?order=asc&limit=100");
+    let stored_before = server_api(rig, "GET", &history_path, None)["data"].clone();
     let events = rig.runner.store.last_cursor(&reference).unwrap();
     let requests = |rig: &Rig| -> Vec<RawRequest> {
         raw_requests(rig)
@@ -13833,20 +13833,37 @@ async fn fork_proof(
         .as_str()
         .expect("a fork id")
         .to_owned();
+    let child = rig
+        .runner
+        .store
+        .read(&reference, |tx| tx.fork::<super::fork::ForkRecord>(&fork))
+        .unwrap()
+        .unwrap()
+        .child;
+    let request_count = requests(rig).len();
     let first = fork_ask(rig, binding, &fork, "first", "FORK_FIRST private question")
         .await
         .unwrap();
     assert_eq!(first["finish"], "end_turn", "{first}");
     assert_eq!(first["answer"], "PROBE_DONE", "{first}");
     assert_eq!(first["usage"]["steps"], 1, "{first}");
+    // A parented child on 2.3.0 reports into its parent and wakes it. Forks are root
+    // sessions, so even after completion neither a stored head row nor a request appears.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(requests(rig).len(), request_count + 1);
+    assert_eq!(
+        server_api(rig, "GET", &history_path, None)["data"],
+        stored_before,
+        "the fork wrote into the head's native history"
+    );
     let sent = requests(rig);
     let fork_request = sent.last().unwrap();
     let (appended, lost) = appended_to(&head, &fork_request.body).unwrap_or_else(|why| {
         panic!("the fork's request isn't the head's last request with its question after it: {why}")
     });
     assert_eq!(lost, moved, "the one breakpoint OpenCode moves");
-    // The fork's request reaches the head's prompt-cache shard: the identity headers are
-    // the head's, and the child names the head as its parent.
+    // On 2.3.0 a parented child reports into its parent, so this fork is a root
+    // session with its own identity and no parent header.
     let carried: Vec<&str> = AFFINITY_HEADERS
         .iter()
         .copied()
@@ -13858,14 +13875,14 @@ async fn fork_proof(
         head_request.headers
     );
     for name in carried {
-        assert_eq!(
-            fork_request.headers[name], head_request.headers[name],
-            "{name}"
-        );
+        assert_eq!(fork_request.headers[name], child.as_str(), "{name}");
     }
-    assert_eq!(
-        fork_request.headers["x-opencode-parent-session-id"],
-        native_of(rig, binding).as_str(),
+    assert_eq!(fork_request.headers["x-opencode-session-id"], child);
+    assert!(
+        fork_request
+            .headers
+            .get("x-opencode-parent-session-id")
+            .is_none(),
         "{}",
         fork_request.headers
     );

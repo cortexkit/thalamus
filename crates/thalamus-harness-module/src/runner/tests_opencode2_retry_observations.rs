@@ -1,4 +1,4 @@
-//! Observations, not correctness assertions, of a host retry after a runner run ends.
+//! Retry observations, with assertions for the completed EOF recovery case.
 use super::*;
 use crate::opencode2::retry_observation;
 use crate::runner::store::entry_codec::opencode2::host_code;
@@ -179,6 +179,29 @@ async fn cut(
     };
     // A host row, whenever this setup stores one, must satisfy the marking rule.
     let after = snapshot(&rig, &binding).await;
+    if case == "eof" {
+        // OpenCode 2.3.0 retries the same request instead of writing a continuation
+        // row. One failed reply stays in the run before its successful answer.
+        let replies: Vec<_> = rows
+            .iter()
+            .filter(|row| row["type"] == "assistant")
+            .collect();
+        assert_eq!(status["state"], "completed", "{status}");
+        assert_eq!(replies.len(), 2, "{rows:?}");
+        assert_eq!(replies[0]["error"]["type"], "provider.invalid-output");
+        assert_eq!(replies[0]["finish"], "error");
+        assert_eq!(replies[1]["content"][0]["text"], "PROBE_DONE");
+        assert_eq!(rig.captures().len(), 2);
+        assert!(!rows.iter().any(|row| host_code(row).is_some()));
+        let read = after["read"]["messages"].as_array().unwrap();
+        let failed = read
+            .iter()
+            .find(|entry| entry["mid"] == replies[0]["id"])
+            .unwrap();
+        assert_eq!(failed["message"]["error"], replies[0]["error"]);
+        assert_eq!(failed["run"]["final"], false);
+        assert!(failed.get("host_parts").is_none());
+    }
     for row in &rows {
         let Some(code) = host_code(row) else {
             continue;
@@ -249,19 +272,19 @@ async fn cuts(managed: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_observes_retry_after_run_error_managed() {
     cuts(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_observes_retry_after_run_error_unmanaged() {
     cuts(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_observes_truncated_stream_managed_at_a_pending_bound() {
     cut(
         true,
@@ -275,7 +298,7 @@ async fn real_opencode2_observes_truncated_stream_managed_at_a_pending_bound() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_observes_truncated_stream_unmanaged_at_a_pending_bound() {
     cut(
         false,
@@ -289,7 +312,7 @@ async fn real_opencode2_observes_truncated_stream_unmanaged_at_a_pending_bound()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_observes_server_restart_after_output_began() {
     let recording = retry_observation::start().await;
     let rig = Rig::start("real-opencode2-restart-observation").await;
