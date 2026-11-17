@@ -12,8 +12,8 @@
 //! which does the same with the server it adopts.
 //!
 //! It is not a holder record: its name doesn't end in `.json`, which every reader of the
-//! holders folder takes for one. It lives outside the store, so a store rollback opens as
-//! before.
+//! holders folder takes for one. It lives outside the store and changes nothing in it, so
+//! an older build a store is rolled back to opens that store unchanged.
 
 use std::{io, path::Path, path::PathBuf};
 

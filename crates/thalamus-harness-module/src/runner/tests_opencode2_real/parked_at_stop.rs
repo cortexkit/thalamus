@@ -393,7 +393,8 @@ async fn real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run() {
 }
 
 /// A restart that keeps the server leaves a steer parked in the inbox to the server, which
-/// takes it into the running turn at its next step: nothing is withdrawn or recorded to end.
+/// takes it into the running turn at its next step: the steer is not withdrawn, and no ending
+/// is recorded for the server's runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_restart_keeping_the_server_leaves_a_parked_steer_to_it() {

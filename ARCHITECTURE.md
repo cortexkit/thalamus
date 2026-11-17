@@ -340,7 +340,7 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   ended server was handed and never stored is withdrawn from its session's inbox, where
   the next server would otherwise run it later as a run no send owns, and handed over
   again, once, in order (a steer whose turn ended starts a run of its own); only a
-  delivery that can't be proven so keeps an unknown outcome. An ending recorded for a
+  delivery the next server can't prove it never stored keeps an unknown outcome. An ending recorded for a
   holder not proven gone ends nothing, and leaves the server Unknown. Only then does the
   restart sweep mark every in-flight delivery `outcome_unknown`, except one handed to a
   host a holder kept, which settles from that host. Then serve; recovery runs in the
