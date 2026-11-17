@@ -54,6 +54,8 @@ pub(crate) use endpoint::plugin_protocol;
 mod ended_runs;
 #[cfg(test)]
 mod ended_tests;
+#[cfg(test)]
+mod models_tests;
 use ended_runs::withdraw_parked;
 pub(crate) mod ending;
 pub(crate) mod held;
@@ -1326,6 +1328,10 @@ impl Opencode2Host {
     /// Learn the limits and input kinds of every model the server offers in `directory`.
     /// Answers whether the server's list was read; a list that couldn't be read teaches
     /// nothing, and is logged.
+    ///
+    /// A failed read is tried once more at once. OpenCode 2.3.0 answers a location's model
+    /// list only after that location's plugins have loaded, and gives up on a first request
+    /// that waited too long for them; the next request, once they have loaded, succeeds.
     async fn learn_models(&self, directory: &str) -> bool {
         let client = match self.client().await {
             Ok(client) => client,
@@ -1337,11 +1343,18 @@ impl Opencode2Host {
         };
         let models = match client.models(directory).await {
             Ok(models) => models,
-            Err(error) => {
-                tracing::warn!(target: "opencode2", %directory, %error,
-                    "the server's model list couldn't be read");
-                return false;
-            }
+            Err(first) => match client.models(directory).await {
+                Ok(models) => {
+                    tracing::info!(target: "opencode2", %directory, error = %first,
+                        "the server's model list was read on a second try");
+                    models
+                }
+                Err(error) => {
+                    tracing::warn!(target: "opencode2", %directory, %error, first = %first,
+                        "the server's model list couldn't be read");
+                    return false;
+                }
+            },
         };
         let mut limits = self.limits.lock().unwrap();
         let mut inputs = self.inputs.lock().unwrap();
