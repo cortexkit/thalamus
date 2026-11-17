@@ -193,6 +193,7 @@ async fn an_attached_host_sends_while_another_hosts_classification_and_recovery_
         )
         .await
         .unwrap();
+        f.handover_finished(&binding.session_ref().unwrap()).await;
         *other.held_classification.lock().unwrap() = classification;
         let (our_entered, our_resume) = pause_state(&f.host);
         let (other_entered, other_resume) = pause_state(&other);

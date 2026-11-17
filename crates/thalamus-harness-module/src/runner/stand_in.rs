@@ -919,7 +919,7 @@ impl host::Host for StandInHost {
     }
 }
 
-/// A runner whose OpenCode 2 sessions run on one [`StandInHost`], with the compaction
+/// A runner whose sessions run on one [`StandInHost`], with the compaction
 /// state production attaches to every runner.
 pub(crate) struct Fixture {
     pub _dir: tempfile::TempDir,
@@ -932,6 +932,10 @@ pub(crate) struct Fixture {
 }
 
 pub(crate) fn fixture() -> Fixture {
+    fixture_for(crate::opencode2::HARNESS)
+}
+
+pub(crate) fn fixture_for(harness: &'static str) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
@@ -939,7 +943,14 @@ pub(crate) fn fixture() -> Fixture {
     let clock = Arc::new(AtomicU64::new(1_000_000));
     Fixture {
         _dir: dir,
-        runner: runner_on(&store, &ledger, &host, &provider, &clock),
+        runner: runner_on(
+            &store,
+            &ledger,
+            &host,
+            &provider,
+            &clock,
+            BTreeMap::from([(harness.to_owned(), host.clone() as Arc<dyn host::Host>)]),
+        ),
         host,
         provider,
         clock,
@@ -954,16 +965,14 @@ fn runner_on(
     host: &Arc<StandInHost>,
     provider: &Arc<FakeProvider>,
     clock: &Arc<AtomicU64>,
+    hosts: BTreeMap<String, Arc<dyn host::Host>>,
 ) -> Arc<Runner> {
     let tick = clock.clone();
     let runner = Runner::with_hosts_and_clock(
         store.clone(),
         crate::high_water::test_handle(store),
         ledger.clone(),
-        BTreeMap::from([(
-            crate::opencode2::HARNESS.to_owned(),
-            host.clone() as Arc<dyn host::Host>,
-        )]),
+        hosts,
         Some(Arc::new(ProviderHandle(provider.clone()))),
         Arc::new(move || tick.load(Ordering::SeqCst)),
     )
@@ -990,6 +999,7 @@ impl Fixture {
             &self.host,
             &self.provider,
             &self.clock,
+            self.runner.hosts.clone(),
         );
     }
     pub async fn call(

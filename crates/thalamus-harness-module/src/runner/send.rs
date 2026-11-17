@@ -1256,8 +1256,14 @@ impl Runner {
         let run: Option<RunRecord> = self
             .store
             .read(&session_ref, |tx| tx.run(&existing.run_id))?;
-        if existing.ordered.is_some()
-            || !run
+        let idle_ordered = existing.ordered.is_some()
+            && run.is_none()
+            && self
+                .store
+                .read(&session_ref, |tx| tx.live_runs::<RunRecord>())?
+                .is_empty();
+        if !idle_ordered
+            && !run
                 .as_ref()
                 .is_some_and(|run| run.send_id == existing.send_id)
         {
@@ -2717,7 +2723,15 @@ impl Runner {
             _ => false,
         };
         super::send_clock::mark("routing");
-        if starts_now && !joins && active.is_none() && delivery != "interrupt" && !decision_refused
+        // Ordered sends on an idle session have no run until observation chooses
+        // their mode. Their durable receipt can be answered before that pass too.
+        let idle_ordered = send.ordered.is_some() && live.is_empty() && !blocked;
+        if idle_ordered
+            || (starts_now
+                && !joins
+                && active.is_none()
+                && delivery != "interrupt"
+                && !decision_refused)
         {
             let reply = self.recorded_reply(session_ref, &send_id)?;
             let runner = self.self_ref.clone();
@@ -2791,7 +2805,16 @@ impl Runner {
                 .flatten();
             Ok((tx.session::<SessionRecord>()?, send, run))
         })?;
-        let (Some(session), Some(send), Some(run)) = (session, send, run) else {
+        let (Some(session), Some(send)) = (session, send) else {
+            return Ok(());
+        };
+        if send.ordered.is_some() {
+            // Mode selection, run creation and hand-over stay in the ordinary pass,
+            // which also recovers an accepted ordered send after a restart.
+            self.observe_locked(session_ref, &mut guard).await;
+            return Ok(());
+        }
+        let Some(run) = run else {
             return Ok(());
         };
         // A stop, retraction or another observation may have settled the send before

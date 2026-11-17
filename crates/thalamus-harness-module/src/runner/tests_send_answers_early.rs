@@ -169,6 +169,120 @@ async fn a_task_cut_before_deliver_is_recovered_and_handed_over_once() {
     assert_eq!(status["delivered"]["as"], "turn");
 }
 
+async fn idle_ordered_reply(f: &Fixture, binding: &crate::runner::Binding, delivery: Value) {
+    let key = binding.session_ref().unwrap();
+    let (entered, release) = pause_delivery(f);
+    let mut request = send("ordered idle", "ordered-idle");
+    request["delivery"] = delivery;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(1),
+        f.runner.send(binding, request.clone()),
+    )
+    .await
+    .expect("idle ordered session.send reply waited for blocked Host::deliver")
+    .unwrap();
+    assert_eq!(reply["state"], "pending", "{reply}");
+    assert!(
+        reply.get("run_id").is_none(),
+        "no run was recorded at acceptance: {reply}"
+    );
+    assert!(reply.get("delivered").is_none(), "{reply}");
+    assert_eq!(prompts(f, "ordered idle"), 0);
+    assert!(
+        f.host.pause_next_delivery.lock().unwrap().is_some(),
+        "Host::deliver was called before the reply"
+    );
+    let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.live_runs()).unwrap();
+    assert!(runs.is_empty(), "acceptance must not create an ordered run");
+    entered.await.unwrap();
+    let repeated = tokio::time::timeout(
+        Duration::from_secs(1),
+        f.runner.send(binding, request.clone()),
+    )
+    .await
+    .expect("ordered replay waited behind its own hand-over")
+    .unwrap();
+    // Observation may have recorded a run by now, but has not handed over the prompt.
+    assert_eq!(repeated["state"], "pending", "{repeated}");
+    assert!(repeated["run_id"].is_string(), "{repeated}");
+    assert!(repeated.get("delivered").is_none(), "{repeated}");
+    request["prompt"] = json!("different words");
+    assert_eq!(
+        f.runner.send(binding, request).await.unwrap_err().code,
+        "send_id_reuse"
+    );
+    release.send(()).unwrap();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
+    let status = f
+        .runner
+        .send_status(binding, &json!({"send_id": "ordered-idle"}))
+        .await
+        .unwrap();
+    assert!(status["run_id"].is_string(), "{status}");
+    assert_eq!(status["state"], "active", "{status}");
+    assert_eq!(prompts(f, "ordered idle"), 1);
+}
+
+#[tokio::test]
+async fn idle_ordered_opencode2_answers_before_handover() {
+    idle_ordered_reply(&fixture(), &owner(), json!(["idle_start"])).await;
+}
+
+#[tokio::test]
+async fn idle_ordered_claude_code_answers_before_handover() {
+    let f = crate::runner::stand_in::fixture_for(crate::claude_code::HARNESS);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "s1");
+    idle_ordered_reply(&f, &binding, json!(["idle_start"])).await;
+}
+
+#[tokio::test]
+async fn idle_ordered_pi_answers_before_handover() {
+    let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "s1");
+    idle_ordered_reply(&f, &binding, json!(["idle_start"])).await;
+}
+
+#[tokio::test]
+async fn idle_ordered_pi_legacy_queue_answers_before_handover() {
+    let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "s1");
+    idle_ordered_reply(&f, &binding, json!("queue")).await;
+}
+
+#[tokio::test]
+async fn idle_ordered_task_cut_before_handover_is_recovered_once() {
+    let mut f = fixture();
+    let mut request = send("ordered survives", "ordered-restart");
+    request["delivery"] = json!(["idle_start"]);
+    let reply = f.runner.send(&owner(), request.clone()).await.unwrap();
+    assert_eq!(reply["state"], "pending");
+    assert!(reply.get("run_id").is_none());
+    assert_eq!(prompts(&f, "ordered survives"), 0);
+    let repeated = f.runner.send(&owner(), request).await.unwrap();
+    assert_eq!(repeated, reply);
+    let old = std::sync::Arc::downgrade(&f.runner);
+    f.restart();
+    assert!(
+        old.upgrade().is_none(),
+        "the abandoned task retained the runner"
+    );
+    f.runner.recover().await.unwrap();
+    f.observe(&owner().session_ref().unwrap()).await;
+    f.observe(&owner().session_ref().unwrap()).await;
+    let status = f
+        .runner
+        .send_status(&owner(), &json!({"send_id": "ordered-restart"}))
+        .await
+        .unwrap();
+    assert!(status["run_id"].is_string(), "{status}");
+    assert_eq!(status["delivered"]["as"], "turn", "{status}");
+    assert_eq!(prompts(&f, "ordered survives"), 1);
+}
+
 #[tokio::test]
 async fn a_recorded_pi_own_run_steer_builds_a_prompt_on_recovery_but_joins_stay_steers() {
     use crate::runner::{Runner, SendRecord};
