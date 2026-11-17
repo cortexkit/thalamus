@@ -41,7 +41,7 @@ fn report(rig: &Rig, binding: &super::super::Binding, version: &std::path::Path)
         .clone();
     assert_eq!(row["loader"], "opencode2-loader/1", "{rows}");
     assert_eq!(row["version"], Versions::digest(version), "{rows}");
-    assert!(rig.runner.step_refusal(&session.key).unwrap().is_none());
+    assert!(rig.runner.step_refusal(&session.key).is_none());
     row
 }
 
@@ -195,6 +195,7 @@ async fn real_opencode2_real_loader_switch_with_a_held_tool_delivers_once() {
     );
     rig.running.shutdown().await;
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_real_loader_broken_version_keeps_a_and_imports_once() {

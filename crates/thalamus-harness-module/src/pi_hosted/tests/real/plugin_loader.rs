@@ -186,6 +186,7 @@ async fn real_hosted_pi_plugin_loader_launches_the_fixed_entry_and_runs_a_turn()
     stored(&rig.session_file, "PI_LOADER_TURN", &rig.stderr).await;
     hosted.shutdown().await;
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi 1.5.2 in PI_BIN, Node and python3; real loader"]
 async fn real_hosted_pi_real_loader_fork_after_switch() {
