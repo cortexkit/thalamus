@@ -71,6 +71,12 @@ python3 "$helper" split "$logs/inventory.log" "$shards" "$logs"
 # Send the collector with the job so older commits need no launcher files.
 printf -v collector '%q' "$(<"$helper")"
 printf -v sibling '%q' "../$subconscious_name"
+# KIT_LOADER=1 runs every case with the OpenCode plugin behind its fixed loader, the way
+# a production build staged with STAGE_LOADERS=1 runs it.
+loader=''
+if [[ -n "${KIT_LOADER:-}" ]]; then
+    loader='export KIT_LOADER=1'
+fi
 pids=()
 for ((index=1; index<=shards; index++)); do
     cases="$(<"$logs/cases-$index.txt")"
@@ -81,6 +87,7 @@ for ((index=1; index<=shards; index++)); do
         'set -euo pipefail' \
         "test \"\$(git rev-parse HEAD)\" = $quoted_sha" \
         'export CARGO_NET_OFFLINE=false KIT_HOST=opencode2' \
+        "$loader" \
         "KIT_SUBCONSCIOUS_SOURCE=\"\$(cd $sibling && pwd -P)\"; export KIT_SUBCONSCIOUS_SOURCE" \
         'export TMPDIR="${TMPDIR:-/tmp}"' \
         'LINUX_FILTERED_EVIDENCE="$(mktemp -d "$TMPDIR/thalamus-kitshard.XXXXXX")"; export LINUX_FILTERED_EVIDENCE' \
@@ -110,4 +117,4 @@ for ((index=1; index<=shards; index++)); do
     printf '%s\n' "$status" >"$logs/shard-$index.exit"
 done
 python3 "$helper" summarize "$logs" "$sha" "$logs/known-adapter-gaps.txt"
-printf 'KIT_SHARDS_OK %s\n' "$sha"
+printf 'KIT_SHARDS_OK %s%s\n' "$sha" "${KIT_LOADER:+ loader=on}"

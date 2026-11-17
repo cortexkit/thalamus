@@ -758,6 +758,12 @@ impl Subject {
                 "env": {"THALAMUS_TEST_TURN_NOTES": folder.path()},
             });
         }
+        // A run with KIT_LOADER set puts the plugin behind its fixed loader, the way a
+        // production build staged with STAGE_LOADERS=1 runs it: the server loads the
+        // loader, and the loader loads the plugin folder as the version the module names.
+        if std::env::var_os("KIT_LOADER").is_some() {
+            opencode2["loader"] = json!(self.repo.join("opencode2-plugin/thalamus/loader"));
+        }
         json!({ "opencode2": opencode2 })
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
