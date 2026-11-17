@@ -83,11 +83,7 @@ async fn holds_through_restarts(
     f.observe(&key()).await;
     f.observe(&key()).await;
     assert_eq!(received(f, text), times, "after a later pass");
-    let host_refused_enabled = f.runner.host_refused_enabled();
     f.restart();
-    f.runner
-        .host_refused_enabled
-        .store(host_refused_enabled, Ordering::SeqCst);
     f.runner.recover().await.unwrap();
     f.observe(&key()).await;
     assert_eq!(received(f, text), times, "after a module restart");
@@ -354,7 +350,7 @@ async fn a_landing_alone_does_not_release_a_blocked_not_forwarded_proof() {
 }
 
 #[tokio::test]
-async fn a_permanent_not_sent_refusal_ends_error_with_its_own_code_and_receipt() {
+async fn a_permanent_not_sent_refusal_ends_not_delivered_with_its_own_cause() {
     use thalamus_harness::ledger::NotForwarded;
     let mut f = fixture();
     *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
@@ -367,13 +363,14 @@ async fn a_permanent_not_sent_refusal_ends_error_with_its_own_code_and_receipt()
     assert!(!send.redelivered);
     let result = call(&f, "run.result", json!({"run_id": send.run_id})).await;
     assert_eq!(result["state"], "error", "{result}");
+    assert_eq!(result["error"]["class"], "host_refused", "{result}");
     assert_eq!(
         result["error"]["cause"], "attachment_unreadable",
         "{result}"
     );
     let answer = status(&f, "permanent").await;
-    assert_eq!(answer["delivered"]["as"], "unknown", "{answer}");
-    assert_ne!(answer["state"], "not_delivered");
+    assert_eq!(answer["state"], "not_delivered", "{answer}");
+    assert_eq!(answer["reason"], "host_refused", "{answer}");
     *f.host.not_forwarded.lock().unwrap() = None;
     *f.host.not_sent_error.lock().unwrap() = None;
     holds_through_restarts(&mut f, "permanent", "bad attachment", 0, &answer).await;
@@ -389,7 +386,6 @@ async fn host_refused_ends_a_proven_unsent_send_and_survives_restarts() {
         "host_policy_refused",
     ] {
         let mut f = fixture();
-        f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
         *f.host.not_sent_error.lock().unwrap() = Some(cause.into());
         let params = send("Synthetic prompt refused before forwarding", cause);
         let reply = call(&f, "session.send", params.clone()).await;
@@ -469,38 +465,8 @@ async fn host_refused_ends_a_proven_unsent_send_and_survives_restarts() {
 }
 
 #[tokio::test]
-async fn host_refused_disabled_keeps_all_existing_permanent_receipts() {
-    const { assert!(!super::super::HOST_REFUSED_ENABLED) };
-    for (cause, class) in [
-        ("attachment_unreadable", "handover_failed"),
-        ("host_configuration_invalid", "host_relaunch_failed"),
-        ("host_version_unsupported", "host_relaunch_failed"),
-        ("host_policy_refused", "runner"),
-        ("future-permanent", "provider"),
-    ] {
-        let mut f = fixture();
-        assert!(!f.runner.host_refused_enabled());
-        *f.host.not_sent_error.lock().unwrap() = Some(cause.into());
-        let reply = call(&f, "session.send", send("refused", cause)).await;
-        assert_eq!(reply["state"], "pending", "{reply}");
-        assert!(reply["run_id"].is_string(), "{reply}");
-        f.handover_finished(&key()).await;
-        let answer = status(&f, cause).await;
-        assert_eq!(answer["run_id"], reply["run_id"]);
-        assert_eq!(answer["delivered"]["as"], "unknown", "{answer}");
-        assert_ne!(answer["state"], "not_delivered", "{answer}");
-        let stored = stored_send(&f, cause);
-        let result = call(&f, "run.result", json!({"run_id": stored.run_id})).await;
-        assert_eq!(result["error"]["class"], class, "{result}");
-        *f.host.not_sent_error.lock().unwrap() = None;
-        holds_through_restarts(&mut f, cause, "refused", 0, &answer).await;
-    }
-}
-
-#[tokio::test]
-async fn host_refused_enabled_keeps_unknown_permanent_refusals_on_their_receipt() {
+async fn unknown_permanent_refusals_stay_on_their_receipt() {
     let f = fixture();
-    f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
     *f.host.not_sent_error.lock().unwrap() = Some("future-permanent".into());
     let reply = call(&f, "session.send", send("unknown refusal", "unknown")).await;
     assert_eq!(reply["state"], "pending", "{reply}");
@@ -537,7 +503,6 @@ async fn host_refused_recovery_retires_a_refusal_committed_before_observation() 
             .unwrap();
     }
     f.restart();
-    f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
     f.runner.recover().await.unwrap();
     f.observe(&key()).await;
     let answer = status(&f, "crash-refused").await;
@@ -559,7 +524,6 @@ async fn host_refused_recovery_retires_a_refusal_committed_before_observation() 
 #[tokio::test]
 async fn host_refused_steer_does_not_end_the_shared_active_run() {
     let f = fixture();
-    f.runner.host_refused_enabled.store(true, Ordering::SeqCst);
     let first = call(&f, "session.send", send("first", "first")).await;
     assert_eq!(first["state"], "pending", "{first}");
     assert!(first["run_id"].is_string(), "{first}");

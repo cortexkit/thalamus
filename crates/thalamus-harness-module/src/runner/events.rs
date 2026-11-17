@@ -2217,7 +2217,7 @@ impl Runner {
                 .map(|code| permanent_handover_error(code, receipt.run_error_detail.as_deref()));
             if let Some(error) = permanent_refusal
                 .as_ref()
-                .filter(|_| self.host_refused_enabled() && send.delivered.is_none())
+                .filter(|_| send.delivered.is_none())
                 .and_then(|_| {
                     host_refused_error(
                         receipt.run_error.as_deref()?,

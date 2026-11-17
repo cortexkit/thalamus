@@ -2058,10 +2058,22 @@ impl LlmRunnerSubject for Subject {
                 "content": [{"type": "upload", "upload_id": upload}]}),
         )
         .await?;
-        let run = sent["run_id"]
-            .as_str()
-            .ok_or_else(|| error(format!("the person's send started no run: {sent}")))?
-            .to_owned();
+        // An ordered send is answered once it is saved, before it is handed over, and its
+        // run is named only from then on, so the run comes from the send's status.
+        let mut run = sent["run_id"].as_str().map(str::to_owned);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while run.is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let status = ask(
+                &person,
+                "session.send_status",
+                json!({"send_id": format!("person-{marker}")}),
+            )
+            .await?;
+            run = status["run_id"].as_str().map(str::to_owned);
+        }
+        let run =
+            run.ok_or_else(|| error(format!("the person's send started no run: {sent}")))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             let status = ask(&owner, "run.status", json!({"run_id": run})).await?;

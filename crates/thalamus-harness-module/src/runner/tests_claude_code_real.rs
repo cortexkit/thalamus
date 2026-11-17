@@ -3858,7 +3858,8 @@ async fn managed_policy_change_after_idle_admission_refuses_send_without_startin
     .await
     .expect("policy-refused send kept waiting instead of ending");
     assert_eq!(status["state"], "error", "{status}");
-    assert_eq!(status["error"]["reason"], "host_policy_refused", "{status}");
+    assert_eq!(status["error"]["class"], "host_refused", "{status}");
+    assert_eq!(status["error"]["cause"], "host_policy_refused", "{status}");
     assert!(status["error"]["message"]
         .as_str()
         .unwrap()

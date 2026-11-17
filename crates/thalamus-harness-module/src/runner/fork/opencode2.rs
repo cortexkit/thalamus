@@ -11,6 +11,10 @@ const ASK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// turn as never started.
 const START_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a question waits for the fork's folder to report a loaded plugin version
+/// (only when a plugin loader is configured) before it is refused as transient.
+const LOADER_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[async_trait::async_trait]
 impl ForkHost for Opencode2Host {
     fn forks(&self) -> &Arc<Forks> {
@@ -94,7 +98,7 @@ impl ForkHost for Opencode2Host {
             .fork_client()
             .await
             .map_err(|error| server_unavailable(fork, &error))?;
-        self.loader_ready(&client, &fork.child)
+        self.loader_ready_within(&client, &fork.child, LOADER_LIMIT)
             .await
             .map_err(|error| server_unavailable(fork, &json!({"message":error})))?;
         let body = json!({

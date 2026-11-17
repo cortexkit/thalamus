@@ -240,7 +240,7 @@ async fn claude_c05_a_process_gone_at_the_checked_write_is_handed_over_once_more
 }
 
 #[tokio::test]
-async fn claude_c01_a_permanent_start_failure_keeps_its_receipt_and_ends_host_relaunch_failed() {
+async fn claude_c01_a_permanent_start_failure_keeps_its_receipt_and_ends_host_refused() {
     let mut rig = Rig::named("", Some("claude-c01-permanent")).await;
     let record = rig._dir.path().join("received.jsonl");
     rig.host.wire_start_checks(&rig.runner);
@@ -259,15 +259,18 @@ async fn claude_c01_a_permanent_start_failure_keeps_its_receipt_and_ends_host_re
         ),
         "a failed launch must not be handed"
     );
-    assert_ne!(answer["state"], "not_delivered", "{answer}");
+    assert_eq!(answer["state"], "pending", "{answer}");
+    let refused = status(&rig, "bad-version").await;
+    assert_eq!(refused["state"], "not_delivered", "{refused}");
+    assert_eq!(refused["reason"], "host_refused", "{refused}");
     let result = rig.call("run.result", json!({"run_id":send.run_id})).await;
     assert_eq!(result["state"], "error", "{result}");
-    assert_eq!(result["error"]["class"], "host_relaunch_failed", "{result}");
+    assert_eq!(result["error"]["class"], "host_refused", "{result}");
     assert_eq!(
         result["error"]["cause"], "host_version_unsupported",
         "{result}"
     );
-    assert!(!send.redelivered && send.not_delivered.is_none());
+    assert!(!send.redelivered);
     holds_after_restarts(&mut rig, &record, "bad-version", "wrong host", 0).await;
 }
 
@@ -290,15 +293,18 @@ async fn claude_c03_a_launch_policy_refusal_is_not_sent_and_ends_with_its_own_er
         matches!(receipt(&rig, "policy").state, ReceiptState::NotSent { .. }),
         "policy never handed a prompt to a process"
     );
-    assert_ne!(answer["state"], "not_delivered", "{answer}");
+    assert_eq!(answer["state"], "pending", "{answer}");
+    let refused = status(&rig, "policy").await;
+    assert_eq!(refused["state"], "not_delivered", "{refused}");
+    assert_eq!(refused["reason"], "host_refused", "{refused}");
     let result = rig.call("run.result", json!({"run_id":send.run_id})).await;
     assert_eq!(result["state"], "error", "{result}");
-    assert_eq!(result["error"]["class"], "runner", "{result}");
+    assert_eq!(result["error"]["class"], "host_refused", "{result}");
     assert_eq!(
         result["error"]["provider_code"], "host_policy_refused",
         "{result}"
     );
-    assert!(!send.redelivered && send.not_delivered.is_none());
+    assert!(!send.redelivered);
     std::fs::write(&policy, "{}").unwrap();
     holds_after_restarts(&mut rig, &record, "policy", "forbidden launch", 0).await;
 }
@@ -355,10 +361,11 @@ async fn claude_c04_an_unreadable_attachment_is_not_sent_and_ends_with_its_own_e
         ),
         "unreadable bytes were never handed over"
     );
-    assert_ne!(answer["state"], "not_delivered", "{answer}");
+    assert_eq!(answer["state"], "not_delivered", "{answer}");
+    assert_eq!(answer["reason"], "host_refused", "{answer}");
     let result = rig.call("run.result", json!({"run_id":send.run_id})).await;
     assert_eq!(result["state"], "error", "{result}");
-    assert_eq!(result["error"]["class"], "handover_failed", "{result}");
+    assert_eq!(result["error"]["class"], "host_refused", "{result}");
     assert_eq!(
         result["error"]["provider_code"], "provider_error",
         "{result}"
@@ -367,7 +374,7 @@ async fn claude_c04_an_unreadable_attachment_is_not_sent_and_ends_with_its_own_e
         result["error"]["cause"], "attachment_unreadable",
         "{result}"
     );
-    assert!(!send.redelivered && send.not_delivered.is_none());
+    assert!(!send.redelivered);
     holds_after_restarts(&mut rig, &record, "attachment", "read the photo", 0).await;
 }
 
