@@ -91,6 +91,28 @@ test("a reply that never finished withholds its last text's provider state", () 
   ]);
 });
 
+test("an effort-only model switch is sent as OpenCode's effort marker", () => {
+  const row = (variant: string, previous: string | undefined, id = "claude-opus-5-5") => fake<StoredRow>({
+    id: "msg_m",
+    type: "model-switched",
+    model: { providerID: "anthropic", id, variant },
+    ...(previous === undefined ? {} : { previous: { providerID: "anthropic", id: "claude-opus-5-5", variant: previous } }),
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(restored(row("xhigh", "high")))), [
+    { role: "system", content: [{ type: "effort", effort: "xhigh", previous: "high" }] },
+  ]);
+  // The default variant names no effort.
+  assert.deepEqual(JSON.parse(JSON.stringify(restored(row("default", "low")))), [
+    { role: "system", content: [{ type: "effort", previous: "low" }] },
+  ]);
+  // A switch to another model, a variant that names no effort, or a first selection is no marker.
+  assert.deepEqual(restored(row("high", "low", "claude-sonnet-5-5")), []);
+  assert.deepEqual(restored(row("fast", "low")), []);
+  assert.deepEqual(restored(row("high", undefined)), []);
+  // OpenCode 2.2.3's form never carried it.
+  assert.deepEqual(restoreRow(row("xhigh", "high"), model), []);
+});
+
 test("a finished reply is the same bytes under both conversions", () => {
   const row = fake<StoredRow>({
     id: "msg_ok",

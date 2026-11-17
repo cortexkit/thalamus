@@ -122,7 +122,8 @@ export type ResultOrder = "handed" | "restored";
  * - `"2.3.0"` keeps a failed reply only up to its last local call that ran, drops calls
  *   that never ran (an input error stays, so the model can reissue the call), drops
  *   reasoning no output followed, and doesn't send back the provider state of the
- *   reply's last part.
+ *   reply's last part. It also sends an effort-only model switch as OpenCode's effort
+ *   marker, which rows restored in 2.2.3's form never carried.
  *
  * A row standing in for one OpenCode hands the hook now (`"handed"`) follows the
  * running OpenCode, 2.3.0. A row kept below a marker follows the conversion its view was
@@ -178,6 +179,9 @@ export function restoreRow(
           text: `The following shell command was executed by the user:\n\nCommand:\n${row.command}\n\nOutput:\n${row.output?.output ?? ""}`,
         }])];
   }
+  // OpenCode sends an effort change within one model as an effort marker. Rows kept below
+  // a marker under OpenCode 2.2.3's form never carried it, and keep it that way.
+  if (row.type === "model-switched") return conversion === "2.3.0" ? effortMarker(row, model) : [];
   if (row.type !== "assistant") return [];
   // Provider state (signatures, item ids) is sent back only to the model that wrote it.
   const sameProvider = row.model?.providerID === model.providerID;
@@ -224,6 +228,29 @@ export function restoreRow(
 }
 
 type AssistantRow = Extract<StoredRow, { type: "assistant" }>;
+
+// OpenCode's reasoning efforts (packages/ai `ReasoningEfforts`); a variant named by none of
+// them isn't an effort change.
+const EFFORT_VARIANTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+// A variant's effort: none for the default variant, `undefined` when it names no effort.
+function variantEffort(variant: string | undefined): { effort: string | undefined } | undefined {
+  if (variant === undefined || variant === "default") return { effort: undefined };
+  return EFFORT_VARIANTS.has(variant) ? { effort: variant } : undefined;
+}
+
+// A model switch row as `modelSwitched` in `to-llm-message.ts` sends it: an effort marker
+// when only the effort changed, within the request's own model, and nothing otherwise.
+function effortMarker(row: Extract<StoredRow, { type: "model-switched" }>, model: ModelRef): Message[] {
+  const previous = row.previous;
+  if (previous === undefined) return [];
+  const same = (ref: { providerID: string; id: string }) => ref.providerID === model.providerID && ref.id === model.id;
+  if (!same(row.model) || !same(previous)) return [];
+  const to = variantEffort(row.model.variant);
+  const from = variantEffort(previous.variant);
+  if (to === undefined || from === undefined) return [];
+  return [{ role: "system", content: [{ type: "effort", effort: to.effort, previous: from.effort }] } as Message];
+}
 
 // A local call counts as run once OpenCode recorded it running; a session moved from
 // OpenCode 1 never recorded that, so a completed call counts too (2.3.0 `ranTool`).
