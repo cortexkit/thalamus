@@ -149,7 +149,6 @@ fn version_and_migration_chains_are_offline() {
                 ("runner_part_numbers", 1_u32),
                 ("runner_payer_queue", 1_u32),
                 ("runner_provider_notice_keys", 1_u32),
-                ("runner_render_skip", 1_u32),
                 ("runner_reply_view", 1_u32),
                 ("runner_request_answers", 1_u32),
                 ("runner_step_refusals", 1_u32),

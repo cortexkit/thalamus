@@ -108,21 +108,6 @@ CREATE TABLE runner_statement_seq (
     reserved_through INTEGER NOT NULL
 );",
 }];
-/// The sessions whose stored views skip the replaces of one part of their applied view
-/// ([`super::views::RenderFallback::Skip`]): an index of the few rows of
-/// `runner_compaction_session` that do, written in the same transaction as those views,
-/// so a start counts them (`views_with_skipped_edits` in health) without reading every
-/// session's views. A table of its own in a namespace of its own: a build that doesn't
-/// know it never opens it, and the count a start makes checks each row against the
-/// views themselves, so a row an older build left behind counts nothing.
-pub(crate) const RENDER_SKIP_NAMESPACE: &str = "runner_render_skip";
-pub(crate) const RENDER_SKIP_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-CREATE TABLE runner_render_skip (
-    session_ref TEXT PRIMARY KEY NOT NULL
-);",
-}];
 pub(crate) const FLOOR_NAMESPACE: &str = "runner_history_floor";
 pub(crate) const FLOOR_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -298,7 +283,8 @@ pub struct CompactionStore {
     // two can't deadlock.
     views: Mutex<HashMap<String, Arc<Mutex<ViewsSlot>>>>,
     /// The sessions whose stored views skip one part's replaces of their applied view
-    /// ([`RENDER_SKIP_NAMESPACE`]): read when the store opens, kept with every write.
+    /// ([`super::views::RenderFallback::Skip`]): counted from the views when the store
+    /// opens, kept with every views write after it.
     skipped: Mutex<HashSet<String>>,
     #[cfg(test)]
     parses: std::sync::atomic::AtomicUsize,
@@ -383,21 +369,15 @@ impl CompactionStore {
         {
             return Err("runner_statement_seq_schema_ahead".into());
         }
-        if store
-            .migrate(RENDER_SKIP_NAMESPACE, RENDER_SKIP_MIGRATIONS)?
-            .store_ahead()
-        {
-            return Err("runner_render_skip_schema_ahead".into());
-        }
-        // Only the indexed rows are read, each checked against its views: a row whose
-        // views no longer skip (an older build rewrote them) counts nothing.
+        // The sessions whose views skip one part's replaces of their applied view, counted
+        // once at the start over the views themselves: few sessions hold views, so one read
+        // of them all costs little, and every views write keeps the count after it.
         let skipped = store.with_read(|conn| {
             let mut query = conn.prepare(
-                "SELECT s.session_ref FROM runner_render_skip s \
-                 JOIN runner_compaction_session v ON v.session_ref=s.session_ref \
-                 WHERE json_valid(v.views) \
-                 AND json_extract(v.views,'$.render_fallback.served')='skip' \
-                 AND json_extract(v.views,'$.render_fallback.version')=json_extract(v.views,'$.applied.version')",
+                "SELECT session_ref FROM runner_compaction_session \
+                 WHERE json_valid(views) \
+                 AND json_extract(views,'$.render_fallback.served')='skip' \
+                 AND json_extract(views,'$.render_fallback.version')=json_extract(views,'$.applied.version')",
             )?;
             let rows = query.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<HashSet<String>>>()
@@ -585,7 +565,7 @@ impl CompactionStore {
         let encoded_views = views
             .map(|views| serde_json::to_string(views.as_ref()))
             .transpose()?;
-        // Whether the views written skip one part's replaces ([`RENDER_SKIP_NAMESPACE`]).
+        // Whether the views written skip one part's replaces ([`Self::skipped`]).
         let skips = views.map(|views| {
             matches!(
                 views.fallback(),
@@ -623,17 +603,6 @@ impl CompactionStore {
                      ON CONFLICT(session_ref) DO UPDATE SET views=excluded.views",
                     params![session_ref, views, empty_outbox, empty_setup],
                 )?;
-                if skips == Some(true) {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO runner_render_skip(session_ref) VALUES(?1)",
-                        params![session_ref],
-                    )?;
-                } else {
-                    tx.execute(
-                        "DELETE FROM runner_render_skip WHERE session_ref=?1",
-                        params![session_ref],
-                    )?;
-                }
             }
             if let Some((outbox, setup, requests)) = &state {
                 tx.execute(
@@ -678,7 +647,6 @@ impl CompactionStore {
                     "runner_part_number",
                     "runner_reply_view",
                     "runner_statement_seq",
-                    "runner_render_skip",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE session_ref=?1"),

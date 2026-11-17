@@ -265,6 +265,11 @@ async fn a_restart_neither_loses_nor_repeats_a_report() {
     drop(first);
 
     let second = start(&store);
+    assert_eq!(
+        second.views_with_skipped_edits(),
+        1,
+        "a start counts the skip from the stored views"
+    );
     assert!(matches!(
         second.views("s1").unwrap().fallback(),
         Some(RenderFallback::Skip { .. })
@@ -280,6 +285,37 @@ async fn a_restart_neither_loses_nor_repeats_a_report() {
         third.views("s1").unwrap().fallback(),
         Some(RenderFallback::Skip { .. })
     ));
+}
+
+/// A start counts, from the stored views, the sessions whose applied view skips one part:
+/// not one whose skip names an older version, nor one rendering no view.
+#[test]
+fn a_start_counts_only_skips_of_the_applied_version() {
+    let (_dir, store) = store(true);
+    let put = |session: &str, applied: u64, fallback: RenderFallback| {
+        let stored = Stored {
+            views: Arc::new(Views {
+                applied: Some(View::seal(applied, Vec::new())),
+                render_fallback: Some(fallback),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        CompactionStore::open(store.clone())
+            .unwrap()
+            .put(session, &stored)
+            .unwrap();
+    };
+    let skip = |version: u64| RenderFallback::Skip {
+        version,
+        mid: "message-b".into(),
+        part: "1".into(),
+    };
+    put("skipping", 7, skip(7));
+    put("stale", 8, skip(7));
+    put("no-view", 7, RenderFallback::NoView { version: 7 });
+    let opened = CompactionStore::open(store.clone()).unwrap();
+    assert_eq!(opened.views_with_skipped_edits(), 1);
 }
 
 /// A provider that didn't declare `compaction-render-failed/v1` is never told, but its
