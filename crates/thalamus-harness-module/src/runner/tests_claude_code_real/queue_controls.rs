@@ -421,6 +421,19 @@ async fn send_now(streaming: bool) {
         "tool-started"
     })
     .await;
+    if !streaming {
+        // Claude Code 2.1.326 starts a tool while its reply may still be streaming, and an
+        // interrupt in that window ends the turn as `aborted_streaming`. This case is about
+        // a running tool, so it waits until the reply with the call is written.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !p.journal().contains(r#""name":"mcp__queue-probe__wait""#) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reply with the tool call was never written"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
     p.queued().await;
     let response = p
         .control(
