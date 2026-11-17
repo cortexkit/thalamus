@@ -35,7 +35,7 @@ import type { Appended, Head, Held, Prepared, RenderedUnder } from "./stitch.ts"
 import type { Gathered, Recorder } from "./record.ts";
 import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
-import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withRides, withRidesByCall } from "./render.ts";
+import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
 import type { Message } from "./render.ts";
 import { conversionFor, restoreRow } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
@@ -1011,7 +1011,7 @@ export function createThalamus({
     // Plan notes go in last, after the user messages they follow, so nothing above sees
     // them as stored messages.
     const placed = placePlanNotes(event.messages, surface.plan_notes);
-    event.messages = asRequestMessages(placed.messages);
+    event.messages = asRequestMessages(withoutUnsignedReasoning(placed.messages, event.model?.providerID));
     timing.missing = placed.missing;
     lap("notes");
     // The run's output cap (runner contract `max_output_tokens`): never above what the
@@ -1064,7 +1064,7 @@ export function createThalamus({
     }
     if (prepared.tail > 0) rememberHostMedia(event.messages.slice(-prepared.tail));
     let missing: string[] = [];
-    const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under.epoch, (anchors) => { missing = anchors; }, answered));
+    const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under.epoch, event.model?.providerID, (anchors) => { missing = anchors; }, answered));
     event.system = head!.system as SessionContext["system"];
     event.tools = head!.tools as SessionContext["tools"];
     event.messages = asRequestMessages(messages);
@@ -1086,10 +1086,12 @@ export function createThalamus({
   // which the tool calls' answers listed (`answered`, by call id); and
   // the plan notes that follow a prompt among them. `missing` is told the notes whose
   // message isn't among the appended ones.
-  function appendedFrom(tail: readonly PlanItem[], notes: Surface["plan_notes"], epoch: number, missing?: (anchors: string[]) => void,
-    answered?: ReadonlyMap<string, readonly Ride[]>): Appended {
+  function appendedFrom(tail: readonly PlanItem[], notes: Surface["plan_notes"], epoch: number, provider: string | undefined,
+    missing?: (anchors: string[]) => void, answered?: ReadonlyMap<string, readonly Ride[]>): Appended {
     return {
-      finish(messages, calls) {
+      finish(appended, calls) {
+        // The kept request's own messages passed through here when they were first sent.
+        const messages = withoutUnsignedReasoning(appended, provider);
         const byNumber = new Map<number, Ride[]>();
         for (const item of tail) {
           if (item.item !== "entry") continue;
@@ -1193,7 +1195,7 @@ export function createThalamus({
     const prepared = stitcher.after(request, finished ? restoreRow(answer!, event.model, undefined, "handed", "2.3.0") : []);
     if ("not" in prepared) throw gone(`the head's answer can't be joined to its request (${prepared.not})`);
     if (!prepared.head) throw gone("the head's request went out without a kept system text and tools");
-    const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under.epoch));
+    const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under.epoch, event.model?.providerID));
     return { head: prepared.head, messages, notes: request.beside as readonly unknown[] | undefined };
   }
 
@@ -1246,7 +1248,7 @@ export function createThalamus({
     else messages = withoutParts(messages, rows, base.ride_plan?.drop);
     const items = base.plan?.items ?? base.ride_plan?.items;
     if (carriesRides(items)) messages = withRides(messages, rows, items, epoch);
-    messages = placePlanNotes(messages, base.plan_notes).messages;
+    messages = withoutUnsignedReasoning(placePlanNotes(messages, base.plan_notes).messages, event.model?.providerID);
     const tools = Array.isArray(base.tools) ? base.tools.filter((tool) => typeof tool?.name === "string") : [];
     const head: Head = {
       system: typeof base.system_text === "string" ? [{ type: "text", text: base.system_text }] : [],

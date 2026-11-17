@@ -474,6 +474,30 @@ test("a request carries the module's rides after their calls' results", async ()
   assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface")!.body.step, true);
 });
 
+test("an Anthropic request leaves out reasoning Anthropic didn't sign", async () => {
+  // After a model switch OpenCode hands the earlier model's reasoning on without its
+  // signature; it would go out as thinking with an empty signature.
+  const ctx = context();
+  ctx.rows = [
+    { id: "msg_u", type: "user", text: "go" },
+    { id: "msg_a", type: "assistant", finish: "stop", content: [{ type: "reasoning", text: "thought" }, { type: "text", text: "done" }] },
+    { id: "msg_u2", type: "user", text: "more" },
+  ];
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
+  const messages = () => [
+    { id: "msg_u", role: "user", content: [{ type: "text", text: "go" }] },
+    { id: "msg_a", role: "assistant", content: [{ type: "reasoning", text: "thought" }, { type: "text", text: "done" }] },
+    { id: "msg_u2", role: "user", content: [{ type: "text", text: "more" }] },
+  ];
+  const anthropic = request({ sessionID: "ses_1", tools: { board: {} }, model: { providerID: "anthropic", id: "claude-opus-5-5" }, messages: messages() });
+  await thalamus.context(ctx, anthropic);
+  assert.deepEqual(anthropic.messages[1]!.content, [{ type: "text", text: "done" }]);
+  // Another provider's request is left as OpenCode built it.
+  const other = request({ sessionID: "ses_2", tools: { board: {} }, model: { providerID: "openai", id: "gpt" }, messages: messages() });
+  await thalamus.context(ctx, other);
+  assert.deepEqual(other.messages[1]!.content, [{ type: "reasoning", text: "thought" }, { type: "text", text: "done" }]);
+});
+
 test("a request leaves out the signed reasoning its signed floor's drop names", async () => {
   const ctx = context();
   ctx.rows = [

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { StoredRow } from "../host.ts";
-import { RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withRides } from "../render.ts";
+import { RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
 import type { Message, Part, ResultValue } from "../render.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import type { HostPlan, PlanItem, PlanPart, Ride } from "../wire.ts";
@@ -510,4 +510,29 @@ test("rides land where the shared helper puts them, on the helper's own vectors"
     assert.deepEqual(carried({ type: "content", value: vector.input.map(item) }, vector.rides),
       { type: "content", value: vector.expected.map(item) }, vector.name);
   }
+});
+
+// Model reasoning goes back to Anthropic only as a block Anthropic signed itself: another
+// model's reasoning, which OpenCode hands on unsigned after a model switch, is left out,
+// and so is an assistant message left with nothing.
+test("an Anthropic request carries only reasoning Anthropic signed", () => {
+  const signed = { type: "reasoning", text: "mine", providerMetadata: { anthropic: { signature: "sig" } } };
+  const redacted = { type: "reasoning", text: "", providerMetadata: { anthropic: { redactedData: "opaque" } } };
+  const foreign = { type: "reasoning", text: "another model's thought" };
+  const emptySignature = { type: "reasoning", text: "x", providerMetadata: { anthropic: { signature: " " } } };
+  const messages = fake<Message[]>([
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+    { id: "msg_a", role: "assistant", content: [signed, redacted, foreign, emptySignature, { type: "text", text: "ok" }] },
+    { id: "msg_b", role: "assistant", content: [foreign] },
+    { role: "user", content: [{ type: "text", text: "again" }] },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(withoutUnsignedReasoning(messages, "anthropic"))), [
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+    { id: "msg_a", role: "assistant", content: [signed, redacted, { type: "text", text: "ok" }] },
+    { role: "user", content: [{ type: "text", text: "again" }] },
+  ]);
+  // Other providers keep OpenCode's own handling, and nothing to leave out returns the same array.
+  assert.equal(withoutUnsignedReasoning(messages, "openai"), messages);
+  const clean = withoutUnsignedReasoning(messages, "anthropic");
+  assert.equal(withoutUnsignedReasoning(clean, "anthropic"), clean);
 });

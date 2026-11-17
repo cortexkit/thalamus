@@ -707,3 +707,47 @@ export function placePlanNotes(messages: readonly Message[], notes: readonly Pla
   }
   return { messages: out, missing: [...byMessage.keys()].filter((after) => !found.has(after)) };
 }
+
+// Whether reasoning part `part` carries the block `provider` signed itself: an encrypted
+// payload, a signature, or redacted thinking under the request's provider key, the three
+// forms OpenCode's Anthropic adapter sends back as thinking (`anthropic-messages.ts`).
+function signedReasoning(part: Part, provider: string): boolean {
+  const reasoning = part as { encrypted?: unknown; providerMetadata?: Record<string, Record<string, unknown> | undefined> };
+  if (typeof reasoning.encrypted === "string" && reasoning.encrypted !== "") return true;
+  const state = reasoning.providerMetadata?.[provider];
+  return (typeof state?.signature === "string" && state.signature.trim() !== "") || typeof state?.redactedData === "string";
+}
+
+/**
+ * `messages` for a request to `provider`, with every reasoning part on an Anthropic
+ * request that isn't a block Anthropic signed itself left out. OpenCode hands another
+ * model's reasoning on without its signature after a model switch, and its Anthropic
+ * adapter then sends it as thinking with an empty signature. That copies model reasoning
+ * into the prompt, which Anthropic refuses as reasoning extraction (against its terms;
+ * repeated, it can get the signed-in account suspended), and the new model couldn't use
+ * it anyway. An assistant message left with nothing is left out with it. Reasoning takes
+ * no part number, so numbering is unchanged.
+ *
+ * Applied to every message a request renders: the whole request when it is rendered in
+ * full, and only the appended tail when it is joined to a kept one, whose own messages
+ * passed through here when they were first sent. So both give the same bytes.
+ */
+export function withoutUnsignedReasoning(messages: readonly Message[], provider: string | undefined): readonly Message[] {
+  if (provider !== "anthropic") return messages;
+  let changed = false;
+  const out: Message[] = [];
+  for (const message of messages) {
+    if (message.role !== "assistant" || typeof message.content === "string") {
+      out.push(message);
+      continue;
+    }
+    const content = message.content.filter((part) => part.type !== "reasoning" || signedReasoning(part, provider));
+    if (content.length === message.content.length) {
+      out.push(message);
+      continue;
+    }
+    changed = true;
+    if (content.length > 0) out.push({ ...message, content });
+  }
+  return changed ? out : messages;
+}
