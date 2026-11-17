@@ -168,3 +168,18 @@ test("a kept request says what it holds and the numbers it counts for the new me
   stitcher.keep("ses", { ...under, numbered: false }, first, first, undefined, head);
   assert.equal((stitcher.prepare("ses", undefined, handed) as { held?: unknown }).held, undefined);
 });
+
+test("a kept request holds the messages it rendered from rows below OpenCode's compaction marker", () => {
+  // Past a compaction marker OpenCode hands over only the messages after it; the request
+  // rendered the ones before it (from the module's rows) with a plan note after one.
+  const stitcher = createStitcher();
+  const marked = { ...under, marker: "msg_mk" };
+  const below = user("msg_old", "before the marker");
+  const note = message({ role: "system", content: [{ type: "text", text: "a plan note" }] });
+  const handed = [user("msg_mk", "summary"), user("msg_new", "after the marker")];
+  stitcher.keep("ses", marked, handed, [below, note, ...handed], 8);
+  const prepared = stitcher.prepare("ses", marked, [...handed, user("msg_next", "more")]);
+  assert.ok(!("not" in prepared));
+  assert.ok(prepared.holds("msg_old"), "the note's message is in what went out");
+  assert.ok(prepared.holds("msg_new") && !prepared.holds("msg_next"));
+});

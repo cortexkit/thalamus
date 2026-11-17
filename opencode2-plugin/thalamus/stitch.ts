@@ -228,7 +228,11 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
             tail: numbered.flatMap(({ id, given }) => (id !== undefined && given.length > 0 ? [{ mid: id, tags: given }] : [])),
           }
           : undefined,
-        holds: (id) => last.handed.some((message) => message.id === id),
+        // A message the request rendered from rows below OpenCode's compaction marker is in
+        // what went out but not in what OpenCode handed over, so both are searched: a plan
+        // note after such a message is still in the kept request, and reporting it lost
+        // would drop it from the next request rendered in full.
+        holds: (id) => last.sent.some((message) => message.id === id) || last.handed.some((message) => message.id === id),
         render(clean, appended) {
           const rendered = shown.length === 0 ? tail : tail.map((message, index) => renderNumbered(message, shown[index]!, clean, rendersUnder.epoch));
           return [...last.sent, ...appended.finish(rendered, calls)];
