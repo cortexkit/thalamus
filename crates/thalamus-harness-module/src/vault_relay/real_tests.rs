@@ -1,5 +1,5 @@
-//! The relay with real hosts: an auth plugin inside a real OpenCode 2.2.3 server (and, in
-//! `pi_hosted/tests/real.rs`, inside a real Pi 1.5.0 head) takes its client from the vault
+//! The relay with real hosts: an auth plugin inside a real OpenCode 2.3.0 server (and, in
+//! `pi_hosted/tests/real.rs`, inside a real Pi 1.5.2 head) takes its client from the vault
 //! accessor the host's Thalamus plugins install, lists and reads its share through the
 //! relay, gets the vault's receipt field for field, and is refused a credential outside
 //! its share. On OpenCode 2 the accessor is there while the auth plugins load, and in the

@@ -537,7 +537,7 @@ async fn ended(
 /// the module starting Pi headless with this build's extension and anthropic-auth, the
 /// head attaching and completing a runner send that Pi stores in its session file, Pi
 /// started again and attached again after it is killed, and `pi-head remove` stopping it
-/// with no Pi left. `PI_BIN` names the `pi` binary (1.3.0, 1.4.0 or 1.5.0); the build
+/// with no Pi left. `PI_BIN` names the Pi 1.5.2 binary; the build
 /// must be clean, since the extension folder is named by the build's commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]

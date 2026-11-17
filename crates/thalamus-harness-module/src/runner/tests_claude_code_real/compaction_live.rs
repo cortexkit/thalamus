@@ -4,7 +4,7 @@
 //! thinking survives a view that lands in the middle of a tool loop, the view saying
 //! `new_signed: "strip"` for the signed thinking its edits invalidate.
 //!
-//! One session of real Claude Code 2.1.318 on `claude-haiku-5-5` (adaptive thinking, as
+//! One session of real Claude Code 2.1.326 on `claude-haiku-5-5` (adaptive thinking, as
 //! Claude Code asks for it), through the module's gateway in pass-through mode
 //! (`claude_code::gateway`'s `pass_through.rs`, built only with `test-support`): each
 //! request goes out with the credential Claude Code's own sign-in sent, after the

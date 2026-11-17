@@ -1,7 +1,7 @@
-//! Real Claude Code 2.1.318 against the server, with the spike's stand-in for the model
+//! Real Claude Code 2.1.326 against the server, with a stand-in for the model
 //! service (probes/claude-code-spike/standin.py), never the real one. Each run has its own
 //! HOME, XDG folders, TMPDIR and CLAUDE_CONFIG_DIR and a dummy key. Set
-//! `THALAMUS_CLAUDE_CODE_BIN` to the `claude` binary of `@anthropic-ai/claude-code@2.1.318`;
+//! `THALAMUS_CLAUDE_CODE_BIN` to the `claude` binary of `@anthropic-ai/claude-code@2.1.326`;
 //! python3 must be on PATH.
 use super::*;
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 /// The Claude Code release this module is built against.
-const VERSION: &str = "2.1.326";
+const VERSION: &str = crate::claude_code::process::PINNED_VERSION;
 const MODEL: &str = "claude-haiku-5-5";
 const DUMMY_KEY: &str = "sk-ant-standin-dummy-key-0000000000000000";
 const SYSTEM_TEXT: &str = "You are the plan's agent. Use only the plan's tools.";

@@ -1,5 +1,5 @@
 //! A moved session's history taken in from its rows file
-//! (`crate::opencode2::driver::moved`) on a real OpenCode 2.2.3 server: what is stored is
+//! (`crate::opencode2::driver::moved`) on a real OpenCode 2.3.0 server: what is stored is
 //! what a server intake of the same session stores, the session is never listed from the
 //! server, a file the server disagrees with is refused, and an intake a module stopped in
 //! the middle of goes on after a restart.
