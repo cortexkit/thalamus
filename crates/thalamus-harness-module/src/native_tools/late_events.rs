@@ -1,11 +1,13 @@
 //! Durable bus wakes for provider feeds. Result bodies still come from the feed and
 //! enter the same ledger transaction as a backstop read, never from the event body.
-use super::{read_late_event, SharedLedger};
+use super::{late_bus_status, read_late_event, SharedLedger};
 use async_trait::async_trait;
 use std::{sync::Arc, time::Duration};
 
 pub(crate) const DURABLE: &str = "m_thalamus-harness_late_results";
 const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+pub(crate) mod sdk;
 
 pub(crate) struct Delivery {
     pub subject: String,
@@ -52,16 +54,11 @@ fn decode(subject: &str, body: &[u8]) -> Result<Ready, &'static str> {
     {
         return Err("late_result_provider");
     }
-    #[derive(serde::Deserialize)]
-    struct Hint {
-        #[serde(rename = "call_key")]
-        _call_key: String,
-        #[serde(rename = "outcome")]
-        _outcome: String,
-    }
     // Neither field is a result, and outcomes are an open vocabulary. Validate the
     // hint's shape without letting it settle a call or replace the feed's cursor.
-    let _: Hint = serde_json::from_slice(body).map_err(|_| "late_result_payload")?;
+    let hint: cortexkit_role_tool_provider::late_result_ready::LateResultReady =
+        serde_json::from_slice(body).map_err(|_| "late_result_payload")?;
+    hint.validate().map_err(|_| "late_result_payload")?;
     Ok(Ready {
         provider: (*provider).to_owned(),
     })
@@ -87,13 +84,10 @@ async fn apply(
     }
 }
 
-// The live broker authorizes pulls with reader-token subjects, which the pinned bus
-// client does not implement. Keep production on its feed poller until that client is
-// upgraded; calling this entry point before then would only produce refused pulls.
-#[allow(dead_code)]
-pub(crate) fn start(ledger: SharedLedger, bus: Arc<dyn Bus>) {
+pub(crate) fn start(ledger: SharedLedger, bus: Arc<dyn Bus>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut failed = false;
+        let mut retry = RETRY;
         loop {
             let result = match bus.next_late_result().await {
                 Ok(Some(delivery)) => receive(&ledger, delivery).await,
@@ -102,21 +96,25 @@ pub(crate) fn start(ledger: SharedLedger, bus: Arc<dyn Bus>) {
             };
             match result {
                 Ok(()) => {
+                    late_bus_status(&ledger, None);
+                    retry = RETRY;
                     if failed {
                         tracing::info!(target: "native_tools", "late-results bus reader recovered");
                         failed = false;
                     }
                 }
                 Err(reason) => {
+                    late_bus_status(&ledger, Some(reason));
                     if !failed {
                         tracing::warn!(target: "native_tools", reason, "late-results bus reader unavailable");
                         failed = true;
                     }
-                    tokio::time::sleep(RETRY).await;
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(RETRY_MAX);
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

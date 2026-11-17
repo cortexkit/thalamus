@@ -36,6 +36,9 @@ impl Bus for FactBus {
 #[async_trait]
 trait CredentialRpc: Send + Sync {
     async fn call(&self, op: &str, params: Value) -> Result<Value, &'static str>;
+    fn consumer(&self) -> Option<Arc<SubcConsumer>> {
+        None
+    }
 }
 struct Credentials {
     consumer: Arc<SubcConsumer>,
@@ -43,6 +46,9 @@ struct Credentials {
 }
 #[async_trait]
 impl CredentialRpc for Credentials {
+    fn consumer(&self) -> Option<Arc<SubcConsumer>> {
+        Some(self.consumer.clone())
+    }
     async fn call(&self, op: &str, params: Value) -> Result<Value, &'static str> {
         let bytes = self
             .consumer
@@ -88,6 +94,11 @@ pub struct LiveBus {
     module_id: &'static str,
 }
 impl LiveBus {
+    /// Reuse the daemon connection already authenticated as this module for bus
+    /// credentials; the reader needs no additional consumer connection or identity.
+    pub(crate) async fn consumer(&self) -> Result<Arc<SubcConsumer>, &'static str> {
+        self.credentials().await?.consumer().ok_or("bus_consumer")
+    }
     pub fn new(connection_file: PathBuf, module_id: &'static str) -> Self {
         Self {
             factory: Arc::new(SubcNats {
@@ -147,12 +158,6 @@ trait Connection: Send + Sync {
     /// Send `notice` as a plain live hint on `subject`: the notice's headers and no body,
     /// never stored. A listener holding no stream follows turns this way.
     async fn hint(&self, subject: String, notice: &Notice) -> Result<(), &'static str>;
-    async fn next_late_result(
-        &self,
-        _account: &str,
-    ) -> Result<Option<crate::native_tools::late_events::Delivery>, &'static str> {
-        Err("bus_reader_unavailable")
-    }
     /// The connection has stopped trying to reach the bus: ck-bus revoked its credential
     /// or refused it until the reconnect attempts ran out. Nothing sent on it arrives.
     fn closed(&self) -> bool {
@@ -319,43 +324,6 @@ impl Bus for LiveBus {
 
 #[async_trait]
 impl Connection for NatsConnection {
-    async fn next_late_result(
-        &self,
-        account: &str,
-    ) -> Result<Option<crate::native_tools::late_events::Delivery>, &'static str> {
-        use futures_util::StreamExt;
-        let names =
-            cortexkit_bus_naming::AccountNames::derive(account).map_err(|_| "bus_account")?;
-        let context = async_nats::jetstream::new(self.client());
-        // The bus service owns the durable and its filters; binding must never create
-        // or replace it.
-        let consumer = context
-            .get_consumer_from_stream::<async_nats::jetstream::consumer::pull::Config, _, _>(
-                crate::native_tools::late_events::DURABLE,
-                &names.streams().event,
-            )
-            .await
-            .map_err(|_| "bus_consumer")?;
-        let mut messages = consumer
-            .fetch()
-            .max_messages(1)
-            .expires(Duration::from_secs(20))
-            .messages()
-            .await
-            .map_err(|_| "bus_pull")?;
-        let Some(message) = messages.next().await else {
-            return Ok(None);
-        };
-        let message = message.map_err(|_| "bus_pull")?;
-        let subject =
-            crate::native_tools::late_events::relative_subject(account, &message.subject)?
-                .to_owned();
-        Ok(Some(crate::native_tools::late_events::Delivery {
-            subject,
-            body: message.payload.to_vec(),
-            receipt: Box::new(LateReceipt(message)),
-        }))
-    }
     fn closed(&self) -> bool {
         self.client().connection_state() == async_nats::connection::State::Disconnected
     }
@@ -387,44 +355,6 @@ impl Connection for NatsConnection {
             .await
             .map_err(|_| "bus_publish")?;
         self.client().flush().await.map_err(|_| "bus_publish")
-    }
-}
-
-struct LateReceipt(async_nats::jetstream::Message);
-#[async_trait]
-impl crate::native_tools::late_events::Receipt for LateReceipt {
-    async fn ack(&self) -> Result<(), &'static str> {
-        self.0.double_ack().await.map_err(|_| "bus_ack")
-    }
-    async fn retry(&self) -> Result<(), &'static str> {
-        self.0
-            .ack_with(async_nats::jetstream::AckKind::Nak(Some(
-                Duration::from_secs(5),
-            )))
-            .await
-            .map_err(|_| "bus_nak")
-    }
-}
-
-#[async_trait]
-impl crate::native_tools::late_events::Bus for LiveBus {
-    async fn next_late_result(
-        &self,
-    ) -> Result<Option<crate::native_tools::late_events::Delivery>, &'static str> {
-        self.maintain().await?;
-        let (connection, account) = {
-            let slot = self.connected.lock().await;
-            let connected = slot.as_ref().ok_or("bus_connect")?;
-            (
-                connected.connection.clone(),
-                connected.credential.acct.clone(),
-            )
-        };
-        let result = connection.next_late_result(&account).await;
-        if result.is_err() {
-            *self.connected.lock().await = None;
-        }
-        result
     }
 }
 

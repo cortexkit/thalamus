@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_tools::late_events::sdk::{self, Connector, Reader, SdkBus};
 use crate::native_tools::late_events::{self, Delivery, Receipt};
 use std::collections::VecDeque;
 
@@ -51,23 +52,61 @@ impl MemoryBus {
             .push_back("prefrontal-core".into());
     }
     async fn deliver(&self, ledger: &SharedLedger) -> Result<(), &'static str> {
+        let adapter = SdkBus::with_connector(Arc::new(MemoryConnector {
+            state: self.state.clone(),
+            ledger: ledger.clone(),
+        }));
+        let delivery = late_events::Bus::next_late_result(&adapter).await?.unwrap();
+        late_events::receive(ledger, delivery).await
+    }
+}
+struct MemoryConnector {
+    state: Arc<std::sync::Mutex<BusState>>,
+    ledger: SharedLedger,
+}
+#[async_trait]
+impl Connector for MemoryConnector {
+    async fn bind(&self) -> Result<Box<dyn Reader>, &'static str> {
+        Ok(Box::new(MemoryReader {
+            state: self.state.clone(),
+            ledger: self.ledger.clone(),
+        }))
+    }
+}
+struct MemoryReader {
+    state: Arc<std::sync::Mutex<BusState>>,
+    ledger: SharedLedger,
+}
+#[async_trait]
+impl Reader for MemoryReader {
+    async fn next(&mut self) -> Result<Option<Delivery>, &'static str> {
         let provider = {
             let mut state = self.state.lock().unwrap();
             state.deliveries += 1;
             state.pending.front().expect("no pending event").clone()
         };
-        late_events::receive(
-            ledger,
-            Delivery {
-                subject: format!("event.{provider}.late_result_ready.v1.thalamus-harness"),
-                body: br#"{"call_key":"msg_1/call_1","outcome":"ok"}"#.to_vec(),
-                receipt: Box::new(MemoryReceipt {
-                    state: self.state.clone(),
-                    ledger: ledger.clone(),
-                }),
-            },
+        let names = cortexkit_bus_naming::AccountNames::derive("our_account").unwrap();
+        let subject = names
+            .parse_event_subject(&format!(
+                "ck.our_account.event.{provider}.late_result_ready.v1.thalamus-harness"
+            ))
+            .unwrap();
+        sdk::delivery(
+            "our_account",
+            &subject,
+            serde_json::to_vec(
+                &cortexkit_role_tool_provider::late_result_ready::LateResultReady::new(
+                    "msg_1/call_1",
+                    "ok",
+                ),
+            )
+            .unwrap(),
+            Box::new(MemoryReceipt {
+                state: self.state.clone(),
+                ledger: self.ledger.clone(),
+            }),
         )
-        .await
+        .map(Some)
     }
 }
 
@@ -187,7 +226,7 @@ async fn late_bus_health_counts_events_even_without_a_route_and_logs_first_reade
     let component = health.report().2["components"]["late_results"].clone();
     assert_eq!(
         component,
-        json!({"providers":{"aft":{"events":2,"reads":0}}})
+        json!({"providers":{"aft":{"events":2,"reads":0}}, "reader":{"failures":0,"reason":null}})
     );
     assert_eq!(
         log.events("a provider's late-results stream reader first ran")
@@ -199,4 +238,47 @@ async fn late_bus_health_counts_events_even_without_a_route_and_logs_first_reade
         let bytes = format!("{}\n", serde_json::to_string_pretty(&component).unwrap());
         std::fs::write(std::path::Path::new(&path).join("health.json"), bytes).unwrap();
     }
+}
+
+#[derive(Default)]
+struct RefusedConnector(std::sync::atomic::AtomicUsize);
+#[async_trait]
+impl Connector for RefusedConnector {
+    async fn bind(&self) -> Result<Box<dyn Reader>, &'static str> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err("bus_reader_bind")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_bus_refused_durable_keeps_polling_and_backs_off_once_logged() {
+    let log = test_log::Log::default();
+    let _guard = log.enter();
+    let rig = held_rig().await;
+    let connector = Arc::new(RefusedConnector::default());
+    let reader = late_events::start(
+        rig.ledger.clone(),
+        Arc::new(SdkBus::with_connector(connector.clone())),
+    );
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(connector.0.load(Ordering::SeqCst), 2);
+    let snapshot = late_stream_snapshot(&rig.ledger);
+    assert_eq!(snapshot["reader"]["failures"], 2);
+    assert_eq!(snapshot["reader"]["reason"], "bus_reader_bind");
+    assert_eq!(snapshot["providers"]["prefrontal-core"]["events"], 0);
+    assert_eq!(log.events("late-results bus reader unavailable").len(), 1);
+    let reads = rig.yielding.named("late_results").len();
+    rig.yielding
+        .finish("msg_1/call_1", "polling survived the refused durable");
+    tokio::time::sleep(LATE_SLOW + Duration::from_secs(1)).await;
+    delivered(&rig).await;
+    assert!(rig.yielding.named("late_results").len() > reads);
+    assert!(rig.notices.0.lock().unwrap()[0]
+        .1
+        .text
+        .contains("polling survived"));
+    // The second failure waits ten seconds, not another five-second hot retry.
+    assert_eq!(connector.0.load(Ordering::SeqCst), 2);
+    reader.abort();
+    assert!(reader.await.unwrap_err().is_cancelled());
 }

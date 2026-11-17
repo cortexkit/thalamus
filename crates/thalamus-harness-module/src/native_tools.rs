@@ -1063,6 +1063,20 @@ struct LedgerFeeds {
     /// next feed again.
     ended_scopes: Arc<std::sync::Mutex<HashSet<String>>>,
     streams: HashMap<String, Arc<StreamHealth>>,
+    bus_failures: u64,
+    bus_reason: Option<&'static str>,
+}
+impl LedgerFeeds {
+    fn new(ledger: &SharedLedger) -> Self {
+        Self {
+            ledger: Arc::downgrade(ledger),
+            providers: Default::default(),
+            ended_scopes: Default::default(),
+            streams: Default::default(),
+            bus_failures: 0,
+            bus_reason: None,
+        }
+    }
 }
 type Feeds = HashMap<usize, LedgerFeeds>;
 static FEEDS: std::sync::OnceLock<std::sync::Mutex<Feeds>> = std::sync::OnceLock::new();
@@ -1099,12 +1113,7 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
     feeds.retain(|_, feeds| feeds.ledger.strong_count() > 0);
     let feeds = feeds
         .entry(Arc::as_ptr(ledger) as usize)
-        .or_insert_with(|| LedgerFeeds {
-            ledger: Arc::downgrade(ledger),
-            providers: Default::default(),
-            ended_scopes: Default::default(),
-            streams: Default::default(),
-        });
+        .or_insert_with(|| LedgerFeeds::new(ledger));
     feeds.providers.retain(|_, feed| feed.strong_count() > 0);
     if let Some(feed) = feeds.providers.get(provider).and_then(Weak::upgrade) {
         return feed;
@@ -1236,7 +1245,26 @@ pub(crate) fn late_stream_snapshot(ledger: &SharedLedger) -> Value {
             )
         })
         .collect();
-    json!({"providers": providers})
+    let reader = feeds.get(&(Arc::as_ptr(ledger) as usize));
+    json!({"providers": providers, "reader": {
+        "failures": reader.map_or(0, |feeds| feeds.bus_failures),
+        "reason": reader.and_then(|feeds| feeds.bus_reason),
+    }})
+}
+
+fn late_bus_status(ledger: &SharedLedger, reason: Option<&'static str>) {
+    let mut feeds = FEEDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    feeds.retain(|_, feeds| feeds.ledger.strong_count() > 0);
+    let feeds = feeds
+        .entry(Arc::as_ptr(ledger) as usize)
+        .or_insert_with(|| LedgerFeeds::new(ledger));
+    feeds.bus_reason = reason;
+    if reason.is_some() {
+        feeds.bus_failures = feeds.bus_failures.saturating_add(1);
+    }
 }
 
 /// A held call's place in a feed, and the route it lends the feed while it waits.
