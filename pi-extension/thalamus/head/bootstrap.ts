@@ -8,9 +8,8 @@ import type { OpenState, ReportedModel } from "../wire.ts";
 // The Pi versions a head attaches from: those whose session journal, extension events
 // and exported helpers this extension has been proven against on real Pi. The module
 // keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps the two equal.
-// Only 1.5.2: thalamus-harness starts every head from that release, and plan tools check a
-// call's arguments with the schema validator it ships (head/arguments.ts), which
-// earlier releases don't have.
+// thalamus-harness starts every head from Pi 1.5.2, and plan tools check a call's
+// arguments with that running release's schema validator (head/arguments.ts).
 export const SUPPORTED_VERSIONS = new Set(["1.5.2"]);
 // The variable the Pi heads module gives a Pi it starts its launch token in
 // (`pi_hosted::LAUNCH_ENV`). The attach names the token, which ties the session to the
