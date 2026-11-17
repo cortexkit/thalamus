@@ -36,7 +36,7 @@ import type { Gathered, Recorder } from "./record.ts";
 import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
 import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
-import type { Message } from "./render.ts";
+import type { FailedEdit, Message } from "./render.ts";
 import { conversionFor, restoreRow } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
@@ -174,6 +174,9 @@ type Timing = {
   asked?: StepRenderedBody["asked"];
   // Whether the request went out joined from the session's last one, or why not.
   joined?: StepRenderedBody["joined"];
+  // Set for a fork's request, which renders its head's plan: an edit it can't render is
+  // never reported to the module, since the view is the head's.
+  fork?: true;
 };
 
 // How one answered request to the module went, kept by the answer it returned: the
@@ -488,6 +491,9 @@ type Retry = "wait" | "once" | "queue";
 function retryOf(path: Route, body: unknown): Retry {
   if (path === "/oc2/tools/execute") return typeof (body as { call_key?: unknown } | null)?.call_key === "string" ? "wait" : "once";
   if (path === "/oc2/tools/cancel") return "queue";
+  // Asked while a model request waits: a module that can't answer leaves the request
+  // refused as it would have been.
+  if (path === "/oc2/step/render_failed") return "once";
   return "wait";
 }
 
@@ -836,8 +842,24 @@ export function createThalamus({
     const started = now();
     const timing: Timing = { wait_ms: 0, view_version: null, missing: [], cached: false };
     if (recordDir !== undefined) timing.record = {};
+    // What the hook was handed, put back before a request is rendered a second time.
+    const original = { messages: event.messages, system: event.system, tools: event.tools, options: event.options };
     try {
-      await render(ctx, event, timing);
+      // A view edit the request can't render is reported. When the module then serves the
+      // view differently (without that part's replaces, or with no view), the request is
+      // rendered again in full under the new plan, with nothing kept to join to. At most
+      // twice: the module's record only moves from none to a skip to no view.
+      for (let round = 0; ; round++) {
+        try {
+          await render(ctx, event, timing);
+          break;
+        } catch (error) {
+          if (round >= 2 || !(await renderFailed(event.sessionID, error, timing))) throw error;
+          Object.assign(event, original);
+          stitcher.forget(event.sessionID);
+          lastAsked.delete(event.sessionID);
+        }
+      }
       // The request carries the results of every call answered before it.
       answeredRides.delete(event.sessionID);
     } catch (error) {
@@ -879,6 +901,24 @@ export function createThalamus({
         return call("/oc2/step/rendered", report, ROUTE_MS);
       }).catch(() => {});
     }, 0);
+  }
+
+  // Tells the module about a view edit the request couldn't render (`FailedEdit`, thrown
+  // by render.ts), and answers whether the module now serves the view differently, so the
+  // request is worth rendering again. Only a failure one replace caused is reported, with
+  // its message and part: a message the trace can't account for may be a race with
+  // OpenCode's store, and must never cost the session its view. A fork renders its head's
+  // plan and leaves the head's view alone.
+  async function renderFailed(session: string, error: unknown, timing: Timing): Promise<boolean> {
+    const thrown = error as { code?: unknown; edit?: FailedEdit } | null | undefined;
+    const edit = thrown?.edit;
+    if (thrown?.code !== "plan_stale" || timing.fork || timing.view_version === null || !edit?.mid || !edit.part) return false;
+    try {
+      const answer = await call("/oc2/step/render_failed", { session_id: session, view_version: timing.view_version, edit });
+      return answer?.retry === true;
+    } catch {
+      return false;
+    }
   }
 
   async function render(ctx: HostContext, event: SessionContext, timing: Timing) {
@@ -945,6 +985,7 @@ export function createThalamus({
     // A fork's request is the head's last request rebuilt, with the fork's own messages
     // after it.
     if (surface.fork) {
+      timing.fork = true;
       stitcher.forget(event.sessionID);
       return renderFork(ctx, event, surface.fork, timing.record);
     }

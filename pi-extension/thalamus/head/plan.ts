@@ -28,7 +28,14 @@ export type ToMessages = (entry: SessionEntry) => AgentMessage[];
 type Rendered = AgentMessage & { content?: string | ContentBlock[] };
 
 const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
-export const stale = () => Object.assign(new Error("plan_stale"), { code: "plan_stale" });
+// A view edit this request couldn't render: the message and contract part its `replace`
+// names, and the field it replaces. A `plan_stale` that one replace caused carries it, so
+// the step can tell the module (`/pi/step/render_failed`), which then serves the view
+// without that part's replaces. Any other `plan_stale` has
+// none: an entry the plan names that Pi no longer holds isn't any one edit's fault.
+export type FailedEdit = { mid?: string; part?: string; field?: string };
+export const stale = (edit?: FailedEdit) =>
+  Object.assign(new Error("plan_stale"), edit ? { code: "plan_stale", edit } : { code: "plan_stale" });
 export const blockId = (block: ContentBlock | undefined, index: number) => (block?.type === "toolCall" && typeof block.id === "string" ? block.id : String(index));
 const isText = (block: ContentBlock | undefined): block is TextBlock => block?.type === "text";
 
@@ -44,7 +51,7 @@ function renderResult(message: ToolResultMessage, instruction: Instruction, epoc
     const output = instruction.replace?.find((edit) => edit.field === "output");
     const attachments = instruction.replace?.find((edit) => edit.field === "attachments");
     const keep = attachments ? new Set(attachments.value) : undefined;
-    if (keep && [...keep].some((id) => !blocks.some((block, at) => block.type === "image" && String(at) === id))) throw stale();
+    if (keep && [...keep].some((id) => !blocks.some((block, at) => block.type === "image" && String(at) === id))) throw stale({ field: "attachments" });
     let wrote = false;
     // Attachments are Pi's image blocks; their ids refer to the stored list, not the
     // list after text is removed.
@@ -154,7 +161,15 @@ export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
         const id = blockId(block, blockIndex);
         if (block?.type !== "toolCall" || dropped.has(id)) continue;
         const result = own?.get(block.id);
-        if (result) emit(renderResult(result.message, instructions.get(id) ?? {}, epoch), result.id, row.id);
+        if (!result) continue;
+        try {
+          emit(renderResult(result.message, instructions.get(id) ?? {}, epoch), result.id, row.id);
+        } catch (error) {
+          // The result's edits belong to its call: this entry's part `id`.
+          const edit = (error as { edit?: FailedEdit } | null)?.edit;
+          if (edit !== undefined) Object.assign(error as object, { edit: { ...edit, mid: row.id, part: id } });
+          throw error;
+        }
       }
     }
   };

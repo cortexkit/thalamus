@@ -779,6 +779,50 @@ test("a request renders by its view's render epoch, and by the earliest without 
   assert.deepEqual(await failed({}), unnumbered);
 });
 
+test("a view edit the request can't render is reported, and the request is rendered again under the plan the module then serves", async () => {
+  const rows = [{ id: "msg_u", type: "user", text: "hi" }];
+  const messages = [{ id: "msg_u", role: "user", content: [{ type: "text", text: "hi" }] }];
+  const planOf = (item: object) => ({ ...plan, view_version: 4, plan: { items: [item], drop: {}, through: "msg_u", last_tag: 1 } });
+  const plain = { item: "entry", mid: "msg_u", parts: [{ id: "text", prefix: true, tag: 1 }] };
+  // A replace of a field no part has: this host can't render it.
+  const unrenderable = { item: "entry", mid: "msg_u", parts: [{ id: "text", prefix: true, tag: 1, replace: [{ field: "summary", value: "x" }] }] };
+  // Renders one request whose first answer carries `first` and every later one the plain
+  // plan, with the module answering the report with `retry`.
+  const run = async (first: object, retry: boolean) => {
+    const surfaces = [planOf(first)];
+    const endpoint = module({
+      "/oc2/surface": () => surfaces.shift() ?? planOf(plain),
+      "/oc2/step/render_failed": { accepted: true, retry },
+      "/oc2/step/refused": {},
+      "/oc2/step/rendered": {},
+    });
+    const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+    const ctx = context();
+    ctx.rows = rows;
+    const event = request({ sessionID: "ses_f", tools: { board: {} }, model: { providerID: "probe", id: "probe" }, messages });
+    const outcome = await thalamus.context(ctx, event).then(() => "sent", (error: { code?: string }) => error.code);
+    const paths = (path: string) => endpoint.calls.filter((c) => c.path === path);
+    return { outcome, paths, sent: JSON.stringify(event.messages) };
+  };
+  const again = await run(unrenderable, true);
+  assert.equal(again.outcome, "sent");
+  assert.deepEqual(again.paths("/oc2/step/render_failed").map((c) => c.body),
+    [{ session_id: "ses_f", view_version: 4, edit: { mid: "msg_u", part: "text", field: "summary" } }]);
+  assert.equal(again.paths("/oc2/surface").length, 2);
+  assert.ok(again.sent.includes("\u00a71\u00a7 hi"), again.sent);
+  assert.equal(again.paths("/oc2/step/refused").length, 0);
+  // A module that serves the view as before leaves the request refused, as it always was.
+  const kept = await run(unrenderable, false);
+  assert.equal(kept.outcome, "plan_stale");
+  assert.equal(kept.paths("/oc2/surface").length, 1);
+  assert.equal(kept.paths("/oc2/step/refused").length, 1);
+  // A message the request didn't load is no edit's fault: nothing is reported.
+  const untraced = await run({ ...plain, mid: "msg_gone" }, true);
+  assert.equal(untraced.outcome, "plan_stale");
+  assert.equal(untraced.paths("/oc2/step/render_failed").length, 0);
+  assert.equal(untraced.paths("/oc2/step/refused").length, 1);
+});
+
 
 test("a tool call still running in the module is asked for again until it settles, and is stopped by its key", async () => {
   const ctx = context();

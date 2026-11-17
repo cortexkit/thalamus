@@ -228,6 +228,12 @@ export type RowsAnswer = { row_texts?: string[] };
 
 // POST /oc2/step/refused: a model request the plugin refused, and why. Answers `{}`.
 export type StepRefusedBody = { session_id: string; reason: string; detail?: string };
+// POST /oc2/step/render_failed (`Runner::render_failed`): a view edit the request couldn't
+// render, under applied view `view_version`. Answered at once, never queued: `retry` says
+// the module now serves that view differently (without that part's replaces, or with no
+// view), so the request is worth rendering again.
+export type RenderFailedBody = { session_id: string; view_version: number; edit: import("./render.ts").FailedEdit };
+export type RenderFailedAnswer = { accepted?: boolean; retry?: boolean };
 // POST /oc2/outbox (`runner::outbox`): a session's report queue, sent before anything else
 // after the plugin loads and after each outage. Answers one acknowledgement per entry.
 export type OutboxBody = { session_id: string; entries: unknown[] };
@@ -290,6 +296,7 @@ export type Routes = {
   "/oc2/marker": { body: { session_id: string }; answer: MarkerAnswer };
   "/oc2/rows": { body: RowsBody; answer: RowsAnswer };
   "/oc2/step/refused": { body: StepRefusedBody; answer: unknown };
+  "/oc2/step/render_failed": { body: RenderFailedBody; answer: RenderFailedAnswer };
   "/oc2/step/rendered": { body: StepRenderedBody; answer: unknown };
   "/oc2/outbox": { body: OutboxBody; answer: OutboxAnswer };
   "/oc2/routing": { body: RoutingBody; answer: RoutingAnswer };

@@ -3,6 +3,7 @@ import { failure, within } from "../shim/deadline.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import { readPiPackage, SUPPORTED_VERSIONS } from "./bootstrap.ts";
 import { blockId, renderWithPlan, UNRECORDED_RENDER_EPOCH } from "./plan.ts";
+import type { FailedEdit } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
 import { exchangeOf, OUTAGE_MS } from "./connect.ts";
 import type { HeadConnection } from "./connect.ts";
@@ -427,7 +428,7 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // had anything to ask the module for (head/asks.ts); one with nothing goes out without
 // asking when the module's last answer said to act on that.
 export type StepOptions = {
-  connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "available" | "inOutage" | "outageRecovery">;
+  connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "renderFailed" | "available" | "inOutage" | "outageRecovery">;
   helpers: PiHelpers;
   clean?: () => Promise<Clean>;
   now?: () => number;
@@ -468,9 +469,10 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   }
   // `timing` gets how long the request waited on the module's answer, which includes any
   // wait on the session's compaction provider, and the version of the view it renders.
-  // `gathered`, when a record is being made, gets the module's answer.
+  // `gathered`, when a record is being made, gets the module's answer. `round` counts the
+  // renders of this request after a view edit it couldn't render (`renderFailed`).
   async function step(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined,
-    gathered?: { answer?: unknown }) {
+    gathered?: { answer?: unknown }, round = 0): Promise<AgentMessage[] | undefined> {
     try {
       // What the session holds from its last request: a walk back from Pi's leaf to that
       // request's last entry, so it follows only the entries Pi appended since. A walk
@@ -579,6 +581,14 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       }, prepared, answer.held);
       return messages;
     } catch (error) {
+      // A view edit the request can't render is reported. When the module then serves the
+      // view differently (without that part's replaces, or with no view), the request is
+      // rendered again in full, with nothing kept to join to. At most twice: the module's
+      // record only moves from none to a skip to no view.
+      if (round < 2 && await renderFailed(error, timing)) {
+        joiner.forget();
+        return step(event, manager, timing, model, gathered, round + 1);
+      }
       const thrown = error as { fromModule?: boolean; code?: unknown; message?: unknown } | null | undefined;
       if (!thrown?.fromModule) {
         const reason = typeof thrown?.code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(thrown.code) ? thrown.code : "thalamus_step_failed";
@@ -587,6 +597,21 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         await connection.stepRefused({ reason, detail }).catch(() => {});
       }
       throw error;
+    }
+  }
+  // Tells the module about a view edit the request couldn't render (`FailedEdit`, thrown
+  // by head/plan.ts), and answers whether the module now serves the view differently, so
+  // the request is worth rendering again. Only a failure one replace caused is reported,
+  // with its entry and part: an entry the plan names that Pi doesn't hold must never cost
+  // the session its view.
+  async function renderFailed(error: unknown, timing: Timing): Promise<boolean> {
+    const thrown = error as { code?: unknown; edit?: FailedEdit } | null | undefined;
+    const edit = thrown?.edit;
+    if (thrown?.code !== "plan_stale" || timing.view_version == null || !edit?.mid || !edit.part) return false;
+    try {
+      return (await connection.renderFailed({ view_version: timing.view_version, edit }))?.retry === true;
+    } catch {
+      return false;
     }
   }
   return {

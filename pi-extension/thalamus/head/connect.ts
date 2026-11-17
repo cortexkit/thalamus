@@ -12,7 +12,7 @@ import { fileQueue } from "./outbox.ts";
 import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
   ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, ForkAnswerBody, ForkTakeAnswer, ForkTakeBody, MarkerAnswer, OpenAnswer, OpenBody,
-  OpenState, PreUserAnswer, PreUserBody, Reply, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
+  OpenState, PreUserAnswer, PreUserBody, RenderFailedAnswer, RenderFailedBody, Reply, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
 } from "../wire.ts";
 
@@ -333,6 +333,7 @@ export type HeadConnection = {
   forkAnswer(payload: ForkAnswerBody): Promise<unknown>;
   step(payload: StepBody, deadline?: number): Promise<StepAnswer>;
   stepRefused(payload: StepRefusedBody): Promise<unknown>;
+  renderFailed(payload: RenderFailedBody): Promise<RenderFailedAnswer>;
   stepRendered(payload: StepRenderedBody): Promise<unknown>;
   marker(payload: Record<string, never>): Promise<MarkerAnswer>;
   reopen(): Promise<OpenState>;
@@ -617,6 +618,9 @@ export function createHeadConnector({
     },
     // A model request the extension refused; the run ends with the reason.
     stepRefused: (payload) => queue ? report("refused", payload) : routePath("/pi/step/refused", payload),
+    // Asked while a model request waits, once: a module that can't answer leaves the
+    // request refused as it would have been.
+    renderFailed: (payload) => routePath("/pi/step/render_failed", payload, deadlineMs, "once"),
     // How long a model request's render took, for the module's log.
     stepRendered: (payload) => queue ? report("rendered", payload) : routePath("/pi/step/rendered", payload),
     // The text, checkpoint and cut of the compaction marker the module asked Pi to write.

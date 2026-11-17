@@ -86,8 +86,23 @@ type Clean = (text: string) => string;
 const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
 const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
-function stale(why: string) {
-  return Object.assign(new Error(`plan_stale: ${why}`), { code: "plan_stale" });
+// A view edit this request couldn't render: the message and contract part its `replace`
+// names, and the field it replaces. A `plan_stale` that one replace caused carries it, so
+// the step can tell the module (`/oc2/step/render_failed`), which then serves the view
+// without that part's replaces. Any other `plan_stale` has
+// none: a message the trace can't account for isn't any one edit's fault.
+export type FailedEdit = { mid?: string; part?: string; field?: string };
+
+function stale(why: string, edit?: FailedEdit) {
+  return Object.assign(new Error(`plan_stale: ${why}`), edit ? { code: "plan_stale", edit } : { code: "plan_stale" });
+}
+
+// A replace's failure names only its field where it is found; the message and part it
+// belongs to are added here, where the caller knows them.
+function located(error: unknown, mid: string | null, part: string) {
+  const edit = (error as { edit?: FailedEdit } | null)?.edit;
+  if (edit !== undefined && mid !== null) Object.assign(error as object, { edit: { ...edit, mid, part } });
+  return error;
 }
 
 const parts = (message: Message): readonly Part[] =>
@@ -350,14 +365,14 @@ function renderResult(part: ResultPart, instruction: PlanPart, epoch: number): R
         : [];
       // A kept attachment the result never held, or one that can't follow a result which
       // is no longer text (a failed call's), is a plan this request can't be rendered by.
-      if (kept.length !== keep.size || (kept.length > 0 && result?.type !== "text")) throw stale(`tool result field ${field}`);
+      if (kept.length !== keep.size || (kept.length > 0 && result?.type !== "text")) throw stale(`tool result field ${field}`, { field });
       if (kept.length > 0 && result?.type === "text") {
         result = { type: "content", value: [{ type: "text", text: result.value } as ToolTextContent, ...kept] };
       }
     } else if (field === "delivered") {
       // Which sends still ride the result: the plan's `rides` already lists only those.
     } else if (!field.startsWith("input.")) {
-      throw stale(`tool result field ${field}`);
+      throw stale(`tool result field ${field}`, { field });
     }
   }
   if (instruction.prefix && instruction.tag != null) {
@@ -381,13 +396,13 @@ function renderResult(part: ResultPart, instruction: PlanPart, epoch: number): R
 function editedResult(stored: ResultValue, instruction: PlanPart, epoch: number): ResultValue {
   const edits = instruction.replace ?? [];
   for (const { field } of edits) {
-    if (!["output", "attachments", "delivered"].includes(field) && !field.startsWith("input.")) throw stale(`tool result field ${field}`);
+    if (!["output", "attachments", "delivered"].includes(field) && !field.startsWith("input.")) throw stale(`tool result field ${field}`, { field });
   }
   const output = edits.find((edit) => edit.field === "output");
   const attachments = edits.find((edit) => edit.field === "attachments");
   const keep = attachments ? new Set(attachments.value) : undefined;
   const blocks = stored?.type === "content" ? stored.value : [];
-  if (keep && [...keep].some((id) => !blocks.some((item, at) => item.type !== "text" && String(at) === id))) throw stale("tool result field attachments");
+  if (keep && [...keep].some((id) => !blocks.some((item, at) => item.type !== "text" && String(at) === id))) throw stale("tool result field attachments", { field: "attachments" });
   if (stored?.type !== "content") {
     if (!output) return stored;
     return isRestoredError(stored) ? { ...stored, error: output.value }
@@ -411,7 +426,7 @@ function editedResult(stored: ResultValue, instruction: PlanPart, epoch: number)
 // One message with its parts' instructions applied. Parts the plan drops are left out;
 // parts that are no contract part stay as they are. Null when nothing is left.
 function renderMessage(
-  { message, ids }: Traced,
+  { message, ids, owner }: Traced,
   instructions: Map<string, PlanPart>,
   dropped: Set<string>,
   clean: Clean,
@@ -426,25 +441,29 @@ function renderMessage(
     if (dropped.has(id)) return;
     const instruction = instructions.get(id);
     if (!instruction) return out.push(part);
-    if (part.type === "tool-result") return out.push(renderResult(part, instruction, epoch));
-    let rendered: Part = part;
-    for (const { field, value } of instruction.replace ?? []) {
-      if (field === "text") rendered = { type: "text", text: value as string };
-      else if (field.startsWith("input.") && part.type === "tool-call") {
-        const call = rendered as ToolCallPart;
-        rendered = withoutThoughtSignature({
-          ...call,
-          input: { ...(call.input as Record<string, unknown>), [field.slice("input.".length)]: value },
-        });
-      } else if (field === "output" || field === "attachments" || field === "delivered") {
-        // Applied to the call's result, which renders separately.
-      } else throw stale(`part field ${field}`);
+    try {
+      if (part.type === "tool-result") return out.push(renderResult(part, instruction, epoch));
+      let rendered: Part = part;
+      for (const { field, value } of instruction.replace ?? []) {
+        if (field === "text") rendered = { type: "text", text: value as string };
+        else if (field.startsWith("input.") && part.type === "tool-call") {
+          const call = rendered as ToolCallPart;
+          rendered = withoutThoughtSignature({
+            ...call,
+            input: { ...(call.input as Record<string, unknown>), [field.slice("input.".length)]: value },
+          });
+        } else if (field === "output" || field === "attachments" || field === "delivered") {
+          // Applied to the call's result, which renders separately.
+        } else throw stale(`part field ${field}`, { field });
+      }
+      if (instruction.prefix && instruction.tag != null && rendered.type === "text" && !prefixed.has(id)) {
+        prefixed.add(id);
+        rendered = { ...rendered, text: prefix(instruction.tag) + (assistant ? clean(rendered.text) : rendered.text) };
+      }
+      out.push(rendered);
+    } catch (error) {
+      throw located(error, owner, id);
     }
-    if (instruction.prefix && instruction.tag != null && rendered.type === "text" && !prefixed.has(id)) {
-      prefixed.add(id);
-      rendered = { ...rendered, text: prefix(instruction.tag) + (assistant ? clean(rendered.text) : rendered.text) };
-    }
-    out.push(rendered);
   });
   if (out.length === 0) return null;
   if (typeof message.content === "string" && out.length === 1 && out[0]!.type === "text") {

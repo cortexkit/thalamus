@@ -188,6 +188,12 @@ export type StepAnswer = {
 };
 // POST /pi/step/refused: a model request the extension refused, and why.
 export type StepRefusedBody = { reason: string; detail?: string };
+// POST /pi/step/render_failed (`Runner::render_failed`): a view edit the request couldn't
+// render, under applied view `view_version`. Answered at once, never queued: `retry` says
+// the module now serves that view differently (without that part's replaces, or with no
+// view), so the request is worth rendering again.
+export type RenderFailedBody = { view_version: number; edit: import("./head/plan.ts").FailedEdit };
+export type RenderFailedAnswer = { accepted?: boolean; retry?: boolean };
 // POST /pi/step/rendered: how a model request's render went, for the module's log.
 export type StepRenderedBody = {
   elapsed_ms: number;

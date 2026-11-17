@@ -173,6 +173,42 @@ test("a plan naming an entry off the active path is refused as stale", async () 
   assert.deepEqual(module.refusals.map((refusal) => refusal.reason), ["plan_stale"]);
 });
 
+test("a view edit the request can't render is reported, and the request is rendered again under the plan the module then serves", async () => {
+  const entries = [message("a", null, "user", "first"), call("b", "a", "call_b"), result("r", "b", "call_b", "b's result")];
+  const keep = (mid: string, parts: object[] = []) => ({ item: "keep", mid, parts });
+  const planOf = (items: object[]) => ({ plan: { items, drop: {}, through: "r", last_tag: 0 }, view_version: 4, render_epoch: 3 });
+  const plain = planOf([keep("a"), keep("b")]);
+  // Keeps an attachment the result never held: Pi can't render it.
+  const unrenderable = planOf([keep("a"), keep("b", [{ id: "call_b", replace: [{ field: "attachments", value: ["7"] }] }])]);
+  // Renders one request whose first answer is `first` and every later one the plain plan,
+  // with the module answering the report with `retry`.
+  const run = async (first: object, retry: boolean) => {
+    const answers = [first];
+    const reports: Observed[] = [];
+    const module = {
+      ...connection({ answer: () => answers.shift() ?? plain }),
+      renderFailed: async (payload: unknown) => { reports.push(payload); return { accepted: true, retry }; },
+    };
+    const step = makeStep({ connection: module, helpers: { toMessages }, clean });
+    const outcome = await step.render({}, manager(entries)).then(() => "sent", (error: { code?: string }) => error.code);
+    return { outcome, module, reports };
+  };
+  const again = await run(unrenderable, true);
+  assert.equal(again.outcome, "sent");
+  assert.deepEqual(again.reports, [{ view_version: 4, edit: { mid: "b", part: "call_b", field: "attachments" } }]);
+  assert.equal(again.module.calls.length, 2);
+  assert.deepEqual(again.module.refusals, []);
+  // A module that serves the view as before leaves the request refused, as it always was.
+  const kept = await run(unrenderable, false);
+  assert.equal(kept.outcome, "plan_stale");
+  assert.equal(kept.module.calls.length, 1);
+  assert.deepEqual(kept.module.refusals.map((refusal) => refusal.reason), ["plan_stale"]);
+  // An entry Pi doesn't hold is no edit's fault: nothing is reported.
+  const untraced = await run(planOf([keep("gone")]), true);
+  assert.equal(untraced.outcome, "plan_stale");
+  assert.deepEqual(untraced.reports, []);
+});
+
 // A plan cut at an entry Pi's path has left (a branch the person moved away from) is
 // refused without walking the session back to its first entry.
 test("a plan cut at an entry off the active path is refused without walking the whole path", async () => {

@@ -22,6 +22,7 @@ function pendingStep(t: TestContext) {
     step: async () => requested,
     stepRefused: async (payload: StepRefusedBody) => { refusals.push(payload); },
     stepRendered: async () => {},
+    renderFailed: async () => ({}),
     available: async () => {
       if (since !== undefined) await within(returning, since + OUTAGE_MS, Date.now).catch(() => {
         throw Object.assign(new Error("thalamus_unavailable"), { code: "thalamus_unavailable" });
