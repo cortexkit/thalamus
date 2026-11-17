@@ -5,6 +5,8 @@ use std::{path::Path, sync::Arc, time::Duration};
 use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
 use subc_transport::{read_frame, write_frame};
 use thalamus_harness::ledger::*;
+#[path = "../tests/support/loader_versions.rs"]
+pub(crate) mod loader_versions;
 #[path = "../tests/support/scratch.rs"]
 pub(crate) mod scratch;
 

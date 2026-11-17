@@ -25,6 +25,7 @@ mod oversized_event;
 mod parked_at_stop;
 pub(super) mod plan_view_record;
 mod plugin_loader;
+mod plugin_loader_versions;
 mod promote;
 mod send_answers_early;
 mod steer_before_start;
@@ -235,6 +236,18 @@ impl Rig {
         vault: Option<bool>,
         loader: Option<std::path::PathBuf>,
     ) -> Self {
+        Self::start_full_loader_version(label, mc, hosts, claude, vault, loader, None).await
+    }
+
+    async fn start_full_loader_version(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+        hosts: crate::opencode2::Hosts,
+        claude: bool,
+        vault: Option<bool>,
+        loader: Option<std::path::PathBuf>,
+        version: Option<std::path::PathBuf>,
+    ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
@@ -289,7 +302,7 @@ impl Rig {
         }
         let config = crate::opencode2::Config {
             executable,
-            plugin: repo.join("opencode2-plugin/thalamus"),
+            plugin: version.unwrap_or_else(|| repo.join("opencode2-plugin/thalamus")),
             loader,
             providers,
             hosts,
