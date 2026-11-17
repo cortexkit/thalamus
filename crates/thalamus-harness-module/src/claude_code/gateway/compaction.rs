@@ -614,6 +614,16 @@ fn compare_counted(
         serde_json::json!({"kind": "step_counted", "newest": newest, "rides": rides,
             "outcome": outcome})
     });
+    // Every test that runs the gateway, real Claude Code ones included, also checks the
+    // request built with its newest messages numbered by counting on: it must be the
+    // bytes sent, rendered from the runner's own part numbers. The one allowed
+    // difference is a runner message delivered on a newest message's tool result (a
+    // ride: a plan part with `rides`), which counting can't know of.
+    #[cfg(test)]
+    assert!(
+        rides || !(outcome.starts_with("differs") || outcome.starts_with("failed")),
+        "counting on gave other bytes than the plan's numbers in session {session}: {outcome}"
+    );
 }
 
 /// This machine's clock, in milliseconds since the epoch.
