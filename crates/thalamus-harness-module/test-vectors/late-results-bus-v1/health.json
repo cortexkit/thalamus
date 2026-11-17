@@ -1,0 +1,8 @@
+{
+  "providers": {
+    "aft": {
+      "events": 2,
+      "reads": 0
+    }
+  }
+}
