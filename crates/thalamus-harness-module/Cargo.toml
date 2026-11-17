@@ -65,8 +65,9 @@ subc-os = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-role-step-transform-provider = { workspace = true }
 cortexkit-paths = { workspace = true }
-cortexkit-bus-naming = "=0.2.0"
-cortexkit-bus-nats = "=0.3.0"
+cortexkit-bus-client = "=0.1.4"
+cortexkit-bus-naming = "=0.4.7"
+cortexkit-bus-nats = "=0.5.1"
 async-nats = "=0.50.0"
 futures-util = "0.3"
 base64 = "0.22"

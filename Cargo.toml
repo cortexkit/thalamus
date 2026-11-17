@@ -68,15 +68,15 @@ opt-level = 3
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-subc-protocol = "=0.36.3"
-subc-transport = "=0.17.0"
-subc-client-rs = "=0.38.5"
+subc-protocol = "=0.37.2"
+subc-transport = "=0.18.0"
+subc-client-rs = "=0.41.1"
 subc-os = "0.1.26"
 # Claude Code's asynchronous compaction: compaction-provider is the gateway's contract
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).
 cortexkit-role-compaction-provider = "=0.7.14"
-cortexkit-role-tool-provider = "=0.15.7"
+cortexkit-role-tool-provider = "=0.15.8"
 cortexkit-role-step-transform-provider = "=0.5.0"
 cortexkit-role-agent-data = "0.1"
 cortexkit-agent-identity = "=0.1.2"
@@ -99,7 +99,7 @@ broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6b
 broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 cortexkit-anthropic-policy = "=0.1.0"
 cortexkit-length-refusal = "=0.1.0"
-cortexkit-claustrum-client = "=0.10.0"
+cortexkit-claustrum-client = "=0.11.0"
 
 # The mode-3 compaction contract (Magic Context's spec 1, revision 5): its wire types and
 # the view library runners render with. Pinned to Magic Context's settled code until SUBC
@@ -184,7 +184,8 @@ tokio-stream = "0.1"
 # where the workflow disagrees with this table, or where the daemon source at this
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 #
-# The daemon at this commit is subc-daemon 0.44.1. Since 0.41.0 it carries a module's containment
+# The daemon at this commit is subc-daemon 0.49.3. Since 0.41.0 it carries a module's
+# containment (its process group and the hosted processes in it)
 # across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
 # `module.draining {reason, deadline_ms}` before every stop. The module's own
 # `carry_containment` setting (`crates/thalamus-harness-module/src/drain.rs`) mirrors
@@ -195,8 +196,8 @@ tokio-stream = "0.1"
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "b83f5377caa1fd63590de70f1f4a595e55b9847c"
-subc-daemon = "0.44.12"
+rev = "6014a9608b60c151d29dab1ad46c9028e5be91e0"
+subc-daemon = "0.49.3"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,
