@@ -345,7 +345,10 @@ fn claude_version(model: &str) -> Option<(String, u64, u64)> {
 
 /// Whether the oldest pending change has waited long enough to apply anyway.
 pub(crate) fn aged(change: &ChangeState, now: u64) -> bool {
-    change.pending.is_some()
+    change
+        .pending
+        .as_ref()
+        .is_some_and(|pending| !pending.surfaces().is_empty())
         && change
             .pending_since_ms
             .is_some_and(|since| now.saturating_sub(since) >= PENDING_CEILING_MS)
@@ -353,7 +356,9 @@ pub(crate) fn aged(change: &ChangeState, now: u64) -> bool {
 
 /// Why `pending` applies now on a session whose change state is `change`.
 pub(crate) fn apply_reason(change: &ChangeState, pending: &PendingPlan, now: u64) -> String {
-    if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY {
+    if pending.surfaces().is_empty() {
+        "no_surface".into()
+    } else if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY {
         reasons::IMMEDIATELY.into()
     } else if change.flush_requested {
         reasons::FLUSH.into()
@@ -492,14 +497,36 @@ impl Runner {
         let Some(mut session) = self.session(session_ref)? else {
             return Ok(());
         };
+        let requested =
+            start == RunStart::Runner && self.run_requested(session_ref, &session.change);
+        if !requested
+            && session
+                .change
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.surfaces().is_empty())
+        {
+            let generation = session
+                .change
+                .pending
+                .as_ref()
+                .map(|pending| pending.generation);
+            self.apply_no_surface_at_start(
+                session_ref,
+                generation,
+                self.active_run_id(session_ref),
+            )
+            .await?;
+            session = self
+                .session(session_ref)?
+                .ok_or_else(|| Refusal::invalid("session_id"))?;
+        }
         let before = session.change.clone();
         let previous = session
             .change
             .last_request
             .as_ref()
             .and_then(|mark| mark.route.clone());
-        let requested =
-            start == RunStart::Runner && self.run_requested(session_ref, &session.change);
         let reason = match &session.change.pending {
             Some(pending)
                 if !requested
@@ -780,6 +807,7 @@ impl Runner {
             return Vec::new();
         };
         if pending.policy != NOTES_UNTIL_REBUILD
+            || pending.surfaces().is_empty()
             || change.flush_requested
             || change.reconcile.is_some()
             || aged(change, self.now())

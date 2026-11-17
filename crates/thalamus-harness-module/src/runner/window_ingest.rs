@@ -170,6 +170,7 @@ impl Runner {
                 // Settle a previously unowned turn on the line where it was stored,
                 // before the cut removes entries or the copy moves to another line.
                 self.settle_deferred_turns(session_ref, &session)
+                    .await
                     .map_err(unreadable!())?;
                 let moving = self
                     .plan_prefix_rewrite(
@@ -284,6 +285,7 @@ impl Runner {
         // the entries below follow its run (a rewrite settled it before planning its cut or copy).
         if moving.is_none() {
             self.settle_deferred_turns(session_ref, &session)
+                .await
                 .map_err(unreadable!())?;
         }
         // Whether a delivery handed to the host may yet turn out to be one of this batch's
@@ -528,6 +530,12 @@ impl Runner {
                     .or_default()
                     .next_order()
             });
+        let start_generation = session
+            .change
+            .pending
+            .as_ref()
+            .map(|pending| pending.generation);
+        let mut started_person = None;
         let (assigned, commit_seq, cut_ready) = self
             .store
             .write(session_ref, |tx| {
@@ -558,6 +566,7 @@ impl Runner {
                 }
                 for (run_id, mid) in &person_runs {
                     if tx.run_state::<super::RunRecord>(run_id)?.is_none() {
+                        started_person = Some(run_id.clone());
                         super::rich_ui::record_start(tx, &mut session, now)?;
                         tx.put_run(run_id, &person_run(&session, run_id, mid, now))?;
                         tx.event(super::rich_ui::run_started(
@@ -824,6 +833,13 @@ impl Runner {
                 self.store.window_changed(session_ref);
                 "window_ingest_failed"
             })?;
+        if let Some(run_id) = started_person {
+            // A crash after recording the start can leave this metadata-only change
+            // pending for one more run; no model-request bytes depend on the write.
+            self.apply_no_surface_at_start(session_ref, start_generation, Some(run_id))
+                .await
+                .map_err(unreadable!())?;
+        }
         for message in &batch.messages {
             self.finish_display(session_ref, &message.mid, &message.message);
         }
@@ -860,7 +876,7 @@ impl Runner {
     /// turn's host stored with no owner move with it (`Tx::attribute_turn`).
     ///
     /// A turn whose entry is gone from the current history line (it moved on) is dropped.
-    pub(super) fn settle_deferred_turns(
+    pub(super) async fn settle_deferred_turns(
         &self,
         session_ref: &str,
         session: &super::SessionRecord,
@@ -876,6 +892,12 @@ impl Runner {
         }
         let codec = store::entry_codec::for_session(session)?;
         let now = self.now();
+        let start_generation = session
+            .change
+            .pending
+            .as_ref()
+            .map(|pending| pending.generation);
+        let mut started_person = None;
         let settled = self.store.write(session_ref, |tx| {
             let mut session = session.clone();
             // Read again under the write, so a turn recorded since the read above is kept.
@@ -914,6 +936,7 @@ impl Runner {
                         let run_id = joined
                             .unwrap_or_else(|| person_run_id(session_ref, &session.lineage, mid));
                         if started && tx.run_state::<super::RunRecord>(&run_id)?.is_none() {
+                            started_person = Some(run_id.clone());
                             super::rich_ui::record_start(tx, &mut session, now)?;
                             tx.put_run(&run_id, &person_run(&session, &run_id, mid, now))?;
                             tx.event(super::rich_ui::run_started(
@@ -957,6 +980,13 @@ impl Runner {
             tx.put_transport(&state)?;
             Ok(settled)
         })?;
+        if let Some(run_id) = started_person {
+            // As with immediate intake, an interrupted metadata write can wait for
+            // the next run without changing what the model receives.
+            self.apply_no_surface_at_start(session_ref, start_generation, Some(run_id))
+                .await
+                .map_err(|error| error.message)?;
+        }
         if settled {
             self.store.window_changed(session_ref);
         }

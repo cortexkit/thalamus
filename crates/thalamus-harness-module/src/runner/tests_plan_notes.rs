@@ -23,6 +23,13 @@ async fn idle_session() -> (Fixture, String) {
     f.host.answer(&f.host.only(), "answer");
     let reference = owner().session_ref().unwrap();
     f.observe(&reference).await;
+    // The fake provider doesn't vary text by the persona params. Give the next fetch
+    // different bytes so deferred-policy tests exercise a real system-text change.
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "You are a reviewer.".into());
     (f, reference)
 }
 

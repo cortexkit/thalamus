@@ -105,10 +105,25 @@ async fn an_added_compaction_item_is_accepted_and_applies_at_the_next_run_bounda
         Some(json!({"reason": "no_compaction_item"}))
     );
 
-    // The turn ends: the change applies at that boundary.
+    // The change leaves tools and system text unchanged, so ending the turn is not
+    // enough: its metadata advances only when the next run starts.
     f.host.answer(&f.host.only(), "answer");
     f.observe(&reference).await;
     boundary(&f, &reference).await;
+    assert_eq!(
+        f.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .baseline
+            .applied_generation,
+        0
+    );
+    f.call(&owner(), "session.send", send("next", "second"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
     let session = f.runner.session(&reference).unwrap().unwrap();
     assert!(
         session.change.pending.is_none(),

@@ -299,8 +299,12 @@ async fn a_tool_change_no_build_recorded_is_caught_before_the_next_request() {
 #[tokio::test]
 async fn a_change_that_keeps_the_tools_records_no_floor() {
     let (f, _mc) = compacting(false);
+    f.provider.texts.lock().unwrap().insert(
+        "aft".into(),
+        "A system-text item that will be removed.".into(),
+    );
     thought(&f, Some(compacted_plan()), "first", "ONE").await;
-    // Another system-text item only: the tools stay as they were.
+    // Removing a nonempty system-text item changes only text: the tools stay as they were.
     let mut plan = compacted_plan();
     plan["system_text_items"]
         .as_array_mut()

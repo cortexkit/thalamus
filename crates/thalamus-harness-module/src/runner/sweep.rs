@@ -26,6 +26,8 @@ pub(super) struct SweepSession {
     selections: Option<Shared<Vec<crate::native_tools::Selection>>>,
     commands: Option<Vec<CommandProvider>>,
     pub pending_policy: Option<String>,
+    tools_changed: Option<bool>,
+    system_changed: Option<bool>,
     pub flush_requested: Option<bool>,
     pub reconcile: Option<Value>,
     pub pending_since_ms: Option<u64>,
@@ -85,6 +87,8 @@ impl SweepSession {
             "$.launch.selections",
             "$.baseline.user_commands",
             "$.change.pending.policy",
+            "$.change.pending.tools_changed",
+            "$.change.pending.system_changed",
             "$.change.flush_requested",
             "$.change.reconcile",
             "$.change.pending_since_ms",
@@ -106,12 +110,24 @@ impl SweepSession {
     }
 
     pub(super) fn change_due(&self, now: u64) -> bool {
+        if self.pending_no_surface() {
+            return false;
+        }
         self.flush_requested.unwrap_or(false)
             || self.pending_policy.as_deref() == Some(cortexkit_role_llm_runner::rungs::IMMEDIATELY)
             || self.reconcile.is_some()
             || self.pending_since_ms.is_some_and(|since| {
                 now.saturating_sub(since) >= super::plan_notes::PENDING_CEILING_MS
             })
+    }
+
+    pub(super) fn pending_no_surface(&self) -> bool {
+        self.pending_policy.is_some()
+            && super::session_change::changed_surfaces(
+                self.tools_changed.unwrap_or(false),
+                self.system_changed.unwrap_or(false),
+            )
+            .is_empty()
     }
 
     pub(super) fn cleans_replies(&self) -> bool {
@@ -177,6 +193,16 @@ impl From<&SessionRecord> for SweepSession {
                 .pending
                 .as_ref()
                 .map(|pending| pending.policy.clone()),
+            tools_changed: session
+                .change
+                .pending
+                .as_ref()
+                .map(|pending| pending.tools_changed),
+            system_changed: session
+                .change
+                .pending
+                .as_ref()
+                .map(|pending| pending.system_changed),
             flush_requested: Some(session.change.flush_requested),
             reconcile: session
                 .change

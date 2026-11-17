@@ -192,6 +192,28 @@ pub(crate) struct PendingPlan {
     pub removed: Vec<String>,
 }
 
+impl PendingPlan {
+    /// Only tools and system text protect a model-request prefix. Other plan metadata
+    /// can advance without rebuilding that prefix.
+    pub(super) fn surfaces(&self) -> Vec<&'static str> {
+        // The existing tool flag is conservative: selection parameters and catalog
+        // metadata can set it even with identical model-facing definitions. Such a
+        // change stays pending until the plan policy allows it to apply.
+        changed_surfaces(self.tools_changed, self.system_changed)
+    }
+}
+
+pub(super) fn changed_surfaces(tools: bool, system_text: bool) -> Vec<&'static str> {
+    use cortexkit_role_llm_runner::session_change::surfaces;
+    [
+        (tools, surfaces::TOOLS),
+        (system_text, surfaces::SYSTEM_TEXT),
+    ]
+    .into_iter()
+    .filter_map(|(changed, surface)| changed.then_some(surface))
+    .collect()
+}
+
 /// Where a session's record keeps the tool definitions its host installs itself.
 pub(crate) const HOST_TOOLS: &str = "host_tools";
 
@@ -380,15 +402,17 @@ pub(super) fn required_relaunch_failure(session: &SessionRecord, now: u64) -> Op
     (pending.required && ready(session, pending, now)).then(|| failure.reason.clone())
 }
 
-/// Whether the pending change applies at the next run boundary. `immediately` does at
-/// once; every other policy waits for its reconcile point: a flush, a change pending for
+/// Whether the pending change applies at the next run boundary. An empty surface set
+/// always does, without a rebuild; `immediately` does too. Other changes wait for their
+/// reconcile point: a flush, a change pending for
 /// six hours, or a run's start that found the point reached and recorded it
 /// ([`ChangeState::reconcile`]: its first request already rewrites from the history's
 /// first message, it goes to another model or route, or its route has no form for a
 /// system-text note). A history rewrite (an undo, a restore) is not one by itself: only
 /// what the next request renders decides.
 pub(super) fn ready(session: &SessionRecord, pending: &PendingPlan, now: u64) -> bool {
-    session.change.flush_requested
+    pending.surfaces().is_empty()
+        || session.change.flush_requested
         || pending.policy == rungs::IMMEDIATELY
         || session.change.reconcile.is_some()
         || super::plan_notes::aged(&session.change, now)
@@ -842,6 +866,16 @@ impl Runner {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
+        // Unchanged model input needs no idle-boundary work. Its generation advances
+        // only when a run starts, not when a refresh or the idle sweep visits it.
+        if session
+            .change
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.surfaces().is_empty())
+        {
+            return Ok(false);
+        }
         // A host that installs its surface itself takes a pending change at its next
         // run's start (`run_start_surface`), never here, unless it takes a due change
         // between runs (`Host::applies_between_runs`).
@@ -1155,6 +1189,52 @@ impl Runner {
         Ok(())
     }
 
+    /// Advance a metadata-only plan at a run's start, while the caller holds the
+    /// session lock. No host install is needed: the model input is already in effect.
+    pub(super) async fn apply_no_surface_at_start(
+        &self,
+        session_ref: &str,
+        generation: Option<u64>,
+        run_id: Option<String>,
+    ) -> Result<(), Refusal> {
+        let Some(generation) = generation else {
+            return Ok(());
+        };
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        let Some(pending) = session
+            .change
+            .pending
+            .as_ref()
+            .filter(|pending| pending.generation == generation && pending.surfaces().is_empty())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.set_up_added_provider(session_ref, &pending).await;
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        if !session.change.pending.as_ref().is_some_and(|current| {
+            current.generation == pending.generation && current.surfaces().is_empty()
+        }) {
+            return Ok(());
+        }
+        let declared_before = billing::declared_part(&session);
+        self.commit_change(
+            session_ref,
+            session,
+            &pending,
+            false,
+            run_id,
+            None,
+            declared_before,
+        )
+        .map_err(|error| Refusal::transient(&error.to_string()))?;
+        Ok(())
+    }
+
     /// The surface a run starting now must use, on a host that installs it itself
     /// (`Host::reinstalls_in_place`). A pending change that is due (its policy's point
     /// reached: at once for `immediately`, after a cut or rebuild otherwise) is offered
@@ -1166,11 +1246,9 @@ impl Runner {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
-        let due = session
-            .change
-            .pending
-            .as_ref()
-            .filter(|pending| ready(&session, pending, self.now()));
+        let due = session.change.pending.as_ref().filter(|pending| {
+            !pending.surfaces().is_empty() && ready(&session, pending, self.now())
+        });
         Ok(match due {
             Some(pending) => {
                 tracing::info!(target: "runner", session = %session_ref,

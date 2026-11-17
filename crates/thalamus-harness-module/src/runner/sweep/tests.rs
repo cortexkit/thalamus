@@ -83,7 +83,12 @@ async fn projected_sweep_facts_match_the_full_large_record() {
     ] {
         assert_eq!(
             view.change_due(now),
-            super::super::session_change::ready(&full, full.change.pending.as_ref().unwrap(), now)
+            !full.change.pending.as_ref().unwrap().surfaces().is_empty()
+                && super::super::session_change::ready(
+                    &full,
+                    full.change.pending.as_ref().unwrap(),
+                    now
+                )
         );
     }
     assert_eq!(

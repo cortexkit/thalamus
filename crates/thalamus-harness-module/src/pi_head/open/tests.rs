@@ -4130,6 +4130,116 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_no_surface_refresh_changes_no_request_bytes() {
+    let mut requests = Vec::new();
+    for refresh in [false, true] {
+        let f = fixture();
+        let mut pi = start_real_pi(&f).await;
+        let core = head_binding(&pi.session, "prefrontal-core");
+        let runner = &f.endpoint.runner;
+        let plan = head_plan(false, false, false);
+        let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+        call_as(
+            runner,
+            &core,
+            "session.adopt",
+            json!({
+                "send_id": format!("adopt:{identity}"), "plan": plan.clone()
+            }),
+        )
+        .await
+        .unwrap();
+        for (send_id, prompt) in [
+            ("first", "FIRST_NO_SURFACE"),
+            ("second", "SECOND_NO_SURFACE"),
+        ] {
+            if send_id == "second" && refresh {
+                let reply = call_as(
+                    runner,
+                    &core,
+                    "session.refresh",
+                    json!({
+                        "plan": plan.clone(), "policy": "on_prefix_rebuild", "generation": 1
+                    }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply["accepted_generation"], 1, "{reply}");
+                assert_eq!(reply["applies_from_next_run"], true, "{reply}");
+                let baseline = call_as(runner, &core, "session.baseline", json!({}))
+                    .await
+                    .unwrap();
+                assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
+            }
+            let mark = pi.events.len();
+            call_as(
+                runner,
+                &core,
+                "session.send",
+                json!({"send_id": send_id, "prompt": prompt}),
+            )
+            .await
+            .unwrap();
+            let RealPi { rx, events, .. } = &mut pi;
+            wait(
+                events,
+                rx,
+                |event| event["type"] == "agent_settled",
+                prompt,
+                mark,
+            );
+            assert!(
+                !events[mark..]
+                    .iter()
+                    .any(|event| event["type"] == "extension_error"),
+                "{events:?}"
+            );
+        }
+        let baseline = call_as(runner, &core, "session.baseline", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            baseline["baseline"]["applied_generation"],
+            u64::from(refresh),
+            "{baseline}"
+        );
+        let reference = core.session_ref().unwrap();
+        let session = runner.session(&reference).unwrap().unwrap();
+        assert!(session.change.notes.is_empty());
+        assert!(!session.change.ride_due);
+        assert!(runner.stored_floor(&reference).is_none());
+        #[derive(serde::Deserialize)]
+        struct Captures {
+            captures: Vec<Capture>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Capture {
+            path: String,
+            body: Box<serde_json::value::RawValue>,
+        }
+        let output = std::process::Command::new("curl")
+            .args(["-s", &format!("http://127.0.0.1:{}/", pi.port)])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        requests.push(
+            serde_json::from_slice::<Captures>(&output.stdout)
+                .unwrap()
+                .captures
+                .into_iter()
+                .map(|capture| (capture.path, capture.body.get().to_owned()))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(requests[0].len(), 2, "one request per turn");
+    assert_eq!(
+        requests[1], requests[0],
+        "a no-surface refresh changed the provider's request bytes"
+    );
+}
+
 /// The signed floor (llm-runner §11.1.1) on real Pi, on Claude Opus 5.5 over Anthropic
 /// Messages, whose signed reasoning the stand-in writes with a marker in its text and
 /// signature (`THINK_SIGNED:<marker>`). Pi's session has no compaction provider, so the

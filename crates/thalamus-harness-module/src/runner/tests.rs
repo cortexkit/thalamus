@@ -22,6 +22,8 @@ pub(crate) mod fakes;
 mod held_hosts;
 #[path = "tests_host_start.rs"]
 mod host_start_tests;
+#[path = "tests_no_surface.rs"]
+mod no_surface;
 #[path = "tests_not_delivered.rs"]
 mod not_delivered_tests;
 #[path = "fixtures/pi/contract_tests.rs"]

@@ -2478,6 +2478,75 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     rig.running.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_no_surface_refresh_changes_no_request_bytes() {
+    let mut requests = Vec::new();
+    for refresh in [false, true] {
+        let rig = Rig::start(if refresh {
+            "no-surface-refresh"
+        } else {
+            "no-surface-control"
+        })
+        .await;
+        let binding = rig.binding("ses_no_surface");
+        let plan = plan(&["aft", "prefrontal-core"]);
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "FIRST_NO_SURFACE", "send_id": "first",
+            "model": model(), "plan": plan.clone()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        if refresh {
+            let reply = rig
+                .call(
+                    &binding,
+                    "session.refresh",
+                    json!({
+                        "plan": plan, "policy": "on_prefix_rebuild", "generation": 1
+                    }),
+                )
+                .await;
+            assert_eq!(reply["accepted_generation"], 1, "{reply}");
+            assert_eq!(reply["applies_from_next_run"], true, "{reply}");
+            let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+            assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
+        }
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "SECOND_NO_SURFACE", "send_id": "second"}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+        assert_eq!(
+            baseline["baseline"]["applied_generation"],
+            u64::from(refresh),
+            "{baseline}"
+        );
+        let reference = binding.session_ref().unwrap();
+        let session = rig.runner.session(&reference).unwrap().unwrap();
+        assert!(session.change.notes.is_empty());
+        assert!(!session.change.ride_due);
+        assert!(rig.runner.stored_floor(&reference).is_none());
+        requests.push(
+            rig.raw_captures()
+                .into_iter()
+                .map(|(path, _, body)| (path, body))
+                .collect::<Vec<_>>(),
+        );
+        rig.running.shutdown().await;
+    }
+    assert_eq!(requests[0].len(), 2, "one request per turn");
+    assert_eq!(
+        requests[1], requests[0],
+        "a no-surface refresh changed the provider's request bytes"
+    );
+}
+
 /// Published hints distinguish a tools-only refresh from a system-only refresh.
 /// A new generation carrying identical content must not invent either rewrite cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

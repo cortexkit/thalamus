@@ -127,6 +127,15 @@ impl Runner {
         session_ref: &str,
         change: &super::session_change::ChangeState,
     ) -> bool {
+        // A metadata-only change is committed by run-start bookkeeping, without
+        // changing anything the first model request needs from the module.
+        if change
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.surfaces().is_empty())
+        {
+            return change.flush_requested;
+        }
         if change.flush_requested || change.reconcile.is_some() {
             return true;
         }
@@ -304,6 +313,37 @@ mod tests {
         assert_eq!(rig.runner.run_start_asks(&rig.key), None);
         set(IMMEDIATELY, now, false);
         assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
+    }
+
+    #[tokio::test]
+    async fn a_no_surface_change_never_makes_the_first_request_ask() {
+        let shape = Shape::Opencode2;
+        let (system, tools) = surface();
+        let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+        rig.index();
+        rig.step(&system, &tools).await;
+        for policy in cortexkit_role_llm_runner::rungs::ALL
+            .iter()
+            .copied()
+            .chain([cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD])
+        {
+            rig.runner
+                .store
+                .write(&rig.key, |tx| {
+                    let mut session: SessionRecord = tx.session()?.unwrap();
+                    let mut change = pending(policy);
+                    change.tools_changed = false;
+                    change.system_changed = false;
+                    change.removed.clear();
+                    change.system_note = None;
+                    session.change.pending = Some(change);
+                    session.change.pending_since_ms = Some(0);
+                    tx.put_session(&session, 1)
+                })
+                .unwrap();
+            rig.advance(super::super::plan_notes::PENDING_CEILING_MS);
+            assert_eq!(rig.runner.run_start_asks(&rig.key), None, "{policy}");
+        }
     }
 
     /// A pending change under `policy`, generation 2, changing the system text with a note

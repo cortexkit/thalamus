@@ -1330,7 +1330,7 @@ impl Runner {
         // A user turn stored while a delivery was out with no entry named yet may now be
         // known as that delivery's, or, once none is out, as a person's: give it its run
         // before the runs below are read.
-        self.settle_deferred_turns(session_ref, &session)?;
+        self.settle_deferred_turns(session_ref, &session).await?;
         // A steer the host took in with a later run than its own belongs to that run.
         self.join_late_steers(session_ref, &session)?;
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
@@ -3223,6 +3223,16 @@ impl Runner {
                 .filter(|run| run.state == "error" && ended.contains(run.run_id.as_str()))
                 .find_map(|run| super::compaction::length_refusal_of(run.error.as_ref()))
         };
+        let no_surface_start = events
+            .iter()
+            .find(|event| event["event"] == "run_started")
+            .and_then(|event| event["run_id"].as_str())
+            .map(str::to_owned);
+        let no_surface_generation = session
+            .change
+            .pending
+            .as_ref()
+            .map(|pending| pending.generation);
         if changed {
             let mut declared_before = Some(billing::declared_part(&original));
             // Held while the write below retires deliveries in the ledger, which keeps its
@@ -3323,6 +3333,15 @@ impl Runner {
                 notice.publish();
             }
             self.publish_billing_change(declared_before, &session)?;
+        }
+        if changed {
+            if let Some(run_id) = no_surface_start {
+                // The model input is unchanged, so a crash between these two writes
+                // can safely leave the generation pending until the next run starts.
+                self.apply_no_surface_at_start(session_ref, no_surface_generation, Some(run_id))
+                    .await
+                    .map_err(|error| error.message)?;
+            }
         }
         let stop_host = idle_abandoned && !session.head;
         if state == host::HostState::Idle && !runs.iter().any(|run| run.state == "active") {
@@ -3857,6 +3876,9 @@ impl Runner {
     /// (`run_start_surface`) takes it there, so a visit can do nothing for it and none is
     /// asked for.
     fn change_visit(&self, session: &super::sweep::SweepSession, now: u64) -> Next {
+        if session.pending_no_surface() {
+            return Next::At(None);
+        }
         let Some(_) = &session.pending_policy else {
             return if session.flush_requested.unwrap_or(false) {
                 Next::Now
