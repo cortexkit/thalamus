@@ -22,8 +22,10 @@ pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::
 }];
 
 /// How many answers are kept for each session and route, newest first: a request is
-/// repeated only while its plugin waits for the reply, so only the latest few matter.
-pub(crate) const KEPT_PER_ROUTE: u32 = 32;
+/// repeated only while its plugin waits for the reply, and a session's model requests go
+/// one at a time, so only the latest few matter. Eight leaves room for the account
+/// questions a session can have open together on its routing route.
+pub(crate) const KEPT_PER_ROUTE: u32 = 8;
 
 pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
     if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {

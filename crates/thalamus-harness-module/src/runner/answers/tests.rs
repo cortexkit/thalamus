@@ -35,6 +35,29 @@ async fn answer(runner: &Runner, session: &str, id: &str, runs: &AtomicU32) -> V
         .unwrap()
 }
 
+/// Only the newest eight answers of a session's route are kept: a repeat of an older
+/// request runs its route again.
+#[tokio::test]
+async fn only_the_newest_eight_answers_of_a_route_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runner, _) = runner_at(&dir.path().join("store.db"));
+    let runs = AtomicU32::new(0);
+    let kept = 8;
+    for id in 0..=kept {
+        answer(&runner, "s", &format!("id-{id}"), &runs).await;
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), kept + 1);
+    // The newest and the oldest still kept are answered from the store.
+    answer(&runner, "s", &format!("id-{kept}"), &runs).await;
+    answer(&runner, "s", "id-1", &runs).await;
+    assert_eq!(runs.load(Ordering::SeqCst), kept + 1);
+    // The first one was dropped, so its repeat runs the route.
+    assert_eq!(
+        answer(&runner, "s", "id-0", &runs).await,
+        json!({"run": kept + 2})
+    );
+}
+
 #[tokio::test]
 async fn a_repeated_request_id_gets_the_kept_answer_and_the_route_runs_once() {
     let dir = tempfile::tempdir().unwrap();
