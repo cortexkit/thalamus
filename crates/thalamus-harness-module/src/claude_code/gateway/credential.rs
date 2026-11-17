@@ -28,6 +28,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod live;
+
 /// How long one vault call may take before the request is refused as unavailable.
 const VAULT_BUDGET: Duration = Duration::from_secs(5);
 
@@ -152,16 +154,11 @@ impl Vault {
         self
     }
 
-    /// The vault reached through the daemon whose connection file is `connection_file`,
-    /// as the module `module_id`. The vault decides which credentials that module may
-    /// list and read.
-    pub fn claustrum(connection_file: std::path::PathBuf, module_id: &str) -> Self {
-        Self::new(Arc::new(
-            cortexkit_claustrum_client::ClaustrumCredentialResolver::new(
-                connection_file,
-                module_id,
-            ),
-        ))
+    /// The module's vault, reached lazily through an SDK consumer authenticated as
+    /// the registered module, never through a caller-supplied identity override.
+    /// Construction does no I/O, so a vault outage cannot prevent the host starting.
+    pub fn claustrum(connection_file: std::path::PathBuf) -> Self {
+        Self::new(Arc::new(live::ModuleResolver::new(connection_file)))
     }
 
     /// The sessions the gateway keeps an account for, for a test.
@@ -206,7 +203,7 @@ impl Vault {
         let listing = tokio::time::timeout(VAULT_BUDGET, self.resolver.list_scoped())
             .await
             .map_err(|_| Refusal::vault_unavailable("gateway_vault_unavailable"))?
-            .map_err(|_| Refusal::credential("gateway_listing_decode_refused"))?;
+            .map_err(|error| gateway_vault_refusal(&error, "gateway_listing_decode_refused"))?;
         let row = listing
             .credentials
             .into_iter()
@@ -272,7 +269,7 @@ impl Vault {
         .map_err(|_| Refusal::vault_unavailable("reading the account's token timed out"))?
         .map_err(|error| {
             if gateway {
-                Refusal::credential("gateway_credential_decode_refused")
+                gateway_vault_refusal(&error, "gateway_credential_decode_refused")
             } else {
                 vault_refusal(&error, "reading the account's token")
             }
@@ -370,6 +367,19 @@ fn vault_refusal(error: &CredentialResolverError, doing: &str) -> Refusal {
             Refusal::credential("the account must be signed in again before it can be used")
         }
         _ => Refusal::credential(&format!("the vault refused {doing}: {}", error.code())),
+    }
+}
+
+fn gateway_vault_refusal(error: &CredentialResolverError, decode_refusal: &str) -> Refusal {
+    match error.class {
+        // An unavailable connection or a busy vault says nothing about the key's
+        // validity. Claude may retry the request rather than asking for new auth.
+        CredentialErrorClass::Transport
+        | CredentialErrorClass::Transient
+        | CredentialErrorClass::Unavailable => {
+            Refusal::vault_unavailable("gateway_vault_unavailable")
+        }
+        _ => Refusal::credential(decode_refusal),
     }
 }
 

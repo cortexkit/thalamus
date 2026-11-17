@@ -1553,7 +1553,7 @@ fn claude_code_gateway_ends(
     }
     Ok((
         gateway::Upstream::anthropic(),
-        gateway::Vault::claustrum(connection_file_path.to_path_buf(), MODULE_ID),
+        gateway::Vault::claustrum(connection_file_path.to_path_buf()),
     ))
 }
 
