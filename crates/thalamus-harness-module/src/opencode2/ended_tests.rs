@@ -149,6 +149,7 @@ async fn an_ending_whose_holder_isnt_proven_gone_ends_nothing() {
             plugin: root.join("plugin"),
             providers: json!({}),
             hosts: Default::default(),
+            loader: None,
         },
         &root,
     ));

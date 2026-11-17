@@ -2426,6 +2426,7 @@ mod tests {
                 plugin: root.join("plugin"),
                 providers: json!({}),
                 hosts: Default::default(),
+                loader: None,
             },
             &root,
         ));
