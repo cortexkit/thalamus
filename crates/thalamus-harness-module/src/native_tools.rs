@@ -298,7 +298,7 @@ impl SubcProvider {
         Arc::new(Self { connection_file })
     }
 }
-mod subc_route;
+pub(crate) mod subc_route;
 /// The reason a provider's reply holds the call, when the reply is a held reply
 /// this harness should wait on. Only a tool that answers in `tool-result/v1` can
 /// hold a call; a `held` member in any other tool's reply is that tool's own
@@ -1472,8 +1472,10 @@ pub(crate) fn stored_late_result(
                 .ok()
         })
         .filter(|entry| {
-            entry.custodian == format!("reserved:{carrier}")
-                && entry.owner == owner
+            crate::module_identity::same_principal_text(
+                &entry.custodian,
+                &format!("reserved:{carrier}"),
+            ) && crate::module_identity::same_principal_text(&entry.owner, &owner)
                 && entry.scope_ref == scope.scope_ref
                 && entry.scope_epoch == scope.epoch
                 && entry.invocation_id.is_none()

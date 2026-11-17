@@ -32,6 +32,8 @@ mod pi_fixtures;
 mod plan_notes_tests;
 #[path = "tests_plan_view.rs"]
 mod plan_view_tests;
+#[path = "tests_prefrontal_aliases.rs"]
+mod prefrontal_aliases;
 #[path = "tests_projections.rs"]
 mod projections;
 #[path = "tests_promote.rs"]

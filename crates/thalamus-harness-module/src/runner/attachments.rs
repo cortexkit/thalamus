@@ -53,7 +53,9 @@ impl Runner {
             return Err(Refusal::expired(at));
         }
         let sender = delivery::sender(binding)?;
-        if !session.owner.admits(binding) && !session.senders.iter().any(|s| s.module == sender) {
+        if !session.owner.admits(binding)
+            && delivery::sender_grant(&session.senders, &sender).is_none()
+        {
             return Err(Refusal::not_owner(Some(&session.owner)));
         }
         Ok(session)

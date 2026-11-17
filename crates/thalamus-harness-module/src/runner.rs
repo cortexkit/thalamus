@@ -1397,9 +1397,13 @@ pub struct Owner {
 impl Owner {
     fn admits(&self, binding: &Binding) -> bool {
         !binding.carried_by_flow_or_run()
-            && binding
-                .attested()
-                .is_some_and(|p| *p == self.principal || Some(p) == self.scope_owner.as_ref())
+            && binding.attested().is_some_and(|p| {
+                crate::module_identity::same_principal(p, &self.principal)
+                    || self
+                        .scope_owner
+                        .as_ref()
+                        .is_some_and(|owner| crate::module_identity::same_principal(p, owner))
+            })
     }
 }
 
@@ -2007,7 +2011,7 @@ impl SessionRecord {
     /// A sender from another scope, or an older epoch, cannot change that status.
     fn observe_head_scope(&mut self, stamp: Option<&subc_protocol::scope::ScopeStamp>) {
         if let (Some(scope), Some(stamp)) = (self.launch.scope.as_ref(), stamp) {
-            if scope.owner == stamp.owner
+            if crate::module_identity::same_principal(&scope.owner, &stamp.owner)
                 && scope.scope_ref == stamp.scope_ref
                 && stamp.scope_epoch >= scope.epoch
             {

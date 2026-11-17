@@ -161,12 +161,7 @@ pub(super) fn visible_to(notice: &Notice, viewer: Viewer<'_>) -> bool {
     let Some(caller) = viewer.stamp else {
         return false;
     };
-    if caller.owner
-        != (Principal::Reserved {
-            module_id: "prefrontal-core".into(),
-        })
-        || !caller.owner_authorized
-    {
+    if !crate::module_identity::is_prefrontal(&caller.owner) || !caller.owner_authorized {
         return false;
     }
     let same_agent = notice.agent.as_ref().is_some_and(|agent| {
@@ -183,7 +178,7 @@ pub(super) fn visible_to(notice: &Notice, viewer: Viewer<'_>) -> bool {
 }
 
 pub(super) fn scope_matches(scope: &SessionScope, stamp: &ScopeStamp) -> bool {
-    scope.owner == stamp.owner
+    crate::module_identity::same_principal(&scope.owner, &stamp.owner)
         && scope.scope_ref == stamp.scope_ref
         && scope.epoch == stamp.scope_epoch
 }
@@ -194,10 +189,7 @@ pub(crate) fn session_agent(
     let (scope, stamp) = (scope?, stamp?);
     (scope_matches(scope, stamp)
         && stamp.owner_authorized
-        && stamp.owner
-            == (Principal::Reserved {
-                module_id: "prefrontal-core".into(),
-            }))
+        && crate::module_identity::is_prefrontal(&stamp.owner))
     .then(|| stamp.attributes.agent_id.clone())
     .flatten()
     .filter(|agent| !agent.is_empty())

@@ -954,3 +954,57 @@ async fn a_held_call_takes_the_late_result_in_its_own_modules_custody() {
         assert_eq!(result["content"][0]["text"], carrier);
     }
 }
+
+#[test]
+fn prefrontal_stored_late_result_accepts_alias_scope_without_rewriting() {
+    for (stored, caller) in [
+        ("prefrontal-core", "prefrontal"),
+        ("prefrontal", "prefrontal-core"),
+    ] {
+        let (_root, ledger) = tests::freeze_ledger();
+        let entry = LateEntry::new(
+            "result",
+            format!("reserved:{stored}"),
+            "agent-scope",
+            9,
+            format!("reserved:{}", crate::MODULE_ID),
+            "held-call",
+            "event",
+            100,
+        )
+        .with_result(json!({"content": [{"type": "text", "text": "done"}]}));
+        let original = serde_json::to_string(&entry).unwrap();
+        ledger
+            .lock()
+            .unwrap()
+            .store_late_page(
+                "aft",
+                &[("event".into(), "held-call".into(), original.clone())],
+                "cursor",
+                100,
+            )
+            .unwrap();
+        let mut scope = tests::scope();
+        scope.owner = subc_protocol::Principal::Reserved {
+            module_id: caller.into(),
+        };
+        assert!(
+            stored_late_result(&ledger, "aft", "held-call", &scope, crate::MODULE_ID).is_some()
+        );
+        assert!(stored_late_result(&ledger, "aft", "held-call", &scope, "other").is_none());
+        scope.owner = subc_protocol::Principal::Reserved {
+            module_id: "other".into(),
+        };
+        assert!(
+            stored_late_result(&ledger, "aft", "held-call", &scope, crate::MODULE_ID).is_none()
+        );
+        assert_eq!(
+            ledger
+                .lock()
+                .unwrap()
+                .late_entries("aft", "held-call")
+                .unwrap(),
+            vec![original]
+        );
+    }
+}

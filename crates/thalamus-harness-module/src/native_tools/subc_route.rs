@@ -49,7 +49,7 @@ pub(super) async fn execution_modes(
     Ok(declared_execution_modes(&catalog(connection).await?))
 }
 
-async fn catalog(connection: &Path) -> Result<Value, Outcome> {
+pub(crate) async fn catalog(connection: &Path) -> Result<Value, Outcome> {
     timeout(Duration::from_millis(DISCOVERY_MS), async {
         let config = connection_file::read(connection).map_err(|_| Outcome::unavailable())?;
         let endpoint = config.endpoints.first().ok_or_else(Outcome::unavailable)?;
@@ -464,10 +464,7 @@ fn start_buffered(
                     }
                     Some(incoming) if incoming.header.channel == 0 && incoming.header.ty == FrameType::Push => {
                         if let Ok(body) = serde_json::from_slice::<Value>(&incoming.body) {
-                            let affected = body["channels"].as_array().map_or_else(
-                                || body["module_id"] == owner,
-                                |channels| channels.iter().any(|c| c.as_u64() == Some(u64::from(channel))),
-                            );
+                            let affected = closing_affects(&body, &owner, channel);
                             if affected && matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) {
                                 // Stop new calls at closing, but keep held replies alive
                                 // until the owner drains them or the daemon closes the route.
@@ -573,5 +570,46 @@ mod open_failure_tests {
         let failure = open_failure("aft", Outcome::SessionScopeMissing);
         assert_eq!(failure.outcome, Outcome::SessionScopeMissing);
         assert!(failure.refusal.is_none());
+    }
+}
+
+fn closing_affects(body: &Value, owner: &str, channel: u16) -> bool {
+    body["channels"].as_array().map_or_else(
+        || {
+            body["module_id"]
+                .as_str()
+                .is_some_and(|module| crate::module_identity::same_module(module, owner))
+        },
+        |channels| {
+            channels
+                .iter()
+                .any(|c| c.as_u64() == Some(u64::from(channel)))
+        },
+    )
+}
+
+#[cfg(test)]
+mod prefrontal_alias_tests {
+    use super::*;
+
+    #[test]
+    fn prefrontal_route_closing_accepts_alias_but_preserves_channel_selection() {
+        for (route, notice) in [
+            ("prefrontal", "prefrontal-core"),
+            ("prefrontal-core", "prefrontal"),
+        ] {
+            assert!(closing_affects(&json!({"module_id": notice}), route, 7));
+            assert!(!closing_affects(&json!({"module_id": "other"}), route, 7));
+            assert!(!closing_affects(
+                &json!({"module_id": notice, "channels": [8]}),
+                route,
+                7
+            ));
+            assert!(closing_affects(
+                &json!({"module_id": "other", "channels": [7]}),
+                route,
+                7
+            ));
+        }
     }
 }

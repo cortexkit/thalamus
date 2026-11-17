@@ -168,10 +168,11 @@ fn unkeyed(binding: &Binding, session: Option<&SessionRecord>) -> Refusal {
         None => {
             binding.attested().is_some()
                 && !binding.carried_by_flow_or_run()
-                && binding
-                    .stamp
-                    .as_ref()
-                    .is_none_or(|stamp| binding.principal.as_ref() == Some(&stamp.owner))
+                && binding.stamp.as_ref().is_none_or(|stamp| {
+                    binding.principal.as_ref().is_some_and(|principal| {
+                        crate::module_identity::same_principal(principal, &stamp.owner)
+                    })
+                })
         }
     };
     if owner {
@@ -225,6 +226,13 @@ pub(super) fn message_marks(
         .stamp
         .as_ref()
         .and_then(|stamp| module(&stamp.owner));
+    let scope_owner = scope_owner.map(|owner| {
+        if crate::module_identity::same_module(owner, sender) {
+            sender
+        } else {
+            owner
+        }
+    });
     let mut marks = request
         .message_marks_with_notice_speaks_for(
             groups.contains(&groups::MESSAGE_MARKS),
@@ -583,13 +591,18 @@ impl Runner {
     ) -> Result<Option<SendRecord>, Refusal> {
         let session_ref = binding.session_ref()?;
         let caller = delivery::sender(binding)?;
+        // Send ids keep the attested spelling: a retry across the prefrontal rename
+        // is a new send. Prefrontal drains its wake outbox before the rename cutover.
         let send_id = json!([caller, wire_send_id]).to_string();
         // A sender the plan names as succeeding another checks that predecessor's record
         // for the same key first, one hop only (llm-runner `sender_succession`). A found
         // record decides: the caller compares payloads with it as with its own.
         let predecessor = session.and_then(|session| {
-            cortexkit_role_llm_runner::sender_succession::predecessor(&session.senders, &caller)
-                .map(|module| json!([module, wire_send_id]).to_string())
+            cortexkit_role_llm_runner::sender_succession::predecessor(
+                &session.senders,
+                delivery::sender_for_plan(&session.senders, &caller),
+            )
+            .map(|module| json!([module, wire_send_id]).to_string())
         });
         Ok(self.store.snapshot(&session_ref, |tx| {
             if let Some(predecessor) = &predecessor {
@@ -3118,7 +3131,7 @@ impl Runner {
             // Besides the owner, only a sender the current plan names with `interrupt` may
             // cancel, and only now: no other cancellation point is admitted from it.
             let interrupter = matches!(binding.attested(), Some(Principal::Reserved { module_id })
-                if session.senders.iter().any(|sender| &sender.module == module_id && sender.interrupt));
+                if delivery::sender_grant(&session.senders, module_id).is_some_and(|sender| sender.interrupt));
             if !interrupter || request.at() != cortexkit_role_llm_runner::run::cancel_at::NOW {
                 return Err(Refusal::not_owner(Some(&session.owner)));
             }
@@ -3194,7 +3207,7 @@ fn newer_scope(
     stamp: Option<&subc_protocol::scope::ScopeStamp>,
 ) -> Option<crate::management::SessionScope> {
     let (recorded, stamp) = (recorded?, stamp?);
-    (recorded.owner == stamp.owner
+    (crate::module_identity::same_principal(&recorded.owner, &stamp.owner)
         && recorded.scope_ref == stamp.scope_ref
         && stamp.scope_epoch > recorded.epoch)
         .then(|| crate::management::SessionScope {
@@ -3702,4 +3715,74 @@ pub(super) fn reply_for(
         reply = reply.with_baseline(session.baseline.clone());
     }
     serde_json::to_value(reply).expect("send reply is JSON")
+}
+
+#[cfg(test)]
+mod prefrontal_alias_tests {
+    use super::*;
+
+    #[test]
+    fn prefrontal_message_marks_keep_and_relay_accept_alias_scope_owners() {
+        for (caller, owner) in [
+            ("prefrontal", "prefrontal-core"),
+            ("prefrontal-core", "prefrontal"),
+        ] {
+            let mut binding = super::super::stand_in::binding_as(caller);
+            binding.stamp.as_mut().unwrap().owner = Principal::Reserved {
+                module_id: owner.into(),
+            };
+            for params in [
+                json!({"notice": true, "keep": true}),
+                json!({"speaks_for": {"agent_id": "agent-a"}}),
+            ] {
+                message_marks(
+                    &binding,
+                    super::super::GROUPS_OPENCODE2,
+                    params.as_object().unwrap(),
+                )
+                .unwrap();
+                let mut other = binding.clone();
+                other.principal = Some(Principal::Reserved {
+                    module_id: "other".into(),
+                });
+                assert!(message_marks(
+                    &other,
+                    super::super::GROUPS_OPENCODE2,
+                    params.as_object().unwrap()
+                )
+                .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn prefrontal_newer_scope_accepts_alias_owner_but_not_another_scope() {
+        for (recorded, caller) in [
+            ("prefrontal-core", "prefrontal"),
+            ("prefrontal", "prefrontal-core"),
+        ] {
+            let mut binding = super::super::stand_in::binding_as(caller);
+            let stamp = binding.stamp.as_mut().unwrap();
+            stamp.owner = Principal::Reserved {
+                module_id: caller.into(),
+            };
+            stamp.scope_epoch = 2;
+            let scope = crate::management::SessionScope {
+                owner: Principal::Reserved {
+                    module_id: recorded.into(),
+                },
+                scope_ref: stamp.scope_ref.clone(),
+                epoch: 1,
+                project_id: None,
+            };
+            assert_eq!(newer_scope(Some(&scope), Some(stamp)).unwrap().epoch, 2);
+            stamp.scope_epoch = 1;
+            assert!(newer_scope(Some(&scope), Some(stamp)).is_none());
+            stamp.scope_epoch = 2;
+            stamp.owner = Principal::Reserved {
+                module_id: "other".into(),
+            };
+            assert!(newer_scope(Some(&scope), Some(stamp)).is_none());
+        }
+    }
 }

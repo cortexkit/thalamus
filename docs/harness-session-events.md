@@ -379,7 +379,9 @@ header. The retained original body is never re-serialized on retrieval.
 
 Visibility is **per agent, not per scope ref**. All identity comes from the daemon's route
 stamp and principal, never request arguments. Direct, unverified and unstamped callers are
-refused. The stamp must be owned by `reserved:prefrontal-core` with `owner_authorized: true`.
+refused. The stamp must be owned by `reserved:prefrontal-core` or `reserved:prefrontal`
+with `owner_authorized: true`. Both names are accepted during the module rename;
+stored identities keep their original spelling.
 A non-flow caller may read when its agent equals the stored session agent or its selector
 exactly matches the stored session scope. A flow additionally requires a nonempty `flow_id`
 and a present matching agent; its own scope ref may differ from the session's. Global-audience

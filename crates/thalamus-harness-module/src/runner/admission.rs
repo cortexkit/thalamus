@@ -115,7 +115,13 @@ impl Runner {
                 let admitted = cortexkit_role_llm_runner::app_readers::admit(
                     plan.as_object().expect("plan is an object"),
                     None,
-                    module,
+                    crate::module_identity::matching_module(
+                        module,
+                        readers
+                            .iter()
+                            .map(String::as_str)
+                            .chain(session.provider.as_deref()),
+                    ),
                     "",
                     method,
                     cortexkit_role_llm_runner::app_readers::ReadAdmission::new(false),
@@ -126,7 +132,11 @@ impl Runner {
                         "session read refused: caller is not among the plan's readers");
                     return Err(Refusal::not_owner(None));
                 }
-                if session.provider.as_deref() != Some(module.as_str()) {
+                if !session
+                    .provider
+                    .as_deref()
+                    .is_some_and(|provider| crate::module_identity::same_module(provider, module))
+                {
                     return window();
                 }
             }
@@ -143,7 +153,7 @@ impl Runner {
             .as_ref()
             .zip(binding.stamp.as_ref())
             .is_some_and(|(scope, stamp)| {
-                scope.owner == stamp.owner
+                crate::module_identity::same_principal(&scope.owner, &stamp.owner)
                     && scope.scope_ref == stamp.scope_ref
                     && scope.epoch == stamp.scope_epoch
             })
@@ -175,10 +185,8 @@ impl Runner {
         // The same sender may stop everything the session runs (`stop_all`), which ends
         // the turn the same way first and checks the grant again itself.
         if matches!(method, ops::RUN_CANCEL | ops::SESSION_STOP_ALL)
-            && session
-                .senders
-                .iter()
-                .any(|sender| &sender.module == module && sender.interrupt)
+            && delivery::sender_grant(&session.senders, module)
+                .is_some_and(|sender| sender.interrupt)
         {
             return window();
         }
@@ -199,10 +207,7 @@ impl Runner {
                 | ops::SESSION_UPLOAD_APPEND
                 | ops::SESSION_UPLOAD_STATUS
                 | ops::SESSION_UPLOAD_COMMIT
-        ) && session
-            .senders
-            .iter()
-            .any(|sender| &sender.module == module)
+        ) && delivery::sender_grant(&session.senders, module).is_some()
         {
             return window();
         }
@@ -212,11 +217,13 @@ impl Runner {
             .and_then(|v| v.get(RUNNER_ROLE))
             .is_some_and(|v| v == RUNNER_ROLE_VERSION);
         let provider = session.provider.as_deref();
-        if !PROVIDER_OPS.contains(&method) || !declared || provider != Some(module.as_str()) {
+        let is_provider =
+            provider.is_some_and(|provider| crate::module_identity::same_module(provider, module));
+        if !PROVIDER_OPS.contains(&method) || !declared || !is_provider {
             // The log names the caller and the op, so a refused provider or sender can be
             // diagnosed; the refusal itself still names nobody.
             tracing::info!(target: "runner", method, caller = %module, runner_role_declared = declared,
-                is_provider = provider == Some(module.as_str()), "session operation refused: caller is not the owner");
+                is_provider, "session operation refused: caller is not the owner");
             // A refused read names nobody: the owner's principal would tell a stranger
             // who runs the session. A refusal of any other operation this runner serves
             // keeps the owner in its detail; a method this runner doesn't serve names
@@ -246,6 +253,10 @@ impl Runner {
             .snapshot(&reference, |tx| tx.admission())
             .ok()
             .flatten()
-            .is_some_and(|session| session.provider.as_deref() == Some(module_id.as_str()))
+            .is_some_and(|session| {
+                session.provider.as_deref().is_some_and(|provider| {
+                    crate::module_identity::same_module(provider, module_id)
+                })
+            })
     }
 }

@@ -121,6 +121,18 @@ pub(super) fn sender(binding: &Binding) -> Result<String, Refusal> {
     }
 }
 
+pub(super) fn sender_for_plan<'a>(senders: &'a [PlanSender], caller: &'a str) -> &'a str {
+    crate::module_identity::matching_module(
+        caller,
+        senders.iter().map(|sender| sender.module.as_str()),
+    )
+}
+
+pub(super) fn sender_grant<'a>(senders: &'a [PlanSender], caller: &str) -> Option<&'a PlanSender> {
+    let module = sender_for_plan(senders, caller);
+    senders.iter().find(|sender| sender.module == module)
+}
+
 /// The send in `object`. `media_only_send` is whether the session's runner declares
 /// `media_only_send`, which lets a send carry uploads and no prompt.
 pub(super) fn request(
@@ -224,9 +236,14 @@ pub(super) fn prepare(
     if let Some(session) = session.filter(|s| !s.owner.admits(binding)) {
         // Interrupt is a string with its own grant, not an empty delivery list.
         let admission = match &list {
-            Some(list) => order::admit(&caller, Some(""), &plan_senders, &list.modes),
+            Some(list) => order::admit(
+                sender_for_plan(&plan_senders, &caller),
+                Some(""),
+                &plan_senders,
+                &list.modes,
+            ),
             None => order::admit_delivery(
-                &caller,
+                sender_for_plan(&plan_senders, &caller),
                 Some(""),
                 &plan_senders,
                 request.delivery.unwrap_or(Delivery::Queue),
@@ -240,9 +257,7 @@ pub(super) fn prepare(
     }
     let text = match list.as_ref().and_then(|o| o.template.as_ref()) {
         Some(use_) => {
-            let templates = plan_senders
-                .iter()
-                .find(|s| s.module == caller)
+            let templates = sender_grant(&plan_senders, &caller)
                 .map(|s| s.templates.as_slice())
                 .unwrap_or_default();
             // A part_tag slot renders the number the session's next request shows for
@@ -309,12 +324,29 @@ fn notice_yield(
     senders: &[PlanSender],
     scope_owner: Option<&Principal>,
 ) -> Result<bool, Refusal> {
-    request
+    // Normalize only disposable check inputs: persisted senders and send ids keep the
+    // attested spelling. Select the caller's exact grant before aliases are collapsed.
+    let caller = sender(binding)?;
+    let grant = sender_for_plan(senders, &caller);
+    let mut checked_senders = senders.to_vec();
+    checked_senders.retain(|sender| {
+        !crate::module_identity::same_module(&sender.module, &caller) || sender.module == grant
+    });
+    for sender in &mut checked_senders {
+        sender.module = crate::module_identity::canonical_for_check(&sender.module).into();
+    }
+    let mut checked_request = request.clone();
+    if let Some(plan) = checked_request.plan.as_mut() {
+        crate::module_identity::sender_plan_for_check(plan);
+    }
+    checked_request
         .check_notice_yield(
             super::groups_for_harness(binding.harness()),
-            scope_owner.and_then(module_of),
-            &sender(binding)?,
-            senders,
+            scope_owner
+                .and_then(module_of)
+                .map(crate::module_identity::canonical_for_check),
+            crate::module_identity::canonical_for_check(&caller),
+            &checked_senders,
         )
         .map_err(Refusal::invalid)
 }
@@ -376,10 +408,14 @@ pub(super) fn check_yields_owner(
     groups: &[&str],
     scope_owner: Option<&Principal>,
 ) -> Result<(), Refusal> {
+    let mut checked_plan = plan.clone();
+    crate::module_identity::sender_plan_for_check(&mut checked_plan);
     cortexkit_role_llm_runner::call_yield::check_plan_for_owner(
-        plan,
+        &checked_plan,
         groups,
-        scope_owner.and_then(module_of),
+        scope_owner
+            .and_then(module_of)
+            .map(crate::module_identity::canonical_for_check),
     )
     .map_err(Refusal::invalid)
 }
@@ -521,7 +557,7 @@ pub(super) fn person_steer(
     };
     cortexkit_role_llm_runner::call_yield::is_person_steer(
         senders,
-        &sender,
+        sender_for_plan(senders, &sender),
         object.get("delivery").unwrap_or(&Value::Null),
         object.get("notice") == Some(&Value::Bool(true)),
         object
@@ -559,6 +595,49 @@ mod legacy_queue_tests {
             assert_eq!(text, "same words");
             assert_eq!(legacy, "queue");
             assert_eq!(ordered.unwrap().modes, [Mode::IdleStart]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod prefrontal_alias_tests {
+    use super::*;
+
+    #[test]
+    fn prefrontal_notice_yield_uses_exact_grant_then_alias_without_rewriting() {
+        for (caller, alias) in [
+            ("prefrontal", "prefrontal-core"),
+            ("prefrontal-core", "prefrontal"),
+        ] {
+            let binding = super::super::stand_in::binding_as(caller);
+            let owner = Principal::Reserved {
+                module_id: alias.into(),
+            };
+            let request: SendRequest = serde_json::from_value(json!({
+                "send_id": "urgent", "prompt": "hi", "delivery": ["steer"], "yield": true
+            }))
+            .unwrap();
+            let grant = PlanSender::new(alias).with_yields();
+            assert!(notice_yield(
+                &binding,
+                &request,
+                std::slice::from_ref(&grant),
+                Some(&owner)
+            )
+            .unwrap());
+            assert_eq!(grant.module, alias);
+            let both = [grant, PlanSender::new(caller)];
+            assert!(notice_yield(&binding, &request, &both, Some(&owner)).is_err());
+            assert!(
+                notice_yield(&binding, &request, &[PlanSender::new(caller)], Some(&owner)).is_err()
+            );
+            assert!(notice_yield(
+                &super::super::stand_in::binding_as("other"),
+                &request,
+                &[PlanSender::new(alias).with_yields()],
+                Some(&owner)
+            )
+            .is_err());
         }
     }
 }

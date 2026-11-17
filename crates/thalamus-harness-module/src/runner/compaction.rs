@@ -2379,7 +2379,7 @@ impl Runner {
             .ok_or_else(|| not_permitted("session_not_held"))?;
         match &session.compaction {
             None => return Err(not_permitted("no_compaction_item")),
-            Some(item) if item.provider != caller => {
+            Some(item) if !crate::module_identity::same_module(&item.provider, &caller) => {
                 return Err(not_permitted("provider_mismatch"))
             }
             Some(_) => {}
@@ -2673,7 +2673,11 @@ fn notice_origins(
     let mut notices = HashMap::new();
     for (mid, sender, template, keep, notice) in delivered {
         let Some(sender) = sender else { continue };
-        if template.is_none() && owner == Some(sender.as_str()) && !keep && !notice {
+        if template.is_none()
+            && owner.is_some_and(|owner| crate::module_identity::same_module(owner, &sender))
+            && !keep
+            && !notice
+        {
             continue;
         }
         let mut origin = cortexkit_role_compaction::read::NoticeOrigin::new(sender).with_keep(keep);
@@ -3087,4 +3091,36 @@ fn tagged(entry: &Entry) -> Option<(u64, u64)> {
     Some(tags.fold((first, first), |(low, high), tag| {
         (low.min(tag), high.max(tag))
     }))
+}
+
+#[cfg(test)]
+mod prefrontal_alias_tests {
+    use super::*;
+
+    #[test]
+    fn prefrontal_plain_owner_prompts_are_not_notices_after_the_rename() {
+        for (owner, sender) in [
+            ("prefrontal-core", "prefrontal"),
+            ("prefrontal", "prefrontal-core"),
+        ] {
+            assert!(notice_origins(
+                Some(owner),
+                vec![("plain".into(), Some(sender.into()), None, false, false)]
+            )
+            .is_empty());
+            let notices = notice_origins(
+                Some(owner),
+                vec![("marked".into(), Some(sender.into()), None, false, true)],
+            );
+            assert_eq!(
+                notices.get("marked"),
+                Some(&cortexkit_role_compaction::read::NoticeOrigin::new(sender))
+            );
+            assert!(!notice_origins(
+                Some("other"),
+                vec![("plain".into(), Some(sender.into()), None, false, false)]
+            )
+            .is_empty());
+        }
+    }
 }

@@ -63,8 +63,11 @@ impl Runner {
             Some(Principal::Reserved { module_id }) => module_id.as_str(),
             _ => "",
         };
-        if !contract::caller_is_admitted(session.owner.admits(binding), attested, &session.senders)
-        {
+        if !contract::caller_is_admitted(
+            session.owner.admits(binding),
+            super::delivery::sender_for_plan(&session.senders, attested),
+            &session.senders,
+        ) {
             return Err(Refusal::not_owner(Some(&session.owner)));
         }
         if let Some(first) = self

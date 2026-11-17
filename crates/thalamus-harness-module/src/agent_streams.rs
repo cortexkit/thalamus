@@ -107,15 +107,12 @@ pub fn container_ref(session_ref: &str) -> String {
     door::hex(&hasher.finalize()[..16])
 }
 
-/// The module id that marks a session's owner as an agent: core's heads.
-const AGENT_OWNER: &str = "prefrontal-core";
-
 /// Whether a runner session is an agent's head, the sessions this module streams: owned
 /// by core under a scope core stamped with an agent (`launch.agent`). Forks for side
 /// questions have no session record of their own, and Magic Context's summarizer
 /// children and other helpers belong to their own module, so none is streamed.
 pub(crate) fn is_agent_head(record: &crate::runner::SessionRecord) -> bool {
-    matches!(&record.owner.principal, subc_protocol::Principal::Reserved { module_id } if module_id == AGENT_OWNER)
+    crate::module_identity::is_prefrontal(&record.owner.principal)
         && record
             .launch
             .agent

@@ -380,7 +380,10 @@ impl Runner {
             .into_iter()
             .flatten()
             .filter_map(module)
-            .find(|owner| !attested.is_empty() && *owner == attested)
+            .find(|owner| {
+                !attested.is_empty() && crate::module_identity::same_module(owner, attested)
+            })
+            .map(|_| attested)
         });
         request
             .check_owner(owner, attested, kind)

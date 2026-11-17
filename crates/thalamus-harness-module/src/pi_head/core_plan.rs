@@ -19,7 +19,6 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use subc_client_rs::{CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
 use subc_protocol::{scope::ScopeSelector, BindIdentity, RouteTarget};
 
-const CORE: &str = "prefrontal-core";
 const ATTACH: &str = "runner_head.attach";
 /// Core waits for the daemon to hold the head's scope before it answers, so the call
 /// gets most of the attach's admission deadline.
@@ -70,6 +69,10 @@ impl HeadPlanSource for CorePlanSource {
             return Err(unavailable("this module has no attested identity"));
         }
         let consumer = self.consumer().await?;
+        let catalog = crate::native_tools::subc_route::catalog(&self.connection_file)
+            .await
+            .map_err(|_| unavailable("the daemon catalog is unreachable"))?;
+        let core = core_target(&catalog)?;
         let params = json!({
             "harness": "pi",
             "session": request.session_id,
@@ -79,7 +82,7 @@ impl HeadPlanSource for CorePlanSource {
         let reply = consumer
             .call(
                 RouteTarget::ManagementSurface {
-                    module_id: CORE.into(),
+                    module_id: core.into(),
                 },
                 BindIdentity::new("pi", &request.session_id),
                 serde_json::to_vec(&json!({"method": ATTACH, "params": params}))
@@ -97,6 +100,20 @@ impl HeadPlanSource for CorePlanSource {
         };
         decode(&reply)
     }
+}
+
+fn core_target(catalog: &Value) -> Result<&str, Refusal> {
+    let modules = catalog["modules"]
+        .as_array()
+        .ok_or_else(|| unavailable("the daemon catalog has no modules"))?;
+    crate::module_identity::PREFRONTAL_IDS
+        .into_iter()
+        .find(|id| {
+            modules
+                .iter()
+                .any(|module| module["module_id"].as_str() == Some(id))
+        })
+        .ok_or_else(|| unavailable("prefrontal is not in the daemon catalog"))
 }
 
 #[derive(Deserialize)]
@@ -163,6 +180,27 @@ fn unavailable(message: &str) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefrontal_attach_target_follows_the_daemon_catalog() {
+        assert_eq!(
+            core_target(&json!({"modules": [{"module_id": "prefrontal"}]})).unwrap(),
+            "prefrontal"
+        );
+        assert_eq!(
+            core_target(&json!({"modules": [{"module_id": "prefrontal-core"}]})).unwrap(),
+            "prefrontal-core"
+        );
+        assert_eq!(
+            core_target(
+                &json!({"modules": [{"module_id": "prefrontal-core"}, {"module_id": "prefrontal"}]})
+            )
+            .unwrap(),
+            "prefrontal"
+        );
+        assert!(core_target(&json!({"modules": [{"module_id": "other"}]})).is_err());
+        assert!(core_target(&json!({})).is_err());
+    }
 
     #[test]
     fn decodes_core_reply_into_plan_and_scope() {

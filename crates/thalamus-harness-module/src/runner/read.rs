@@ -771,10 +771,7 @@ fn head_sender(
         return Some(HeadSender::for_owner(modes(true)));
     }
     let caller = super::delivery::sender(binding).ok()?;
-    session
-        .senders
-        .iter()
-        .find(|sender| sender.module == caller)
+    super::delivery::sender_grant(&session.senders, &caller)
         .map(|sender| HeadSender::new(modes(sender.idle_start), sender.interrupt))
 }
 

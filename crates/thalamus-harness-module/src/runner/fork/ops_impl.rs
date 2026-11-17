@@ -22,7 +22,10 @@ impl Runner {
             .store
             .read(&session_ref, |tx| tx.fork_callers())?
             .unwrap_or_default();
-        if !callers.contains(&principal) {
+        if !callers
+            .iter()
+            .any(|caller| crate::module_identity::same_module(caller, &principal))
+        {
             tracing::info!(target: "runner", session = %session_ref, caller = %principal,
                 "fork prepare refused: the caller isn't among the plan's fork callers");
             return Err(not_admitted());
@@ -138,7 +141,9 @@ impl Runner {
         self.store
             .read(&session_ref, |tx| tx.fork::<ForkRecord>(fork_id))?
             .filter(|fork| {
-                fork.session_ref == session_ref && fork.principal == principal && !fork.revoked
+                fork.session_ref == session_ref
+                    && crate::module_identity::same_module(&fork.principal, &principal)
+                    && !fork.revoked
             })
             .ok_or_else(unknown_fork)
     }
@@ -835,7 +840,11 @@ impl Runner {
         let written = self.store.write(&session_ref, |tx| {
             tx.put_fork_callers(&callers)?;
             for mut fork in tx.session_forks::<ForkRecord>()? {
-                if !fork.revoked && !callers.contains(&fork.principal) {
+                if !fork.revoked
+                    && !callers
+                        .iter()
+                        .any(|caller| crate::module_identity::same_module(caller, &fork.principal))
+                {
                     fork.revoked = true;
                     tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
                 }
@@ -864,6 +873,57 @@ impl Runner {
         {
             tracing::warn!(target: "payer", child = %fork.child, %error,
                 "a fork's stored answer could not be matched to its payer reports");
+        }
+    }
+}
+
+#[cfg(test)]
+mod prefrontal_alias_tests {
+    use super::*;
+
+    #[test]
+    fn prefrontal_fork_owner_and_refresh_follow_aliases_without_rewriting() {
+        for (stored, caller) in [
+            ("prefrontal-core", "prefrontal"),
+            ("prefrontal", "prefrontal-core"),
+        ] {
+            let f = crate::runner::stand_in::fixture();
+            let binding = crate::runner::stand_in::binding_as(caller);
+            let reference = binding.session_ref().unwrap();
+            let record: ForkRecord = serde_json::from_value(json!({
+                "fork_id": "fork_alias", "session_ref": reference, "principal": stored,
+                "head": "head", "child": "child", "prepared_at_ms": 1, "active_at_ms": 1
+            }))
+            .unwrap();
+            f.runner
+                .store
+                .write(&reference, |tx| {
+                    tx.put_fork(&record.fork_id, &record.child, &record)
+                })
+                .unwrap();
+            assert_eq!(
+                f.runner
+                    .fork_of_caller(&binding, "fork_alias")
+                    .unwrap()
+                    .principal,
+                stored
+            );
+            assert!(f
+                .runner
+                .fork_of_caller(&crate::runner::stand_in::binding_as("other"), "fork_alias")
+                .is_err());
+            f.runner
+                .fork_refreshed(&binding, &json!({"fork_callers": [caller]}));
+            assert_eq!(
+                f.runner
+                    .fork_of_caller(&binding, "fork_alias")
+                    .unwrap()
+                    .principal,
+                stored
+            );
+            f.runner
+                .fork_refreshed(&binding, &json!({"fork_callers": ["other"]}));
+            assert!(f.runner.fork_of_caller(&binding, "fork_alias").is_err());
         }
     }
 }

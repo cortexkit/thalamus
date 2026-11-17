@@ -863,3 +863,39 @@ async fn omp_binding_publishes_no_v1_event() {
     publisher.flush_one(&bus).await;
     assert_eq!(bus.records.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn prefrontal_event_visibility_and_agent_follow_both_owner_names() {
+    for recorded in ["prefrontal-core", "prefrontal"] {
+        for caller in ["prefrontal-core", "prefrontal"] {
+            let mut n = notice();
+            let mut scope = scope();
+            scope.owner = Principal::Reserved {
+                module_id: recorded.into(),
+            };
+            n.scope = Some(scope.clone());
+            n.agent = None;
+            let mut caller_stamp = stamp(None, None);
+            caller_stamp.owner = Principal::Reserved {
+                module_id: caller.into(),
+            };
+            caller_stamp.scope_ref = scope.scope_ref.clone();
+            caller_stamp.scope_epoch = scope.epoch;
+            assert!(visible(&n, Some(&caller_stamp)));
+            caller_stamp.attributes.agent_id = Some("agent-a".into());
+            assert_eq!(
+                store::session_agent(Some(&scope), Some(&caller_stamp)),
+                Some("agent-a".into())
+            );
+            caller_stamp.owner_authorized = false;
+            assert!(!visible(&n, Some(&caller_stamp)));
+            assert!(store::session_agent(Some(&scope), Some(&caller_stamp)).is_none());
+            assert_eq!(
+                n.scope.as_ref().unwrap().owner,
+                Principal::Reserved {
+                    module_id: recorded.into()
+                }
+            );
+        }
+    }
+}

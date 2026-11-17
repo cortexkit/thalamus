@@ -85,7 +85,13 @@ impl Runner {
         // plan grants a steer. Checked on every request, a repeated one included, so a
         // sender whose grant was taken away gets no stored answer.
         if !session.owner.admits(binding)
-            && order::admit_delivery(&caller, Some(""), &session.senders, Delivery::Steer).is_err()
+            && order::admit_delivery(
+                delivery::sender_for_plan(&session.senders, &caller),
+                Some(""),
+                &session.senders,
+                Delivery::Steer,
+            )
+            .is_err()
         {
             return Err(Refusal::not_owner(Some(&session.owner)));
         }
