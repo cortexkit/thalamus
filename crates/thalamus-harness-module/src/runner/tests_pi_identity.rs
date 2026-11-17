@@ -1,5 +1,48 @@
 use super::*;
 
+#[tokio::test]
+async fn an_unserved_op_names_the_harness_and_warns_once_per_session_and_op() {
+    let logs = crate::native_tools::test_log::Log::default();
+    let _capture = logs.enter();
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let runner = Runner::pi_heads(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+    )
+    .unwrap();
+    let mut binding = tests::owner();
+    binding.identity.harness = "pi".into();
+    for _ in 0..2 {
+        let refusal = runner
+            .dispatch(&binding, br#"{"method":"session.output_refs","params":{}}"#)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "invalid_params");
+        assert_eq!(refusal.message, "pi doesn't serve session.output_refs");
+        assert_eq!(refusal.detail, Some(json!({"field": "method"})));
+    }
+    let warning = logs.events("pi doesn't serve session.output_refs");
+    assert_eq!(warning.len(), 1, "{warning:?}");
+    assert_eq!(warning[0]["level"], "WARN");
+    assert_eq!(warning[0]["method"], "session.output_refs");
+    assert_eq!(warning[0]["session"], binding.session_ref().unwrap());
+    runner
+        .unserved_method(&binding, "session.output_ref_read")
+        .unwrap();
+    binding.identity.session = "another-session".into();
+    runner
+        .unserved_method(&binding, "session.output_refs")
+        .unwrap();
+    assert_eq!(logs.events("pi doesn't serve session.output_refs").len(), 2);
+    assert_eq!(
+        logs.events("pi doesn't serve session.output_ref_read")
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn pi_describe_lists_exactly_the_head_groups() {
     let value = describe_pi();
@@ -10,6 +53,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "plans",
         "adopt",
         "queue",
+        "attachments",
         "send_status",
         "run_status",
         "run_ops",

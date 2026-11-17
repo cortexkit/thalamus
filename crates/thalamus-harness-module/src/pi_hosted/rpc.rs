@@ -389,13 +389,17 @@ impl PiRpc {
         &self,
         delivery: &str,
         message: &str,
+        images: &[Value],
         steer: bool,
     ) -> Result<(), RpcError> {
-        let command = if steer {
+        let mut command = if steer {
             json!({"type": "steer", "message": message})
         } else {
             json!({"type": "prompt", "message": message, "streamingBehavior": "followUp"})
         };
+        if !images.is_empty() {
+            command["images"] = json!(images);
+        }
         self.call_with_subject(command, HANDOFF_DEADLINE, Some(delivery))
             .await
             .map(drop)

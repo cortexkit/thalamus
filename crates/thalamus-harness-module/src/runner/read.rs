@@ -1159,9 +1159,11 @@ impl Runner {
             // rows are projected from the rendered message, as they always were.)
             let keep_media = options.display_rows && session.harness == crate::opencode2::HARNESS;
             let rendered = match media {
-                MediaMode::Inline if !keep_media => {
-                    super::attachments::inline(&message, &session.harness)
-                }
+                MediaMode::Inline if !keep_media => self
+                    .host_for(session)
+                    .ok()
+                    .and_then(|host| host.inline_media(&message))
+                    .or_else(|| super::attachments::inline(&message, &session.harness)),
                 // Each media payload's reference comes from the entry's descriptor record,
                 // the one a descriptors read serves it from, so the two reads agree byte
                 // for byte and no payload is decoded or hashed here.

@@ -88,6 +88,31 @@ test("the joined request that goes out is the full render's bytes", async () => 
   }
 });
 
+test("user images stay byte-identical in full, joined and compacted requests", async () => {
+  const image = { type: "image", data: "YWJj", mimeType: "image/png" };
+  const photo = { type: "message", id: "photo", parentId: "b",
+    message: { role: "user", content: [{ type: "text", text: "Look." }, image] } } satisfies TestEntry;
+  const rows = [...first, photo];
+  const photoPlan = planOf("photo", 3, ...firstPlan.items, entry("photo", part("0", 3), { id: "1" }));
+  const full = session(true);
+  const short = session();
+  for (const request of [full, short]) await request(first, answerOf(firstPlan));
+  const rendered = await full(rows, answerOf(photoPlan));
+  const joined = await short(rows, answerOf(photoPlan));
+  assert.deepEqual(joined.joined, { short: true, tail: 1 });
+  assert.equal(JSON.stringify(joined.messages), JSON.stringify(rendered.messages));
+  const expected = { role: "user", content: [{ type: "text", text: "\u00a73\u00a7 Look." }, image] };
+  assert.deepEqual(joined.messages?.at(-1), expected);
+  // A new view keeps the photo but replaces its caption. It must not convert the
+  // image to text or attach a part-number prefix to the base64 payload.
+  const compacted = planOf("photo", 3, entry("photo",
+    part("0", 3, { replace: [{ field: "text", value: "Caption." }] }), { id: "1" }));
+  const viewed = await short(rows, answerOf(compacted, { view_version: 4 }));
+  assert.deepEqual(viewed.joined, { not: "view_changed" });
+  assert.deepEqual(viewed.messages, [{ role: "user", content: [{ type: "text", text: "\u00a73\u00a7 Caption." }, image] }]);
+  assert.deepEqual(photo.message?.content, [{ type: "text", text: "Look." }, image]);
+});
+
 test("a message delivered with a new tool result is among the appended messages", async () => {
   const ride = { sender: "core", text: "a notice", text_bytes: 8 };
   const withRide = planOf("f", 5, ...secondPlan.items, entry("e", part("call-1", 5, { rides: [ride] })));

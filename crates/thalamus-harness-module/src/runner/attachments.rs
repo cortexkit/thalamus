@@ -69,11 +69,14 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         let key = binding.session_ref()?;
         let mut _guard = Some(self.lock(&key).await);
-        self.upload_session(binding)?;
+        let session = self.upload_session(binding)?;
         if method == ops::SESSION_UPLOAD_BEGIN {
             let request: wire::UploadBeginRequest =
                 decode_strict(params, &["mime", "bytes", "sha256"])?;
             request.check().map_err(Refusal::invalid)?;
+            if !self.host_for(&session)?.accepts_upload(&request.mime) {
+                return Err(refused(errors::MEDIA_UNSUPPORTED));
+            }
             let id = uuid::Uuid::new_v4().to_string();
             self.store
                 .write(&key, |tx| tx.begin_upload(&id, &request))?;

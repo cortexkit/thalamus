@@ -5,6 +5,22 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::AsyncReadExt;
 
+#[tokio::test]
+async fn prompts_and_steers_carry_pi_image_content_without_changing_text() {
+    let pi = FakePi::start();
+    let images = [json!({"type":"image","data":"YWJj","mimeType":"image/png"})];
+    for steer in [false, true] {
+        pi.rpc.deliver("photo", "", &images, steer).await.unwrap();
+    }
+    let commands = pi.commands.lock().unwrap();
+    for (command, kind) in commands.iter().zip(["prompt", "steer"]) {
+        assert_eq!(command["type"], kind);
+        assert_eq!(command["message"], "");
+        assert_eq!(command["images"], json!(images));
+    }
+    assert_eq!(commands.len(), 2);
+}
+
 /// What the stand-in answers with.
 pub(crate) struct FakeState {
     pub streaming: bool,
@@ -247,7 +263,9 @@ async fn a_closed_rpc_before_building_a_prompt_proves_nothing_was_written() {
     let pi = FakePi::start();
     pi.rpc.close_calls_for_test();
     assert_eq!(
-        pi.rpc.deliver("delivery", "never reaches Pi", false).await,
+        pi.rpc
+            .deliver("delivery", "never reaches Pi", &[], false)
+            .await,
         Err(RpcError::NotWritten)
     );
     assert!(pi.commands.lock().unwrap().is_empty());
@@ -265,7 +283,7 @@ async fn a_zero_write_answer_needs_the_new_holders_marker_and_exact_operation_an
     let (pi_in, _pi_out) = tokio::io::split(pi);
     let pending = tokio::spawn({
         let rpc = rpc.clone();
-        async move { rpc.deliver("delivery", "prompt", false).await }
+        async move { rpc.deliver("delivery", "prompt", &[], false).await }
     });
     let mut line = String::new();
     tokio::io::BufReader::new(pi_in)

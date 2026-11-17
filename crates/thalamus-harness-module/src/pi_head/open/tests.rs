@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 mod adopted_handoffs;
 mod aft_notices;
 mod agent_streams;
+mod attachments;
 mod export;
 mod forks;
 mod intake;
@@ -1503,7 +1504,7 @@ async fn start_real_pi_on(
             "baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions",
             "apiKey": "probe-key",
             "models": [{"id": "probe", "name": "probe", "contextWindow": 32768, "maxTokens": 1024,
-                "input": ["text"], "reasoning": false},
+                "input": ["text", "image"], "reasoning": false},
                 // A second model, so a test can start a run on another route.
                 {"id": "probe-b", "name": "probe-b", "contextWindow": 32768, "maxTokens": 1024,
                 "input": ["text"], "reasoning": false},

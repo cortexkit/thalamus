@@ -508,6 +508,16 @@ pub trait Host: Send + Sync {
                 .map(|rows| rows.into_iter().map(std::sync::Arc::new).collect()),
         )
     }
+    /// Whether this host can hand an upload's MIME type to its model at all,
+    /// independently of the selected model's input modalities.
+    fn accepts_upload(&self, _mime: &str) -> bool {
+        true
+    }
+    /// Replace inline media with contract markers for readers that did not request
+    /// bytes. None leaves the shared legacy formatter in charge.
+    fn inline_media(&self, _message: &Value) -> Option<Value> {
+        None
+    }
     async fn model_input(
         &self,
         _key: &str,

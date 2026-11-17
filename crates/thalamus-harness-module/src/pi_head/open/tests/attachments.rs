@@ -1,0 +1,352 @@
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+async fn upload(
+    f: &Fixture,
+    core: &crate::runner::Binding,
+) -> (String, std::collections::BTreeMap<String, Value>) {
+    let bytes = STANDARD.decode(PNG).unwrap();
+    let digest = cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes);
+    let mut replies = std::collections::BTreeMap::new();
+    let begun = call_as(
+        &f.endpoint.runner,
+        core,
+        "session.upload_begin",
+        json!({
+            "mime":"image/png", "bytes":bytes.len(), "sha256":digest
+        }),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.upload_begin refused: {refusal:?}"));
+    let id = begun["upload_id"].as_str().unwrap().to_owned();
+    replies.insert("upload-begin".into(), begun);
+    for (label, method, params) in [
+        (
+            "upload-append",
+            "session.upload_append",
+            json!({"upload_id":id,"offset":0,"data":PNG}),
+        ),
+        (
+            "upload-status",
+            "session.upload_status",
+            json!({"upload_id":id}),
+        ),
+        (
+            "upload-commit",
+            "session.upload_commit",
+            json!({"upload_id":id}),
+        ),
+    ] {
+        replies.insert(
+            label.into(),
+            call_as(&f.endpoint.runner, core, method, params)
+                .await
+                .unwrap(),
+        );
+    }
+    (id, replies)
+}
+
+#[tokio::test]
+async fn pi_upload_begin_refuses_types_it_cannot_send_inline() {
+    let f = fixture();
+    let core = adopted_head(&f, "pi-uploads").await;
+    for mime in [
+        "application/pdf",
+        "text/plain",
+        "image/svg+xml",
+        "image/tiff",
+    ] {
+        let refusal = call_as(
+            &f.endpoint.runner,
+            &core,
+            "session.upload_begin",
+            json!({
+                "mime":mime, "bytes":3,
+                "sha256":cortexkit_role_llm_runner::content_digest::sha256_hex(b"abc")
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refusal.code, "media_unsupported", "{mime}: {refusal:?}");
+    }
+    for mime in [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/gif",
+        "image/webp",
+    ] {
+        call_as(
+            &f.endpoint.runner,
+            &core,
+            "session.upload_begin",
+            json!({
+                "mime":mime, "bytes":3,
+                "sha256":cortexkit_role_llm_runner::content_digest::sha256_hex(b"abc")
+            }),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+// A host may normalize an image before journaling it. Keep the upload's original
+// digest readable as long as the message is in history, just as for OpenCode 2.
+#[tokio::test]
+async fn pi_keeps_an_upload_readable_by_its_original_digest_after_landing() {
+    let f = fixture();
+    open_on_journal(&f, "pi-upload-landing").await;
+    let core = head_binding("pi-upload-landing", "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.adopt",
+        json!({
+            "send_id":format!("adopt:{identity}"), "plan":plan
+        }),
+    )
+    .await
+    .unwrap();
+    let (id, _) = upload(&f, &core).await;
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({
+            "send_id":"photo", "prompt":"look", "content":[{"type":"upload","upload_id":id}]
+        }),
+    )
+    .await
+    .unwrap();
+    let key = core.session_ref().unwrap();
+    let given = given_to_pi(&f, 1).await;
+    assert_eq!(given[0].1, "look");
+    let commands = f.pi.commands.lock().unwrap().clone();
+    let prompt = commands
+        .iter()
+        .find(|command| command["type"] == "prompt")
+        .unwrap();
+    assert_eq!(
+        prompt["images"],
+        json!([{"type":"image","mimeType":"image/png","data":PNG}])
+    );
+    // Deliberately store different bytes: the upload digest must still resolve.
+    let mut user = pi_user("photo-entry", 10, "look");
+    user["message"]["content"] = json!([
+        {"type":"text","text":"look"},
+        {"type":"image","mimeType":"image/png","data":STANDARD.encode(b"normalized")}
+    ]);
+    store_entries(&f, &key, &[user]).await;
+    let digest =
+        cortexkit_role_llm_runner::content_digest::sha256_hex(&STANDARD.decode(PNG).unwrap());
+    let media = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.media_read",
+        json!({
+            "sha256":digest,"offset":0,"length":1024
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(media["data"], PNG);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let mut pi = start_real_pi(&f).await;
+    let core = head_binding(&pi.session, "prefrontal-core");
+    let plan = head_plan(true, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.adopt",
+        json!({
+            "send_id":format!("adopt:{identity}"), "plan":plan
+        }),
+    )
+    .await
+    .unwrap();
+    let (id, mut replies) = upload(&f, &core).await;
+    replies.insert(
+        "role-describe".into(),
+        call_as(&f.endpoint.runner, &core, "role.describe", json!({}))
+            .await
+            .unwrap(),
+    );
+    let sent = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({
+            "send_id":"photo-with-text", "prompt":"Look at this photo.",
+            "content":[{"type":"upload","upload_id":id}]
+        }),
+    )
+    .await
+    .unwrap();
+    replies.insert("send".into(), sent);
+    wait(
+        &mut pi.events,
+        &pi.rx,
+        |e| e["type"] == "agent_settled",
+        "the photo turn",
+        0,
+    );
+    let captured = captures(pi.port);
+    assert!(
+        captured.iter().any(|request| {
+            let messages = request["body"]["messages"].as_array().unwrap();
+            messages.iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "image_url"
+                                && block["image_url"]["url"]
+                                    == format!("data:image/png;base64,{PNG}")
+                        })
+                    })
+            })
+        }),
+        "the model never received the photo: {captured:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let page = loop {
+        let page = call_as(
+            &f.endpoint.runner,
+            &core,
+            "session.read",
+            json!({"media":"inline"}),
+        )
+        .await
+        .unwrap();
+        if page
+            .to_string()
+            .contains("[media not shown: kind=image mime=image/png")
+        {
+            break page;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the journal photo was not served: {page}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    replies.insert("read-inline".into(), page);
+    let blocks = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.read",
+        json!({"media":"blocks"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        blocks.to_string().contains(PNG),
+        "the stored image was not served: {blocks}"
+    );
+    replies.insert("read-blocks".into(), blocks);
+    replies.insert(
+        "read".into(),
+        call_as(&f.endpoint.runner, &core, "session.read", json!({}))
+            .await
+            .unwrap(),
+    );
+    let bytes = STANDARD.decode(PNG).unwrap();
+    let digest = cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes);
+    let descriptors = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.read",
+        json!({"media":"descriptors"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        descriptors.to_string().contains(&digest),
+        "the attachment digest is absent: {descriptors}"
+    );
+    replies.insert("read-descriptors".into(), descriptors);
+    let media = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.media_read",
+        json!({
+            "sha256":digest,"offset":0,"length":bytes.len()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        media,
+        json!({"size":bytes.len(),"mime":"image/png","data":PNG})
+    );
+    replies.insert("media-read".into(), media);
+
+    // Pi accepts empty text over RPC, but journals an empty text block. That does
+    // not meet media_only_send's requirement to store only the media parts.
+    let before = captures(pi.port).len();
+    let mark = pi.events.len();
+    pi.rpc
+        .call(
+            json!({"type":"prompt", "message":"", "images":[
+                {"type":"image","data":PNG,"mimeType":"image/png"}
+            ]}),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    wait(
+        &mut pi.events,
+        &pi.rx,
+        |e| e["type"] == "agent_settled",
+        "the photo-only turn",
+        mark,
+    );
+    assert!(
+        captures(pi.port)[before..]
+            .iter()
+            .any(|request| request.to_string().contains(PNG)),
+        "Pi did not send the photo-only prompt to its model"
+    );
+    let blocks = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.read",
+        json!({"media":"blocks"}),
+    )
+    .await
+    .unwrap();
+    let user = blocks["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|row| row["role"] == "user")
+        .unwrap();
+    assert_eq!(
+        user["message"]["message"]["content"][0],
+        json!({"type":"text","text":""})
+    );
+    if let Some(out) = std::env::var_os("THALAMUS_PI_ATTACHMENTS_OUT") {
+        std::fs::create_dir_all(&out).unwrap();
+        for (name, reply) in replies {
+            std::fs::write(
+                Path::new(&out).join(format!("{name}.json")),
+                format!("{}\n", serde_json::to_string_pretty(&reply).unwrap()),
+            )
+            .unwrap();
+        }
+    }
+}

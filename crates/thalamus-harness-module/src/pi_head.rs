@@ -18,6 +18,7 @@ use crate::{
     },
 };
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -40,6 +41,16 @@ use thalamus_harness::{
 /// The harness name of Pi heads: the host's key in the runner and the harness a Pi head's
 /// routes bind with.
 pub const HARNESS: &str = "pi";
+
+/// Pi's directly supported inline image types. Other formats depend on a conversion
+/// that can omit the image, which would silently lose an accepted attachment.
+const IMAGE_MIME_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/gif",
+    "image/webp",
+];
 
 /// The encoding recorded with a Pi landing: the receipt's message id is the id of
 /// the Pi session entry that stored the delivery, and there is no part id.
@@ -85,6 +96,7 @@ impl OpenRequest {
     }
 }
 
+mod attachments;
 pub mod core_plan;
 mod export;
 pub mod open;
@@ -1041,6 +1053,9 @@ impl PiHeadHost {
         if !ready {
             return Ok(receipt);
         }
+        let images = self
+            .delivery_images(&request.delivery_id.0)
+            .map_err(|_| DeliverError::TransportUnavailable)?;
         let handed = {
             let mut ledger = self.ledger.lock().unwrap();
             match ledger.record(&request.delivery_id) {
@@ -1094,7 +1109,7 @@ impl PiHeadHost {
                 // A closed gate lets every message through.
                 let _ = gate.acquire().await;
             }
-            let sent = rpc.deliver(&id, &text, steer).await;
+            let sent = rpc.deliver(&id, &text, &images, steer).await;
             let given = |attached: &Mutex<BTreeMap<String, Attached>>| {
                 if let Some(handed) = attached
                     .lock()
@@ -1167,6 +1182,15 @@ impl PiHeadHost {
             }
         });
         Ok(handed)
+    }
+
+    fn delivery_images(&self, delivery: &str) -> Result<Vec<Value>, crate::Error> {
+        self.store.delivery_uploads(delivery).map(|uploads| {
+            uploads
+                .into_iter()
+                .map(|(mime, bytes)| json!({"type": "image", "data": STANDARD.encode(bytes), "mimeType": mime}))
+                .collect()
+        })
     }
 
     /// Pi stored `entries`, entries the module didn't hold before, in Pi's order. Each
@@ -2433,6 +2457,43 @@ impl Host for PiHeadHost {
             .filter(|current| &current.session == session)
             .ok_or(ReadError::SessionGone)?;
         Ok((current.state(), None))
+    }
+
+    fn accepts_upload(&self, mime: &str) -> bool {
+        IMAGE_MIME_TYPES.contains(&mime)
+    }
+
+    fn inline_media(&self, message: &Value) -> Option<Value> {
+        attachments::inline(message)
+    }
+
+    async fn model_input(
+        &self,
+        key: &str,
+        session: &SessionId,
+        model: &OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
+        let Some((_, Some(rpc))) = self.bound(key, session) else {
+            return Ok(cortexkit_role_llm_runner::read::HeadInput::new("unknown"));
+        };
+        let models = rpc.available_models().await?;
+        let input = models
+            .iter()
+            .find(|found| found["provider"] == model.provider && found["id"] == model.id)
+            .and_then(|found| found["input"].as_array());
+        let images = input.map(|input| input.iter().any(|kind| kind == "image"));
+        let mut facts = json!({
+            "attachments": match images { Some(true) => "yes", Some(false) => "no", None => "unknown" },
+            "mime_types": IMAGE_MIME_TYPES,
+        });
+        if let Some(images) = images {
+            facts["modalities"] = if images {
+                json!(["text", "image"])
+            } else {
+                json!(["text"])
+            };
+        }
+        Ok(serde_json::from_value(facts)?)
     }
 
     /// The attach's model's limits, as the extension reported them; another model's

@@ -61,6 +61,28 @@ pub(crate) const APP_READER_OPS: [&str; 8] = [
 ];
 
 impl Runner {
+    pub(super) fn unserved_method(
+        &self,
+        binding: &Binding,
+        method: &str,
+    ) -> Result<Refusal, Refusal> {
+        let session = binding.session_ref()?;
+        let message = format!("{} doesn't serve {method}", binding.harness());
+        if self
+            .unserved_ops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((session.clone(), method.to_owned()))
+        {
+            tracing::warn!(target: "runner", %session, harness = binding.harness(), method, "{message}");
+        }
+        Ok(Refusal::new(
+            "invalid_params",
+            &message,
+            Some(json!({"field": "method"})),
+        ))
+    }
+
     /// Admit the caller before recovery, observation, or operation-specific store reads.
     /// Provider authority comes from the recorded principal, never the bind harness.
     /// Modules named as senders in the frozen plan may send, upload, read their own

@@ -327,6 +327,7 @@ pub const GROUPS_PI: &[&str] = &[
     groups::PLANS,
     groups::ADOPT,
     groups::QUEUE,
+    groups::ATTACHMENTS,
     groups::SEND_STATUS,
     groups::RUN_STATUS,
     groups::RUN_OPS,
@@ -562,6 +563,11 @@ pub const OPS_PI: &[&str] = &[
     export::SESSION_EXPORT,
     ops::SESSION_STOP_ALL,
     ops::SESSION_PROMOTE,
+    ops::SESSION_UPLOAD_BEGIN,
+    ops::SESSION_UPLOAD_APPEND,
+    ops::SESSION_UPLOAD_STATUS,
+    ops::SESSION_UPLOAD_COMMIT,
+    ops::SESSION_MEDIA_READ,
 ];
 
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
@@ -1819,6 +1825,9 @@ pub struct Runner {
     /// What each running model can take as input, keyed by session, host session and
     /// model (see [`Runner::attachment_input`]).
     model_inputs: Mutex<BTreeMap<String, cortexkit_role_llm_runner::read::HeadInput>>,
+    /// Unsupported operations already logged for each session, so a retrying caller
+    /// leaves one useful warning rather than filling the log with the same refusal.
+    unserved_ops: Mutex<std::collections::HashSet<(String, String)>>,
     /// The context window and output limit each session's host last reported for its
     /// model, from the host's system hook.
     #[allow(dead_code)] // Read through OpenCode 1's bridge only; see `crate::bridge`.
@@ -2204,6 +2213,7 @@ impl Runner {
             held_stalls: Mutex::new(BTreeMap::new()),
             restore_pending: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
+            unserved_ops: Default::default(),
             model_limits: Mutex::new(BTreeMap::new()),
             intakes: Mutex::new(BTreeMap::new()),
             wake,
@@ -2734,7 +2744,7 @@ impl Runner {
                 .await;
         }
         if !self.serves_method(binding.harness(), method) {
-            return Err(Refusal::invalid("method"));
+            return Err(self.unserved_method(binding, method)?);
         }
         // A harness without `send_promote` refuses the op as the contract names, before
         // anything is read or written (llm-runner §9.24).

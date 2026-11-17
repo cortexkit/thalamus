@@ -146,6 +146,14 @@ impl PiHeadHost {
         if requests.len() != replay.members.len() {
             return;
         }
+        let images: Result<Vec<_>, _> = replay
+            .members
+            .iter()
+            .map(|id| self.delivery_images(id))
+            .collect();
+        let Ok(images) = images else {
+            return;
+        };
         if !replay.cleared {
             // A completed clear without the durable confirmation below lost its reply.
             // The write alone cannot prove which messages Pi removed, so never replay it.
@@ -312,7 +320,7 @@ impl PiHeadHost {
             let first = async {
                 if pending.contains(&0) {
                     send(0, rpc.replay_call(&replay.key(&replay.members[0]), json!({
-                        "type":"prompt", "message":to_pi(&requests[0].text), "streamingBehavior":"followUp"
+                        "type":"prompt", "message":to_pi(&requests[0].text), "images":images[0], "streamingBehavior":"followUp"
                     })).await);
                 }
             };
@@ -323,7 +331,7 @@ impl PiHeadHost {
                         rpc.replay_call(
                             &replay.key(&replay.members[index]),
                             json!({
-                                "type":"steer", "message":to_pi(&requests[index].text)
+                                "type":"steer", "message":to_pi(&requests[index].text), "images":images[index]
                             }),
                         )
                         .await,
