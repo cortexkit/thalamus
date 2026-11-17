@@ -4,7 +4,7 @@
 //! thinking survives a view that lands in the middle of a tool loop, the view saying
 //! `new_signed: "strip"` for the signed thinking its edits invalidate.
 //!
-//! One session of real Claude Code 2.1.318 on `claude-haiku-5-5` (adaptive thinking, as
+//! One session of real Claude Code 2.1.326 on `claude-haiku-5-5` (adaptive thinking, as
 //! Claude Code asks for it), through the module's gateway in pass-through mode
 //! (`claude_code::gateway`'s `pass_through.rs`, built only with `test-support`): each
 //! request goes out with the credential Claude Code's own sign-in sent, after the
@@ -33,7 +33,7 @@ mod proof;
 
 /// The live proof (this module's doc). Built without `test-support` it can only say so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs THALAMUS_CC_LIVE=1 (a real Claude model on Claude Code's own sign-in) or THALAMUS_TEST_CLAUDE_CODE_UPSTREAM=standin, Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN, python3 and --features test-support"]
+#[ignore = "needs THALAMUS_CC_LIVE=1 (a real Claude model on Claude Code's own sign-in) or THALAMUS_TEST_CLAUDE_CODE_UPSTREAM=standin, Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN, python3 and --features test-support"]
 async fn real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model() {
     #[cfg(feature = "test-support")]
     proof::run().await;

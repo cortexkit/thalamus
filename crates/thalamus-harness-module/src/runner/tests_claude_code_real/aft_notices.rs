@@ -153,7 +153,7 @@ async fn waiting_notices(keyed: bool) {
 /// Completion supersedes both queued reminders without exposing either stale text
 /// to the model or transcript; duplicate sends retain their terminal receipts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_aft_notice_replaces_waiting_reminders() {
     waiting_notices(true).await;
 }
@@ -163,7 +163,7 @@ async fn real_claude_code_aft_notice_replaces_waiting_reminders() {
 /// completion makes one tool call. Both waiting reminders then reach the model with
 /// the tool's result, after the completion: the late delivery a shared key prevents.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_aft_notice_without_key_delivers_waiting_reminders() {
     waiting_notices(false).await;
 }
@@ -171,7 +171,7 @@ async fn real_claude_code_aft_notice_without_key_delivers_waiting_reminders() {
 /// A different task's completion starts the next run after the reminder expires,
 /// proving that expiry alone prevents delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_aft_notice_expired_reminder_never_delivered() {
     let rig = Rig::start("real-cc-aft-expiry").await;
     let _gateway = rig.through_gateway().await;
@@ -204,7 +204,7 @@ async fn real_claude_code_aft_notice_expired_reminder_never_delivered() {
 /// A reminder that rode an actual tool result stays delivered when completion
 /// reuses its key, and both notices remain readable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_aft_notice_delivered_reminder_is_not_replaced() {
     let rig = Rig::start("real-cc-aft-delivered").await;
     let _gateway = rig.through_gateway().await;

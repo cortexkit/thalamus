@@ -120,7 +120,7 @@ pub struct Views {
 pub const UNRECORDED_PLAN_VERSION: u32 = 2;
 
 /// The newest host render epoch, used for a view applied now.
-pub const RENDER_EPOCH: u32 = 3;
+pub const RENDER_EPOCH: u32 = 4;
 
 /// The epoch from which a view's output and attachment edits of one tool result apply
 /// together to the stored result, on all three hosts.
@@ -130,6 +130,13 @@ pub const RENDER_EPOCH: u32 = 3;
 /// its part number in front of its text, and is followed by the sends that rode it
 /// (`opencode2-plugin/thalamus/render.ts`).
 pub const RENDER_EPOCH_RESULT_EDITS: u32 = 3;
+
+/// The epoch from which OpenCode 2 rebuilds a failed or cut-off reply kept below its
+/// compaction marker the way OpenCode 2.3.0 converts one: only up to its last local call
+/// that ran, without calls that never ran or reasoning no output followed. Before it,
+/// such a reply keeps OpenCode 2.2.3's form (`opencode2-plugin/thalamus/restore.ts`).
+/// Pi and the Claude Code gateway render it as their newest rules.
+pub const RENDER_EPOCH_CUT_REPLIES: u32 = 4;
 
 /// The host lowering rules of a view applied by a build that didn't record them, and of
 /// a session with no applied view: the rules every request was served under before

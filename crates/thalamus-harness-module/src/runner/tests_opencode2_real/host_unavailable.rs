@@ -10,7 +10,7 @@ impl Drop for Resume {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_host_unavailable_retires_before_a_delayed_admission_and_never_posts() {
     let rig = Rig::start("real-opencode2-host-unavailable").await;
     let binding = rig.binding("ses_host_unavailable");

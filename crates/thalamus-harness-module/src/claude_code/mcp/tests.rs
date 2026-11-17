@@ -323,7 +323,7 @@ async fn initialize_answers_a_revision_claude_code_speaks() {
             &token,
             "initialize",
             json!({"protocolVersion": asked, "capabilities": {},
-            "clientInfo": {"name": "claude-code", "version": "2.1.318"}}),
+            "clientInfo": {"name": "claude-code", "version": crate::claude_code::process::PINNED_VERSION}}),
         )
         .await;
         assert_eq!(reply["id"], 1);

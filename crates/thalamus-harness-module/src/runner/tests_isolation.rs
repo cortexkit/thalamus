@@ -430,6 +430,65 @@ async fn a_step_refused_while_a_pass_waits_on_the_host_ends_its_run_by_the_refus
     assert_eq!(status["error"]["provider_code"], "step_refused", "{status}");
 }
 
+/// A failed step can be followed by another attempt within the same OpenCode turn.
+/// Force the host's idle observation before its terminal evidence, without a clock race.
+#[tokio::test]
+async fn an_opencode2_failed_reply_waits_for_recovery_or_a_failed_idle_ending() {
+    for recovers in [true, false] {
+        let rig = stand_in::fixture();
+        rig.host
+            .retries_failed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let owner = stand_in::owner();
+        let reference = owner.session_ref().unwrap();
+        let sent = rig
+            .call(&owner, "session.send", tests::send("hello", "first"))
+            .await
+            .unwrap();
+        let run = sent["run_id"].as_str().unwrap();
+        rig.handover_finished(&reference).await;
+        rig.observe(&reference).await;
+        let error = json!({"type": "provider.invalid-output", "message": "stream ended without finish_reason", "status": 200});
+        rig.host
+            .push(json!({"id": "failed-step", "type": "assistant",
+            "time": {"created": 10, "completed": 11}, "finish": "error",
+            "error": error, "content": [{"type": "text", "text": "partial"}]}));
+        rig.host.stop_turn(&rig.host.only());
+        rig.observe(&reference).await;
+        let status = rig
+            .call(&owner, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(
+            status["state"], "active",
+            "an idle poll is not a failed turn: {status}"
+        );
+        assert!(status.get("error").is_none(), "{status}");
+
+        if recovers {
+            rig.host.answer(&rig.host.only(), "recovered");
+        } else {
+            // After retries exhaust, the real host writes an `idle` row with
+            // `outcome: failed` carrying the provider error.
+            *rig.host.failed_turn.lock().unwrap() = Some(error);
+        }
+        rig.observe(&reference).await;
+        let status = rig
+            .call(&owner, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        if recovers {
+            assert_eq!(status["state"], "completed", "{status}");
+            assert!(status.get("error").is_none(), "{status}");
+        } else {
+            assert_eq!(status["state"], "error", "{status}");
+            assert_eq!(status["error"]["class"], "permanent");
+            assert_eq!(status["error"]["provider_code"], "provider.invalid-output");
+            assert_eq!(status["error"]["status"], 200);
+        }
+    }
+}
+
 /// A run that another pass ended while this pass waited on the host keeps that ending.
 ///
 /// A pass reads the session's runs, then asks the host with the session's lock released.

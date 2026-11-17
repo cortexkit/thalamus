@@ -2704,10 +2704,11 @@ impl Runner {
         let mut host_endings = BTreeMap::new();
         // The host is looked up only when a run is active, as before this question was
         // asked, so a pass with no active run never needs the session's host.
-        let reports_endings = runs
+        let active = runs
             .iter()
-            .any(|r| r.lineage == session.lineage && r.state == "active")
-            && self.host_for(&session)?.reports_turn_endings();
+            .any(|r| r.lineage == session.lineage && r.state == "active");
+        let reports_endings = active && self.host_for(&session)?.reports_turn_endings();
+        let retries_failed_replies = active && self.host_for(&session)?.retries_failed_replies();
         for run in runs
             .iter()
             .filter(|r| reports_endings && r.lineage == session.lineage && r.state == "active")
@@ -2816,11 +2817,21 @@ impl Runner {
                 } else if cut_runs.contains(&run.run_id) {
                     Some(("completed".to_owned(), None))
                 } else {
-                    match outcome(
+                    let reply_outcome = outcome(
                         &mine,
                         run.cancel_requested,
                         latest_users.get(&run.run_id).map(String::as_str),
-                    ) {
+                    );
+                    // A host that retries a failed reply in the same turn may look idle
+                    // between attempts, so a failed reply ends nothing by itself: the run
+                    // waits for a later reply or the host's own word that the turn
+                    // failed (`host_endings`). Stops, host exits and step refusals keep
+                    // their own ending paths.
+                    let failed_reply_waits = retries_failed_replies
+                        && reply_outcome
+                            .as_ref()
+                            .is_some_and(|(state, _)| state == "error");
+                    match reply_outcome.filter(|_| !failed_reply_waits) {
                         Some(found) if state == host::HostState::Idle || later_started => {
                             Some(found)
                         }
@@ -2828,6 +2839,7 @@ impl Runner {
                         // how it ended: a turn the host reports it failed ends with its
                         // error below, not `interrupted` as if the host had gone away.
                         None if later_started
+                            && !failed_reply_waits
                             && !unreadable
                             && !host_endings.contains_key(&run.run_id) =>
                         {
@@ -2892,6 +2904,7 @@ impl Runner {
                                 }
                             })
                         }
+                        None if failed_reply_waits => None,
                         None if recovering
                             && !unreadable
                             && state == host::HostState::Idle

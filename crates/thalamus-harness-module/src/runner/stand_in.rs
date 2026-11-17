@@ -102,6 +102,10 @@ pub(crate) struct StandInHost {
     /// OpenCode 2 does for a turn it failed without storing a reply; unset, it reports no
     /// turn's ending and a run ends by its stored messages alone.
     pub failed_turn: Mutex<Option<Value>>,
+    /// Whether the host retries a failed reply in the same turn, as OpenCode 2.3.0 does
+    /// (`Host::retries_failed_replies`). Off, a failed reply ends its run as a host that
+    /// gives up at once would.
+    pub retries_failed: std::sync::atomic::AtomicBool,
     /// Pause the next question about a prompt the host refused (`refused_prompt`), which
     /// the runner asks with the session's lock released: the host says it was asked,
     /// then waits, so a test can act on the session meanwhile.
@@ -203,6 +207,7 @@ impl StandInHost {
             pause_next_message: Mutex::new(None),
             pause_next_refused_prompt: Mutex::new(None),
             failed_turn: Mutex::new(None),
+            retries_failed: std::sync::atomic::AtomicBool::new(false),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             delivered_steers: std::sync::atomic::AtomicBool::new(false),
             observations: std::sync::atomic::AtomicUsize::new(0),
@@ -892,6 +897,10 @@ impl host::Host for StandInHost {
     }
     fn reports_turn_endings(&self) -> bool {
         self.failed_turn.lock().unwrap().is_some()
+    }
+    fn retries_failed_replies(&self) -> bool {
+        self.retries_failed
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
     fn turn_endings_local(&self) -> bool {
         true

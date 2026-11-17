@@ -1,5 +1,5 @@
 //! A moved session's history taken in from its rows file
-//! (`crate::opencode2::driver::moved`) on a real OpenCode 2.2.3 server: what is stored is
+//! (`crate::opencode2::driver::moved`) on a real OpenCode 2.3.0 server: what is stored is
 //! what a server intake of the same session stores, the session is never listed from the
 //! server, a file the server disagrees with is refused, and an intake a module stopped in
 //! the middle of goes on after a restart.
@@ -421,7 +421,7 @@ const INDEX_TABLES: &[&str] = &[
 /// message lifecycle events. The file intake lists no page of the session beyond the
 /// newest, and reads by id only the lines it checks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_moved_rows_file_is_taken_in_as_a_server_intake_would() {
     const ID: &str = "ses_movedrowssame";
     let (server, file) = tokio::join!(rig("moved-rows-server"), rig("moved-rows-file"));
@@ -544,7 +544,7 @@ async fn refused(rig: &Rig, id: &str) -> String {
 /// first line that differs, the file stays in place, and the session is never listed
 /// from the server instead; a pass soon after doesn't check the file again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_moved_rows_file_the_server_disagrees_with_is_refused() {
     let rig = rig("moved-rows-refused").await;
     let (seed, template) = template(&rig).await;
@@ -622,7 +622,7 @@ async fn real_opencode2_a_moved_rows_file_the_server_disagrees_with_is_refused()
 /// intake of the same session, also restarted, holds, without publishing the history's
 /// message lifecycle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_moved_rows_intake_stopped_midway_goes_on_after_a_restart() {
     const ID: &str = "ses_movedrowsresume";
     let (mut server, mut file) = tokio::join!(

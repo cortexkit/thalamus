@@ -13,7 +13,7 @@ if [[ -n ${KIT_CASES:-} ]]; then
 fi
 
 # KIT_HOST=claude-code runs the kit's sessions on Claude Code; HOST_BINARY is then Claude
-# Code 2.1.318 (probes/claude-code-linux/fetch.sh) instead of OpenCode 2.2.3.
+# Code 2.1.326 (probes/claude-code-linux/fetch.sh) instead of OpenCode 2.3.0.
 if [[ $# -lt 2 || $# -gt 3 || $(uname -s) != Linux ]]; then
     echo "Usage (Linux only): PI_BIN=PI_BINARY [KIT_HOST=claude-code] $0 SUBCONSCIOUS_REPOSITORY HOST_BINARY [DAEMON_PIN]" >&2
     exit 2
@@ -26,13 +26,13 @@ export KIT_HOST="${KIT_HOST:-opencode2}"
 case "$KIT_HOST" in
 opencode2)
     export THALAMUS_OPENCODE2_BIN="$host_binary"
-    host_version="opencode v2.2.3"
+    host_version="opencode v2.3.0"
     real_tests=runner::tests_opencode2_real::
     real_label=OpenCode
     ;;
 claude-code)
     export THALAMUS_CLAUDE_CODE_BIN="$host_binary"
-    host_version="2.1.318 (Claude Code)"
+    host_version="2.1.326 (Claude Code)"
     real_tests=runner::tests_claude_code_real::
     real_label=Claude-Code
     ;;
@@ -55,21 +55,21 @@ fi
 [[ $("$host_binary" --version) == "$host_version" ]]
 # The restart-survival step also runs real Pi and Claude Code. Both are checked here, so a
 # missing one stops the script before the kit's long run instead of after it. Claude Code
-# 2.1.318 is staged by its fetch script, which checks the download against its pinned
+# 2.1.326 is staged by its fetch script, which checks the download against its pinned
 # checksums and needs the network only when the binary isn't staged yet.
 if [[ -z ${PI_BIN:-} ]]; then
-    echo "Set PI_BIN to Pi 1.5.0 (pi-extension/thalamus/node_modules/.bin/pi after npm ci)" >&2
+    echo "Set PI_BIN to Pi 1.5.2 (pi-extension/thalamus/node_modules/.bin/pi after npm ci)" >&2
     exit 2
 fi
 PI_BIN="$(realpath "$PI_BIN")"
 export PI_BIN
-[[ $("$PI_BIN" --version) == "1.5.0" ]]
-claude_code_dir="$root/target/claude-code-linux-2.1.318"
+[[ $("$PI_BIN" --version) == "1.5.2" ]]
+claude_code_dir="$root/target/claude-code-linux-2.1.326"
 bash "$root/probes/claude-code-linux/fetch.sh" "$claude_code_dir"
 THALAMUS_CLAUDE_CODE_BIN="$claude_code_dir/claude"
 export THALAMUS_CLAUDE_CODE_BIN
 if [[ $KIT_HOST == claude-code ]]; then
-    opencode_dir="$root/target/opencode-linux-2.2.3"
+    opencode_dir="$root/target/opencode-linux-2.3.0"
     bash "$root/probes/opencode-linux/fetch.sh" "$opencode_dir"
     THALAMUS_OPENCODE2_BIN="$opencode_dir/opencode"
     export THALAMUS_OPENCODE2_BIN

@@ -141,7 +141,7 @@ owner-only, as `pi-heads.json` in its data folder. Every head the module starts 
 its path in `THALAMUS_HEAD_DISCOVERY_FILE`; without that variable, the extension looks
 in the default data folder, `<data home>/cortexkit/thalamus-harness/pi-heads.json`. The
 Thalamus extension in each head's Pi reads it to attach. A head attaches only from
-Pi 1.5.0, and only with Pi's compaction and cache warming switched off.
+Pi 1.5.2, and only with Pi's compaction and cache warming switched off.
 
 A Pi tool call the module keys is keyed `<Pi session id>/<assistant entry id>/<call id>`,
 by the module and the extension alike. A call a session moved in from another runner

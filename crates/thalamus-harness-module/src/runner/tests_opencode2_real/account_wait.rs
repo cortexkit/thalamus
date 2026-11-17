@@ -147,7 +147,7 @@ fn record(root: &std::path::Path, name: &str, value: &Value) {
 /// Routing refuses the request an account; the plugin sends on its own choice, and the
 /// model answers. The run completes, with no error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_refused_request_sent_on_the_plugins_own_account_completes() {
     let (rig, fake, folder) = routed_rig("real-opencode2-refused-answered").await;
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
@@ -174,7 +174,7 @@ async fn real_opencode2_refused_request_sent_on_the_plugins_own_account_complete
 /// error is the host's, untouched, and carries no account code: reading it as an account
 /// wait would hold the work for hours over a provider fault.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error() {
     let (rig, fake, folder) = routed_rig("real-opencode2-refused-broken").await;
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
@@ -215,7 +215,7 @@ async fn real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error() 
 /// routing's answer, never from the text the plugin failed its request with. The head
 /// says the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_an_account_wait() {
     let (rig, fake, folder) = routed_rig_asking("real-opencode2-refusal-told", true).await;
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
@@ -267,7 +267,7 @@ async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_a
 /// report's reset time, never OpenCode's rate-limit text. The head says the same.
 /// The head's daemon stamp also reaches the declaring router on the account question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait() {
     let (rig, fake, folder) = routed_rig("real-opencode2-reported-limit").await;
     *fake.capabilities.lock().unwrap() = Some(["account_head_turn".into()].into());

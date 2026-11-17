@@ -1114,9 +1114,9 @@ fn render_epoch_two_survives_until_a_new_view_applies() {
         ),
         None
     );
-    assert_eq!(views.applied_render_epoch(), 3);
+    assert_eq!(views.applied_render_epoch(), super::RENDER_EPOCH);
     let read: Views = serde_json::from_value(serde_json::to_value(&views).unwrap()).unwrap();
-    assert_eq!(read.applied_render_epoch(), 3);
+    assert_eq!(read.applied_render_epoch(), super::RENDER_EPOCH);
 }
 
 #[test]

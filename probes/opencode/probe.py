@@ -73,6 +73,8 @@ class Mock(BaseHTTPRequestHandler):
     arrived = threading.Event()
     hold_next = False
     fail_next = False
+    incomplete_streams = set()
+    incomplete_streams_lock = threading.Lock()
 
     def log_message(self, format, *args):
         pass
@@ -105,6 +107,14 @@ class Mock(BaseHTTPRequestHandler):
         messages = body.get("messages", [])
         last = messages[-1] if messages else {}
         asked = json.dumps(last.get("content")) if last.get("role") == "user" else ""
+        # OpenCode 2.3.0 retries the same prompt instead of writing a continuation
+        # user row. Cut that prompt once, so the retry can answer as it did on 2.2.3.
+        incomplete = False
+        if "INCOMPLETE_STREAM" in asked:
+            key = (headers.get("x-opencode-session-id", headers.get("x-session-id")), asked)
+            with Mock.incomplete_streams_lock:
+                incomplete = key not in Mock.incomplete_streams
+                Mock.incomplete_streams.add(key)
         if "FAIL_TURN" in asked:
             # A provider that refuses the request outright, as a bad request does: the
             # run ends in error with the provider's message.
@@ -209,7 +219,7 @@ class Mock(BaseHTTPRequestHandler):
             if "TRUNCATED_STREAM" in asked:
                 self.send_header("Content-Length", "999999")
             self.end_headers()
-            if "INCOMPLETE_STREAM" in asked or "TRUNCATED_STREAM" in asked:
+            if incomplete or "TRUNCATED_STREAM" in asked:
                 # Output reached the host, but the stream ended before a finish chunk.
                 piece = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
                          "model": "probe", "choices": [{"index": 0, "delta": {

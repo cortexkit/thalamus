@@ -38,7 +38,7 @@ fn plain_messages(request: &Value) -> Vec<(Value, String)> {
 /// two fixed system blocks already accepted by the agent-session injection test.
 /// Requires the pinned binary and python3; the model and credentials are stand-ins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_tool_free_child_answers_two_plain_turns_with_a_long_reply() {
     let rig = Rig::start("real-claude-code-tool-free-child").await;
     let routed = rig.route_through_gateway().await;
@@ -144,7 +144,10 @@ async fn real_claude_code_tool_free_child_answers_two_plain_turns_with_a_long_re
         let system = system_texts(request);
         assert_eq!(system.len(), 3, "{system:?}");
         assert!(
-            system[0].starts_with("x-anthropic-billing-header: cc_version=2.1.318."),
+            system[0].starts_with(&format!(
+                "x-anthropic-billing-header: cc_version={}.",
+                crate::claude_code::process::PINNED_VERSION
+            )),
             "{system:?}"
         );
         assert_eq!(

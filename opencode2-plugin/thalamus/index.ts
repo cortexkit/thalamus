@@ -37,7 +37,7 @@ import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
 import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withRides, withRidesByCall } from "./render.ts";
 import type { Message } from "./render.ts";
-import { restoreRow } from "./restore.ts";
+import { conversionFor, restoreRow } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
 import { load } from "./vendor/compaction-view/index.mjs";
@@ -983,7 +983,7 @@ export function createThalamus({
         const below = await keptBelow(event.sessionID, rows[0].id);
         timing.cached = below.cached;
         if (timing.record) timing.record.below = below.texts;
-        messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
+        messages = [...below.rows.flatMap((row) => restoreRow(row, event.model, undefined, "restored", conversionFor(epoch))), ...messages];
         rows = [...below.rows, ...rows];
       }
       lap("below");
@@ -1184,13 +1184,13 @@ export function createThalamus({
     if (at < 0 || !headRows.some((row) => row.id === fork.at)) throw gone("the head no longer stores the messages the fork was prepared on");
     // The head's answer to that request is the first message it stored afterwards. Rows
     // that are no message (the `idle` row that ends a turn, say) say nothing here.
-    const answer = headRows.slice(at + 1).find((row) => row.type === "compaction" || restoreRow(row, event.model, undefined, "handed").length > 0);
+    const answer = headRows.slice(at + 1).find((row) => row.type === "compaction" || restoreRow(row, event.model, undefined, "handed", "2.3.0").length > 0);
     const reply = answer as { type?: string; error?: unknown; time?: { completed?: number }; content?: readonly { type: string }[] } | undefined;
     const completed = reply?.time?.completed;
     const finished = reply?.type === "assistant" && reply.error === undefined
       && completed !== undefined && completed <= preparedAt!
       && !(reply.content ?? []).some((part) => part.type === "tool");
-    const prepared = stitcher.after(request, finished ? restoreRow(answer!, event.model, undefined, "handed") : []);
+    const prepared = stitcher.after(request, finished ? restoreRow(answer!, event.model, undefined, "handed", "2.3.0") : []);
     if ("not" in prepared) throw gone(`the head's answer can't be joined to its request (${prepared.not})`);
     if (!prepared.head) throw gone("the head's request went out without a kept system text and tools");
     const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under.epoch));
@@ -1235,13 +1235,13 @@ export function createThalamus({
       && !(last.error === undefined && completed !== undefined && completed <= preparedAt
         && !(last.content ?? []).some((part) => part.type === "tool"));
     let messages: readonly Message[] = rebuildFromMarker(unfinished ? rows.slice(0, -1) : rows, event.model);
+    const epoch = Number.isSafeInteger(base.render_epoch) ? base.render_epoch! : UNRECORDED_RENDER_EPOCH;
     if (rows[0]?.type === "compaction") {
       const below = await keptBelow(fork.head, rows[0].id);
       if (record) record.below = below.texts;
-      messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
+      messages = [...below.rows.flatMap((row) => restoreRow(row, event.model, undefined, "restored", conversionFor(epoch))), ...messages];
       rows = [...below.rows, ...rows];
     }
-    const epoch = Number.isSafeInteger(base.render_epoch) ? base.render_epoch! : UNRECORDED_RENDER_EPOCH;
     if (base.plan) messages = renderWithPlan(messages, rows, base.plan, await clean(), epoch);
     else messages = withoutParts(messages, rows, base.ride_plan?.drop);
     const items = base.plan?.items ?? base.ride_plan?.items;

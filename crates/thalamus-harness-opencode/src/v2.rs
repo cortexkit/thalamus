@@ -64,20 +64,17 @@ impl Client {
         self.data("POST", "/api/session", Some(body)).await
     }
 
-    /// Create session `id` in `directory` as a child of session `parent`, under `model`.
-    /// OpenCode 2.2.3 takes a child's prompt-cache identity (its `promptCacheKey` and
-    /// affinity headers) from its parent, so the child's requests reach the parent's
-    /// cache. The child starts empty: nothing of the parent's history is copied.
+    /// Create an empty fork session `id` in the head's `directory`, under `model`.
+    /// It is a root session: on OpenCode 2.3.0 a session with `parentID` reports its
+    /// answer into its parent and wakes it. Nothing of the head's history is copied.
     pub async fn create_child_session(
         &self,
         id: &str,
         directory: &str,
-        parent: &str,
         model: Value,
     ) -> Result<Value, ClientError> {
         let body = json!({
             "id": id,
-            "parentID": parent,
             "location": {"directory": directory},
             "model": model,
         });

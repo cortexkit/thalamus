@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.318 tests of sends delivered with a tool result (llm-runner
+//! Real Claude Code 2.1.326 tests of sends delivered with a tool result (llm-runner
 //! `delivery_order` modes `tool_result` and `turn_system`, and `notices`). Claude Code's
 //! session file never holds such a send: the module's gateway lands it on the request
 //! that first sends the result of the call it rides, before forwarding that request, and
@@ -177,7 +177,7 @@ async fn notices(rig: &Rig, binding: &super::super::Binding) -> Vec<(Value, Valu
 /// either text. Every request reached the stand-in, so each met the gateway's provider
 /// rules (`outbound::check`), which it checks before forwarding.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_ride_and_a_turn_note_reach_the_model_with_their_result() {
     let rig = Rig::start("real-claude-code-rides").await;
     let _gateway = rig.through_gateway().await;
@@ -312,7 +312,7 @@ const SYSTEM_NOTE: &str = "The plan's system text changed: keep answers short.";
 /// `tool_result`, and rides the result; and a waiting change to the system text alone
 /// applies in full at the next run's start (`no_note_form`), told in no plan note.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_change_applies_at_run_start(
 ) {
     let rig = Rig::start("real-claude-code-no-note-form").await;
@@ -429,7 +429,7 @@ fn system_texts(request: &Value) -> Vec<String> {
 /// no system message holding it, and each reached the stand-in past the gateway's
 /// provider rules. The note's record is unchanged: readers are served it as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_after_a_switch_to_a_model_without_a_note_form_notes_ride_their_results() {
     let rig = Rig::start("real-claude-code-note-switch").await;
     let _gateway = rig.through_gateway().await;

@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.318 tests of each run's model and effort (`head_selection`): the
+//! Real Claude Code 2.1.326 tests of each run's model and effort (`head_selection`): the
 //! module writes a run's selection where the mod's `turn.step` hook reads it after
 //! launch, the hook sets it on every model request of a turn the run's prompt started,
 //! and the gateway holds a request that doesn't carry it. They use the parent module's
@@ -120,7 +120,7 @@ async fn refused(
 ///   the run's tool-result step. A run naming no effort keeps the effort Claude Code
 ///   renders.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_runs_each_run_on_the_model_and_effort_it_selected() {
     let rig = Rig::start("real-claude-code-selection").await;
     let binding = rig.binding("cc-selection");
@@ -240,7 +240,7 @@ async fn real_claude_code_runs_each_run_on_the_model_and_effort_it_selected() {
 /// the run selected another model, or another effort, its request is held, never
 /// forwarded, and the run ends `error` naming the mismatch, with its end told once, last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_holds_a_request_that_doesnt_carry_its_runs_selection() {
     let rig = Rig::start("real-claude-code-selection-held").await;
     let _gateway = rig.through_gateway().await;
@@ -334,7 +334,7 @@ async fn real_claude_code_holds_a_request_that_doesnt_carry_its_runs_selection()
 /// (the effort is the model's `variant`, so both are refused as `model`). A plan's model
 /// is refused the same way at `session.refresh`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_refuses_a_selection_it_cant_run() {
     let rig = Rig::start("real-claude-code-selection-refused").await;
     let binding = rig.binding("cc-selection-refused");
@@ -444,7 +444,7 @@ async fn real_claude_code_refuses_a_selection_it_cant_run() {
 /// relaunch, and the gateway forwards them. A run that names its own model runs on it,
 /// and the run after it on the plan's again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_applies_a_plan_model_change_at_the_next_run_start() {
     let rig = Rig::start("real-claude-code-plan-model").await;
     let _gateway = rig.through_gateway().await;

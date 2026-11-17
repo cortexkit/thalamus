@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.318 tests of the runner groups a Claude Code session serves from
+//! Real Claude Code 2.1.326 tests of the runner groups a Claude Code session serves from
 //! the shared runner code: a person's text Claude Code could take for one of its own
 //! commands, and the conformance kit's cases of the send-side groups (marks and client
 //! message ids, wake directives, the rich UI stamp, user commands, sender succession,
@@ -123,7 +123,7 @@ const STEER_SENDS: [&str; 3] = ["/clear", "/model claude-opus-4-5", "\u{E000}/st
 /// delivered and reaches the model and the reads as exactly the text sent, inside Claude
 /// Code's own steer wrapper (`prompt_text::STEER_WRAPPER`, whose wording this proves).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_takes_a_slash_send_as_plain_user_text() {
     use crate::claude_code::stream::prompt_text;
     let rig = Rig::start("real-claude-code-slash").await;
@@ -487,7 +487,7 @@ async fn snapshot(rig: &Rig, binding: &super::super::Binding) -> (Value, Value, 
 /// spoken for an agent by a sender that doesn't own the scope are refused naming the
 /// mark before anything is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_landed_as() {
     let rig = Rig::start("real-claude-code-marks").await;
     // A prompt lands, naming the message it became, once a model request through the
@@ -730,7 +730,7 @@ fn thinking_then(id: &str, text: &str) -> crate::claude_code::gateway::tests::Re
 /// [`real_claude_code_a_granted_interrupt_cancels_the_running_turn_for_its_message`];
 /// `_max_steps_reports_none` needs `max_steps`, which Claude Code sessions don't declare.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_reports_the_wake_directive_its_final_reply_ends_with() {
     let rig = Rig::start("real-claude-code-directives").await;
     let routed = rig.route_through_gateway().await;
@@ -857,7 +857,7 @@ fn stamps_of(entries: &[Value], at: &str) -> Vec<(String, Value)> {
 /// (`_conflict_refused`). `_head_follows_last_run` replans through `session.refresh`, which
 /// Claude Code sessions don't declare yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_serves_the_plans_rich_ui_stamp_on_its_runs_replies() {
     let rig = Rig::start("real-claude-code-rich-ui").await;
     for (session, stamped) in [("cc-stamped", true), ("cc-unstamped", false)] {
@@ -1022,7 +1022,7 @@ fn invocations(rig: &Rig) -> Vec<Value> {
 /// (`_collision`). `_outcome_unknown` stops the module at the provider's forward and
 /// `_cutoff_*` need a cutoff hook: the shared runner serves both, and this rig has neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_relays_user_commands_to_their_provider_and_never_to_claude_code() {
     let rig = Rig::start("real-claude-code-user-commands").await;
     declare_commands(&rig);
@@ -1240,7 +1240,7 @@ async fn real_claude_code_relays_user_commands_to_their_provider_and_never_to_cl
 /// under the same id is its own send, a new run and a second message
 /// (`_third_sender_fresh`). `_undeclared_refused` is for a runner without the group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_successor_sender_retries_and_reads_its_predecessors_send() {
     let rig = Rig::start("real-claude-code-succession").await;
     let binding = rig.binding("cc-succession");
@@ -1329,7 +1329,7 @@ async fn real_claude_code_a_successor_sender_retries_and_reads_its_predecessors_
 /// wake directives and reports none, while running and once cancelled (the conformance
 /// kit's `turn_directives_cancelled_reports_none`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_granted_interrupt_cancels_the_running_turn_for_its_message() {
     let rig = Rig::start("real-claude-code-interrupt").await;
     let binding = rig.binding("cc-interrupt");
@@ -1423,7 +1423,7 @@ async fn real_claude_code_a_granted_interrupt_cancels_the_running_turn_for_its_m
 /// `interrupted` with reason `runner_shutdown`; after the module starts again its result,
 /// its status and the head's last run all say so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_run_a_module_shutdown_cut_records_why() {
     let mut rig = Rig::start("real-claude-code-shutdown-reason").await;
     let binding = rig.binding("cc-shutdown");
@@ -1476,7 +1476,7 @@ async fn real_claude_code_a_run_a_module_shutdown_cut_records_why() {
 /// between the transition and the write, the retraction is refused, and the prompt, once
 /// let go, is written once and runs to its answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_retract_withdraws_only_a_send_not_yet_handed_over() {
     use crate::claude_code::host::{DeliverPause, DELIVER_PAUSES};
     let rig = Rig::start("real-claude-code-retract").await;

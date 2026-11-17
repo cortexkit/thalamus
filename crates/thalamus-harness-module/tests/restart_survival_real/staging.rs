@@ -18,7 +18,7 @@ pub(super) fn no_tools_plan() -> Value {
 
 pub(super) fn config(mock: &Mock) -> Value {
     json!({"opencode2": {
-        "executable": staged("THALAMUS_OPENCODE2_BIN", "OpenCode 2.2.3"),
+        "executable": staged("THALAMUS_OPENCODE2_BIN", "OpenCode 2.3.0"),
         "plugin": repo().join("opencode2-plugin/thalamus"),
         "providers": {"model": "probe/probe", "enabled_providers": ["probe"],
             "provider": {"probe": {"npm": "@ai-sdk/openai-compatible", "name": "Loopback probe",

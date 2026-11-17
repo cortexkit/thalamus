@@ -51,7 +51,6 @@ impl ForkHost for Opencode2Host {
         if let Err(error) = self
             .create_fork_child(
                 &session.launch.project_root,
-                &record.head,
                 &record.child,
                 record.model.clone(),
             )

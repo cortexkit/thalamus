@@ -1,4 +1,4 @@
-//! The runner's compaction on real Claude Code 2.1.318: the model limits the host sizes a
+//! The runner's compaction on real Claude Code 2.1.326: the model limits the host sizes a
 //! session's compaction by, the compaction marker the host has Claude Code write, and the
 //! module's gateway rendering every model request from the session's compaction view
 //! (`.cortexkit/internal-docs/designs/claude-code-compaction.md`, build step C): across a
@@ -69,7 +69,7 @@ async fn claude_codes_limits(root: &Path, port: u16, model: &str) -> (u64, u64) 
     let spec = crate::claude_code::process::Spec {
         executable: PathBuf::from(
             std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
-                .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.318"),
+                .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.326"),
         ),
         folder: folder.clone(),
         project: project.clone(),
@@ -131,7 +131,7 @@ async fn claude_codes_limits(root: &Path, port: u16, model: &str) -> (u64, u64) 
 /// gives other numbers, a pinned version moved included, fails here until the table is
 /// read again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_reports_the_model_limits_the_host_lists() {
     let root = crate::tests::scratch::scratch("real-claude-code-model-limits");
     std::fs::create_dir_all(&root).unwrap();
@@ -297,7 +297,7 @@ pub(super) fn written_marker(rows: &[Value]) -> crate::claude_code::gateway::Wri
 /// Code sent those messages in, and each message of the request after the marker, with
 /// those put back, is known as its entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     let mut rig = Rig::start("real-claude-code-compaction").await;
     let mc = Arc::new(Mc::default());
@@ -612,7 +612,7 @@ fn bodies_from(rig: &Rig, from: usize) -> Vec<String> {
 }
 
 /// `body` without its messages and with the billing header's suffix (the three hex
-/// characters after `cc_version=2.1.318.`, which Claude Code derives from its first
+/// characters after the accepted `cc_version`, which Claude Code derives from its first
 /// message) written as `xxx`: what two requests of one session share apart from their
 /// messages.
 fn outside_messages(body: &str) -> String {
@@ -623,14 +623,37 @@ fn outside_messages(body: &str) -> String {
     }
     let messages = serde_json::from_str::<Body>(body).unwrap().messages.get();
     let mut out = body.replacen(messages, "[]", 1);
-    const VERSION: &str = "cc_version=2.1.318.";
+    let version = format!(
+        "cc_version={}.",
+        crate::claude_code::process::PINNED_VERSION
+    );
     let mut from = 0;
-    while let Some(at) = out[from..].find(VERSION) {
-        let start = from + at + VERSION.len();
+    while let Some(at) = out[from..].find(&version) {
+        let start = from + at + version.len();
         out.replace_range(start..start + 3, "xxx");
         from = start + 3;
     }
     out
+}
+
+#[test]
+fn outside_messages_excludes_only_messages_and_the_pinned_billing_suffix() {
+    let body = |suffix: &str, tail: &str, model: &str| {
+        format!(
+            r#"{{"messages":[{{"role":"user","content":"{suffix}"}}],"system":[{{"type":"text","text":"x-anthropic-billing-header: cc_version={}.{suffix}; cc_entrypoint={tail};"}}],"model":"{model}"}}"#,
+            crate::claude_code::process::PINNED_VERSION
+        )
+    };
+    let before = outside_messages(&body("985", "sdk-cli", "m"));
+    let after = outside_messages(&body("242", "sdk-cli", "m"));
+    assert_eq!(before, after);
+    assert!(before.contains("cc_version="));
+    assert!(before.contains(crate::claude_code::process::PINNED_VERSION));
+    assert_ne!(before, outside_messages(&body("242", "other", "m")));
+    assert_ne!(before, outside_messages(&body("242", "sdk-cli", "other")));
+    let other_version =
+        body("242", "sdk-cli", "m").replace(crate::claude_code::process::PINNED_VERSION, "0.0.0");
+    assert_ne!(before, outside_messages(&other_version));
 }
 
 /// The request's bytes up to and with the first cache marker on its messages: the prefix
@@ -846,7 +869,7 @@ async fn turn_started_in_time(rig: &Rig, binding: &super::super::Binding, send: 
 ///   never held, or with the marker's records in another shape, is refused with an error
 ///   Claude Code doesn't retry, and the stand-in model receives nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and_a_resume() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
@@ -1275,7 +1298,7 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
     drop(gateway);
 }
 
-/// What the stand-in received from the gateway for a session of real Claude Code 2.1.318
+/// What the stand-in received from the gateway for a session of the accepted Claude Code
 /// whose plan names no compaction provider, over three turns (a plain one, a tool turn, a
 /// plain one): each main request's body, with what differs from one run of the test to the
 /// next written as a placeholder: the Claude Code session's id, the device id Claude Code
@@ -1326,20 +1349,21 @@ async fn uncompacted_requests(label: &str) -> Vec<String> {
 }
 
 /// The capture [`real_claude_code_without_a_compaction_provider_forwards_as_before`]
-/// compares with, taken with that test at commit 591b70116, the last build whose gateway
-/// rendered no compaction view for Claude Code: what every session's requests were then.
+/// compares with, recorded on Claude Code 2.1.326 with that test's capture override.
+/// Apart from the billing version and suffix, its four raw requests match the 2.1.318
+/// capture from commit 591b70116, before the gateway rendered compaction views.
 const UNCOMPACTED_CAPTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.318.json"
+    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.326.json"
 );
 
 /// A Claude Code session whose plan names no compaction provider is forwarded exactly as
-/// before the gateway rendered compaction views: every request the stand-in model receives
-/// equals, byte for byte, what it received on that build ([`UNCOMPACTED_CAPTURE`]), so no
-/// existing session's requests change. With `THALAMUS_CC_CAPTURE_TO` naming a file, the
+/// in the recorded baseline: every request the stand-in model receives equals,
+/// byte for byte, the recorded request ([`UNCOMPACTED_CAPTURE`]). With
+/// `THALAMUS_CC_CAPTURE_TO` naming a file, the
 /// test writes what it received there instead, which is how the capture was taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
     let received = uncompacted_requests("real-claude-code-uncompacted").await;
     assert_eq!(received.len(), 4, "a request per step");
@@ -1405,7 +1429,7 @@ async fn holds_the_file(rig: &Rig, reference: &str, file: &Path) {
 /// the runner's whole index with the file), and not at the resumed turn after it. Nothing
 /// is cut or stored again, and the history version stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_reads_its_unchanged_file_again_without_a_rewrite() {
     let mut rig = Rig::start_with("real-claude-code-cleaned-replies", None, &tagged_plans()).await;
     let mc = Arc::new(Mc::default());
@@ -1634,14 +1658,14 @@ async fn image_result_view(keep_one: bool) {
 
 /// Replacing just the text leaves the stored image inside the real host's tool result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_tool_result_view_replaces_output_only() {
     image_result_view(false).await;
 }
 
 /// Both edits select images from the stored result, not the already replaced text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_tool_result_view_replaces_output_and_keeps_one_attachment() {
     image_result_view(true).await;
 }

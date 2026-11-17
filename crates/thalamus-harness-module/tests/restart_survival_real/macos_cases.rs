@@ -131,7 +131,7 @@ fn same_containment_and_private_outputs(module: &ProcessIdentity, record: &Holde
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "macOS: pinned daemon, OpenCode 2.2.3, Pi 1.5.0, Claude Code 2.1.318"]
+#[ignore = "macOS: pinned daemon, OpenCode 2.3.0, Pi 1.5.2, Claude Code 2.1.326"]
 async fn macos_module_kill_keeps_opencode_and_pi_turns_and_process_topology() {
     for harness in ["opencode2", "pi"] {
         let mock = Mock::start();
@@ -478,7 +478,7 @@ async fn macos_claude_code_module_kill_stops_the_old_pid_before_resume() {
         .unwrap();
     let mock = Mock(child, port.trim().parse().unwrap());
     let rig=Rig::start_with_env("macos-claude-kill", json!({"claude_code":{
-        "executable":staged("THALAMUS_CLAUDE_CODE_BIN", "Claude Code 2.1.318"), "version":"2.1.318",
+        "executable":staged("THALAMUS_CLAUDE_CODE_BIN", "Claude Code 2.1.326"), "version":thalamus_harness_module::claude_code::process::PINNED_VERSION,
         "plugin":repo().join("claude-code-plugin/thalamus"),
     }}), json!({"THALAMUS_TEST_CLAUDE_CODE_UPSTREAM":format!("127.0.0.1:{}", mock.1)})).await;
     let sent = rig

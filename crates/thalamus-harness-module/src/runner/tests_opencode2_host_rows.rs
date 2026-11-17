@@ -97,7 +97,7 @@ async fn assert_row(rig: &Rig, binding: &super::super::Binding, code: &str) -> V
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_continuation_host_rows_and_model_request_bytes() {
     let mut requests = Vec::new();
     for declares in [false, true] {
@@ -117,14 +117,26 @@ async fn real_opencode2_continuation_host_rows_and_model_request_bytes() {
             "send_id": "first", "model": model(), "plan": managed()}),
             )
             .await;
-        eprintln!("initial cut run returned {status}");
+        assert_eq!(status["state"], "completed", "{status}");
         let native = native_of(&rig, &binding);
         let rows = settled_rows(&rig, &native).await;
-        assert!(
-            rows.iter()
-                .any(|row| host_code(row) == Some(CONTINUED_AFTER_INTERRUPTION)),
-            "no host interruption row: {rows:?}"
-        );
+        // OpenCode 2.3.0 retries the same request instead of writing a continuation
+        // row. The failed reply remains a numbered assistant, not a host note.
+        let replies: Vec<_> = rows
+            .iter()
+            .filter(|row| row["type"] == "assistant")
+            .collect();
+        assert_eq!(replies.len(), 2, "{rows:?}");
+        let failed = replies[0];
+        assert_eq!(failed["finish"], "error");
+        assert_eq!(failed["error"]["type"], "provider.invalid-output");
+        assert_eq!(failed["content"][0]["text"], "A partial answer.");
+        assert_eq!(replies[1]["content"][0]["text"], "PROBE_DONE");
+        assert!(replies[1].get("error").is_none(), "{rows:?}");
+        assert!(!rows
+            .iter()
+            .any(|row| host_code(row) == Some(CONTINUED_AFTER_INTERRUPTION)));
+        assert_eq!(rig.captures().len(), 2);
         let written = server_api(
             &rig,
             "POST",
@@ -157,12 +169,13 @@ async fn real_opencode2_continuation_host_rows_and_model_request_bytes() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|entry| host_code(&entry["message"]) == Some(CONTINUED_AFTER_INTERRUPTION))
-            .unwrap_or_else(|| panic!("no interrupted-stream continuation: {read}"));
-        assert_eq!(
-            entry["host_parts"][0]["host_code"],
-            CONTINUED_AFTER_INTERRUPTION
-        );
+            .find(|entry| entry["mid"] == failed["id"])
+            .unwrap_or_else(|| panic!("no failed reply: {read}"));
+        assert_eq!(entry["role"], "assistant");
+        assert_eq!(entry["message"]["error"], failed["error"]);
+        assert_eq!(entry["message"]["finish"], "error");
+        assert_eq!(entry["run"]["final"], false);
+        assert!(entry.get("host_parts").is_none(), "{entry}");
         let page = rig
             .call(
                 &provider(&binding),
@@ -176,12 +189,16 @@ async fn real_opencode2_continuation_host_rows_and_model_request_bytes() {
             .iter()
             .find(|row| row["mid"] == entry["mid"])
             .unwrap();
+        assert_eq!(highest_tag(compact), 2, "{compact}");
+        let answer = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == replies[1]["id"])
+            .unwrap();
+        assert_eq!(highest_tag(answer), 3, "{answer}");
+        assert!(compact.get("host_parts").is_none(), "{compact}");
         if declares {
-            assert_eq!(
-                compact["host_parts"],
-                compaction_fact(CONTINUED_AFTER_INTERRUPTION)
-            );
-            assert_row(&rig, &binding, CONTINUED_AFTER_INTERRUPTION).await;
             assert_row(&rig, &binding, CONTINUED_AFTER_RESTART).await;
             assert_row(&rig, &binding, CONTINUED_AFTER_OUTPUT_LIMIT).await;
             record_samples(&rig, &binding, &mc).await;
@@ -228,7 +245,7 @@ pub(super) async fn settled_rows(rig: &Rig, native: &str) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_output_limit_stores_a_coded_host_row_before_the_guard() {
     let mc = Arc::new(super::super::test_providers::Mc::default());
     mc.provides
@@ -310,7 +327,8 @@ async fn record_samples(
         .filter(|entry| host_code(&entry["message"]).is_some())
         .cloned()
         .collect();
-    assert_eq!(entries.len(), 3);
+    // 2.3.0 retries the failed reply without an interruption-continuation row.
+    assert_eq!(entries.len(), 2);
     let mids: Vec<Value> = entries.iter().map(|entry| entry["mid"].clone()).collect();
     let page = rig
         .call(

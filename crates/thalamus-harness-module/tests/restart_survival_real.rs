@@ -18,10 +18,10 @@
 //! `probes/harness-llm-runner-conformance/linux-kit.sh` stages:
 //! - `THALAMUS_SUBCONSCIOUS_ROOT`: a subconscious checkout at the daemon pin in
 //!   `Cargo.toml`, and optionally `THALAMUS_SUBCONSCIOUS_BIN`, its `ck-subc` build;
-//! - `THALAMUS_OPENCODE2_BIN`: OpenCode 2.2.3;
-//! - `THALAMUS_CLAUDE_CODE_BIN`: Claude Code 2.1.318, as `probes/claude-code-linux/fetch.sh`
+//! - `THALAMUS_OPENCODE2_BIN`: OpenCode 2.3.0;
+//! - `THALAMUS_CLAUDE_CODE_BIN`: Claude Code 2.1.326, as `probes/claude-code-linux/fetch.sh`
 //!   stages it;
-//! - `PI_BIN`: Pi 1.5.0.
+//! - `PI_BIN`: Pi 1.5.2.
 //!
 //! The file builds only with the `restart-survival-real` feature (see this crate's
 //! `Cargo.toml`), so no other test run starts these cases. macOS stages the same accepted
@@ -95,16 +95,16 @@ impl Hosts {
     /// folder for the private homes those checks run with, so none reads or writes the
     /// person's own.
     async fn staged(scratch: &Path) -> Self {
-        let opencode2 = staged("THALAMUS_OPENCODE2_BIN", "OpenCode 2.2.3");
+        let opencode2 = staged("THALAMUS_OPENCODE2_BIN", "OpenCode 2.3.0");
         assert_eq!(
             version(&opencode2, &scratch.join("opencode2")),
-            "opencode v2.2.3",
+            "opencode v2.3.0",
             "{}",
             opencode2.display()
         );
         let claude_code = staged(
             "THALAMUS_CLAUDE_CODE_BIN",
-            "Claude Code 2.1.318, as probes/claude-code-linux/fetch.sh stages it",
+            "Claude Code 2.1.326, as probes/claude-code-linux/fetch.sh stages it",
         );
         // The check the module's Claude Code host makes before its first session, under
         // the same private environment.
@@ -114,12 +114,12 @@ impl Hosts {
         )
         .await
         .unwrap_or_else(|error| panic!("{error}"));
-        let pi = staged("PI_BIN", "Pi 1.5.0");
+        let pi = staged("PI_BIN", "Pi 1.5.2");
         // The one Pi release the module starts hosted heads from and lets heads attach
         // from (`SUPPORTED_PI_VERSIONS` in src/pi_head/open.rs).
         assert_eq!(
             version(&pi, &scratch.join("pi")),
-            "1.5.0",
+            "1.5.2",
             "{}",
             pi.display()
         );
@@ -734,11 +734,11 @@ fn node_dir() -> PathBuf {
         .expect("node on PATH")
 }
 
-/// The module configuration for hosted Pi heads: Pi 1.5.0 from `PI_BIN` on the Node found
+/// The module configuration for hosted Pi heads: Pi 1.5.2 from `PI_BIN` on the Node found
 /// on `PATH`, kept offline.
 fn pi_config() -> Value {
     json!({"pi": {"hosted_heads": {
-        "pi": staged("PI_BIN", "Pi 1.5.0"),
+        "pi": staged("PI_BIN", "Pi 1.5.2"),
         "node": node_dir(),
         "env": {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1", "PI_TELEMETRY": "0"},
     }}})

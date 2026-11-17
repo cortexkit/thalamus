@@ -1,4 +1,4 @@
-//! `session.export` on a real OpenCode 2.2.3 server: a head with two turns, a ride on a
+//! `session.export` on a real OpenCode 2.3.0 server: a head with two turns, a ride on a
 //! tool result, a steer and a plan-template send is refused while a turn runs and while a
 //! send waits, then exported held and idle. The file is OpenCode's own export byte for
 //! byte, the answer's digest, count, newest message and tag floor match it, and the side
@@ -41,7 +41,7 @@ impl Rig {
             .try_init();
         let executable = PathBuf::from(
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
-                .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.2.3"),
+                .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.3.0"),
         );
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut model = std::process::Command::new("python3")
@@ -258,7 +258,7 @@ fn head_plan(template: &cortexkit_role_llm_runner::delivery_order::Template) -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_head_exports_for_broca() {
     let rig = Rig::start("real-opencode2-export").await;
     let session = "ses_exportforbroca01";

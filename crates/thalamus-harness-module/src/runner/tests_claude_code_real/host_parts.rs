@@ -1,4 +1,4 @@
-//! Host facts on a real Claude Code 2.1.318 session (`runner::host_parts`): a stopped turn
+//! Host facts on a real Claude Code 2.1.326 session (`runner::host_parts`): a stopped turn
 //! leaves Claude Code's interrupt marker in the stopped prompt's message, which the next
 //! request sends merged with the prompt, and a person's prompt of the same text follows.
 use super::*;
@@ -118,7 +118,7 @@ async fn reads(rig: &Rig, binding: &super::super::Binding) -> (Value, Value, Val
 /// answer; neither step is needed merely to trigger the interruption merge. The runner
 /// keeps the earlier entries on the same line without reading their bodies from the host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_marks_interrupt_parts_and_rewrites_history_in_place_during_a_resumed_tool_turn_without_kept_body_reads(
 ) {
     let mut rig = Rig::start("real-claude-code-host-parts").await;
@@ -300,7 +300,7 @@ async fn real_claude_code_marks_interrupt_parts_and_rewrites_history_in_place_du
 /// that carries host facts marks those words as host text, code `no_visible_output`, so
 /// they never read as the person's; the prompt's own text is not marked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_marks_its_ask_for_visible_output_as_host_text() {
     use crate::claude_code::journal::host_parts::{NO_VISIBLE_OUTPUT, NO_VISIBLE_OUTPUT_CODE};
     let rig = Rig::start("real-claude-code-visible-output").await;

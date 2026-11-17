@@ -410,7 +410,7 @@ pub struct Subject {
     daemon: PathBuf,
     harness: PathBuf,
     provider: PathBuf,
-    /// The host's executable: stock OpenCode 2.2.3, or Claude Code at the version the
+    /// The host's executable: stock OpenCode 2.3.0, or Claude Code at the version the
     /// module pins.
     executable: PathBuf,
     repo: PathBuf,
@@ -441,13 +441,13 @@ fn version_of(executable: &Path) -> String {
     String::from_utf8(version.stdout).unwrap().trim().to_owned()
 }
 
-/// Stock OpenCode 2.2.3, named by `THALAMUS_OPENCODE2_BIN`.
+/// Stock OpenCode 2.3.0, named by `THALAMUS_OPENCODE2_BIN`.
 fn opencode2_executable() -> PathBuf {
     let opencode = PathBuf::from(
         std::env::var_os("THALAMUS_OPENCODE2_BIN")
-            .expect("set THALAMUS_OPENCODE2_BIN to private stock OpenCode 2.2.3"),
+            .expect("set THALAMUS_OPENCODE2_BIN to private stock OpenCode 2.3.0"),
     );
-    assert_eq!(version_of(&opencode), "opencode v2.2.3");
+    assert_eq!(version_of(&opencode), "opencode v2.3.0");
     opencode
 }
 

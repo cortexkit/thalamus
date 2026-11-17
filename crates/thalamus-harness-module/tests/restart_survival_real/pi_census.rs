@@ -104,7 +104,7 @@ fn snapshot(
 }
 
 #[test]
-#[ignore = "needs macOS and real Pi 1.5.0 on Node 24.11.1; starts no daemon"]
+#[ignore = "needs macOS and real Pi 1.5.2 on Node 24.11.1; starts no daemon"]
 fn a_title_change_cannot_hide_a_real_pi_from_the_test_census() {
     let root = scratch::scratch("macos-pi-census");
     let home = root.join("home");
@@ -139,7 +139,7 @@ fn a_title_change_cannot_hide_a_real_pi_from_the_test_census() {
     let node_path = node.image_path().to_path_buf();
     let private_node = node.folder();
     let name = format!("census-{}", uuid::Uuid::new_v4());
-    let mut command = Command::new(staged("PI_BIN", "Pi 1.5.0"));
+    let mut command = Command::new(staged("PI_BIN", "Pi 1.5.2"));
     command
         .args(["--mode", "rpc", "--session"])
         .arg(&session)

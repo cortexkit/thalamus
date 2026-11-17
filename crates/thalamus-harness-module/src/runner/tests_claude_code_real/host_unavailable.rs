@@ -59,7 +59,7 @@ async fn failed_start(label: &str) -> (Rig, Binding, String, crate::runner::Send
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3"]
 async fn real_claude_code_host_unavailable_retires_before_a_delayed_start_and_never_writes() {
     let (rig, binding, id, send) = failed_start("real-claude-host-unavailable").await;
     let reference = binding.session_ref().unwrap();
@@ -153,7 +153,7 @@ async fn real_claude_code_host_unavailable_retires_before_a_delayed_start_and_ne
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3"]
 async fn real_claude_code_host_unavailable_start_succeeding_at_minute_four_delivers() {
     let (rig, binding, id, send) = failed_start("real-claude-start-recovers").await;
     let reference = binding.session_ref().unwrap();

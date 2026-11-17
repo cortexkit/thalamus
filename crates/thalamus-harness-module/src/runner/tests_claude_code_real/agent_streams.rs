@@ -1,4 +1,4 @@
-//! Agent streams on real Claude Code 2.1.318: a session's file streamed to a stand-in
+//! Agent streams on real Claude Code 2.1.326: a session's file streamed to a stand-in
 //! session door while it runs turns with a plan tool call and an edit, then, with Claude
 //! Code stopped, deleted and rebuilt from the stream for Claude Code to resume.
 use super::{model, plan, Rig};
@@ -50,7 +50,7 @@ fn sent_with(rig: &Rig, text: &str) -> String {
 /// fifth turn, and the rebuilt session's request for the same fifth prompt is byte for byte
 /// the one sent before the deletion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_session_file_is_rebuilt_exactly_from_its_stream() {
     let plans = json!({"cc-edit": [
         {"text": "Editing.", "tools": [{"name": EDIT,

@@ -46,7 +46,7 @@ test("version_is_read_from_the_executing_pi_package_not_an_extension_dependency"
   await assert.rejects(readPiVersion({ entry: bin }), /unknown_pi_install/);
   await assert.rejects(readPiVersion({ entry: join(root, "missing") }));
 });
-function fixture({ version = "1.5.0", settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead,
+function fixture({ version = "1.5.2", settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead,
   launch = LAUNCH, runControl = "rpc", holder }: {
   version?: string;
   // Pi's settings as a test writes them, including ones that aren't settings at all.
@@ -117,7 +117,7 @@ async function refused(f: ReturnType<typeof fixture>, reason: RegExp) {
 }
 
 test("supported_versions_attach_with_project_metadata_and_the_launch_token_without_persona", async () => {
-  for (const version of ["1.5.0"]) {
+  for (const version of ["1.5.2"]) {
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
     assert.deepEqual(f.opens, [{ session_id: "head-session", session_file: "/project/head-session.jsonl", cwd: "/project",
@@ -177,7 +177,7 @@ test("a_held_head_attaches_through_its_holder_and_a_link_it_couldnt_read_is_name
 });
 
 test("unsupported_versions_do_not_attach", async () => {
-  for (const version of ["1.2.0", "1.3.0", "1.3.1", "1.4.0", "1.4.0-dev", "1.5.1", "2.0.0", "", undefined]) {
+  for (const version of ["1.2.0", "1.3.0", "1.3.1", "1.4.0", "1.4.0-dev", "1.5.0", "1.5.1", "2.0.0", "", undefined]) {
     const f = fixture();
     // Supplying undefined explicitly must not fall back to the fixture's default.
     const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => version, connect: () => assert.fail("unsupported version connected") });
@@ -286,7 +286,7 @@ test("shutdown_during_open_cannot_publish_an_attached_session", async () => {
   const f = fixture();
   let finish!: (state: unknown) => void;
   let closes = 0;
-  const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => "1.5.0", connect: () => fake<HeadConnection>({
+  const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => "1.5.2", connect: () => fake<HeadConnection>({
     open: () => new Promise((resolve) => { finish = resolve; }), close: () => { closes++; },
   }) });
   void f.start();
@@ -305,7 +305,7 @@ test("shutdown_during_open_cannot_publish_an_attached_session", async () => {
 test("session_start_starts_the_attach_and_returns_before_the_module_answers", async () => {
   const f = fixture();
   let finish: ((state: unknown) => void) | undefined;
-  const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => "1.5.0", connect: () => fake<HeadConnection>({
+  const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => "1.5.2", connect: () => fake<HeadConnection>({
     open: () => new Promise((resolve) => { finish = resolve; }), close() {},
   }) });
   const returned = f.hooks.get("session_start")!({}, f.ctx);
@@ -332,7 +332,7 @@ test("no_launch_descriptor_selects_head_mode", async () => {
   const connection = fake<HeadConnection>({ open: async (payload: OpenBody) => { opens.push(payload); return { lineage: "head-lineage", first_ordinal: 0, run_control: "rpc" }; },
     watch: () => new Promise(() => {}), close() {} });
   const env = { THALAMUS_HEAD_LAUNCH: LAUNCH };
-  const head = thalamus(pi, { env, headOptions: { readVersion: async () => "1.5.0", connect: () => connection },
+  const head = thalamus(pi, { env, headOptions: { readVersion: async () => "1.5.2", connect: () => connection },
     compose: { loadHelpers: async () => ({ toMessages: () => [] }) } });
   assert.deepEqual(env, {}, "the launch token stays where Pi's tools would inherit it");
   await pi.emit("session_start", {}, ctx);

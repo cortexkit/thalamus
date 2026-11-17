@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Pin OpenCode 2.2.3's glibc x64 Linux package.
-url=https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.2.3.tgz
-archive_sha256=0cc8c2faf86f4f4950404b4d94ce73888d1aa99861becc1c8b429e9571819c4c
-binary_sha256=0e6eead6a9df15941ca5d122a22304b0f641f664242be11da7da10f6e19eba01
+# Pin OpenCode 2.3.0's glibc x64 Linux package.
+url=https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.3.0.tgz
+archive_sha256=408f854b5fac7857a3b4df4e783d3a8b70f5cc8c7c3187aac09c5be0576c14ae
+binary_sha256=2e0e4656521ca56e5ba16a00d48429958b8105b3fa6466710a4350e68759381f
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 if [[ $# -gt 1 ]]; then
     echo "Usage: $0 [destination-directory]" >&2
     exit 2
 fi
 if [[ $(uname -s) == Darwin ]]; then
-    default="$HOME/Work/Projects/CortexKit-scratch/opencode-linux-2.2.3"
+    default="$HOME/Work/Projects/CortexKit-scratch/opencode-linux-2.3.0"
 else
-    default="$root/target/opencode-linux-2.2.3"
+    default="$root/target/opencode-linux-2.3.0"
 fi
 destination=${1:-$default}
 mkdir -p "$destination"
@@ -40,4 +40,4 @@ verify "$stage/package/bin/opencode" "$binary_sha256"
 chmod 755 "$stage/package/bin/opencode"
 mv -f "$stage/package/bin/opencode" "$destination/opencode"
 # Never execute the Linux binary while staging it on a Mac.
-echo "Staged Linux x64 OpenCode 2.2.3: $destination/opencode"
+echo "Staged Linux x64 OpenCode 2.3.0: $destination/opencode"

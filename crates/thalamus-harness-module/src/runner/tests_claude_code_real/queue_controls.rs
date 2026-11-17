@@ -297,7 +297,7 @@ impl Drop for Probe {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_queue_later_and_capabilities() {
     let mut p = Probe::start("cc-queue-later").await;
     p.user(FIRST, "[[script:queue-tool]] QUEUE_FIRST", None)
@@ -343,7 +343,7 @@ async fn real_claude_code_queue_later_and_capabilities() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_queue_cancel_pending_and_taken() {
     let mut p = Probe::start("cc-queue-cancel").await;
     p.user(FIRST, "[[script:queue-tool]] QUEUE_FIRST", None)
@@ -477,19 +477,19 @@ async fn send_now(streaming: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_queue_send_now_during_tool() {
     send_now(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_queue_send_now_during_stream() {
     send_now(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_queue_cancel_then_resend_steers() {
     let mut p = Probe::start("cc-queue-resend").await;
     p.user(FIRST, "[[script:queue-tool]] QUEUE_FIRST", None)
@@ -530,7 +530,7 @@ async fn real_claude_code_queue_cancel_then_resend_steers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_queue_restart_waiting() {
     let mut p = Probe::start("cc-queue-restart").await;
     p.user(FIRST, "[[script:queue-tool]] QUEUE_FIRST", None)

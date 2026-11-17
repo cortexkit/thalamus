@@ -1,4 +1,4 @@
-//! Agent streams on a real OpenCode 2.2.3 server: a head streamed to a stand-in session
+//! Agent streams on a real OpenCode 2.3.0 server: a head streamed to a stand-in session
 //! door while it runs turns with a shell call and an edit, deleted from the server, and
 //! rebuilt from its stream through OpenCode's import; and a turn that completes while the
 //! door answers nothing.
@@ -97,7 +97,7 @@ async fn settled_export(
 /// from what an import renumbers or re-homes, and the model request the rebuilt session
 /// sends next is byte for byte the one the original sent for the same prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_is_rebuilt_exactly_from_its_stream() {
     let rig = rig("agent-streams-opencode2").await;
     let binding = rig.binding("ses_agentstream");
@@ -182,7 +182,7 @@ async fn real_opencode2_session_is_rebuilt_exactly_from_its_stream() {
 /// own store, and the host only notes a change to it. The turn's time is measured against
 /// the turn before it, taken with no producer running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_turn_never_waits_on_a_stalled_stream() {
     let rig = rig("agent-streams-stalled-door").await;
     let binding = rig.binding("ses_stalled");

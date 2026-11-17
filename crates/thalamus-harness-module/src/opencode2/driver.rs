@@ -1239,7 +1239,7 @@ async fn next_event(
 }
 
 /// Which of OpenCode 2's session events can change what the runner takes in, by type.
-/// Read from OpenCode 2.2.3's `@opencode/schema` (`session-event.ts` `Definitions` and
+/// Read from OpenCode 2.3.0's `@opencode/schema` (`session-event.ts` `Definitions` and
 /// `session-status-event.ts`) and from how its core stores each one
 /// (`session/message-updater.ts` and the session projector): an event that adds,
 /// completes, updates or removes a message row, changes the inbox, or ends an execution
@@ -1265,6 +1265,7 @@ pub(crate) mod effect {
     pub(crate) const STREAM: &[&str] = &[
         "session.step.started",
         "session.step.streamed",
+        "session.step.first-token",
         "session.text.started",
         "session.text.delta",
         "session.text.ended",
@@ -1354,10 +1355,10 @@ pub(crate) mod effect {
     mod tests {
         use super::*;
 
-        /// Every session event OpenCode 2.2.3 defines is listed exactly once, and only
+        /// Every session event OpenCode 2.3.0 defines is listed exactly once, and only
         /// the reply's own streaming and bookkeeping events start no pass.
         #[test]
-        fn every_opencode_2_2_3_session_event_is_listed_once() {
+        fn every_opencode_2_3_0_session_event_is_listed_once() {
             // `SessionEvent.Definitions`, its durable-only `usage.recorded` and
             // `message.content.updated`, and `SessionStatusEvent.Definitions`.
             let defined = [
@@ -1389,6 +1390,7 @@ pub(crate) mod effect {
                 "session.shell.ended",
                 "session.step.started",
                 "session.step.streamed",
+                "session.step.first-token",
                 "session.step.ended",
                 "session.step.failed",
                 "session.text.started",
@@ -1429,6 +1431,7 @@ pub(crate) mod effect {
                 "session.text.delta",
                 "session.reasoning.delta",
                 "session.step.started",
+                "session.step.first-token",
             ] {
                 assert_eq!(of(kind), Effect::Stream, "{kind}");
             }

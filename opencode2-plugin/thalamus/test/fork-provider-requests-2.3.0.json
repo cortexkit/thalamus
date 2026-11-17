@@ -1,0 +1,1098 @@
+[
+  {
+    "captures": [
+      {
+        "path": "/v1/messages",
+        "body": {
+          "model": "claude-opus-5-5",
+          "system": [
+            {
+              "type": "text",
+              "text": "Frozen OpenCode 2 system",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "First head turn.",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                }
+              ]
+            }
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "bash from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "edit",
+              "description": "edit from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "read",
+              "description": "read from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "ask",
+              "description": "ask from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "browser_use",
+              "description": "browser_use from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "computer_use",
+              "description": "computer_use from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "knowhow",
+              "description": "knowhow from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "sidekick",
+              "description": "sidekick from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              },
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "stream": true,
+          "max_tokens": 1024,
+          "thinking": {
+            "type": "adaptive",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          }
+        },
+        "headers": {
+          "user-agent": "opencode/latest/2.3.0/cli",
+          "x-opencode-session": "ses_1be8cc92e4554674872caea47a666653",
+          "x-opencode-session-id": "ses_1be8cc92e4554674872caea47a666653",
+          "x-session-affinity": "ses_1be8cc92e4554674872caea47a666653",
+          "x-session-id": "ses_1be8cc92e4554674872caea47a666653"
+        }
+      },
+      {
+        "path": "/v1/messages",
+        "body": {
+          "model": "claude-opus-5-5",
+          "system": [
+            {
+              "type": "text",
+              "text": "Frozen OpenCode 2 system",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "First head turn."
+                }
+              ]
+            },
+            {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "PROBE_DONE"
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Second head turn.",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                }
+              ]
+            }
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "bash from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "edit",
+              "description": "edit from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "read",
+              "description": "read from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "ask",
+              "description": "ask from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "browser_use",
+              "description": "browser_use from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "computer_use",
+              "description": "computer_use from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "knowhow",
+              "description": "knowhow from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "sidekick",
+              "description": "sidekick from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              },
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "stream": true,
+          "max_tokens": 1024,
+          "thinking": {
+            "type": "adaptive",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          }
+        },
+        "headers": {
+          "user-agent": "opencode/latest/2.3.0/cli",
+          "x-opencode-session": "ses_1be8cc92e4554674872caea47a666653",
+          "x-opencode-session-id": "ses_1be8cc92e4554674872caea47a666653",
+          "x-session-affinity": "ses_1be8cc92e4554674872caea47a666653",
+          "x-session-id": "ses_1be8cc92e4554674872caea47a666653"
+        }
+      },
+      {
+        "path": "/v1/messages",
+        "body": {
+          "model": "claude-opus-5-5",
+          "system": [
+            {
+              "type": "text",
+              "text": "Frozen OpenCode 2 system",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "First head turn."
+                }
+              ]
+            },
+            {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "PROBE_DONE"
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Second head turn."
+                }
+              ]
+            },
+            {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "PROBE_DONE"
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "FORK_FIRST private question",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                }
+              ]
+            }
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "bash from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "edit",
+              "description": "edit from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "read",
+              "description": "read from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "ask",
+              "description": "ask from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "browser_use",
+              "description": "browser_use from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "computer_use",
+              "description": "computer_use from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "knowhow",
+              "description": "knowhow from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "sidekick",
+              "description": "sidekick from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              },
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "stream": true,
+          "max_tokens": 1024,
+          "thinking": {
+            "type": "adaptive",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          }
+        },
+        "headers": {
+          "user-agent": "opencode/latest/2.3.0/cli",
+          "x-opencode-parent-session-id": "ses_1be8cc92e4554674872caea47a666653",
+          "x-opencode-session": "ses_1be8cc92e4554674872caea47a666653",
+          "x-opencode-session-id": "ses_fork85f2222c67da46ffbf93eb85c0a67a3d",
+          "x-session-affinity": "ses_1be8cc92e4554674872caea47a666653",
+          "x-session-id": "ses_1be8cc92e4554674872caea47a666653"
+        }
+      },
+      {
+        "path": "/v1/messages",
+        "body": {
+          "model": "claude-opus-5-5",
+          "system": [
+            {
+              "type": "text",
+              "text": "Frozen OpenCode 2 system",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "First head turn."
+                }
+              ]
+            },
+            {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "PROBE_DONE"
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Second head turn."
+                }
+              ]
+            },
+            {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "PROBE_DONE"
+                }
+              ]
+            },
+            {
+              "role": "user",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "<subagent sessionID=\"ses_fork85f2222c67da46ffbf93eb85c0a67a3d\" state=\"completed\" description=\"Subagent\">\nPROBE_DONE\n</subagent>",
+                  "cache_control": {
+                    "type": "ephemeral"
+                  }
+                }
+              ]
+            }
+          ],
+          "tools": [
+            {
+              "name": "bash",
+              "description": "bash from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "edit",
+              "description": "edit from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "read",
+              "description": "read from aft",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "ask",
+              "description": "ask from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "browser_use",
+              "description": "browser_use from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "computer_use",
+              "description": "computer_use from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "knowhow",
+              "description": "knowhow from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              }
+            },
+            {
+              "name": "sidekick",
+              "description": "sidekick from prefrontal-core",
+              "input_schema": {
+                "properties": {},
+                "type": "object"
+              },
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ],
+          "stream": true,
+          "max_tokens": 1024,
+          "thinking": {
+            "type": "adaptive",
+            "block_binding": {
+              "prefix_mismatch_behavior": "drop_block"
+            }
+          }
+        },
+        "headers": {
+          "user-agent": "opencode/latest/2.3.0/cli",
+          "x-opencode-session": "ses_1be8cc92e4554674872caea47a666653",
+          "x-opencode-session-id": "ses_1be8cc92e4554674872caea47a666653",
+          "x-session-affinity": "ses_1be8cc92e4554674872caea47a666653",
+          "x-session-id": "ses_1be8cc92e4554674872caea47a666653"
+        }
+      }
+    ]
+  },
+  {
+    "captures": [
+      {
+        "path": "/v1/chat/completions",
+        "body": {
+          "model": "probe",
+          "messages": [
+            {
+              "role": "system",
+              "content": "Frozen OpenCode 2 system"
+            },
+            {
+              "role": "user",
+              "content": "First head turn."
+            }
+          ],
+          "tools": [
+            {
+              "type": "function",
+              "function": {
+                "name": "bash",
+                "description": "bash from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "edit",
+                "description": "edit from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "read",
+                "description": "read from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "ask",
+                "description": "ask from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "browser_use",
+                "description": "browser_use from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "computer_use",
+                "description": "computer_use from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "knowhow",
+                "description": "knowhow from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "sidekick",
+                "description": "sidekick from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            }
+          ],
+          "stream": true,
+          "stream_options": {
+            "include_usage": true
+          },
+          "max_completion_tokens": 1024
+        },
+        "headers": {
+          "user-agent": "opencode/latest/2.3.0/cli",
+          "x-opencode-session": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-opencode-session-id": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-session-affinity": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-session-id": "ses_bd9e49923ec745b785d46c42ad4b65f4"
+        }
+      },
+      {
+        "path": "/v1/chat/completions",
+        "body": {
+          "model": "probe",
+          "messages": [
+            {
+              "role": "system",
+              "content": "Frozen OpenCode 2 system"
+            },
+            {
+              "role": "user",
+              "content": "First head turn."
+            },
+            {
+              "role": "assistant",
+              "content": "PROBE_DONE"
+            },
+            {
+              "role": "user",
+              "content": "Second head turn."
+            }
+          ],
+          "tools": [
+            {
+              "type": "function",
+              "function": {
+                "name": "bash",
+                "description": "bash from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "edit",
+                "description": "edit from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "read",
+                "description": "read from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "ask",
+                "description": "ask from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "browser_use",
+                "description": "browser_use from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "computer_use",
+                "description": "computer_use from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "knowhow",
+                "description": "knowhow from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "sidekick",
+                "description": "sidekick from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            }
+          ],
+          "stream": true,
+          "stream_options": {
+            "include_usage": true
+          },
+          "max_completion_tokens": 1024
+        },
+        "headers": {
+          "user-agent": "opencode/latest/2.3.0/cli",
+          "x-opencode-session": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-opencode-session-id": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-session-affinity": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-session-id": "ses_bd9e49923ec745b785d46c42ad4b65f4"
+        }
+      },
+      {
+        "path": "/v1/chat/completions",
+        "body": {
+          "model": "probe",
+          "messages": [
+            {
+              "role": "system",
+              "content": "Frozen OpenCode 2 system"
+            },
+            {
+              "role": "user",
+              "content": "First head turn."
+            },
+            {
+              "role": "assistant",
+              "content": "PROBE_DONE"
+            },
+            {
+              "role": "user",
+              "content": "Second head turn."
+            },
+            {
+              "role": "assistant",
+              "content": "PROBE_DONE"
+            },
+            {
+              "role": "user",
+              "content": "FORK_FIRST private question"
+            }
+          ],
+          "tools": [
+            {
+              "type": "function",
+              "function": {
+                "name": "bash",
+                "description": "bash from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "edit",
+                "description": "edit from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "read",
+                "description": "read from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "ask",
+                "description": "ask from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "browser_use",
+                "description": "browser_use from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "computer_use",
+                "description": "computer_use from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "knowhow",
+                "description": "knowhow from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "sidekick",
+                "description": "sidekick from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            }
+          ],
+          "stream": true,
+          "stream_options": {
+            "include_usage": true
+          },
+          "max_completion_tokens": 1024
+        },
+        "headers": {
+          "user-agent": "opencode/latest/2.3.0/cli",
+          "x-opencode-parent-session-id": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-opencode-session": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-opencode-session-id": "ses_forkbb78f4365dca42178fe7c0c6d8d9351c",
+          "x-session-affinity": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-session-id": "ses_bd9e49923ec745b785d46c42ad4b65f4"
+        }
+      },
+      {
+        "path": "/v1/chat/completions",
+        "body": {
+          "model": "probe",
+          "messages": [
+            {
+              "role": "system",
+              "content": "Frozen OpenCode 2 system"
+            },
+            {
+              "role": "user",
+              "content": "First head turn."
+            },
+            {
+              "role": "assistant",
+              "content": "PROBE_DONE"
+            },
+            {
+              "role": "user",
+              "content": "Second head turn."
+            },
+            {
+              "role": "assistant",
+              "content": "PROBE_DONE"
+            },
+            {
+              "role": "user",
+              "content": "<subagent sessionID=\"ses_forkbb78f4365dca42178fe7c0c6d8d9351c\" state=\"completed\" description=\"Subagent\">\nPROBE_DONE\n</subagent>"
+            }
+          ],
+          "tools": [
+            {
+              "type": "function",
+              "function": {
+                "name": "bash",
+                "description": "bash from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "edit",
+                "description": "edit from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "read",
+                "description": "read from aft",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "ask",
+                "description": "ask from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "browser_use",
+                "description": "browser_use from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "computer_use",
+                "description": "computer_use from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "knowhow",
+                "description": "knowhow from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "sidekick",
+                "description": "sidekick from prefrontal-core",
+                "parameters": {
+                  "properties": {},
+                  "type": "object"
+                },
+                "strict": false
+              }
+            }
+          ],
+          "stream": true,
+          "stream_options": {
+            "include_usage": true
+          },
+          "max_completion_tokens": 1024
+        },
+        "headers": {
+          "user-agent": "opencode/latest/2.3.0/cli",
+          "x-opencode-session": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-opencode-session-id": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-session-affinity": "ses_bd9e49923ec745b785d46c42ad4b65f4",
+          "x-session-id": "ses_bd9e49923ec745b785d46c42ad4b65f4"
+        }
+      }
+    ]
+  }
+]

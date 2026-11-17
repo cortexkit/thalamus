@@ -5,6 +5,63 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 
+#[tokio::test]
+async fn a_fork_session_is_rooted_in_the_heads_explicit_location() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Some(sent)));
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(socket),
+                service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                    let sent = sent.clone();
+                    async move {
+                        assert_eq!(request.method(), "POST");
+                        assert_eq!(request.uri().path(), "/api/session");
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        sent.lock()
+                            .unwrap()
+                            .take()
+                            .unwrap()
+                            .send(serde_json::from_slice::<Value>(&body).unwrap())
+                            .unwrap();
+                        Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .header(hyper::header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(bytes::Bytes::from_static(
+                                    br#"{"data":{"id":"ses_fork"}}"#,
+                                )))
+                                .unwrap(),
+                        )
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+    });
+    let client = Client::new(ServerEndpoint {
+        base_url: format!("http://{address}"),
+        password: "test-secret".into(),
+    })
+    .unwrap();
+    let model = json!({"providerID": "probe", "id": "probe"});
+    client
+        .create_child_session("ses_fork", "/head/location", model.clone())
+        .await
+        .unwrap();
+    // A parentID would cause 2.3.0 to report the fork's answer into the head.
+    assert_eq!(
+        received.await.unwrap(),
+        json!({
+            "id": "ses_fork", "location": {"directory": "/head/location"}, "model": model,
+        })
+    );
+    server.abort();
+}
+
 #[test]
 fn only_session_import_gets_the_whole_history_mutation_budget() {
     assert_eq!(
