@@ -8301,17 +8301,6 @@ async fn real_pi_tag_read_answers_a_person_message() {
         })
         .cloned()
         .unwrap_or_else(|| panic!("no person entry: {facts}"));
-    let person_mid = person["mid"].as_str().unwrap().to_owned();
-    let tag: u64 = f
-        .store
-        .with_read(|conn| {
-            conn.query_row(
-                "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 ORDER BY number LIMIT 1",
-                rusqlite::params![reference, person_mid],
-                |row| row.get::<_, i64>(0),
-            )
-        })
-        .unwrap() as u64;
     let requests = captures(port);
     let citing = requests
         .iter()
@@ -8321,12 +8310,19 @@ async fn real_pi_tag_read_answers_a_person_message() {
                 .contains("TOOL_TURN cite")
         })
         .unwrap_or_else(|| panic!("no request carried the citing turn: {requests:?}"));
-    assert!(
-        citing["body"]["messages"]
-            .to_string()
-            .contains(&format!("\u{a7}{tag}\u{a7}")),
-        "the request didn't show number {tag}: {citing}"
-    );
+    // The number the model was shown in front of the person's words. Requests that go out
+    // without asking the module record no shown numbers, so the request itself is where
+    // the number comes from; the tag read must resolve it all the same.
+    let shown = citing["body"]["messages"].to_string();
+    let before = shown
+        .find("PERSON_WORDS")
+        .map(|at| &shown[..at])
+        .unwrap_or_else(|| panic!("the citing request doesn't hold the person's words: {citing}"));
+    let tag: u64 = before
+        .rsplit('\u{a7}')
+        .nth(1)
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("no number shown before the person's words: {citing}"));
     let call_key: String = f
         .store
         .with_read(|conn| {
