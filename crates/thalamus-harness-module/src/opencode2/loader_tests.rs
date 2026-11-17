@@ -68,6 +68,10 @@ async fn plugin_loader_oc2_registrations_restore_only_live_location_tools_and_al
     assert_eq!(elsewhere["plugin"], registrations["plugin"]);
     let legacy = endpoint_for(&f);
     assert_eq!(
+        legacy.exchange("wrong", "/unknown", json!({})).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
         legacy
             .exchange(
                 legacy.token(),

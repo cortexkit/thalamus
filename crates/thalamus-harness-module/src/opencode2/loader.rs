@@ -29,15 +29,26 @@ impl Opencode2Host {
         self.loader.health().1
     }
     pub(crate) fn loader_location(&self, session: &str) -> Option<String> {
-        self.attached
+        let attached = self
+            .attached
             .lock()
             .unwrap()
             .values()
             .find(|s| s.session.0 == session)
-            .map(|s| s.directory.clone())
+            .map(|s| s.directory.clone());
+        attached.or_else(|| {
+            let flight = self.forks.flight(session)?;
+            self.runner
+                .get()?
+                .upgrade()?
+                .session(&flight.session_ref)
+                .ok()
+                .flatten()
+                .map(|s| s.project_root)
+        })
     }
 
-    pub(super) async fn loader_ready(&self, client: &Client, session: &str) -> Result<(), String> {
+    pub(crate) async fn loader_ready(&self, client: &Client, session: &str) -> Result<(), String> {
         let Some(loader) = &self.config.loader else {
             return Ok(());
         };

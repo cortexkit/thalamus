@@ -120,12 +120,14 @@ impl Reports {
         report.heard_ms = crate::now().0;
     }
 
+    /// Setup reports `none` before its first import. That report is useful on health,
+    /// but cannot prove that the location is ready to receive a prompt.
     pub(crate) fn reported(&self, location: &str) -> bool {
         let state = self.state.lock().unwrap();
         state
             .reports
             .get(location)
-            .is_some_and(|r| r.heard >= state.since)
+            .is_some_and(|r| r.version != "none" && r.heard >= state.since)
     }
 
     pub(crate) fn reset(&self) {

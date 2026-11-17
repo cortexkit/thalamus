@@ -94,6 +94,9 @@ impl ForkHost for Opencode2Host {
             .fork_client()
             .await
             .map_err(|error| server_unavailable(fork, &error))?;
+        self.loader_ready(&client, &fork.child)
+            .await
+            .map_err(|error| server_unavailable(fork, &json!({"message":error})))?;
         let body = json!({
             "id": question_mid,
             "text": question,

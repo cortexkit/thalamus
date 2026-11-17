@@ -121,7 +121,7 @@ async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_and_retri
         .unwrap()
         .unwrap()
         .project_root;
-    let path = format!("/api/plugin?location[directory]={location}");
+    let path = format!("/api/plugin?location%5Bdirectory%5D={location}");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let listing = server_api(&rig, "GET", &path, None);
@@ -149,15 +149,25 @@ async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_and_retri
         .await;
     assert_eq!(pending["state"], "pending", "{pending}");
     let reference = binding.session_ref().unwrap();
-    rig.runner.observe(&reference).await;
-    rig.runner.observe(&reference).await;
-    let answer = rig
-        .call(
-            &binding,
-            "session.send_status",
-            json!({"send_id":"blocked"}),
-        )
-        .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let answer = loop {
+        rig.runner.observe(&reference).await;
+        let answer = rig
+            .call(
+                &binding,
+                "session.send_status",
+                json!({"send_id":"blocked"}),
+            )
+            .await;
+        if answer["state"] != "pending" {
+            break answer;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "handover did not settle: {answer}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
     assert_eq!(answer["state"], "not_delivered", "{answer}");
     assert_eq!(answer["reason"], "handover_failed", "{answer}");
     let id = json!(["prefrontal-core", "blocked"]).to_string();
@@ -169,5 +179,94 @@ async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_and_retri
         .unwrap();
     assert!(ended.redelivered && ended.delivery_id.contains(":again:start"));
     assert_eq!(server_message_ids(&rig, &native), before);
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plugin_loader_refuses_a_fork_question_without_an_active_loader() {
+    use crate::runner::fork::{Flight, ForkHost, ForkRecord};
+    let (rig, loader, _) = rig("real-plugin-loader-fork-refuse").await;
+    let binding = rig.binding("ses_loader_fork");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Before the fork", "send_id":"head", "model":model()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let reference = binding.session_ref().unwrap();
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    let host = rig.running.host();
+    let child = "ses_fork_loader_guard";
+    host.create_fork_child(
+        &record.project_root,
+        child,
+        json!({"providerID":"probe", "id":"probe"}),
+    )
+    .await
+    .unwrap();
+    // A prepared child and an in-flight question suffice to exercise native handover;
+    // no request-base reconstruction should be reached with a failed loader.
+    let fork: ForkRecord =
+        serde_json::from_value(json!({"fork_id":"loader-guard", "session_ref":reference,
+        "principal":"prefrontal-core", "head":native_of(&rig, &binding), "child":child,
+        "prepared_at_ms":crate::now().0, "active_at_ms":crate::now().0}))
+        .unwrap();
+    let flight = Arc::new(Flight::new(
+        fork.fork_id.clone(),
+        "ask".into(),
+        1,
+        "run-loader-guard".into(),
+        reference.clone(),
+        child.into(),
+        json!({"question":crate::opencode2::message_id()}),
+        None,
+        json!({"tools":[]}),
+    ));
+    let mut claim = host.forks().claim(&fork.fork_id).unwrap();
+    claim.fly(flight.clone());
+    std::fs::write(
+        loader.join("index.mjs"),
+        format!("{LOADER}\nthrow new Error('LOADER_FORK_FAILURE');\n"),
+    )
+    .unwrap();
+    let path = format!(
+        "/api/plugin?location%5Bdirectory%5D={}",
+        record.project_root
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let listing = server_api(&rig, "GET", &path, None);
+        if listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["source"]["path"] == json!(loader) && p["state"]["status"] == "failed")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no failed loader entry: {listing}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    host.loader_report_for_test(true);
+    let before = server_message_ids(&rig, child);
+    let result = ForkHost::turn(
+        host.as_ref(),
+        &rig.runner,
+        &fork,
+        &flight,
+        "NEVER_REACHED_FORK",
+    )
+    .await;
+    let Err(refusal) = result else {
+        panic!("the fork question reached a location without its loader");
+    };
+    assert_eq!(refusal.code, super::super::errors::TRANSIENT);
+    assert_eq!(server_message_ids(&rig, child), before);
+    drop(claim);
     rig.running.shutdown().await;
 }

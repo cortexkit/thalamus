@@ -36,6 +36,15 @@ fn plugin_loader_reports_accumulate_failures_and_only_old_versions_are_info() {
     reports.hear(
         "/one",
         &[
+            ("x-thalamus-loader".into(), "starting".into()),
+            ("x-thalamus-plugin".into(), "none".into()),
+        ],
+    );
+    assert!(!reports.reported("/one"));
+    assert_eq!(reports.health().1[0]["version"], "none");
+    reports.hear(
+        "/one",
+        &[
             ("x-thalamus-loader".into(), "loader-a".into()),
             ("x-thalamus-plugin".into(), "old".into()),
             ("x-thalamus-plugin-failed".into(), "bad, worse".into()),
