@@ -83,6 +83,11 @@ async fn zero_write(closed_before_build: bool, twice: bool) {
     )
     .await
     .unwrap();
+    // The send is answered once it is saved; wait for its hand-over to reach the held
+    // delivery before the connection to Pi closes.
+    runner(&f)
+        .handover_finished_for_test(&reference("pi-one"))
+        .await;
     if closed_before_build {
         f.pi.rpc.close_calls_for_test();
     }

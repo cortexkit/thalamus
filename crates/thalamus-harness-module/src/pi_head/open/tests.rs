@@ -8222,6 +8222,11 @@ async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
     )
     .await
     .unwrap_or_else(|refusal| panic!("session.send refused: {refusal:?}"));
+    // The send is answered once it is saved; its hand-over to Pi follows.
+    f.endpoint
+        .runner
+        .handover_finished_for_test(&reference("pi-one"))
+        .await;
     // The step its prompt goes out with.
     let (_, answer) = f
         .endpoint

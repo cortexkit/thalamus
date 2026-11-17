@@ -92,6 +92,7 @@ async fn a_waking_notice_starts_a_run_on_an_idle_session_as_the_providers_notice
         let reference = idle_session(&f, json!([{"module": "aft", "idle_start": true}])).await;
         let sender = notices(&f);
         assert!(sender.send("aft", &notice(send_id, text, true)).await);
+        f.handover_finished(&reference).await;
         assert!(f.host.session(|s| s.busy), "{send_id}: no run started");
         let sent = sends_from(&f, &reference, "aft");
         assert_eq!(sent.len(), 1, "{sent:?}");

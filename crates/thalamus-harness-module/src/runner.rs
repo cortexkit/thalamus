@@ -2621,6 +2621,14 @@ impl Runner {
         })
     }
 
+    /// Waits until nothing holds `reference`'s send gate. A send is answered once it is
+    /// saved and handed over to its host afterwards, under the gate, so a test that reads
+    /// what the hand-over did waits for it here.
+    #[cfg(test)]
+    pub(crate) async fn handover_finished_for_test(&self, reference: &str) {
+        drop(self.send_gate(reference).await);
+    }
+
     /// Serialize session admission and sends, including duplicate send-id checks,
     /// while external I/O releases the mutation lock used by model steps.
     async fn send_gate(&self, reference: &str) -> tokio::sync::OwnedMutexGuard<()> {
