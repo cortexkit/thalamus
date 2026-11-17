@@ -66,6 +66,7 @@ class Capture:
         self.records = []
         self.api = ""
         self.plain_answer = False
+        self.plain_when_no_tools = False
 
     def log(self, kind, **fields):
         value = {"at_ms": time.time_ns() // 1_000_000, "kind": kind, **fields}
@@ -122,7 +123,7 @@ class Capture:
                     capture.held.clear()
                 delta = {"role": "assistant", "content": "SWAP_DONE"}
                 finish = "stop"
-                if tools < 3 and not capture.plain_answer:
+                if tools < 3 and not capture.plain_answer and not (capture.plain_when_no_tools and not body.get("tools")):
                     delta = {"role": "assistant", "content": None, "tool_calls": [{
                         "index": 0, "id": f"call_swap_{tools}", "type": "function",
                         "function": {"name": "probe_tick", "arguments": "{}"}}]}
@@ -263,20 +264,23 @@ def replace_required(text, old, new):
     return text.replace(old, new)
 
 
-def oc_plugin(destination, version, broken=False):
+def oc_plugin(destination, version, broken=False, load_delay_ms=0):
     shutil.copytree(ROOT / "opencode2-plugin/thalamus", destination,
                     ignore=shutil.ignore_patterns("node_modules", "test"))
     path = destination / "index.ts"
     text = path.read_text()
     text = OC_LOG.replace("VERSION", json.dumps(version)) + text
+    if load_delay_ms:
+        text = replace_required(text, 'swapLog("evaluate");',
+                                f'swapLog("evaluate"); await new Promise(resolve => setTimeout(resolve, {load_delay_ms}));')
     text = replace_required(text,"export function readToken(fd: number) {", 'export function readToken(fd: number) { swapLog("read_token");')
     text = replace_required(text,"if (shared_) return shared_;", 'if (shared_) { swapLog("shared_link"); return shared_; }')
     text = replace_required(text,"async function context(ctx: HostContext, event: SessionContext) {",
                         'async function context(ctx: HostContext, event: SessionContext) { swapLog("context", {session: event.sessionID});')
-    text = replace_required(text,"async setup(ctx: Context) {", 'async setup(ctx: Context) { swapLog("setup", {keys: Object.keys(ctx)}); CLEANUP')
+    text = replace_required(text,"async setup(ctx: Context) {", 'async setup(ctx: Context) { swapLog("setup", {keys: Object.keys(ctx), location: ctx.location}); CLEANUP')
     text = replace_required(text,"CLEANUP", "")
     text = replace_required(text,"await Promise.all(setupWith(ctx, () => createClient(linkFromEnv(process.env), fetch, { outboxDir: outboxDirOf(process.env) })));",
-                        'await Promise.all(setupWith(ctx, () => createClient(linkFromEnv(process.env), fetch, { outboxDir: outboxDirOf(process.env) }))); return () => swapLog("cleanup");')
+                         'await Promise.all(setupWith(ctx, () => createClient(linkFromEnv(process.env), fetch, { outboxDir: outboxDirOf(process.env) }))); swapLog("setup_done", {location: ctx.location}); return () => swapLog("cleanup", {location: ctx.location});')
     if broken:
         text += '\nthrow new Error("SWAP_LOAD_FAILURE");\n'
     path.write_text(text)
@@ -307,7 +311,326 @@ def replace_folder(source, destination):
         raise OSError(ctypes.get_errno(), "renameat2(RENAME_EXCHANGE)")
 
 
-def opencode(binary, output, startup_bad=False):
+def replace_link(link, target):
+    # Replacing a sibling symlink never leaves the configured path absent.
+    stage = link.with_name(link.name + ".next")
+    stage.symlink_to(target, target_is_directory=True)
+    os.replace(stage, link)
+
+
+def opencode_link_cases(root, capture, base, host, pool, plugin_path, auth_path, controls_only=False, location_control=False, safety_control=False):
+    stop = threading.Event()
+    poll_errors = []
+    initial_config = (root / "opencode.json").read_bytes()
+
+    def poll_plugins():
+        previous = None
+        sequence = 0
+        try:
+            with (root / "plugin-polls.jsonl").open("w") as samples, (root / "plugin-listings.jsonl").open("w") as listings:
+                while not stop.is_set():
+                    started = time.time_ns() // 1_000_000
+                    status, value = request(base, "GET", "/api/plugin", timeout=5)
+                    finished = time.time_ns() // 1_000_000
+                    if status != 200:
+                        raise RuntimeError((status, value))
+                    local = [p for p in value["data"] if str(p.get("source", {}).get("path", "")).startswith(str(root))]
+                    sample = {"at_ms": started, "finished_ms": finished, "sequence": sequence, "plugins": local}
+                    samples.write(json.dumps(sample) + "\n")
+                    samples.flush()
+                    signature = json.dumps(value, sort_keys=True)
+                    if signature != previous:
+                        listings.write(json.dumps({**sample, "value": value}) + "\n")
+                        listings.flush()
+                        capture.log("plugin_listing_changed", sequence=sequence,
+                                    plugins=[{"id": p.get("id"), "source": p.get("source"), "state": p.get("state")} for p in local])
+                        previous = signature
+                    sequence += 1
+                    stop.wait(0.025)
+        except Exception as error:
+            poll_errors.append(repr(error))
+
+    poller = threading.Thread(target=poll_plugins)
+    poller.start()
+    sessions = ["ses_swap_links_" + str(i) for i in range(1, 4)]
+
+    def messages(sid):
+        status, reply = request(base, "GET", f"/api/session/{sid}/message?limit=200&order=asc")
+        assert status == 200, (status, reply)
+        return reply["data"]
+
+    def swap(label, link, target):
+        before = os.readlink(link)
+        capture.log("link_swap_begin", label=label, link=str(link), before=before, target=str(target))
+        replace_link(link, target)
+        capture.log("link_swap_done", label=label, link=str(link), target=os.readlink(link))
+
+    def turn(sid, label, mutation=None):
+        before = sum(r["type"] == "idle" for r in messages(sid))
+        capture.log("turn_start", label=label, session=sid)
+        capture.hold = mutation is not None
+        body = {"id": "msg_" + str(time.time_ns()), "text": label, "delivery": "queue",
+                "metadata": {"cortexkit_delivery": {"mode": "idle_start", "delivery_id": label}}}
+        future = pool.submit(request, base, "POST", f"/api/session/{sid}/prompt", body)
+        if mutation:
+            wait_for(capture.held.is_set, "held second model request: " + label, 15)
+            mutation()
+            time.sleep(2)
+            capture.release.set()
+        status, value = future.result(50)
+        terminal = wait_for(lambda: [r for r in messages(sid) if r["type"] == "idle"][before:] or None,
+                            "OpenCode turn idle " + label)
+        capture.log("turn_end", label=label, session=sid, status=status, value=value, terminal=terminal,
+                    alive=host.process.poll() is None, server_info=request(base, "GET", "/api/info")[1])
+        return terminal
+
+    def all_turns(label):
+        for sid in sessions:
+            turn(sid, label + "-" + sid)
+
+    def idle_swap(label, link, target):
+        swap(label, link, target)
+        time.sleep(2)
+        all_turns(label)
+
+    def config_reload():
+        path = root / "opencode.json"
+        path.write_text(path.read_text() + "\n")
+        capture.log("config_whitespace_write")
+
+    def config_swap(label, target):
+        swap(label, plugin_path, target)
+        config_reload()
+
+    def versioned_config(label, target):
+        path = root / "opencode.json"
+        config = json.loads(path.read_text())
+        config["plugin"] = [auth_path.as_uri(), target.as_uri()]
+        dump(path, config)
+        capture.log("config_versioned_path", label=label, target=str(target))
+
+    def controls():
+        capture.plain_when_no_tools = True
+        config_swap("control-config-idle-B", root / "B")
+        time.sleep(2)
+        all_turns("control-config-idle-B")
+        turn(sessions[0], "control-config-midturn-C",
+             lambda: config_swap("control-config-midturn-C", root / "C"))
+        all_turns("control-config-after-C")
+        turn(sessions[0], "control-config-midturn-bad",
+             lambda: config_swap("control-config-midturn-bad", root / "bad"))
+        all_turns("control-config-after-bad")
+        time.sleep(3)
+        config_swap("control-config-recover-A", root / "A")
+        time.sleep(2)
+        all_turns("control-config-recover-A")
+
+        def edit_entry():
+            path = root / "A/index.ts"
+            text = replace_required(path.read_text(), 'swapVersion = "A1"', 'swapVersion = "A_FILE1"')
+            path.write_text(text)
+            capture.log("entry_write", path=str(path))
+        turn(sessions[0], "control-entry-midturn", edit_entry)
+        all_turns("control-after-entry")
+
+        def edit_import():
+            path = root / "A/number.ts"
+            text = OC_LOG.replace("VERSION", json.dumps("A_IMPORT1")) + path.read_text()
+            path.write_text(text)
+            capture.log("import_write", path=str(path))
+        turn(sessions[0], "control-import-midturn", edit_import)
+        all_turns("control-after-import")
+        turn(sessions[0], "control-versioned-midturn-B",
+             lambda: versioned_config("control-versioned-midturn-B", root / "B"))
+        all_turns("control-versioned-after-B")
+        turn(sessions[0], "control-versioned-midturn-bad",
+             lambda: versioned_config("control-versioned-midturn-bad", root / "bad"))
+        all_turns("control-versioned-after-bad")
+        time.sleep(3)
+        versioned_config("control-versioned-recover-A", root / "A")
+        time.sleep(2)
+        all_turns("control-versioned-recover-A")
+        versioned_config("control-versioned-slow", root / "slow")
+        time.sleep(3)
+        all_turns("control-versioned-slow")
+
+    def location_cases():
+        capture.plain_when_no_tools = True
+        status, schema = request(base, "GET", "/openapi.json")
+        assert status == 200, (status, schema)
+        dump(root / "openapi.json", schema)
+
+        def reload(label):
+            capture.log("location_reload_begin", label=label)
+            status, value = request(base, "POST", "/api/location/reload", timeout=15)
+            capture.log("location_reload_end", label=label, status=status, value=value)
+            assert status == 204, (status, value)
+
+        config_swap("control-config-semantic-B", root / "B")
+        path = root / "opencode.json"
+        config = json.loads(path.read_text())
+        config["permission"] = {"*": "allow"}
+        dump(path, config)
+        capture.log("config_semantic_write", permission=config["permission"])
+        time.sleep(2)
+        all_turns("control-config-semantic-B")
+
+        forms = []
+
+        def reload_with_forms():
+            for sid in sessions:
+                status, value = request(base, "POST", f"/api/session/{sid}/form", {
+                    "title": "Isolated reload question", "fields": [{"key": "answer", "type": "string"}]})
+                capture.log("form_create", session=sid, status=status, value=value)
+                assert status == 200, (status, value)
+                forms.append((sid, value["data"]["id"]))
+                capture.log("forms_before_reload", session=sid,
+                            value=request(base, "GET", f"/api/session/{sid}/form")[1])
+            swap("location-midturn-C", plugin_path, root / "C")
+            reload("location-midturn-C")
+
+        turn(sessions[0], "location-midturn-C", reload_with_forms)
+        for sid, fid in forms:
+            capture.log("forms_after_reload", session=sid,
+                        pending=request(base, "GET", f"/api/session/{sid}/form")[1],
+                        detail=request(base, "GET", f"/api/session/{sid}/form/{fid}")[1])
+        all_turns("location-after-C")
+
+        entry = root / "C/index.ts"
+        good = entry.read_text()
+
+        def break_entry():
+            entry.write_text(good + '\nthrow new Error("SWAP_SAME_PATH_LOAD_FAILURE");\n')
+            capture.log("same_path_throw_write", path=str(entry))
+        turn(sessions[0], "control-same-path-throw", break_entry)
+        all_turns("control-after-same-path-throw")
+        time.sleep(3)
+        entry.write_text(good)
+        capture.log("same_path_restore", path=str(entry))
+        time.sleep(2)
+        all_turns("control-after-same-path-restore")
+
+        def auth_reload():
+            swap("location-auth-only", auth_path, root / "auth-B")
+            reload("location-auth-only")
+        turn(sessions[0], "location-auth-only", auth_reload)
+        all_turns("location-after-auth")
+        turn(sessions[0], "location-bad-midturn", lambda: (
+            swap("location-bad-midturn", plugin_path, root / "bad"), reload("location-bad-midturn")))
+        all_turns("location-after-bad")
+        time.sleep(3)
+        swap("location-recover-A", plugin_path, root / "A")
+        reload("location-recover-A")
+        all_turns("location-recover-A")
+
+        versioned_config("canonical-B", root / "B")
+        time.sleep(2)
+        all_turns("canonical-B")
+
+        def canonical_entry():
+            path = root / "B/index.ts"
+            path.write_text(replace_required(path.read_text(), 'swapVersion = "B1"', 'swapVersion = "B_FILE1"'))
+            capture.log("canonical_entry_write", path=str(path))
+        turn(sessions[0], "canonical-entry-midturn", canonical_entry)
+        all_turns("canonical-after-entry")
+
+        def canonical_import():
+            path = root / "B/number.ts"
+            path.write_text(OC_LOG.replace("VERSION", json.dumps("B_IMPORT1")) + path.read_text())
+            capture.log("canonical_import_write", path=str(path))
+        turn(sessions[0], "canonical-import-midturn", canonical_import)
+        all_turns("canonical-after-import")
+
+    def safety_cases():
+        capture.plain_when_no_tools = True
+        entry = root / "A/index.ts"
+        good = entry.read_text()
+
+        def break_loaded_entry():
+            entry.write_text(good + '\nthrow new Error("SWAP_SAME_PATH_LOAD_FAILURE");\n')
+            capture.log("loaded_entry_throw", path=str(entry))
+        turn(sessions[0], "safety-same-path-throw", break_loaded_entry)
+        all_turns("safety-after-throw")
+        time.sleep(3)
+        entry.write_text(good)
+        capture.log("loaded_entry_restore", path=str(entry))
+        time.sleep(2)
+        all_turns("safety-after-restore")
+
+        def auth_config():
+            path = root / "opencode.json"
+            config = json.loads(path.read_text())
+            config["plugin"] = [(root / "auth-B").as_uri(), plugin_path.as_uri()]
+            dump(path, config)
+            capture.log("auth_versioned_config")
+        turn(sessions[0], "safety-auth-versioned", auth_config)
+        all_turns("safety-after-auth-versioned")
+
+        def reload(label):
+            capture.log("location_reload_begin", label=label)
+            status, value = request(base, "POST", "/api/location/reload", timeout=15)
+            capture.log("location_reload_end", label=label, status=status, value=value)
+            assert status == 204, (status, value)
+        turn(sessions[0], "safety-unchanged-location-reload", lambda: reload("safety-unchanged-location-reload"))
+        all_turns("safety-after-unchanged-reload")
+
+        def edit_old_target():
+            swap("safety-link-B-old-target-edit", plugin_path, root / "B")
+            entry.write_text(replace_required(good, 'swapVersion = "A1"', 'swapVersion = "A_OLD_TARGET2"'))
+            capture.log("old_target_write_after_link", path=str(entry))
+        turn(sessions[0], "safety-link-B-old-target-edit", edit_old_target)
+        all_turns("safety-after-old-target-edit")
+        turn(sessions[0], "safety-retargeted-location-reload", lambda: reload("safety-retargeted-location-reload"))
+        all_turns("safety-after-retargeted-reload")
+
+    try:
+        for index, sid in enumerate(sessions, 1):
+            folder = root / ("work-" + str(index))
+            folder.mkdir()
+            status, value = request(base, "POST", "/api/session", {"id": sid,
+                "location": {"directory": str(folder)}, "model": {"providerID": "probe", "id": "probe"}})
+            assert status == 200, (status, value)
+            capture.log("session", session=sid, directory=str(folder), value=value)
+            terminal = turn(sid, "baseline-" + sid)
+            assert all(r["outcome"] == "succeeded" for r in terminal), terminal
+        if safety_control:
+            safety_cases()
+            return
+        if location_control:
+            location_cases()
+            return
+        if controls_only:
+            controls()
+            return
+        for label, target in (("links-A-to-B", root / "B"), ("links-B-to-C", root / "C"), ("links-C-to-A", root / "A")):
+            idle_swap(label, plugin_path, target)
+        turn(sessions[0], "links-throw-midturn",
+             lambda: swap("links-throw-midturn", plugin_path, root / "bad"))
+        all_turns("links-after-throw")
+        # The extra dwell bounds how long a failed listing remains visible before rollback.
+        time.sleep(3)
+        idle_swap("links-recover-A", plugin_path, root / "A")
+        idle_swap("links-auth-only", auth_path, root / "auth-B")
+        turn(sessions[0], "links-good-midturn",
+             lambda: swap("links-good-midturn", plugin_path, root / "B"))
+        all_turns("links-after-good-midturn")
+        # Slow evaluation makes the transient API state observable without changing shipping code.
+        idle_swap("links-slow-load", plugin_path, root / "slow")
+        capture.log("link_cases_complete", config_unchanged=(root / "opencode.json").read_bytes() == initial_config,
+                    config_sha256=hashlib.sha256((root / "opencode.json").read_bytes()).hexdigest())
+    finally:
+        capture.release.set()
+        stop.set()
+        poller.join(10)
+        assert not poller.is_alive(), "plugin listing poller did not stop"
+        for sid in sessions:
+            status, value = request(base, "GET", f"/api/session/{sid}/message?limit=200&order=asc")
+            dump(root / (sid + "-messages.json"), {"status": status, "value": value})
+        dump(root / "poll-errors.json", poll_errors)
+        assert not poll_errors, poll_errors
+
+
+def opencode(binary, output, startup_bad=False, stable_links=False, controls_only=False, location_control=False, safety_control=False):
     root = output / "opencode"
     root.mkdir()
     capture = Capture(root).start()
@@ -318,6 +641,15 @@ def opencode(binary, output, startup_bad=False):
     auth_a, auth_b, auth_bad = (root / name for name in ("auth-A", "auth-B", "auth-bad"))
     for path, version, broken in ((auth_a, "AUTH_A", False), (auth_b, "AUTH_B", False), (auth_bad, "AUTH_BAD", True)):
         auth_plugin(path, version, broken)
+    plugin_path, auth_path = a, auth_a
+    if stable_links:
+        plugin_path = root / "plugins/opencode2/current"
+        auth_path = root / "plugins/auth/sign-in"
+        for link, target in ((plugin_path, a), (auth_path, auth_a)):
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target, target_is_directory=True)
+        oc_plugin(root / "C", "C1")
+        oc_plugin(root / "slow", "SLOW", load_delay_ms=2000)
     config = {"$schema": "https://opencode.ai/config.json", "model": "probe/probe",
               "enabled_providers": ["probe"], "permission": "allow", "compaction": {"auto": False},
               "provider": {"probe": {"npm": "@ai-sdk/openai-compatible", "name": "Loopback",
@@ -330,13 +662,13 @@ def opencode(binary, output, startup_bad=False):
         dump(config_path, config)
         capture.log("config_write", plugin=plugin.name, auth=auth.name)
 
-    if startup_bad:
+    if startup_bad or stable_links:
         # These are the shipping module's BUILTINS (opencode2.rs), encoded by host.rs.
         disabled = ("edit", "glob", "grep", "image-generate", "patch", "question", "read",
                     "schedule", "shell", "skill", "subagent", "todo", "webfetch", "websearch", "write")
         config["plugins"] = ["-opencode.tool." + name for name in disabled]
-        capture.plain_answer = True
-    configure(bad if startup_bad else a, auth_a)
+        capture.plain_answer = startup_bad
+    configure(bad if startup_bad else plugin_path, auth_path)
     env.update({"OPENCODE_CONFIG": str(config_path), "OPENCODE_DISABLE_AUTOUPDATE": "true",
                 "OPENCODE_DISABLE_PROJECT_CONFIG": "true", "OPENCODE_DISABLE_EXTERNAL_SKILLS": "true",
                 "OPENCODE_DISABLE_MODELS_FETCH": "true", "THALAMUS_BRIDGE_URL": capture.url,
@@ -347,6 +679,8 @@ def opencode(binary, output, startup_bad=False):
     base = f"http://127.0.0.1:{port}"
     capture.api = base
     argv = [str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(port), "--print-logs"]
+    if stable_links:
+        argv += ["--log-level", "debug"]
     host = Host(argv, env, root, token=True)
     capture.log("launch", argv=argv, pid=host.process.pid)
     pool = concurrent.futures.ThreadPoolExecutor(1)
@@ -357,6 +691,9 @@ def opencode(binary, output, startup_bad=False):
             except OSError:
                 return False
         wait_for(healthy, "OpenCode health", 60)
+        if stable_links:
+            opencode_link_cases(root, capture, base, host, pool, plugin_path, auth_path, controls_only, location_control, safety_control)
+            return root
         sid = "ses_swap_probe"
         if startup_bad:
             def failed_plugin():
@@ -591,6 +928,14 @@ def main():
     parser.add_argument("--opencode", type=Path)
     parser.add_argument("--opencode-startup-bad", action="store_true",
                         help="observe a fresh throwing plugin with shipping tool removals and a raw prompt")
+    parser.add_argument("--opencode-links", action="store_true",
+                        help="rehearse stable symlink swaps in three folders with shipping tool removals")
+    parser.add_argument("--opencode-link-controls", action="store_true",
+                        help="measure config and source reload controls separately from link-only swaps")
+    parser.add_argument("--opencode-location-control", action="store_true",
+                        help="measure location reload, pending forms, same-path failure and canonical paths")
+    parser.add_argument("--opencode-safety-control", action="store_true",
+                        help="isolate loaded-entry failure, auth path changes and unchanged location reload")
     parser.add_argument("--pi", type=Path)
     parser.add_argument("--pi-extension-suffix", choices=(".ts", ".mjs"), default=".ts")
     parser.add_argument("--output", type=Path, required=True)
@@ -599,10 +944,14 @@ def main():
         parser.error("run only on the Linux build server")
     if not (args.opencode or args.pi):
         parser.error("select at least one pinned host")
+    link_modes = (args.opencode_links, args.opencode_link_controls, args.opencode_location_control, args.opencode_safety_control)
+    if any(link_modes):
+        if not args.opencode or args.opencode_startup_bad or sum(link_modes) != 1:
+            parser.error("select one link mode with --opencode, without --opencode-startup-bad")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     try:
-        for name, binary, run, expected in (("opencode", args.opencode, lambda binary, output: opencode(binary, output, args.opencode_startup_bad), "opencode v2.2.3"),
+        for name, binary, run, expected in (("opencode", args.opencode, lambda binary, output: opencode(binary, output, args.opencode_startup_bad, any(link_modes), args.opencode_link_controls, args.opencode_location_control, args.opencode_safety_control), "opencode v2.3.0"),
                                              ("pi", args.pi, lambda binary, output: pi(binary, output, args.pi_extension_suffix), "1.5.0")):
             if binary is None:
                 continue

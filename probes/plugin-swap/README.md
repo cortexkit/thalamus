@@ -1,7 +1,7 @@
 # In-place plugin swap probe (Linux only)
 
 An observational rehearsal, **not a deployment mechanism or a hot-swap safety gate**.
-It starts one real OpenCode 2.2.3 server and one real Pi 1.5.0 RPC process in private
+It starts a real OpenCode 2.3.0 server or a legacy Pi 1.5.0 RPC process in private
 state trees. All model and harness-module replies come from a loopback stand-in;
 no installed login, live store or paid model is used. Production source is never
 edited. OpenCode's plugin is copied from this checkout and instrumented only in
@@ -13,18 +13,17 @@ root. When launching through the Agent Foundational Toolkit (AFT) `bash` tool, s
 
 ```sh
 bash probes/opencode-linux/fetch.sh /tmp/oc2
-npm ci --prefix pi-extension/thalamus --cache "$TMPDIR/npm-cache"
 python3 probes/plugin-swap/probe.py \
   --opencode /tmp/oc2/opencode \
-  --pi "$PWD/pi-extension/thalamus/node_modules/.bin/pi" \
+  --opencode-links \
   --output "$PWD/probe-results/rehearsal"
 ```
 
-The output directory must not exist. Either host argument may be omitted to run
-only the other host. Binary versions must match exactly. The OpenCode fetcher
-checks its pinned archive and binary SHA-256; Pi is installed from the repository
-lockfile. Python 3, Node (Pi requires >=22.19), Linux `renameat2` and the usual npm
-installation prerequisites are needed. Directory swaps use
+The output directory must not exist. Binary versions must match exactly. The
+OpenCode fetcher checks its pinned archive and binary SHA-256. The optional legacy
+`--pi <binary>` mode still requires Pi 1.5.0; the current repository Pi lockfile is
+not that older pin. Python 3, Node (Pi requires >=22.19), Linux `renameat2` and the
+usual npm installation prerequisites are needed. Directory swaps use
 `renameat2(RENAME_EXCHANGE)`, not two renames with a missing-path gap. All child
 processes are terminated and reaped at the end, including on a probe exception.
 Do not run against another server or process, or reuse a live host state tree.
@@ -45,12 +44,38 @@ tool plugins enabled, so its native-tool count is not shipping-config parity.
 
 ## Cases
 
+- `--opencode-links`: three sessions in distinct folders; stable symlink A→B→C→A;
+  a throwing target and recovery; auth-link-only swap; a successful target swap
+  while the second model request is held; a slow-evaluating target. The config
+  keeps the stable URI strings and removes all 15 shipping built-in tool plugins.
+  Swaps create a sibling symlink then rename it over the old link, without changing
+  the targets. A two-second observation interval precedes subsequent model steps.
+- `--opencode-link-controls`: separate whitespace-config, loaded-entry edit,
+  imported-file edit and versioned-config-path controls, including a failing new
+  path and a two-second top-level evaluation delay.
+- `--opencode-location-control`: a semantic config change with unchanged paths,
+  explicit `POST /api/location/reload` after link swaps, unanswered question forms
+  created through OpenCode's own session form API, recovery and canonical-path
+  entry/import edits. It records the live OpenAPI
+  schema. The C-entry throw is only an attempted control: check the lifecycle log
+  first to establish whether C actually loaded before interpreting that write.
+- `--opencode-safety-control`: throw from the known loaded A entry and restore it;
+  auth-only versioned config change; unchanged-link location reload; an old-target
+  edit after link retargeting; then explicit location reload of the retargeted link.
+  These controls separate failed-load retention from code that was never loaded.
+- Each link mode starts a separate server, uses all three folders, and polls
+  `/api/plugin` every 25 ms plus request time. `plugin-polls.jsonl` retains every
+  local-plugin sample; `plugin-listings.jsonl` retains the complete response when
+  it changes. The listing is for the server's default location; context markers
+  and OpenCode-stored session messages establish what the other folders actually
+  ran. An `active` listing alone is not an assertion that a link swap loaded new code.
 - OpenCode: baseline; config A-to-B during a multi-tool turn; restore A; edit A's
   entry file; throwing entry-file update at the same path and recovery; atomic
   directory exchange; edit the replacement directory; new config path that throws
   at evaluation; recovery; sign-in stand-in path replacement and throwing path.
   The sign-in stand-in registers an integration key method and a context hook; it
-  does not sign into an external provider.
+  does not sign into an external provider. These are the legacy cases selected
+  when no link-mode flag is given, now run against the 2.3.0 pin.
 - Pi: idle and mid-turn entry-file edits; idle and mid-turn atomic directory
   exchanges; a new extension path in settings; and redirecting the explicit path
   through a symlink. Each reload is invoked over RPC with
