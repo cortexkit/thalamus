@@ -2809,8 +2809,18 @@ impl Runner {
         // again (`held_ends`), say. The observation below hands every such prompt over,
         // oldest first, this one included; handed over here, this one would run ahead.
         let older_waits = self.store.read(session_ref, |tx| {
+            // The runs are few; only the sends whose own runs are pending, and this one,
+            // are read, not every live send of the session.
             let runs: Vec<RunRecord> = tx.live_runs()?;
-            let sends: Vec<SendRecord> = tx.live_sends()?;
+            let mut wanted: Vec<&str> = runs
+                .iter()
+                .filter(|run| run.state == "pending")
+                .map(|run| run.send_id.as_str())
+                .chain([send.send_id.as_str()])
+                .collect();
+            wanted.sort_unstable();
+            wanted.dedup();
+            let sends: Vec<SendRecord> = tx.live_sends_among(&wanted)?;
             Ok(sends
                 .into_iter()
                 .take_while(|older| older.send_id != send.send_id)

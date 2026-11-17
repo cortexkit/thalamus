@@ -751,6 +751,30 @@ impl Tx<'_> {
     pub(crate) fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
+    /// [`Self::live_sends`] narrowed to `send_ids`, in the same order: for a caller that
+    /// needs only a few sends, which decodes none of the others.
+    pub(crate) fn live_sends_among<T: DeserializeOwned>(
+        &self,
+        send_ids: &[&str],
+    ) -> rusqlite::Result<Vec<T>> {
+        let mut query = self.tx.prepare_cached("SELECT seq,record FROM harness_runner_send WHERE session_ref=?1 AND send_id=?2 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)")?;
+        let mut found = Vec::new();
+        for send_id in send_ids {
+            let row = query
+                .query_row(params![self.session_ref, send_id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?;
+            if let Some(row) = row {
+                found.push(row);
+            }
+        }
+        found.sort_by_key(|(seq, _)| *seq);
+        found
+            .into_iter()
+            .map(|(_, raw)| parse(&raw, Kind::Send))
+            .collect()
+    }
     /// The sweep already read this lineage under the session lock. Reuse it instead
     /// of parsing the large session JSON again just to select outstanding sends.
     pub(crate) fn live_sends_on<T: DeserializeOwned>(
