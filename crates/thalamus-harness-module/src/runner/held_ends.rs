@@ -124,6 +124,33 @@ impl Runner {
         host: &HeldHost,
         reason: &str,
     ) -> Result<Vec<String>, Error> {
+        self.end_held_runs_through(host, reason, None).await
+    }
+
+    /// [`Self::end_held_runs`], with `next`, the host that follows the ended one over the
+    /// same sessions, reached first. A host can keep a prompt it was handed waiting to run
+    /// where it outlives the host's process (OpenCode 2's session inbox lives in the
+    /// server's data folder), and the next host would run it later, out of turn, as a run
+    /// no send owns. So before anything settles, each delivery still handed to the ended
+    /// host is put to `next`: one it never stored, and withdrew from where it waited, never
+    /// reached the model. Its receipt goes `not_sent` with a `not_forwarded` proof, in the
+    /// write that gives its send its next hand-over:
+    ///
+    /// - a send starting its own run, still pending, is handed over again once under a
+    ///   new delivery id, as any provably unforwarded prompt is, and reads
+    ///   `not_delivered` if it was handed over again already;
+    /// - a steer joining a run that ended here (or before) starts a run of its own, as a
+    ///   message that comes after its turn's end does;
+    /// - a steer joining a run still waiting to start is handed over again, joining it.
+    ///
+    /// Only the deliveries this can't prove get the unknown outcome above. Withdrawing
+    /// comes first because a send told `unknown` stays so.
+    pub(crate) async fn end_held_runs_through(
+        &self,
+        host: &HeldHost,
+        reason: &str,
+        next: Option<&dyn NextHost>,
+    ) -> Result<Vec<String>, Error> {
         let mut ended = Vec::new();
         for session_ref in self.store.session_refs()? {
             let Some(read) = self
@@ -134,8 +161,20 @@ impl Runner {
                 continue;
             };
             let _guard = self.lock(&session_ref).await;
-            let unknown = self.settle_handed(&session_ref)?;
+            let withdrawn = match next {
+                Some(next) => self.withdraw_unstored(&session_ref, &read, next).await?,
+                None => BTreeSet::new(),
+            };
+            let unknown = self.settle_handed(&session_ref, &withdrawn)?;
             let now = self.now();
+            // Taken before the store's writer, as every ledger change takes it, and only
+            // when this write changes receipts.
+            let ledger = if withdrawn.is_empty() {
+                None
+            } else {
+                Some(self.ledger.lock().map_err(|_| "ledger mutex poisoned")?)
+            };
+            let mut notices = Vec::new();
             // An empty patch: the runs change inside the write, the record not at all.
             let written = self.write_patch(
                 &session_ref,
@@ -145,8 +184,18 @@ impl Runner {
                     if !host.runs(session) {
                         return Ok(ended);
                     }
+                    let mut proven = BTreeSet::new();
+                    if let Some(ledger) = &ledger {
+                        for id in &withdrawn {
+                            if let Some(notice) = tx.never_forwarded(ledger, id, now)? {
+                                notices.push(notice);
+                                proven.insert(id.clone());
+                            }
+                        }
+                    }
                     let mut sends: Vec<SendRecord> = tx.sends()?;
-                    for mut run in tx.runs::<RunRecord>()? {
+                    let mut runs: Vec<RunRecord> = tx.runs()?;
+                    for run in runs.iter_mut() {
                         if run.lineage != session.lineage || run.terminal() {
                             continue;
                         }
@@ -170,15 +219,26 @@ impl Runner {
                         run.state = "interrupted".into();
                         run.reason = Some(reason.to_owned());
                         run.ended_at = Some(now);
-                        tx.put_run(&run.run_id, &run)?;
+                        tx.put_run(&run.run_id, &*run)?;
                         tx.event(json!({"event": "run_ended", "run_id": run.run_id,
                             "state": run.state, "reason": run.reason}));
-                        ended.push(run.run_id);
+                        ended.push(run.run_id.clone());
+                    }
+                    for send in sends.iter_mut().filter(|send| {
+                        proven.contains(&send.delivery_id)
+                            && send.lineage == session.lineage
+                            && send.state == SendState::Accepted
+                    }) {
+                        hand_over_withdrawn(tx, &session_ref, session, send, &mut runs, now)?;
                     }
                     Ok(ended)
                 },
             )?;
+            drop(ledger);
             if let Some((_, runs)) = written {
+                for notice in notices {
+                    notice.publish();
+                }
                 if !runs.is_empty() {
                     self.dispatched_calls.forget(&session_ref);
                     tracing::warn!(target: "runner", session_ref, reason, runs = ?runs,
@@ -190,10 +250,59 @@ impl Runner {
         Ok(ended)
     }
 
+    /// The deliveries of `session_ref`'s sends still handed to the ended host that `next`
+    /// proves never reached the model ([`NextHost::withdraw_unstored`]). A delivery it can't
+    /// tell about is left out, and settles as unknown.
+    async fn withdraw_unstored(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        next: &dyn NextHost,
+    ) -> Result<BTreeSet<String>, Error> {
+        use thalamus_harness::{contract::DeliveryId, ledger::ReceiptState};
+        let mut withdrawn = BTreeSet::new();
+        let Some(native) = session.host.as_ref().map(|host| host.id.0.clone()) else {
+            return Ok(withdrawn);
+        };
+        let sends: Vec<SendRecord> = self.store.snapshot(session_ref, |tx| tx.sends())?;
+        for send in sends {
+            let Some(receipt) = self
+                .receipts
+                .record(&DeliveryId(send.delivery_id.clone()))?
+            else {
+                continue;
+            };
+            let Some(ids) = receipt
+                .host_metadata
+                .filter(|_| receipt.state == ReceiptState::HandedToHost)
+            else {
+                continue;
+            };
+            match next.withdraw_unstored(&native, &ids.message_id.0).await {
+                Ok(true) => {
+                    tracing::info!(target: "runner", session_ref, send = %send.send_id,
+                        "a prompt the ended host never took in was withdrawn; its send is handed over again");
+                    withdrawn.insert(send.delivery_id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(target: "runner", session_ref, send = %send.send_id, %error,
+                        "whether the ended host took a prompt in can't be told; its outcome is unknown");
+                }
+            }
+        }
+        Ok(withdrawn)
+    }
+
     /// Every delivery of `session_ref`'s sends that is still in flight to a host that has
-    /// ended gets an unknown outcome. Answers the delivery ids whose outcome is unknown
-    /// now, those already so included.
-    fn settle_handed(&self, session_ref: &str) -> Result<BTreeSet<String>, Error> {
+    /// ended, but for those in `withdrawn` (which provably never reached it), gets an
+    /// unknown outcome. Answers the delivery ids whose outcome is unknown now, those
+    /// already so included.
+    fn settle_handed(
+        &self,
+        session_ref: &str,
+        withdrawn: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>, Error> {
         use thalamus_harness::{
             contract::DeliveryId,
             ledger::{ReceiptState, Timestamp},
@@ -202,6 +311,9 @@ impl Runner {
         let mut ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
         let mut unknown = BTreeSet::new();
         for send in sends {
+            if withdrawn.contains(&send.delivery_id) {
+                continue;
+            }
             let id = DeliveryId(send.delivery_id.clone());
             let Some(receipt) = ledger.record(&id)? else {
                 continue;
@@ -219,4 +331,137 @@ impl Runner {
         }
         Ok(unknown)
     }
+}
+
+/// What the host that follows an ended one over the same sessions says of a prompt the
+/// ended one was handed ([`Runner::end_held_runs_through`]).
+#[async_trait::async_trait]
+pub(crate) trait NextHost: Send + Sync {
+    /// Whether message `message` of native session `session` provably never reached the
+    /// model: the host holds no stored message of it, and holds it nowhere to run later
+    /// either, having withdrawn it from where it waited (or never having had it there).
+    /// `false` when the host stored it. An error when that can't be told.
+    async fn withdraw_unstored(&self, session: &str, message: &str) -> Result<bool, String>;
+}
+
+/// In the write that ends the runs of an ended host, give `send`, whose delivery
+/// provably never reached that host's model (its receipt recorded so in the same write),
+/// its next hand-over, as [`Runner::end_held_runs_through`] describes. `runs` are the
+/// session's runs as this write left them.
+fn hand_over_withdrawn(
+    tx: &mut store::Tx<'_>,
+    session_ref: &str,
+    session: &SessionRecord,
+    send: &mut SendRecord,
+    runs: &mut Vec<RunRecord>,
+    now: u64,
+) -> rusqlite::Result<()> {
+    // A send settled otherwise, or on a session that takes nothing more, is left to the
+    // observation, which reads the receipt as `not_sent`.
+    if session.ended_reason.is_some()
+        || send
+            .delivered
+            .as_ref()
+            .is_some_and(|delivered| delivered.r#as != cortexkit_role_llm_runner::send::delivered_as::PENDING)
+    {
+        return Ok(());
+    }
+    let Some(text) = tx
+        .delivery_receipt(&send.delivery_id)?
+        .map(|receipt| receipt.request.text)
+    else {
+        return Ok(());
+    };
+    let own = runs
+        .iter()
+        .position(|run| run.run_id == send.run_id && run.send_id == send.send_id);
+    let earlier = match own {
+        // The send starts its own run, which hasn't started: the rule for every prompt
+        // whose hand-over provably never reached its host (the observation's
+        // `not_forwarded` handling), applied here so that no later send can be handed over
+        // ahead of it. It goes again once; a second time it reads `not_delivered`.
+        Some(index) if runs[index].state == "pending" => {
+            if send.redelivered {
+                let mut events = Vec::new();
+                let mut changed = BTreeSet::new();
+                super::events::not_delivered(
+                    send,
+                    runs,
+                    cortexkit_role_llm_runner::send::REASON_HANDOVER_FAILED,
+                    Some(thalamus_harness::ledger::not_forwarded_causes::NOT_FORWARDED),
+                    now,
+                    &mut events,
+                    &mut changed,
+                );
+                for run in runs.iter().filter(|run| changed.contains(&run.run_id)) {
+                    tx.put_run(&run.run_id, run)?;
+                }
+                for event in events {
+                    tx.event(event);
+                }
+                tx.put_send(&send.send_id, send)?;
+                tracing::warn!(target: "runner", session_ref, send = %send.send_id,
+                    "a prompt handed over again was withdrawn from an ended host too; it reads not_delivered");
+                return Ok(());
+            }
+            let earlier = super::send::hand_over_again(send, text);
+            send.redelivered = true;
+            earlier
+        }
+        Some(_) => return Ok(()),
+        None if send.delivery != "steer" => return Ok(()),
+        // A steer: it joins another send's run.
+        None => {
+            let joined = runs.iter().position(|run| run.run_id == send.run_id);
+            if joined.is_some_and(|index| !runs[index].terminal()) {
+                super::send::rejoin_withdrawn_steer(send, text)
+            } else {
+                // Its run is over, so it is never put into that run, or into a tool result
+                // of another: it starts a run of its own, as a message that arrives after
+                // its turn has ended does.
+                let left = send.run_id.clone();
+                if let Some(index) = joined {
+                    runs[index].steers.retain(|steer| *steer != send.send_id);
+                }
+                tx.leave_run(&left, &send.send_id)?;
+                let earlier = super::send::start_withdrawn_steer(send, session_ref, text);
+                let run = RunRecord {
+                    held_calls: Vec::new(),
+                    tag_rendered: session.render_tags,
+                    directives: send.directives.clone().unwrap_or_default(),
+                    run_id: send.run_id.clone(),
+                    lineage: session.lineage.clone(),
+                    send_id: send.send_id.clone(),
+                    state: "pending".into(),
+                    reason: None,
+                    error: None,
+                    end_detail: None,
+                    context_ceiling: None,
+                    calls: vec![],
+                    call_cursors: BTreeMap::new(),
+                    calls_lineage_changed: false,
+                    start_message: None,
+                    steers: vec![],
+                    cancel_requested: false,
+                    started_at: None,
+                    ended_at: None,
+                    structured_output: None,
+                    // Provisional, as for a send's run: landing fixes them from the plan
+                    // in effect as the run starts.
+                    rich_ui: super::rich_ui::for_start(session),
+                    route_decision_id: send.route_decision_id.clone(),
+                    model: send.model.clone(),
+                    cache: super::cache_policy::of_frozen(&session.frozen),
+                };
+                tx.put_run(&run.run_id, &run)?;
+                runs.push(run);
+                tx.event(json!({"event": "send_requeued", "send_id": send.send_id, "run_id": left}));
+                tracing::info!(target: "runner", session_ref, send = %send.send_id, run = %left,
+                    next = %send.run_id, "a steer its ended host never took in starts a run of its own");
+                earlier
+            }
+        }
+    };
+    tx.copy_send_uploads(&earlier, &send.delivery_id)?;
+    tx.put_send(&send.send_id, send)
 }

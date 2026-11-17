@@ -1,0 +1,357 @@
+//! A prompt the ended OpenCode 2 server was handed and never ran waits in its session's
+//! inbox, which the next server opens too. Ending the old server's runs through the next
+//! server ([`crate::runner::Runner::end_held_runs_through`]) withdraws each such prompt
+//! first: its send is handed over again, once, in order, a steer whose run ended starts a
+//! run of its own, and only what the next server can't account for gets an unknown
+//! outcome. The OpenCode 2 stand-in plays both servers: its rows are the shared history,
+//! its inbox the shared inbox.
+use super::{fixture, owner, send, Fixture};
+use crate::runner::{
+    held_ends::{HeldHost, NextHost},
+    stand_in::StandInHost,
+    RunRecord, SendRecord,
+};
+use cortexkit_role_llm_runner::run::interrupt_reasons::RUNNER_SHUTDOWN;
+use serde_json::{json, Value};
+use std::sync::{atomic::Ordering, Arc};
+use thalamus_harness::{
+    contract::DeliveryId,
+    ledger::{not_forwarded_causes, NotSentReason, Receipt, ReceiptState},
+};
+
+fn key() -> String {
+    owner().session_ref().unwrap()
+}
+
+fn stored_send(f: &Fixture, wire_send_id: &str) -> SendRecord {
+    let id = json!(["prefrontal-core", wire_send_id]).to_string();
+    f.runner
+        .store
+        .read(&key(), |tx| tx.send(&id))
+        .unwrap()
+        .expect("the send's record")
+}
+
+fn run(f: &Fixture, run_id: &str) -> RunRecord {
+    f.runner
+        .store
+        .read(&key(), |tx| tx.run(run_id))
+        .unwrap()
+        .expect("the run's record")
+}
+
+fn receipt_of(f: &Fixture, delivery_id: &str) -> Receipt {
+    f.ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId(delivery_id.to_owned()))
+        .unwrap()
+        .expect("the delivery's receipt")
+}
+
+async fn status(f: &Fixture, wire_send_id: &str) -> Value {
+    f.call(
+        &owner(),
+        "session.send_status",
+        json!({"send_id": wire_send_id}),
+    )
+    .await
+    .unwrap()
+}
+
+/// The stand-in as the server that follows the ended one: its rows and inbox are what the
+/// ended server left in the shared data folder.
+struct NextServer {
+    host: Arc<StandInHost>,
+    fails: bool,
+}
+
+#[async_trait::async_trait]
+impl NextHost for NextServer {
+    async fn withdraw_unstored(&self, session: &str, message: &str) -> Result<bool, String> {
+        if self.fails {
+            return Err("the next server didn't answer".into());
+        }
+        let mut sessions = self.host.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(session) else {
+            return Ok(false);
+        };
+        if session.rows.iter().any(|row| row["id"] == message) {
+            return Ok(false);
+        }
+        session.inbox.retain(|(_, id, _)| id != message);
+        Ok(true)
+    }
+}
+
+/// How many times the host stored a user message saying `text`, and how many such prompts
+/// still wait in its inbox.
+fn held_by_host(f: &Fixture, text: &str) -> (usize, usize) {
+    f.host.session(|session| {
+        (
+            session
+                .rows
+                .iter()
+                .filter(|row| row["type"] == "user" && row["text"] == text)
+                .count(),
+            session
+                .inbox
+                .iter()
+                .filter(|(_, _, given)| given == text)
+                .count(),
+        )
+    })
+}
+
+/// The user messages the host stored, oldest first.
+fn prompts(f: &Fixture) -> Vec<String> {
+    f.host.session(|session| {
+        session
+            .rows
+            .iter()
+            .filter(|row| row["type"] == "user")
+            .map(|row| row["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    })
+}
+
+/// The server took send `wire_send_id`'s prompt without storing it: it waits in the
+/// session's inbox as the server stops, its receipt handed, its run pending.
+async fn park_prompt(f: &Fixture, text: &str, wire_send_id: &str) -> SendRecord {
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    f.call(&owner(), "session.send", send(text, wire_send_id))
+        .await
+        .unwrap();
+    f.handover_finished(&key()).await;
+    let parked = stored_send(f, wire_send_id);
+    let message = receipt_of(f, &parked.delivery_id)
+        .host_metadata
+        .unwrap()
+        .message_id
+        .0;
+    let session = f.host.only();
+    let mut sessions = f.host.sessions.lock().unwrap();
+    let s = sessions.get_mut(&session).unwrap();
+    s.rows.retain(|row| row["id"] != message);
+    s.inbox.push_back((
+        DeliveryId(parked.delivery_id.clone()),
+        message,
+        text.to_owned(),
+    ));
+    s.busy = false;
+    drop(sessions);
+    assert_eq!(
+        receipt_of(f, &parked.delivery_id).state,
+        ReceiptState::HandedToHost
+    );
+    parked
+}
+
+async fn end_through(f: &Fixture, fails: bool) -> Vec<String> {
+    f.runner
+        .end_held_runs_through(
+            &HeldHost::Opencode2,
+            RUNNER_SHUTDOWN,
+            Some(&NextServer {
+                host: f.host.clone(),
+                fails,
+            }),
+        )
+        .await
+        .unwrap()
+}
+
+fn held_fixture() -> Fixture {
+    let f = fixture();
+    f.host.held.store(true, Ordering::SeqCst);
+    f
+}
+
+/// A prompt parked in the inbox as the server stopped, never stored, is withdrawn before
+/// anything settles it: its receipt goes `not_sent` with the `not_forwarded` proof, its
+/// run stays pending and its send is handed over again under a new delivery id. A later
+/// send doesn't overtake it: the prompt runs once, first, and its send reads delivered
+/// with its own run.
+#[tokio::test]
+async fn held_ends_a_parked_prompt_is_withdrawn_and_runs_once_before_a_later_send() {
+    let f = held_fixture();
+    let parked = park_prompt(&f, "parked prompt", "parked").await;
+    let ended = end_through(&f, false).await;
+    assert!(ended.is_empty(), "the parked prompt's run ended: {ended:?}");
+    let receipt = receipt_of(&f, &parked.delivery_id);
+    assert!(
+        matches!(
+            receipt.state,
+            ReceiptState::NotSent {
+                reason: NotSentReason::AdapterRefused { .. }
+            }
+        ),
+        "{:?}",
+        receipt.state
+    );
+    assert_eq!(
+        receipt.not_forwarded.unwrap().cause,
+        not_forwarded_causes::NOT_FORWARDED
+    );
+    assert_eq!(held_by_host(&f, "parked prompt"), (0, 0), "still parked");
+    let again = stored_send(&f, "parked");
+    assert!(again.redelivered);
+    assert_ne!(again.delivery_id, parked.delivery_id);
+    assert_eq!(again.prompt.as_deref(), Some("parked prompt"));
+    assert!(again.delivered.is_none());
+    assert_eq!(again.run_id, parked.run_id);
+    assert_eq!(run(&f, &parked.run_id).state, "pending");
+    assert_eq!(status(&f, "parked").await["state"], "pending");
+
+    f.call(&owner(), "session.send", send("later prompt", "later"))
+        .await
+        .unwrap();
+    f.handover_finished(&key()).await;
+    f.observe(&key()).await;
+    f.host.answer(&f.host.only(), "first done");
+    f.observe(&key()).await;
+    f.host.answer(&f.host.only(), "second done");
+    f.observe(&key()).await;
+    assert_eq!(prompts(&f), ["parked prompt", "later prompt"]);
+    let answer = status(&f, "parked").await;
+    assert_eq!(answer["delivered"]["as"], "turn", "{answer}");
+    assert_eq!(answer["run_id"], json!(parked.run_id), "{answer}");
+    assert_eq!(answer["state"], "finished", "{answer}");
+    assert_eq!(run(&f, &parked.run_id).state, "completed");
+    assert_eq!(held_by_host(&f, "parked prompt"), (1, 0));
+}
+
+/// A prompt the ended server had already stored isn't withdrawn: it settles as before,
+/// an unknown outcome, its run ended with the server's.
+#[tokio::test]
+async fn held_ends_a_stored_prompt_is_not_withdrawn_and_settles_unknown() {
+    let f = held_fixture();
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    f.call(&owner(), "session.send", send("stored prompt", "stored"))
+        .await
+        .unwrap();
+    f.handover_finished(&key()).await;
+    let stored = stored_send(&f, "stored");
+    let ended = end_through(&f, false).await;
+    assert_eq!(ended, vec![stored.run_id.clone()]);
+    assert_eq!(
+        receipt_of(&f, &stored.delivery_id).state,
+        ReceiptState::OutcomeUnknown
+    );
+    let after = stored_send(&f, "stored");
+    assert_eq!(after.delivery_id, stored.delivery_id);
+    assert_eq!(after.delivered.unwrap().r#as, "unknown");
+    assert_eq!(run(&f, &stored.run_id).state, "interrupted");
+    assert_eq!(held_by_host(&f, "stored prompt"), (1, 0));
+}
+
+/// A next server that can't say whether it holds the prompt proves nothing: the delivery
+/// settles as before, an unknown outcome, and nothing is handed over again.
+#[tokio::test]
+async fn held_ends_a_withdrawal_the_next_server_cant_answer_settles_unknown() {
+    let f = held_fixture();
+    let parked = park_prompt(&f, "unanswered prompt", "unanswered").await;
+    end_through(&f, true).await;
+    assert_eq!(
+        receipt_of(&f, &parked.delivery_id).state,
+        ReceiptState::OutcomeUnknown
+    );
+    let after = stored_send(&f, "unanswered");
+    assert_eq!(after.delivered.unwrap().r#as, "unknown");
+    assert!(!after.redelivered);
+    assert_eq!(run(&f, &parked.run_id).state, "interrupted");
+}
+
+/// A prompt withdrawn after it was already handed over again reads `not_delivered`: a send
+/// goes again once.
+#[tokio::test]
+async fn held_ends_a_prompt_withdrawn_a_second_time_reads_not_delivered() {
+    let f = held_fixture();
+    park_prompt(&f, "twice parked", "twice").await;
+    end_through(&f, false).await;
+    // Its next hand-over parks too, and that server ends as well.
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    f.observe(&key()).await;
+    let again = stored_send(&f, "twice");
+    let message = receipt_of(&f, &again.delivery_id)
+        .host_metadata
+        .unwrap()
+        .message_id
+        .0;
+    {
+        let session = f.host.only();
+        let mut sessions = f.host.sessions.lock().unwrap();
+        let s = sessions.get_mut(&session).unwrap();
+        s.rows.retain(|row| row["id"] != message);
+        s.inbox.push_back((
+            DeliveryId(again.delivery_id.clone()),
+            message,
+            "twice parked".into(),
+        ));
+        s.busy = false;
+    }
+    end_through(&f, false).await;
+    let answer = status(&f, "twice").await;
+    assert_eq!(answer["state"], "not_delivered", "{answer}");
+    assert_eq!(answer["reason"], "handover_failed", "{answer}");
+    assert_eq!(run(&f, &again.run_id).state, "error");
+    f.observe(&key()).await;
+    assert_eq!(held_by_host(&f, "twice parked"), (0, 0));
+}
+
+/// A steer parked for a turn the server's stop ended starts a run of its own: it leaves the
+/// ended run, goes as a prompt under a new delivery id (never into a tool result or another
+/// run), and runs once. Its send reads delivered with that new run.
+#[tokio::test]
+async fn held_ends_a_parked_steer_whose_turn_ended_starts_its_own_run() {
+    let f = held_fixture();
+    f.host.delivered_steers.store(true, Ordering::SeqCst);
+    f.call(&owner(), "session.send", send("long turn", "turn"))
+        .await
+        .unwrap();
+    f.handover_finished(&key()).await;
+    f.observe(&key()).await;
+    let turn = stored_send(&f, "turn");
+    assert_eq!(run(&f, &turn.run_id).state, "active");
+    *f.host.inbox_next_steer.lock().unwrap() = true;
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "parked steer", "send_id": "steer", "delivery": "steer"}),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&key()).await;
+    let steer = stored_send(&f, "steer");
+    assert_eq!(steer.run_id, turn.run_id, "the steer joined the turn's run");
+    assert_eq!(held_by_host(&f, "parked steer"), (0, 1));
+    assert_eq!(
+        receipt_of(&f, &steer.delivery_id).state,
+        ReceiptState::HandedToHost
+    );
+
+    // The server stops mid-turn; the next one starts idle.
+    let ended = end_through(&f, false).await;
+    assert_eq!(ended, vec![turn.run_id.clone()]);
+    f.host.stop_turn(&f.host.only());
+    let moved = stored_send(&f, "steer");
+    assert_ne!(moved.run_id, turn.run_id);
+    assert_eq!(moved.delivery, "queue");
+    assert!(moved.delivery_id.ends_with(":withdrawn:start"));
+    assert_eq!(moved.prompt.as_deref(), Some("parked steer"));
+    let own = run(&f, &moved.run_id);
+    assert_eq!((own.state.as_str(), own.send_id.as_str()), ("pending", moved.send_id.as_str()));
+    assert!(!run(&f, &turn.run_id).steers.contains(&moved.send_id));
+    assert_eq!(held_by_host(&f, "parked steer"), (0, 0));
+
+    f.observe(&key()).await;
+    f.host.answer(&f.host.only(), "steer answered");
+    f.observe(&key()).await;
+    assert_eq!(held_by_host(&f, "parked steer"), (1, 0));
+    let answer = status(&f, "steer").await;
+    assert_eq!(answer["delivered"]["as"], "turn", "{answer}");
+    assert_eq!(answer["run_id"], json!(moved.run_id), "{answer}");
+    assert_eq!(run(&f, &moved.run_id).state, "completed");
+    f.observe(&key()).await;
+    assert_eq!(held_by_host(&f, "parked steer"), (1, 0), "delivered twice");
+}

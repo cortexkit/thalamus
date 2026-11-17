@@ -1010,6 +1010,30 @@ impl Ledger {
         })
     }
 
+    /// [`Ledger::refuse_not_forwarded`] alongside another write, opened as for
+    /// [`Ledger::transition_in_transaction`]: the receipt's refusal and its no-forward
+    /// proof commit or roll back with the caller's own changes. Publish the returned
+    /// notification only after commit.
+    pub fn refuse_not_forwarded_in_transaction(
+        &self,
+        tx: &Transaction<'_>,
+        id: &DeliveryId,
+        refusal: DeliverError,
+        proof: NotForwarded,
+        now: Timestamp,
+    ) -> Result<ReceiptNotification> {
+        let to = ReceiptState::NotSent {
+            reason: NotSentReason::AdapterRefused { refusal },
+        };
+        Ok(ReceiptNotification {
+            change: self.observe_in(
+                tx,
+                transition_with_proof_in(tx, id, to, now, Some(proof), None)?,
+            )?,
+            listener: self.listener.clone(),
+        })
+    }
+
     /// The receipt of delivery `id` as the caller's open transaction `tx` sees it, so a
     /// write that ends a send can check, in that same write, what the ledger holds for it.
     pub fn record_in_transaction(tx: &Transaction<'_>, id: &DeliveryId) -> Result<Option<Receipt>> {

@@ -405,6 +405,66 @@ pub(super) fn start_untaken_steer(send: &mut SendRecord, session_ref: &str) {
     }
 }
 
+/// The stem `delivery_id` was made from: without its `:join` or `:start` ending.
+fn delivery_stem(delivery_id: &str) -> &str {
+    delivery_id
+        .strip_suffix(":join")
+        .or_else(|| delivery_id.strip_suffix(":start"))
+        .unwrap_or(delivery_id)
+}
+
+/// Make `send`, a steer handed over for a run that has since ended, whose host provably
+/// never took it in (a host that ended with the steer still waiting in its inbox, which
+/// the next host withdrew: `held_ends`), the start of a run of its own, as a message that
+/// arrives after its turn has ended starts a turn of its own. It gets a new run id and a
+/// fresh delivery id, goes as a prompt (`queue`), never into a tool result or another
+/// run, and keeps `prompt`, its text, until the ledger holds it again. Answers the delivery
+/// id it had, whose uploads go with it. The caller writes its run.
+pub(super) fn start_withdrawn_steer(
+    send: &mut SendRecord,
+    session_ref: &str,
+    prompt: String,
+) -> String {
+    let earlier = send.delivery_id.clone();
+    send.delivery_id = format!("{}:withdrawn:start", delivery_stem(&earlier));
+    // A steer is withdrawn this way once: as a prompt of its own run, a second proven
+    // failure reads `not_delivered`, as for any prompt handed over again.
+    send.run_id = format!(
+        "run_{}",
+        short(&format!(
+            "{session_ref}:{}:{}:withdrawn",
+            send.lineage, send.send_id
+        ))
+    );
+    send.delivery = "queue".into();
+    send.delivered = None;
+    send.reconcile_deadline_ms = None;
+    send.prompt = Some(prompt);
+    send.redelivered = true;
+    if let Some(order) = send.ordered.as_mut() {
+        order.landed_as = Some(cortexkit_role_llm_runner::delivery_order::Mode::IdleStart);
+        order.staged = false;
+    }
+    earlier
+}
+
+/// Give `send`, a steer handed over for a run that is still waiting to start, whose host
+/// provably never took it in (as for [`start_withdrawn_steer`]), a fresh delivery id under
+/// which it is handed over again, still joining that run, with `prompt`, its text. Answers
+/// the delivery id it had, whose uploads go with it.
+pub(super) fn rejoin_withdrawn_steer(send: &mut SendRecord, prompt: String) -> String {
+    let earlier = send.delivery_id.clone();
+    send.delivery_id = format!("{}:withdrawn:join", delivery_stem(&earlier));
+    send.delivered = None;
+    send.reconcile_deadline_ms = None;
+    send.prompt = Some(prompt);
+    send.redelivered = true;
+    if let Some(order) = send.ordered.as_mut() {
+        order.staged = false;
+    }
+    earlier
+}
+
 /// A stable UUID for a launch, so a retried launch replays the manager's open record.
 fn launch_id(session_ref: &str, lineage_no: u64, launch: u64) -> uuid::Uuid {
     let digest = Sha256::digest(format!("{session_ref}:{lineage_no}:{launch}"));
@@ -2744,9 +2804,36 @@ impl Runner {
         {
             return Ok(());
         }
+        // An older send whose own run still waits for its prompt to reach the host goes
+        // first: one whose host ended before taking it in, and which is to be handed over
+        // again (`held_ends`), say. The observation below hands every such prompt over,
+        // oldest first, this one included; handed over here, this one would run ahead.
+        let older_waits = self.store.read(session_ref, |tx| {
+            let runs: Vec<RunRecord> = tx.live_runs()?;
+            let sends: Vec<SendRecord> = tx.live_sends()?;
+            Ok(sends
+                .into_iter()
+                .take_while(|older| older.send_id != send.send_id)
+                .filter(|older| {
+                    older.prompt.is_some()
+                        && older.delivered.is_none()
+                        && runs.iter().any(|run| {
+                            run.run_id == older.run_id
+                                && run.send_id == older.send_id
+                                && run.state == "pending"
+                        })
+                })
+                .map(|older| older.delivery_id)
+                .collect::<Vec<_>>())
+        })?;
+        // A receipt that can't be read counts as none: the observation hands it over too.
+        let older_waits = older_waits.into_iter().any(|id| {
+            !matches!(self.receipts.record(&DeliveryId(id)), Ok(Some(_)))
+        });
         if let Some(request) = send
             .prompt
             .as_deref()
+            .filter(|_| !older_waits)
             .and_then(|prompt| Self::delivery_request(&session, &send, prompt))
         {
             let _ = self

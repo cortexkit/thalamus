@@ -52,6 +52,7 @@ pub(crate) mod retry_observation;
 pub(crate) use endpoint::plugin_protocol;
 #[cfg(test)]
 mod ended_tests;
+pub(crate) mod ending;
 pub(crate) mod held;
 #[cfg(test)]
 mod replace_tests;
@@ -394,22 +395,97 @@ struct Server {
     held: held::Held,
 }
 
+/// Withdraw message `message` from the inbox of session `session` on `client`'s server,
+/// where OpenCode 2 keeps a handed prompt until a run takes it, if it waits there.
+/// Answers whether it waited there, or `None` when the server doesn't hold the session.
+async fn withdraw_parked(
+    client: &Client,
+    session: &str,
+    message: &str,
+) -> Result<Option<bool>, crate::Error> {
+    let Some(inbox) = client
+        .request("GET", &format!("/api/session/{session}/inbox"), None)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let parked = inbox
+        .as_array()
+        .ok_or("inbox list unreadable")?
+        .iter()
+        .any(|item| item["id"] == message);
+    if parked {
+        client
+            .request(
+                "DELETE",
+                &format!("/api/session/{session}/inbox/{message}"),
+                None,
+            )
+            .await?;
+    }
+    Ok(Some(parked))
+}
+
+/// The server that follows an ended one, reached before the ended one's runs end
+/// ([`Opencode2Host::end_runs`]). It opens the ended server's data folder: a message the
+/// ended server stored is stored here, and a prompt it was handed and never ran still waits
+/// in its session's inbox, where this server would run it at the session's next wake.
+struct NextServer(Arc<Client>);
+
+#[async_trait::async_trait]
+impl crate::runner::held_ends::NextHost for NextServer {
+    async fn withdraw_unstored(&self, session: &str, message: &str) -> Result<bool, String> {
+        let stored = || async {
+            self.0
+                .message(session, message)
+                .await
+                .map(|found| found.is_some())
+                .map_err(|error| error.to_string())
+        };
+        if stored().await? {
+            return Ok(false);
+        }
+        // A session the server doesn't hold says nothing of what the ended one stored.
+        if withdraw_parked(&self.0, session, message)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        // Read again once it is withdrawn: anything that woke the session in between, a
+        // person's attached terminal say, would have run the prompt and stored it.
+        Ok(!stored().await?)
+    }
+}
+
 /// What reaching the server found ([`Opencode2Host::client`]).
 enum Reached {
     Client(Arc<Client>),
-    /// The server `holder` kept ended: its runs end `interrupted` with `reason` before
-    /// anything else, and then the server is reached again. `then` is set when the holder
-    /// was still running as its server's end was learned: the next reach waits for the
-    /// holder to be proven gone first, and `then` is the refusal if it isn't in time.
+    /// The server `holder` kept ended, as its recorded ending says ([`ending`]), and its
+    /// holder hadn't exited when that was learned: wait, at most a stop's wait, for the
+    /// holder to be proven gone, and then reach the server again. `then`, when set, is the
+    /// refusal if it isn't proven gone in time.
+    AwaitGone {
+        then: Option<Value>,
+        /// This caller's claim ([`Opencode2Host::ending`]): while it waits, nobody asks the
+        /// exiting holder again, which on its way out may not answer.
+        claim: tokio::sync::watch::Sender<()>,
+    },
+    /// `client` reaches the server that follows the one `holder` kept, whose runs are still
+    /// to end `interrupted` with `reason`, as its recorded ending says: they end first,
+    /// through `client`, and only then is `client` handed out.
     EndRuns {
         holder: thalamus_harness::process_identity::ProcessIdentity,
-        reason: &'static str,
-        then: Option<Value>,
+        reason: String,
+        client: Arc<Client>,
         /// This caller's claim on the ending ([`Opencode2Host::ending`]): held while it
         /// ends the runs, dropped once it has recorded them ended, or failed, or was
         /// cancelled, which lets the callers waiting on it go on.
         claim: tokio::sync::watch::Sender<()>,
     },
+    /// Reach the server again at once: an ending was just recorded.
+    Again,
     /// Another caller is ending the runs of a dead holder: wait until `done` closes, then
     /// reach the server again.
     Wait(tokio::sync::watch::Receiver<()>),
@@ -1880,36 +1956,47 @@ impl Opencode2Host {
         loop {
             match self.reach(reclassify).await? {
                 Reached::Client(client) => return Ok(client),
-                Reached::EndRuns {
-                    holder,
-                    reason,
-                    then,
-                    claim,
-                } => {
-                    // Outside the server's lock: ending a run takes its session's lock, and
-                    // an operation holding a session's lock may be waiting for the server.
-                    // A failure drops the claim with the runs not recorded ended, so the
-                    // next caller claims the ending again.
-                    self.end_runs(reason).await?;
-                    // Recorded before the claim is dropped: a caller the claim kept waiting
-                    // then finds the runs ended and goes on to a new server.
-                    *self.runs_ended_for.lock().unwrap() = Some(holder);
+                Reached::Again => {}
+                Reached::AwaitGone { then, claim } => {
                     // A holder that has told this instance of its server's end exits by
                     // itself, and a new server starts only once it is proven gone. That
-                    // takes it a moment, so the wait is here, still under the claim, which
-                    // keeps every other caller from asking the exiting holder again. The
-                    // operation that found the ended server then goes on to a new one, and
-                    // is refused only when the holder outlives the wait.
-                    let gone = match &then {
-                        Some(_) => self.gone_within(self.stop_within()).await,
-                        None => Ok(()),
-                    };
+                    // takes it a moment, so the wait is here, outside the server's lock and
+                    // under the claim, which keeps every other caller from asking the
+                    // exiting holder again. The operation that found the ended server then
+                    // goes on to a new one, and is refused only when the holder outlives
+                    // the wait.
+                    let gone = self.gone_within(self.stop_within()).await;
                     drop(claim);
                     if let (Some(refusal), Err(unproven)) = (then, gone) {
                         tracing::warn!(target: "opencode2", %unproven,
                             "the ended OpenCode 2 server's holder hasn't exited; no new server starts yet");
                         return Err(refusal);
                     }
+                }
+                Reached::EndRuns {
+                    holder,
+                    reason,
+                    client,
+                    claim,
+                } => {
+                    // Outside the server's lock: ending a run takes its session's lock, and
+                    // an operation holding a session's lock may be waiting for the server.
+                    // A failure drops the claim with the runs not recorded ended and their
+                    // ending still on disk, so the next caller claims the ending again.
+                    self.end_runs(&reason, &client).await?;
+                    ending::clear(&self.ending_path(), &holder).map_err(|error| {
+                        tracing::warn!(target: "opencode2", %error, "the ended server's runs ended, but their record couldn't be removed");
+                        refusal(
+                            "host_unavailable",
+                            format!("the ended OpenCode 2 server's record couldn't be removed: {error}"),
+                        )
+                    })?;
+                    // Recorded before the claim is dropped: a caller the claim kept waiting
+                    // then finds the runs ended and goes on to the server.
+                    *self.runs_ended_for.lock().unwrap() = Some(holder);
+                    self.announce().await;
+                    drop(claim);
+                    return Ok(client);
                 }
                 Reached::Wait(mut done) => {
                     #[cfg(test)]
@@ -1944,7 +2031,10 @@ impl Opencode2Host {
         self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(current) = server.as_ref() {
             match current.held.ended() {
-                None => return Ok(Reached::Client(current.held.client.clone())),
+                None => {
+                    let client = current.held.client.clone();
+                    return self.hand_out(client);
+                }
                 Some(end) => {
                     let record = current.held.record.clone();
                     let holder = record.holder.identity.pid;
@@ -1953,16 +2043,18 @@ impl Opencode2Host {
                         held::End::Exit(notice) => {
                             tracing::warn!(target: "opencode2", holder, reason = notice.reason.as_str(),
                                 "the held OpenCode 2 server ended; a new one starts once its holder has exited");
-                            return Ok(self.end_runs_once(
-                                record.holder.identity,
+                            self.record_ending(
+                                &record.holder.identity,
                                 crate::runner::held_ends::reason_of(Some(notice.reason)),
-                                None,
-                            ));
+                            )?;
+                            return Ok(self.claim_or_wait(&record.holder.identity, |claim| {
+                                Reached::AwaitGone { then: None, claim }
+                            }));
                         }
                         held::End::Lost(why) => {
                             tracing::warn!(target: "opencode2", holder, %why,
                                 "the OpenCode 2 server's holder attachment ended; the server is adopted again or left Unknown");
-                            if let Some(ended) = self.holder_lost(&record).await {
+                            if let Some(ended) = self.holder_lost(&record).await? {
                                 return Ok(ended);
                             }
                         }
@@ -1970,12 +2062,101 @@ impl Opencode2Host {
                 }
             }
         }
-        self.acquire(&mut server).await
+        match self.acquire(&mut server).await? {
+            Reached::Client(client) => self.hand_out(client),
+            other => Ok(other),
+        }
     }
 
-    /// End the runs on the server `interrupted` with `reason`, from its holder's evidence
-    /// (`crate::runner::held_ends`).
-    async fn end_runs(&self, reason: &str) -> Result<(), Value> {
+    /// `client`, which reaches the running server, to hand out; or, while the runs of an
+    /// ended server are still to end ([`ending`]), the duty to end them through `client`
+    /// first, claimed for this caller, or a wait for the caller that claimed it. Until
+    /// then the server is handed to nobody else: nothing reaches its sessions before each
+    /// prompt the ended server left waiting in them has been withdrawn. An ending that
+    /// names a holder not proven gone ends nothing: the server is Unknown, as when a
+    /// holder doesn't answer.
+    fn hand_out(&self, client: Arc<Client>) -> Result<Reached, Value> {
+        if let Some(wait) = self.ending_open() {
+            return Ok(wait);
+        }
+        match ending::read(&self.ending_path()) {
+            Ok(None) => Ok(Reached::Client(client)),
+            Ok(Some(ended))
+                if thalamus_harness::process_identity::proven_gone(&ended.holder) =>
+            {
+                Ok(self.claim_or_wait(&ended.holder, |claim| Reached::EndRuns {
+                    holder: ended.holder.clone(),
+                    reason: ended.reason.clone(),
+                    client,
+                    claim,
+                }))
+            }
+            Ok(Some(ended)) => Err(self.mark_unknown(format!(
+                "the runs of an ended server are recorded still to end, but its holder {} isn't proven gone",
+                ended.holder.pid
+            ))),
+            Err(error) => Err(self.mark_unknown(format!(
+                "whether an ended server's runs are still to end can't be read: {error}"
+            ))),
+        }
+    }
+
+    /// Where the ending of the server's runs is recorded ([`ending`]).
+    fn ending_path(&self) -> PathBuf {
+        ending::path(&self.holders_dir, held::HOST_ID)
+    }
+
+    /// Record that the runs of the server `holder` kept are to end with `reason` once the
+    /// next server is reached ([`ending`]): before anything replaces that holder's record,
+    /// which is the evidence of its end. Refused when it can't be recorded; the runs then
+    /// stay open, and the next caller records it again.
+    fn record_ending(
+        &self,
+        holder: &thalamus_harness::process_identity::ProcessIdentity,
+        reason: &str,
+    ) -> Result<(), Value> {
+        if self.runs_ended_for.lock().unwrap().as_ref() == Some(holder) {
+            return Ok(());
+        }
+        ending::record(
+            &self.ending_path(),
+            &ending::Ending {
+                holder: holder.clone(),
+                reason: reason.to_owned(),
+            },
+        )
+        .map_err(|error| {
+            tracing::warn!(target: "opencode2", %error, "the ended OpenCode 2 server's end couldn't be recorded");
+            refusal(
+                "host_unavailable",
+                format!("the ended OpenCode 2 server's end couldn't be recorded: {error}"),
+            )
+        })
+    }
+
+    /// Name the running server to content reads and wake the runner for it: once its
+    /// holder is attached, or, after an ending, once that ending's runs have ended
+    /// ([`Self::hand_out`]).
+    async fn announce(&self) {
+        let server = self.server.lock().await;
+        let Some(current) = server.as_ref().filter(|current| current.held.ended().is_none())
+        else {
+            return;
+        };
+        publish_endpoint(
+            &self.server_key(),
+            Some(Reach::Held(current.held.endpoint.clone())),
+        );
+        drop(server);
+        if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
+            runner.host_ready();
+        }
+    }
+
+    /// End the runs on the ended server `interrupted` with `reason`, from its holder's
+    /// evidence (`crate::runner::held_ends`), withdrawing through `client`, which reaches
+    /// the next server, each prompt the ended one left waiting and never stored.
+    async fn end_runs(&self, reason: &str, client: &Arc<Client>) -> Result<(), Value> {
         #[cfg(test)]
         if let Some(seam) = self.seams.end_runs.get() {
             return seam(reason.to_owned()).await;
@@ -1983,8 +2164,13 @@ impl Opencode2Host {
         let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) else {
             return Ok(());
         };
+        let next = NextServer(client.clone());
         runner
-            .end_held_runs(&crate::runner::held_ends::HeldHost::Opencode2, reason)
+            .end_held_runs_through(
+                &crate::runner::held_ends::HeldHost::Opencode2,
+                reason,
+                Some(&next),
+            )
             .await
             .map(|_| ())
             .map_err(|error| {
@@ -1998,37 +2184,43 @@ impl Opencode2Host {
 
     /// The link to the server's holder `record` names broke with no `exit`. A holder whose
     /// pid and start time are proven gone is lost: once its keeper has stopped the server
-    /// and the server is proven gone too, the server's runs end `holder_lost`. A server not
-    /// proven gone by then keeps its runs open, and is Unknown until its record is Gone,
-    /// when they end `holder_lost` too. A holder not proven gone may answer again: the next
-    /// acquire adopts it or leaves it Unknown.
-    async fn holder_lost(&self, record: &crate::holder::record::HolderRecord) -> Option<Reached> {
+    /// and the server is proven gone too, the server's runs end `holder_lost`, recorded
+    /// here to end once the next server is reached. A server not proven gone by then keeps
+    /// its runs open, and is Unknown until its record is Gone, when they end `holder_lost`
+    /// too. A holder not proven gone may answer again: the next acquire adopts it or leaves
+    /// it Unknown.
+    async fn holder_lost(
+        &self,
+        record: &crate::holder::record::HolderRecord,
+    ) -> Result<Option<Reached>, Value> {
         use crate::holder::classify::{holder_lost, HOLDER_LOSS_BOUND};
-        let gone = holder_lost(record, HOLDER_LOSS_BOUND).await?;
+        let Some(gone) = holder_lost(record, HOLDER_LOSS_BOUND).await else {
+            return Ok(None);
+        };
         *self.lost_holder.lock().unwrap() = Some(record.holder.identity.clone());
-        gone.then(|| {
-            self.end_runs_once(
-                record.holder.identity.clone(),
-                crate::runner::held_ends::HOLDER_LOST,
-                None,
-            )
-        })
+        if !gone {
+            return Ok(None);
+        }
+        self.record_ending(
+            &record.holder.identity,
+            crate::runner::held_ends::HOLDER_LOST,
+        )?;
+        Ok(Some(Reached::Again))
     }
 
-    /// Under the server's lock: the duty to end `holder`'s runs with `reason` (then
-    /// answering `then`), claimed for this caller, or, while another caller has claimed an
-    /// ending, a wait for it. Two callers each ending the runs could otherwise end runs
-    /// that a new server took in between, since ending a held host's runs ends every live
-    /// OpenCode 2 run ([`crate::runner::held_ends::HeldHost::Opencode2`]).
-    fn end_runs_once(
+    /// Under the server's lock: a claim for this caller on the ending of `holder`'s server
+    /// (`then` makes it what the caller does under it), or, while another caller has
+    /// claimed an ending, a wait for it. Two callers each ending the runs could otherwise
+    /// end runs that a new server took in between, since ending a held host's runs ends
+    /// every live OpenCode 2 run ([`crate::runner::held_ends::HeldHost::Opencode2`]).
+    fn claim_or_wait(
         &self,
-        holder: thalamus_harness::process_identity::ProcessIdentity,
-        reason: &'static str,
-        then: Option<Value>,
+        holder: &thalamus_harness::process_identity::ProcessIdentity,
+        then: impl FnOnce(tokio::sync::watch::Sender<()>) -> Reached,
     ) -> Reached {
         let mut ending = self.ending.lock().unwrap();
         if let Some(open) = ending.as_ref().filter(|ending| ending.open()) {
-            if open.holder != holder {
+            if open.holder != *holder {
                 // Not expected: a new holder starts only once no ending is open.
                 tracing::warn!(target: "opencode2", ending = open.holder.pid, holder = holder.pid,
                     "another holder's runs are being ended; this one's end once that is over");
@@ -2040,12 +2232,7 @@ impl Opencode2Host {
             holder: holder.clone(),
             done,
         });
-        Reached::EndRuns {
-            holder,
-            reason,
-            then,
-            claim,
-        }
+        then(claim)
     }
 
     /// Under the server's lock: a wait for the ending another caller has claimed, if one
@@ -2120,10 +2307,11 @@ impl Opencode2Host {
     }
 
     /// Reach a server into `server`, which holds none, by what its holder record says
-    /// ([`crate::holder::classify`]): adopt a Live server once it serves; end the runs of a
-    /// Gone one by its recorded reason, or of one whose holder reports its end by that
-    /// `exit`, and start a new server once its holder is gone; leave an Unknown one
-    /// unreached, named on health, with no second server and no signal.
+    /// ([`crate::holder::classify`]): adopt a Live server once it serves; record that the
+    /// runs of a Gone one end by its recorded reason, or of one whose holder reports its end
+    /// by that `exit` ([`ending`]), and start a new server once its holder is gone, through
+    /// which those runs then end ([`Self::hand_out`]); leave an Unknown one unreached, named
+    /// on health, with no second server and no signal.
     async fn acquire(&self, server: &mut Option<Server>) -> Result<Reached, Value> {
         use crate::holder::classify::{classify, Classification};
         use crate::runner::held_ends::{reason_of, HOLDER_LOST};
@@ -2157,40 +2345,41 @@ impl Opencode2Host {
         let attached = match found {
             Classification::Unknown(why) => return Err(self.mark_unknown(why)),
             Classification::Ended(attached, notice) => {
-                // It ended while no instance was attached; its holder exits now. A new
-                // server starts once the holder and its keeper (the process the holder
-                // started to be the server's parent) are proven gone, which the caller
-                // waits for after ending the runs (`client_for`).
+                // It ended while no instance was attached; its holder exits now. Its end
+                // is recorded, and a new server starts once the holder and its keeper (the
+                // process the holder started to be the server's parent) are proven gone,
+                // which the caller waits for (`client_for`). The runs end once that server
+                // is reached (`hand_out`).
                 let holder = attached.record.holder.identity.clone();
                 drop(attached);
                 self.mark_known();
-                return Ok(self.end_runs_once(
-                    holder,
-                    reason_of(Some(notice.reason)),
-                    Some(refusal(
-                        "host_unavailable",
-                        format!(
-                            "the OpenCode 2 server ended ({}) while no module was attached, and its holder hasn't exited yet; a new one starts once it has",
-                            notice.reason.as_str()
-                        ),
-                    )),
-                ));
+                self.record_ending(&holder, reason_of(Some(notice.reason)))?;
+                let then = refusal(
+                    "host_unavailable",
+                    format!(
+                        "the OpenCode 2 server ended ({}) while no module was attached, and its holder hasn't exited yet; a new one starts once it has",
+                        notice.reason.as_str()
+                    ),
+                );
+                return Ok(self.claim_or_wait(&holder, |claim| Reached::AwaitGone {
+                    then: Some(then),
+                    claim,
+                }));
             }
             Classification::Gone(found) => {
-                // Its runs end before a new server starts. A new server starts only once
-                // `runs_ended_for` names this holder, which the one caller that claimed
-                // the ending sets when it has ended them; until then every caller here
-                // claims the ending or waits for it.
+                // Its runs end through the next server, before that server is handed out
+                // (`hand_out`): their ending is recorded first, since the next server's
+                // holder replaces this record, the evidence of their end. `runs_ended_for`
+                // names this holder once the one caller that claimed the ending has ended
+                // them; a later start here records nothing again.
                 let holder = &found.holder.identity;
-                if self.runs_ended_for.lock().unwrap().as_ref() != Some(holder) {
-                    let lost = self.lost_holder.lock().unwrap().as_ref() == Some(holder);
-                    let reason = if found.exit_reason.is_none() && lost {
-                        HOLDER_LOST
-                    } else {
-                        reason_of(found.exit_reason)
-                    };
-                    return Ok(self.end_runs_once(holder.clone(), reason, None));
-                }
+                let lost = self.lost_holder.lock().unwrap().as_ref() == Some(holder);
+                let reason = if found.exit_reason.is_none() && lost {
+                    HOLDER_LOST
+                } else {
+                    reason_of(found.exit_reason)
+                };
+                self.record_ending(holder, reason)?;
                 if let Some(wait) = self.ending_open() {
                     return Ok(wait);
                 }
@@ -2230,8 +2419,9 @@ impl Opencode2Host {
     }
 
     /// Stop the server `found` names, whose plugin isn't this build's (`why`), through its
-    /// holder, attached at `generation` only for that; then its runs end `plugin_replaced`,
-    /// and the next reach launches a fresh server once the record reads Gone. A holder that
+    /// holder, attached at `generation` only for that; then its runs are recorded to end
+    /// `plugin_replaced` ([`ending`]), and the next reach launches a fresh server once the
+    /// record reads Gone. A holder that
     /// can't be reached, or a server not proven gone after its stop, leaves the server
     /// Unknown, its runs open, and the watcher asks again.
     async fn replace(
@@ -2273,7 +2463,8 @@ impl Opencode2Host {
             )));
         }
         self.mark_known();
-        Ok(self.end_runs_once(holder, crate::runner::held_ends::PLUGIN_REPLACED, None))
+        self.record_ending(&holder, crate::runner::held_ends::PLUGIN_REPLACED)?;
+        Ok(Reached::Again)
     }
 
     /// Wait, for at most `within`, until the server's holder record reads Gone or there is
@@ -2303,10 +2494,16 @@ impl Opencode2Host {
         }
     }
 
-    /// Keep `held` as the attached server.
+    /// Keep `held` as the attached server. While the runs of an ended server are still to
+    /// end ([`ending`]), it is named to content reads and wakes the runner only once they
+    /// have ([`Self::announce`]): until each prompt the ended server left waiting has been
+    /// withdrawn, nothing may reach the sessions on it.
     fn attached(&self, server: &mut Option<Server>, held: held::Held) -> Arc<Client> {
         let client = held.client.clone();
-        publish_endpoint(&self.server_key(), Some(Reach::Held(held.endpoint.clone())));
+        let ending = !matches!(ending::read(&self.ending_path()), Ok(None));
+        if !ending {
+            publish_endpoint(&self.server_key(), Some(Reach::Held(held.endpoint.clone())));
+        }
         // Inputs earlier instances sent whose outcome the holder couldn't confirm: until
         // each is resolved, the holder refuses its session's next inputs.
         let handed = held.attachment().handed_ops.clone();
@@ -2320,7 +2517,12 @@ impl Opencode2Host {
             .unwrap_or_else(|p| p.into_inner()) =
             launcher::recorded_login_outcomes(&self.state_dir).into();
         self.mark_known();
-        if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
+        if let Some(runner) = self
+            .runner
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|_| !ending)
+        {
             runner.host_ready();
         }
         client
@@ -3228,23 +3430,10 @@ impl Host for Opencode2Host {
             .filter(|attached| attached == session)
             .ok_or("session_not_held")?;
         let client = self.client().await.map_err(|error| error.to_string())?;
-        let inbox = client
-            .request("GET", &format!("/api/session/{}/inbox", session.0), None)
+        if withdraw_parked(&client, &session.0, message)
             .await?
-            .ok_or("session_gone")?;
-        let parked = inbox
-            .as_array()
-            .ok_or("inbox list unreadable")?
-            .iter()
-            .any(|item| item["id"] == message);
-        if parked {
-            client
-                .request(
-                    "DELETE",
-                    &format!("/api/session/{}/inbox/{message}", session.0),
-                    None,
-                )
-                .await?;
+            .ok_or("session_gone")?
+        {
             tracing::info!(target: "opencode2", session = %session.0, %message, "withdrew a handed prompt the server never ran");
         }
         Ok(())

@@ -960,6 +960,40 @@ impl Tx<'_> {
         }
     }
 
+    /// Record in this transaction that delivery `id`, handed to a host that has since
+    /// ended, provably never reached the model: the host that followed holds no message of
+    /// it, and the prompt the ended host left waiting to run was withdrawn
+    /// ([`crate::runner::held_ends`]). Its receipt goes `handed_to_host` → `not_sent`, with
+    /// a `not_forwarded` proof, so the send may be handed over again. Answers the notice
+    /// to publish once the write commits, or `None` when the receipt is no longer handed.
+    pub(crate) fn never_forwarded(
+        &self,
+        ledger: &thalamus_harness::Ledger,
+        id: &str,
+        now: u64,
+    ) -> rusqlite::Result<Option<thalamus_harness::ledger::ReceiptNotification>> {
+        use thalamus_harness::ledger::{not_forwarded_causes, NotForwarded, ReceiptState, Timestamp};
+        let handed = self
+            .delivery_receipt(id)?
+            .is_some_and(|receipt| receipt.state == ReceiptState::HandedToHost);
+        if !handed {
+            return Ok(None);
+        }
+        ledger
+            .refuse_not_forwarded_in_transaction(
+                self.tx,
+                &thalamus_harness::contract::DeliveryId(id.to_owned()),
+                thalamus_harness::contract::DeliverError::TransportUnavailable,
+                NotForwarded {
+                    cause: not_forwarded_causes::NOT_FORWARDED.into(),
+                    blocked_by: None,
+                },
+                Timestamp(now),
+            )
+            .map(Some)
+            .map_err(ledger_error)
+    }
+
     /// Fence even a delivery whose adapter is still starting its host, before its
     /// first ledger admission. Its later admission sees this terminal receipt.
     pub fn retire_unadmitted(
