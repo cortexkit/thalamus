@@ -537,7 +537,7 @@ pub(crate) fn attached_to(endpoint: &Endpoint, session: &str) -> bool {
 }
 fn payload(session: &str) -> Value {
     json!({"protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
-        "session_file":TEST_SESSION_FILE,"cwd":"/project","pi_version":"1.5.0",
+        "session_file":TEST_SESSION_FILE,"cwd":"/project","pi_version":"1.5.2",
         "launch":TEST_LAUNCH,
         "model":{"provider":"test","id":"pi-model","context_window":1000,"max_output_tokens":200}})
 }

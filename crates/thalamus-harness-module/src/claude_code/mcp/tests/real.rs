@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 /// The Claude Code release this module is built against.
-const VERSION: &str = "2.1.318";
+const VERSION: &str = "2.1.326";
 const MODEL: &str = "claude-haiku-5-5";
 const DUMMY_KEY: &str = "sk-ant-standin-dummy-key-0000000000000000";
 const SYSTEM_TEXT: &str = "You are the plan's agent. Use only the plan's tools.";

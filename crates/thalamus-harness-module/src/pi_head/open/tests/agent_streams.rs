@@ -78,7 +78,7 @@ async fn four_streamed_turns(f: &Fixture) -> FourTurns {
     let reference = core.session_ref().unwrap();
     core_turn(&runner, &core, &mut pi, "t1", "Say hello.").await;
     let listed = Listed::new(&runner, &[&reference]);
-    let mut streaming = Streaming::start(listed.clone(), Arc::new(FileHosts("1.5.0".into())));
+    let mut streaming = Streaming::start(listed.clone(), Arc::new(FileHosts("1.5.2".into())));
     streaming.settle().await;
     for (send, prompt) in [
         ("t2", "TOOL_TURN Run the probe."),

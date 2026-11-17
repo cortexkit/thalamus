@@ -60,7 +60,7 @@ async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_onc
             shim_v4::PI_OPEN,
             json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
                 "session_id": SESSION, "session_file": file, "cwd": "/project",
-                "pi_version": "1.5.0", "launch": launch,
+                "pi_version": "1.5.2", "launch": launch,
                 "model": {"provider": "test", "id": "pi-model", "context_window": 1000,
                     "max_output_tokens": 200}}),
         )
