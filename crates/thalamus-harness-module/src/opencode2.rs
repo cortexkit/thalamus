@@ -2745,8 +2745,12 @@ pub(crate) const STOP_WITHIN: std::time::Duration = TERM_GRACE
 
 /// OpenCode 2's built-in tools, every one removed from the server: a session is offered
 /// only the tools its plan names, which run in the module.
-/// The ids are OpenCode 2.2.3's `opencode.tool.*` plugins.
+/// The ids are OpenCode 2.3.0's `opencode.tool.*` plugins. `artifact` registers its tools
+/// only under an experimental flag, and is removed so a flag set later can't add them.
+/// Code Mode's `execute` tool is no plugin and can't be removed this way; the plugin's
+/// tool gate refuses it like any other tool its plan doesn't name.
 pub const BUILTINS: &[&str] = &[
+    "artifact",
     "edit",
     "glob",
     "grep",
