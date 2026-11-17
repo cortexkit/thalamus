@@ -55,8 +55,6 @@ function recordedModule(record: StepRecord) {
 // How the stand-in module answers a request that says what its extension holds (`held`):
 // not at all (as a module built before short answers), with what the short answer would
 // be beside the full one, or with the short answer itself.
-export type ShortAnswers = "off" | "beside" | "on";
-
 // The module's answer to a request's `held`, from the full answer it recorded: the
 // module's own rule (`opencode2::short_answer` in the module), written again here for
 // the stand-in. The plan items after the entry the extension's kept request's plan
@@ -84,11 +82,11 @@ export function heldAnswer(held: Record<string, unknown>, answer: Record<string,
 }
 
 // The recorded `answer` as the stand-in module answers `body` under `short`.
-export function answering(answer: unknown, body: { held?: unknown } | undefined, short: ShortAnswers) {
-  if (short === "off" || body?.held == null || answer === null || typeof answer !== "object") return answer;
+export function answering(answer: unknown, body: { held?: unknown } | undefined) {
+  if (body?.held == null || answer === null || typeof answer !== "object") return answer;
   const recorded = answer as Record<string, any>;
   const held = heldAnswer(body.held as Record<string, unknown>, recorded);
-  if (!held.same || short === "beside") return { ...recorded, held };
+  if (!held.same) return { ...recorded, held };
   const { plan: _plan, ...rest } = recorded;
   return { ...rest, held };
 }
@@ -121,8 +119,8 @@ function waitsBefore(before: Record<string, any> | undefined, answer: Record<str
 
 // A session's records rendered again in the order they were written, by one renderer, as
 // a running head renders them: each request after the first can then be joined from the
-// one before it (head/stitch.ts). `short` says how the stand-in module answers what the
-// extension holds. With `unasked`, every answer also says to act on what the extension
+// one before it (head/stitch.ts): the stand-in module answers what the extension holds by
+// the module's rule (`answering`). With `unasked`, every answer also says to act on what the extension
 // works out about asking (`asks.act`), so a request with nothing to ask for goes out
 // without asking; the stand-in says nothing waits after a tool call, as the records hold
 // no tool calls' answers. Answers each request's messages as JSON text (null for one that
@@ -130,7 +128,7 @@ function waitsBefore(before: Record<string, any> | undefined, answer: Record<str
 // request not rendered from a plan), which requests went out without asking, and how
 // many the module was asked about.
 export async function replaySession(records: readonly StepRecord[], helpers: PiHelpers, clean?: () => Promise<Clean>,
-  short: ShortAnswers = "beside", unasked = false) {
+  unasked = false) {
   const ordered = [...records].sort((a, b) => a.at_ms - b.at_ms || a.n - b.n);
   let current = ordered[0]!;
   let reported: (report: StepRenderedBody) => void = () => {};
@@ -139,7 +137,7 @@ export async function replaySession(records: readonly StepRecord[], helpers: PiH
     ...recordedModule(current),
     step: async (body?: { held?: unknown }) => {
       asked += 1;
-      const answer = answering(current.answer, body, short);
+      const answer = answering(current.answer, body);
       if (!unasked || answer === null || typeof answer !== "object") return answer;
       const recorded = answer as { asks?: Record<string, unknown> };
       return { ...recorded, asks: { ...(recorded.asks ?? {}), act: true } };

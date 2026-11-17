@@ -10,37 +10,16 @@
 // has anything to ask for (`SurfaceAnswer.run_start`).
 //
 // This keeps, per session, what the module said, and decides for a request whether it
-// has to ask. While the module's answers say to act on it (`act`, the host's
-// `unasked_steps` setting), a request with nothing to ask for goes out without asking,
-// joined from the last one (head/step.ts), and is reported afterwards. Otherwise the
-// extension still asks every time: it reports for each request what it would have done
-// and what the answer held that it would have missed, and the module logs that (`step
-// asked`). It is the same rule as the OpenCode 2 plugin's (asks.ts there), with Pi's
-// message roles.
+// has to ask. A request with nothing to ask for goes out without asking once the module
+// has answered the session at least once (`act`), joined from the last one
+// (head/step.ts), and is reported afterwards (`step asked`). It is the same rule as the
+// OpenCode 2 plugin's (`opencode2-plugin/thalamus/asks.ts`), with Pi's message roles.
 import type { StepAsks } from "../wire.ts";
 
 // Why a request must ask, or undefined when it has nothing to ask for.
 export type MustAsk =
   | "no_facts" | "nothing_to_join" | "run_start" | "model" | "limit" | "room"
   | `waits:${string}`;
-
-// What an answered step holds that the extension would use again for the requests after
-// it that do not ask: each member as JSON text, by name.
-export type Facts = Record<string, string>;
-
-// The members of a step's answer that say something about the run or the session rather
-// than about this one request: a request that does not ask keeps the last ones.
-export function factsOf(answer: {
-  generation?: unknown; view_version?: unknown; render_epoch?: unknown; ride_plan?: unknown;
-  turn_notes?: unknown; store_epoch?: unknown; report?: { run_id?: unknown };
-} | undefined): Facts {
-  const members = {
-    generation: answer?.generation, view_version: answer?.view_version, render_epoch: answer?.render_epoch,
-    ride_plan: answer?.ride_plan, turn_notes: answer?.turn_notes, store_epoch: answer?.store_epoch,
-    run: answer?.report?.run_id,
-  };
-  return Object.fromEntries(Object.entries(members).map(([name, value]) => [name, JSON.stringify(value) ?? "-"]));
-}
 
 // Whether `tail`, what the entries a request appends hold (a message entry's message, or
 // the entry itself), is a reply and the results of its tool calls: the request then
@@ -56,7 +35,6 @@ export function followsToolResult(tail: readonly unknown[]) {
 type Session = {
   // The model the last asked request went to.
   model: string;
-  facts: Facts;
   everyStep: boolean;
   // Bytes the request may grow before it must ask again, when its size is checked.
   room: number | undefined;
@@ -90,21 +68,10 @@ export function createAsks() {
         : undefined;
       return { must, bytes };
     },
-    // The names of the members of `facts`, a step's answer to a request that had nothing
-    // to ask for, that differ from the ones the session keeps. Each difference is named
-    // once: the kept ones then follow the answer.
-    changed(session: string, facts: Facts): string[] {
-      const state = sessions.get(session);
-      if (!state) return [];
-      const names = Object.keys(facts).filter((name) => facts[name] !== state.facts[name]);
-      state.facts = facts;
-      return names;
-    },
     // A request went out to `model`. One that had to ask starts again from the module's
-    // answer (`asks` of a step's answer) and its `facts`; one that did not keeps what it
-    // had, and has grown, as it would have without asking. An answer that says nothing
-    // about asking leaves the session asking every time.
-    sent(session: string, decided: { must: MustAsk | undefined; bytes: number }, answer: StepAsks | undefined, model: string, facts: Facts) {
+    // answer (`asks` of a step's answer); one that did not keeps what it had, and has
+    // grown. An answer that says nothing about asking leaves the session asking every time.
+    sent(session: string, decided: { must: MustAsk | undefined; bytes: number }, answer: StepAsks | undefined, model: string) {
       const state = sessions.get(session);
       if (decided.must === undefined && state) {
         state.grown += decided.bytes;
@@ -117,7 +84,6 @@ export function createAsks() {
       }
       sessions.set(session, {
         model,
-        facts,
         everyStep: answer.every_step === true,
         room: Number.isSafeInteger(answer.room_bytes) ? answer.room_bytes : undefined,
         grown: 0,

@@ -1407,14 +1407,28 @@ fn wait(
     }
 }
 
+thread_local! {
+    /// Overrides [`record_steps`] for the rig the test on this thread starts next:
+    /// `Some(true)` records every request (so the extension renders each in full) even
+    /// without `THALAMUS_STEP_RECORDS_DIR`, into the rig's own folder then; `Some(false)`
+    /// records nothing.
+    static RECORDING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// With `THALAMUS_STEP_RECORDS_DIR` set, have the rig's extension record every model
 /// request's render under `<that folder>/<test name>/`: the request as the extension was
 /// handed it, the module's answer, the entries it read and the messages it answered (the
 /// extension's `head/record.ts`). The extension's tests replay those records. The switch
 /// is the file the extension reads beside the module's discovery file, in `root`.
+/// [`RECORDING`] overrides this for one rig.
 fn record_steps(root: &Path) {
-    let Some(out) = std::env::var_os("THALAMUS_STEP_RECORDS_DIR") else {
-        return;
+    let out = match (
+        RECORDING.with(std::cell::Cell::get),
+        std::env::var_os("THALAMUS_STEP_RECORDS_DIR"),
+    ) {
+        (Some(false), _) | (None, None) => return,
+        (_, Some(out)) => std::path::PathBuf::from(out),
+        (Some(true), None) => root.join("records"),
     };
     // A test's thread is named after the test.
     let thread = std::thread::current();
@@ -5617,182 +5631,23 @@ async fn real_pi_head_refresh_adds_a_compaction_provider() {
     assert!(fourth.contains("SECOND_TURN"), "{fourth}");
 }
 
-/// With short answers on (`pi.short_answers`), a model request whose extension still
-/// holds the session's last request goes out joined from it: the module answers the
-/// plan items of the entries Pi appended since and no plan, and the extension sends what
-/// it sent before plus those entries, rendered from those items. The same three turns
-/// (the first with a tool call) run on a module that answers in full and on one that
-/// answers short. Every request the model received must be the same bytes on both. On
-/// the first, each request from the second on is joined beside the full render to the
-/// same bytes; on the second, each one goes out joined.
+/// A model request that has nothing to ask the module for goes out without asking: the
+/// extension joins it from the session's last request and the entries Pi appended since,
+/// numbered by counting on. The same three turns (the first with a tool call) run on a Pi
+/// whose session is recorded, which renders every request in full and asks every time
+/// (head/record.ts), and on one that isn't. Every request the model received must be the
+/// same bytes on both. On the second, only the session's first request asks the module,
+/// each later one goes out joined without asking, and the compaction provider still hears
+/// of every entry Pi wrote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_head_a_short_answers_request_is_the_full_answers_request() {
-    use crate::runner::test_providers::{attach_to_runner, Mc};
-    let recording = crate::opencode2::retry_observation::start().await;
-    // What the stand-in model received, without the system message, and what each
-    // request's render reported about joining it.
-    let mut received: Vec<Vec<Value>> = Vec::new();
-    let mut joined: Vec<Vec<Value>> = Vec::new();
-    for short in [false, true] {
-        let f = fixture();
-        f.endpoint.set_short_answers(short);
-        f.source.compaction.store(true, Ordering::SeqCst);
-        let mc = Arc::new(Mc::default());
-        attach_to_runner(&f.endpoint.runner, &f.store, &mc);
-        f.provider.tool_replies.lock().unwrap().insert(
-            ("aft".into(), "bash".into()),
-            json!({"content":[{"type":"text","text":"SHORT_ANSWER_OUTPUT"}]}),
-        );
-        let mut pi = start_real_pi(&f).await;
-        // A request built from a short answer can't be replayed on its own: its record
-        // holds no plan, only the entries appended since the request before it. So only
-        // the rig that answers in full records its steps (`record_steps`).
-        if short {
-            let _ = std::fs::remove_file(pi.root.path().join("thalamus-step-records.json"));
-        }
-        let session = pi.session.clone();
-        let core = head_binding(&session, "prefrontal-core");
-        let runner = f.endpoint.runner.clone();
-        let plan = head_plan(true, false, false);
-        let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
-        let body = serde_json::to_vec(&json!({"method": "session.adopt",
-            "params": {"send_id": format!("adopt:{identity}"), "plan": plan}}))
-        .unwrap();
-        runner
-            .dispatch(&core, &body)
-            .await
-            .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
-        for (n, prompt) in [
-            "TOOL_TURN, then answer.",
-            "A second turn, with no tool.",
-            "A third turn, with no tool.",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            core_turn(&runner, &core, &mut pi, &format!("short-{n}"), prompt).await;
-        }
-        let requests: Vec<Value> = captures(pi.port)
-            .into_iter()
-            .map(|request| {
-                let messages = request["body"]["messages"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                Value::Array(
-                    messages
-                        .into_iter()
-                        .filter(|message| message["role"] != "system")
-                        .collect(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            requests.len(),
-            4,
-            "a tool call and its answer, then one request a turn: {requests:?}"
-        );
-        // A render's report is sent after its request has gone out.
-        let reports = || -> Vec<Value> {
-            recording
-                .rows(&session)
-                .into_iter()
-                .filter(|row| row["kind"] == "step_report")
-                .map(|row| row["joined"].clone())
-                .collect()
-        };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while reports().len() < requests.len() {
-            assert!(
-                Instant::now() < deadline,
-                "a render went unreported: {:?}",
-                reports()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        received.push(requests);
-        joined.push(reports());
-        // What each request worked out about asking the module (head/asks.ts): the
-        // session's first request knows nothing yet; the request after the tool call's
-        // result and each later run's first request had nothing to ask for, and the one
-        // after the tool result would have missed nothing.
-        let asked: Vec<Value> = recording
-            .rows(&session)
-            .into_iter()
-            .filter(|row| row["kind"] == "step_report")
-            .map(|row| row["asked"].clone())
-            .collect();
-        assert_eq!(asked[0]["must"], "no_facts", "{asked:?}");
-        for (n, report) in asked.iter().enumerate().skip(1) {
-            assert!(
-                report.get("must").is_none() && report["bytes"].is_u64(),
-                "request {} had something to ask for: {asked:?}",
-                n + 1
-            );
-        }
-        assert!(asked[1].get("missed").is_none(), "{asked:?}");
-    }
-    assert_eq!(
-        received[0], received[1],
-        "a request built from a short answer differs from the fully rendered one"
-    );
-    assert!(
-        received[1][1].to_string().contains("SHORT_ANSWER_OUTPUT"),
-        "{}",
-        received[1][1]
-    );
-    // Answered in full, no request goes out joined, and each one from the second on is
-    // joined beside the full render to the same bytes.
-    assert!(
-        joined[0].iter().all(|report| report["short"] != true),
-        "{:?}",
-        joined[0]
-    );
-    for (n, report) in joined[0].iter().enumerate().skip(1) {
-        assert!(
-            report["tail"].is_u64() && report.get("differ").is_none(),
-            "request {} wasn't joined to the same bytes: {report}",
-            n + 1
-        );
-    }
-    // Answered short, the first request has nothing to join from, and each later one goes
-    // out joined: the call and its result, then each turn's answer and prompt.
-    assert_eq!(
-        joined[1][0],
-        json!({"not": "nothing_kept"}),
-        "{:?}",
-        joined[1]
-    );
-    for n in 1..4 {
-        assert_eq!(
-            joined[1][n],
-            json!({"short": true, "tail": 2}),
-            "request {} didn't go out joined: {:?}",
-            n + 1,
-            joined[1]
-        );
-    }
-}
-
-/// With short answers and unasked steps on (`pi.unasked_steps`), a model request that has
-/// nothing to ask the module for goes out without asking: the extension joins it from
-/// the session's last request and the entries Pi appended since, numbered by counting on.
-/// The same three turns as above (the first with a tool call) run on a module that is
-/// asked every time and on one that lets requests go out unasked. Every request the model
-/// received must be the same bytes on both; on the second, only the session's first
-/// request asks the module, the others report that they went out without asking, and the
-/// compaction provider still hears of every entry Pi wrote.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_head_a_request_that_doesnt_ask_is_the_asked_request() {
+async fn real_pi_head_a_request_that_doesnt_ask_is_the_full_render() {
     use crate::runner::test_providers::{attach_to_runner, Mc};
     let recording = crate::opencode2::retry_observation::start().await;
     let mut received: Vec<Vec<Value>> = Vec::new();
-    for unasked in [false, true] {
+    for recorded in [true, false] {
+        RECORDING.with(|mode| mode.set(Some(recorded)));
         let f = fixture();
-        f.endpoint.set_short_answers(true);
-        f.endpoint.set_unasked_steps(unasked);
         f.source.compaction.store(true, Ordering::SeqCst);
         let mc = Arc::new(Mc::default());
         attach_to_runner(&f.endpoint.runner, &f.store, &mc);
@@ -5801,6 +5656,7 @@ async fn real_pi_head_a_request_that_doesnt_ask_is_the_asked_request() {
             json!({"content":[{"type":"text","text":"UNASKED_OUTPUT"}]}),
         );
         let mut pi = start_real_pi(&f).await;
+        RECORDING.with(|mode| mode.set(None));
         let session = pi.session.clone();
         let core = head_binding(&session, "prefrontal-core");
         let runner = f.endpoint.runner.clone();
@@ -5821,7 +5677,7 @@ async fn real_pi_head_a_request_that_doesnt_ask_is_the_asked_request() {
         .into_iter()
         .enumerate()
         {
-            core_turn(&runner, &core, &mut pi, &format!("unasked-{n}"), prompt).await;
+            core_turn(&runner, &core, &mut pi, &format!("one-path-{n}"), prompt).await;
         }
         let requests: Vec<Value> = captures(pi.port)
             .into_iter()
@@ -5860,27 +5716,42 @@ async fn real_pi_head_a_request_that_doesnt_ask_is_the_asked_request() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let asked: Vec<Value> = rows("step_report")
-            .into_iter()
-            .map(|row| row["asked"].clone())
-            .collect();
+        let reports = rows("step_report");
+        let asked: Vec<&Value> = reports.iter().map(|row| &row["asked"]).collect();
+        let joined: Vec<&Value> = reports.iter().map(|row| &row["joined"]).collect();
         let went_unasked = asked
             .iter()
             .filter(|report| report["unasked_at_ms"].is_u64())
             .count();
-        if unasked {
+        if recorded {
+            assert_eq!(went_unasked, 0, "{asked:?}");
+            assert_eq!(rows("step_asked").len(), 4, "{asked:?}");
+            assert!(
+                joined
+                    .iter()
+                    .skip(1)
+                    .all(|report| report["not"] == "recorded"),
+                "a recorded session joined a request: {joined:?}"
+            );
+        } else {
             assert_eq!(asked[0]["must"], "no_facts", "{asked:?}");
             assert_eq!(went_unasked, 3, "{asked:?}");
             assert_eq!(rows("step_asked").len(), 1, "{asked:?}");
-        } else {
-            assert_eq!(went_unasked, 0, "{asked:?}");
-            assert_eq!(rows("step_asked").len(), 4, "{asked:?}");
+            assert_eq!(*joined[0], json!({"not": "nothing_kept"}), "{joined:?}");
+            for (n, report) in joined.iter().enumerate().skip(1) {
+                assert_eq!(
+                    **report,
+                    json!({"short": true, "tail": 2}),
+                    "request {} didn't go out joined: {joined:?}",
+                    n + 1
+                );
+            }
         }
         // The module read what Pi wrote without being asked at a request: the newest
         // entry is stored, and the compaction provider was told of it.
         let reference = core.session_ref().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        let newest = loop {
+        loop {
             let newest = runner.newest_stored_mid(&reference).unwrap();
             let told = newest.as_ref().is_some_and(|mid| {
                 mc.calls.lock().unwrap().iter().any(|call| {
@@ -5889,20 +5760,19 @@ async fn real_pi_head_a_request_that_doesnt_ask_is_the_asked_request() {
                 })
             });
             if told {
-                break newest;
+                break;
             }
             assert!(
                 Instant::now() < deadline,
                 "the provider wasn't told of the newest entry {newest:?}"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
-        };
-        assert!(newest.is_some());
+        }
         received.push(requests);
     }
     assert_eq!(
         received[0], received[1],
-        "a request that went out without asking differs from the asked one"
+        "a request that went out joined without asking differs from the full render"
     );
     assert!(
         received[1][1].to_string().contains("UNASKED_OUTPUT"),

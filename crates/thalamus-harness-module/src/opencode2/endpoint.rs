@@ -937,7 +937,6 @@ impl Endpoint {
                             &value["held"],
                             &mut surface,
                             plan_of(&planned),
-                            true,
                         );
                     }
                     // What the plugin can check by itself until the next answered step.

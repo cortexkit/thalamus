@@ -12,10 +12,8 @@
 //! decides that, and takes those items out of the plan the step built.
 //!
 //! The answer is `held: {same: true, tail: [...]}`, the plan items of the appended
-//! messages, or `held: {same: false, why}`. With short answers on (always for OpenCode
-//! 2; Pi's `pi.short_answers`) an answer that is the same leaves out the system text,
-//! the tools and the plan, which the plugin holds; otherwise it carries everything as
-//! before and the plugin only compares.
+//! messages, or `held: {same: false, why}`. An answer that is the same leaves out the
+//! system text, the tools and the plan, which the plugin holds.
 use cortexkit_compaction_view::render::PlanItem;
 use serde_json::{json, Value};
 
@@ -161,21 +159,18 @@ fn answered_tail(surface: &Value, planned: usize, count: usize) -> Result<Vec<Va
     Ok(items[planned - count..].to_vec())
 }
 
-/// Put the answer to the request's `held` member in `surface`. With `short` set, an
-/// answer that is the same also drops what the plugin holds: the system text, the tools
-/// and the plan.
-pub(crate) fn answer(held: &Value, surface: &mut Value, plan: Option<&HostPlan>, short: bool) {
+/// Put the answer to the request's `held` member in `surface`. An answer that is the same
+/// also drops what the plugin holds: the system text, the tools and the plan.
+pub(crate) fn answer(held: &Value, surface: &mut Value, plan: Option<&HostPlan>) {
     let planned = plan.map_or(0, |plan| plan.items.len());
     let items =
         tail(held, surface, plan).and_then(|items| answered_tail(surface, planned, items.len()));
     match items {
         Ok(items) => {
             surface["held"] = json!({"same": true, "tail": items});
-            if short {
-                if let Some(members) = surface.as_object_mut() {
-                    for held_by_plugin in ["system_text", "tools", "plan"] {
-                        members.remove(held_by_plugin);
-                    }
+            if let Some(members) = surface.as_object_mut() {
+                for held_by_plugin in ["system_text", "tools", "plan"] {
+                    members.remove(held_by_plugin);
                 }
             }
         }
@@ -233,24 +228,17 @@ mod tests {
     }
 
     /// A plugin that holds the request through a message is answered the plan's items
-    /// for the messages after it, and with short answers on, nothing it already holds.
+    /// for the messages after it, and nothing it already holds.
     #[test]
     fn a_plugin_that_holds_the_request_is_answered_its_appended_items() {
         let plan = three();
         assert_eq!(tail(&held(), &surface(), Some(&plan)), Ok(&plan.items[1..]));
-        let mut shadowed = answering(&plan);
-        answer(&held(), &mut shadowed, Some(&plan), false);
+        let mut short = answering(&plan);
+        answer(&held(), &mut short, Some(&plan));
         assert_eq!(
-            shadowed["held"],
+            short["held"],
             json!({"same": true, "tail": &plan.items[1..]})
         );
-        assert!(
-            shadowed["system_text"].is_string() && shadowed["plan"].is_object(),
-            "without short answers the answer carries everything as before"
-        );
-        let mut short = answering(&plan);
-        answer(&held(), &mut short, Some(&plan), true);
-        assert_eq!(short["held"], shadowed["held"]);
         for held_by_plugin in ["system_text", "tools", "plan"] {
             assert!(short.get(held_by_plugin).is_none(), "{held_by_plugin}");
         }
@@ -285,26 +273,24 @@ mod tests {
                         "text_bytes": 19}]}]}))
         .unwrap();
         plan.items[2] = noted;
-        for short in [false, true] {
-            let mut answered = answering(&plan);
-            // What `Runner::answer_turn_notes` leaves of the part's rides.
-            let rides = answered["plan"]["items"][2]["parts"][1]["rides"]
-                .as_array_mut()
-                .unwrap();
-            assert_eq!(rides.remove(0)["send_id"], "note-1");
-            answer(&held(), &mut answered, Some(&plan), short);
-            assert_eq!(answered["held"]["same"], true, "{answered}");
-            let rides = &answered["held"]["tail"][1]["parts"][1]["rides"];
-            assert_eq!(
-                rides.as_array().map(Vec::len),
-                Some(1),
-                "short={short}: the appended items carry {rides}"
-            );
-            assert_eq!(rides[0]["send_id"], "send-1");
-        }
+        let mut answered = answering(&plan);
+        // What `Runner::answer_turn_notes` leaves of the part's rides.
+        let rides = answered["plan"]["items"][2]["parts"][1]["rides"]
+            .as_array_mut()
+            .unwrap();
+        assert_eq!(rides.remove(0)["send_id"], "note-1");
+        answer(&held(), &mut answered, Some(&plan));
+        assert_eq!(answered["held"]["same"], true, "{answered}");
+        let rides = &answered["held"]["tail"][1]["parts"][1]["rides"];
+        assert_eq!(
+            rides.as_array().map(Vec::len),
+            Some(1),
+            "the appended items carry {rides}"
+        );
+        assert_eq!(rides[0]["send_id"], "send-1");
         // An answer that doesn't carry the step's plan item for item is answered in full.
         let mut other = surface();
-        answer(&held(), &mut other, Some(&plan), true);
+        answer(&held(), &mut other, Some(&plan));
         assert_eq!(
             other["held"],
             json!({"same": false, "why": "plan_not_answered"})
@@ -320,7 +306,7 @@ mod tests {
         let differs = |held: Value, surface: Value, plan: Option<&HostPlan>| {
             let why = tail(&held, &surface, plan).unwrap_err();
             let mut answered = surface.clone();
-            answer(&held, &mut answered, plan, true);
+            answer(&held, &mut answered, plan);
             assert_eq!(answered["held"], json!({"same": false, "why": why.code()}));
             assert_eq!(answered["system_text"], surface["system_text"]);
             assert_eq!(answered["plan"], surface["plan"]);
@@ -434,12 +420,12 @@ mod tests {
         let mut held = held();
         held["leaf"] = json!("msg_c");
         let mut surface = answering(&plan);
-        answer(&held, &mut surface, Some(&plan), true);
+        answer(&held, &mut surface, Some(&plan));
         assert_eq!(surface["held"]["same"], true, "{}", surface["held"]);
         // An entry with no numbered part the host stored after the module read.
         held["leaf"] = json!("msg_d");
         let mut surface = answering(&plan);
-        answer(&held, &mut surface, Some(&plan), true);
+        answer(&held, &mut surface, Some(&plan));
         assert_eq!(
             surface["held"],
             json!({"same": false, "why": "leaf_unread"})

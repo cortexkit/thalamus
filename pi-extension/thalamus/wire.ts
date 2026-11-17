@@ -198,17 +198,15 @@ export type StepRenderedBody = {
   // Where the render's time went, in microseconds by part (`Timing.parts_us` in
   // head/step.ts names the parts). Absent when the answer came over no real connection.
   parts_us?: Record<string, number>;
-  // How the request, joined from the session's last one plus the new entries, compares
-  // with the full render that went out (head/stitch.ts `Joined`). Absent for a request
-  // not rendered from a plan. `short` is set when the request itself went out joined,
-  // from an answer without a plan.
-  joined?: { not: string; error?: string } | { tail: number; differ?: { at: number; in: "sent" | "appended" } } | { short: true; tail: number };
+  // How the request went out (head/stitch.ts `Joined`): `short` when it went out joined
+  // from the session's last one plus the new entries, `not` with why it couldn't be.
+  // Absent for a request not rendered from a plan.
+  joined?: { not: string; error?: string } | { short: true; tail: number };
   // Whether the request had anything to ask the module for (head/asks.ts): `must` names
-  // why it had to, and is absent when it had nothing; `bytes` is what it appended; `missed`
-  // names what the answer held that the request would have gone without. A request that
-  // went out without asking says when it was rendered (`unasked_at_ms`) and the plan
-  // generation it went out under (`generation`).
-  asked?: { must?: string; bytes: number; missed?: string; unasked_at_ms?: number; generation?: number };
+  // why it had to, and is absent when it had nothing; `bytes` is what it appended. A
+  // request that went out without asking says when it was rendered (`unasked_at_ms`) and
+  // the plan generation it went out under (`generation`).
+  asked?: { must?: string; bytes: number; unasked_at_ms?: number; generation?: number };
 };
 
 // POST /pi/surface (`Runner::run_surface`): the tools and system text a run must use.

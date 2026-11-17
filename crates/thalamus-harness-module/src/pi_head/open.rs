@@ -108,12 +108,6 @@ pub struct Endpoint {
     closed: std::sync::atomic::AtomicBool,
     /// Each attached session's place in its Pi's journal ([`intake`]).
     intake: intake::Intake,
-    /// Whether a model request whose extension still holds the session's last request is
-    /// answered without the plan (`pi.short_answers`; [`Self::set_short_answers`]).
-    short_answers: std::sync::atomic::AtomicBool,
-    /// Whether a request with nothing to ask for goes out without asking
-    /// (`pi.unasked_steps`; [`Self::set_unasked_steps`]).
-    unasked_steps: std::sync::atomic::AtomicBool,
     /// The sessions this module instance has answered a model request for. A tool call's
     /// answer says `fresh` for any other: the next request is the first this instance
     /// sees of the session (`runner::step_asks`).
@@ -176,40 +170,10 @@ impl Endpoint {
                 liveness,
                 closed: std::sync::atomic::AtomicBool::new(false),
                 intake: intake::Intake::default(),
-                short_answers: std::sync::atomic::AtomicBool::new(false),
-                unasked_steps: std::sync::atomic::AtomicBool::new(false),
                 answered: Mutex::new(std::collections::BTreeSet::new()),
                 this: this.clone(),
             }
         })
-    }
-
-    /// Answer a model request whose extension still holds the session's last request, and
-    /// needs nothing new for it, without the plan (`pi.short_answers`). Off, such an
-    /// answer carries the plan as before: the extension sends the full render, and only
-    /// compares it with the request it would have joined from what it holds, reporting
-    /// the outcome (`step joined`).
-    pub fn set_short_answers(&self, on: bool) {
-        self.short_answers
-            .store(on, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Let a model request with nothing to ask the module for go out without asking
-    /// (`pi.unasked_steps`), while short answers are on too: each answered step tells the
-    /// extension to act on what it works out (`runner::step_asks`, `act`). Off, every
-    /// request asks and the extension only reports what it would have done.
-    pub fn set_unasked_steps(&self, on: bool) {
-        self.unasked_steps
-            .store(on, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Whether the extension acts on what it works out about asking: both switches on.
-    fn acts(&self) -> bool {
-        self.unasked_steps
-            .load(std::sync::atomic::Ordering::Relaxed)
-            && self
-                .short_answers
-                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Refuse every later request, at a stop, before the runner seals its runs. A head
@@ -560,7 +524,7 @@ impl Endpoint {
                 // so the journal is read here, beside the call: the compaction provider
                 // hears of the reply while the call runs, and a view it hands over is in
                 // place for the request after the call.
-                if path == shim_v4::PI_TOOLS_EXECUTE && self.acts() {
+                if path == shim_v4::PI_TOOLS_EXECUTE {
                     self.read_later(reference);
                 }
                 let record = self
@@ -849,22 +813,14 @@ impl Endpoint {
         }
         // An extension that still holds the session's last request names it (`held`). When
         // that request still stands, the answer says so with the plan items of the entries
-        // appended since, and with short answers on it leaves the plan out: the extension
-        // sends what it holds and renders only those entries. The rule is OpenCode 2's
+        // appended since, and leaves the plan out: the extension sends what it holds and
+        // renders only those entries. The rule is OpenCode 2's
         // (`opencode2::short_answer`): the same view, render epoch and generation; the last
         // entry the held request's plan listed is still listed, and the plan reaches the
         // newest entry the extension read; the entries appended since are not edited by
         // the plan; and their numbers are the ones the extension counted.
         if value["held"].is_object() {
-            let short = self
-                .short_answers
-                .load(std::sync::atomic::Ordering::Relaxed);
-            crate::opencode2::short_answer::answer(
-                &value["held"],
-                &mut answer,
-                plan.as_ref(),
-                short,
-            );
+            crate::opencode2::short_answer::answer(&value["held"], &mut answer, plan.as_ref());
         }
         // What the extension keys a report about this request with, should it have to
         // queue one: the run the request belongs to and the store it was answered from.
@@ -880,11 +836,11 @@ impl Endpoint {
         }
         // What the extension can check by itself until the next answered step, as OpenCode
         // 2's plugin is told (`runner::step_asks`). Pi has no run limits, so no request has
-        // to ask for its counters. With `act`, a request that has nothing to ask for goes
-        // out without asking; otherwise the extension only reports what it would have done.
+        // to ask for its counters. A request that has nothing to ask for goes out without
+        // asking (`act`).
         let asks = crate::runner::step_asks::Asks::of(rode.unwrap_or_default(), false)
             .set_up(set_up)
-            .act(self.acts());
+            .act(true);
         answer["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
         Ok(answer)
     }

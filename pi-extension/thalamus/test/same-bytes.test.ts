@@ -59,39 +59,16 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     assert.ok(tally.planned > 0, "no recorded request was rendered from a compaction plan");
     console.log(`${where}: ${total} requests the same; ${tally.planned} from a compaction plan, ${tally.rides} from delivered messages or dropped parts only, ${tally.plain} as Pi built them`);
   });
-  // Each session's requests, rendered in order by one renderer, are also joined from the
-  // request before (head/stitch.ts): the messages sent then, as they were, plus the new
-  // entries rendered from the module's plan items for them, which the stand-in module
-  // answers by the module's rule (test/replay.ts `heldAnswer`). A request the module
-  // answers as held must join to the full render's bytes, message for message.
-  test(`${where} step records: a request joined from the one before it is the full render's bytes`, async () => {
-    const outcomes = new Map<string, number>();
-    const wrong: string[] = [];
-    for (const session of sessions) {
-      const found = await replaySession(session.records, helpers);
-      found.joined.forEach((joined, index) => {
-        const outcome = joined === undefined ? "not rendered from a plan"
-          : "not" in joined ? `not joined: ${joined.not}${joined.error ? ` (${joined.error})` : ""}`
-          : "differ" in joined && joined.differ ? `joined, differs in the ${joined.differ.in} part` : "joined, same bytes";
-        outcomes.set(outcome, (outcomes.get(outcome) ?? 0) + 1);
-        const failed = joined !== undefined && "not" in joined && joined.not === "failed";
-        const differs = joined !== undefined && "differ" in joined && joined.differ !== undefined;
-        if (failed || differs) wrong.push(`${session.name} #${found.records[index]!.n}: ${outcome}`);
-      });
-    }
-    const tally = [...outcomes].sort((a, b) => b[1] - a[1]).map(([outcome, count]) => `${count} ${outcome}`).join("; ");
-    assert.deepEqual(wrong.slice(0, 8), [], tally);
-    assert.ok((outcomes.get("joined, same bytes") ?? 0) > 0, tally);
-    console.log(`${where}, joined: ${tally}`);
-  });
-  // With short answers on, a request the module answers as held goes out joined, from an
-  // answer without the plan: it must be the recorded request, byte for byte.
-  test(`${where} step records: with short answers on, every request is the recorded request`, async () => {
+  // Each session's requests, rendered in order by one renderer: a request the stand-in
+  // module answers as held (test/replay.ts `heldAnswer`, the module's rule) goes out
+  // joined, from an answer without the plan, and must be the recorded request, byte for
+  // byte.
+  test(`${where} step records: a request joined from a short answer is the recorded request`, async () => {
     let short = 0;
     let total = 0;
     const different: string[] = [];
     for (const session of sessions) {
-      const found = await replaySession(session.records, helpers, undefined, "on");
+      const found = await replaySession(session.records, helpers);
       found.outputs.forEach((output, index) => {
         total += 1;
         const joined = found.joined[index];
@@ -99,9 +76,9 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
         if (output !== found.records[index]!.output) different.push(`${session.name} #${found.records[index]!.n}`);
       });
     }
-    assert.deepEqual(different.slice(0, 5), [], `${different.length} of ${total} requests differ with short answers on`);
+    assert.deepEqual(different.slice(0, 5), [], `${different.length} of ${total} requests differ`);
     assert.ok(short > 0, "no request went out joined from a short answer");
-    console.log(`${where}, short answers on: ${total} requests the same, ${short} of them joined from a short answer`);
+    console.log(`${where}, joined: ${total} requests the same, ${short} of them joined from a short answer`);
   });
   // With the module's answers saying to act on it, a request that has nothing to ask the
   // module for goes out without asking, joined from the one before it with the new
@@ -114,7 +91,7 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     let asked = 0;
     const different: string[] = [];
     for (const session of sessions) {
-      const found = await replaySession(session.records, helpers, undefined, "on", true);
+      const found = await replaySession(session.records, helpers, undefined, true);
       asked += found.asked;
       found.outputs.forEach((output, index) => {
         total += 1;

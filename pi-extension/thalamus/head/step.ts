@@ -10,7 +10,6 @@ import { watched } from "./record.ts";
 import type { Recorder } from "./record.ts";
 import { createJoiner, lastListed } from "./stitch.ts";
 import type { Joined, Prepared } from "./stitch.ts";
-import { factsOf, followsToolResult } from "./asks.ts";
 import type { Asks } from "./asks.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
 import type { HostPlan, PlanItem, Ride, StepAnswer, StepHeld, TurnNote } from "../wire.ts";
@@ -29,7 +28,7 @@ export type PiHelpers = { toMessages: ToMessages; convertToLlm?: (messages: Agen
 // then the extension's own work: `rows` (walking Pi's entries the plan names), `plan`
 // (rendering them) and `rides` (placing messages delivered with a tool's result).
 export type Timing = { wait_ms?: number; view_version?: number | null; parts_us?: Record<string, number>;
-  asked?: { must?: string; bytes: number; missed?: string; unasked_at_ms?: number; generation?: number } };
+  asked?: { must?: string; bytes: number; unasked_at_ms?: number; generation?: number } };
 // The parts of a session manager the renderer reads.
 export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 
@@ -241,17 +240,6 @@ function ridesOf(items: readonly PlanItem[] | undefined) {
 // Whether a plan's `items` put any send after a tool result.
 export const carriesRides = (items: readonly PlanItem[] | undefined) => ridesOf(items).size > 0;
 
-// What the module's answer to a step holds that a request with nothing to ask would not
-// have had: the step sent the compaction provider a Setup or asked it for a view, the
-// held request no longer stands (a view applied, the plan changed, the numbers differ),
-// or a send landed on a tool result of the appended entries.
-export function missedByNotAsking(answer: StepAnswer | undefined): string | undefined {
-  if (answer?.asks?.set_up === true) return "setup";
-  if (answer?.asks?.rode?.length) return `rode:${answer.asks.rode.join("+")}`;
-  if (answer?.held?.same !== true) return `held:${answer?.held ? (answer.held as { why: string }).why : "unanswered"}`;
-  return carriesRides(answer.held.tail) ? "ride" : undefined;
-}
-
 // The bytes that follow a result for `rides`, in order: two newlines, then the ride's
 // text, for each one. This is the llm-runner contract's shared `rides` helper, which
 // every runner renders rides with, so every runner sends the same bytes.
@@ -434,10 +422,10 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // is reported to it, so the run ends with its reason. `onTurnNotes(notes)` gets the
 // session's live turn notes from each answer, for the routing accessor's `turn_notes()`.
 // With a `recorder` and the Pi `session` id, a render the recorder's switch asks for is
-// written to disk as a step record (head/record.ts). With `asks` and the `session` id,
-// each request works out whether it had anything to ask the module for (head/asks.ts);
-// one with nothing goes out without asking when the module's last answer said to act on
-// that, and otherwise asks all the same, the report saying what it would have done.
+// written to disk as a step record (head/record.ts); such a session's requests are always
+// rendered in full. With `asks` and the `session` id, each request works out whether it
+// had anything to ask the module for (head/asks.ts); one with nothing goes out without
+// asking when the module's last answer said to act on that.
 export type StepOptions = {
   connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "available" | "inOutage" | "outageRecovery">;
   helpers: PiHelpers;
@@ -455,10 +443,10 @@ export type StepEvent = { messages?: AgentMessage[] } | undefined;
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, recorder, session, asks }: StepOptions) {
   // The session's last request rendered from a plan, kept to join the next one from
-  // (head/stitch.ts), and the comparison the request now going out is owed. A session's
-  // requests come one at a time, so one of each is enough.
+  // (head/stitch.ts), and how the request now going out was built, for its report. A
+  // session's requests come one at a time, so one of each is enough.
   const joiner = createJoiner(helpers.toMessages, withRides);
-  let comparison: (() => Joined) | undefined;
+  let joinedReport: Joined | undefined;
   // Each ended outage restarts the module's answer window, while an ongoing outage keeps
   // its own deadline. The total wait is capped at one outage budget plus one answer window
   // so answers to other requests cannot keep a stuck step waiting indefinitely.
@@ -487,11 +475,17 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // What the session holds from its last request: a walk back from Pi's leaf to that
       // request's last entry, so it follows only the entries Pi appended since. A walk
       // that fails names nothing, and the request is answered in full.
+      // A recorded session's requests are always rendered in full: the same-bytes replay
+      // joins them itself from the full answers its records hold (head/record.ts).
       let prepared: Prepared | { not: string };
-      try {
-        prepared = joiner.prepare((end) => rowsAfter(manager, end));
-      } catch {
-        prepared = { not: "not_held" };
+      if (recorder && session !== undefined && recorder.wanted(session) !== undefined) {
+        prepared = { not: "recorded" };
+      } else {
+        try {
+          prepared = joiner.prepare((end) => rowsAfter(manager, end));
+        } catch {
+          prepared = { not: "not_held" };
+        }
       }
       // Whether this request has anything to ask the module for, from what the module said
       // ahead.
@@ -510,8 +504,8 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         const joined = joiner.join(prepared, undefined, cleaner, { generation: kept.generation, version: kept.version, epoch: kept.epoch });
         timing.view_version = kept.version;
         timing.asked = { bytes: decided.bytes, unasked_at_ms: now(), ...(kept.generation !== null ? { generation: kept.generation } : {}) };
-        asks!.sent(session!, decided, undefined, route, {});
-        comparison = () => ({ short: true, tail: joined.appended });
+        asks!.sent(session!, decided, undefined, route);
+        joinedReport = { short: true, tail: joined.appended };
         return joined.messages;
       }
       // Checked before anything else waits: while the module is away the request waits
@@ -541,18 +535,8 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
-      if (decided && asks && session !== undefined) {
-        if (decided.must === undefined) {
-          // What the answer held that the request would not have had, and which of the
-          // members it would have used again from the last asked step are no longer the
-          // same. A run's first request belongs to a new run, which is no difference.
-          const changed = asks.changed(session, factsOf(answer)).filter((name) => followsToolResult(tail) || name !== "run");
-          const missed = [missedByNotAsking(answer), changed.length ? `changed:${changed.join("+")}` : undefined].filter((part) => part !== undefined);
-          if (missed.length) timing.asked!.missed = missed.join(",");
-        }
-        asks.sent(session, decided, answer?.asks, route, factsOf(answer));
-      }
-      comparison = undefined;
+      if (decided && asks && session !== undefined) asks.sent(session, decided, answer?.asks, route);
+      joinedReport = undefined;
       const epoch = Number.isSafeInteger(answer?.render_epoch) ? answer!.render_epoch! : UNRECORDED_RENDER_EPOCH;
       // The module has already taken the notes out of the plan's rides, so none is
       // appended to its tool result here; the auth plugin places them.
@@ -566,7 +550,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         mark = performance.now();
         const joined = joiner.join(prepared, answer.held.tail, cleaner, { generation, version: timing.view_version ?? null, epoch });
         part("plan");
-        comparison = () => ({ short: true, tail: joined.appended });
+        joinedReport = { short: true, tail: joined.appended };
         return joined.messages;
       }
       if (!answer?.plan) {
@@ -589,10 +573,10 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       part("plan");
       const messages = withRides(rendered.messages, answer.plan.items, rendered.owners);
       part("rides");
-      comparison = joiner.take({
+      joinedReport = joiner.take({
         generation, version: timing.view_version ?? null, epoch, through: lastListed(answer.plan),
         rows, messages, last: rendered.last,
-      }, cleaner, prepared, answer.held);
+      }, prepared, answer.held);
       return messages;
     } catch (error) {
       const thrown = error as { fromModule?: boolean; code?: unknown; message?: unknown } | null | undefined;
@@ -623,22 +607,14 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         return messages;
       });
     },
-    // A rendered request's timing, for the module's log. Sent after the context handler
-    // has returned and never awaited, so it adds no wait to any request; a report that
-    // fails is dropped. The request's comparison with its joined form runs here too,
-    // after the request has gone out, and rides the report as `joined`, with its own time
-    // among the report's parts.
+    // A rendered request's timing, for the module's log, with how it was built
+    // (`joined`). Sent after the context handler has returned and never awaited, so it
+    // adds no wait to any request; a report that fails is dropped.
     rendered(report: Parameters<HeadConnection["stepRendered"]>[0]) {
-      const compare = comparison;
-      comparison = undefined;
+      const joined = joinedReport;
+      joinedReport = undefined;
+      const sent = joined ? { ...report, joined } : report;
       setTimeout(() => {
-        let sent = report;
-        if (compare) {
-          const started = performance.now();
-          const joined = compare();
-          const parts_us = report.parts_us ? { ...report.parts_us, joined: Math.round((performance.now() - started) * 1000) } : undefined;
-          sent = { ...report, joined, ...(parts_us ? { parts_us } : {}) };
-        }
         Promise.resolve().then(() => connection.stepRendered(sent)).catch(() => {});
       }, 0);
     },

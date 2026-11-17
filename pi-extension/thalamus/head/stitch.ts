@@ -10,33 +10,28 @@
 // request, the last entry its plan listed, and the numbers it counts for the new
 // entries' parts (head/numbered.ts). The module answers whether that still stands, with
 // the plan items of the new entries: their numbers, and the messages delivered with
-// their tool results (rides). With short answers on, such an answer carries no plan,
-// and the request that goes out is the kept messages plus the new entries rendered from
-// those items. Otherwise the request is rendered in full from the plan, and the joined
-// form is only built and compared with it after it has gone out; the module logs the
-// outcome (`step joined`).
+// their tool results (rides). Such an answer carries no plan, and the request that goes
+// out is the kept messages plus the new entries rendered from those items. A request the
+// module answers in full is rendered from the plan, and its report says why it couldn't
+// be joined; the module logs that (`step joined`).
 import { numberAfter } from "./numbered.ts";
 import { renderWithPlan, stale } from "./plan.ts";
 import type { Row, ToMessages } from "./plan.ts";
 import type { AgentMessage, ContentBlock } from "../host.ts";
 import type { HostPlan, PlanItem, StepHeld } from "../wire.ts";
 
-// How a joined request compares with the full render of the same request:
+// How a request went out, as its report says:
 // - `not`: it couldn't be joined, and why. `nothing_kept` (the session's first rendered
 //   request, or the one after a request that had no plan), `not_held` (the extension
 //   couldn't name what it holds: the kept request's last entry is no longer on Pi's
 //   path, an edit of an entry it holds, or a new tool result for a call it holds, which
-//   goes between kept messages, not after them), the module's reason for a held request
-//   that no longer stands (`opencode2::short_answer` `Differs`: `view_changed`,
-//   `epoch_changed`, `plan_changed`, `through_not_planned`, `tail_edited`,
-//   `numbers_differ`, ...), or `failed` with the `error`'s name.
-// - `tail` alone: the same bytes, with that many messages appended.
-// - `tail` and `differ`: the first message that differs, by its place in the request, and
-//   whether it is one already sent or one of the appended ones.
-// - `short` and `tail`: the request itself went out joined, from an answer without a plan.
+//   goes between kept messages, not after them), `recorded` (a recorded session renders
+//   every request in full), or the module's reason for a held request that no longer
+//   stands (`opencode2::short_answer` `Differs`: `view_changed`, `epoch_changed`,
+//   `plan_changed`, `through_not_planned`, `tail_edited`, `numbers_differ`, ...).
+// - `short` and `tail`: the request went out joined, with that many messages appended.
 export type Joined =
   | { not: string; error?: string }
-  | { tail: number; differ?: { at: number; in: "sent" | "appended" } }
   | { short: true; tail: number };
 
 // A full render, as the joiner takes it: the plan generation, view version and rendering
@@ -128,9 +123,8 @@ export type RowsAfter = (end: string) => { rows: Row[] } | { not: string };
 // One session's joiner.
 // - `prepare(rowsAfter)` names what the session holds, for the request about to ask, or
 //   says why it holds nothing.
-// - `take(full, clean, prepared, answer)` keeps a full render for the next request and
-//   answers a function that says how this request, joined from what `prepared` held,
-//   compares with `full`; the caller runs it once the request has gone out.
+// - `take(full, prepared, answer)` keeps a full render for the next request and answers
+//   why this request couldn't be joined from what `prepared` held.
 // - `join(prepared, tail, clean, answer)` builds the request from what is held and keeps
 //   it, for an answer without a plan, or with no `tail` for a request that didn't ask.
 // - `forget()` drops what is kept, after a request that was not rendered from a plan.
@@ -159,31 +153,17 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
         kept,
       };
     },
-    take(full: FullRender, clean: (text: string) => string, prepared: Prepared | { not: string } | undefined,
-      answer: { same: true; tail: PlanItem[] } | { same: false; why: string } | undefined): () => Joined {
+    take(full: FullRender, prepared: Prepared | { not: string } | undefined,
+      answer: { same: true; tail: PlanItem[] } | { same: false; why: string } | undefined): Joined {
       const end = full.rows.at(-1)?.id;
       kept = end === undefined ? undefined
         : { generation: full.generation, version: full.version, epoch: full.epoch, through: full.through, messages: full.messages, last: full.last, end, unlisted: [] };
-      return () => {
-        try {
-          if (!prepared) return { not: "nothing_kept" };
-          if ("not" in prepared) return { not: prepared.not };
-          if (!answer) return { not: "not_answered" };
-          if (!answer.same) return { not: answer.why };
-          const joined = joinedFrom(prepared, answer.tail, clean, toMessages, withRides);
-          const sent = prepared.kept.messages.length;
-          const length = Math.max(joined.messages.length, full.messages.length);
-          for (let at = 0; at < length; at += 1) {
-            const mine = joined.messages[at];
-            const theirs = full.messages[at];
-            if (mine === theirs && mine !== undefined) continue;
-            if (JSON.stringify(mine) !== JSON.stringify(theirs)) return { tail: joined.appended, differ: { at, in: at < sent ? "sent" : "appended" } };
-          }
-          return { tail: joined.appended };
-        } catch (error) {
-          return { not: "failed", error: typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : (error as Error)?.name ?? "Error" };
-        }
-      };
+      if (!prepared) return { not: "nothing_kept" };
+      if ("not" in prepared) return { not: prepared.not };
+      if (!answer) return { not: "not_answered" };
+      // An answer that still stands leaves the plan out (`opencode2::short_answer`), so a
+      // full render with one that stands is no case the module makes.
+      return { not: answer.same ? "answered_in_full" : answer.why };
     },
     join(prepared: Prepared, tail: readonly PlanItem[] | undefined, clean: (text: string) => string,
       answer: { generation: number | null; version: number | null; epoch: number }): { messages: AgentMessage[]; appended: number } {
