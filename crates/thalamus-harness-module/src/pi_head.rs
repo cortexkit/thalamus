@@ -320,6 +320,25 @@ pub(crate) fn unmark_entry(entry: &mut Value) -> bool {
 
 /// The text of a Pi user message: its content when that is a string, else its text parts
 /// joined. `None` for a message with no text.
+/// Whether a user message Pi stored (or lists in its queue) with text `stored` is the
+/// message it was given as `given`. For a prompt that carries images, Pi stores its text
+/// followed by a blank line and one note per image it converted, resized or left out, each
+/// on a line of its own (`[Image: original WxH, displayed at ...]`, `[Image converted from
+/// ...]`, `[Image omitted: ...]`; `AgentSession._normalizePromptImages` in
+/// pi-coding-agent 1.5.2, for prompts and for queued messages alike).
+fn stored_as(stored: &str, given: &str) -> bool {
+    stored == given
+        || stored
+            .strip_prefix(given)
+            .and_then(|rest| rest.strip_prefix("\n\n"))
+            .is_some_and(|notes| {
+                !notes.is_empty()
+                    && notes
+                        .split('\n')
+                        .all(|line| line.starts_with("[Image") && line.ends_with(']'))
+            })
+}
+
 fn user_text(message: &Value) -> Option<String> {
     match &message["content"] {
         Value::String(text) => Some(text.clone()),
@@ -357,7 +376,9 @@ fn next_stored<'a>(
     else {
         return Some(oldest);
     };
-    if stored == Some(oldest.1.text.as_str()) && stored != Some(starting.1.text.as_str()) {
+    if stored.is_some_and(|stored| stored_as(stored, &oldest.1.text))
+        && !stored.is_some_and(|stored| stored_as(stored, &starting.1.text))
+    {
         return Some(oldest);
     }
     Some(starting)
@@ -1248,15 +1269,37 @@ impl PiHeadHost {
                     break;
                 }
                 let adopted = handed.at.is_none();
-                let (id, text) = (id.clone(), handed.text.clone());
-                if stored_text.as_deref() != Some(text.as_str()) {
-                    tracing::warn!(target: "pi_head", session = %current.reference, entry = %entry_id, delivery = %id,
-                        "Pi stored a user message other than the delivery handed to it; nothing lands");
-                    if adopted {
-                        break;
+                let (expected, text) = (id.clone(), handed.text.clone());
+                let holds = |given: &str| {
+                    stored_text
+                        .as_deref()
+                        .is_some_and(|stored| stored_as(stored, given))
+                };
+                let id = if holds(&text) {
+                    expected
+                } else {
+                    // Not the delivery expected. When it is one handed after it, that one
+                    // lands and the expected one stays unlanded (its outcome turns unknown
+                    // when Pi's handoffs are next settled): one message that doesn't match
+                    // must never keep every later delivery from landing.
+                    let later = (!adopted)
+                        .then(|| {
+                            current
+                                .handed
+                                .iter()
+                                .filter(|(_, other)| other.at.is_some() && holds(&other.text))
+                                .min_by_key(|(_, other)| other.order)
+                                .map(|(id, _)| id.clone())
+                        })
+                        .flatten();
+                    tracing::warn!(target: "pi_head", session = %current.reference, entry = %entry_id, delivery = %expected,
+                        later = ?later, "Pi stored a user message other than the delivery handed to it");
+                    match later {
+                        Some(later) => later,
+                        None if adopted => break,
+                        None => continue,
                     }
-                    continue;
-                }
+                };
                 current.handed.remove(&id);
                 landed.push((id, entry_id.to_owned(), current.reference.clone()));
             }
@@ -1385,7 +1428,10 @@ impl PiHeadHost {
                 break;
             };
             let entry_id = entry["id"].as_str().ok_or("a Pi entry has no id")?;
-            if user_text(&entry["message"]).as_deref() != Some(&handed.text) {
+            if !user_text(&entry["message"])
+                .as_deref()
+                .is_some_and(|stored| stored_as(stored, &handed.text))
+            {
                 break;
             }
             let id = id.clone();
@@ -1584,7 +1630,9 @@ impl PiHeadHost {
                     // Pi's answer was too long to read: it listed a long message, and
                     // the steer waiting is the one the module handed.
                     None => true,
-                    Some(listed) => match listed.iter().position(|removed| *removed == handed.text)
+                    Some(listed) => match listed
+                        .iter()
+                        .position(|removed| stored_as(removed, &handed.text))
                     {
                         Some(index) => {
                             listed.remove(index);

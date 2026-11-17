@@ -450,6 +450,64 @@ async fn deliveries_go_one_at_a_time_and_land_in_the_order_given() {
     );
 }
 
+/// A message sent with photos lands under the text Pi stores for it: Pi follows the text
+/// with a note for each image it resized. And a message Pi stored that isn't the delivery
+/// expected keeps no later delivery from landing.
+#[tokio::test]
+async fn a_photo_note_or_an_unmatched_message_holds_up_no_landing() {
+    let f = fixture().await;
+    let queued = |id: &str| DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, id)
+    };
+    // Pi stored one more user message, as its pipe counts them, so the next one may go.
+    let stored = |count: u64| {
+        f.pi.emit(json!({"type": "message_end", "message": {"role": "user", "content": []}}));
+        let pi = &f.pi;
+        async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pi.rpc.stored() < count {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    };
+    f.host.deliver(KEY, queued("photo")).await.unwrap();
+    until_given(&f, 1).await;
+    until_handed(&f).await;
+    let noted = format!(
+        "{}\n\n[Image: original 2052x525, displayed at 2000x512. Multiply coordinates by 1.03 to map to original image.]",
+        queued("photo").text
+    );
+    assert!(f
+        .host
+        .land_stored(KEY, &f.session, &[user_entry("e1", &noted)]));
+    assert_eq!(
+        receipt(&f, "photo").host_metadata.unwrap().message_id.0,
+        "e1"
+    );
+    stored(1).await;
+
+    let missed = f.host.deliver(KEY, queued("missed")).await.unwrap();
+    assert_eq!(missed.state, ReceiptState::HandedToHost);
+    until_given(&f, 2).await;
+    assert!(!f
+        .host
+        .land_stored(KEY, &f.session, &[user_entry("e2", "not what was given")]));
+    stored(2).await;
+    let after = f.host.deliver(KEY, queued("after")).await.unwrap();
+    assert_eq!(after.state, ReceiptState::HandedToHost);
+    until_given(&f, 3).await;
+    assert!(f
+        .host
+        .land_stored(KEY, &f.session, &[user_entry("e3", &queued("after").text)]));
+    assert_eq!(
+        receipt(&f, "after").host_metadata.unwrap().message_id.0,
+        "e3"
+    );
+    assert_eq!(receipt(&f, "missed").state, ReceiptState::HandedToHost);
+}
+
 /// A delivery the runner withdrew before it was given to Pi never reaches Pi.
 #[tokio::test]
 async fn a_withdrawn_delivery_never_reaches_pi() {
