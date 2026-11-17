@@ -1,6 +1,6 @@
 //! Engram's `session-door` reached through the subc daemon as this module's attested
-//! consumer. Engram admits only daemon-attested module callers, so a module started
-//! without a launch nonce never calls: it answers `caller_forbidden` before sending.
+//! consumer. Engram admits only daemon-attested module callers. Without a registration
+//! channel or fallback launch nonce, calls answer `caller_forbidden` before sending.
 use super::door::{DoorError, Transport};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};

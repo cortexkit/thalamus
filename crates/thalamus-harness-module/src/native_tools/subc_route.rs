@@ -51,9 +51,11 @@ pub(super) async fn execution_modes(
     ))
 }
 
+type CatalogSnapshot = Option<Result<Value, Outcome>>;
+
 #[derive(Default)]
 pub(crate) struct CatalogCache {
-    watched: Mutex<Option<watch::Receiver<Option<Result<Value, Outcome>>>>>,
+    watched: Mutex<Option<watch::Receiver<CatalogSnapshot>>>,
 }
 impl CatalogCache {
     pub(crate) async fn read(&self, connection: &Path) -> Result<Value, Outcome> {

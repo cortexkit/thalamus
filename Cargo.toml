@@ -76,7 +76,7 @@ subc-os = "=0.1.41"
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).
 cortexkit-role-compaction-provider = "=0.7.14"
-cortexkit-role-tool-provider = "=0.15.8"
+cortexkit-role-tool-provider = "=0.15.10"
 cortexkit-role-step-transform-provider = "=0.5.0"
 cortexkit-role-agent-data = "0.1"
 cortexkit-agent-identity = "=0.1.2"

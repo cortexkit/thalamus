@@ -34,7 +34,7 @@ pub struct CorePlanSource {
 
 impl CorePlanSource {
     /// Core admits the attach only from this module's own attested identity, so a
-    /// module without a launch nonce gets a source that refuses every attach.
+    /// module without a registration channel or launch nonce refuses every attach.
     pub fn new(connection_file: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
         Self {
             connection_file,
@@ -69,7 +69,9 @@ impl HeadPlanSource for CorePlanSource {
             return Err(unavailable("this module has no attested identity"));
         }
         let consumer = self.consumer().await?;
-        let catalog = self.catalog.read(&self.connection_file)
+        let catalog = self
+            .catalog
+            .read(&self.connection_file)
             .await
             .map_err(|_| unavailable("the daemon catalog is unreachable"))?;
         let core = core_target(&catalog)?;

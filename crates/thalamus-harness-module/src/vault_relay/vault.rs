@@ -80,7 +80,7 @@ const WATCH_BUFFER: usize = 64;
 
 /// The vault and insula reached through the daemon whose connection file is
 /// `connection_file`, as `reserved:thalamus-harness`. A module the daemon didn't start
-/// has no launch nonce and reaches neither.
+/// has neither a registration channel nor a launch nonce and reaches neither.
 pub struct Live {
     connection_file: PathBuf,
     attested: bool,
