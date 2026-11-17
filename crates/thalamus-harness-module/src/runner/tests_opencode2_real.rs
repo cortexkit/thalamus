@@ -21,6 +21,7 @@ mod moved_rows;
 mod moved_script_marker;
 mod not_delivered;
 mod number_fill;
+mod oversized_event;
 pub(super) mod plan_view_record;
 mod promote;
 mod send_answers_early;

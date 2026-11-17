@@ -258,61 +258,8 @@ impl Driver {
     async fn connected(self: &Arc<Self>, client: &Client) {
         let mut followed = Vec::new();
         for native in self.host.kept_transcripts().await {
-            let Some(after) = self.seqs.lock().unwrap().get(&native).copied() else {
-                continue;
-            };
-            match client.session_log(&native, after).await {
-                Ok(log) => {
-                    if let Some(synced) = log.synced {
-                        // The log was read through `synced`, and the event stream brings
-                        // every change after it: a transcript read from now on is
-                        // current through `synced`, so a later reconnect reads the log
-                        // from there.
-                        let mut seqs = self.seqs.lock().unwrap();
-                        let seen = seqs.entry(native.clone()).or_default();
-                        *seen = (*seen).max(synced);
-                    }
-                    // The log accounts for what the stream missed only when it lists
-                    // every event from `after` through the sequence it was read to.
-                    // OpenCode 2.2.3 keeps each session's sequence but not always the
-                    // events themselves, and an event the log doesn't list is a change
-                    // nothing describes.
-                    let listed: Vec<u64> = log
-                        .events
-                        .iter()
-                        .filter_map(|event| event["durable"]["seq"].as_u64())
-                        .collect();
-                    let whole = log.synced.is_some_and(|synced| {
-                        synced >= after
-                            && listed.len() == log.events.len()
-                            && listed.iter().copied().eq(after + 1..=synced)
-                    });
-                    if !whole {
-                        tracing::info!(target: "opencode2", session = %native, after, synced = ?log.synced,
-                            listed = listed.len(), "the session changed while the event stream was down in ways its log doesn't list; its kept transcript is read again");
-                        continue;
-                    }
-                    let rewritten: Vec<String> = log
-                        .events
-                        .iter()
-                        .filter(|event| event["type"] == "session.message.content.updated")
-                        .filter_map(|event| rewritten_message(&event["data"]))
-                        .map(str::to_owned)
-                        .collect();
-                    if !rewritten.is_empty() {
-                        self.rewritten
-                            .lock()
-                            .unwrap()
-                            .entry(native.clone())
-                            .or_default()
-                            .extend(rewritten);
-                    }
-                    followed.push(native);
-                }
-                Err(error) => {
-                    tracing::info!(target: "opencode2", session = %native, %error,
-                        "the session's log couldn't be read after the event stream connected again; its kept transcript is read again");
-                }
+            if self.reconcile(client, &native).await {
+                followed.push(native);
             }
         }
         self.host.events_connected(&followed).await;
@@ -326,6 +273,86 @@ impl Driver {
         #[cfg(test)]
         self.connections
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Reconcile the lost events of one session. Only a complete durable log can
+    /// preserve its kept transcript; logged rewrites still need a reread at the next pass.
+    async fn reconcile(&self, client: &Client, native: &str) -> bool {
+        let Some(after) = self.seqs.lock().unwrap().get(native).copied() else {
+            return false;
+        };
+        match client.session_log(native, after).await {
+            Ok(log) => {
+                if let Some(synced) = log.synced {
+                    // The log was read through `synced`, and the event stream brings
+                    // every change after it: a transcript read from now on is
+                    // current through `synced`, so a later reconnect reads the log
+                    // from there.
+                    let mut seqs = self.seqs.lock().unwrap();
+                    let seen = seqs.entry(native.to_owned()).or_default();
+                    *seen = (*seen).max(synced);
+                }
+                // The log accounts for what the stream missed only when it lists
+                // every event from `after` through the sequence it was read to.
+                // OpenCode 2.2.3 keeps each session's sequence but not always the
+                // events themselves, and an event the log doesn't list is a change
+                // nothing describes.
+                let listed: Vec<u64> = log
+                    .events
+                    .iter()
+                    .filter_map(|event| event["durable"]["seq"].as_u64())
+                    .collect();
+                let whole = log.synced.is_some_and(|synced| {
+                    synced >= after
+                        && listed.len() == log.events.len()
+                        && listed.iter().copied().eq(after + 1..=synced)
+                });
+                if !whole {
+                    tracing::info!(target: "opencode2", session = %native, after, synced = ?log.synced,
+                            listed = listed.len(), "the session changed while the event stream was down in ways its log doesn't list; its kept transcript is read again");
+                    return false;
+                }
+                let rewritten: Vec<String> = log
+                    .events
+                    .iter()
+                    .filter(|event| event["type"] == "session.message.content.updated")
+                    .filter_map(|event| rewritten_message(&event["data"]))
+                    .map(str::to_owned)
+                    .collect();
+                if !rewritten.is_empty() {
+                    self.rewritten
+                        .lock()
+                        .unwrap()
+                        .entry(native.to_owned())
+                        .or_default()
+                        .extend(rewritten);
+                }
+                return true;
+            }
+            Err(error) => {
+                tracing::info!(target: "opencode2", session = %native, %error,
+                        "the session's log couldn't be read after the event stream connected again; its kept transcript is read again");
+            }
+        }
+        false
+    }
+
+    async fn catch_up(self: &Arc<Self>, client: &Client, session_id: Option<&str>) {
+        let Some(native) = session_id else {
+            self.connected(client).await;
+            return;
+        };
+        if self.host.hosted(native).is_none() {
+            return;
+        }
+        if !self.reconcile(client, native).await {
+            self.host.events_missed(native).await;
+        }
+        let queue = self.live.lock().unwrap().get(native).cloned();
+        if let Some(queue) = queue {
+            queue.reconnected();
+        }
+        self.wake(native);
     }
 
     /// For tests: keep the event stream down (`true`), as a dropped connection does, or
@@ -1203,9 +1230,8 @@ fn rewritten_message(data: &Value) -> Option<&str> {
 }
 
 /// Take the server's events, which its holder follows, for as long as the driver lives,
-/// handing each event to the session it names. Each catch-up (an attachment to a holder,
-/// events the holder no longer kept, a break in the holder's own stream) gives every hosted
-/// session a pass, which covers the events missed ([`Driver::connected`]).
+/// handing each event to the session it names. Unknown gaps give every hosted session a
+/// pass ([`Driver::connected`]); a discarded event with a known session recovers only it.
 async fn follow(driver: Weak<Driver>) {
     let Some(mut events) = driver
         .upgrade()
@@ -1230,9 +1256,9 @@ async fn follow(driver: Weak<Driver>) {
             return;
         };
         match event {
-            super::held::HeldEvent::CatchUp => {
+            super::held::HeldEvent::CatchUp { session_id } => {
                 if let Some(client) = current.host.running_client().await {
-                    current.connected(&client).await;
+                    current.catch_up(&client, session_id.as_deref()).await;
                 }
             }
             super::held::HeldEvent::Event(data) => {
@@ -1266,7 +1292,7 @@ async fn next_event(
                 }
                 up = down.wait_for(|down| !*down) => {
                     up.ok()?;
-                    return Some(super::held::HeldEvent::CatchUp);
+                    return Some(super::held::HeldEvent::CatchUp { session_id: None });
                 }
             }
             continue;
@@ -2385,6 +2411,168 @@ mod tests {
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
         )
+    }
+
+    fn catch_up_driver(label: &str) -> Arc<Driver> {
+        let root = crate::tests::scratch::scratch(label);
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger,
+            super::super::Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        ));
+        for native in ["ses_a", "ses_b", "ses_c"] {
+            host.attached.lock().unwrap().insert(
+                native.into(),
+                super::super::Attached {
+                    session: super::super::SessionId(native.into()),
+                    reference: native.into(),
+                    directory: root.display().to_string(),
+                },
+            );
+        }
+        Driver::start(host, Weak::new())
+    }
+
+    async fn keep_test_transcripts(driver: &Driver) {
+        let mut transcripts = driver.host.transcripts.lock().await;
+        for native in ["ses_a", "ses_b", "ses_c"] {
+            let mut held = super::super::Held::new(vec![json!({"id": "msg_1"})], true);
+            held.epoch = transcripts.epoch;
+            transcripts.keep(native, held);
+        }
+    }
+
+    async fn oversized_holder_catch_up(driver: &Arc<Driver>, session: Option<&str>) {
+        let mut event = json!({"type": "session.message.content.updated",
+            "data": {"content": "x".repeat(crate::holder::process::EVENT_BYTES)}});
+        if let Some(session) = session {
+            event["data"]["sessionID"] = json!(session);
+        }
+        let wire = crate::holder::process::forwarded_event_for_test(event.to_string());
+        let message = crate::holder::protocol::receive::<_, crate::holder::protocol::FromHolder>(
+            &mut format!("{wire}\n").as_bytes(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let crate::holder::protocol::FromHolder::CatchUp { session_id, .. } = message else {
+            panic!("the oversized event was not replaced by a catch-up");
+        };
+        driver.seqs.lock().unwrap().insert("ses_a".into(), 5);
+        driver
+            .catch_up(&answering(log_reply(&[], 6)).await, session_id.as_deref())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn oversized_holder_event_wakes_and_invalidates_only_its_session() {
+        let driver = catch_up_driver("opencode2-scoped-oversize");
+        keep_test_transcripts(&driver).await;
+        let queues: Vec<Arc<live::Queue>> = (0..3).map(|_| Arc::default()).collect();
+        for (native, queue) in ["ses_a", "ses_b", "ses_c"].into_iter().zip(&queues) {
+            driver
+                .live
+                .lock()
+                .unwrap()
+                .insert(native.into(), queue.clone());
+        }
+        let epoch = driver.host.transcripts.lock().await.epoch;
+        oversized_holder_catch_up(&driver, Some("ses_a")).await;
+        let mut woken: Vec<_> = driver.schedules.lock().unwrap().keys().cloned().collect();
+        woken.sort();
+        assert_eq!(
+            woken,
+            ["ses_a"],
+            "an identified discarded event woke unrelated sessions"
+        );
+        let transcripts = driver.host.transcripts.lock().await;
+        assert_eq!(transcripts.epoch, epoch);
+        assert!(!transcripts.held.contains_key("ses_a"));
+        assert!(transcripts.held.contains_key("ses_b"));
+        assert!(transcripts.held.contains_key("ses_c"));
+        drop(transcripts);
+        assert_eq!(driver.seqs.lock().unwrap()["ses_a"], 6);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), queues[0].take())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        for queue in &queues[1..] {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), queue.take())
+                    .await
+                    .is_err(),
+                "an unrelated live queue received a gap"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_holder_event_without_session_recovers_globally() {
+        let driver = catch_up_driver("opencode2-global-oversize");
+        keep_test_transcripts(&driver).await;
+        oversized_holder_catch_up(&driver, None).await;
+        let mut woken: Vec<_> = driver.schedules.lock().unwrap().keys().cloned().collect();
+        woken.sort();
+        assert_eq!(woken, ["ses_a", "ses_b", "ses_c"]);
+        let transcripts = driver.host.transcripts.lock().await;
+        assert!(transcripts.held.is_empty());
+        assert_eq!(transcripts.epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn a_scoped_catch_up_rereads_logged_rewrites_and_drops_unreadable_transcripts() {
+        let rewrite = json!({"type": "session.message.content.updated",
+            "durable": {"aggregateID": "ses_a", "seq": 6, "version": 1},
+            "data": {"sessionID": "ses_a", "messageID": "msg_1", "content": []}});
+        for (reply, known, kept, rewritten) in [
+            (log_reply(&[], 5), true, true, false),
+            (log_reply(&[rewrite], 6), true, true, true),
+            (log_reply(&[], 6), true, false, false),
+            ("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(), true, false, false),
+            (log_reply(&[], 5), false, false, false),
+        ] {
+            let driver = catch_up_driver("opencode2-scoped-log");
+            keep_test_transcripts(&driver).await;
+            if known {
+                driver.seqs.lock().unwrap().insert("ses_a".into(), 5);
+            }
+            driver.catch_up(&answering(reply).await, Some("ses_a")).await;
+            let transcripts = driver.host.transcripts.lock().await;
+            assert_eq!(transcripts.epoch, 0);
+            assert_eq!(transcripts.held.contains_key("ses_a"), kept);
+            assert!(transcripts.held.contains_key("ses_b"));
+            assert!(transcripts.held.contains_key("ses_c"));
+            assert_eq!(driver.rewritten.lock().unwrap().get("ses_a").is_some_and(|ids| ids.contains("msg_1")), rewritten);
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_invalidation_waits_for_an_in_flight_transcript_read() {
+        let driver = catch_up_driver("opencode2-scoped-in-flight");
+        let reading = driver.host.transcripts.lock().await.reading("ses_a");
+        let guard = reading.lock().await;
+        let host = driver.host.clone();
+        let mut invalidating = tokio::spawn(async move { host.events_missed("ses_a").await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut invalidating)
+                .await
+                .is_err()
+        );
+        keep_test_transcripts(&driver).await;
+        drop(guard);
+        invalidating.await.unwrap();
+        let transcripts = driver.host.transcripts.lock().await;
+        assert!(!transcripts.held.contains_key("ses_a"));
+        assert!(transcripts.held.contains_key("ses_b"));
+        assert_eq!(transcripts.epoch, 0);
     }
 
     /// When the event stream connects again, a session's kept transcript stays only when

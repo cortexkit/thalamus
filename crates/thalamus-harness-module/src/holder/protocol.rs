@@ -137,12 +137,17 @@ pub enum FromHolder {
         position: u64,
         data: String,
     },
-    /// The instance must read the host's state in full: the events it needs are no longer
+    /// The instance must read the host's state: the events it needs are no longer
     /// in the buffer (`evicted`), it never took any (`fresh`), or the holder's own stream
-    /// had a gap (`gap`). Events from `next` on follow.
+    /// had a gap (`gap`). A discarded oversized event can limit recovery to `session_id`.
+    /// Events from `next` on follow.
     CatchUp {
         next: u64,
         reason: String,
+        /// Absent means global recovery. Keep the existing variant so older readers,
+        /// which ignore this member, still recover globally rather than miss the event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// A request the host's plugin made, for the attached instance to answer.
     PluginRequest {
@@ -485,6 +490,51 @@ mod tests {
             serde_json::json!({"type": "exit", "reason": "keeper_lost", "status": 9})
         );
         assert!(serde_json::from_str::<ToHolder>(r#"{"type":"reboot"}"#).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_scoped_catch_up_is_global_for_a_legacy_reader() {
+        // This is the old wire variant. Its reader treated every decoded CatchUp as
+        // global, ignoring unknown members; a new variant would instead fail decoding.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyFromHolder {
+            CatchUp { next: u64, reason: String },
+        }
+        let mut wire = Vec::new();
+        send(
+            &mut wire,
+            &FromHolder::CatchUp {
+                next: 8,
+                reason: "gap".into(),
+                session_id: Some("ses_a".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let legacy = receive::<_, LegacyFromHolder>(&mut wire.as_slice())
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy,
+            Some(LegacyFromHolder::CatchUp {
+                next: 8,
+                reason: "gap".into()
+            })
+        );
+        let current = receive::<_, FromHolder>(
+            &mut &b"{\"type\":\"catch_up\",\"next\":8,\"reason\":\"gap\"}\n"[..],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            current,
+            Some(FromHolder::CatchUp {
+                next: 8,
+                reason: "gap".into(),
+                session_id: None
+            })
+        );
     }
 
     /// A mutation's `once` and `subject`, an op record's, and a plugin request's `resent`

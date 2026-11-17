@@ -70,27 +70,86 @@ pub const ORPHAN_BOUND: Duration = Duration::from_secs(15 * 60);
 /// No single host event may overflow the control line it travels on
 /// ([`protocol::MAX_LINE`]). The events of a host with a control listener (OpenCode 2's
 /// server-sent events) have no bound of their own, so one larger than this is replaced by a
-/// break in the stream: the instance is sent a catch-up in its place and reads the host's
-/// state in full. A line-record host's lines (Pi's) need no such rule: they reach the
-/// holder already cut to [`super::rpc::RECORD_KEEP`] input bytes, one byte more than the
-/// module's reader keeps whole, which is how that reader still sees an over-long line as
-/// one. Lossy UTF-8 conversion may expand that prefix to three times as many text bytes;
-/// even its worst JSON encoding fits [`protocol::MAX_LINE`].
+/// catch-up notice: the instance reads that session's state when its identity is known,
+/// or the host's state in full otherwise. A line-record host's lines (Pi's) need no such
+/// rule: they reach the holder already cut to [`super::rpc::RECORD_KEEP`] input bytes,
+/// one byte more than the module's reader keeps whole, so an over-long line remains
+/// visible as one. Lossy UTF-8 conversion may triple that prefix's text bytes; even
+/// its worst JSON encoding fits [`protocol::MAX_LINE`].
 pub const EVENT_BYTES: usize = 1 << 20;
 
-/// `event` as the holder forwards it: a break in its place when it is too large
-/// ([`EVENT_BYTES`]).
-fn forwardable(event: Option<String>) -> Option<String> {
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Data(String),
+    SessionCatchUp(String),
+}
+
+impl From<String> for Event {
+    fn from(data: String) -> Self {
+        Self::Data(data)
+    }
+}
+
+impl From<&str> for Event {
+    fn from(data: &str) -> Self {
+        Self::Data(data.into())
+    }
+}
+
+impl Event {
+    fn len(&self) -> usize {
+        match self {
+            Self::Data(data) | Self::SessionCatchUp(data) => data.len(),
+        }
+    }
+}
+
+/// Discard an oversized body, preserving its session only when all the supported
+/// session-id locations agree. An unknown or conflicting identity needs global recovery.
+fn forwardable(event: Option<String>) -> Option<Event> {
     match event {
         Some(data) if data.len() > EVENT_BYTES => {
+            if let Some(session) = oversized_session(&data) {
+                log_line!(
+                    "holder_event_too_large: {} bytes; session={}; sent as a session catch-up",
+                    data.len(),
+                    session
+                );
+                return Some(Event::SessionCatchUp(session));
+            }
             log_line!(
                 "holder_event_too_large: {} bytes; sent as a catch-up",
                 data.len()
             );
             None
         }
-        event => event,
+        event => event.map(Event::Data),
     }
+}
+
+fn oversized_session(data: &str) -> Option<String> {
+    let event: serde_json::Value = serde_json::from_str(data).ok()?;
+    let mut session = None;
+    for value in [
+        event.get("data").and_then(|data| data.get("sessionID")),
+        event
+            .get("properties")
+            .and_then(|data| data.get("sessionID")),
+        event.get("sessionID"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        // A catch-up must remain small, and its identity is also written to the log.
+        let id = value
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control))?;
+        if session.is_some_and(|prior| prior != id) {
+            return None;
+        }
+        session = Some(id);
+    }
+    session.map(str::to_owned)
 }
 
 /// The holder's exit status when its watcher ended by a panic: 70, the usual status for
@@ -767,8 +826,8 @@ struct State {
     /// The host's latest events, by position, bounded by [`EVENT_BUFFER`] records and
     /// [`EVENT_BUFFER_BYTES`] text bytes, except that the newest event always stays.
     /// `None` marks a break in the holder's stream and costs no text bytes.
-    events: VecDeque<(u64, Option<String>)>,
-    /// The sum of the retained event strings' UTF-8 byte lengths (`String::len`).
+    events: VecDeque<(u64, Option<Event>)>,
+    /// The retained event text and scoped catch-up identities' UTF-8 byte lengths.
     event_bytes: usize,
     /// The position the next event takes; positions start at 1.
     next_position: u64,
@@ -777,17 +836,17 @@ struct State {
 }
 
 impl State {
-    fn buffer_event(&mut self, data: Option<String>, limits: &overrides::Override) -> u64 {
+    fn buffer_event(&mut self, data: Option<Event>, limits: &overrides::Override) -> u64 {
         let position = self.next_position;
         self.next_position += 1;
-        self.event_bytes += data.as_ref().map_or(0, String::len);
+        self.event_bytes += data.as_ref().map_or(0, Event::len);
         self.events.push_back((position, data));
         while self.events.len() > 1
             && (self.events.len() > limits.event_buffer.unwrap_or(EVENT_BUFFER)
                 || self.event_bytes > limits.event_buffer_bytes.unwrap_or(EVENT_BUFFER_BYTES))
         {
             if let Some((_, data)) = self.events.pop_front() {
-                self.event_bytes -= data.as_ref().map_or(0, String::len);
+                self.event_bytes -= data.as_ref().map_or(0, Event::len);
             }
         }
         position
@@ -804,6 +863,7 @@ impl State {
                 messages.push(FromHolder::CatchUp {
                     next: oldest,
                     reason: "fresh".into(),
+                    session_id: None,
                 });
                 0
             }
@@ -811,6 +871,7 @@ impl State {
                 messages.push(FromHolder::CatchUp {
                     next: oldest,
                     reason: "evicted".into(),
+                    session_id: None,
                 });
                 0
             }
@@ -1021,7 +1082,7 @@ impl Holder {
     /// while no instance is attached to.
     fn host_line(self: &Arc<Self>, line: String) {
         let question = self.rpc.as_ref().and_then(|rpc| rpc.asked(&line));
-        self.push_event(Some(line));
+        self.push_event(Some(line.into()));
         let detached = self.state().attached.is_none();
         if let (Some(id), Some(rpc)) = (question, self.rpc.clone()) {
             if detached {
@@ -1035,7 +1096,7 @@ impl Holder {
     /// A host event, or a break in the stream (`None`): keep it under the next position,
     /// dropping the oldest beyond [`EVENT_BUFFER`] records or [`EVENT_BUFFER_BYTES`] text
     /// bytes, always keeping the newest, and send it to a subscribed instance.
-    fn push_event(&self, data: Option<String>) {
+    fn push_event(&self, data: Option<Event>) {
         let mut state = self.state();
         let position = state.buffer_event(data.clone(), overrides::get());
         if let Some(attached) = state.attached.as_ref().filter(|a| a.subscribed) {
@@ -1696,14 +1757,30 @@ fn refused_id(code: &str, message: impl Into<String>, id: u64) -> FromHolder {
 }
 
 /// An event, or a break in the stream, as the instance receives it.
-fn event_message(position: u64, data: Option<String>) -> FromHolder {
+fn event_message(position: u64, data: Option<Event>) -> FromHolder {
     match data {
-        Some(data) => FromHolder::Event { position, data },
+        Some(Event::Data(data)) => FromHolder::Event { position, data },
+        Some(Event::SessionCatchUp(session_id)) => FromHolder::CatchUp {
+            next: position + 1,
+            reason: "gap".into(),
+            session_id: Some(session_id),
+        },
         None => FromHolder::CatchUp {
             next: position + 1,
             reason: "gap".into(),
+            session_id: None,
         },
     }
+}
+
+#[cfg(test)]
+pub(crate) fn forwarded_event_for_test(data: String) -> String {
+    let mut state = State {
+        next_position: 1,
+        ..State::default()
+    };
+    state.buffer_event(forwardable(Some(data)), &overrides::Override::default());
+    serde_json::to_string(&state.resume_events(Some(0))[0]).unwrap()
 }
 
 /// The refusal for an op the holder holds no record of any more: a `once` op that is done,
@@ -2332,7 +2409,7 @@ mod tests {
     fn an_event_too_large_for_the_control_line_is_sent_as_a_break() {
         use super::{forwardable, EVENT_BYTES};
         let at = "x".repeat(EVENT_BYTES);
-        assert_eq!(forwardable(Some(at.clone())), Some(at));
+        assert_eq!(forwardable(Some(at.clone())), Some(at.into()));
         assert_eq!(forwardable(Some("x".repeat(EVENT_BYTES + 1))), None);
         assert_eq!(forwardable(None), None);
     }
@@ -2366,7 +2443,7 @@ mod tests {
     #[test]
     fn the_longest_line_record_event_fits_a_control_line() {
         use super::super::{protocol::MAX_LINE, rpc::RECORD_KEEP};
-        let worst = super::event_message(u64::MAX, Some("\u{1}".repeat(RECORD_KEEP)));
+        let worst = super::event_message(u64::MAX, Some("\u{1}".repeat(RECORD_KEEP).into()));
         let line = serde_json::to_vec(&worst).unwrap().len() + 1;
         assert!(line <= 6 * RECORD_KEEP + 64, "{line}");
         assert!(line <= MAX_LINE, "{line} bytes against {MAX_LINE}");

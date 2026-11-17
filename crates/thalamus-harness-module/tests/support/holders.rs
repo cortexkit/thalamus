@@ -1917,7 +1917,9 @@ async fn stream_of(attachment: &mut Attachment, count: usize) -> Vec<String> {
                 let data: Value = serde_json::from_str(&data).unwrap();
                 seen.push(format!("{position}:{}", data["n"]));
             }
-            FromHolder::CatchUp { next, reason } => seen.push(format!("catch_up {reason} {next}")),
+            FromHolder::CatchUp { next, reason, .. } => {
+                seen.push(format!("catch_up {reason} {next}"))
+            }
             other => panic!("not an event: {other:?} after {seen:?}"),
         }
     }

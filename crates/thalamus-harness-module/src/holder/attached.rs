@@ -20,10 +20,9 @@ use std::sync::{Arc, Mutex};
 pub(crate) enum HeldEvent {
     /// One event's `data`.
     Event(String),
-    /// The subscriber must read the host's state in full: it is attaching afresh, the
-    /// events it needs are no longer in the holder's buffer, or the holder's own stream
-    /// had a break.
-    CatchUp,
+    /// Read the named session's state, or the host's state in full when no scope is
+    /// known (a fresh attachment, evicted events, or a break in the holder's stream).
+    CatchUp { session_id: Option<String> },
 }
 
 /// Why an attachment ended.
@@ -438,8 +437,8 @@ async fn read(
             Ok(Some(FromHolder::Event { data, .. })) => {
                 let _ = events.send(HeldEvent::Event(data));
             }
-            Ok(Some(FromHolder::CatchUp { .. })) => {
-                let _ = events.send(HeldEvent::CatchUp);
+            Ok(Some(FromHolder::CatchUp { session_id, .. })) => {
+                let _ = events.send(HeldEvent::CatchUp { session_id });
             }
             Ok(Some(FromHolder::PluginRequest {
                 id,

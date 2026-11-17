@@ -1562,6 +1562,15 @@ impl Opencode2Host {
         self.transcripts.lock().await.held.keys().cloned().collect()
     }
 
+    /// An identified event was lost and its log couldn't account for it. Wait for
+    /// this session's in-flight read before evicting, so that read cannot put stale
+    /// text back. Other sessions and the global connection epoch are unchanged.
+    pub(crate) async fn events_missed(&self, native: &str) {
+        let reading = self.transcripts.lock().await.reading(native);
+        let _reading = reading.lock().await;
+        self.transcripts.lock().await.take(native);
+    }
+
     /// The driver's event stream connected, at the start or again after it dropped. The
     /// server's changes while it was down may include ones no pass reads (a stored
     /// message rewritten), so a kept transcript stays only for the sessions in `followed`,

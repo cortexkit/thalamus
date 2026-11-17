@@ -1,4 +1,4 @@
-use super::{overrides, FromHolder, State};
+use super::{overrides, Event, FromHolder, State};
 
 fn limits(count: usize, bytes: usize) -> overrides::Override {
     serde_json::from_value(serde_json::json!({
@@ -26,16 +26,13 @@ fn event_buffer_evicts_by_bytes_below_the_count_limit() {
         assert_eq!(state.events.front().unwrap().0, [1, 1, 2, 3][index]);
         assert!(state.event_bytes <= 10);
         assert!(state.events.len() < 8);
-        assert_eq!(
-            state.events.back(),
-            Some(&(position, Some(text.to_owned())))
-        );
+        assert_eq!(state.events.back(), Some(&(position, Some(text.into()))));
         assert_eq!(
             state.event_bytes,
             state
                 .events
                 .iter()
-                .map(|(_, data)| data.as_ref().map_or(0, String::len))
+                .map(|(_, data)| data.as_ref().map_or(0, Event::len))
                 .sum::<usize>()
         );
     }
@@ -57,6 +54,7 @@ fn byte_and_count_evictions_send_the_same_catch_up() {
         FromHolder::CatchUp {
             next: 3,
             reason: "evicted".into(),
+            session_id: None,
         },
         FromHolder::Event {
             position: 3,
@@ -77,11 +75,11 @@ fn an_event_above_the_byte_budget_stays_alone_until_the_next_event() {
     let mut state = state();
     state.buffer_event(Some("old".into()), &limits);
     let oversized = "larger than the byte budget".to_owned();
-    state.buffer_event(Some(oversized.clone()), &limits);
+    state.buffer_event(Some(oversized.clone().into()), &limits);
     assert_eq!(state.event_bytes, oversized.len());
     assert_eq!(
         state.events.iter().cloned().collect::<Vec<_>>(),
-        [(2, Some(oversized))]
+        [(2, Some(oversized.into()))]
     );
 
     state.buffer_event(Some("new".into()), &limits);
@@ -114,4 +112,47 @@ fn stream_breaks_cost_no_text_bytes_but_still_obey_the_count_limit() {
     state.buffer_event(None, &limits);
     assert_eq!(state.event_bytes, 0);
     assert_eq!(state.events.into_iter().collect::<Vec<_>>(), [(5, None)]);
+}
+
+#[test]
+fn oversized_events_preserve_only_an_unambiguous_small_session_identity() {
+    use serde_json::{json, Value};
+    for (fields, expected) in [
+        (json!({"data": {"sessionID": "ses_a"}}), Some("ses_a")),
+        (json!({"properties": {"sessionID": "ses_a"}}), Some("ses_a")),
+        (json!({"sessionID": "ses_a"}), Some("ses_a")),
+        (
+            json!({"data": {"sessionID": "ses_a"}, "sessionID": "ses_a"}),
+            Some("ses_a"),
+        ),
+        (
+            json!({"data": {"sessionID": "ses_a"}, "sessionID": "ses_b"}),
+            None,
+        ),
+        (
+            json!({"data": {"sessionID": 42}, "sessionID": "ses_a"}),
+            None,
+        ),
+        (json!({"sessionID": ""}), None),
+        (json!({"sessionID": "ses_a\nforged log"}), None),
+        (json!({"sessionID": "s".repeat(1025)}), None),
+        (json!({}), None),
+    ] {
+        let mut event = fields;
+        event["body"] = Value::String("x".repeat(super::EVENT_BYTES));
+        let wire = super::forwarded_event_for_test(event.to_string());
+        assert!(
+            wire.len() < 2048,
+            "the discarded body reached the control line"
+        );
+        let message: FromHolder = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            message,
+            FromHolder::CatchUp {
+                next: 2,
+                reason: "gap".into(),
+                session_id: expected.map(str::to_owned),
+            }
+        );
+    }
 }

@@ -281,6 +281,7 @@ LOCAL_HOST_BINARY = {
     # reads go through the server's holder, counting the holder's connections, TIME_WAIT
     # sockets and failed reads, with all but a few ephemeral ports taken in some phases.
     "thalamus-harness-module runner::tests_opencode2_real::subscribe_replay_reach::real_opencode2_probe_subscribe_replay_and_the_holders_connections",
+    "thalamus-harness-module runner::tests_opencode2_real::oversized_event::real_opencode2_an_oversized_person_message_only_wakes_its_session",
     "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_session_file_is_rebuilt_exactly_from_its_stream",
     # Pi in PI_BIN with python3: the module's store a turn ahead of a Pi session file
     # rebuilt from its stream, as a restore can leave it. The extension's resync succeeds,

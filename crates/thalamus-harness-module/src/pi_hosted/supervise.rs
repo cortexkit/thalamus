@@ -944,7 +944,7 @@ fn held_rpc(
                 }
                 // Pi's records since the last one taken are gone from the holder's buffer,
                 // and a busy flag read from them may be stale: Pi's state is read again.
-                HeldEvent::CatchUp => read_state_again(&reread),
+                HeldEvent::CatchUp { .. } => read_state_again(&reread),
             }
         }
         // The attachment ended: Pi's stdout, as this instance sees it, ends with it.
