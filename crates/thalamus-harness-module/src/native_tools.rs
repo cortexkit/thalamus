@@ -408,6 +408,7 @@ pub struct ProviderNotice {
     pub wakes: bool,
 }
 mod call_yield;
+pub(crate) mod late_events;
 pub(crate) use call_yield::{
     deliver_late_notice, hand_back, HandedBack, NoticeDone, PERSON_MESSAGE, URGENT_NOTICE,
 };
@@ -832,6 +833,9 @@ const LATE_SLOW: Duration = Duration::from_secs(4);
 /// more (the module restarted, or the call gave up), so the feed is still read, stored
 /// and acknowledged now and then.
 const LATE_IDLE: Duration = Duration::from_secs(60);
+/// Events normally wake the reader. Keep a slow backstop because an event can precede
+/// its feed entry, or be lost while a provider is starting or reconnecting to the bus.
+const LATE_BACKSTOP: Duration = Duration::from_secs(180);
 /// How long a hosted session's route keeps serving a feed's reads after the session was
 /// last seen live ([`keep_late_source`]).
 const LATE_SOURCE_KEPT: Duration = Duration::from_secs(300);
@@ -982,6 +986,15 @@ struct LateFeed {
     kick: tokio::sync::Notify,
     /// How many reads have finished.
     finished: tokio::sync::watch::Sender<u64>,
+    /// Last read that drained the feed and committed every page it found.
+    committed: tokio::sync::watch::Sender<u64>,
+    stream: Arc<StreamHealth>,
+}
+
+#[derive(Default)]
+struct StreamHealth {
+    events: std::sync::atomic::AtomicU64,
+    reads: std::sync::atomic::AtomicU64,
 }
 
 struct FeedState {
@@ -1049,6 +1062,7 @@ struct LedgerFeeds {
     /// left, and a session still recorded would otherwise offer its ended scope to the
     /// next feed again.
     ended_scopes: Arc<std::sync::Mutex<HashSet<String>>>,
+    streams: HashMap<String, Arc<StreamHealth>>,
 }
 type Feeds = HashMap<usize, LedgerFeeds>;
 static FEEDS: std::sync::OnceLock<std::sync::Mutex<Feeds>> = std::sync::OnceLock::new();
@@ -1089,6 +1103,7 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
             ledger: Arc::downgrade(ledger),
             providers: Default::default(),
             ended_scopes: Default::default(),
+            streams: Default::default(),
         });
     feeds.providers.retain(|_, feed| feed.strong_count() > 0);
     if let Some(feed) = feeds.providers.get(provider).and_then(Weak::upgrade) {
@@ -1098,6 +1113,11 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
         ledger: ledger.clone(),
         provider: provider.to_owned(),
         ended_scopes: feeds.ended_scopes.clone(),
+        stream: feeds
+            .streams
+            .entry(provider.to_owned())
+            .or_default()
+            .clone(),
         state: std::sync::Mutex::new(FeedState {
             waiters: HashMap::new(),
             sources: Default::default(),
@@ -1110,6 +1130,7 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
         }),
         kick: tokio::sync::Notify::new(),
         finished: tokio::sync::watch::channel(0).0,
+        committed: tokio::sync::watch::channel(0).0,
     });
     feeds
         .providers
@@ -1169,6 +1190,53 @@ pub(crate) async fn read_late_once(
         (lent, state.started + 1)
     };
     let _ = tokio::time::timeout(limit, finished.wait_for(|read| *read >= target)).await;
+}
+
+/// Read after a bus wake, sharing the feed's serialized intake and durable cursor with
+/// the backstop. A failed or unavailable read leaves the event unacknowledged.
+async fn read_late_event(ledger: &SharedLedger, provider: &str) -> bool {
+    use std::sync::atomic::Ordering;
+    let feed = late_feed(ledger, provider);
+    if feed.stream.events.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(target: "native_tools", provider,
+            "a provider's late-results stream reader first ran");
+    }
+    let mut committed = feed.committed.subscribe();
+    let target = {
+        let mut state = feed.state();
+        if state.sources.is_empty() {
+            return false;
+        }
+        feed.start(&mut state);
+        feed.ask(&mut state);
+        state.started + 1
+    };
+    tokio::time::timeout(LATE_READ_LIMIT, committed.wait_for(|read| *read >= target))
+        .await
+        .is_ok_and(|result| result.is_ok())
+}
+
+pub(crate) fn late_stream_snapshot(ledger: &SharedLedger) -> Value {
+    use std::sync::atomic::Ordering;
+    let feeds = FEEDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let providers: std::collections::BTreeMap<_, _> = feeds
+        .get(&(Arc::as_ptr(ledger) as usize))
+        .into_iter()
+        .flat_map(|feeds| &feeds.streams)
+        .map(|(provider, health)| {
+            (
+                provider.clone(),
+                json!({
+                    "events": health.events.load(Ordering::Relaxed),
+                    "reads": health.reads.load(Ordering::Relaxed),
+                }),
+            )
+        })
+        .collect();
+    json!({"providers": providers})
 }
 
 /// A held call's place in a feed, and the route it lends the feed while it waits.
@@ -1315,10 +1383,17 @@ impl LateFeed {
         if state.waiters.len() == 1 {
             self.log_pace(&state);
         }
-        // A call's result may come soon after it is held: read now, and at the fast
-        // pace again.
-        state.pace = LATE_FAST;
-        self.ask(&mut state);
+        // Before the provider's first stream wake, polling also serves providers that
+        // have not connected to the bus. Afterwards events, not new waiters, wake reads.
+        if self
+            .stream
+            .events
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            state.pace = LATE_FAST;
+            self.ask(&mut state);
+        }
         waiter
     }
 
@@ -1352,6 +1427,9 @@ impl LateFeed {
                     sources.sort_by_key(|(key, _)| !key.starts_with("waiter:"));
                 }
                 state.started += 1;
+                self.stream
+                    .reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 state.asked = false;
                 sources
             };
@@ -1388,6 +1466,9 @@ impl LateFeed {
             if matches!(&read, Ok(page) if page.more) {
                 continue;
             }
+            if read.is_ok() {
+                self.committed.send_replace(self.state().started);
+            }
             let read_at = tokio::time::Instant::now();
             loop {
                 // Registered before `asked` is read, so an ask made after that read
@@ -1401,7 +1482,14 @@ impl LateFeed {
                         break;
                     }
                     read_at
-                        + if state.waiters.is_empty() {
+                        + if self
+                            .stream
+                            .events
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            > 0
+                        {
+                            LATE_BACKSTOP
+                        } else if state.waiters.is_empty() {
                             LATE_IDLE
                         } else {
                             pause

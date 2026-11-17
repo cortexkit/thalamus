@@ -463,6 +463,7 @@ pub(crate) fn open_runner(
     ));
     let events = crate::session_events::Publisher::open(store.clone(), health)?;
     events.start_with_bus(bus.clone());
+    health.late_results(ledger);
     let route_events =
         crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)?;
     route_events.start(Arc::new(crate::session_events::live::FactBus::new(

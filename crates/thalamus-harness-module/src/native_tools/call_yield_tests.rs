@@ -13,6 +13,9 @@ enum Answer {
     NotYieldable,
 }
 
+#[path = "late_bus_tests.rs"]
+mod late_bus_tests;
+
 /// A provider serving one tool, `work`, that can hand back (`call.yield/v1`, answers in
 /// `tool-result/v1`, `late_results` declared). A call of it waits until it is handed back
 /// or released; `tool.yield` is answered as `answer` says; the late-results feed serves

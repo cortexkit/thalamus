@@ -54,6 +54,7 @@ struct Readiness {
     sessions: std::collections::BTreeMap<String, Value>,
     session_events: Option<Weak<crate::session_events::Publisher>>,
     fact_events: Vec<Arc<crate::fact_events::Publisher>>,
+    late_results: Weak<<crate::management::SharedLedger as std::ops::Deref>::Target>,
 }
 
 pub struct Health {
@@ -93,6 +94,7 @@ impl Default for Health {
                 sessions: Default::default(),
                 session_events: None,
                 fact_events: Vec::new(),
+                late_results: Weak::new(),
             }),
             lease_store: RwLock::new(Weak::new()),
             runner: RwLock::new(Weak::new()),
@@ -127,6 +129,12 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner())
             .fact_events
             .push(publisher);
+    }
+    pub(crate) fn late_results(&self, ledger: &crate::management::SharedLedger) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .late_results = Arc::downgrade(ledger);
     }
     pub fn session_for(&self, caller: &str, facts: Value) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
@@ -432,6 +440,10 @@ impl Health {
         }
         if let Some(publisher) = r.session_events.as_ref().and_then(Weak::upgrade) {
             metrics["components"]["session_events"] = publisher.snapshot();
+        }
+        if let Some(ledger) = r.late_results.upgrade() {
+            metrics["components"]["late_results"] =
+                crate::native_tools::late_stream_snapshot(&ledger);
         }
         for publisher in &r.fact_events {
             metrics["components"][publisher.kind()] = publisher.snapshot();
