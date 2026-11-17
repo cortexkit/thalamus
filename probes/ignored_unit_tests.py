@@ -248,7 +248,7 @@ LOCAL_HOST_BINARY = {
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version",
-    "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_failed_location_is_not_delivered_and_retries_once",
+    "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_failed_location_is_not_delivered_as_host_unavailable",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_refuses_a_fork_question_without_an_active_loader",
     "thalamus-harness-module pi_hosted::tests::real::plugin_loader::real_hosted_pi_plugin_loader_launches_the_fixed_entry_and_runs_a_turn",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader_versions::real_opencode2_real_loader_switch_between_turns_preserves_requests",

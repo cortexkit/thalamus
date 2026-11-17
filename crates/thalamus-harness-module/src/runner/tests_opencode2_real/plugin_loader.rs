@@ -97,7 +97,7 @@ async fn real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_and_retries_once() {
+async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_as_host_unavailable() {
     let (rig, loader, _report) = rig("real-plugin-loader-refuse").await;
     let binding = rig.binding("ses_loader_refuse");
     let first = rig
@@ -149,7 +149,9 @@ async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_and_retri
         .await;
     assert_eq!(pending["state"], "pending", "{pending}");
     let reference = binding.session_ref().unwrap();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let id = json!(["prefrontal-core", "blocked"]).to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut aged = false;
     let answer = loop {
         rig.runner.observe(&reference).await;
         let answer = rig
@@ -162,6 +164,19 @@ async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_and_retri
         if answer["state"] != "pending" {
             break answer;
         }
+        // A folder whose loader failed is a host that isn't ready: the send waits as it
+        // would for an unavailable host. Age that wait past its five minutes rather than
+        // waiting them out; the server and loader stay real.
+        let waiting = rig
+            .runner
+            .store
+            .read(&reference, |tx| tx.send::<super::super::SendRecord>(&id))
+            .unwrap()
+            .is_some_and(|send| send.host_wait.is_some());
+        if waiting && !aged {
+            rig.runner.age_host_wait_for_test(&reference, &id, 300_001);
+            aged = true;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "handover did not settle: {answer}"
@@ -169,15 +184,7 @@ async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_and_retri
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     };
     assert_eq!(answer["state"], "not_delivered", "{answer}");
-    assert_eq!(answer["reason"], "handover_failed", "{answer}");
-    let id = json!(["prefrontal-core", "blocked"]).to_string();
-    let ended: super::super::SendRecord = rig
-        .runner
-        .store
-        .read(&reference, |tx| tx.send(&id))
-        .unwrap()
-        .unwrap();
-    assert!(ended.redelivered && ended.delivery_id.contains(":again:start"));
+    assert_eq!(answer["reason"], "host_unavailable", "{answer}");
     assert_eq!(server_message_ids(&rig, &native), before);
     rig.running.shutdown().await;
 }
