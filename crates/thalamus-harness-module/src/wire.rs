@@ -466,7 +466,7 @@ pub(crate) fn open_runner(
     let route_events =
         crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)?;
     route_events.start(Arc::new(crate::session_events::live::FactBus::new(
-        connection_file_path.to_path_buf(),
+        bus.clone(),
     )));
     crate::fact_events::start_send_publishers(store.clone(), bus.clone(), health);
     // The shared OpenCode 2 server, when the module's configuration names one. It

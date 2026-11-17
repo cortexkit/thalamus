@@ -323,10 +323,11 @@ timings.
 
 ## Module publication and retrieval
 
-The publishers take `cortexkit-bus-client =0.1.4`, `cortexkit-bus-naming =0.4.7` and
-`cortexkit-bus-nats =0.5.1` from crates.io. Routing facts use the bus client's acknowledged
-`publish_event` path; lifecycle notices and live hints retain their header-only and plain
-NATS paths. Subjects come from `AccountNames::event_subject`, using the publishing module's
+The module takes `cortexkit-bus-client =0.1.4`, `cortexkit-bus-naming =0.4.7` and
+`cortexkit-bus-nats =0.5.1` from crates.io. Routing facts retain the acknowledged raw NATS
+publisher: `publish_event` omits `Ck-Content-Digest`, while `publish_claim_check` empties the
+body. Lifecycle notices and live hints retain their header-only and plain NATS paths.
+Subjects come from `AccountNames::event_subject`, using the publishing module's
 id, `thalamus-harness`. Its manifest declares all four v1 session events, with the
 `session_ref` and `agent` headers.
 The account is taken only from `ckbus.credential`, never from config, an environment variable

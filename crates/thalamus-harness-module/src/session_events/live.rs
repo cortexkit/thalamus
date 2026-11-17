@@ -9,62 +9,27 @@ use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::Mutex;
 
-/// Durable routing facts need only the event body, id and its digest. The bus
-/// client supplies those headers and waits for JetStream's acknowledgement; the
-/// caller still owns the stored outbox and retries with the same id after a loss.
+/// Routing facts keep their body, stable id and digest together. bus-client's
+/// `publish_event` omits Ck-Content-Digest, while `publish_claim_check` empties the
+/// body, so this path still uses the acknowledged raw NATS publisher.
 pub(crate) struct FactBus {
-    connection_file: PathBuf,
-    client: Mutex<Option<cortexkit_bus_client::BusClient>>,
+    bus: Arc<LiveBus>,
 }
 impl FactBus {
-    pub(crate) fn new(connection_file: PathBuf) -> Self {
-        Self {
-            connection_file,
-            client: Mutex::new(None),
-        }
+    pub(crate) fn new(bus: Arc<LiveBus>) -> Self {
+        Self { bus }
     }
 }
 #[async_trait]
 impl Bus for FactBus {
     async fn maintain(&self) -> Result<(), &'static str> {
-        let mut client = self.client.lock().await;
-        if client.is_none() {
-            let consumer = SubcConsumer::connect(&self.connection_file, Default::default())
-                .await
-                .map_err(|_| "credential_connect")?;
-            let options = cortexkit_bus_client::BusClientOptions::new(crate::MODULE_ID)
-                .map_err(|_| "bus_options")?;
-            *client = Some(
-                cortexkit_bus_client::BusClient::connect(Arc::new(consumer), options)
-                    .await
-                    .map_err(|_| "bus_connect")?,
-            );
-        }
-        Ok(())
+        self.bus.maintain().await
     }
     async fn publish(&self, notice: &Notice) -> Result<(), &'static str> {
         if !notice.is_fact() {
             return Err("not_a_routing_fact");
         }
-        self.maintain().await?;
-        let mut client = self.client.lock().await;
-        let result = client
-            .as_ref()
-            .ok_or("bus_connect")?
-            .publish_event(
-                &notice.event_name,
-                1,
-                None,
-                &notice.event_key,
-                notice.body.clone(),
-            )
-            .await
-            .map(|_| ())
-            .map_err(|_| "bus_publish");
-        if result.is_err() {
-            *client = None;
-        }
-        result
+        self.bus.publish(notice).await
     }
 }
 
@@ -406,6 +371,7 @@ fn wire(notice: &Notice) -> (async_nats::HeaderMap, bytes::Bytes) {
 
 #[cfg(test)]
 mod tests {
+    mod raw_fact;
     #[test]
     fn send_state_wire_is_the_raw_json_notice_with_a_dedup_id() {
         for sender in ["occipital", "aft", "readerless-module"] {
