@@ -713,8 +713,8 @@ impl Endpoint {
                 return Ok(json!({}));
             }
             // The extension couldn't render the session's compaction view: answered at
-            // once with whether to plan the step again. The session is the one the
-            // request's token admits.
+            // once with whether to plan the step again. The report applies to the session
+            // the request's session token authorizes.
             shim_v4::PI_STEP_RENDER_FAILED => {
                 return self.runner.render_failed_answer(reference, &value).await;
             }
