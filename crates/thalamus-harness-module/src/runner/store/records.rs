@@ -299,6 +299,7 @@ impl Tx<'_> {
     }
 
     fn store_payload(&self, id: &str, mut value: Value) -> rusqlite::Result<()> {
+        self.notice_runs.borrow_mut().insert(id.to_owned());
         let object = value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;
         object.remove("calls");
         object.remove("steers");

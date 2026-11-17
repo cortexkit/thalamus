@@ -169,6 +169,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
     use thalamus_harness::ledger::llm_runner;
     vec![
         (crate::fact_events::NAMESPACE, crate::fact_events::VERSION),
+        (
+            crate::runner::send_events::NAMESPACE,
+            crate::runner::send_events::VERSION,
+        ),
         (HARNESS_LEDGER_NAMESPACE, MIGRATION_VERSION),
         (
             crate::bridge::shim::NAMESPACE,
@@ -520,6 +524,7 @@ mod tests {
                     ("runner_retention", 1_u32),
                     ("runner_routing_outbox", 1_u32),
                     ("runner_scenario_copies", 1_u32),
+                    ("runner_send_events", 1_u32),
                     ("runner_session_parts", 1_u32),
                     ("runner_session_usage", 1_u32),
                     ("runner_signed_floor", 1_u32),

@@ -1,4 +1,4 @@
-//! Independently drained, bounded fact streams with durable direct-path fallback.
+//! Independently drained, bounded fact streams backed by committed source records.
 use crate::session_events::{Bus, Notice};
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -62,7 +62,8 @@ pub(crate) fn queue(tx: &Transaction<'_>, notice: &Notice) -> rusqlite::Result<(
     )?;
     if pending > PENDING_CAP {
         // Routing retains its direct outbox row until this stream copy is acknowledged;
-        // a missing copy falls back to RPC.
+        // a missing copy falls back to RPC. Send-state readers can still reread current
+        // status when an older notice has been dropped.
         tx.execute("DELETE FROM harness_fact_outbox WHERE seq IN
             (SELECT seq FROM harness_fact_outbox WHERE event_name=?1 AND published=0 ORDER BY seq LIMIT ?2)",
             params![notice.event_name,pending-PENDING_CAP])?;

@@ -65,6 +65,7 @@ mod run_params;
 mod run_request_facts;
 mod scenario_copy;
 mod send;
+pub(crate) mod send_events;
 mod session_change;
 mod session_lock;
 pub mod signed_floor;
@@ -2178,6 +2179,7 @@ impl Runner {
         let receipts = {
             let mut held = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
             held.on_receipt_change(wake_on_outcome(wake.clone()));
+            held.before_receipt_commit(Arc::new(send_events::receipt_changed));
             held.receipts()
         };
         let commands_started = clock();

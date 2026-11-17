@@ -456,6 +456,11 @@ pub(crate) fn open_runner(
     let route_events =
         crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)?;
     route_events.start(bus.clone());
+    for (_, kind) in crate::runner::send_events::READERS {
+        let publisher = crate::fact_events::Publisher::open(store.clone(), kind)?;
+        publisher.start(bus.clone());
+        health.fact_events(publisher);
+    }
     // The shared OpenCode 2 server, when the module's configuration names one. It
     // starts when its first session needs it.
     let opencode2 = crate::opencode2::configured(root)?.map(|config| {

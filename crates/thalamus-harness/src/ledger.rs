@@ -280,6 +280,11 @@ impl ReceiptChange {
 /// Called after each committed receipt change; see [`Ledger::on_receipt_change`].
 pub type ReceiptListener = Arc<dyn Fn(&ReceiptChange) + Send + Sync>;
 
+/// A receipt observer that may append durable work in the receipt's transaction.
+/// Returning an error rolls back the receipt and the observer's writes together.
+pub type ReceiptCommitHook =
+    Arc<dyn Fn(&Transaction<'_>, &Receipt) -> rusqlite::Result<()> + Send + Sync>;
+
 /// A receipt transition awaiting its caller-owned transaction's commit. Dropping
 /// it publishes nothing, so a rolled-back transaction cannot wake a reader.
 #[must_use = "publish after commit, or drop on rollback"]
@@ -423,6 +428,7 @@ pub struct Ledger {
     pub(crate) store: Arc<SqliteStore>,
     default_hold_limit: HoldLimit,
     listener: Option<ReceiptListener>,
+    receipt_commit_hook: Option<ReceiptCommitHook>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
     /// A condition on a `harness_late_result` row under which it is kept past
     /// [`LATE_RESULT_KEPT_MS`] ([`Ledger::keep_late_results_while`]).
@@ -443,6 +449,7 @@ impl Ledger {
             store: self.store.clone(),
             default_hold_limit: self.default_hold_limit,
             listener: None,
+            receipt_commit_hook: None,
             high_water: self.high_water.clone(),
             late_kept_while: self.late_kept_while,
         }
@@ -469,6 +476,7 @@ impl Ledger {
             store,
             default_hold_limit,
             listener: None,
+            receipt_commit_hook: None,
             high_water: None,
             late_kept_while: None,
         })
@@ -566,6 +574,31 @@ impl Ledger {
     /// with [`Ledger::record`] when it starts.
     pub fn on_receipt_change(&mut self, listener: ReceiptListener) {
         self.listener = Some(listener);
+    }
+
+    /// Replace the optional transactional receipt observer. It runs on the writing
+    /// thread after a state transition, before commit, including caller-owned writes.
+    /// It must use only the supplied transaction: no bus I/O or ledger re-entry.
+    /// Without an observer, ledger behavior and storage are unchanged.
+    pub fn before_receipt_commit(&mut self, hook: ReceiptCommitHook) {
+        self.receipt_commit_hook = Some(hook);
+    }
+
+    fn transition_in(
+        &self,
+        tx: &Transaction<'_>,
+        id: &DeliveryId,
+        to: ReceiptState,
+        now: Timestamp,
+    ) -> Result<ReceiptChange> {
+        self.observe_in(tx, transition_in(tx, id, to, now)?)
+    }
+
+    fn observe_in(&self, tx: &Transaction<'_>, change: ReceiptChange) -> Result<ReceiptChange> {
+        if let Some(hook) = &self.receipt_commit_hook {
+            hook(tx, &change.receipt)?;
+        }
+        Ok(change)
     }
 
     fn report(&self, changes: &[ReceiptChange]) {
@@ -874,7 +907,7 @@ impl Ledger {
         to: ReceiptState,
         now: Timestamp,
     ) -> Result<Receipt> {
-        let change = self.fenced(|tx| transition_in(tx, id, to, now))?;
+        let change = self.fenced(|tx| self.transition_in(tx, id, to, now))?;
         self.report(std::slice::from_ref(&change));
         Ok(change.receipt)
     }
@@ -891,8 +924,12 @@ impl Ledger {
         let to = ReceiptState::NotSent {
             reason: NotSentReason::AdapterRefused { refusal },
         };
-        let change =
-            self.fenced(|tx| transition_with_proof_in(tx, id, to, now, Some(proof), None))?;
+        let change = self.fenced(|tx| {
+            self.observe_in(
+                tx,
+                transition_with_proof_in(tx, id, to, now, Some(proof), None)?,
+            )
+        })?;
         self.report(std::slice::from_ref(&change));
         Ok(change.receipt)
     }
@@ -911,13 +948,16 @@ impl Ledger {
             reason: NotSentReason::AdapterRefused { refusal },
         };
         let change = self.fenced(|tx| {
-            transition_with_proof_in(
+            self.observe_in(
                 tx,
-                id,
-                to,
-                now,
-                None,
-                Some((code.to_owned(), detail.map(str::to_owned))),
+                transition_with_proof_in(
+                    tx,
+                    id,
+                    to,
+                    now,
+                    None,
+                    Some((code.to_owned(), detail.map(str::to_owned))),
+                )?,
             )
         })?;
         self.report(std::slice::from_ref(&change));
@@ -965,7 +1005,7 @@ impl Ledger {
         now: Timestamp,
     ) -> Result<ReceiptNotification> {
         Ok(ReceiptNotification {
-            change: transition_in(tx, id, to, now)?,
+            change: self.transition_in(tx, id, to, now)?,
             listener: self.listener.clone(),
         })
     }
@@ -1016,7 +1056,7 @@ impl Ledger {
                 "UPDATE harness_delivery SET receipt = ?2 WHERE id = ?1",
                 params![id.0, serde_json::to_string(&receipt)?],
             )?;
-            transition_in(
+            self.transition_in(
                 tx,
                 id,
                 ReceiptState::Landed {
@@ -1047,7 +1087,7 @@ impl Ledger {
                 if crate::agent_data::writable(tx, &receipt.request.session).is_ok()
                     && now.0 > receipt.hold_deadline.0
                 {
-                    expired.push(transition_in(
+                    expired.push(self.transition_in(
                         tx,
                         &receipt.request.delivery_id,
                         ReceiptState::NotSent {
@@ -1080,7 +1120,7 @@ impl Ledger {
             let in_flight = receipts_in(tx, "handed_to_host")?;
             let mut swept = Vec::new();
             for receipt in in_flight.into_iter().filter(|receipt| !kept(receipt)) {
-                swept.push(transition_in(
+                swept.push(self.transition_in(
                     tx,
                     &receipt.request.delivery_id,
                     ReceiptState::OutcomeUnknown,

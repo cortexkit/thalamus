@@ -57,6 +57,61 @@ fn record_changes(ledger: &mut Ledger) -> Arc<std::sync::Mutex<Vec<ReceiptChange
 }
 
 #[test]
+fn receipt_commit_hook_writes_atomically_and_an_error_rolls_back() {
+    let store = scratch_store();
+    let mut ledger = Ledger::open(store.store.clone(), HoldLimit(100)).unwrap();
+    ledger.accept(request("observed"), Timestamp(1)).unwrap();
+    store
+        .store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch("CREATE TABLE receipt_work(id TEXT NOT NULL, state TEXT NOT NULL)")
+        })
+        .unwrap();
+    ledger.before_receipt_commit(Arc::new(|tx, receipt| {
+        tx.execute(
+            "INSERT INTO receipt_work VALUES (?1,?2)",
+            params![receipt.request.delivery_id.0, receipt.state.name()],
+        )?;
+        if receipt.state == ReceiptState::OutcomeUnknown {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        Ok(())
+    }));
+    ledger
+        .transition(
+            &DeliveryId("observed".into()),
+            ReceiptState::HandedToHost,
+            Timestamp(2),
+        )
+        .unwrap();
+    assert!(ledger
+        .transition(
+            &DeliveryId("observed".into()),
+            ReceiptState::OutcomeUnknown,
+            Timestamp(3)
+        )
+        .is_err());
+    assert_eq!(
+        ledger
+            .record(&DeliveryId("observed".into()))
+            .unwrap()
+            .unwrap()
+            .state,
+        ReceiptState::HandedToHost
+    );
+    assert_eq!(
+        store
+            .store
+            .with_read(
+                |c| c.query_row("SELECT count(*) FROM receipt_work", [], |r| r
+                    .get::<_, u64>(0))
+            )
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn not_forwarded_refusal_is_atomic_and_cannot_replace_a_later_outcome() {
     let store = scratch_store();
     let mut ledger = Ledger::open(store.store.clone(), HoldLimit(100)).unwrap();

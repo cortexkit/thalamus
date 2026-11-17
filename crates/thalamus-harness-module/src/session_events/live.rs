@@ -327,7 +327,7 @@ impl Connection for NatsConnection {
     }
 }
 
-/// Content-free step hints and durable routing facts carry their JSON bodies.
+/// Step hints, routing facts and send-state notices carry their JSON bodies.
 /// A lifecycle event goes on the bus as a notice: headers and an empty payload. Its body
 /// stays behind `events_get`'s access check, since every subscriber in the account can
 /// read the bus, and consumers refuse a lifecycle notice that carries one. Its headers name the
@@ -351,6 +351,22 @@ fn wire(notice: &Notice) -> (async_nats::HeaderMap, bytes::Bytes) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn send_state_wire_is_the_raw_json_notice_with_a_dedup_id() {
+        for (sender, kind) in crate::runner::send_events::READERS {
+            let body = r#"{"v":1,"session_ref":"s","send_id":"id","seq":1,"state":"pending"}"#;
+            let notice = super::Notice::fact(kind, "s:id:1".into(), body.into());
+            let (headers, payload) = super::wire(&notice);
+            assert_eq!(payload.as_ref(), body.as_bytes());
+            assert_eq!(headers.get("Nats-Msg-Id").unwrap().as_str(), "s:id:1");
+            assert_eq!(headers.len(), 2);
+            assert_eq!(
+                notice.subject("account").unwrap(),
+                format!("ck.account.event.thalamus-harness.send_state.v1.{sender}")
+            );
+        }
+    }
+
     #[test]
     fn durable_fact_wire_carries_exact_body_and_only_id_digest_headers() {
         use sha2::{Digest, Sha256};

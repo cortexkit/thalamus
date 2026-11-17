@@ -49,7 +49,9 @@ pub struct Notice {
 }
 impl Notice {
     pub(crate) fn fact(event_name: &str, event_key: String, body: String) -> Self {
-        debug_assert_eq!(event_name, ROUTE_FACT);
+        debug_assert!(
+            event_name == ROUTE_FACT || crate::runner::send_events::sender(event_name).is_some()
+        );
         Self {
             event_key,
             event_name: event_name.into(),
@@ -63,6 +65,7 @@ impl Notice {
 
     pub(crate) fn is_fact(&self) -> bool {
         self.event_name == ROUTE_FACT
+            || crate::runner::send_events::sender(&self.event_name).is_some()
     }
 
     pub(crate) fn step_position(&self) -> Option<cortexkit_role_llm_runner::step_events::StepRef> {
@@ -144,6 +147,10 @@ impl Notice {
     }
     /// The subject `module` publishes this notice on: the module hosting the session.
     pub fn subject_for(&self, account: &str, module: &str) -> Result<String, Error> {
+        if let Some(sender) = crate::runner::send_events::sender(&self.event_name) {
+            let subject = AccountNames::derive(account)?.event_subject(module, "send_state", 1)?;
+            return Ok(format!("{subject}.{sender}"));
+        }
         if self.event_name == STEP_FINISHED {
             AccountNames::derive(account)?;
             return Ok(format!("ck.{account}.live.{module}.step.finished.v1"));

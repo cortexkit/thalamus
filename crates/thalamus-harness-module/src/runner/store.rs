@@ -424,9 +424,11 @@ pub(crate) struct Store {
 }
 
 pub(crate) struct Tx<'a> {
-    tx: &'a Transaction<'a>,
-    session_ref: &'a str,
+    pub(super) tx: &'a Transaction<'a>,
+    pub(super) session_ref: &'a str,
     events: Vec<Value>,
+    notice_sends: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    notice_runs: std::cell::RefCell<std::collections::BTreeSet<String>>,
     step_hints: Option<super::step_events::HintQueue>,
     /// Runs this transaction wrote in a terminal state, with how each ended: routing
     /// hears of them once the transaction commits.
@@ -512,6 +514,8 @@ impl<'a> Tx<'a> {
             tx,
             session_ref,
             events: Vec::new(),
+            notice_sends: Default::default(),
+            notice_runs: Default::default(),
             step_hints: None,
             finished_runs: Default::default(),
             new_endings: Default::default(),
@@ -888,6 +892,7 @@ impl Tx<'_> {
             params![self.session_ref, send_id, seq, encode(record)?],
         )?;
         records::written(records::Kind::Send);
+        self.notice_sends.borrow_mut().insert(send_id.to_owned());
         Ok(())
     }
     /// What the delivery ledger, which keeps its receipts in this same store, holds for
@@ -1226,6 +1231,15 @@ impl Tx<'_> {
     /// Append the queued events. True when there were any, so the caller signals the
     /// session's subscribers once the transaction has committed.
     fn flush(mut self) -> rusqlite::Result<bool> {
+        let mut sends = self.notice_sends.take();
+        for run in self.notice_runs.take() {
+            sends.extend(self.tx.prepare("SELECT send_id FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.run_id')=?2")?
+                .query_map(params![self.session_ref,run], |r| r.get::<_,String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        for id in sends {
+            super::send_events::record(&self, &id)?;
+        }
         for event in std::mem::take(&mut self.events) {
             if event["event"] == "message" {
                 super::subscribe::record_legacy_message(&mut self, event)?;
@@ -1265,6 +1279,7 @@ impl Store {
         let _timing = WriterTiming::at_open();
         thalamus_harness::ledger::llm_runner::enable(&store)?;
         thalamus_harness::ledger::llm_runner::enable_window(&store)?;
+        super::send_events::enable(&store)?;
         if store
             .migrate(EVENT_LINEAGE_NAMESPACE, EVENT_LINEAGE_MIGRATIONS)?
             .store_ahead()
@@ -1308,6 +1323,8 @@ impl Store {
                     tx,
                     session_ref: &session_ref,
                     events: Vec::new(),
+                    notice_sends: Default::default(),
+                    notice_runs: Default::default(),
                     step_hints: None,
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
@@ -1522,6 +1539,8 @@ impl Store {
                     tx,
                     session_ref,
                     events: Vec::new(),
+                    notice_sends: Default::default(),
+                    notice_runs: Default::default(),
                     step_hints: publisher.as_ref().map(|_| super::step_events::HintQueue {
                         pending: Default::default(),
                         message_id: self.step_message_id.load(Ordering::Relaxed),
@@ -1670,6 +1689,8 @@ impl Store {
                     tx,
                     session_ref,
                     events: Vec::new(),
+                    notice_sends: Default::default(),
+                    notice_runs: Default::default(),
                     step_hints: None,
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
@@ -1980,6 +2001,8 @@ impl Store {
             tx,
             session_ref,
             events: Vec::new(),
+            notice_sends: Default::default(),
+            notice_runs: Default::default(),
             step_hints: None,
             finished_runs: Default::default(),
             new_endings: Default::default(),
