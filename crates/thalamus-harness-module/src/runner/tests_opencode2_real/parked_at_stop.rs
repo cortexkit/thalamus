@@ -102,6 +102,13 @@ fn ending_recorded(rig: &Rig) -> bool {
     .exists()
 }
 
+/// Stop the module as a stop that ends the hosts does: the server stops, and then the
+/// stop's sweep gives every delivery still in flight an unknown outcome.
+async fn stop_ending_hosts(rig: &Rig) {
+    rig.running.shutdown().await;
+    crate::wire::sweep_in_flight(&rig.ledger, &Default::default()).unwrap();
+}
+
 /// A session whose first turn ran, then a prompt the server takes into the inbox without
 /// running it: the session is put on an agent the server doesn't have, so OpenCode leaves
 /// the prompt there, and the runner's pass that would withdraw it is held. Answers the
@@ -196,11 +203,12 @@ async fn real_opencode2_a_prompt_parked_at_a_server_stop_runs_once_in_order() {
     let binding = rig.binding("ses_parked_prompt");
     let (native, parked, pause) = park_prompt(&rig, &binding, "Parked prompt.").await;
     let from = rig.captures().len();
+    stop_ending_hosts(&rig).await;
     rig.restart().await;
-    // The stopped instance's hand-over goes on, with no server to reach.
-    pause.go.notify_one();
     ran_once_in_order(&rig, &binding, &native, &parked, from).await;
     rig.running.shutdown().await;
+    // The stopped instance's hand-over task, which a real stop ends with its process.
+    pause.go.notify_one();
 }
 
 /// The next instance launches the new server and dies before ending the old server's runs.
@@ -214,8 +222,7 @@ async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to
     let binding = rig.binding("ses_parked_crash");
     let (native, parked, pause) = park_prompt(&rig, &binding, "Parked prompt.").await;
     let from = rig.captures().len();
-    rig.running.shutdown().await;
-    pause.go.notify_one();
+    stop_ending_hosts(&rig).await;
 
     // The next instance reaches a new server, and stops before the old runs end.
     let holders = crate::holder::holders_dir(&rig.root);
@@ -244,16 +251,19 @@ async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to
         ending_recorded(&rig),
         "the old server's ending isn't recorded"
     );
-    let send = rig
-        .call(
-            &binding,
-            "session.send_status",
-            json!({"send_id": "parked"}),
-        )
-        .await;
+    // Read from the store: the stopped instance's hand-over task still holds its lock.
+    let send: super::super::SendRecord = rig
+        .runner
+        .store
+        .read(&binding.session_ref().unwrap(), |tx| {
+            tx.send(&json!(["prefrontal-core", "parked"]).to_string())
+        })
+        .unwrap()
+        .unwrap();
     assert!(
-        send.get("delivered").is_none(),
-        "settled before its ending: {send}"
+        send.delivered.is_none(),
+        "settled before its ending: {:?}",
+        send.delivered
     );
     dying.host().release().await;
     dying_watcher.abort();
@@ -286,6 +296,7 @@ async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to
     );
     ran_once_in_order(&rig, &binding, &native, &parked, from).await;
     rig.running.shutdown().await;
+    pause.go.notify_one();
 }
 
 /// A steer parked for a turn the server's stop ended starts a run of its own and runs once.
@@ -330,6 +341,7 @@ async fn real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run() {
         .await;
     assert_eq!(steer["run_id"], stalled["run_id"], "{steer}");
     wait_for_inbox(&rig, &native, "Parked steer.").await;
+    stop_ending_hosts(&rig).await;
     rig.restart().await;
     assert_eq!(inbox(&rig, &native), Vec::<String>::new(), "still parked");
     let after = rig

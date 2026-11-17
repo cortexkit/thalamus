@@ -132,9 +132,12 @@ impl Runner {
     /// where it outlives the host's process (OpenCode 2's session inbox lives in the
     /// server's data folder), and the next host would run it later, out of turn, as a run
     /// no send owns. So before anything settles, each delivery still handed to the ended
-    /// host is put to `next`: one it never stored, and withdrew from where it waited, never
-    /// reached the model. Its receipt goes `not_sent` with a `not_forwarded` proof, in the
-    /// write that gives its send its next hand-over:
+    /// host, or given an unknown outcome by the sweep of a stop that ended it, is put to
+    /// `next`: one it never stored, and withdrew from where it waited, never reached the
+    /// model. Its receipt goes `not_sent` (with a `not_forwarded` proof from
+    /// `handed_to_host`; `host_exited_before_landing` from `outcome_unknown`, as
+    /// [`store::Tx::never_forwarded`] says), in the write that gives its send its next
+    /// hand-over:
     ///
     /// - a send starting its own run, still pending, is handed over again once under a
     ///   new delivery id, as any provably unforwarded prompt is, and reads
@@ -250,9 +253,10 @@ impl Runner {
         Ok(ended)
     }
 
-    /// The deliveries of `session_ref`'s sends still handed to the ended host that `next`
-    /// proves never reached the model ([`NextHost::withdraw_unstored`]). A delivery it can't
-    /// tell about is left out, and settles as unknown.
+    /// The deliveries of `session_ref`'s sends still handed to the ended host, or given an
+    /// unknown outcome since it ended, that `next` proves never reached the model
+    /// ([`NextHost::withdraw_unstored`]). A delivery it can't tell about is left out, and
+    /// settles as unknown.
     async fn withdraw_unstored(
         &self,
         session_ref: &str,
@@ -272,10 +276,14 @@ impl Runner {
             else {
                 continue;
             };
-            let Some(ids) = receipt
-                .host_metadata
-                .filter(|_| receipt.state == ReceiptState::HandedToHost)
-            else {
+            let Some(ids) = receipt.host_metadata.filter(|_| {
+                // Still handed, or already given an unknown outcome by the stop's sweep of
+                // what was in flight, which ran before this host's runs could end.
+                matches!(
+                    receipt.state,
+                    ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
+                )
+            }) else {
                 continue;
             };
             match next.withdraw_unstored(&native, &ids.message_id.0).await {

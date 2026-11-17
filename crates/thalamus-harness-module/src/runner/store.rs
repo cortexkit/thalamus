@@ -963,9 +963,13 @@ impl Tx<'_> {
     /// Record in this transaction that delivery `id`, handed to a host that has since
     /// ended, provably never reached the model: the host that followed holds no message of
     /// it, and the prompt the ended host left waiting to run was withdrawn
-    /// ([`crate::runner::held_ends`]). Its receipt goes `handed_to_host` → `not_sent`, with
-    /// a `not_forwarded` proof, so the send may be handed over again. Answers the notice
-    /// to publish once the write commits, or `None` when the receipt is no longer handed.
+    /// ([`crate::runner::held_ends`]). A receipt still `handed_to_host` goes `not_sent`
+    /// with a `not_forwarded` proof. One a stop's sweep already made `outcome_unknown` goes
+    /// `not_sent` `host_exited_before_landing`, the one way the receipt contract lets an
+    /// unknown outcome settle as not sent (the host is gone and its history lacks the
+    /// delivery), as a restart's recovery settles one. Either lets the send be handed over
+    /// again. Answers the notice to publish once the write commits, or `None` when the
+    /// receipt is in neither state any more.
     pub(crate) fn never_forwarded(
         &self,
         ledger: &thalamus_harness::Ledger,
@@ -973,27 +977,36 @@ impl Tx<'_> {
         now: u64,
     ) -> rusqlite::Result<Option<thalamus_harness::ledger::ReceiptNotification>> {
         use thalamus_harness::ledger::{
-            not_forwarded_causes, NotForwarded, ReceiptState, Timestamp,
+            not_forwarded_causes, NotForwarded, NotSentReason, ReceiptState, Timestamp,
         };
-        let handed = self
-            .delivery_receipt(id)?
-            .is_some_and(|receipt| receipt.state == ReceiptState::HandedToHost);
-        if !handed {
-            return Ok(None);
+        let delivery = thalamus_harness::contract::DeliveryId(id.to_owned());
+        match self.delivery_receipt(id)?.map(|receipt| receipt.state) {
+            Some(ReceiptState::HandedToHost) => ledger
+                .refuse_not_forwarded_in_transaction(
+                    self.tx,
+                    &delivery,
+                    thalamus_harness::contract::DeliverError::TransportUnavailable,
+                    NotForwarded {
+                        cause: not_forwarded_causes::NOT_FORWARDED.into(),
+                        blocked_by: None,
+                    },
+                    Timestamp(now),
+                )
+                .map(Some)
+                .map_err(ledger_error),
+            Some(ReceiptState::OutcomeUnknown) => ledger
+                .transition_in_transaction(
+                    self.tx,
+                    &delivery,
+                    ReceiptState::NotSent {
+                        reason: NotSentReason::HostExitedBeforeLanding,
+                    },
+                    Timestamp(now),
+                )
+                .map(Some)
+                .map_err(ledger_error),
+            _ => Ok(None),
         }
-        ledger
-            .refuse_not_forwarded_in_transaction(
-                self.tx,
-                &thalamus_harness::contract::DeliveryId(id.to_owned()),
-                thalamus_harness::contract::DeliverError::TransportUnavailable,
-                NotForwarded {
-                    cause: not_forwarded_causes::NOT_FORWARDED.into(),
-                    blocked_by: None,
-                },
-                Timestamp(now),
-            )
-            .map(Some)
-            .map_err(ledger_error)
     }
 
     /// Fence even a delivery whose adapter is still starting its host, before its

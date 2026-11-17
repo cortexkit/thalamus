@@ -221,6 +221,38 @@ async fn held_ends_a_parked_prompt_is_withdrawn_and_runs_once_before_a_later_sen
     assert_eq!(held_by_host(&f, "parked prompt"), (1, 0));
 }
 
+/// A prompt parked at a stop that ended the server, whose sweep already gave its delivery
+/// an unknown outcome, is withdrawn all the same: its receipt goes `not_sent`
+/// `host_exited_before_landing`, the one way an unknown outcome settles as not sent, and its
+/// send is handed over again with its run still pending.
+#[tokio::test]
+async fn held_ends_a_parked_prompt_the_stops_sweep_made_unknown_is_withdrawn() {
+    let f = held_fixture();
+    let parked = park_prompt(&f, "swept prompt", "swept").await;
+    crate::wire::sweep_in_flight(&f.ledger, &Default::default()).unwrap();
+    assert_eq!(
+        receipt_of(&f, &parked.delivery_id).state,
+        ReceiptState::OutcomeUnknown
+    );
+    let ended = end_through(&f, false).await;
+    assert!(ended.is_empty(), "the parked prompt's run ended: {ended:?}");
+    assert_eq!(
+        receipt_of(&f, &parked.delivery_id).state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::HostExitedBeforeLanding
+        }
+    );
+    let again = stored_send(&f, "swept");
+    assert!(again.redelivered && again.delivered.is_none());
+    assert_ne!(again.delivery_id, parked.delivery_id);
+    assert_eq!(run(&f, &parked.run_id).state, "pending");
+    f.observe(&key()).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key()).await;
+    assert_eq!(held_by_host(&f, "swept prompt"), (1, 0));
+    assert_eq!(status(&f, "swept").await["delivered"]["as"], "turn");
+}
+
 /// A prompt the ended server had already stored isn't withdrawn: it settles as before,
 /// an unknown outcome, its run ended with the server's.
 #[tokio::test]
