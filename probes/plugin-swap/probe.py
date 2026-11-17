@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse reloads on isolated, pinned Linux hosts; never uses an installed login."""
+"""Rehearse plugin reloads and fixed loaders on isolated, pinned hosts."""
 import argparse
 import base64
 import concurrent.futures
@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
 TOKEN = "a" * 64  # Public stand-in credential, valid only on the probe's loopback server.
@@ -67,6 +67,7 @@ class Capture:
         self.api = ""
         self.plain_answer = False
         self.plain_when_no_tools = False
+        self.bridge_reply: Optional[Callable[[str, dict], Optional[tuple[dict, int]]]] = None
 
     def log(self, kind, **fields):
         value = {"at_ms": time.time_ns() // 1_000_000, "kind": kind, **fields}
@@ -92,6 +93,10 @@ class Capture:
                     capture.log("bridge", path=self.path, authorized=ok, body=body)
                     if not ok:
                         return self.reply({"error": "not_admitted"}, 401)
+                    if capture.bridge_reply is not None:
+                        answer = capture.bridge_reply(self.path, body)
+                        if answer is not None:
+                            return self.reply(*answer)
                     if self.path == "/oc2/surface":
                         surface = {"managed": True, "generation": 1,
                             "system_text": "Isolated plugin swap stand-in. Call probe_tick three times, then finish.",
@@ -937,22 +942,32 @@ def main():
     parser.add_argument("--opencode-safety-control", action="store_true",
                         help="isolate loaded-entry failure, auth path changes and unchanged location reload")
     parser.add_argument("--pi", type=Path)
+    parser.add_argument("--opencode-loader", action="store_true", help="fixed-loader cases 1 to 6")
+    parser.add_argument("--pi-loader", action="store_true", help="fixed-loader cases 7 and 8 on Pi 1.5.2")
+    parser.add_argument("--loader-controls", action="store_true", help="guarded repeated bad versions and allow-only permissions")
     parser.add_argument("--pi-extension-suffix", choices=(".ts", ".mjs"), default=".ts")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if platform.system() != "Linux":
+    if platform.system() != "Linux" and not (platform.system() == "Darwin" and args.opencode_loader and not args.pi):
         parser.error("run only on the Linux build server")
     if not (args.opencode or args.pi):
         parser.error("select at least one pinned host")
     link_modes = (args.opencode_links, args.opencode_link_controls, args.opencode_location_control, args.opencode_safety_control)
+    if args.opencode_loader and (not args.opencode or any(link_modes) or args.opencode_startup_bad):
+        parser.error("--opencode-loader needs --opencode and cannot be combined with legacy reload modes")
+    if args.pi_loader and not args.pi:
+        parser.error("--pi-loader needs --pi")
+    if args.loader_controls and not (args.opencode_loader or args.pi_loader):
+        parser.error("--loader-controls needs a loader mode")
     if any(link_modes):
         if not args.opencode or args.opencode_startup_bad or sum(link_modes) != 1:
             parser.error("select one link mode with --opencode, without --opencode-startup-bad")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
+    from loader_probe import opencode_loader, pi_loader
     try:
-        for name, binary, run, expected in (("opencode", args.opencode, lambda binary, output: opencode(binary, output, args.opencode_startup_bad, any(link_modes), args.opencode_link_controls, args.opencode_location_control, args.opencode_safety_control), "opencode v2.3.0"),
-                                             ("pi", args.pi, lambda binary, output: pi(binary, output, args.pi_extension_suffix), "1.5.0")):
+        for name, binary, run, expected in (("opencode", args.opencode, (lambda binary, output: opencode_loader(binary, output, args.loader_controls)) if args.opencode_loader else lambda binary, output: opencode(binary, output, args.opencode_startup_bad, any(link_modes), args.opencode_link_controls, args.opencode_location_control, args.opencode_safety_control), "opencode v2.3.0"),
+                                             ("pi", args.pi, (lambda binary, output: pi_loader(binary, output, args.loader_controls)) if args.pi_loader else lambda binary, output: pi(binary, output, args.pi_extension_suffix), "1.5.2" if args.pi_loader else "1.5.0")):
             if binary is None:
                 continue
             binary = binary.resolve()

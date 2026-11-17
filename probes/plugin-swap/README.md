@@ -1,4 +1,4 @@
-# In-place plugin swap probe (Linux only)
+# Plugin swap and fixed-loader probes
 
 An observational rehearsal, **not a deployment mechanism or a hot-swap safety gate**.
 It starts a real OpenCode 2.3.0 server or a legacy Pi 1.5.0 RPC process in private
@@ -41,6 +41,126 @@ readiness check refuses, then **deliberately bypasses that module check** to sen
 a direct HTTP prompt with production-style delivery metadata. It does not run
 the Rust module or its readiness function. The ordinary swap run leaves native
 tool plugins enabled, so its native-tool count is not shipping-config parity.
+
+## Fixed-loader rehearsal (OpenCode 2.3.0 / Pi 1.5.2)
+
+The loader modes use probe implementations, not the production plugin. A fixed
+entry registers stable tool/hook delegates and serializes calls into the active
+version. Its variable `import(path)` points outside the loader's directory to
+version folders containing `index.ts` and its static relative `identity.ts`
+dependency. A candidate fetches registrations before becoming active; an old
+implementation finishes its hook before the next implementation serves a hook.
+Only the case-1 write control edits an already published version folder.
+
+On the Linux build server (the Agent Foundational Toolkit `bash` tool's
+`runon: "linux,4c,net"` selects four vCPUs with network access for fetching hosts):
+
+```sh
+bash probes/opencode-linux/fetch.sh /tmp/oc2
+npm ci --prefix pi-extension/thalamus
+PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi
+python3 probes/plugin-swap/probe.py --opencode /tmp/oc2/opencode --opencode-loader \
+  --pi "$PI_BIN" --pi-loader --output "$PWD/loader-results/main"
+```
+
+The original observations are deliberately preserved: repeated import of a
+throwing version under Pi can return partially evaluated exports, and denying
+only `execute` exposes other native tools directly when the loader disappears.
+`PROBE_COMPLETED` is observational, not a safety verdict.
+
+Additional controls authorized after those observations run in fresh processes:
+
+```sh
+python3 probes/plugin-swap/probe.py --opencode /tmp/oc2/opencode --opencode-loader \
+  --pi "$PI_BIN" --pi-loader --loader-controls --output "$PWD/loader-results/controls"
+```
+
+These controls keep a process-wide failed-path set, report it in subsequent
+module calls, and refuse to import any failed path again. Before activation they
+check the entry's last-statement `complete` export and every implementation
+function the delegates call. Throwing, syntax-error and missing-relative-import
+versions are each named on two consecutive prompts (all three folders on
+OpenCode). A separate raw two-import diagnostic bypasses the blacklist solely to
+record the runtime's rejected-module caching behavior. The OpenCode control also
+registers the probe tool with `options: {codemode:false, permission:"thalamus"}`
+and tries the ordered policy `{"*":"deny","thalamus":"allow"}`, first present,
+then dropped. It does not silently replace the original `execute`-only case.
+
+### macOS command (not run by the Linux rehearsal)
+
+From the checkout root, supply the real **2.3.0 macOS binary** as `--opencode`'s
+argument. This single command runs original OpenCode cases 1–6, not Pi or the
+legacy Linux-only directory-exchange cases:
+
+```sh
+python3 probes/plugin-swap/probe.py --opencode /absolute/path/to/opencode-2.3.0 \
+  --opencode-loader --output "$PWD/loader-results/macos"
+```
+
+It writes `summary.json` and `opencode/{driver.jsonl,plugin.jsonl,host.log,stdout.jsonl,
+plugin-polls.jsonl,plugin-listings.jsonl,ses_loader_1-messages.json,
+ses_loader_2-messages.json,ses_loader_3-messages.json,opencode.json,
+execute-denied-config.json,execute-denied-absent-config.json}`, plus generated
+loader/version/auth sources and private host state. The output directory must be
+new. No binary is downloaded by this command. Add `--loader-controls` with a
+different output path to run only the guarded and allow-only controls. Linux RSS
+and macOS RSS both come from `ps -o rss= -p <pid>` in KiB. No macOS result is
+implied by the Linux report.
+
+### Cases and stand-in protocol
+
+- OpenCode case 1: baseline A in three folders, then write A's relative dependency
+  during a held model response. Case 2: mid-turn tool-answer A→B, next prompts on B,
+  and prompt-answer switch to C. Case 3: four bad candidates (throw, syntax,
+  missing import, failed registrations fetch), observing A retention. Case 4:
+  B→C→A and 20 fresh version-folder switches with RSS samples. Case 5: auth-path-only
+  config change during a held turn. Case 6: `{"*":"allow","execute":"deny"}`
+  with the loader present and dropped.
+- Pi: load the small typed two-file version, then import each of the 21 real
+  `head/*.ts` modules from an unmodified copy (sibling dependencies are copied
+  too); mid-turn A→B; a throwing version and a subsequent turn. No `ctx.reload()`
+  or second process is used. Import success does not test real head setup,
+  compaction, tool execution or external authentication.
+- The earlier `Capture` model/hold, `Host` process manager, loopback bearer token,
+  `TICK`/`SWAP_DONE` markers and evidence layout are reused. The model sees full
+  request bodies in `driver.jsonl`, including the actual offered tools. A title
+  request in the native dropped-loader case is retained, not counted as a
+  managed context request. A one-second dwell after a held mutation is an
+  observation window, not a debounce guarantee.
+- `POST /oc2/loader/state` receives `{location}` and returns `{wanted:<file URI>}`.
+  This setup-only call finds the active version after an auth-triggered rebuild.
+- `POST /oc2/registrations` receives `{location,version:<file URI>}` and returns
+  `{"sessions":[{"session_id":"ses_loader_1","tools":[{"name":"probe_tick",
+  "description":"Record a probe tick","input_schema":{"type":"object",
+  "properties":{}}}],"allowed":["probe_tick"]},...]}`. The stand-in returns all
+  three known sessions to every location; it does not implement production
+  location routing. The candidate retains separate allowed sets and checks them
+  on context and tool calls. Stable tools are registered by the loader during
+  setup, before setup returns, with `codemode:false`.
+- `POST /oc2/probe/prompt` and `/oc2/tools/execute` receive `{session_id,version}`
+  and answer `{wanted:<file URI>,accepted:true}`. The tool result is `TICK <URI>`.
+  Guarded calls also send `failed_paths:[<URI>,...]` on the next ordinary call;
+  versions do not poll. `hydrate` markers retain the exact registration reply.
+  This is a probe protocol, not a proposal for the shipping module's wire.
+- `/api/plugin` is sampled every 25 ms plus request time. Complete responses are
+  retained on change. It describes the default location; the per-session
+  `context`/`tool` markers and model bodies establish the other folders' versions.
+  RSS includes growing conversation history, Bun and host allocations: its
+  per-switch delta is not an isolated module-memory measurement.
+
+Filtered fixture checks (Linux):
+
+```sh
+python3 -m unittest discover -s probes/plugin-swap -p 'test_loader_probe.py' -v
+python3 -m py_compile probes/plugin-swap/probe.py probes/plugin-swap/loader_probe.py
+```
+
+The loader report is
+`.cortexkit/internal-docs/investigations/plugin-loader-rehearsal.md`; raw evidence
+is beside it under `plugin-loader-evidence/`, uncommitted. When returning a remote
+run, archive its output and name that archive in the Agent Foundational Toolkit
+`bash` tool's `return_paths` array. Do not
+commit the private host-state trees or archives.
 
 ## Cases
 
