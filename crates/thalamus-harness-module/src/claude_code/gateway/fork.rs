@@ -22,8 +22,9 @@ use super::{
     payer, scan, State,
 };
 use crate::payer::report::names;
-use crate::runner::fork::ReplyFinish;
+use crate::runner::fork::{effort::Hint, ReplyFinish};
 use bytes::Bytes;
+use cortexkit_role_llm_runner::fork_answer::ForkEffort;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -68,6 +69,7 @@ impl ForkBase {
 
 /// What one fork question is asked with.
 pub(crate) struct ForkAsk<'a> {
+    pub effort: Option<Hint>,
     /// The fork's earlier questions and their answers, oldest first.
     pub branch: &'a [(String, String)],
     pub question: &'a str,
@@ -86,6 +88,7 @@ pub(crate) struct ForkAsk<'a> {
 /// What a fork's request came to.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ForkSent {
+    pub effort_applied: Option<ForkEffort>,
     /// The provider's HTTP status, or `None` when no answer came (unreachable, or the
     /// request was dropped before its response began).
     pub status: Option<u16>,
@@ -145,6 +148,8 @@ impl ForkLane {
     /// Send a fork's question on `base` and read its reply. `Err` says why nothing was
     /// sent: the request couldn't be built, or no token could be read for its account.
     pub(crate) async fn ask(&self, base: &ForkBase, ask: ForkAsk<'_>) -> Result<ForkSent, String> {
+        tracing::debug!(target: "claude_code", effort_hint = ?ask.effort,
+            "the fork byte builder does not yet apply effort hints");
         let body = fork_body(
             &base.request.body,
             base.answer.as_deref(),
@@ -167,6 +172,7 @@ impl ForkLane {
             forward::upstream_headers(&base.request.headers, &lease.token, &lease.upstream)
                 .map_err(|refusal| refusal.message)?;
         let mut sent = ForkSent {
+            effort_applied: None,
             status: None,
             text: String::new(),
             finish: ReplyFinish::ModelError,

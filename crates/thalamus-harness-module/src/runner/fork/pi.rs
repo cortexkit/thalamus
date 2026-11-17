@@ -126,6 +126,10 @@ impl ForkHost for PiHeadHost {
                 .map(|(question, answer)| json!({"question": question, "answer": answer}))
                 .collect::<Vec<_>>(),
         });
+        if let Some(hint) = record.effort_hint {
+            take["effort"] = json!(hint.effort);
+            take["requires_adaptive"] = json!(hint.requires_adaptive);
+        }
         // The lower of the head's output cap and the model's own limit, as OpenCode 2's
         // plugin takes it for a fork's request.
         let session = runner.session(&fork.session_ref).ok().flatten();
@@ -320,6 +324,7 @@ pub(crate) fn message_reply(message: &Value, provider: &str, model: &str) -> For
     };
     ForkReply {
         text,
+        effort_applied: None,
         finish,
         usage,
         messages: Vec::new(),
@@ -427,7 +432,13 @@ impl Runner {
             return refused(NOT_WAITING, "the module no longer waits for this attempt");
         };
         match self.pi_fork_admit(&flight).await {
-            Ok(()) => flight.step.clone(),
+            Ok(()) => {
+                #[cfg(test)]
+                if let Some(host) = self.fork_host(crate::pi_head::HARNESS) {
+                    host.forks().observe_effort_handoff(&flight.step);
+                }
+                flight.step.clone()
+            }
             Err(refusal) => refused(&refusal.code, &refusal.message),
         }
     }
@@ -483,6 +494,10 @@ impl Runner {
             .unwrap_or_default()
             .to_owned();
         let mut reply = message_reply(message, &provider, &model);
+        reply.effort_applied = effort::confirmed(
+            effort::level(&flight.step["effort"]),
+            effort::level(&value["effort_applied"]),
+        );
         if reply.finish == ReplyFinish::ModelError {
             let error: String = message["errorMessage"]
                 .as_str()

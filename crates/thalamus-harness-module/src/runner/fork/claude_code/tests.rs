@@ -12,6 +12,7 @@ fn fork() -> ForkRecord {
 
 fn sent(finish: ReplyFinish, usage: ReplyUsage) -> ForkSent {
     ForkSent {
+        effort_applied: None,
         status: Some(200),
         text: "Plainly.".into(),
         finish,

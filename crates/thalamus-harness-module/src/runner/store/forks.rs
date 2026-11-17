@@ -63,6 +63,26 @@ pub(crate) fn billing_forks(
 }
 
 impl Tx<'_> {
+    /// The head's assistant row records the model and variant of its request. Find
+    /// only its id at or before `at`, without reading any message body.
+    pub(crate) fn fork_request_mid(
+        &self,
+        lineage: &str,
+        at: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        let Some(ordinal) = self.entry_ordinal(lineage, at)? else {
+            return Ok(None);
+        };
+        self.tx
+            .query_row(
+                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 \
+             AND role='assistant' AND origin='host' AND ordinal<=?3 ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage, ordinal],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     /// Every fork's record, whichever head it belongs to.
     pub(crate) fn all_forks<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.tx

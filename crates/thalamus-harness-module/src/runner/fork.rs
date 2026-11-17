@@ -33,10 +33,11 @@
 //! of its own.
 use super::*;
 use cortexkit_role_llm_runner::fork_answer::{
-    self, ForkAskReply, ForkAskRequest, ForkEndReply, ForkFinish, ForkPrepareReply,
+    self, ForkAskReply, ForkAskRequest, ForkEffort, ForkEndReply, ForkFinish, ForkPrepareReply,
 };
 use cortexkit_role_llm_runner::usage::RunUsage;
 
+pub(crate) mod effort;
 pub(crate) mod keys;
 pub(crate) mod state;
 
@@ -184,6 +185,10 @@ pub(crate) struct FlightRecord {
     /// restart can release it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_hint: Option<effort::Hint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_change: Option<effort::Change>,
 }
 
 /// One ask on a fork, as stored: its question, how many attempts it took, its answer once
@@ -192,6 +197,8 @@ pub(crate) struct FlightRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AskRecord {
     pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ForkEffort>,
     pub attempts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<ForkAskReply>,
@@ -321,6 +328,7 @@ pub(crate) enum ReplyFinish {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ForkReply {
     pub text: String,
+    pub effort_applied: Option<ForkEffort>,
     pub finish: ReplyFinish,
     pub usage: RunUsage,
     /// The host's own ids of the answer's messages that join the fork's branch after the
@@ -336,6 +344,7 @@ impl ForkReply {
     pub(crate) fn failed(usage: RunUsage) -> Self {
         Self {
             text: String::new(),
+            effort_applied: None,
             finish: ReplyFinish::ModelError,
             usage,
             messages: Vec::new(),
@@ -366,8 +375,10 @@ pub(crate) fn decide_reply(question: &str, reply: ForkReply) -> Decided {
         ReplyFinish::MaxTokens => (reply.text.clone(), ForkFinish::MaxTokens, kept(), false),
         ReplyFinish::ModelError => (String::new(), ForkFinish::ModelError, Vec::new(), false),
     };
+    let mut answer = ForkAskReply::new(answer, finish, reply.usage);
+    answer.effort_applied = reply.effort_applied;
     Decided {
-        reply: ForkAskReply::new(answer, finish, reply.usage),
+        reply: answer,
         kept,
         ends,
         payer: reply.payer,
@@ -414,6 +425,7 @@ pub(crate) fn rows_reply(rows: &[Value]) -> ForkReply {
     if let Some((row, at)) = tool {
         return ForkReply {
             text: row_text(row, Some(at)),
+            effort_applied: None,
             finish: ReplyFinish::ToolCall,
             usage,
             messages: row["id"].as_str().map(str::to_owned).into_iter().collect(),
@@ -432,6 +444,7 @@ pub(crate) fn rows_reply(rows: &[Value]) -> ForkReply {
             };
             ForkReply {
                 text: row_text(row, None),
+                effort_applied: None,
                 finish,
                 usage,
                 messages: assistants
@@ -469,6 +482,17 @@ pub(crate) trait ForkHost: Send + Sync {
     /// The model the head's newest request went to, as OpenCode names a model
     /// (`{providerID, id, variant?}`); `None` when the host can't say.
     async fn session_model(&self, session: &SessionRecord, head: &str) -> Option<Value>;
+
+    /// OpenCode needs both a listed variant and a matching plugin effort marker. Other
+    /// hosts own their frozen request and resolve a gated hint themselves.
+    async fn effort_change(
+        &self,
+        _runner: &Runner,
+        _fork: &ForkRecord,
+        _hint: effort::Hint,
+    ) -> Option<effort::Change> {
+        None
+    }
 
     /// What the host needs before the fork's first question. `record` is stored by then;
     /// a refusal drops it again.

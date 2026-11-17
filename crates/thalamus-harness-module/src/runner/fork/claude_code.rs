@@ -100,6 +100,10 @@ impl ForkHost for ClaudeCodeHost {
         _question: &str,
         record: &FlightRecord,
     ) -> Arc<Flight> {
+        let mut step = json!({"at": fork.at, "based_at_ms": fork.based_at_ms});
+        if let Some(hint) = record.effort_hint {
+            step["effort"] = json!(hint.effort);
+        }
         Arc::new(Flight::new(
             fork.fork_id.clone(),
             ask_id.to_owned(),
@@ -107,7 +111,7 @@ impl ForkHost for ClaudeCodeHost {
             record.run_id.clone(),
             fork.session_ref.clone(),
             fork.child.clone(),
-            json!({"at": fork.at, "based_at_ms": fork.based_at_ms}),
+            step,
             fork.account.clone(),
             Value::Null,
         ))
@@ -153,6 +157,11 @@ impl ForkHost for ClaudeCodeHost {
             .ask(
                 &base,
                 ForkAsk {
+                    effort: runner.fork_effort_hint(
+                        crate::claude_code::HARNESS,
+                        &json!({"providerID": PROVIDER, "id": base.model()}),
+                        effort::level(&flight.step["effort"]),
+                    ),
                     branch: &branch,
                     question,
                     max_tokens,
@@ -178,6 +187,8 @@ impl ForkHost for ClaudeCodeHost {
             status = ?sent.status, answer_joins = base.answer_joins(), model = %base.model(),
             "a fork's request was sent through the Claude Code gateway");
         let mut reply = sent_reply(&sent);
+        reply.effort_applied =
+            effort::confirmed(effort::level(&flight.step["effort"]), sent.effort_applied);
         reply.payer = runner.claude_code_fork_payer(fork, flight, &sent);
         Ok(reply)
     }
@@ -235,6 +246,7 @@ fn sent_reply(sent: &ForkSent) -> ForkReply {
     }
     ForkReply {
         text: sent.text.clone(),
+        effort_applied: None,
         finish: sent.finish,
         usage,
         messages: Vec::new(),

@@ -1008,6 +1008,9 @@ pub(crate) fn groups_for_harness(harness: &str) -> &'static [&'static str] {
 
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
+    if group == groups::FORK_EFFORT {
+        return fork::effort::declared(harness);
+    }
     groups_for_harness(harness).contains(&group)
         && (SEND_PROMOTE_DECLARED || group != groups::SEND_PROMOTE)
 }
@@ -1035,6 +1038,14 @@ fn as_declared(list: &[&'static str]) -> Vec<String> {
     declared(list).into_iter().map(str::to_owned).collect()
 }
 
+fn host_groups(harness: &str, list: &[&'static str]) -> Vec<String> {
+    let mut capabilities = as_declared(list);
+    if fork::effort::declared(harness) {
+        capabilities.push(groups::FORK_EFFORT.to_owned());
+    }
+    capabilities
+}
+
 /// The `role.describe` of the module serving OpenCode 2 sessions.
 pub fn describe_opencode2() -> Value {
     describe_opencode2_with(TURN_SYSTEM_CLEARED)
@@ -1054,7 +1065,7 @@ fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::desc
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(as_declared(GROUPS_OPENCODE2))
+    .with_capabilities(host_groups(crate::opencode2::HARNESS, GROUPS_OPENCODE2))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1083,7 +1094,7 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(as_declared(GROUPS_PI))
+    .with_capabilities(host_groups(crate::pi_head::HARNESS, GROUPS_PI))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1110,7 +1121,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(as_declared(GROUPS_CLAUDE_CODE))
+    .with_capabilities(host_groups(crate::claude_code::HARNESS, GROUPS_CLAUDE_CODE))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(
@@ -2316,6 +2327,7 @@ impl Runner {
     }
 
     fn describe_restart_survival(&self, binding: &Binding, description: Value) -> Value {
+        let description = self.describe_fork_effort(binding.harness(), description);
         // The module's setting must mirror the daemon's: holders cannot keep hosts
         // alive if the daemon kills this module's entire descendant process tree
         // instead of preserving its operating-system containment across a restart.

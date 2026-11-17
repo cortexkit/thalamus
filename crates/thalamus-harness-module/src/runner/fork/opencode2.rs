@@ -34,6 +34,25 @@ impl ForkHost for Opencode2Host {
         Opencode2Host::session_model(self, head).await
     }
 
+    async fn effort_change(
+        &self,
+        runner: &Runner,
+        fork: &ForkRecord,
+        hint: effort::Hint,
+    ) -> Option<effort::Change> {
+        let session = runner.session(&fork.session_ref).ok()??;
+        let mid = runner
+            .store
+            .read(&fork.session_ref, |tx| {
+                tx.fork_request_mid(&session.lineage, &fork.at)
+            })
+            .ok()??;
+        let client = self.fork_client().await.ok()?;
+        let request = client.message(&fork.head, &mid).await.ok()??;
+        let models = client.models(&session.launch.project_root).await.ok()?;
+        choose_effort(self.forks(), &fork.model, &request, &models, hint)
+    }
+
     /// Declare the child session for billing, then create it. Astrocyte reads the shared
     /// server's store only for the sessions the billing roots file declares, so the child
     /// is declared, through its fork's record, before it exists: every model call it makes
@@ -75,13 +94,7 @@ impl ForkHost for Opencode2Host {
         _question: &str,
         record: &FlightRecord,
     ) -> Arc<Flight> {
-        runner.fork_flight(
-            fork,
-            ask_id,
-            record.attempt,
-            &record.run_id,
-            &record.question_mid,
-        )
+        runner.fork_flight(fork, ask_id, record)
     }
 
     /// Post the question in the fork's session and wait for its turn to end, answering
@@ -101,6 +114,17 @@ impl ForkHost for Opencode2Host {
         self.loader_ready_within(&client, &fork.child, LOADER_LIMIT)
             .await
             .map_err(|error| server_unavailable(fork, &json!({"message":error})))?;
+        // OpenCode takes a prompt's model from the session, not its input body. Select
+        // the fork child's variant before each ask, including restoring the head's
+        // variant after an earlier lowered question. The head itself is never switched.
+        let model = flight
+            .effort_change
+            .as_ref()
+            .map_or(&fork.model, |change| &change.model);
+        client
+            .switch_model(&fork.child, model.clone())
+            .await
+            .map_err(|error| server_unavailable(fork, &json!({"message":error.to_string()})))?;
         let body = json!({
             "id": question_mid,
             "text": question,
@@ -109,6 +133,9 @@ impl ForkHost for Opencode2Host {
             "metadata": {crate::runner::store::entry_codec::opencode2::DELIVERY_KEY: {"fork_id": fork.fork_id}},
             "delivery": "queue",
         });
+        if flight.effort_change.is_some() {
+            flight.effort_prompt_sent();
+        }
         if let Err(error) = client.prompt(&fork.child, body).await {
             tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
                 "a fork's question had no answer from the OpenCode 2 server");
@@ -135,13 +162,7 @@ impl ForkHost for Opencode2Host {
             .fork_client()
             .await
             .map_err(|error| server_unavailable(fork, &error))?;
-        let flight = runner.fork_flight(
-            fork,
-            ask_id,
-            record.attempt,
-            &record.run_id,
-            &record.question_mid,
-        );
+        let flight = runner.fork_flight(fork, ask_id, record);
         claim.fly(flight.clone());
         tracing::info!(target: "runner", fork = %fork.fork_id, ask = %ask_id,
             "a fork's question in flight at restart carries on");
@@ -194,6 +215,51 @@ impl ForkHost for Opencode2Host {
     }
 }
 
+fn choose_effort(
+    forks: &Forks,
+    frozen_model: &Value,
+    request: &Value,
+    models: &[Value],
+    hint: effort::Hint,
+) -> Option<effort::Change> {
+    if request["type"] != "assistant" {
+        return None;
+    }
+    let model = &request["model"];
+    if model["providerID"] != frozen_model["providerID"] || model["id"] != frozen_model["id"] {
+        return None;
+    }
+    let entry = forks
+        .effort_models(crate::opencode2::HARNESS)
+        .into_iter()
+        .find(|entry| model["providerID"] == entry.provider && model["id"] == entry.model)?;
+    let previous = model["variant"].as_str()?;
+    let lowered = effort::lower(hint.effort, previous)?;
+    // On Anthropic's effort variants OpenCode 2.3.0 selects adaptive thinking. A head
+    // with another variant is not evidence of adaptive thinking and cannot be lowered.
+    if entry.requires_adaptive && !["low", "medium", "high", "xhigh", "max"].contains(&previous) {
+        return None;
+    }
+    let lowered_value = serde_json::to_value(lowered).ok()?;
+    let offered = models.iter().find(|offered| {
+        offered["providerID"] == model["providerID"] && offered["id"] == model["id"]
+    })?;
+    let variant = offered["variants"]
+        .as_array()?
+        .iter()
+        .find(|variant| variant["id"] == lowered_value)?;
+    let mut model = model.clone();
+    model["variant"] = variant["id"].clone();
+    Some(effort::Change {
+        effort: lowered,
+        previous: previous.to_owned(),
+        model,
+    })
+}
+
+#[cfg(test)]
+mod effort_tests;
+
 /// Wait for the turn of the fork's question `question_mid`, already posted, to end,
 /// answering what it came to, or the refusal of its model request.
 async fn fork_wait(
@@ -216,7 +282,9 @@ async fn fork_wait(
                 .await
                 .unwrap_or_default();
             runner.fork_payer_rows(fork, &rows);
-            return Ok(ForkReply::failed(rows_reply(&rows).usage));
+            let mut reply = ForkReply::failed(rows_reply(&rows).usage);
+            reply.effort_applied = flight.effort_applied();
+            return Ok(reply);
         }
         match client.active(&fork.child).await {
             Ok(true) => {
@@ -247,7 +315,9 @@ async fn fork_wait(
             });
         if settled || seen_active || refused.is_some() || elapsed > START_LIMIT {
             runner.fork_payer_rows(fork, &rows);
-            return Ok(rows_reply(&rows));
+            let mut reply = rows_reply(&rows);
+            reply.effort_applied = flight.effort_applied();
+            return Ok(reply);
         }
     }
 }

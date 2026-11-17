@@ -157,7 +157,7 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        let request: ForkAskRequest = strict(params, &["fork_id", "ask_id", "question"])?;
+        let request = effort::decode(params, self.fork_effort_declared(binding.harness()))?;
         request.check().map_err(Refusal::invalid)?;
         let host = self.fork_host(binding.harness()).ok_or_else(unknown_fork)?;
         let forks = host.forks();
@@ -172,11 +172,11 @@ impl Runner {
         if let Some(answer) = stored.as_ref().and_then(|ask| ask.answer.as_ref()) {
             if stored
                 .as_ref()
-                .is_some_and(|ask| ask.question != request.question)
+                .is_some_and(|ask| ask.question != request.question || ask.effort != request.effort)
             {
                 return Err(Refusal::new(
                     errors::ASK_ID_REUSE,
-                    "this ask id was used for another question",
+                    "this ask id was used for another question or effort",
                     None,
                 ));
             }
@@ -202,14 +202,23 @@ impl Runner {
         let attempt = stored.as_ref().map_or(0, |ask| ask.attempts) + 1;
         let run_id = format!("fork_run_{}", uuid::Uuid::new_v4().simple());
         let question_mid = host.question_entry(&request.ask_id);
+        let effort_hint = self.fork_effort_hint(binding.harness(), &fork.model, request.effort);
+        let effort_change = if let Some(hint) = effort_hint {
+            host.effort_change(self, &fork, hint).await
+        } else {
+            None
+        };
         let flight_record = FlightRecord {
             attempt,
             run_id: run_id.clone(),
             question_mid: question_mid.clone(),
             admission: None,
+            effort_hint,
+            effort_change,
         };
         let in_flight = AskRecord {
             question: request.question.clone(),
+            effort: request.effort,
             attempts: attempt,
             answer: None,
             run_id: None,
@@ -251,6 +260,7 @@ impl Runner {
             &fork,
             &request.ask_id,
             &request.question,
+            request.effort,
             attempt,
             &run_id,
             &decided,
@@ -275,6 +285,7 @@ impl Runner {
         fork: &ForkRecord,
         ask_id: &str,
         question: &str,
+        effort: Option<ForkEffort>,
         attempt: u64,
         run_id: &str,
         decided: &Decided,
@@ -282,6 +293,7 @@ impl Runner {
         let now = host.forks().now_ms();
         let answered = AskRecord {
             question: question.to_owned(),
+            effort,
             attempts: attempt,
             answer: Some(decided.reply.clone()),
             run_id: Some(run_id.to_owned()),
@@ -378,6 +390,7 @@ impl Runner {
                         fork,
                         &ask_id,
                         &ask.question,
+                        ask.effort,
                         record.attempt,
                         &record.run_id,
                         &decide_reply(&record.question_mid, reply),
@@ -512,9 +525,7 @@ impl Runner {
         &self,
         fork: &ForkRecord,
         ask_id: &str,
-        attempt: u64,
-        run_id: &str,
-        question_mid: &str,
+        record: &FlightRecord,
     ) -> Arc<Flight> {
         let session = self.session(&fork.session_ref).ok().flatten();
         let mut step = json!({
@@ -523,7 +534,7 @@ impl Runner {
             "at": fork.at,
             "based_at_ms": fork.based_at_ms,
             "branch": fork.branch,
-            "question": question_mid,
+            "question": record.question_mid,
         });
         let cap = session.as_ref().and_then(|session| {
             crate::runner::run_params::of_session(&session.frozen).max_output_tokens
@@ -543,17 +554,20 @@ impl Runner {
             "system_text": surface["system_text"],
             "tools": surface["tools"],
         });
-        Arc::new(Flight::new(
-            fork.fork_id.clone(),
-            ask_id.to_owned(),
-            attempt,
-            run_id.to_owned(),
-            fork.session_ref.clone(),
-            fork.child.clone(),
-            step,
-            fork.account.clone(),
-            tools,
-        ))
+        Arc::new(
+            Flight::new(
+                fork.fork_id.clone(),
+                ask_id.to_owned(),
+                record.attempt,
+                record.run_id.clone(),
+                fork.session_ref.clone(),
+                fork.child.clone(),
+                step,
+                fork.account.clone(),
+                tools,
+            )
+            .with_effort(record.effort_change.clone()),
+        )
     }
 
     /// Answer the plugin's model-request step for a fork's child session: the fork's own
@@ -580,6 +594,14 @@ impl Runner {
         }
         let mut answer = flight.tools.clone();
         answer["fork"] = flight.step.clone();
+        if let Some(change) = &flight.effort_change {
+            answer["effort"] = change.marker();
+            flight.effort_sent();
+        }
+        #[cfg(test)]
+        if let Some(host) = self.fork_host(crate::opencode2::HARNESS) {
+            host.forks().observe_effort_handoff(&answer);
+        }
         answer
     }
 

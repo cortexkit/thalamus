@@ -6,6 +6,8 @@ use crate::payer::report::Row;
 use crate::runner::Refusal;
 use cortexkit_role_llm_runner::{errors, ops};
 
+mod fork_effort;
+
 const HEAD: &str = "fork-head";
 const CALLER: &str = "prefrontal-core";
 

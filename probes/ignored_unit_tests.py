@@ -99,6 +99,7 @@ LOCAL_HOST_BINARY = {
     # the head's request as of its preparation, a tool call ends it, a restarted Pi has no
     # base for it, and a routing hold refuses it before any request.
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_extends_the_heads_request_as_of_its_preparation",
+    "thalamus-harness-module pi_head::open::tests::forks::fork_effort::real_pi_fork_effort_hint_reaches_the_extension",
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_tool_call_ends_the_fork",
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_after_a_pi_restart_has_no_base",
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_held_account_refuses_the_question",
@@ -600,6 +601,7 @@ LOCAL_HOST_BINARY = {
     # never sees it, and an undo makes its base unavailable. A
     # fork's tool call is refused and ends it, and a model failure answers model_error.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_openai_route",
+    "thalamus-harness-module runner::tests_opencode2_real::fork_effort::real_opencode2_fork_effort_handoff_lowers_the_question_variant",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_refuses_tool_calls_and_answers_model_failures",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_a_request_built_past_a_marker",

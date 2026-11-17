@@ -15,6 +15,7 @@ mod aft_notices;
 mod agent_streams;
 mod auth_plugins;
 mod first_send_hooks;
+mod fork_effort;
 mod host_unavailable;
 mod length_refusal;
 mod long_session_cost;

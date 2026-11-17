@@ -86,6 +86,7 @@ async fn a_forks_request_extends_the_heads_and_its_tool_call_ends_the_answer() {
         .ask(
             &base,
             ForkAsk {
+                effort: None,
                 branch: &branch,
                 question: "Now?",
                 max_tokens: None,
@@ -222,6 +223,7 @@ async fn the_heads_answer_joins_only_when_finished_by_then_and_without_a_tool_ca
         .ask(
             &called,
             ForkAsk {
+                effort: None,
                 branch: &[],
                 question: "Q?",
                 max_tokens: Some(100),
@@ -257,6 +259,7 @@ async fn a_stopped_request_fails_without_an_answer() {
         .ask(
             &base,
             ForkAsk {
+                effort: None,
                 branch: &[],
                 question: "Q?",
                 max_tokens: None,

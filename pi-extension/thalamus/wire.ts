@@ -300,12 +300,14 @@ export type ForkTake = {
   question: string;
   branch: { question: string; answer: string }[];
   max_tokens?: number;
+  effort?: "low" | "medium" | "high";
+  requires_adaptive?: boolean;
 };
 export type ForkTakeAnswer = ForkTake | { refused: { code: string; message?: string } };
 // POST /pi/fork/answer: the attempt's model answer, Pi's own `AssistantMessage`, or why
 // none could be asked for.
 export type ForkAnswerBody =
-  | { fork_id: string; attempt: number; message: unknown }
+  | { fork_id: string; attempt: number; message: unknown; effort_applied?: "low" | "medium" | "high" }
   | { fork_id: string; attempt: number; refused: { code: string; message?: string } };
 export type RoutingChoice = {
   account_id: string;

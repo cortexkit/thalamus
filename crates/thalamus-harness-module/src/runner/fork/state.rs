@@ -38,6 +38,9 @@ pub(crate) struct Flight {
     pub account: Option<super::FrozenAccount>,
     /// The head's system text and tools, which the child's sessions offer.
     pub tools: Value,
+    pub effort_change: Option<super::effort::Change>,
+    effort_sent: std::sync::atomic::AtomicBool,
+    effort_prompt_sent: std::sync::atomic::AtomicBool,
     /// How many model requests the attempt asked to make.
     steps: AtomicU64,
     /// Why the attempt's model request was refused, if it was.
@@ -76,12 +79,34 @@ impl Flight {
             step,
             account,
             tools,
+            effort_change: None,
+            effort_sent: std::sync::atomic::AtomicBool::new(false),
+            effort_prompt_sent: std::sync::atomic::AtomicBool::new(false),
             steps: AtomicU64::new(0),
             refusal: Mutex::new(None),
             admission: Mutex::new(None),
             reply: Mutex::new(None),
             gate: tokio::sync::OnceCell::new(),
         }
+    }
+
+    pub(crate) fn with_effort(mut self, change: Option<super::effort::Change>) -> Self {
+        self.effort_change = change;
+        self
+    }
+
+    pub(crate) fn effort_sent(&self) {
+        self.effort_sent.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn effort_prompt_sent(&self) {
+        self.effort_prompt_sent.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn effort_applied(&self) -> Option<super::ForkEffort> {
+        (self.effort_sent.load(Ordering::SeqCst) && self.effort_prompt_sent.load(Ordering::SeqCst))
+            .then(|| self.effort_change.as_ref().map(|change| change.effort))
+            .flatten()
     }
 
     /// The attempt's model request came to `reply`. Only the first reply counts.
@@ -166,6 +191,10 @@ impl Flight {
 /// The module's fork state for one OpenCode 2 server.
 #[derive(Default)]
 pub(crate) struct Forks {
+    #[cfg(test)]
+    test_effort_models: Mutex<Option<Vec<super::effort::RecordedModel>>>,
+    #[cfg(test)]
+    test_effort_handoffs: Mutex<Vec<Value>>,
     /// Per fork: the question it is asking now. A fork asks one at a time.
     busy: Mutex<HashMap<String, Option<Arc<Flight>>>>,
     /// Per child OpenCode session: the question its fork is asking now.
@@ -205,6 +234,42 @@ const DELETE_RETRY_FIRST_MS: u64 = 2_000;
 const DELETE_RETRY_MAX_MS: u64 = 300_000;
 
 impl Forks {
+    pub(crate) fn effort_models(&self, host: &str) -> Vec<super::effort::RecordedModel> {
+        #[cfg(test)]
+        if let Some(models) = self.test_effort_models.lock().unwrap().as_ref() {
+            return models
+                .iter()
+                .copied()
+                .filter(|entry| entry.host == host)
+                .collect();
+        }
+        super::effort::RECORDED_MODELS
+            .iter()
+            .copied()
+            .filter(|entry| entry.host == host)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_effort_models(&self, models: Vec<super::effort::RecordedModel>) {
+        *self.test_effort_models.lock().unwrap() = Some(models);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_effort_handoff(&self, value: &Value) {
+        if value.get("effort").is_some() {
+            self.test_effort_handoffs
+                .lock()
+                .unwrap()
+                .push(value.clone());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_effort_handoffs(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.test_effort_handoffs.lock().unwrap())
+    }
+
     /// Mark fork `fork_id` busy, unless it already is. The returned claim keeps it busy
     /// until it is dropped.
     pub(crate) fn claim(self: &Arc<Self>, fork_id: &str) -> Option<Claim> {

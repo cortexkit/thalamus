@@ -145,6 +145,7 @@ export type Surface = {
   plan_notes?: PlanNote[];
   // A fork's model request (`runner::fork`): which request of the head it is based on.
   fork?: ForkStep;
+  effort?: { effort: "low" | "medium" | "high"; previous: "low" | "medium" | "high" | "xhigh" | "max" };
   // The cache policy the request's run renders under, `null` for a provider whose auth
   // plugin the module doesn't hand one to.
   cache?: CachePolicy | null;
