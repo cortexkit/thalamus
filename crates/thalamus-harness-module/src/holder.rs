@@ -138,16 +138,48 @@ pub fn image() -> std::io::Result<std::path::PathBuf> {
 /// Hosts, holders and compatibility probes are not daemon modules. Close-on-exec protects
 /// the adopted descriptors; stripping their names also prevents a child from
 /// mistaking a reused descriptor number for a registration or nonce handoff.
+///
+/// The module's own `CLAUSTRUM_SUBC_CONNECTION` (its vault connection) is stripped too, but
+/// a value the launch sets itself is kept: the configuration's `env` for a host names the
+/// connection that host's sign-in plugins use. A `SUBC_` name is stripped even when set,
+/// since it can only name a descriptor or nonce the module was given.
 pub(crate) fn isolate_environment(command: &mut std::process::Command) {
+    let set: Vec<_> = command
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| name.to_owned())
+        .collect();
     let names: Vec<_> = std::env::vars_os()
         .map(|(name, _)| name)
-        .chain(command.get_envs().map(|(name, _)| name.to_owned()))
+        .chain(set.iter().cloned())
         .filter(|name| {
-            name.to_string_lossy().starts_with("SUBC_") || name == "CLAUSTRUM_SUBC_CONNECTION"
+            name.to_string_lossy().starts_with("SUBC_")
+                || (name == "CLAUSTRUM_SUBC_CONNECTION" && !set.contains(name))
         })
         .collect();
     for name in names {
         command.env_remove(name);
+    }
+}
+
+#[cfg(test)]
+mod isolate_tests {
+    /// A host's configured vault connection reaches it; a configured `SUBC_` name doesn't.
+    #[test]
+    fn a_configured_vault_connection_is_kept_and_a_subc_name_is_not() {
+        let mut command = std::process::Command::new("true");
+        command.env("CLAUSTRUM_SUBC_CONNECTION", "/vault/claustrum.json");
+        command.env("SUBC_REGISTRATION_FD", "7");
+        super::isolate_environment(&mut command);
+        let envs: Vec<_> = command
+            .get_envs()
+            .map(|(name, value)| (name.to_owned(), value.map(ToOwned::to_owned)))
+            .collect();
+        assert!(envs.contains(&(
+            "CLAUSTRUM_SUBC_CONNECTION".into(),
+            Some("/vault/claustrum.json".into())
+        )));
+        assert!(envs.contains(&("SUBC_REGISTRATION_FD".into(), None)));
     }
 }
 
