@@ -2787,11 +2787,21 @@ impl Runner {
                 } else if cut_runs.contains(&run.run_id) {
                     Some(("completed".to_owned(), None))
                 } else {
-                    match outcome(
+                    let reply_outcome = outcome(
                         &mine,
                         run.cancel_requested,
                         latest_users.get(&run.run_id).map(String::as_str),
-                    ) {
+                    );
+                    // OpenCode 2.3.0 retries failed replies within the same turn. Even
+                    // an idle observation between requests is not a terminal failure:
+                    // only a native `idle` row with `outcome: failed` supplies that
+                    // ending. Aborts, host exits and step refusals keep their separate
+                    // ending paths.
+                    let failed_reply_waits = session.harness == "opencode2"
+                        && reply_outcome
+                            .as_ref()
+                            .is_some_and(|(state, _)| state == "error");
+                    match reply_outcome.filter(|_| !failed_reply_waits) {
                         Some(found) if state == host::HostState::Idle || later_started => {
                             Some(found)
                         }
@@ -2799,6 +2809,7 @@ impl Runner {
                         // how it ended: a turn the host reports it failed ends with its
                         // error below, not `interrupted` as if the host had gone away.
                         None if later_started
+                            && !failed_reply_waits
                             && !unreadable
                             && !host_endings.contains_key(&run.run_id) =>
                         {
@@ -2863,6 +2874,7 @@ impl Runner {
                                 }
                             })
                         }
+                        None if failed_reply_waits => None,
                         None if recovering
                             && !unreadable
                             && state == host::HostState::Idle
