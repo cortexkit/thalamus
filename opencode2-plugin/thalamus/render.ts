@@ -66,6 +66,10 @@ export const UNRECORDED_RENDER_EPOCH = 1;
 export const RENDER_EPOCH_ERROR_RESULTS = 2;
 // Output and attachment edits are one edit of the stored result from this epoch on.
 export const RENDER_EPOCH_RESULT_EDITS = 3;
+// From this epoch on, a failed or cut-off reply kept below a compaction marker is rebuilt
+// as OpenCode 2.3.0 converts it, as the rows above the marker are (restore.ts
+// `Conversion`). A view first served under an earlier epoch keeps OpenCode 2.2.3's form.
+export const RENDER_EPOCH_CUT_REPLIES = 4;
 
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
 export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };

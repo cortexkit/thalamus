@@ -2343,7 +2343,10 @@ mod tests {
     /// Both sides ship as source, so this is where they meet.
     #[test]
     fn the_plugin_renders_by_the_modules_render_epochs() {
-        use crate::neutral::views::{RENDER_EPOCH_RESULT_EDITS, UNRECORDED_RENDER_EPOCH};
+        use crate::neutral::views::{
+            RENDER_EPOCH, RENDER_EPOCH_CUT_REPLIES, RENDER_EPOCH_RESULT_EDITS,
+            UNRECORDED_RENDER_EPOCH,
+        };
         let render = include_str!("../../../../opencode2-plugin/thalamus/render.ts");
         assert_eq!(
             declared_ms(render, "UNRECORDED_RENDER_EPOCH"),
@@ -2353,6 +2356,12 @@ mod tests {
             declared_ms(render, "RENDER_EPOCH_RESULT_EDITS"),
             u64::from(RENDER_EPOCH_RESULT_EDITS)
         );
+        assert_eq!(
+            declared_ms(render, "RENDER_EPOCH_CUT_REPLIES"),
+            u64::from(RENDER_EPOCH_CUT_REPLIES)
+        );
+        // A view applied now is served by the plugin's newest rules.
+        assert_eq!(RENDER_EPOCH, RENDER_EPOCH_CUT_REPLIES);
     }
 
     /// A pass the runner refused as busy reaches the endpoint only as the driver's text
