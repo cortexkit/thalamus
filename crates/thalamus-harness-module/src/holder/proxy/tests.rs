@@ -397,3 +397,21 @@ async fn every_mutation_gets_a_host_connection_of_its_own() {
     assert_eq!(seen.connection_of("/read-again"), vec![kept]);
     assert_eq!(seen.accepted.load(Ordering::SeqCst), 3);
 }
+#[test]
+fn only_live_forwarded_prompt_heads_carry_the_answered_marker() {
+    use thalamus_harness_opencode::http::holder_headers::PROMPT_ANSWERED;
+    let mut headers = header::HeaderMap::new();
+    headers.insert(PROMPT_ANSWERED, header::HeaderValue::from_static("forged"));
+    let forwarded = answer_head(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &headers,
+        ProxyBody::full(vec![]),
+        true,
+    );
+    assert_eq!(forwarded.headers()[PROMPT_ANSWERED], "true");
+    let read = answer_head(StatusCode::OK, &headers, ProxyBody::full(vec![]), false);
+    assert!(!read.headers().contains_key(PROMPT_ANSWERED));
+    assert!(passed_on(&headers).is_empty());
+    let failure = host_failure(CallError::Lost("no host response".into()));
+    assert!(!failure.headers().contains_key(PROMPT_ANSWERED));
+}

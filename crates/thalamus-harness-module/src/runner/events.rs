@@ -1427,6 +1427,7 @@ impl Runner {
             .collect();
         let mut events = Vec::new();
         let mut changed_sends = Vec::new();
+        let mut host_not_ready = false;
         let mut changed_runs = BTreeSet::new();
         // Sends given a new delivery id this pass, from the id they had: their uploads move
         // to the new one in the pass's write.
@@ -1805,11 +1806,13 @@ impl Runner {
                         // The host claims the delivery before its model loop sees it, so a
                         // steer requeued meanwhile (its run ended) is withdrawn, never
                         // handed. Once offered, it is not offered again.
-                        if self
-                            .session_io(session_ref, guard, host.deliver(&session.key, request))
-                            .await?
-                            .is_ok()
-                        {
+                        let handed = self
+                            .session_io(session_ref, guard, host.hand_over(&session.key, request))
+                            .await?;
+                        if matches!(handed, Err(host::HandoverError::HostNotReady)) {
+                            host_not_ready = true;
+                        }
+                        if handed.is_ok() {
                             if let Some(order) = send.ordered.as_mut() {
                                 order.staged = true;
                             }
@@ -1938,13 +1941,16 @@ impl Runner {
                         .and_then(|p| Self::delivery_request(&session, send, p))
                     {
                         tried = true;
-                        let _ = self
+                        let handed = self
                             .session_io(
                                 session_ref,
                                 guard,
-                                self.host_for(&session)?.deliver(&session.key, request),
+                                self.host_for(&session)?.hand_over(&session.key, request),
                             )
                             .await?;
+                        if matches!(handed, Err(host::HandoverError::HostNotReady)) {
+                            host_not_ready = true;
+                        }
                     }
                     match self
                         .receipts
@@ -2028,14 +2034,17 @@ impl Runner {
                     || (send.delivery == "steer"
                         && send.ordered.as_ref().is_some_and(|order| order.staged)))
             {
-                let _ = self
+                let handed = self
                     .session_io(
                         session_ref,
                         guard,
                         self.host_for(&session)?
-                            .deliver(&session.key, receipt.request.clone()),
+                            .hand_over(&session.key, receipt.request.clone()),
                     )
                     .await?;
+                if matches!(handed, Err(host::HandoverError::HostNotReady)) {
+                    host_not_ready = true;
+                }
             }
             let mut receipt = self
                 .receipts
@@ -3379,6 +3388,11 @@ impl Runner {
             if terminal_written {
                 super::crash_hook::reached(cortexkit_role_llm_runner::points::TERMINAL);
             }
+        }
+        // Record after the observation's writes, so its earlier send snapshot cannot
+        // overwrite the deadline or revive a send retired by the host-wait write.
+        if host_not_ready {
+            self.host_waiting(session_ref, Some("loader_unavailable"))?;
         }
         Ok(state)
     }

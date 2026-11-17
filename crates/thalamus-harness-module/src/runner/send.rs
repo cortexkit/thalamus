@@ -2767,7 +2767,7 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.host_for(&session)?.deliver(&session.key, request),
+                    self.host_for(&session)?.hand_over(&session.key, request),
                 )
                 .await;
             #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
@@ -2873,7 +2873,7 @@ impl Runner {
                 .session_io(
                     session_ref,
                     &mut guard,
-                    self.host_for(&session)?.deliver(&session.key, request),
+                    self.host_for(&session)?.hand_over(&session.key, request),
                 )
                 .await?;
             #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]

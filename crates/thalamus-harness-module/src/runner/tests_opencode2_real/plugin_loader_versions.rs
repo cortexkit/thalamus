@@ -254,6 +254,7 @@ async fn real_opencode2_real_loader_without_a_version_cannot_run_tools() {
         )
         .await;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut aged = false;
     let status = loop {
         rig.runner.observe(&binding.session_ref().unwrap()).await;
         let status = rig
@@ -266,22 +267,33 @@ async fn real_opencode2_real_loader_without_a_version_cannot_run_tools() {
         if status["state"] != "pending" {
             break status;
         }
+        let reference = binding.session_ref().unwrap();
+        let id = json!(["prefrontal-core", "blocked"]).to_string();
+        let waiting = rig
+            .runner
+            .store
+            .read(&reference, |tx| tx.send::<crate::runner::SendRecord>(&id))
+            .unwrap()
+            .is_some_and(|send| send.host_wait.is_some());
+        if waiting && !aged {
+            // Exercise the real five-minute retirement without waiting five minutes
+            // in wall time. The host and loader remain real; only the due time ages.
+            rig.runner.age_host_wait_for_test(&reference, &id, 300_001);
+            aged = true;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "handover never settled: {status}; initial {send}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
-    if status["state"] == "not_delivered" {
-        assert_eq!(status["reason"], "handover_failed", "{status}");
-    } else {
-        assert!(!status["run_id"].is_null(), "{status}");
-        let ended = settle(&rig.runner, &binding, &status["run_id"], 60).await;
-        assert_ne!(
-            ended["state"], "completed",
-            "unmanaged run completed: {ended}"
-        );
-    }
+    assert_eq!(status["state"], "not_delivered", "{status}");
+    assert_eq!(status["reason"], "host_unavailable", "{status}");
+    let ended = rig
+        .call(&binding, "run.status", json!({"run_id":status["run_id"]}))
+        .await;
+    assert_eq!(ended["state"], "error", "run left open: {ended}");
+    eprintln!("loader without a version: send={status}; run={ended}");
     assert!(
         rig.captures().is_empty(),
         "an unmanaged model request escaped"

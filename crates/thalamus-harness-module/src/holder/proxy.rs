@@ -503,6 +503,7 @@ fn answer_head(
     status: StatusCode,
     headers: &header::HeaderMap,
     body: ProxyBody,
+    prompt: bool,
 ) -> Response<ProxyBody> {
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -510,6 +511,14 @@ fn answer_head(
         if !hop_by_hop(name) {
             response.headers_mut().append(name.clone(), value.clone());
         }
+    }
+    if prompt {
+        // This marker reaches only the module's prompt caller. Reads, holder-made
+        // failures and replays must not claim that the host answered a live POST.
+        response.headers_mut().insert(
+            thalamus_harness_opencode::http::holder_headers::PROMPT_ANSWERED,
+            header::HeaderValue::from_static("true"),
+        );
     }
     response
 }
@@ -702,6 +711,7 @@ async fn read(
                 head.status,
                 &head.headers,
                 ProxyBody::forwarded(body, connection),
+                false,
             )
         }
         Ok(Err(error)) => host_failure(error),
@@ -761,6 +771,7 @@ async fn mutate(
     body: Incoming,
 ) -> Response<ProxyBody> {
     let (_generation, method, path) = mutation;
+    let prompt = method == "POST" && path.starts_with("/api/session/") && path.ends_with("/prompt");
     let (head_sender, head) = tokio::sync::oneshot::channel();
     let (frames, received) = tokio::sync::mpsc::channel(16);
     let budget = thalamus_harness_opencode::http::Mutation::for_request(&method, &path).budget();
@@ -844,7 +855,9 @@ async fn mutate(
         }
     });
     match head.await {
-        Ok(Ok((status, headers))) => answer_head(status, &headers, ProxyBody::channel(received)),
+        Ok(Ok((status, headers))) => {
+            answer_head(status, &headers, ProxyBody::channel(received), prompt)
+        }
         Ok(Err(error)) => host_failure(error),
         Err(_) => host_failure(CallError::Lost("the op's task ended".into())),
     }

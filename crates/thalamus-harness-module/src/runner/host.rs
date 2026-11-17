@@ -12,6 +12,21 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
+#[derive(Debug)]
+pub enum HandoverError {
+    HostNotReady,
+    Adapter(DeliverError),
+}
+
+impl std::fmt::Display for HandoverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HostNotReady => f.write_str("host not ready"),
+            Self::Adapter(error) => error.fmt(f),
+        }
+    }
+}
+
 /// Hold an adapter before it starts or reaches its host, before ledger admission.
 /// Tests use this to race a durable timeout against a delayed host connection.
 #[cfg(test)]
@@ -634,6 +649,17 @@ pub trait Host: Send + Sync {
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value>;
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
+    /// Runner hand-over, with a transient readiness refusal distinct from an adapter
+    /// failure. The refusal is in memory only; it never becomes a receipt variant.
+    async fn hand_over(
+        &self,
+        key: &str,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, HandoverError> {
+        self.deliver(key, request)
+            .await
+            .map_err(HandoverError::Adapter)
+    }
     /// In-memory evidence that only a transient host failure holds a due send. The
     /// runner stores the deadline, so losing this evidence on restart does not reset
     /// the wait; the first failed start attempt records the evidence again.

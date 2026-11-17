@@ -56,6 +56,9 @@ pub mod holder_headers {
     pub const SUBJECT: &str = "x-thalamus-op-subject";
     /// `true` on an answer the holder gave from an op's record rather than from the server.
     pub const REPLAYED: &str = "x-thalamus-op-replayed";
+    /// `true` only on a prompt response head forwarded from the host, not a holder
+    /// error or replay. Older holders omit it, so their errors remain unknown.
+    pub const PROMPT_ANSWERED: &str = "x-thalamus-prompt-answered";
 }
 
 /// HTTP mutations with their own completion budgets. A session import restores an entire
@@ -96,6 +99,9 @@ pub enum ClientError {
     /// The server holds nothing at the route (it answered 404).
     Gone,
     InvalidEndpoint,
+    /// A prompt POST received response headers, but its status or body was unusable.
+    /// Unlike a request with no answer, its outcome can be checked for non-forwarding.
+    PromptAnswered(Box<ClientError>),
     /// The server's holder proved the request never reached the server, so it did nothing
     /// there and its outcome is known: not sent.
     NotSent(NotSent),
@@ -137,6 +143,10 @@ impl std::error::Error for ClientError {}
 
 /// The largest reply [`Http::json`] takes.
 const JSON_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(test)]
+#[path = "prompt_response_tests.rs"]
+mod prompt_response_tests;
 
 pub(crate) struct Http {
     base: String,
@@ -426,10 +436,22 @@ impl Http {
         cap: usize,
         subject: Option<String>,
     ) -> Result<Option<Value>, ClientError> {
-        tokio::time::timeout(budget, async {
+        let prompt =
+            method == "POST" && path.starts_with("/api/session/") && path.ends_with("/prompt");
+        let mut answered = false;
+        let result = tokio::time::timeout(budget, async {
             let response = self.request_bytes(method, path, bytes, subject).await?;
+            answered = self.holder.is_none()
+                || response
+                    .headers()
+                    .get(holder_headers::PROMPT_ANSWERED)
+                    .is_some_and(|value| value.as_bytes() == b"true");
             if response.status() == 404 {
-                return Ok(None);
+                return if prompt {
+                    Err(ClientError::Gone)
+                } else {
+                    Ok(None)
+                };
             }
             // A route that answers with no content (OpenCode 2's deletes and commits)
             // succeeded with nothing to decode.
@@ -457,7 +479,14 @@ impl Http {
             ))
         })
         .await
-        .map_err(|_| ClientError::Transport)?
+        .unwrap_or(Err(ClientError::Transport));
+        result.map_err(|error| {
+            if prompt && answered && !matches!(error, ClientError::NotSent(_)) {
+                ClientError::PromptAnswered(Box::new(error))
+            } else {
+                error
+            }
+        })
     }
     /// The server-sent event stream at `path`.
     pub(crate) async fn stream_at(
@@ -793,7 +822,9 @@ mod keyed_interrupt_tests {
             .prompt("ses_1", serde_json::json!({"id":"msg_3"}))
             .await
             .unwrap_err();
-        assert!(matches!(untrusted, ClientError::InvalidResponse));
+        assert!(
+            matches!(untrusted, ClientError::PromptAnswered(error) if matches!(*error, ClientError::InvalidResponse))
+        );
         server.await.unwrap();
     }
 
@@ -874,7 +905,7 @@ mod keyed_interrupt_tests {
                 })
             )
         };
-        let invalid = format!("{:?}", ClientError::InvalidResponse);
+        let invalid = "InvalidResponse".to_owned();
         assert_eq!(
             seen.iter()
                 .map(|error| format!("{error:?}"))
@@ -902,7 +933,7 @@ mod keyed_interrupt_tests {
                 invalid.clone(),
                 invalid.clone(),
                 invalid.clone(),
-                invalid,
+                "PromptAnswered(InvalidResponse)".to_owned(),
             ]
         );
     }

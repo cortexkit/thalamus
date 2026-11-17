@@ -32,6 +32,7 @@ struct Report {
     loader: String,
     version: String,
     failed: BTreeSet<String>,
+    unusable: bool,
     heard: Instant,
     heard_ms: u64,
 }
@@ -100,6 +101,7 @@ impl Reports {
                 loader: loader.into(),
                 version: String::new(),
                 failed: BTreeSet::new(),
+                unusable: true,
                 heard: Instant::now(),
                 heard_ms: 0,
             });
@@ -108,6 +110,9 @@ impl Reports {
         }
         report.loader = loader.into();
         report.version = version.into();
+        report.unusable = version == "none"
+            || header("x-thalamus-plugin-failed")
+                .is_some_and(|failed| failed.split(',').any(|failed| failed.trim() == version));
         report.failed.extend(
             header("x-thalamus-plugin-failed")
                 .into_iter()
@@ -122,12 +127,23 @@ impl Reports {
 
     /// Setup reports `none` before its first import. That report is useful on health,
     /// but cannot prove that the location is ready to receive a prompt.
+    #[cfg(test)]
     pub(crate) fn reported(&self, location: &str) -> bool {
+        self.readiness(location) == Some(true)
+    }
+
+    /// An explicit unusable report outranks a plugin listing: that listing describes
+    /// the loader, not whether it has a working version. Stale successes need a probe.
+    pub(crate) fn readiness(&self, location: &str) -> Option<bool> {
         let state = self.state.lock().unwrap();
-        state
-            .reports
-            .get(location)
-            .is_some_and(|r| r.version != "none" && r.heard >= state.since)
+        let report = state.reports.get(location)?;
+        if report.unusable {
+            Some(false)
+        } else if report.heard >= state.since {
+            Some(true)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn reset(&self) {

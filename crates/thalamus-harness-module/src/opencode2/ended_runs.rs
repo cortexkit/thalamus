@@ -43,28 +43,38 @@ struct NextServer(Arc<Client>);
 #[async_trait::async_trait]
 impl crate::runner::held_ends::NextHost for NextServer {
     async fn withdraw_unstored(&self, session: &str, message: &str) -> Result<bool, String> {
-        let stored = || async {
-            self.0
-                .message(session, message)
-                .await
-                .map(|found| found.is_some())
-                .map_err(|error| error.to_string())
-        };
-        if stored().await? {
-            return Ok(false);
-        }
-        // A session the server doesn't hold says nothing of what the ended one stored.
-        if withdraw_parked(&self.0, session, message)
-            .await
-            .map_err(|error| error.to_string())?
-            .is_none()
-        {
-            return Ok(false);
-        }
-        // Read again once it is withdrawn: anything that woke the session in between, a
-        // person's attached terminal say, would have run the prompt and stored it.
-        Ok(!stored().await?)
+        withdraw_unstored(&self.0, session, message).await
     }
+}
+
+/// Prove a prompt is neither stored nor waiting to run. Used after an answered prompt
+/// error and before ending a departed server's runs, so both paths use the same proof.
+pub(super) async fn withdraw_unstored(
+    client: &Client,
+    session: &str,
+    message: &str,
+) -> Result<bool, String> {
+    let stored = || async {
+        client
+            .message(session, message)
+            .await
+            .map(|found| found.is_some())
+            .map_err(|error| error.to_string())
+    };
+    if stored().await? {
+        return Ok(false);
+    }
+    // An unknown session cannot prove that the server never stored the prompt.
+    if withdraw_parked(client, session, message)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    // Read again once it is withdrawn: anything that woke the session in between,
+    // such as a person's attached terminal, would have run the prompt and stored it.
+    Ok(!stored().await?)
 }
 
 /// The holders folders of the module instances whose endings fail

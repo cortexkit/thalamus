@@ -48,6 +48,9 @@ use thalamus_harness_opencode::{
 pub mod driver;
 pub mod endpoint;
 mod loader;
+mod prompt;
+#[cfg(test)]
+mod prompt_tests;
 #[cfg(test)]
 pub(crate) mod retry_observation;
 pub(crate) use endpoint::plugin_protocol;
@@ -3355,6 +3358,14 @@ impl Host for Opencode2Host {
             .map_err(|_| DeliverError::TransportUnavailable)
     }
 
+    async fn hand_over(
+        &self,
+        key: &str,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, crate::runner::host::HandoverError> {
+        self.ready_handover(key, request).await
+    }
+
     /// Accept, choose and record the message id, hand over, then post. The id is
     /// recorded before posting, so a reply lost in transit leaves a receipt whose message
     /// the session's history settles.
@@ -3501,19 +3512,12 @@ impl Host for Opencode2Host {
                     .collect(),
             );
         }
-        let delivered = match self.loader_ready(&client, &session.0).await {
-            Ok(()) => client.prompt(&session.0, body).await,
-            Err(message) => Err(thalamus_harness_opencode::http::ClientError::NotSent(
-                thalamus_harness_opencode::http::NotSent {
-                    cause: thalamus_harness::ledger::not_forwarded_causes::NOT_FORWARDED,
-                    blocking: None,
-                    message: Some(message),
-                },
-            )),
-        };
+        let delivered = self
+            .checked_prompt(&client, &session.0, &message, body)
+            .await;
         match delivered {
             Ok(_) => Ok(receipt),
-            // Its holder proved the prompt never reached the server: it can never land.
+            // The prompt provably never reached the model and cannot run later.
             Err(thalamus_harness_opencode::http::ClientError::NotSent(not_sent)) => {
                 let blocked_by = not_sent
                     .blocking
@@ -3557,7 +3561,7 @@ impl Host for Opencode2Host {
                     &thalamus_harness_opencode::http::ClientError::NotSent(not_sent.clone()),
                 );
                 tracing::warn!(target: "opencode2", delivery = %id.0, blocking = ?not_sent.blocking,
-                    "a delivery's post never reached the server; it is recorded as not sent");
+                    "a delivery's prompt was never forwarded; it is recorded as not sent");
                 Ok(self
                     .ledger
                     .lock()
@@ -3568,7 +3572,7 @@ impl Host for Opencode2Host {
             }
             Err(error) => {
                 self.input_failed(&session.0, &message, &error);
-                tracing::warn!(target: "opencode2", %error, delivery = %id.0, "a delivery's post had no answer; its message settles it");
+                tracing::warn!(target: "opencode2", %error, delivery = %id.0, "a delivery's post could not be settled; its message settles it");
                 self.ledger
                     .lock()
                     .unwrap()
