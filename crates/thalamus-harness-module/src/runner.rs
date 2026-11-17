@@ -86,6 +86,7 @@ pub(crate) mod length_refusal_support;
 pub(crate) mod stand_in;
 mod structured;
 pub(crate) mod subscribe;
+mod sweep;
 #[cfg(test)]
 pub(crate) mod test_providers;
 #[cfg(test)]
@@ -94,6 +95,8 @@ mod tests;
 mod tests_isolation;
 #[cfg(test)]
 mod tests_length_refusal;
+#[cfg(test)]
+mod tests_sweep_cost;
 #[cfg(test)]
 mod tests_sweep_sets;
 mod turn_events;

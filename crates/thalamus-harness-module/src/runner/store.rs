@@ -600,6 +600,7 @@ impl Tx<'_> {
             .optional()?;
         #[cfg(test)]
         if let Some(record) = &record {
+            super::tests_sweep_cost::decoded(std::any::type_name::<T>(), record.len());
             if std::any::type_name::<T>().ends_with("SessionRecord") {
                 let mut counts = RECORD_DECODES.lock().unwrap_or_else(|p| p.into_inner());
                 let entry = counts.entry(self.session_ref.to_owned()).or_default();
@@ -608,6 +609,40 @@ impl Tx<'_> {
             }
         }
         record.map(|t| self.decode_row(&t)).transpose()
+    }
+
+    /// Read only these JSON paths, in order, as a read-only view of the session.
+    /// SQLite returns a JSON array, which serde can decode into a struct in field
+    /// order. The view must not be written back: it omits the rest of the record.
+    pub(crate) fn session_projection<T: DeserializeOwned>(
+        &self,
+        paths: &[&str],
+    ) -> rusqlite::Result<Option<T>> {
+        assert!(
+            paths.len() > 1,
+            "a session projection is an array of members"
+        );
+        let parameters = (2..paths.len() + 2)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT json_extract(record,{parameters}) FROM harness_runner_session WHERE session_ref=?1");
+        let raw = self
+            .tx
+            .query_row(
+                &sql,
+                rusqlite::params_from_iter(
+                    std::iter::once(self.session_ref).chain(paths.iter().copied()),
+                ),
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        raw.map(|raw| {
+            #[cfg(test)]
+            super::tests_sweep_cost::decoded(std::any::type_name::<T>(), raw.len());
+            self.decode_row(&raw)
+        })
+        .transpose()
     }
     pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
         self.put_session_kind(record, now, false)
@@ -1796,6 +1831,7 @@ impl Store {
     /// A read in one transaction, so the records it sees come from one snapshot. It runs
     /// on one of the store's read connections ([`Store::snapshot`]), so it never waits
     /// for the writer; it can queue no events and write nothing.
+    #[cfg_attr(test, track_caller)]
     pub fn read<T>(
         &self,
         session_ref: &str,
@@ -1909,11 +1945,14 @@ impl Store {
     /// message body from the harness. A read that needs bodies picks its entries' index
     /// rows here and reads the bodies once the connection is released
     /// ([`Store::entries_later`]).
+    #[cfg_attr(test, track_caller)]
     pub fn snapshot<T>(
         &self,
         session_ref: &str,
         f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
+        #[cfg(test)]
+        let _cost = super::tests_sweep_cost::read();
         let changed = std::cell::RefCell::new(None);
         self.db
             .with_read(|connection| {

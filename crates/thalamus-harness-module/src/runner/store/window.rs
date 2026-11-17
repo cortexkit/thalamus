@@ -113,6 +113,10 @@ impl Tx<'_> {
     pub(crate) fn window_session_is_legacy(&self) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=?1 AND json_extract(s.record,'$.expired_at') IS NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage')))", [self.session_ref], |r| r.get(0))
     }
+    pub(crate) fn has_window_on(&self, lineage: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2)",
+            rusqlite::params![self.session_ref, lineage], |row| row.get(0))
+    }
     /// Shared open/watch state. The admitted session bit, not the presence of a
     /// provider, decides whether new messages render tags.
     pub(crate) fn window_head(&self, lineage: &str) -> rusqlite::Result<WindowHead> {

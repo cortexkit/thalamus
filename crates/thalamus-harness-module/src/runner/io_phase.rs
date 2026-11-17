@@ -1,10 +1,9 @@
 use super::{session_lock::SessionGuard, Runner};
 use serde_json::{json, Value};
 
-/// The members of a session record the check below compares. Decoding only these lets
-/// serde skip the rest of the record (a head's record holds its whole plan, hundreds of
-/// kilobytes) without building it, and this check runs around every call to a host.
-#[derive(serde::Deserialize, Default)]
+/// The members of a session record the check below compares. Selecting only these
+/// avoids copying and scanning the large plan-change payload around every host call.
+#[derive(serde::Deserialize, Default, Debug, PartialEq)]
 #[serde(default)]
 struct IoMembers {
     lineage: Value,
@@ -14,6 +13,77 @@ struct IoMembers {
     expired_at: Value,
     ended_reason: Value,
     render_tags: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{stand_in, tests_sweep_cost};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn io_identity_projects_the_same_members_without_the_large_change_payload() {
+        let rig = stand_in::fixture();
+        let owner = stand_in::owner();
+        rig.call(
+            &owner,
+            "session.send",
+            crate::runner::tests::send("hello", "first"),
+        )
+        .await
+        .unwrap();
+        let reference = owner.session_ref().unwrap();
+        rig.handover_finished(&reference).await;
+        let mut session = rig.runner.session(&reference).unwrap().unwrap();
+        session.lineage_no = (1_u64 << 53) + 1;
+        tests_sweep_cost::large_change(&mut session, 24);
+        rig.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&session, rig.runner.now()))
+            .unwrap();
+        let full: IoMembers = serde_json::from_value(json!(&session)).unwrap();
+        let (projected, bytes) = tests_sweep_cost::decoded_bytes(|| {
+            rig.runner
+                .store
+                .snapshot(&reference, |tx| {
+                    tx.session_projection::<IoMembers>(&[
+                        "$.lineage",
+                        "$.lineage_no",
+                        "$.host",
+                        "$.parked",
+                        "$.expired_at",
+                        "$.ended_reason",
+                        "$.render_tags",
+                    ])
+                })
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(projected, full);
+        assert!(
+            bytes < 1024,
+            "identity decoded {bytes} bytes of unrelated state"
+        );
+        let (version, bytes) =
+            tests_sweep_cost::decoded_bytes(|| rig.runner.io_version(&reference).unwrap());
+        assert_eq!(
+            version.session,
+            json!({
+                "lineage": full.lineage, "lineage_no": full.lineage_no, "host": full.host,
+                "parked": full.parked, "expired_at": full.expired_at,
+                "ended_reason": full.ended_reason, "render_tags": full.render_tags,
+            })
+        );
+        assert!(
+            bytes < 1024,
+            "I/O check decoded {bytes} bytes of unrelated state"
+        );
+        assert_eq!(
+            json!(rig.runner.session(&reference).unwrap().unwrap()),
+            json!(session),
+            "a projection must not replace the stored change state"
+        );
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -69,7 +139,17 @@ pub(super) fn io_waits(reference: &str) -> u64 {
 impl Runner {
     fn io_version(&self, reference: &str) -> Result<Version, crate::Error> {
         let (session, transport, entries, _) = self.store.snapshot(reference, |tx| {
-            let row = tx.session::<IoMembers>()?.unwrap_or_default();
+            let row = tx
+                .session_projection::<IoMembers>(&[
+                    "$.lineage",
+                    "$.lineage_no",
+                    "$.host",
+                    "$.parked",
+                    "$.expired_at",
+                    "$.ended_reason",
+                    "$.render_tags",
+                ])?
+                .unwrap_or_default();
             let retired = !row.expired_at.is_null();
             // A retained tombstone names the erased lineage until fresh admission.
             // Its content catalog and compaction state no longer belong to a window.

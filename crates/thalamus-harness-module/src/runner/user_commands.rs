@@ -230,6 +230,29 @@ impl Runner {
             return Ok(());
         }
         self.offer_late_sources(session_ref, session);
+        self.poll_commands(session_ref).await
+    }
+
+    pub(super) async fn poll_sweep_user_commands(
+        &self,
+        session_ref: &str,
+        session: &super::sweep::SweepSession,
+    ) -> Result<(), Refusal> {
+        if session.ended_reason.is_some() || session.expired_at.is_some() {
+            self.command_tasks.forget_session(session_ref);
+            return Ok(());
+        }
+        self.offer_sources(
+            session_ref,
+            session.scope.as_ref(),
+            session.providers(),
+            &session.harness,
+            &session.session,
+        );
+        self.poll_commands(session_ref).await
+    }
+
+    async fn poll_commands(&self, session_ref: &str) -> Result<(), Refusal> {
         self.expire_commands_if_needed(session_ref)?;
         let now = self.now();
         if !self
@@ -301,9 +324,6 @@ impl Runner {
     /// entry until the module acknowledges it, also one for a call nobody waits for any
     /// more (the module restarted, or the call gave up).
     fn offer_late_sources(&self, session_ref: &str, session: &SessionRecord) {
-        let (Some(plans), Some(scope)) = (&self.plans, &session.launch.scope) else {
-            return;
-        };
         let providers: std::collections::BTreeSet<&str> = session
             .launch
             .selections
@@ -317,13 +337,36 @@ impl Runner {
                     .map(|command| command.provider.as_str()),
             )
             .collect();
+        self.offer_sources(
+            session_ref,
+            session.launch.scope.as_ref(),
+            providers,
+            &session.harness,
+            &session.session,
+        );
+    }
+
+    fn offer_sources(
+        &self,
+        session_ref: &str,
+        scope: Option<&crate::management::SessionScope>,
+        providers: std::collections::BTreeSet<&str>,
+        harness: &str,
+        session: &str,
+    ) {
+        let (Some(plans), Some(scope)) = (&self.plans, scope) else {
+            return;
+        };
         for provider in providers {
             crate::native_tools::keep_late_source(&self.ledger, provider, session_ref, || {
+                let bind = crate::native_tools::SessionBind {
+                    identity: subc_protocol::BindIdentity::new(harness, session),
+                };
                 Arc::new(crate::native_tools::RouteSource::opening(
                     plans.clone(),
                     provider,
-                    &session.session,
-                    Some(&session.session_bind()),
+                    session,
+                    Some(&bind),
                     scope.clone(),
                 ))
             });

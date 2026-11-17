@@ -1,0 +1,350 @@
+//! Opt-in CPU accounting for the sweep's stand-in measurement. The hooks do no clock
+//! reads unless the measuring test has enabled them on its current thread.
+use super::*;
+use std::cell::RefCell;
+use std::panic::Location;
+use std::time::Duration;
+
+#[derive(Default)]
+struct Profile {
+    counts: BTreeMap<&'static str, usize>,
+    reads: BTreeMap<String, (usize, u64)>,
+    decodes: BTreeMap<&'static str, (usize, usize)>,
+}
+
+thread_local! {
+    static PROFILE: RefCell<Option<Profile>> = const { RefCell::new(None) };
+}
+
+pub(super) fn count(name: &'static str, n: usize) {
+    PROFILE.with_borrow_mut(|profile| {
+        if let Some(profile) = profile {
+            *profile.counts.entry(name).or_default() += n;
+        }
+    });
+}
+
+pub(super) fn decoded(name: &'static str, bytes: usize) {
+    PROFILE.with_borrow_mut(|profile| {
+        if let Some(profile) = profile {
+            let entry = profile.decodes.entry(name).or_default();
+            entry.0 += 1;
+            entry.1 += bytes;
+        }
+    });
+}
+
+fn cpu_us() -> u64 {
+    let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
+}
+
+pub(super) struct ReadCost {
+    caller: &'static Location<'static>,
+    cpu: u64,
+}
+
+#[track_caller]
+pub(super) fn read() -> Option<ReadCost> {
+    let caller = Location::caller();
+    PROFILE.with_borrow(|profile| {
+        profile.as_ref().map(|_| ReadCost {
+            caller,
+            cpu: cpu_us(),
+        })
+    })
+}
+
+impl Drop for ReadCost {
+    fn drop(&mut self) {
+        let spent = cpu_us() - self.cpu;
+        PROFILE.with_borrow_mut(|profile| {
+            if let Some(profile) = profile {
+                let caller = format!("{}:{}", self.caller.file(), self.caller.line());
+                let entry = profile.reads.entry(caller).or_default();
+                entry.0 += 1;
+                entry.1 += spent;
+            }
+        });
+    }
+}
+
+fn owner_of(n: usize) -> Binding {
+    let mut owner = stand_in::owner();
+    owner.identity = BindIdentity::new(crate::opencode2::HARNESS, format!("cost{n}"));
+    owner
+}
+
+fn large_plan(rig: &stand_in::Fixture) -> Value {
+    let mut tools = Vec::new();
+    for n in 0..50 {
+        let name = format!("tool{n:02}");
+        tools.push(json!({"name": name, "capabilities": []}));
+        rig.provider.tool_descriptions.lock().unwrap().insert(
+            ("aft".into(), name.clone()),
+            "Read or update the selected project resource. Validate the path and report errors without changing unrelated resources. ".repeat(17),
+        );
+        rig.provider.tool_schemas.lock().unwrap().insert(
+            ("aft".into(), name),
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "The project-relative resource path. ".repeat(5)},
+                "content": {"type": "string", "description": "The replacement resource content. ".repeat(5)},
+                "mode": {"type": "string", "enum": ["read", "update", "create"]}
+            }, "required": ["path"], "additionalProperties": false}),
+        );
+    }
+    let mut plan = tests::worker_plan();
+    plan["tool_items"] = json!([{"provider": "aft", "params": {}}]);
+    plan["composition"]["providers"] = json!([
+        {"provider": "aft", "tools": tools},
+        {"provider": "prefrontal-core", "tools": []}
+    ]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+pub(super) fn large_change(session: &mut SessionRecord, n: usize) {
+    let first: cortexkit_compaction_view::render::PlanItem = serde_json::from_value(json!({
+        "item": "insert", "id": "summary", "role": "user",
+        "texts": ["The earlier conversation established the following project context. ".repeat((80_000 + n * 12_300) / 68)]
+    })).unwrap();
+    session.change.last_request = Some(super::plan_notes::RequestMark {
+        route: Some("provider/model".into()),
+        first: Some(super::plan_notes::First::Plan { item: Some(first) }),
+        run_id: Some("prior-run".into()),
+    });
+    session.change.refreshes = (0..10).map(|generation| super::session_change::AcceptedRefresh {
+        generation, plan_identity: format!("prior-plan-{generation}"), policy: "notes_until_rebuild".into(),
+        answer: json!({"generation": generation, "detail": "Earlier accepted plan change. ".repeat(110)}),
+        required: false, system_note: None,
+    }).collect();
+    session.change.pending = Some(serde_json::from_value(json!({
+        "generation": 11, "policy": "notes_until_rebuild", "plan_identity": "pending-plan",
+        "accepted_lineage": session.lineage, "selections": [], "tools": [],
+        "tools_changed": false, "baseline": session.baseline, "system_changed": false,
+        "removed": [], "system_note": "The pending plan keeps the current behaviour. ".repeat(200)
+    })).unwrap());
+    session.change.pending_since_ms = Some(session.last_activity);
+    session.change.notes = vec![super::plan_notes::PlanNote {
+        generation: 11,
+        run_id: "prior-run".into(),
+        after: "prior-prompt".into(),
+        texts: vec!["The owner's pending plan change is described here. ".repeat(100)],
+        form: "system".into(),
+        route: "provider/model".into(),
+        at_ms: session.last_activity,
+        lost_at_ms: None,
+    }];
+}
+
+pub(super) fn decoded_bytes<T>(read: impl FnOnce() -> T) -> (T, usize) {
+    PROFILE.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Profile::default());
+    });
+    let value = read();
+    let profile = PROFILE.with_borrow_mut(|slot| slot.take().unwrap());
+    (
+        value,
+        profile.decodes.values().map(|(_, bytes)| bytes).sum(),
+    )
+}
+
+pub(super) async fn decoded_bytes_async<F: std::future::Future>(read: F) -> (F::Output, usize) {
+    PROFILE.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Profile::default());
+    });
+    let value = read.await;
+    let profile = PROFILE.with_borrow_mut(|slot| slot.take().unwrap());
+    (
+        value,
+        profile.decodes.values().map(|(_, bytes)| bytes).sum(),
+    )
+}
+
+fn print_profile(profile: Profile, ticks: usize) {
+    for (name, n) in profile.counts {
+        println!(
+            "cause {name}: {n} total, {:.2}/tick",
+            n as f64 / ticks as f64
+        );
+    }
+    for (name, (n, bytes)) in profile.decodes {
+        println!("decode {name}: {n} rows, {bytes} bytes");
+    }
+    let mut reads: Vec<_> = profile.reads.into_iter().collect();
+    reads.sort_by_key(|(_, (_, cpu))| std::cmp::Reverse(*cpu));
+    for (caller, (n, cpu)) in reads {
+        println!("read {caller}: {n} calls, {cpu} us CPU");
+    }
+}
+
+/// One minute's backstop pass, with intake writes five times per watcher tick. Both
+/// clocks advance without sleeping; CPU is measured only while the sweep runs, not
+/// during setup or intake. Run alone in release mode with `--ignored --nocapture`.
+#[tokio::test(start_paused = true)]
+#[ignore = "a measurement: run in release mode with --ignored --nocapture"]
+async fn sweep_cost_with_frozen_plans_and_intake() {
+    let rig = stand_in::fixture();
+    rig.host
+        .in_place
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let plan = large_plan(&rig);
+    let mut busy = Vec::new();
+    for n in 0..1_330 {
+        let owner = owner_of(n);
+        rig.call(
+            &owner,
+            "session.send",
+            json!({"prompt": "hello", "send_id": "first", "plan": plan}),
+        )
+        .await
+        .unwrap();
+        let reference = owner.session_ref().unwrap();
+        rig.handover_finished(&reference).await;
+        rig.observe(&reference).await;
+        let native = rig
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .host
+            .unwrap()
+            .id;
+        if n < 10 {
+            busy.push((reference, native.0));
+        } else {
+            rig.host.answer(&native.0, "done");
+            rig.observe(&reference).await;
+        }
+        if n < 30 {
+            let mut session = rig
+                .runner
+                .session(&owner.session_ref().unwrap())
+                .unwrap()
+                .unwrap();
+            session.head = true;
+            if n < 25 {
+                large_change(&mut session, n);
+            }
+            rig.runner
+                .store
+                .write(&owner.session_ref().unwrap(), |tx| {
+                    tx.put_session(&session, rig.runner.now())
+                })
+                .unwrap();
+        }
+    }
+    let sample = rig.runner.session(&busy[0].0).unwrap().unwrap();
+    let row_bytes: usize = rig
+        .store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT length(record) FROM harness_runner_session WHERE session_ref=?1",
+                [&busy[0].0],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    println!("sessions=1330 busy=10 tools={} tool_bytes={} whole_record_bytes={} stored_record_bytes={row_bytes}",
+        sample.frozen[super::session_change::HOST_TOOLS].as_array().unwrap().len(),
+        serde_json::to_vec(&sample.frozen[super::session_change::HOST_TOOLS]).unwrap().len(),
+        serde_json::to_vec(&sample).unwrap().len());
+    let mut history_sends = 0;
+    for (n, (reference, _)) in busy.iter().enumerate() {
+        let count = 1_500 + n * 275;
+        let mut seed: SendRecord = rig
+            .runner
+            .store
+            .snapshot(reference, |tx| Ok(tx.sends::<SendRecord>()?.pop()))
+            .unwrap()
+            .unwrap();
+        seed.prompt = None;
+        seed.reconcile_deadline_ms = None;
+        for field in 0..10 {
+            seed.fields
+                .insert(format!("historical-field-{field}"), "a".repeat(64));
+        }
+        rig.runner
+            .store
+            .write(reference, |tx| {
+                for i in 0..count {
+                    let mut send = seed.clone();
+                    send.send_id = format!("history-{i}");
+                    send.run_id = format!("history-run-{i}");
+                    send.delivery_id = format!("history-delivery-{i}");
+                    send.delivered = Some(Delivered::new(if i % 3 == 0 { "step" } else { "turn" }));
+                    tx.put_send(&send.send_id, &send)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        history_sends += count;
+    }
+    println!("historical accepted/delivered sends={history_sends}, per busy session=1500..3975");
+    let large_rows: (usize, usize, usize) = rig.store.with_conn(|c| c.query_row(
+        "SELECT count(*), min(length(record)), max(length(record)) FROM harness_runner_session WHERE length(record)>100000", [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    )).unwrap();
+    println!(
+        "large inline change rows: {large_rows:?}; sample change bytes={}",
+        serde_json::to_vec(&sample.change).unwrap().len()
+    );
+    let live_send_index: String = rig
+        .store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='harness_runner_live_send'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    println!("live-send index: {live_send_index}");
+    // Long-idle sessions have already stopped their private host. Keep thirty heads,
+    // ten of them running; the other 1,300 are parked before timing starts.
+    rig.clock
+        .fetch_add(61_000, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..4 {
+        rig.runner.sweep().await;
+    }
+    // Skip the initial full sweep; measure a whole subsequent backstop pass.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let mut ticks = Vec::new();
+    let mut profile = Profile::default();
+    for tick in 0..60 {
+        for pass in 0..5 {
+            tokio::time::advance(Duration::from_millis(200)).await;
+            rig.clock
+                .fetch_add(200, std::sync::atomic::Ordering::SeqCst);
+            for (reference, native) in &busy {
+                rig.host.sessions.lock().unwrap().get_mut(native).unwrap().rows.push(json!({
+                    "id": format!("cost-{tick}-{pass}"), "type": "assistant",
+                    "time": {"created": tick * 1000 + pass * 200, "completed": tick * 1000 + pass * 200},
+                    "finish": "tool-calls", "content": [{"type": "text", "text": "Working on the next part."}]
+                }));
+                rig.runner.catch_up(reference).await;
+            }
+        }
+        PROFILE.with_borrow_mut(|slot| *slot = Some(profile));
+        let cpu = cpu_us();
+        rig.runner.sweep().await;
+        ticks.push(cpu_us() - cpu);
+        profile = PROFILE.with_borrow_mut(|slot| slot.take().unwrap());
+    }
+    let total: u64 = ticks.iter().sum();
+    ticks.sort_unstable();
+    println!(
+        "sweep CPU: {} ticks, mean {} us, p50 {} us, p95 {} us, max {} us",
+        ticks.len(),
+        total / ticks.len() as u64,
+        ticks[30],
+        ticks[57],
+        ticks[59]
+    );
+    print_profile(profile, ticks.len());
+}

@@ -625,6 +625,10 @@ impl Runner {
     /// Only durable window and run metadata can authorize skipping a relaunch.
     /// Missing or unreadable evidence keeps the ordinary eager recovery path.
     pub(super) fn quiescent(&self, reference: &str) -> bool {
+        self.quiescent_with_restore(reference, None)
+    }
+
+    pub(super) fn quiescent_with_restore(&self, reference: &str, restored: Option<bool>) -> bool {
         let proven = || -> Result<bool, Error> {
             if self.cut_work_pending(reference)? {
                 return Ok(false);
@@ -632,9 +636,12 @@ impl Runner {
             self.store.snapshot(reference, |tx| {
                 let (_, transport) = tx.transport()?;
                 let runs: Vec<super::read::RunMeta> = tx.run_summaries()?;
-                let restored = tx
-                    .session::<Value>()?
-                    .is_some_and(|session| session["restore_recovery"] == true);
+                let restored = match restored {
+                    Some(restored) => restored,
+                    None => tx
+                        .session_projection::<(Value, Value)>(&["$.restore_recovery", "$.lineage"])?
+                        .is_some_and(|(restored, _)| restored == true),
+                };
                 Ok(!restored
                     && transport.is_object()
                     && transport["ingest_error"].is_null()
@@ -664,10 +671,10 @@ impl Runner {
         proven().unwrap_or(false)
     }
 
-    /// When [`Self::park_if_idle`] next asks whether `session`'s private host may stop:
+    /// When [`Self::park_if_idle_from`] next asks whether the private host may stop:
     /// `None` once its idle wait has passed, else the time of the runner's clock at which
     /// it passes. A host event since moves that time on, so it is a lower bound.
-    pub(super) fn idle_wait_ends(&self, reference: &str, session: &SessionRecord) -> Option<u64> {
+    pub(super) fn idle_wait_ends(&self, reference: &str, last_activity: u64) -> Option<u64> {
         let event_at = self
             .lifecycle
             .sessions
@@ -675,7 +682,7 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .get(reference)
             .map_or(0, |activity| activity.event_at);
-        let quiet_since = session.last_activity.max(event_at);
+        let quiet_since = last_activity.max(event_at);
         // The same comparison `park_if_idle` makes.
         (self.now().saturating_sub(quiet_since) < self.lifecycle.idle_ms)
             .then(|| quiet_since.saturating_add(self.lifecycle.idle_ms))
@@ -784,54 +791,80 @@ impl Runner {
 
     /// A watcher-only check over indexed live records and the bounded transport
     /// state, never the transcript or the list of historical runs and deliveries.
+    #[cfg(test)]
     pub(super) async fn park_if_idle(
         &self,
         reference: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
-        let Some(mut session) = self
-            .store
-            .snapshot(reference, |tx| tx.session::<SessionRecord>())?
+        let Some(session) = self
+            .sweep_session(reference)
+            .map_err(|error| error.message)?
         else {
             return Ok(());
         };
-        // An owner's change waiting for a run boundary applies at the first idle check,
-        // heads included, and before this session could be parked. Boxed, so its restart
-        // path doesn't enlarge every idle check's future.
-        if session.change.pending.is_some() || session.change.flush_requested {
-            Box::pin(self.apply_change(reference, guard)).await?;
-            let Some(current) = self
-                .store
-                .snapshot(reference, |tx| tx.session::<SessionRecord>())?
-            else {
-                return Ok(());
-            };
-            session = current;
+        self.park_if_idle_from(reference, &session, guard).await?;
+        Ok(())
+    }
+
+    /// Decide from the visit's facts; only an actual change or park loads a writable
+    /// session. After external I/O the action still uses its original guarded rereads.
+    pub(super) async fn park_if_idle_from(
+        &self,
+        reference: &str,
+        facts: &super::sweep::SweepSession,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Option<super::sweep::SweepSession>, Error> {
+        let mut updated = None;
+        let mut session = facts;
+        let has_change =
+            session.pending_policy.is_some() || session.flush_requested.unwrap_or(false);
+        if has_change
+            && session.change_due(self.now())
+            && !session.parked()
+            && session.host.is_some()
+            && session.ended_reason.is_none()
+            && session.expired_at.is_none()
+        {
+            let host = self
+                .hosts
+                .get(&session.harness)
+                .ok_or("session harness unavailable")?;
+            let can_apply = session.pending_policy.is_none()
+                || !host.reinstalls_in_place()
+                || host.applies_between_runs();
+            if can_apply
+                && self.quiescent_with_restore(
+                    reference,
+                    Some(session.restore_recovery.unwrap_or(false)),
+                )
+            {
+                Box::pin(self.apply_change(reference, guard)).await?;
+                updated = self
+                    .sweep_session(reference)
+                    .map_err(|error| error.message)?;
+                let Some(current) = updated.as_ref() else {
+                    return Ok(None);
+                };
+                session = current;
+            }
         }
-        if session.parked
-            || session.head
+        if session.parked()
+            || session.head()
             || session.ended_reason.is_some()
             || session.host.is_none()
         {
-            return Ok(());
+            return Ok(updated);
         }
-        let event_at = self
-            .lifecycle
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(reference)
-            .map_or(0, |activity| activity.event_at);
         if self
-            .now()
-            .saturating_sub(session.last_activity.max(event_at))
-            < self.lifecycle.idle_ms
+            .idle_wait_ends(reference, session.last_activity)
+            .is_some()
         {
-            return Ok(());
+            return Ok(updated);
         }
         let pending = self.store.snapshot(reference, |tx| {
-            let runs: Vec<RunRecord> = tx.live_runs()?;
-            let sends: Vec<SendRecord> = tx.live_sends()?;
+            let runs: Vec<RunRecord> = tx.live_runs_on(&session.lineage)?;
+            let sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
             Ok(runs
                 .iter()
                 .any(|run| run.lineage == session.lineage && !run.terminal())
@@ -843,22 +876,28 @@ impl Runner {
                 })
                 || tx.commands_pending()?)
         })?;
-        if !pending
-            && matches!(
-                self.session_io(
-                    reference,
-                    guard,
-                    self.host_for(&session)?
-                        .state(&session.key, &session.host.as_ref().unwrap().id)
+        if pending {
+            return Ok(updated);
+        }
+        let Some(mut full) = self.session(reference).map_err(|error| error.message)? else {
+            return Ok(updated);
+        };
+        if matches!(
+            self.session_io(
+                reference,
+                guard,
+                self.host_for(&full)?.state(
+                    &full.key,
+                    &full.host.as_ref().ok_or("session host vanished")?.id
                 )
-                .await?,
-                Ok((host::HostState::Idle, _))
             )
-        {
-            self.park_quiescent(reference, &mut session, guard, false)
+            .await?,
+            Ok((host::HostState::Idle, _))
+        ) {
+            self.park_quiescent(reference, &mut full, guard, false)
                 .await?;
         }
-        Ok(())
+        Ok(Some(super::sweep::SweepSession::from(&full)))
     }
 }
 

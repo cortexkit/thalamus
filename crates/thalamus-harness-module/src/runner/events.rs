@@ -3352,6 +3352,26 @@ impl Runner {
     /// When the lineage expires: wall-clock last activity plus its retention, and never
     /// while a run has not ended. `None` while it has not expired.
     pub(super) fn expiry(&self, session_ref: &str, session: &SessionRecord) -> Option<u64> {
+        self.expiry_for(
+            session_ref,
+            &session.lineage,
+            session.retention,
+            session.last_activity,
+        )
+    }
+
+    fn expiry_for(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        retention: Option<u64>,
+        last_activity: u64,
+    ) -> Option<u64> {
+        let seconds = retention?;
+        let at = last_activity.saturating_add(seconds.saturating_mul(1000));
+        if self.now() < at {
+            return None;
+        }
         if !self
             .store
             .snapshot(session_ref, |tx| tx.deferred_interrupts())
@@ -3360,11 +3380,11 @@ impl Runner {
         {
             return None;
         }
-        let seconds = session.retention?;
         let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.live_runs()).ok()?;
-        if runs.iter().any(|r| {
-            r.lineage == session.lineage && matches!(r.state.as_str(), "pending" | "active")
-        }) {
+        if runs
+            .iter()
+            .any(|r| r.lineage == lineage && matches!(r.state.as_str(), "pending" | "active"))
+        {
             return None;
         }
         let sends: Vec<SendRecord> = self
@@ -3372,7 +3392,7 @@ impl Runner {
             .snapshot(session_ref, |tx| tx.live_sends())
             .ok()?;
         if sends.iter().any(|s| {
-            s.lineage == session.lineage
+            s.lineage == lineage
                 && s.state == SendState::Accepted
                 && s.delivery.is_empty()
                 && s.ordered
@@ -3381,10 +3401,7 @@ impl Runner {
         }) {
             return None;
         }
-        let at = session
-            .last_activity
-            .saturating_add(seconds.saturating_mul(1000));
-        (self.now() >= at).then_some(at)
+        Some(at)
     }
 
     /// Tombstone an expired lineage, then delete its transcript and every runner-held
@@ -3516,6 +3533,8 @@ impl Runner {
         }
         let now = self.now();
         let written = self.store.written.take();
+        #[cfg(test)]
+        super::tests_sweep_cost::count("written", written.len());
         {
             let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
             // The pass's share for this tick: what it has left, spread over the seconds
@@ -3529,6 +3548,8 @@ impl Runner {
                 .len()
                 .div_ceil(usize::try_from(seconds_left).unwrap_or(usize::MAX));
             let share: Vec<String> = sets.backstop.drain(..share).collect();
+            #[cfg(test)]
+            super::tests_sweep_cost::count("backstop", share.len());
             visits.extend(share.into_iter().map(|session| (session, true)));
             let due: Vec<String> = sets
                 .due
@@ -3536,6 +3557,11 @@ impl Runner {
                 .filter(|(_, at)| **at <= now)
                 .map(|(session, _)| session.clone())
                 .collect();
+            #[cfg(test)]
+            {
+                super::tests_sweep_cost::count("active", sets.active.len());
+                super::tests_sweep_cost::count("due", due.len());
+            }
             for session in written
                 .into_iter()
                 .chain(sets.active.iter().cloned())
@@ -3545,15 +3571,15 @@ impl Runner {
             }
         }
         let mut backfilled = false;
+        #[cfg(test)]
+        super::tests_sweep_cost::count("selected", visits.len());
         for (session_ref, listed) in visits {
             // A session found other than through the full list is visited only if that
             // list would name it, as before.
-            let next = if listed || self.swept(&session_ref) {
-                let next = self.sweep_visit(&session_ref).await;
+            let next = {
+                let next = self.sweep_visit(&session_ref, listed).await;
                 backfilled |= next.1;
                 next.0
-            } else {
-                Next::Gone
             };
             let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
             match next {
@@ -3580,23 +3606,13 @@ impl Runner {
         }
     }
 
-    /// Whether [`Store::session_refs`] names `session_ref`: a stored session that has
-    /// expired or holds a window for its lineage. A record that can't be read is named,
-    /// so its own visit reports it.
-    fn swept(&self, session_ref: &str) -> bool {
-        !matches!(
-            self.store
-                .snapshot(session_ref, |tx| tx.window_session_is_legacy()),
-            Ok(true)
-        )
-    }
-
     /// One session's visit by [`Self::sweep`]: what every sweep did for each session, and
     /// what the session needs next. Also answers whether a media backfill step ran, which
     /// may have finished the backfill's pass.
-    async fn sweep_visit(&self, session_ref: &str) -> (Next, bool) {
+    async fn sweep_visit(&self, session_ref: &str, listed: bool) -> (Next, bool) {
         #[cfg(test)]
         {
+            super::tests_sweep_cost::count("visited", 1);
             *self
                 .sweep_sets
                 .lock()
@@ -3623,6 +3639,8 @@ impl Runner {
                     "periodic sweeps have skipped this busy session for over 30 seconds");
             }
             // Whoever holds the session may leave work for the sweep: try again next tick.
+            #[cfg(test)]
+            super::tests_sweep_cost::count("now/locked", 1);
             return (Next::Now, false);
         };
         self.sweep_skips
@@ -3631,14 +3649,28 @@ impl Runner {
             .remove(session_ref);
         let mut _guard = Some(guard);
         if self.host_waiting(session_ref, None).is_err() {
+            #[cfg(test)]
+            super::tests_sweep_cost::count("now/held", 1);
             return (Next::Now, false);
         }
-        let session = match self.session(session_ref) {
+        let mut session = match self.sweep_session(session_ref) {
             Ok(Some(session)) => session,
             Ok(None) => return (Next::Gone, false),
             Err(_) => return (Next::At(Some(self.now().saturating_add(UNTIMED_MS))), false),
         };
-        if session.expired_at.is_some() || self.expiry(session_ref, &session).is_some() {
+        if !listed && !session.eligible {
+            return (Next::Gone, false);
+        }
+        if session.expired_at.is_some()
+            || self
+                .expiry_for(
+                    session_ref,
+                    &session.lineage,
+                    session.retention,
+                    session.last_activity,
+                )
+                .is_some()
+        {
             drop(_guard.take());
             // A send to the session expires it too. Holding the session's send gate
             // keeps the two from retiring the same lifetime and finishing its cleanup
@@ -3677,17 +3709,19 @@ impl Runner {
             return (Next::At(Some(self.now().saturating_add(UNTIMED_MS))), false);
         }
         if self.recovery_ready(session_ref).is_err() {
+            #[cfg(test)]
+            super::tests_sweep_cost::count("now/recovery", 1);
             return (Next::Now, false);
         }
         // Terminal user commands are deleted a day after they ended. Their time isn't
         // read here: the backstop pass deletes them at most one pass late. A command
         // still running keeps its session in `active`, for its pulls.
-        if let Err(error) = self.poll_user_commands(session_ref, &session).await {
+        if let Err(error) = self.poll_sweep_user_commands(session_ref, &session).await {
             tracing::warn!(target: "runner", ?error, "user command status pull will retry");
         }
         let state = self.store.snapshot(session_ref, |tx| {
-            let runs: Vec<RunRecord> = tx.live_runs()?;
-            let sends: Vec<SendRecord> = tx.live_sends()?;
+            let runs: Vec<RunRecord> = tx.live_runs_on(&session.lineage)?;
+            let sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
             let outstanding = !tx.deferred_interrupts()?.is_empty()
                 || runs
                     .iter()
@@ -3700,15 +3734,33 @@ impl Runner {
             Ok((outstanding, tx.commands_pending()?))
         });
         let (outstanding, commands) = state.as_ref().copied().unwrap_or((false, false));
-        let unquiet = session.parked && !self.quiescent(session_ref);
+        let unquiet = session.parked()
+            && !self.quiescent_with_restore(
+                session_ref,
+                Some(session.restore_recovery.unwrap_or(false)),
+            );
         if outstanding || unquiet {
-            if session.parked && self.awaken_guarded(session_ref, &mut _guard).await.is_err() {
+            if session.parked() && self.awaken_guarded(session_ref, &mut _guard).await.is_err() {
                 return (Next::Now, false);
             }
             self.observe_locked(session_ref, &mut _guard).await;
+            // Observation releases the lock for host I/O and may change lifecycle facts.
+            // Pass that fresh, narrow view to the idle check instead of rereading the full session record.
+            session = match self.sweep_session(session_ref) {
+                Ok(Some(session)) => session,
+                Ok(None) => return (Next::Gone, false),
+                Err(_) => return (Next::Now, false),
+            };
         }
-        if let Err(error) = self.park_if_idle(session_ref, &mut _guard).await {
-            tracing::warn!(target: "runner", %error, "idle private host stop will retry");
+        match self
+            .park_if_idle_from(session_ref, &session, &mut _guard)
+            .await
+        {
+            Ok(Some(current)) => session = current,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(target: "runner", %error, "idle private host stop will retry")
+            }
         }
         self.release_held(session_ref, &session).await;
         self.reseal_replies(session_ref, &session).await;
@@ -3730,12 +3782,31 @@ impl Runner {
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(session_ref);
         if state.is_err() || outstanding || unquiet || cut || (live && commands) || !released {
+            #[cfg(test)]
+            for (reason, present) in [
+                ("now/state_error", state.is_err()),
+                ("now/outstanding", outstanding),
+                ("now/unquiet", unquiet),
+                ("now/cut", cut),
+                ("now/commands", live && commands),
+                ("now/release", !released),
+            ] {
+                super::tests_sweep_cost::count(reason, usize::from(present));
+            }
             return (Next::Now, backfill == Next::Now);
         }
         let now = self.now();
         let mut next = backfill
             .and(self.reseal_next(session_ref, now))
             .and(self.change_visit(&session, now));
+        #[cfg(test)]
+        {
+            super::tests_sweep_cost::count("now/media", usize::from(backfill == Next::Now));
+            super::tests_sweep_cost::count(
+                "now/change",
+                usize::from(self.change_visit(&session, now) == Next::Now),
+            );
+        }
         if let Some(seconds) = session.retention {
             next = next.and(Next::At(Some(
                 session
@@ -3746,11 +3817,21 @@ impl Runner {
         // `park_if_idle` stops an idle private host once the session has been quiet for
         // the idle wait; a host event since moves that time on, and an early visit only
         // finds it again. Past it, the host wasn't idle yet: ask again each tick.
-        if !session.parked && !session.head && live && session.host.is_some() {
-            next = next.and(match self.idle_wait_ends(session_ref, &session) {
-                Some(ends) => Next::At(Some(ends)),
-                None => Next::Now,
-            });
+        if !session.parked() && !session.head() && live && session.host.is_some() {
+            #[cfg(test)]
+            super::tests_sweep_cost::count(
+                "now/idle_wait",
+                usize::from(
+                    self.idle_wait_ends(session_ref, session.last_activity)
+                        .is_none(),
+                ),
+            );
+            next = next.and(
+                match self.idle_wait_ends(session_ref, session.last_activity) {
+                    Some(ends) => Next::At(Some(ends)),
+                    None => Next::Now,
+                },
+            );
         }
         (next, backfill == Next::Now)
     }
@@ -3762,26 +3843,25 @@ impl Runner {
     /// pending make it due. A host that installs a change only at its next run's start
     /// (`run_start_surface`) takes it there, so a visit can do nothing for it and none is
     /// asked for.
-    fn change_visit(&self, session: &SessionRecord, now: u64) -> Next {
-        let Some(pending) = &session.change.pending else {
-            return if session.change.flush_requested {
+    fn change_visit(&self, session: &super::sweep::SweepSession, now: u64) -> Next {
+        let Some(_) = &session.pending_policy else {
+            return if session.flush_requested.unwrap_or(false) {
                 Next::Now
             } else {
                 Next::At(None)
             };
         };
-        let Ok(host) = self.host_for(session) else {
+        let Some(host) = self.hosts.get(&session.harness) else {
             return Next::Now;
         };
         if host.reinstalls_in_place() && !host.applies_between_runs() {
             return Next::At(None);
         }
-        if session.change.flush_requested || super::session_change::ready(session, pending, now) {
+        if session.change_due(now) {
             return Next::Now;
         }
         Next::At(
             session
-                .change
                 .pending_since_ms
                 .map(|since| since.saturating_add(super::plan_notes::PENDING_CEILING_MS)),
         )
@@ -3825,8 +3905,13 @@ impl Runner {
     /// in which a row changed while the harness was read is run again from its own
     /// cursor at the next sweep, and a failed batch waits [`RESEAL_RETRY`] before the
     /// pass tries again.
-    pub(crate) async fn reseal_replies(&self, session_ref: &str, session: &SessionRecord) {
-        if session.content.is_none() || !session.cleans_replies() {
+    pub(crate) async fn reseal_replies<'a>(
+        &self,
+        session_ref: &str,
+        session: impl Into<super::sweep::Maintenance<'a>>,
+    ) {
+        let session = session.into();
+        if !session.has_content || !session.cleans_replies {
             return;
         }
         if self
@@ -3836,7 +3921,7 @@ impl Runner {
         {
             return;
         }
-        let Ok(codec) = store::entry_codec::for_session(session) else {
+        let Ok(codec) = store::entry_codec::for_harness(session.harness) else {
             return;
         };
         let start = {
@@ -3928,15 +4013,20 @@ impl Runner {
     /// notes it, and this moves what was noted. A batch that fails, or in which a row
     /// changed while the harness was read, drops its notes; the next read of such a
     /// reply notes it again.
-    pub(crate) async fn reseal_found(&self, session_ref: &str, session: &SessionRecord) {
+    pub(crate) async fn reseal_found<'a>(
+        &self,
+        session_ref: &str,
+        session: impl Into<super::sweep::Maintenance<'a>>,
+    ) {
+        let session = session.into();
         if !self.store.content.earlier.any(session_ref) {
             return;
         }
         let mids = self.store.content.earlier.take(session_ref);
-        if !session.cleans_replies() {
+        if !session.cleans_replies {
             return;
         }
-        let Ok(codec) = store::entry_codec::for_session(session) else {
+        let Ok(codec) = store::entry_codec::for_harness(session.harness) else {
             return;
         };
         let found = mids.len();
@@ -3969,7 +4059,12 @@ impl Runner {
     /// Answers when the session's pass takes its next step: on the next tick after a
     /// step ran or couldn't read its progress, after a failed step's wait, and never
     /// once it has none left.
-    pub(crate) async fn backfill_media(&self, session_ref: &str, session: &SessionRecord) -> Next {
+    pub(crate) async fn backfill_media<'a>(
+        &self,
+        session_ref: &str,
+        session: impl Into<super::sweep::Maintenance<'a>>,
+    ) -> Next {
+        let session = session.into();
         use std::sync::atomic::Ordering;
         use store::media_backfill::Step;
         if session.harness != crate::opencode2::HARNESS
@@ -4000,7 +4095,7 @@ impl Runner {
         };
         let outcome = match step {
             Step::Scan { after } => self.scan_media_rows(session_ref, after).await,
-            Step::Read => self.read_media_batch(session_ref, session).await,
+            Step::Read => self.read_media_batch(session_ref, session.harness).await,
             Step::Finish => {
                 let at = self.now();
                 self.store
@@ -4066,12 +4161,8 @@ impl Runner {
     /// One batch of the media backfill: the next messages its scan named, read back from
     /// the OpenCode 2 server (a body the runner holds is used as held), described again and
     /// staged. Before the server runs, the batch waits for it.
-    async fn read_media_batch(
-        &self,
-        session_ref: &str,
-        session: &SessionRecord,
-    ) -> Result<(), String> {
-        let codec = store::entry_codec::for_session(session).map_err(|error| error.to_string())?;
+    async fn read_media_batch(&self, session_ref: &str, harness: &str) -> Result<(), String> {
+        let codec = store::entry_codec::for_harness(harness).map_err(|error| error.to_string())?;
         let (batch, reader) = self
             .store
             .snapshot(session_ref, |tx| {
@@ -4143,8 +4234,13 @@ impl Runner {
     /// Bodies stored before the runner read messages back from the harness, or while
     /// it didn't yet know where they live, are released here; a failed pass retries on
     /// the next sweep.
-    async fn release_held(&self, session_ref: &str, session: &SessionRecord) {
-        if session.content.is_none()
+    async fn release_held<'a>(
+        &self,
+        session_ref: &str,
+        session: impl Into<super::sweep::Maintenance<'a>>,
+    ) {
+        let session = session.into();
+        if !session.has_content
             || self
                 .released
                 .lock()
@@ -4153,7 +4249,7 @@ impl Runner {
         {
             return;
         }
-        let Ok(codec) = store::entry_codec::for_session(session) else {
+        let Ok(codec) = store::entry_codec::for_harness(session.harness) else {
             return;
         };
         let (mut released, mut kept, mut after) = (0, 0, None);

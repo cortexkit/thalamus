@@ -973,6 +973,9 @@ LOCAL_BENCHMARKS = {
     # Process CPU per watcher tick with 1,300 settled sessions and five running ones on
     # the stand-in host, over one whole backstop pass; release mode with --nocapture.
     "thalamus-harness-module runner::tests_sweep_sets::sweep_cost_with_1300_idle_and_5_busy_sessions",
+    # Process CPU and store-read accounting with frozen tool plans and 200ms intake
+    # writes, over a backstop pass; run alone in release mode with --nocapture.
+    "thalamus-harness-module runner::tests_sweep_cost::sweep_cost_with_frozen_plans_and_intake",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic

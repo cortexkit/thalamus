@@ -178,6 +178,8 @@ pub(super) fn written(kind: Kind) {
     let _ = kind;
 }
 fn parse<T: DeserializeOwned>(raw: &str, kind: Kind) -> rusqlite::Result<T> {
+    #[cfg(test)]
+    super::super::tests_sweep_cost::decoded(std::any::type_name::<T>(), raw.len());
     decoded(kind);
     decode(raw)
 }
@@ -748,6 +750,27 @@ impl Tx<'_> {
     pub(crate) fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
+    /// The sweep already read this lineage under the session lock. Reuse it instead
+    /// of parsing the large session JSON again just to select outstanding sends.
+    pub(crate) fn live_sends_on<T: DeserializeOwned>(
+        &self,
+        lineage: &str,
+    ) -> rusqlite::Result<Vec<T>> {
+        self.record_rows_on("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=?2 AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq", Kind::Send, lineage)
+    }
+
+    fn record_rows_on<T: DeserializeOwned>(
+        &self,
+        sql: &str,
+        kind: Kind,
+        lineage: &str,
+    ) -> rusqlite::Result<Vec<T>> {
+        let mut query = self.tx.prepare(sql)?;
+        let raw = query.query_map(rusqlite::params![self.session_ref, lineage], |row| {
+            row.get::<_, String>(0)
+        })?;
+        raw.map(|raw| parse(&raw?, kind)).collect()
+    }
     /// Parking must not hide unresolved deliveries retained across a lineage move.
     pub(crate) fn has_unsettled_sends(&self) -> rusqlite::Result<bool> {
         let mut query = self.tx.prepare("SELECT json_extract(record,'$.state'),json_extract(record,'$.delivered'),json_extract(record,'$.reconcile_deadline_ms'),json_type(record,'$.delivered') FROM harness_runner_send WHERE session_ref=?1")?;
@@ -829,6 +852,12 @@ impl Tx<'_> {
     }
     pub(crate) fn live_runs<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq",Kind::Run)
+    }
+    pub(crate) fn live_runs_on<T: DeserializeOwned>(
+        &self,
+        lineage: &str,
+    ) -> rusqlite::Result<Vec<T>> {
+        self.record_rows_on("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2 AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq", Kind::Run, lineage)
     }
     /// The runs [`Self::live_runs`] reads, in the same order, each as its id and its
     /// stored text, unparsed. Two reads that answer the same list mean no run of the
