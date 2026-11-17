@@ -216,10 +216,10 @@ fn a_fork_takes_one_question_at_a_time() {
 }
 
 /// `fork_callers` is a plan member every runner accepts. On a harness that doesn't
-/// declare forks (Pi) any value is accepted, uninterpreted, and kept verbatim in the
-/// plan's identity, which `plan_drift` and adoption compare. On OpenCode 2, which
-/// declares the group, a malformed value is refused at dispatch as
-/// `invalid_params {field: "plan.fork_callers"}` with nothing written, and a valid one
+/// declare forks (the fallback profile) any value is accepted, uninterpreted, and kept
+/// verbatim in the plan's identity, which `plan_drift` and adoption compare. Pi validates
+/// callers because it declares forks. On OpenCode 2, a malformed value is refused at
+/// dispatch as `invalid_params {field: "plan.fork_callers"}` with nothing written, and a valid one
 /// admits the session with the member in its frozen plan identity and records its
 /// callers.
 #[tokio::test]
@@ -236,10 +236,11 @@ async fn fork_callers_is_accepted_everywhere_and_checked_where_forks_are_declare
         plan["fork_callers"] = malformed.clone();
         let object = plan.as_object().unwrap();
         assert!(
-            PlanSpec::decode(object, false, GROUPS_PI).is_ok(),
-            "Pi keeps {malformed} uninterpreted"
+            PlanSpec::decode(object, false, GROUPS).is_ok(),
+            "the fallback profile keeps {malformed} uninterpreted"
         );
-        assert_eq!(fork_answer::check_plan(object, GROUPS_PI), Ok(()));
+        assert_eq!(fork_answer::check_plan(object, GROUPS), Ok(()));
+        assert!(fork_answer::check_plan(object, GROUPS_PI).is_err());
         let mut without = object.clone();
         without.remove("fork_callers");
         assert_ne!(

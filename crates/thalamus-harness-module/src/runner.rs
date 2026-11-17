@@ -29,7 +29,7 @@ mod dispatched_calls;
 mod event_publish;
 mod events;
 pub mod export;
-// Fork answers (llm-runner `fork_answer`) on OpenCode 2 heads.
+// Fork answers on hosts that declare the llm-runner `fork_answer` capability.
 pub(crate) mod answers;
 mod deferred_interrupts;
 pub(crate) mod fork;
@@ -448,6 +448,7 @@ pub const GROUPS_PI: &[&str] = &[
     // declares `restart_survival`, which a hosted Pi head's describe does while its host
     // is kept across a restart ([`Runner::describe_restart_survival`]).
     groups::INTERRUPT_REASON,
+    groups::FORK_ANSWER,
 ];
 /// `description` (a host's `role.describe`) with `restart_survival` declared. The
 /// contract accepts that capability only beside `interrupt_reason` and `live_events`,
@@ -568,6 +569,9 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_UPLOAD_STATUS,
     ops::SESSION_UPLOAD_COMMIT,
     ops::SESSION_MEDIA_READ,
+    ops::SESSION_FORK_PREPARE,
+    ops::SESSION_FORK_ASK,
+    ops::SESSION_FORK_END,
 ];
 
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
@@ -1088,6 +1092,7 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
+    .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_step_events(step_events::policy())
     // `pre_user` runs on every prompt the runner writes and every message the person
     // types into Pi (the extension's input hook), as on OpenCode. Pi heads are started by

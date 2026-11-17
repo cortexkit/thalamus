@@ -64,11 +64,13 @@ fn store(f: &Fixture) -> crate::runner::store::Store {
 }
 
 async fn prepare(f: &Fixture, core: &crate::runner::Binding) -> Result<String, Refusal> {
-    let prepared = f
-        .endpoint
-        .runner
-        .fork_call_for_test(core, ops::SESSION_FORK_PREPARE, json!({}))
-        .await?;
+    let prepared = call_as(
+        &f.endpoint.runner,
+        core,
+        ops::SESSION_FORK_PREPARE,
+        json!({}),
+    )
+    .await?;
     Ok(prepared["fork_id"].as_str().unwrap().to_owned())
 }
 
@@ -84,11 +86,7 @@ fn ask(
     let runner = f.endpoint.runner.clone();
     let core = core.clone();
     let params = json!({"fork_id": fork_id, "ask_id": ask_id, "question": question});
-    tokio::spawn(async move {
-        runner
-            .fork_call_for_test(&core, ops::SESSION_FORK_ASK, params)
-            .await
-    })
+    tokio::spawn(async move { call_as(&runner, &core, ops::SESSION_FORK_ASK, params).await })
 }
 
 /// The fork commands written to the stand-in Pi so far, as the `prompt` commands
@@ -140,6 +138,13 @@ fn message(stop: &str, content: Value) -> Value {
         "provider": "test", "model": "pi-model", "responseId": "msg_fork_answer", "timestamp": 5,
         "usage": {"input": 12, "output": 7, "cacheRead": 900, "cacheWrite": 30, "totalTokens": 949,
             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}})
+}
+
+/// A synthetic answer whose 30 cache-write tokens include 20 one-hour tokens.
+fn message_with_cache_split(stop: &str, content: Value) -> Value {
+    let mut answer = message(stop, content);
+    answer["usage"]["cacheWrite1h"] = json!(20);
+    answer
 }
 
 async fn answer(f: &Fixture, fork_id: &str, attempt: u64, message: Value) -> Value {
@@ -221,6 +226,22 @@ async fn a_forks_question_goes_to_the_extension_and_its_answer_is_the_asks() {
     )
     .await;
     assert_eq!(asked.await.unwrap().unwrap()["answer"], "Rest.");
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        ops::SESSION_FORK_END,
+        json!({"fork_id": fork_id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ask(&f, &core, &fork_id, "ask-3", "Again?")
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+        errors::FORK_ENDED
+    );
 }
 
 /// A tool call in the answer ends the fork with the text before the call.
@@ -702,7 +723,7 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_session() {
         &f,
         &fork_id,
         1,
-        message("stop", json!([{"type": "text", "text": "Plainly."}])),
+        message_with_cache_split("stop", json!([{"type": "text", "text": "Plainly."}])),
     )
     .await;
     asked.await.unwrap().unwrap();
@@ -713,7 +734,7 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_session() {
         &f,
         &fork_id,
         1,
-        message(
+        message_with_cache_split(
             "toolUse",
             json!([{"type": "text", "text": "Checking."},
                 {"type": "toolCall", "id": "call_1", "name": "read", "arguments": {}}]),
@@ -751,7 +772,9 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_session() {
         assert_eq!(row["outcome"], "completed");
         assert_eq!(
             serde_json::from_str::<Value>(row["usage_json"].as_str().unwrap()).unwrap(),
-            json!({"usage_by_model": [{"model_used": "pi-model", "usage": {"input_tokens": 12,
+            json!({"usage_by_model": [{"model_used": "pi-model",
+                "cache_write_5m_tokens": 10, "cache_write_1h_tokens": 20,
+                "usage": {"input_tokens": 12,
                 "cached_input_tokens": 900, "cache_write_tokens": 30, "output_tokens": 7}}]})
         );
     }

@@ -90,6 +90,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "stop_all",
         "admission_reports",
         "interrupt_reason",
+        "fork_answer",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =
@@ -111,6 +112,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
     let mut served: Vec<&str> = OPS_PI.to_vec();
     served.sort();
     assert_eq!(served, required);
+    assert_eq!(value["fork_idle_s"], 600);
     assert!(value.get("extensions").is_none());
     assert_eq!(
         PI_GROUP_OMISSIONS
