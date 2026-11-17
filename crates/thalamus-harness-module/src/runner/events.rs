@@ -2675,10 +2675,11 @@ impl Runner {
         let mut host_endings = BTreeMap::new();
         // The host is looked up only when a run is active, as before this question was
         // asked, so a pass with no active run never needs the session's host.
-        let reports_endings = runs
+        let active = runs
             .iter()
-            .any(|r| r.lineage == session.lineage && r.state == "active")
-            && self.host_for(&session)?.reports_turn_endings();
+            .any(|r| r.lineage == session.lineage && r.state == "active");
+        let reports_endings = active && self.host_for(&session)?.reports_turn_endings();
+        let retries_failed_replies = active && self.host_for(&session)?.retries_failed_replies();
         for run in runs
             .iter()
             .filter(|r| reports_endings && r.lineage == session.lineage && r.state == "active")
@@ -2792,12 +2793,12 @@ impl Runner {
                         run.cancel_requested,
                         latest_users.get(&run.run_id).map(String::as_str),
                     );
-                    // OpenCode 2.3.0 retries failed replies within the same turn. Even
-                    // an idle observation between requests is not a terminal failure:
-                    // only a native `idle` row with `outcome: failed` supplies that
-                    // ending. Aborts, host exits and step refusals keep their separate
-                    // ending paths.
-                    let failed_reply_waits = session.harness == "opencode2"
+                    // A host that retries a failed reply in the same turn may look idle
+                    // between attempts, so a failed reply ends nothing by itself: the run
+                    // waits for a later reply or the host's own word that the turn
+                    // failed (`host_endings`). Stops, host exits and step refusals keep
+                    // their own ending paths.
+                    let failed_reply_waits = retries_failed_replies
                         && reply_outcome
                             .as_ref()
                             .is_some_and(|(state, _)| state == "error");

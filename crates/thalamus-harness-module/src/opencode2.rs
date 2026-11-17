@@ -3099,6 +3099,12 @@ impl Host for Opencode2Host {
         true
     }
 
+    /// OpenCode 2.3.0 retries a failed reply in the same turn (up to ten times a step),
+    /// and writes a failed `idle` row only when it gives up; 2.2.3 writes that row too.
+    fn retries_failed_replies(&self) -> bool {
+        true
+    }
+
     /// A run whose newest prompt opened a turn OpenCode failed itself ended with that
     /// turn's error, as OpenCode 2 errors read everywhere ([`crate::runner::read::host_error`]).
     /// Answered from what the driver's passes kept, without asking the server, so the

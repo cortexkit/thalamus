@@ -3789,8 +3789,9 @@ async fn managed_policy_runtime_refusals_end_runs_before_a_gateway_request() {
     ] {
         let root = crate::tests::scratch::scratch(&format!("cc-runtime-policy-{case}"));
         std::fs::create_dir_all(&root).unwrap();
+        let version = crate::claude_code::process::PINNED_VERSION;
         let executable = crate::claude_code::process::tests::script(&root, "claude-policy", &format!(
-            "if [ \"$1\" = --version ]; then echo '2.1.318 (Claude Code)'; exit 0; fi\nread line\n{body}"
+            "if [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\nread line\n{body}"
         ));
         let rig = Rig::start_running(root, None, &json!({}), executable).await;
         // Unlike direct-model fixtures, this process must be observed by our gateway.
@@ -3813,8 +3814,9 @@ async fn managed_policy_change_after_idle_admission_refuses_send_without_startin
     let root = crate::tests::scratch::scratch("cc-idle-policy-change");
     std::fs::create_dir_all(&root).unwrap();
     let marker = root.join("process-started");
+    let version = crate::claude_code::process::PINNED_VERSION;
     let executable = crate::claude_code::process::tests::script(&root, "claude-policy", &format!(
-        "if [ \"$1\" = --version ]; then echo '2.1.318 (Claude Code)'; exit 0; fi\necho started > '{}'\nread line\nexit 1", marker.display()
+        "if [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\necho started > '{}'\nread line\nexit 1", marker.display()
     ));
     let rig = Rig::start_running(root, None, &json!({}), executable).await;
     let health = Arc::new(crate::health::Health::default());

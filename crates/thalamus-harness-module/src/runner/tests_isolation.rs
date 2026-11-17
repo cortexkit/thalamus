@@ -436,6 +436,9 @@ async fn a_step_refused_while_a_pass_waits_on_the_host_ends_its_run_by_the_refus
 async fn an_opencode2_failed_reply_waits_for_recovery_or_a_failed_idle_ending() {
     for recovers in [true, false] {
         let rig = stand_in::fixture();
+        rig.host
+            .retries_failed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let owner = stand_in::owner();
         let reference = owner.session_ref().unwrap();
         let sent = rig

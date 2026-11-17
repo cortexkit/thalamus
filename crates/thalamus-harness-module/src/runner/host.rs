@@ -360,6 +360,13 @@ pub trait Host: Send + Sync {
     fn reports_turn_endings(&self) -> bool {
         false
     }
+    /// Whether this host retries a reply that failed within the same turn, so a failed
+    /// reply alone doesn't end the run: the run waits for a later reply or the host's own
+    /// word that the turn failed ([`Host::turn_ending`]). Such a host must report turn
+    /// endings, or a turn whose retries all failed would end only by the idle backstop.
+    fn retries_failed_replies(&self) -> bool {
+        false
+    }
     /// The newest version of this host's rules for text it writes into a session's
     /// messages on its own and the module keeps from the model and readers. A session this
     /// host creates is recorded with it ([`Launch::host_text_rules`]), and keeps that
