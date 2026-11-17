@@ -135,6 +135,22 @@ pub fn image() -> std::io::Result<std::path::PathBuf> {
     thalamus_host_supervisor::self_executable()
 }
 
+/// Hosts, holders and compatibility probes are not daemon modules. Close-on-exec protects
+/// the adopted descriptors; stripping their names also prevents a child from
+/// mistaking a reused descriptor number for a registration or nonce handoff.
+pub(crate) fn isolate_environment(command: &mut std::process::Command) {
+    let names: Vec<_> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .chain(command.get_envs().map(|(name, _)| name.to_owned()))
+        .filter(|name| {
+            name.to_string_lossy().starts_with("SUBC_") || name == "CLAUSTRUM_SUBC_CONNECTION"
+        })
+        .collect();
+    for name in names {
+        command.env_remove(name);
+    }
+}
+
 /// The module binary built from this tree, for a unit test with no image named: built once
 /// per test process with the cargo that runs the tests, into the same target folder.
 #[cfg(test)]

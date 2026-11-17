@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cortexkit_role_compaction::wire::Refusal;
-use subc_client_rs::{CallOptions, ConsumerIdentity, SubcConsumer};
+use subc_client_rs::{CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use super::provider::{CallError, Route};
@@ -25,17 +25,15 @@ use super::provider::{CallError, Route};
 /// use; a failed connection is tried again on the next call.
 pub struct Routes {
     connection_file: PathBuf,
-    /// The module identity the routes attest: the one the daemon admitted this process
-    /// as.
-    module_id: &'static str,
-    consumer: tokio::sync::OnceCell<(Arc<SubcConsumer>, ConsumerIdentity)>,
+    catalog: Arc<dyn crate::native_tools::Provider>,
+    consumer: tokio::sync::OnceCell<Arc<SubcConsumer>>,
 }
 
 impl Routes {
-    pub fn new(connection_file: PathBuf, module_id: &'static str) -> Arc<Self> {
+    pub fn new(connection_file: PathBuf, _module_id: &'static str) -> Arc<Self> {
         Arc::new(Self {
+            catalog: crate::native_tools::SubcProvider::shared(connection_file.clone()),
             connection_file,
-            module_id,
             consumer: tokio::sync::OnceCell::new(),
         })
     }
@@ -91,13 +89,9 @@ impl Routes {
         }
     }
 
-    async fn consumer(&self) -> Result<(Arc<SubcConsumer>, ConsumerIdentity), CallError> {
+    async fn consumer(&self) -> Result<Arc<SubcConsumer>, CallError> {
         self.consumer
             .get_or_try_init(|| async {
-                let nonce = subc_os::launch_nonce()
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| CallError::Failed("launch nonce unavailable".into()))?;
                 let consumer = SubcConsumer::connect(
                     &self.connection_file,
                     subc_client_rs::ConsumerOptions::default(),
@@ -106,13 +100,7 @@ impl Routes {
                 .map_err(|error| {
                     CallError::DaemonUnavailable(format!("daemon connect failed: {error}"))
                 })?;
-                Ok((
-                    Arc::new(consumer),
-                    ConsumerIdentity {
-                        module_id: self.module_id.into(),
-                        launch_nonce: nonce.value().into(),
-                    },
-                ))
+                Ok(Arc::new(consumer))
             })
             .await
             .cloned()
@@ -174,10 +162,9 @@ pub struct ProviderRoute {
 #[async_trait]
 impl Route for ProviderRoute {
     async fn call(&self, body: Vec<u8>, deadline: Duration) -> Result<Vec<u8>, CallError> {
-        let (consumer, identity) = self.routes.consumer().await?;
+        let consumer = self.routes.consumer().await?;
         let options = CallOptions {
             timeout: deadline,
-            consumer_identity: Some(identity),
             role_versions: Some(BTreeMap::from([self.role.clone()])),
             ..CallOptions::default()
         };
@@ -208,12 +195,11 @@ impl Route for ProviderRoute {
             .map_err(call_error)
     }
 
-    /// Reads the daemon's catalog (`catalog.list`) through the same connection file the
-    /// routes use, as the tool providers' capability checks do.
+    /// Reads the watch-maintained daemon catalog, shared by this connection's sessions.
     async fn provides(&self, capability: &str) -> Result<bool, String> {
-        let catalog =
-            crate::native_tools::SubcProvider::shared(self.routes.connection_file.clone());
-        crate::native_tools::Provider::modules_providing(&*catalog, capability)
+        self.routes
+            .catalog
+            .modules_providing(capability)
             .await
             .map(|modules| modules.contains(&self.provider))
             .map_err(|outcome| format!("the daemon's catalog is unreadable: {outcome:?}"))

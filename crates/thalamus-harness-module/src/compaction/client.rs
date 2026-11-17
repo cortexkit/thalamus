@@ -7,7 +7,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use subc_client_rs::{CallOptions, ConsumerIdentity, SubcConsumer};
+use subc_client_rs::{CallOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +44,6 @@ pub struct SubcTransport {
     consumer: Arc<SubcConsumer>,
     provider: String,
     surface: Surface,
-    identity: ConsumerIdentity,
     scope: Option<crate::management::SessionScope>,
     /// The role and version the route selects, which the provider checks at bind.
     role: Option<(&'static str, &'static str)>,
@@ -61,14 +60,12 @@ impl SubcTransport {
     pub fn new(
         consumer: Arc<SubcConsumer>,
         provider: String,
-        identity: ConsumerIdentity,
         scope: Option<crate::management::SessionScope>,
     ) -> Self {
         Self {
             consumer,
             provider,
             surface: Surface::Provider,
-            identity,
             scope,
             role: None,
         }
@@ -88,7 +85,6 @@ impl Transport for SubcTransport {
         let binding = shared_compaction_binding();
         let options = CallOptions {
             timeout: budget,
-            consumer_identity: Some(self.identity.clone()),
             role_versions: self
                 .role
                 .map(|(role, version)| BTreeMap::from([(role.to_owned(), version.to_owned())])),
@@ -139,10 +135,7 @@ pub struct Client {
 /// session. A failed connection is retried on the next call.
 pub struct SubcRoutes {
     connection_file: PathBuf,
-    /// The module identity these routes attest: the one the daemon admitted this
-    /// process as.
-    module_id: &'static str,
-    consumer: tokio::sync::OnceCell<(Arc<SubcConsumer>, ConsumerIdentity)>,
+    consumer: tokio::sync::OnceCell<Arc<SubcConsumer>>,
 }
 impl SubcRoutes {
     /// A route to `module`'s management surface, for module-level queries.
@@ -174,10 +167,9 @@ impl SubcRoutes {
             )),
         }))
     }
-    pub fn new(connection_file: PathBuf, module_id: &'static str) -> Arc<Self> {
+    pub fn new(connection_file: PathBuf, _module_id: &'static str) -> Arc<Self> {
         Arc::new(Self {
             connection_file,
-            module_id,
             consumer: tokio::sync::OnceCell::new(),
         })
     }
@@ -206,35 +198,21 @@ struct LazyTransport {
 #[async_trait]
 impl Transport for LazyTransport {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error> {
-        let (consumer, identity) = self
+        let consumer = self
             .routes
             .consumer
             .get_or_try_init(|| async {
-                let nonce = subc_os::launch_nonce()
-                    .ok()
-                    .flatten()
-                    .ok_or(Error::Unavailable)?;
                 let consumer = SubcConsumer::connect(
                     &self.routes.connection_file,
                     subc_client_rs::ConsumerOptions::default(),
                 )
                 .await
                 .map_err(|_| Error::Unavailable)?;
-                Ok::<_, Error>((
-                    Arc::new(consumer),
-                    ConsumerIdentity {
-                        module_id: self.routes.module_id.into(),
-                        launch_nonce: nonce.value().into(),
-                    },
-                ))
+                Ok::<_, Error>(Arc::new(consumer))
             })
             .await?;
-        let mut transport = SubcTransport::new(
-            consumer.clone(),
-            self.provider.clone(),
-            identity.clone(),
-            self.scope.clone(),
-        );
+        let mut transport =
+            SubcTransport::new(consumer.clone(), self.provider.clone(), self.scope.clone());
         transport.surface = self.surface;
         transport.role = self.role;
         transport.request(body, budget).await

@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use subc_client_rs::{
-    CallError, CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer, SubscribeOptions,
-    Subscription, SubscriptionEnd,
+    CallError, CallOptions, ConsumerOptions, SubcConsumer, SubscribeOptions, Subscription,
+    SubscriptionEnd,
 };
 use subc_protocol::{BindIdentity, RouteTarget};
 
@@ -83,7 +83,7 @@ const WATCH_BUFFER: usize = 64;
 /// has no launch nonce and reaches neither.
 pub struct Live {
     connection_file: PathBuf,
-    identity: Option<ConsumerIdentity>,
+    attested: bool,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
 }
 
@@ -93,16 +93,13 @@ impl Live {
             connection_file,
             // Only this module's own principal: the one holding the `llm-provider`
             // grant. Pi heads moving into this module run under it too.
-            identity: nonce.map(|nonce| ConsumerIdentity {
-                module_id: crate::MODULE_ID.into(),
-                launch_nonce: nonce.value().into(),
-            }),
+            attested: nonce.is_some() || subc_os::registration_channel::supervised(),
             consumer: tokio::sync::Mutex::new(None),
         }
     }
 
-    fn identity(&self) -> Result<ConsumerIdentity, Failure> {
-        self.identity.clone().ok_or(Failure::Unreachable)
+    fn identity(&self) -> Result<(), Failure> {
+        self.attested.then_some(()).ok_or(Failure::Unreachable)
     }
 
     async fn consumer(&self) -> Result<Arc<SubcConsumer>, Failure> {
@@ -166,10 +163,9 @@ fn failure(error: &CallError) -> Failure {
 #[async_trait]
 impl Vault for Live {
     async fn call(&self, service: Service, body: Vec<u8>) -> Result<Vec<u8>, Failure> {
-        let identity = self.identity()?;
+        self.identity()?;
         let consumer = self.consumer().await?;
         let options = CallOptions {
-            consumer_identity: Some(identity),
             timeout: TIMEOUT,
             ..CallOptions::default()
         };
@@ -191,10 +187,9 @@ impl Vault for Live {
     }
 
     async fn subscribe(&self, service: Service, body: Vec<u8>) -> Result<Box<dyn Stream>, Failure> {
-        let identity = self.identity()?;
+        self.identity()?;
         let consumer = self.consumer().await?;
         let options = SubscribeOptions {
-            consumer_identity: Some(identity),
             route_open_timeout: TIMEOUT,
             event_buffer: WATCH_BUFFER,
             ..SubscribeOptions::default()

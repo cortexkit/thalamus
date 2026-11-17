@@ -16,7 +16,7 @@ use cortexkit_role_llm_runner::errors;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use subc_client_rs::{CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
+use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{scope::ScopeSelector, BindIdentity, RouteTarget};
 
 const ATTACH: &str = "runner_head.attach";
@@ -26,6 +26,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub struct CorePlanSource {
     connection_file: PathBuf,
+    attested: bool,
+    catalog: crate::native_tools::subc_route::CatalogCache,
     options: CallOptions,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
 }
@@ -36,11 +38,9 @@ impl CorePlanSource {
     pub fn new(connection_file: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
         Self {
             connection_file,
+            attested: nonce.is_some() || subc_os::registration_channel::supervised(),
+            catalog: Default::default(),
             options: CallOptions {
-                consumer_identity: nonce.map(|nonce| ConsumerIdentity {
-                    module_id: crate::MODULE_ID.into(),
-                    launch_nonce: nonce.value().into(),
-                }),
                 timeout: CALL_TIMEOUT,
                 ..CallOptions::default()
             },
@@ -65,11 +65,11 @@ impl CorePlanSource {
 #[async_trait::async_trait]
 impl HeadPlanSource for CorePlanSource {
     async fn plan(&self, request: &OpenRequest) -> Result<HeadPlan, Refusal> {
-        if self.options.consumer_identity.is_none() {
+        if !self.attested {
             return Err(unavailable("this module has no attested identity"));
         }
         let consumer = self.consumer().await?;
-        let catalog = crate::native_tools::subc_route::catalog(&self.connection_file)
+        let catalog = self.catalog.read(&self.connection_file)
             .await
             .map_err(|_| unavailable("the daemon catalog is unreachable"))?;
         let core = core_target(&catalog)?;

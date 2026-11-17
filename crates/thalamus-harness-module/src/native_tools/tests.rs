@@ -4,6 +4,8 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{read_frame, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
+pub(crate) mod sdk;
+
 type OpenErrors = std::collections::HashMap<String, std::collections::VecDeque<Option<Outcome>>>;
 
 // Loopback tests synchronize on request frames and explicit terminal frames.
@@ -85,11 +87,7 @@ impl Provider for FakeAft {
         if self.mode.load(Ordering::SeqCst) == 1 {
             return Err(Outcome::unavailable_for(module_id));
         }
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut owner, _) = listener.accept().await.unwrap();
+        let (opened, mut owner, _, _connection) = sdk::opened(module_id, bind, scope).await;
         let requests = self.requests.clone();
         let mode = self.mode.clone();
         let session = bind.map(|bind| bind.session.clone()).unwrap_or_default();
@@ -213,7 +211,7 @@ impl Provider for FakeAft {
                 }
             }
         });
-        Ok(subc_route::start(stream, 7, 1))
+        Ok(opened)
     }
 }
 pub(crate) fn catalog(budget_ms: u64) -> Value {
@@ -238,92 +236,69 @@ pub(crate) fn selections() -> Vec<Selection> {
     vec![serde_json::from_value(json!({"module_id":"aft","preset":"head","allow":"all"})).unwrap()]
 }
 
-#[test]
-fn missing_scope_never_falls_back_to_bare_carrier() {
-    let identity = ConsumerIdentity {
-        module_id: crate::MODULE_ID.into(),
-        launch_nonce: "test".into(),
-    };
+#[tokio::test]
+async fn missing_scope_never_falls_back_to_bare_carrier() {
     let bind = subc_protocol::BindIdentity::new(tool_harness(), "ses_host");
-    let result = subc_route::open_body("aft", Some(&bind), None, identity);
-    assert_eq!(
-        result,
-        Err(Outcome::SessionScopeMissing),
+    let result = subc_route::open(
+        std::path::Path::new("missing-connection"),
+        "aft",
+        Some(&bind),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(RouteOpenError {
+                outcome: Outcome::SessionScopeMissing,
+                ..
+            })
+        ),
         "missing scope fell back to bare carrier"
     );
 }
 
-#[test]
-fn scoped_route_open_preserves_core_selector_and_host_identity() {
-    let identity = ConsumerIdentity {
-        module_id: crate::MODULE_ID.into(),
-        launch_nonce: "test".into(),
-    };
-    let body = subc_route::open_body(
-        "different-provider",
-        Some(&subc_protocol::BindIdentity::new(
-            tool_harness(),
-            "ses_host",
-        )),
-        Some(&scope()),
-        identity,
-    )
-    .unwrap();
+#[tokio::test]
+async fn scoped_route_open_preserves_core_selector_and_host_identity() {
+    let bind = subc_protocol::BindIdentity::new(tool_harness(), "ses_host");
+    let (opened, _peer, body, _connection) =
+        sdk::opened("different-provider", Some(&bind), &scope()).await;
     assert_eq!(
         body["scope"],
         json!({"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"agent-scope","scope_epoch":9})
     );
     assert_eq!(body["identity"]["harness"], "opencode2");
-    assert_eq!(body["target"]["module_id"], "different-provider");
     assert_eq!(body["identity"]["session"], "ses_host");
-    assert!(!body["identity"]
-        .as_object()
-        .unwrap()
-        .contains_key("attributes"));
-    assert_eq!(body["consumer_identity"]["module_id"], crate::MODULE_ID);
-    // The bind declares the renamed result format, held replies and hand-backs, so a
-    // provider may answer in `tool-result/v1`, hold calls on this route, and answer a
-    // call it was asked to hand back with a held reply marked `yielded`.
-    assert_eq!(
-        body["consumer_capabilities"],
-        json!(["tool-result/v1", "held-reply/v1", "call-yield/v1"])
-    );
+    assert_eq!(body["target"]["module_id"], "different-provider");
+    assert!(body["identity"].get("attributes").is_none());
+    assert!(body["consumer_identity"].is_null());
+    let capabilities = body["consumer_capabilities"].as_array().unwrap();
+    assert_eq!(capabilities.len(), 3);
+    for capability in ["tool-result/v1", "held-reply/v1", "call-yield/v1"] {
+        assert!(capabilities.contains(&json!(capability)));
+    }
+    opened.route.close().await;
 }
 
-#[test]
-fn project_attribution_does_not_change_scope_authority() {
+#[tokio::test]
+async fn project_attribution_does_not_change_scope_authority() {
     let original = scope();
     let mut attributed = original.clone();
     attributed.project_id = Some("opaque-project".into());
     assert_eq!(original.selector(), attributed.selector());
     assert_eq!(original.ledger_id(), attributed.ledger_id());
-    let body = subc_route::open_body(
-        "tools",
-        Some(&subc_protocol::BindIdentity::new(
-            tool_harness(),
-            "ses_host",
-        )),
-        Some(&attributed),
-        ConsumerIdentity {
-            module_id: crate::MODULE_ID.into(),
-            launch_nonce: "test".into(),
-        },
-    )
-    .unwrap();
+    let bind = subc_protocol::BindIdentity::new(tool_harness(), "ses_host");
+    let (opened, _peer, body, _connection) = sdk::opened("tools", Some(&bind), &attributed).await;
     // The binding names no project: the provider learns it from the scope.
     assert!(body["identity"].get("project_id").is_none(), "{body}");
     assert!(body["identity"].get("project_root").is_none(), "{body}");
+    opened.route.close().await;
 }
 
 #[tokio::test]
 async fn correlated_drain_frames_settle_every_held_request() {
     io_watchdog(async {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut owner, _) = listener.accept().await.unwrap();
-        let opened = subc_route::start(stream, 7, 1);
+        let (opened, mut owner, _, _connection) = sdk::opened("aft", None, &scope()).await;
         let route = opened.route.clone();
         let first = tokio::spawn(async move {
             route
@@ -364,12 +339,7 @@ async fn correlated_drain_frames_settle_every_held_request() {
 #[tokio::test]
 async fn dropping_execution_sends_cancel_with_original_correlation() {
     io_watchdog(async {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut owner, _) = listener.accept().await.unwrap();
-        let opened = subc_route::start(stream, 7, 1);
+        let (opened, mut owner, _, _connection) = sdk::opened("aft", None, &scope()).await;
         let route = opened.route.clone();
         let held = tokio::spawn(async move {
             route
@@ -388,58 +358,9 @@ async fn dropping_execution_sends_cancel_with_original_correlation() {
 }
 
 #[tokio::test]
-async fn completion_push_during_bind_is_not_lost() {
-    io_watchdog(async {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut owner, _) = listener.accept().await.unwrap();
-        let opening = tokio::spawn(async move {
-            subc_route::bind_stream(stream, json!({"op":"route.open"}))
-                .await
-                .unwrap()
-        });
-        let request = read_frame(&mut owner).await.unwrap().unwrap();
-        let notice = json!({"type":"bash_completed","session_id":"ses_host","task_id":"task-bind"});
-        let push = Frame::build(
-            FrameType::Push,
-            Flags::new(false, Priority::Interactive, false),
-            7,
-            1,
-            0,
-            notice.to_string().into_bytes(),
-        )
-        .unwrap();
-        write_frame(&mut owner, &push).await.unwrap();
-        let answer = Frame::build(
-            FrameType::Response,
-            Flags::new(false, Priority::Interactive, false),
-            0,
-            0,
-            request.header.corr,
-            json!({"route_channel":7,"route_epoch":1})
-                .to_string()
-                .into_bytes(),
-        )
-        .unwrap();
-        write_frame(&mut owner, &answer).await.unwrap();
-        let mut opened = opening.await.unwrap();
-        assert_eq!(opened.pushes.recv().await, Some(notice));
-        opened.route.close().await;
-    })
-    .await;
-}
-
-#[tokio::test]
 async fn daemon_route_close_settles_held_call_without_waiting_for_deadline() {
     io_watchdog(async {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut owner, _) = listener.accept().await.unwrap();
-        let opened = subc_route::start(stream, 7, 1);
+        let (opened, mut owner, _, _connection) = sdk::opened("aft", None, &scope()).await;
         let route = opened.route.clone();
         let held = tokio::spawn(async move {
             route
@@ -448,21 +369,19 @@ async fn daemon_route_close_settles_held_call_without_waiting_for_deadline() {
         });
         read_frame(&mut owner).await.unwrap().unwrap();
         let push = Frame::build(
-            FrameType::Push,
+            FrameType::Goodbye,
             Flags::new(false, Priority::Interactive, false),
+            7,
+            1,
             0,
-            0,
-            0,
-            json!({"op":"route.closed","channels":[7],"reason":"module_removed"})
-                .to_string()
-                .into_bytes(),
+            vec![],
         )
         .unwrap();
         write_frame(&mut owner, &push).await.unwrap();
         assert_eq!(
             held.await.unwrap(),
             Err(Outcome::OutcomeUnknown {
-                code: "module_removed".into()
+                code: "provider_route_closed".into()
             })
         );
         assert!(opened.route.is_closed());
@@ -818,18 +737,14 @@ async fn every_tool_route_binds_the_sessions_own_identity() {
     );
 }
 
-/// A tool route for no hosted session (a plan's catalog read) binds the harness this
-/// module hosts: a tool module trusts known (module, harness) pairs, and none of our
-/// sessions runs under OpenCode 1's `opencode`.
-#[test]
-fn a_catalog_read_binds_the_hosted_harness() {
-    let identity = ConsumerIdentity {
-        module_id: "thalamus-harness".into(),
-        launch_nonce: "test".into(),
-    };
-    let body = subc_route::open_body("aft", None, Some(&scope()), identity).unwrap();
+/// Catalog preflight has no hosted session, but still declares the harness whose
+/// tools the module forwards, and keeps the authorizing scope.
+#[tokio::test]
+async fn a_catalog_read_binds_the_hosted_harness() {
+    let (opened, _peer, body, _connection) = sdk::opened("aft", None, &scope()).await;
     assert_eq!(body["identity"]["harness"], "opencode2", "{body}");
     assert_eq!(body["identity"]["session"], "catalog-preflight", "{body}");
+    opened.route.close().await;
 }
 
 /// A sender that records any unexpected notice delivery.

@@ -442,6 +442,7 @@ fn launch_host(
         command.env_clear();
     }
     command.envs(&spec.env);
+    super::isolate_environment(&mut command);
     if let Some(head) = &spec.managed_head {
         command.env(MANAGED_HEAD_VARIABLE, head);
     }

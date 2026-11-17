@@ -282,6 +282,7 @@ impl Rig {
                     "reserved": true,
                     "args": [],
                     "carry_containment": true,
+                    "registration_channel": true,
                     "env": env,
                 }, "prefrontal-core": {
                     "program": fixture_exe, "reserved": true,

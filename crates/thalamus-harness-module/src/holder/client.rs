@@ -166,6 +166,7 @@ pub fn launch(
     // the release channel, the announcement pipe and its log, never the module's stdout or
     // stderr.
     let mut command = std::process::Command::new(holder_exe);
+    super::isolate_environment(&mut command);
     command
         .arg(super::HOLDER_ARGUMENT)
         .arg(crate::supervisor_build_identity())

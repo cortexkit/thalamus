@@ -358,6 +358,7 @@ async fn next_instance_answer(
         };
     }
     let mut command = tokio::process::Command::new(placed);
+    super::isolate_environment(command.as_std_mut());
     command
         .arg("stage-compatibility")
         .arg("--holders")

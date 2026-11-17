@@ -633,13 +633,14 @@ pub(crate) mod identity {
         let Some(report) = module::report_path() else {
             return;
         };
-        module::take_nonce();
+        let _registration = module::take_nonce();
         let layout = Layout::new("demo");
         let bin = layout.root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         thalamus_harness::test_support::write_executable(
             &bin.join("pi"),
-            b"#!/bin/sh\nexec /bin/cat > /dev/null\n".as_slice(),
+            b"#!/bin/sh\necho $$ > \"$(dirname \"$0\")/identity-pid\"\nexec /bin/cat > /dev/null\n"
+                .as_slice(),
         )
         .unwrap();
         std::fs::create_dir_all(layout.root.join("node")).unwrap();
@@ -651,14 +652,25 @@ pub(crate) mod identity {
         let mut settings = settings(&layout, &home, Some("012345678"));
         settings.hosted.env = module::configured_env();
         settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
-        let head = check(&layout.data, "demo", &layout.session_file).unwrap();
-        let launch = launch_for(&head, &settings, "the-launch-token").unwrap();
-        let (mut pi, stdio) = thalamus_harness_pi::host::start_head(launch).await.unwrap();
-        let pid = pi.record().process.pid;
+        assert_eq!(layout.add("demo", &layout.session_file), 0);
+        crate::holder::image().unwrap();
+        let hosted = start_with(settings);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(bin.join("identity-pid")) {
+                if let Ok(pid) = pid.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "hosted Pi never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         module::settled(pid, "/bin/cat").await;
-        module::write_report(&report, module::describe(pid));
-        drop(stdio);
-        let _ = pi.shutdown().await;
+        module::write_report(&report, module::describe_launch(pid));
+        hosted.shutdown().await;
         drop(relay);
     }
 }

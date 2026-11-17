@@ -71,7 +71,7 @@ opt-level = 3
 subc-protocol = "=0.37.2"
 subc-transport = "=0.18.0"
 subc-client-rs = "=0.41.1"
-subc-os = "0.1.26"
+subc-os = "=0.1.41"
 # Claude Code's asynchronous compaction: compaction-provider is the gateway's contract
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).

@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use subc_client_rs::{CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
+use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 #[async_trait]
@@ -26,14 +26,12 @@ impl LiveGateway {
         if module_id != crate::MODULE_ID {
             return Err("gateway registration requires harness identity".into());
         }
-        let nonce = subc_os::launch_nonce()?.ok_or("gateway registration requires launch nonce")?;
+        if subc_os::launch_nonce()?.is_none() && !subc_os::registration_channel::supervised() {
+            return Err("gateway registration requires an attested module".into());
+        }
         Ok(Self {
             connection_file,
             options: CallOptions {
-                consumer_identity: Some(ConsumerIdentity {
-                    module_id,
-                    launch_nonce: nonce.value().into(),
-                }),
                 timeout: Duration::from_secs(20),
                 ..CallOptions::default()
             },

@@ -2,9 +2,8 @@ use super::*;
 use subc_protocol::session::ModuleControlCommand;
 use subc_protocol::RouteCloseReason as ProtocolReason;
 
-/// Every reason the protocol defines. A reason added to the protocol stops this test
-/// module compiling until it is listed here, so the decode tests below always cover the
-/// whole set.
+/// Every reason known to this protocol release. The SDK's enum is non-exhaustive;
+/// unfamiliar wire reasons are covered separately and must stop hosts, not keep them.
 fn every_protocol_reason() -> Vec<ProtocolReason> {
     use ProtocolReason::*;
     let all = vec![
@@ -29,6 +28,7 @@ fn every_protocol_reason() -> Vec<ProtocolReason> {
             | ScopeCarrierRemoved
             | ScopeDelegationChanged
             | ScopeParentEnded => {}
+            _ => panic!("add the new known protocol reason to the drain cases"),
         }
     }
     all

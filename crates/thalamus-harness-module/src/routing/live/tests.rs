@@ -98,7 +98,7 @@ impl Connection for Fake {
                 binding,
                 BindIdentity::new(crate::MODULE_ID, "account-routing")
             );
-            assert!(options.consumer_identity.is_some());
+            assert!(options.consumer_identity.is_none());
             self.describes.fetch_add(1, Ordering::SeqCst);
             self.describe_changed.notify_one();
             let release = self.describe_release.lock().unwrap().clone();
@@ -158,10 +158,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
     (
         Arc::new(Live {
             module_id: crate::MODULE_ID,
-            identity: Some(ConsumerIdentity {
-                module_id: crate::MODULE_ID.into(),
-                launch_nonce: "launch-proof".into(),
-            }),
+            attested: true,
             connector: Box::new(Connector {
                 calls: calls.clone(),
                 connections: Mutex::new(connections.into()),
@@ -564,10 +561,6 @@ async fn provider_receives_attested_runner_route_without_scope_or_caller() {
     assert_eq!(
         request.options,
         CallOptions {
-            consumer_identity: Some(ConsumerIdentity {
-                module_id: crate::MODULE_ID.into(),
-                launch_nonce: "launch-proof".into()
-            }),
             timeout: TIMEOUT,
             ..CallOptions::default()
         }

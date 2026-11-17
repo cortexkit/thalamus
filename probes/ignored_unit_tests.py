@@ -1013,6 +1013,9 @@ MODULE_PROCESSES = {
     # reports what that host holds.
     "thalamus-harness-module vault_relay::identity_tests::opencode2_module",
     "thalamus-harness-module pi_hosted::tests::identity::pi_head_module",
+    "thalamus-harness-module vault_relay::identity_tests::claude_code_module",
+    "thalamus-harness-module vault_relay::identity_tests::compatibility_candidate_module",
+    "thalamus-harness-module wire::registration::tests::supervised_start",
 }
 
 # Run by hand against a running module, when its vault relay is first switched on: one read

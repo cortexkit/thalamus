@@ -69,7 +69,9 @@ pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<S
         return snapshot;
     }
     let connection = cached.connection.clone()?;
-    let identity = live.identity.clone()?;
+    if !live.attested {
+        return snapshot;
+    }
     let module = module.to_owned();
     let module_id = live.module_id;
     let shared = live.cached.clone();
@@ -86,7 +88,6 @@ pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<S
                         .to_string()
                         .into_bytes(),
                     CallOptions {
-                        consumer_identity: Some(identity),
                         timeout: Duration::from_secs(5),
                         ..CallOptions::default()
                     },

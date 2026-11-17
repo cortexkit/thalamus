@@ -602,19 +602,15 @@ fn the_notice_text_is_pinned() {
 /// a provider would refuse to hand such a call back.
 #[tokio::test]
 async fn a_call_to_core_goes_out_on_a_route_declaring_hand_backs_and_names_its_key() {
-    let body = subc_route::open_body(
+    let (opened, _peer, body, _connection) = tests::sdk::opened(
         "prefrontal-core",
         Some(&subc_protocol::BindIdentity::new(
             tool_harness(),
             "ses_native",
         )),
-        Some(&tests::scope()),
-        ConsumerIdentity {
-            module_id: crate::MODULE_ID.into(),
-            launch_nonce: "test".into(),
-        },
+        &tests::scope(),
     )
-    .unwrap();
+    .await;
     assert_eq!(body["target"]["module_id"], "prefrontal-core");
     assert!(
         body["consumer_capabilities"]
@@ -622,6 +618,7 @@ async fn a_call_to_core_goes_out_on_a_route_declaring_hand_backs_and_names_its_k
             .is_some_and(|declared| declared.contains(&json!("call-yield/v1"))),
         "the route to core doesn't declare hand-backs: {body}"
     );
+    opened.route.close().await;
     let rig = rig(Yielding::new(Answer::NotYieldable)).await;
     let call = rig.start("msg_1/call_1").await;
     let sent = rig.yielding.named("work");

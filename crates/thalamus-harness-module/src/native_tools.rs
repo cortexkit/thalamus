@@ -1,5 +1,5 @@
 //! Frozen owner catalogs and the module-owned execution/Push route.
-use crate::{management::SharedLedger, Error};
+use crate::management::SharedLedger;
 use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
     call::SchemaPin,
@@ -15,7 +15,6 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
-use subc_client_rs::ConsumerIdentity;
 use thalamus_harness::contract::*;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
@@ -35,17 +34,6 @@ pub fn empty_catalog() -> Value {
     json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})
 }
 pub const DISCOVERY_MS: u64 = 30_000;
-
-/// The module's nonce proves who forwards a call, not which agent authorized it.
-/// Every route must also carry core's agent scope, checked by the daemon.
-fn module_identity() -> Result<ConsumerIdentity, Error> {
-    let nonce =
-        subc_os::launch_nonce()?.ok_or("native tools require supervised module identity")?;
-    Ok(ConsumerIdentity {
-        module_id: crate::MODULE_ID.into(),
-        launch_nonce: nonce.value().to_owned(),
-    })
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -291,11 +279,15 @@ pub(crate) fn tool_bind(
 /// route opens under that session's scope, which carries its folder.
 pub struct SubcProvider {
     connection_file: PathBuf,
+    catalog: subc_route::CatalogCache,
 }
 impl SubcProvider {
     /// A provider reaching tool modules through the daemon at `connection_file`.
     pub fn shared(connection_file: PathBuf) -> Arc<dyn Provider> {
-        Arc::new(Self { connection_file })
+        Arc::new(Self {
+            connection_file,
+            catalog: Default::default(),
+        })
     }
 }
 pub(crate) mod subc_route;
@@ -372,18 +364,18 @@ fn bounded_as(format: Option<&ResultFormat>, outcome: Outcome) -> Outcome {
 #[async_trait]
 impl Provider for SubcProvider {
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
-        subc_route::modules(&self.connection_file).await
+        subc_route::modules(self).await
     }
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
-        subc_route::system_text_default_modules(&self.connection_file).await
+        subc_route::system_text_default_modules(self).await
     }
     async fn modules_providing(&self, capability: &str) -> Result<Vec<String>, Outcome> {
-        subc_route::modules_providing(&self.connection_file, capability).await
+        subc_route::modules_providing(self, capability).await
     }
     async fn execution_modes(
         &self,
     ) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
-        subc_route::execution_modes(&self.connection_file).await
+        subc_route::execution_modes(self).await
     }
     async fn open(
         &self,
@@ -404,15 +396,7 @@ impl Provider for SubcProvider {
         if scope.is_none() {
             return Err(Outcome::SessionScopeMissing.into());
         }
-        subc_route::open(
-            &self.connection_file,
-            module_id,
-            bind,
-            scope,
-            module_identity()
-                .map_err(|_| RouteOpenError::from(Outcome::unavailable_for(module_id)))?,
-        )
-        .await
+        subc_route::open(&self.connection_file, module_id, bind, scope).await
     }
 }
 

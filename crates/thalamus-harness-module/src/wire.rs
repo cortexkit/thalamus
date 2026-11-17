@@ -334,7 +334,17 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
             .await?
             .ok_or("daemon closed before HELLO_ACK")?;
         match frame.header.ty {
-            FrameType::HelloAck => Ok(serde_json::from_slice(&frame.body)?),
+            FrameType::HelloAck => {
+                let ack: ModuleHelloAckBody = serde_json::from_slice(&frame.body)?;
+                if frame.header.channel != 0
+                    || frame.header.epoch != 0
+                    || frame.header.corr != hello.header.corr
+                    || ack.negotiated_ver != PROTOCOL_VERSION
+                {
+                    return Err("HELLO_ACK did not match the module registration".into());
+                }
+                Ok(ack)
+            }
             FrameType::Error => {
                 let error: ErrorBody = serde_json::from_slice(&frame.body)?;
                 Err(format!("HELLO refused: {} — {}", error.code, error.message).into())
@@ -455,7 +465,9 @@ pub(crate) fn open_runner(
     events.start_with_bus(bus.clone());
     let route_events =
         crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)?;
-    route_events.start(bus.clone());
+    route_events.start(Arc::new(crate::session_events::live::FactBus::new(
+        connection_file_path.to_path_buf(),
+    )));
     crate::fact_events::start_send_publishers(store.clone(), bus.clone(), health);
     // The shared OpenCode 2 server, when the module's configuration names one. It
     // starts when its first session needs it.
@@ -825,6 +837,8 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     run_inner(connection_file_path, |_| {}).await
 }
 
+mod registration;
+
 #[cfg(all(feature = "runner-crash-hooks", debug_assertions, unix))]
 mod control_close_hook;
 
@@ -913,8 +927,12 @@ async fn run_inner(
     // The path the daemon launches this module from, before a deploy can replace it: a
     // restart's stop asks the build placed there whether it adopts the held hosts.
     crate::holder::digest::note_placed_image();
-    // Both module HELLO and SDK consumer authentication use subc_os::launch_nonce().
-    // It caches the daemon's secret because the inherited pipe is readable only once.
+    // Adoption marks the inherited connection close-on-exec before any holder or
+    // host can be started. This connection belongs to this launch and is never retried.
+    let inherited = subc_client_rs::registration::adopt_channel()?;
+    let registered_channel = inherited.is_some();
+    // Cache the fallback nonce before any child can inherit its one-read pipe.
+    // An adopted connection attests the module without sending that nonce in HELLO.
     let nonce = subc_os::launch_nonce()?;
     let connection = connection_file::read(&connection_file_path).inspect_err(|_| {
         tracing::error!(target: "control", reason = "connection_file_unavailable", "daemon connection failed");
@@ -923,13 +941,18 @@ async fn run_inner(
         .endpoints
         .first()
         .ok_or("connection file has no endpoints")?;
-    let mut stream = tokio::time::timeout(
-        HELLO_TIMEOUT,
-        TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port)),
-    )
-    .await??;
+    let mut stream: Box<dyn subc_client_rs::ModuleStream> = match inherited {
+        Some(stream) => stream,
+        None => Box::new(
+            tokio::time::timeout(
+                HELLO_TIMEOUT,
+                TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port)),
+            )
+            .await??,
+        ),
+    };
     authenticate_client(&mut stream, &connection, Duration::from_secs(2)).await?;
-    let ack = handshake(&mut stream, nonce.as_ref()).await.inspect_err(|_| {
+    let ack = handshake(&mut stream, if registered_channel { None } else { nonce.as_ref() }).await.inspect_err(|_| {
         tracing::error!(target: "control", reason = "module_handshake_failed", "daemon handshake failed");
     })?;
     let health = Arc::new(Health::default());
@@ -951,10 +974,23 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let drain = crate::drain::Drain::default();
+    let claims = registered_channel.then(|| Arc::new(registration::Claims::new(tx.clone())));
+    if let Some(claims) = &claims {
+        // Consumers need an owner to sign their claims. Install it only after
+        // HELLO_ACK, and before opening the runner, vault relay or bus publishers.
+        subc_client_rs::registration::install_claim_minter(claims.clone())?;
+    }
     let (serving, watched) = tokio::sync::watch::channel(Serving::Starting);
     // The holders the start's preflight found silent, which its adoption doesn't wait on again.
     let silent = crate::holder::compat::SilentHolders::default();
-    let serve = serve_from(&mut reader, &tx, health.clone(), watched, &drain);
+    let serve = serve_from(
+        &mut reader,
+        &tx,
+        health.clone(),
+        watched,
+        &drain,
+        claims.clone(),
+    );
     tokio::pin!(serve);
     let opened = tokio::select! {
         result = &mut serve => {
@@ -962,7 +998,7 @@ async fn run_inner(
             // opened or adopted, so this instance exits as it is.
             writer_task.abort();
             health.connected(false);
-            return result;
+            return registration::connection_result(result, registered_channel, drain.notice().is_some());
         }
         opened = open_once_compatible(&ack, &health, &drain, &serving, &silent) => opened,
     };
@@ -973,7 +1009,11 @@ async fn run_inner(
         let result = serve.await;
         writer_task.abort();
         health.connected(false);
-        return result;
+        return registration::connection_result(
+            result,
+            registered_channel,
+            drain.notice().is_some(),
+        );
     };
     let started = async {
         // Read from the configuration once the store has opened. A start whose store didn't
@@ -1226,6 +1266,9 @@ async fn run_inner(
             result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
         },
     };
+    if let Some(claims) = &claims {
+        claims.close();
+    }
     drop(recovery_jobs);
     // The drain notice, when the daemon sent one, and the carried-containment setting
     // decide whether this stop keeps the held hosts; either way it ends `STOP_BOUND` from
@@ -1362,7 +1405,7 @@ async fn run_inner(
             tracing::warn!(target: "payer", %error, "the payer store's clean stop wasn't recorded");
         }
     }
-    result
+    registration::connection_result(result, registered_channel, notice.is_some())
 }
 
 /// A configured Claude Code host and the servers its sessions use, kept alive together:
@@ -1626,7 +1669,7 @@ async fn serve_with_services_and_drain<R: AsyncRead + Unpin>(
         None => Serving::Unavailable,
     };
     let (_serving, watched) = tokio::sync::watch::channel(serving);
-    serve_from(reader, tx, health, watched, drain).await
+    serve_from(reader, tx, health, watched, drain, None).await
 }
 
 /// What the control loop serves the `llm-runner/v1` surface and `events_get` from. A start
@@ -1694,7 +1737,9 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
     health: Arc<Health>,
     serving: tokio::sync::watch::Receiver<Serving>,
     drain: &crate::drain::Drain,
+    claims: Option<Arc<registration::Claims>>,
 ) -> Result<(), Error> {
+    let _close_claims = registration::CloseClaims(claims.clone());
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
@@ -1711,6 +1756,11 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                 Some(frame) => frame,
                 None => return Ok(()),
             };
+            // Mint replies share channel 0 with control traffic. Resolve them
+            // without stopping the reader that consumer authentication depends on.
+            if claims.as_ref().is_some_and(|claims| claims.receive(&frame)) {
+                continue;
+            }
             match frame.header.ty {
                 FrameType::Goodbye if frame.header.channel == 0 => return Ok(()),
                 FrameType::Goodbye => {
@@ -2601,7 +2651,7 @@ mod runner_wire_tests {
             });
             // As at startup, both futures are polled by the same task.
             let (served, prepared) = tokio::join!(
-                serve_from(&mut server, &tx, health, watched, &drain),
+                serve_from(&mut server, &tx, health, watched, &drain, None),
                 hashing,
             );
             served.unwrap();

@@ -4,7 +4,7 @@
 use super::door::{DoorError, Transport};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use subc_client_rs::{CallError, CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 /// Reply deadline for every door method but `session.cover`.
@@ -27,7 +27,7 @@ pub fn call_timeout(method: &str) -> Duration {
 
 pub struct SubcDoor {
     connection_file: PathBuf,
-    identity: Option<ConsumerIdentity>,
+    attested: bool,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
 }
 
@@ -35,10 +35,7 @@ impl SubcDoor {
     pub fn new(connection_file: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
         Self {
             connection_file,
-            identity: nonce.map(|nonce| ConsumerIdentity {
-                module_id: crate::MODULE_ID.into(),
-                launch_nonce: nonce.value().into(),
-            }),
+            attested: nonce.is_some() || subc_os::registration_channel::supervised(),
             consumer: tokio::sync::Mutex::new(None),
         }
     }
@@ -67,12 +64,12 @@ impl SubcDoor {
 impl Transport for SubcDoor {
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
         // Never fall back to an unattested consumer: Engram refuses every other caller.
-        let Some(identity) = self.identity.clone() else {
+        if !self.attested {
             return Err(DoorError::new(
                 "caller_forbidden",
                 "no launch nonce: the module can't attest a session-door call",
             ));
-        };
+        }
         let started = std::time::Instant::now();
         let result = async {
             let consumer = self.consumer().await?;
@@ -88,7 +85,6 @@ impl Transport for SubcDoor {
                     body,
                     CallOptions {
                         timeout: call_timeout(method),
-                        consumer_identity: Some(identity),
                         ..CallOptions::default()
                     },
                 )

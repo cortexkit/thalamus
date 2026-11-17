@@ -313,7 +313,7 @@ impl Publisher {
         }
         let running = Running(running, self.changed.clone());
         // Each kind has its own task and timeout. A failed head never prevents another
-        // kind (or session notices) from attempting its own head on the shared bus.
+        // kind (or session notices) from attempting its own head.
         tokio::spawn(async move {
             let _running = running;
             loop {

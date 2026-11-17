@@ -323,13 +323,16 @@ timings.
 
 ## Module publication and retrieval
 
-The live publisher takes `cortexkit-bus-naming =0.2.0` and `cortexkit-bus-nats =0.3.0` from
-crates.io. Subjects come from `AccountNames::event_subject`, using the publishing module's
+The publishers take `cortexkit-bus-client =0.1.4`, `cortexkit-bus-naming =0.4.7` and
+`cortexkit-bus-nats =0.5.1` from crates.io. Routing facts use the bus client's acknowledged
+`publish_event` path; lifecycle notices and live hints retain their header-only and plain
+NATS paths. Subjects come from `AccountNames::event_subject`, using the publishing module's
 id, `thalamus-harness`. Its manifest declares all four v1 session events, with the
 `session_ref` and `agent` headers.
 The account is taken only from `ckbus.credential`, never from config, an environment variable
-or a session. When opening the route to ckbus's management surface, the supervised module
-presents its module id and launch nonce so the daemon can attest who is requesting credentials.
+or a session. Consumer connections are bound to this module using fresh claims minted on
+its registered daemon connection. No route supplies an explicit consumer identity; the
+launch nonce remains only the fallback for launches without a registration channel.
 The ckbus management operation `ckbus.nonce_sign` signs every connect/reconnect nonce using
 ckbus's in-memory key; no seed enters the harness module process.
 The worker checks expiry even while idle, renews with `ckbus.credential_renew` five minutes

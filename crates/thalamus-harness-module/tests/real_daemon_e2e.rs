@@ -140,7 +140,7 @@ async fn wait_for_file(path: &std::path::Path) {
 
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
-async fn real_daemon_handshake_role_describe_and_clean_eof() {
+async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() {
     use std::os::unix::process::CommandExt;
     let rig = scratch::scratch("real-daemon");
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
@@ -172,7 +172,7 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
         config.join("subc.jsonc"),
         serde_json::to_vec_pretty(&json!({
             "version":1,"storage":{"backend":"sqlite","data_home":data},
-            "modules":{MODULE_ID:{"program":wrapper,"reserved":true,"args":[]}}
+            "modules":{MODULE_ID:{"program":wrapper,"reserved":true,"registration_channel":true,"args":[]}}
         }))
         .unwrap(),
     )
@@ -261,10 +261,10 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
     daemon.child.kill().unwrap();
     daemon.child.wait().unwrap();
     wait_for_file(&exit_file).await;
-    assert_eq!(
+    assert_ne!(
         std::fs::read_to_string(exit_file).unwrap().trim(),
         "0",
-        "daemon EOF must produce process exit 0"
+        "unrequested registration EOF must exit nonzero so the daemon restarts the module"
     );
 }
 

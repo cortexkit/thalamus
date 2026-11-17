@@ -1,6 +1,6 @@
 use super::*;
 use std::path::PathBuf;
-use subc_client_rs::{CallError, CallOptions, ConsumerIdentity, ConsumerOptions, SubcConsumer};
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 #[derive(Debug)]
@@ -115,7 +115,7 @@ pub(super) struct Live {
     /// The module this relay speaks as: the consumer identity it attests and the
     /// harness name on the bind.
     module_id: &'static str,
-    identity: Option<ConsumerIdentity>,
+    attested: bool,
     connector: Box<dyn Connect>,
     cached: Arc<Mutex<Cached>>,
     connecting: tokio::sync::Mutex<()>,
@@ -145,10 +145,7 @@ impl Live {
     ) -> Self {
         Self {
             module_id,
-            identity: nonce.map(|nonce| ConsumerIdentity {
-                module_id: module_id.into(),
-                launch_nonce: nonce.value().into(),
-            }),
+            attested: nonce.is_some() || subc_os::registration_channel::supervised(),
             connector: Box::new(DaemonConnector(connection)),
             cached: Arc::new(Mutex::new(Cached::default())),
             connecting: tokio::sync::Mutex::new(()),
@@ -218,7 +215,7 @@ impl Live {
     ) -> Result<(String, Option<BTreeSet<String>>), Undiscovered> {
         // Without the launch identity routing can't be asked at all: the module wasn't
         // started by a daemon that routes its accounts.
-        if self.identity.is_none() {
+        if !self.attested {
             return Err(Undiscovered::NoRouter);
         }
         let _discovering = self.discovering.lock().await;
@@ -293,7 +290,9 @@ impl Provider for Live {
     }
 
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
-        let identity = self.identity.clone().ok_or(CallFailure::Unreachable)?;
+        if !self.attested {
+            return Err(CallFailure::Unreachable);
+        }
         let connection = self
             .connection()
             .await
@@ -303,8 +302,8 @@ impl Provider for Live {
             connection: connection.clone(),
             armed: true,
         };
-        // SubcConsumer::call is unscoped. Only the runner's launch identity is
-        // supplied; no caller override or client-owned scope is forwarded.
+        // This is an unscoped module call. The SDK binds the connection to the
+        // registered runner; no caller override or client-owned scope is forwarded.
         let result = connection
             .call(
                 RouteTarget::ManagementSurface {
@@ -315,7 +314,6 @@ impl Provider for Live {
                     .to_string()
                     .into_bytes(),
                 CallOptions {
-                    consumer_identity: Some(identity),
                     timeout: TIMEOUT,
                     ..CallOptions::default()
                 },
