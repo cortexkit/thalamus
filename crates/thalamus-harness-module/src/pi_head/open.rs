@@ -83,6 +83,7 @@ fn answered_once(path: &str) -> bool {
             | shim_v4::PI_SURFACE_DIVERGED
             | shim_v4::PI_STEP
             | shim_v4::PI_STEP_REFUSED
+            | shim_v4::PI_STEP_RENDER_FAILED
             | shim_v4::PI_ROUTING
             | shim_v4::PI_MARKER
             | shim_v4::PRE_USER
@@ -710,6 +711,12 @@ impl Endpoint {
                     "the extension refused a model request; its run ends with the reason");
                 self.runner.refuse_step(reference, reason);
                 return Ok(json!({}));
+            }
+            // The extension couldn't render the session's compaction view: answered at
+            // once with whether to plan the step again. The session is the one the
+            // request's token admits.
+            shim_v4::PI_STEP_RENDER_FAILED => {
+                return self.runner.render_failed_answer(reference, &value).await;
             }
             // How long a model request's render took, logged once per request, where
             // that time went when the extension says, and how the request compares with

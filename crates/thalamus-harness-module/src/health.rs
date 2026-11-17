@@ -456,6 +456,11 @@ impl Health {
             metrics["dropped_applied_views"] = json!(runner
                 .compaction()
                 .map_or(0, |c| c.sessions.dropped_applied_views()));
+            // Applied views a host couldn't render whole, served without one part's
+            // replaces (compaction contract W6.6a).
+            metrics["views_with_skipped_edits"] = json!(runner
+                .compaction()
+                .map_or(0, |c| c.sessions.views_with_skipped_edits()));
             if let Some(payer) = runner.payer() {
                 metrics["payer"] = payer.health_detail();
             }
@@ -563,6 +568,7 @@ mod tests {
         assert_eq!(metrics["number_fill_page_fallbacks"], json!(0));
         assert_eq!(metrics["message_numbers_refilled"], json!(0));
         assert_eq!(metrics["dropped_applied_views"], json!(0));
+        assert_eq!(metrics["views_with_skipped_edits"], json!(0));
         assert_eq!(
             metrics["read_refusals"],
             json!({"waiting": 0, "refused": {}, "index_mismatch_sessions": 0})
@@ -597,6 +603,39 @@ mod tests {
         health.runner(&fixture.runner);
         let (status, detail, metrics) = health.report();
         assert_eq!(metrics["dropped_applied_views"], json!(1));
+        assert_eq!(status, HealthStatus::Ok);
+        assert_eq!(detail, None);
+    }
+
+    /// An applied view a host couldn't render whole, served without one part's replaces,
+    /// is counted, and a session whose skip names an older version than the one applied
+    /// isn't.
+    #[tokio::test]
+    async fn views_with_skipped_edits_are_reported_without_degrading_health() {
+        use crate::neutral::views::{RenderFallback, Views};
+        let fixture = crate::runner::stand_in::fixture();
+        let compaction = fixture.runner.compaction().unwrap();
+        let views = |applied: u64, skipped: u64| crate::neutral::store::Stored {
+            views: std::sync::Arc::new(Views {
+                applied: Some(cortexkit_role_compaction::view::View::seal(applied, vec![])),
+                render_fallback: Some(RenderFallback::Skip {
+                    version: skipped,
+                    mid: "m".into(),
+                    part: "p".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let store = compaction.sessions.store_for_test();
+        store.put("s1", &views(7, 7)).unwrap();
+        store.put("s2", &views(8, 7)).unwrap();
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        health.runner(&fixture.runner);
+        let (status, detail, metrics) = health.report();
+        assert_eq!(metrics["views_with_skipped_edits"], json!(1));
         assert_eq!(status, HealthStatus::Ok);
         assert_eq!(detail, None);
     }

@@ -38,6 +38,9 @@ pub const PI_TOOLS_CANCEL: &str = "/pi/tools/cancel";
 pub const PI_STEP: &str = "/pi/step";
 /// The extension refused a model request; the run ends with its reason.
 pub const PI_STEP_REFUSED: &str = "/pi/step/refused";
+/// The extension couldn't render the session's compaction view where it says: the view's
+/// rendering fallback moves, and the answer says whether to plan the step again.
+pub const PI_STEP_RENDER_FAILED: &str = "/pi/step/render_failed";
 /// A model request's render, as the extension timed it: reported after the request went
 /// out, so it never holds the request up.
 pub const PI_STEP_RENDERED: &str = "/pi/step/rendered";
@@ -77,6 +80,7 @@ pub fn pi_route(path: &str) -> bool {
             | PI_TOOLS_CANCEL
             | PI_STEP
             | PI_STEP_REFUSED
+            | PI_STEP_RENDER_FAILED
             | PI_STEP_RENDERED
             | PI_MARKER
             | PI_ROUTING

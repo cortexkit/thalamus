@@ -28,7 +28,7 @@
 //! runner again under the same id (a session move re-imports it from its harness's own
 //! store), or apps holding its old pages would keep stale message numbers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_compaction::view::AppliedView;
@@ -106,6 +106,21 @@ pub(crate) const STATEMENT_SEQ_MIGRATIONS: &[Migration] = &[Migration {
 CREATE TABLE runner_statement_seq (
     session_ref TEXT PRIMARY KEY NOT NULL,
     reserved_through INTEGER NOT NULL
+);",
+}];
+/// The sessions whose stored views skip the replaces of one part of their applied view
+/// ([`super::views::RenderFallback::Skip`]): an index of the few rows of
+/// `runner_compaction_session` that do, written in the same transaction as those views,
+/// so a start counts them (`views_with_skipped_edits` in health) without reading every
+/// session's views. A table of its own in a namespace of its own: a build that doesn't
+/// know it never opens it, and the count a start makes checks each row against the
+/// views themselves, so a row an older build left behind counts nothing.
+pub(crate) const RENDER_SKIP_NAMESPACE: &str = "runner_render_skip";
+pub(crate) const RENDER_SKIP_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "
+CREATE TABLE runner_render_skip (
+    session_ref TEXT PRIMARY KEY NOT NULL
 );",
 }];
 pub(crate) const FLOOR_NAMESPACE: &str = "runner_history_floor";
@@ -208,6 +223,12 @@ pub struct SetupState {
     /// Setup. False keeps the persistent notes in the notice's system count.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notes_tokens: bool,
+    /// Whether the provider declared `compaction-render-failed/v1` at its latest Setup
+    /// (compaction contract W1.4, W6.6a): only then does a notice tell it that a host
+    /// couldn't render its view (`view_refused` with `render_failed`). The fallback
+    /// itself applies either way. Omitted while false, as the members above.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub render_failed: bool,
     /// The model provider's latest length refusal of one of the session's requests, kept
     /// until a view newer than the one applied then applies ([`KeptRefusal`]). Kept here
     /// so it survives a restart of this module without a table of its own. Omitted while
@@ -276,6 +297,9 @@ pub struct CompactionStore {
     // on the one live slot. The map's lock is only taken with no slot lock held, so the
     // two can't deadlock.
     views: Mutex<HashMap<String, Arc<Mutex<ViewsSlot>>>>,
+    /// The sessions whose stored views skip one part's replaces of their applied view
+    /// ([`RENDER_SKIP_NAMESPACE`]): read when the store opens, kept with every write.
+    skipped: Mutex<HashSet<String>>,
     #[cfg(test)]
     parses: std::sync::atomic::AtomicUsize,
 }
@@ -359,9 +383,29 @@ impl CompactionStore {
         {
             return Err("runner_statement_seq_schema_ahead".into());
         }
+        if store
+            .migrate(RENDER_SKIP_NAMESPACE, RENDER_SKIP_MIGRATIONS)?
+            .store_ahead()
+        {
+            return Err("runner_render_skip_schema_ahead".into());
+        }
+        // Only the indexed rows are read, each checked against its views: a row whose
+        // views no longer skip (an older build rewrote them) counts nothing.
+        let skipped = store.with_read(|conn| {
+            let mut query = conn.prepare(
+                "SELECT s.session_ref FROM runner_render_skip s \
+                 JOIN runner_compaction_session v ON v.session_ref=s.session_ref \
+                 WHERE json_valid(v.views) \
+                 AND json_extract(v.views,'$.render_fallback.served')='skip' \
+                 AND json_extract(v.views,'$.render_fallback.version')=json_extract(v.views,'$.applied.version')",
+            )?;
+            let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<HashSet<String>>>()
+        })?;
         Ok(Self {
             store,
             views: Mutex::default(),
+            skipped: Mutex::new(skipped),
             #[cfg(test)]
             parses: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -370,6 +414,12 @@ impl CompactionStore {
     #[cfg(test)]
     pub(super) fn parse_count(&self) -> usize {
         self.parses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many sessions' applied views render without one part's replaces because their
+    /// host couldn't render them ([`super::views::RenderFallback::Skip`]).
+    pub fn views_with_skipped_edits(&self) -> usize {
+        self.skipped.lock().expect("skipped views").len()
     }
 
     /// The session's stored state, or the empty state when it has none.
@@ -535,6 +585,13 @@ impl CompactionStore {
         let encoded_views = views
             .map(|views| serde_json::to_string(views.as_ref()))
             .transpose()?;
+        // Whether the views written skip one part's replaces ([`RENDER_SKIP_NAMESPACE`]).
+        let skips = views.map(|views| {
+            matches!(
+                views.fallback(),
+                Some(super::views::RenderFallback::Skip { .. })
+            )
+        });
         let state = state
             .map(|stored| {
                 Ok::<_, serde_json::Error>((
@@ -566,6 +623,17 @@ impl CompactionStore {
                      ON CONFLICT(session_ref) DO UPDATE SET views=excluded.views",
                     params![session_ref, views, empty_outbox, empty_setup],
                 )?;
+                if skips == Some(true) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO runner_render_skip(session_ref) VALUES(?1)",
+                        params![session_ref],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM runner_render_skip WHERE session_ref=?1",
+                        params![session_ref],
+                    )?;
+                }
             }
             if let Some((outbox, setup, requests)) = &state {
                 tx.execute(
@@ -579,6 +647,13 @@ impl CompactionStore {
             Ok(())
         })?;
         if let Some(views) = views {
+            let mut skipped = self.skipped.lock().expect("skipped views");
+            if skips == Some(true) {
+                skipped.insert(session_ref.to_owned());
+            } else {
+                skipped.remove(session_ref);
+            }
+            drop(skipped);
             slot.cached = Some(CachedViews {
                     views: views.clone(),
                     legacy_requests: Vec::new(),
@@ -603,6 +678,7 @@ impl CompactionStore {
                     "runner_part_number",
                     "runner_reply_view",
                     "runner_statement_seq",
+                    "runner_render_skip",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE session_ref=?1"),
@@ -611,6 +687,10 @@ impl CompactionStore {
                 }
                 Ok(())
             })?;
+            self.skipped
+                .lock()
+                .expect("skipped views")
+                .remove(session_ref);
             state.cached = None;
             state.retired = true;
             Ok::<_, crate::Error>(slot.clone())

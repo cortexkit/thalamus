@@ -122,6 +122,39 @@ fn unavailable(message: impl Into<String>) -> Refusal {
     Refusal::new(super::steps::COMPACTION_UNAVAILABLE, &message.into(), None)
 }
 
+/// The view version and location of a host's report that it couldn't render a view
+/// (`/oc2/step/render_failed`, `/pi/step/render_failed`): `view_version`, and an optional
+/// `edit` of `{mid, part?, field?}` (compaction contract W6.5 `render_failed`). Each id is
+/// a non-empty string of at most 1,024 characters without control characters; anything
+/// else is `invalid_request`.
+pub(crate) fn render_failed_report(
+    value: &Value,
+) -> Result<(u64, crate::neutral::views::FailedAt), &'static str> {
+    let version = value["view_version"].as_u64().ok_or("invalid_request")?;
+    let id = |value: &Value| -> Result<Option<String>, &'static str> {
+        match value {
+            Value::Null => Ok(None),
+            Value::String(id)
+                if !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control) =>
+            {
+                Ok(Some(id.clone()))
+            }
+            _ => Err("invalid_request"),
+        }
+    };
+    let edit = &value["edit"];
+    let at = match edit {
+        Value::Null => crate::neutral::views::FailedAt::default(),
+        Value::Object(_) => crate::neutral::views::FailedAt {
+            mid: Some(id(&edit["mid"])?.ok_or("invalid_request")?),
+            part: id(&edit["part"])?,
+            field: id(&edit["field"])?,
+        },
+        _ => return Err("invalid_request"),
+    };
+    Ok((version, at.normalized()))
+}
+
 /// The compaction contract's code, from its version 0.4.4, for a read the runner can't
 /// answer yet but will: the provider asks again.
 pub(crate) const TRANSIENT: &str = "transient";
@@ -490,10 +523,7 @@ impl Runner {
         let cut_of = |view: Option<&cortexkit_role_compaction::view::View>| {
             view.and_then(crate::neutral::views::cut_through).cloned()
         };
-        let (applied_cut, pending_cut) = (
-            cut_of(views.applied.as_ref()),
-            cut_of(views.pending.as_ref()),
-        );
+        let (applied_cut, pending_cut) = (cut_of(views.rendered()), cut_of(views.pending.as_ref()));
         let held =
             |mid: &str| applied_cut.as_deref() == Some(mid) || pending_cut.as_deref() == Some(mid);
         let mut unindexed = Vec::new();
@@ -1657,6 +1687,78 @@ impl Runner {
             .map_err(unavailable)
     }
 
+    /// A host couldn't render the session's applied compaction view `view_version` where
+    /// `at` says (`/oc2/step/render_failed`, `/pi/step/render_failed`, and the Claude Code
+    /// gateway in process): the view's rendering fallback moves one way, from rendering it
+    /// whole to skipping every `replace` of the named part, or to rendering no view
+    /// (compaction contract W6.6a, [`crate::neutral::views::Views::render_failed`]). Every
+    /// later plan of that version renders by it, on every host. Answers whether the
+    /// fallback moved, which tells the host to plan and render the step again; `false` when
+    /// a newer view is applied, the session has no compaction provider, or the version
+    /// already renders no view, and the host refuses the step as before. A skip is checked
+    /// against the session's history as a step reads it.
+    pub(crate) async fn render_failed(
+        &self,
+        session_ref: &str,
+        view_version: u64,
+        at: crate::neutral::views::FailedAt,
+    ) -> Result<bool, Refusal> {
+        let at = at.normalized();
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let Some(mut facts) = self.compaction_facts(&session).await? else {
+            return Ok(false);
+        };
+        let Some(compaction) = self.compaction() else {
+            return Ok(false);
+        };
+        facts.signed_floor = self.render_floor(session_ref, &session, None)?;
+        let (entries, window, _, _) = self.compaction_entries_sized(session_ref, &session).await?;
+        let moved = compaction
+            .sessions
+            .render_failed(
+                session_ref,
+                &facts,
+                view_version,
+                &at,
+                &entries,
+                window.as_ref(),
+            )
+            .await
+            .map_err(unavailable)?;
+        if moved {
+            // The provider's report, owed when it declared it takes one, goes out now.
+            if let Some(runner) = self.self_ref.upgrade() {
+                runner.compaction_wrote(session_ref);
+            }
+        }
+        Ok(moved)
+    }
+
+    /// A host's report on its render-failed route (`/oc2/step/render_failed`,
+    /// `/pi/step/render_failed`), whose body [`render_failed_report`] reads: answered
+    /// `{accepted: true, retry}`, where `retry` says the view's rendering fallback moved
+    /// and the host plans and renders the step again ([`Self::render_failed`]). Answered
+    /// at once, never queued: the host waits on it inside the step that failed.
+    pub(crate) async fn render_failed_answer(
+        &self,
+        session_ref: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        let (version, at) = render_failed_report(value)?;
+        let retry = self
+            .render_failed(session_ref, version, at)
+            .await
+            .map_err(|refusal| {
+                tracing::warn!(target: "compaction", session = session_ref, version,
+                    code = %refusal.code, message = %refusal.message,
+                    "a host's report that it couldn't render a compaction view wasn't applied; the step is refused");
+                "shim_unavailable"
+            })?;
+        Ok(json!({"accepted": true, "retry": retry}))
+    }
+
     /// Before a model request of the session: Setup when its provider doesn't manage
     /// it yet, a ride when the request rewrites the cache anyway or wouldn't fit, then
     /// the plan the request renders. `surface` digests the request's system text and
@@ -2812,6 +2914,8 @@ pub(crate) mod numbers;
 #[cfg(test)]
 mod numbers_tests;
 pub(crate) mod read_retry;
+#[cfg(test)]
+mod render_failed_tests;
 #[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]

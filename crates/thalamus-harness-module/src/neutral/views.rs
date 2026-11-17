@@ -112,6 +112,75 @@ pub struct Views {
     /// The module that handed over the pending view, moved to `applied_by` when it applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_by: Option<String>,
+    /// How requests render the applied view after a host reported it couldn't render it
+    /// (compaction contract W6.6a): every `replace` of one part left out, or no view at
+    /// all. The runner's own record beside the view: the view, its version and checksum
+    /// stay as the provider handed them over, and `session.applied_view` names it
+    /// unchanged. It holds only for the version it names ([`Self::fallback`]), so a newer
+    /// applied view renders whole. A build that doesn't know the member ignores it and
+    /// renders the view whole, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_fallback: Option<RenderFallback>,
+}
+
+/// How a view version renders after its host reported it couldn't render it
+/// ([`Views::render_fallback`]). It only moves forward: from none to [`Self::Skip`] or
+/// [`Self::NoView`], and from [`Self::Skip`] to [`Self::NoView`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "served", rename_all = "snake_case")]
+pub enum RenderFallback {
+    /// View `version` renders without any `replace` of part `part` of message `mid`.
+    Skip {
+        version: u64,
+        mid: String,
+        part: String,
+    },
+    /// View `version` doesn't render: requests render as with no view applied.
+    NoView { version: u64 },
+}
+
+impl RenderFallback {
+    /// The view version the record is about.
+    pub fn version(&self) -> u64 {
+        match self {
+            Self::Skip { version, .. } | Self::NoView { version } => *version,
+        }
+    }
+}
+
+/// Where a host reports it couldn't render an accepted view: one `replace` (`mid`, `part`
+/// and the edit's own `field`), a message (`mid` alone), or nowhere it can name (all
+/// absent). Compaction contract W6.5 `render_failed`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedAt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+impl FailedAt {
+    /// One of the three shapes the contract allows: a `part` without a `mid` is dropped,
+    /// and a `field` without a `part`, so a partial location names only what it can.
+    pub fn normalized(mut self) -> Self {
+        if self.mid.is_none() {
+            self.part = None;
+        }
+        if self.part.is_none() {
+            self.field = None;
+        }
+        self
+    }
+}
+
+/// What [`Views::render_failed`] decided: the record it moved to and the `render_failed`
+/// refusal the provider is owed for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FallbackMove {
+    pub fallback: RenderFallback,
+    pub report: ViewRefusal,
 }
 
 /// The plan version a view applied by a build that didn't record one renders under:
@@ -305,6 +374,96 @@ impl Views {
         }
     }
 
+    /// The applied view's rendering fallback, when it has one: a record naming another
+    /// version (written before that version stopped being applied, by a build that
+    /// didn't clear it) holds nothing.
+    pub fn fallback(&self) -> Option<&RenderFallback> {
+        let applied = self.applied.as_ref()?;
+        self.render_fallback
+            .as_ref()
+            .filter(|fallback| fallback.version() == applied.version)
+    }
+
+    /// The applied view as requests render it, for where its cut takes the window, the
+    /// host's marker and the reads: none while its fallback renders no view.
+    pub fn rendered(&self) -> Option<&View> {
+        match self.fallback() {
+            Some(RenderFallback::NoView { .. }) => None,
+            _ => self.applied.as_ref(),
+        }
+    }
+
+    /// The view every render plan of the applied view is built from
+    /// ([`super::plan::host_plan`]): the applied view, without every `replace` of the part
+    /// its fallback skips, or none while its fallback renders no view.
+    pub fn served(&self) -> Option<Cow<'_, View>> {
+        let applied = self.rendered()?;
+        match self.fallback() {
+            Some(RenderFallback::Skip { mid, part, .. }) => {
+                Some(Cow::Owned(without_replaces(applied, mid, part)))
+            }
+            _ => Some(Cow::Borrowed(applied)),
+        }
+    }
+
+    /// A host couldn't render applied view `version` where `at` says (compaction contract
+    /// W6.6a). Move its fallback one way: from none to skipping every `replace` of the
+    /// named part, when the applied view has one and the view without them still applies
+    /// to `entries` (read as `window` says) under `rules` and `floor`, else to no view; and
+    /// from a skip to no view. A version already rendering no view, or one no longer
+    /// applied, changes nothing. Returns the move and the report the provider is owed for
+    /// it: the skipped part (`mid`, `part`, and `field` as the host gave it), or, for no
+    /// view, the message alone or no location, never a part.
+    ///
+    /// Moving to no view also drops the window the view's cut gave the session, as a
+    /// dropped view does: the next step reads its whole history.
+    pub fn render_failed(
+        &mut self,
+        version: u64,
+        at: &FailedAt,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Option<FallbackMove> {
+        let applied = self
+            .applied
+            .as_ref()
+            .filter(|view| view.version == version)?;
+        let fallback = match (self.fallback(), &at.mid, &at.part) {
+            (Some(RenderFallback::NoView { .. }), _, _) => return None,
+            (None, Some(mid), Some(part)) if replaces(applied, mid, part) => {
+                let candidate = without_replaces(applied, mid, part);
+                match fits(&candidate, entries, window, rules, floor) {
+                    Ok(()) => RenderFallback::Skip {
+                        version,
+                        mid: mid.clone(),
+                        part: part.clone(),
+                    },
+                    Err(_) => RenderFallback::NoView { version },
+                }
+            }
+            _ => RenderFallback::NoView { version },
+        };
+        let report = match (&fallback, &at.mid) {
+            (RenderFallback::Skip { mid, part, .. }, _) => {
+                ViewRefusal::render_failed_edit(mid.clone(), part.clone(), at.field.clone())
+            }
+            (RenderFallback::NoView { .. }, Some(mid)) => {
+                ViewRefusal::render_failed_message(mid.clone())
+            }
+            (RenderFallback::NoView { .. }, None) => ViewRefusal::render_failed(),
+        };
+        self.render_fallback = Some(fallback.clone());
+        if matches!(fallback, RenderFallback::NoView { .. }) {
+            // As `rebase` would find with no rendered cut: reads start after the cut the
+            // window had, and requests render the whole history.
+            self.anchor = self.anchored(None);
+            self.base = None;
+        }
+        Some(FallbackMove { fallback, report })
+    }
+
     /// Check a view the provider handed over (`session.apply_view`) against the
     /// session's `entries` and `rules`, and keep it for the next step boundary. A refused
     /// view changes nothing. `window` says how `entries` were read ([`window_edits`]).
@@ -389,6 +548,7 @@ impl Views {
     /// return it.
     pub fn take_applied(&mut self) -> Option<View> {
         self.applied_by = None;
+        self.render_fallback = None;
         self.applied.take()
     }
 
@@ -447,7 +607,7 @@ impl Views {
 
     /// Whether the applied or pending view needs entries outside the kept window.
     pub fn reaches_outside(&self, entries: &[Entry], window: Option<&WindowBase>) -> bool {
-        [self.applied.as_ref(), self.pending.as_ref()]
+        [self.rendered(), self.pending.as_ref()]
             .into_iter()
             .flatten()
             .any(|view| window_edits(view, entries, window).is_err())
@@ -483,13 +643,13 @@ impl Views {
         }
         match (&self.anchor, &self.base) {
             (Some(anchor), _) => Some(anchor.clone()),
-            (None, Some(old)) if self.applied.is_none() => Some(old.through.clone()),
+            (None, Some(old)) if self.rendered().is_none() => Some(old.through.clone()),
             (None, _) => None,
         }
     }
 
     fn rebased(&self, entries: &[Entry], window: Option<&WindowBase>) -> Option<WindowBase> {
-        let through = self.applied.as_ref().and_then(cut_through).cloned()?;
+        let through = self.rendered().and_then(cut_through).cloned()?;
         if self
             .base
             .as_ref()
@@ -630,6 +790,8 @@ impl Views {
                 self.applied_by = self.pending_by.take();
                 self.plan_version = Some(PLAN_VERSION);
                 self.render_epoch = Some(RENDER_EPOCH);
+                // A new version starts rendering whole.
+                self.render_fallback = None;
                 None
             }
             Err(Fit::Outside(_)) => {
@@ -894,6 +1056,29 @@ pub fn strips_new_signed(view: &View) -> bool {
     view.new_signed.as_deref() == Some("strip")
 }
 
+/// Whether `view` has a `replace` of part `part` of message `mid`.
+fn replaces(view: &View, mid: &str, part: &str) -> bool {
+    view.edits.iter().any(
+        |edit| matches!(&edit.op, EditOp::Replace { mid: m, part: p, .. } if m == mid && p == part),
+    )
+}
+
+/// `view` without any `replace` of part `part` of message `mid`, every other edit kept in
+/// its order and with its `since`: what a view renders while that part is skipped
+/// ([`RenderFallback::Skip`]). Sealed again over the edits it keeps, as
+/// [`planning_view`] is.
+pub fn without_replaces(view: &View, mid: &str, part: &str) -> View {
+    let edits: Vec<Edit> = view
+        .edits
+        .iter()
+        .filter(|edit| {
+            !matches!(&edit.op, EditOp::Replace { mid: m, part: p, .. } if m == mid && p == part)
+        })
+        .cloned()
+        .collect();
+    planning_view(view, Cow::Owned(edits))
+}
+
 /// `view` with `edits`, its edits as the view library takes them over the entries read
 /// ([`window_edits`]), for the library's view-aware planning (`plan_view`). That planning
 /// checks a view's checksum before anything else, and over a window the edits differ from
@@ -910,3 +1095,6 @@ pub fn planning_view(view: &View, edits: Cow<'_, [Edit]>) -> View {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod render_failed_tests;

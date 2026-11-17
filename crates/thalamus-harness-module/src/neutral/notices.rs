@@ -14,7 +14,7 @@ use cortexkit_role_compaction::notice::{
 };
 use cortexkit_role_compaction::part::{PartBody, ToolStatus};
 use cortexkit_role_compaction::read::{Cursor, Entry};
-use cortexkit_role_compaction::view::AppliedView;
+use cortexkit_role_compaction::view::{AppliedView, ViewRefusal};
 use serde::{Deserialize, Serialize};
 
 use super::counts::{carries_counts, strip_counts, Counting};
@@ -191,6 +191,22 @@ impl Outbox {
     pub fn event(&mut self, event: Event) {
         self.events.push(event);
         self.dirty = true;
+    }
+
+    /// Leave out of the notices still to be sent every `view_refused` whose refusal is
+    /// `render_failed`: the provider's latest Setup didn't declare
+    /// `compaction-render-failed/v1` (compaction contract W1.4), so it is never told.
+    /// The rendering fallback the report was about applies all the same.
+    pub fn withhold_render_failed(&mut self) {
+        self.events.retain(|event| {
+            !matches!(
+                event,
+                Event::ViewRefused {
+                    refusal: ViewRefusal::RenderFailed { .. },
+                    ..
+                }
+            )
+        });
     }
 
     /// The notice to send now, or `None` while one is in flight or when nothing changed.

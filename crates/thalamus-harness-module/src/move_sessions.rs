@@ -263,6 +263,9 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         // The highest statement stamp the session reserved, so the moved session's stamps
         // keep rising above the ones its provider already holds.
         ("runner_statement_seq", SessionRef),
+        // Which sessions' views skip one part's replaces, for health: it moves with the
+        // views it indexes.
+        ("runner_render_skip", SessionRef),
         ("harness_event_body", EventBodies),
         ("harness_delivery", HostSession { sequence: None }),
         ("harness_provider_target", HostSession { sequence: None }),

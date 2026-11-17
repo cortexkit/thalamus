@@ -31,7 +31,7 @@ use super::provider::{self, Route, SetupOutcome};
 use super::rides::Before;
 use super::setup::Session;
 use super::store::{CompactionStore, KeptRefusal, Loaded, Stored};
-use super::views::{Marker, Rendered, Views};
+use super::views::{FailedAt, Marker, RenderFallback, Rendered, Views};
 use cortexkit_role_compaction::view::AppliedView;
 
 /// How many of a session's latest model requests are kept to attribute replies by. A
@@ -506,6 +506,12 @@ impl Compaction {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// How many sessions' applied views render without one part's replaces, because a
+    /// host couldn't render them (`views_with_skipped_edits` in health).
+    pub(crate) fn views_with_skipped_edits(&self) -> usize {
+        self.store.views_with_skipped_edits()
+    }
+
     /// Tell `hook` each session a Setup or a ride is about to go to the provider of.
     pub fn on_provider_reads(&self, hook: ProviderReads) {
         *self
@@ -842,10 +848,11 @@ impl Compaction {
         // Both calls leave the module with the session's lock released, as every call to
         // another module does here: that lock also orders the session's model steps. What
         // they answer is stored under the lock below.
-        let (outcome, declared, notes_declared) = tokio::join!(
+        let (outcome, declared, notes_declared, render_failed_declared) = tokio::join!(
             provider::setup(route, &request),
             route.provides(cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES),
-            route.provides(cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES)
+            route.provides(cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES),
+            route.provides(cortexkit_role_compaction::COMPACTION_RENDER_FAILED_PROVIDES)
         );
         if outcome == SetupOutcome::Away {
             self.away.waits(session_ref, &facts.provider);
@@ -872,6 +879,11 @@ impl Compaction {
         stored.setup.notes_tokens = notes_declared.unwrap_or_else(|error| {
             tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
                 "the catalog couldn't say whether the provider takes separate note counts; they stay in the system count until the next Setup");
+            false
+        });
+        stored.setup.render_failed = render_failed_declared.unwrap_or_else(|error| {
+            tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
+                "the catalog couldn't say whether the provider takes render_failed reports; none is sent until the next Setup");
             false
         });
         match &outcome {
@@ -951,7 +963,7 @@ impl Compaction {
         // its provider gave, so a marker there records that checkpoint, not the moved
         // history's positional numbers.
         let moved = stored.views.moved.clone();
-        let cut = stored.views.applied.as_ref().and_then(|view| {
+        let cut = stored.views.rendered().and_then(|view| {
             let through = cut_through(view)?;
             if moved
                 .as_ref()
@@ -1234,7 +1246,7 @@ impl Compaction {
         let Some(marker) = views.marker.clone().filter(|marker| !marker.written) else {
             return Ok(MarkerWrite::None);
         };
-        if views.applied.as_ref().and_then(cut_through) == Some(&marker.through) {
+        if views.rendered().and_then(cut_through) == Some(&marker.through) {
             Ok(MarkerWrite::Write(marker))
         } else {
             Ok(MarkerWrite::Stale(marker))
@@ -1659,6 +1671,9 @@ impl Compaction {
                 // runner can answer it, even when nothing changed ([`Self::wake`]).
                 let wake = self.wakes.lock().expect("wakes").contains(session_ref);
                 stored.outbox.wake = wake;
+                if !stored.setup.render_failed {
+                    stored.outbox.withhold_render_failed();
+                }
                 let notice =
                     stored
                         .outbox
@@ -1799,6 +1814,8 @@ impl Compaction {
             failed_at,
             applied,
             applied_view,
+            served_view,
+            fallback,
             plan_version,
             moved,
             requests,
@@ -1844,6 +1861,8 @@ impl Compaction {
                 stored.setup.failed_at_ms,
                 stored.views.applied_name(),
                 stored.views.applied.clone(),
+                stored.views.served().map(std::borrow::Cow::into_owned),
+                stored.views.fallback().cloned(),
                 stored.views.applied_plan_version(),
                 stored.views.moved.clone(),
                 stored.requests.clone(),
@@ -1893,7 +1912,7 @@ impl Compaction {
         let floor = facts.signed_floor.as_ref();
         let planned = super::plan::host_plan(
             entries,
-            applied_view.as_ref(),
+            served_view.as_ref(),
             plan_version,
             window,
             &rules,
@@ -1957,7 +1976,7 @@ impl Compaction {
                 let estimate_view = planned
                     .as_ref()
                     .ok()
-                    .and(applied_view.as_ref())
+                    .and(served_view.as_ref())
                     .map(|view| view.version);
                 tracing::info!(target: "compaction", session = session_ref, causes = ?ride.causes,
                     request_tokens = before.request_tokens, usable_tokens = before.usable_tokens,
@@ -2095,16 +2114,19 @@ impl Compaction {
         drop(state);
         let planning = span("plan");
         let version = stored.views.applied_plan_version();
-        // The view and plan version the estimate planned under are still the ones the
-        // request renders from, so the plan is the one the estimate ran.
+        // The view, its fallback and plan version the estimate planned under are still
+        // the ones the request renders from, so the plan is the one the estimate ran. A
+        // host's report that it couldn't render the view can move the fallback while the
+        // session's lock was released for the ride.
         let unchanged = self.reuses_plans()
             && stored.views.applied_name() == applied
+            && stored.views.fallback() == fallback.as_ref()
             && version == plan_version;
         let planned = match planned {
             planned if unchanged => planned,
             _ => super::plan::host_plan(
                 entries,
-                stored.views.applied.as_ref(),
+                stored.views.served().as_deref(),
                 version,
                 window,
                 &rules,
@@ -2157,6 +2179,7 @@ impl Compaction {
         // answer may have just replaced.
         let estimate = if stored.views.applied.as_ref().map(|view| view.version)
             == applied_view.as_ref().map(|view| view.version)
+            && stored.views.fallback() == fallback.as_ref()
             && version == plan_version
         {
             estimate
@@ -2261,7 +2284,7 @@ impl Compaction {
         let version = views.applied_plan_version();
         let mut plan = super::plan::host_plan(
             entries,
-            views.applied.as_ref(),
+            views.served().as_deref(),
             version,
             window,
             &rules,
@@ -2295,7 +2318,7 @@ impl Compaction {
         let rules = facts.rules();
         let mut plan = super::plan::host_plan(
             entries,
-            views.applied.as_ref(),
+            views.served().as_deref(),
             views.applied_plan_version(),
             window,
             &rules,
@@ -2329,8 +2352,7 @@ impl Compaction {
         let views = self.read(session_ref)?.views;
         Ok(WindowState {
             cut: views
-                .applied
-                .as_ref()
+                .rendered()
                 .and_then(super::views::cut_through)
                 .or_else(|| views.pending.as_ref().and_then(super::views::cut_through))
                 .cloned(),
@@ -2416,14 +2438,72 @@ impl Compaction {
         self.save(session_ref, &mut stored)
     }
 
+    /// A host couldn't render applied view `version` of the session where `at` says
+    /// (compaction contract W6.6a): move the view's rendering fallback one way
+    /// ([`Views::render_failed`]), which every later plan of that version renders by.
+    /// `entries` are the session's numbered entries, read as `window` says, against which
+    /// a skip is checked. The fallback and the report the provider is owed for it
+    /// (`view_refused` with `render_failed`, only to a provider that declared
+    /// `compaction-render-failed/v1` at its latest Setup) are stored in one write, so a
+    /// restart neither loses the fallback nor sends the report twice. Answers whether the
+    /// fallback moved: a host then renders the step again.
+    pub async fn render_failed(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        version: u64,
+        at: &FailedAt,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<bool, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        let mut views = (*stored.views).clone();
+        let Some(moved) = views.render_failed(
+            version,
+            at,
+            entries,
+            window,
+            &facts.rules(),
+            facts.check_floor(),
+        ) else {
+            tracing::warn!(target: "compaction", session = session_ref, version,
+                mid = ?at.mid, part = ?at.part, field = ?at.field,
+                applied = ?stored.views.applied.as_ref().map(|view| view.version),
+                fallback = ?stored.views.fallback(),
+                "a host couldn't render a compaction view, and its rendering fallback has nowhere further to go; the step is refused");
+            return Ok(false);
+        };
+        stored.views = Arc::new(views);
+        match &moved.fallback {
+            RenderFallback::Skip { mid, part, .. } => {
+                tracing::warn!(target: "compaction", session = session_ref, version, %mid, %part,
+                    field = ?at.field,
+                    "a host couldn't render a compaction view's edit: the view renders without every replace of that part from now on, which rewrites the prompt cache from that part on once");
+            }
+            RenderFallback::NoView { .. } => {
+                tracing::warn!(target: "compaction", session = session_ref, version,
+                    mid = ?at.mid, part = ?at.part, field = ?at.field,
+                    "a host couldn't render a compaction view: requests render with no view until the provider's next view applies");
+            }
+        }
+        if stored.setup.render_failed {
+            stored.outbox.event(Event::ViewRefused {
+                version,
+                refusal: moved.report,
+            });
+        }
+        self.save(session_ref, &mut stored)?;
+        Ok(true)
+    }
+
     /// The cut a window could start at when the session has no window yet: the applied
     /// view's cut, else the pending view's. The pending view's holds only if it applies
     /// at the next step boundary ([`STALE_WINDOW`]).
     pub fn view_cut(&self, session_ref: &str) -> Result<Option<String>, String> {
         let views = self.read(session_ref)?.views;
         Ok(views
-            .applied
-            .as_ref()
+            .rendered()
             .and_then(super::views::cut_through)
             .or_else(|| views.pending.as_ref().and_then(super::views::cut_through))
             .cloned())
@@ -2466,7 +2546,7 @@ impl Compaction {
     /// the kept window, so the runner must choose the earliest surviving cut.
     pub fn view_cuts(&self, session_ref: &str) -> Result<Vec<String>, String> {
         let views = self.read(session_ref)?.views;
-        Ok([views.applied.as_ref(), views.pending.as_ref()]
+        Ok([views.rendered(), views.pending.as_ref()]
             .into_iter()
             .flatten()
             .filter_map(super::views::cut_through)
@@ -2634,10 +2714,11 @@ pub fn is_withheld(error: &str) -> bool {
 /// send: a moved session's history is the old host's whole session, often millions of
 /// tokens, and a host that wrote its compaction marker loads only the messages after it,
 /// so a plan over the whole transcript names messages the host's request doesn't hold.
-/// When such a session's applied view is dropped, or none is applied, its steps are
-/// refused until the provider's next view applies.
+/// When such a session's applied view is dropped, or none is applied, or its host couldn't
+/// render it and it renders no view ([`super::views::RenderFallback::NoView`]), its steps
+/// are refused until the provider's next view applies.
 fn withheld(views: &super::views::Views) -> Option<&'static str> {
-    if views.applied.is_none() {
+    if views.rendered().is_none() {
         if views.moved.is_some() {
             return Some(
                 "the session moved here from another host, and no compaction view of its history is applied",
@@ -2795,6 +2876,8 @@ fn last_number_after(entries: &[Entry], moved: &Moved) -> u64 {
         .max(moved.checkpoint)
 }
 
+#[cfg(test)]
+mod render_failed_tests;
 #[cfg(test)]
 mod statement_seq_tests;
 #[cfg(test)]

@@ -47,6 +47,10 @@ pub const ROUTING: &str = "/oc2/routing";
 pub const MARKER: &str = "/oc2/marker";
 pub const ROWS: &str = "/oc2/rows";
 pub const STEP_REFUSED: &str = "/oc2/step/refused";
+/// The plugin couldn't render the session's compaction view where it says: the view's
+/// rendering fallback moves, and the answer says whether to plan the step again
+/// ([`Runner::render_failed`]).
+pub const STEP_RENDER_FAILED: &str = "/oc2/step/render_failed";
 /// The plugin's report queue for a session: the step refusals and render reports it
 /// couldn't send, applied once each ([`crate::runner::outbox`]).
 pub const OUTBOX: &str = "/oc2/outbox";
@@ -250,7 +254,7 @@ fn refuse_fork(flight: &crate::runner::fork::Flight, report: &Value) {
 fn answered_once(path: &str) -> bool {
     matches!(
         path,
-        SURFACE | SURFACE_CONFIRM | PRE_USER | ROUTING | MARKER | STEP_REFUSED
+        SURFACE | SURFACE_CONFIRM | PRE_USER | ROUTING | MARKER | STEP_REFUSED | STEP_RENDER_FAILED
     )
 }
 
@@ -464,6 +468,7 @@ impl Endpoint {
                 | MARKER
                 | ROWS
                 | STEP_REFUSED
+                | STEP_RENDER_FAILED
                 | STEP_RENDERED
                 | OUTBOX
         ) {
@@ -1166,6 +1171,9 @@ impl Endpoint {
                 self.runner.refuse_step(reference, reason);
                 Ok(json!({}))
             }
+            // The plugin couldn't render the session's compaction view: answered at once
+            // with whether to plan the step again.
+            STEP_RENDER_FAILED => self.runner.render_failed_answer(reference, &value).await,
             STEP_RENDERED => {
                 crate::logging::step_render(session, &value)?;
                 self.runner.note_hook_time(super::HARNESS, &value);
