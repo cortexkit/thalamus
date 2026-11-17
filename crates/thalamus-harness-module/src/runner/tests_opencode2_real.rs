@@ -13,6 +13,7 @@ mod abandoned_reply;
 mod account_wait;
 mod aft_notices;
 mod agent_streams;
+mod auth_plugins;
 mod first_send_hooks;
 mod host_unavailable;
 mod length_refusal;
@@ -391,6 +392,10 @@ impl Rig {
                     .unwrap()
                     .into();
             expected.replace_changed_launch = true;
+            compat.opencode2_launch = Some((
+                root.to_owned(),
+                crate::opencode2::launch_facts(config, vault.is_some()).unwrap(),
+            ));
             compat
                 .digests
                 .insert(crate::opencode2::held::HOST_ID.into(), expected);

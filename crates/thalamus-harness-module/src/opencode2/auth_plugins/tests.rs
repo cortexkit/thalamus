@@ -1,0 +1,183 @@
+use super::*;
+use crate::holder::compat::{Compat, Digests, Verdict};
+
+fn facts(plugin: &str) -> Value {
+    json!({"executable":"binary", "env":{}, "providers":{}, "arguments":[],
+        "disabled_builtins":[], "native_tools":false, "own_compaction":true,
+        "vault_accessor":false, "auth":{}, "logins":[],
+        "auth_plugins":[{"path":plugin,"content":plugin}]})
+}
+
+fn record(facts: &Value) -> HolderRecord {
+    serde_json::from_value(json!({
+        "version":1, "host_id":"opencode2", "holder":{
+            "identity":{"pid":4242,"start":"boot:1","group":4242,"uid":0},
+            "exe_digest":"holder", "protocol":crate::holder::protocol::HOLDER_PROTOCOL},
+        "control_endpoint":"127.0.0.1:1", "pin":"/pin",
+        "launch_digest":crate::holder::digest::launch_digest(facts),
+        "digest_algorithm":crate::holder::digest::ALGORITHM,
+        "plugin":{"digest":"loader"}
+    }))
+    .unwrap()
+}
+
+fn compat(root: &Path, facts: &Value) -> Compat {
+    let mut compat = Compat::this_build();
+    let mut expected: crate::holder::compat::Expectation = Digests {
+        algorithm: crate::holder::digest::ALGORITHM.into(),
+        launch: crate::holder::digest::launch_digest(facts),
+        plugin: "loader".into(),
+    }
+    .into();
+    expected.replace_changed_launch = true;
+    compat.digests.insert(held::HOST_ID.into(), expected);
+    compat.opencode2_launch = Some((root.to_owned(), facts.clone()));
+    compat
+}
+
+fn write(root: &Path, record: &HolderRecord, facts: &Value) {
+    crate::holder::record::private_dir(&crate::holder::holders_dir(root)).unwrap();
+    let sidecar = Facts {
+        holder: record.holder.identity.clone(),
+        facts: facts.clone(),
+        digest: crate::holder::digest::launch_digest(facts),
+        state: State::Applied,
+    };
+    write_private_atomically(&path(root), &serde_json::to_vec(&sidecar).unwrap()).unwrap();
+}
+
+#[test]
+fn auth_plugins_only_paths_or_contents_can_change_in_place() {
+    let a = facts("a");
+    let b = facts("b");
+    assert!(auth_only(&a, &b));
+    let mut content = a.clone();
+    content["auth_plugins"][0]["content"] = json!("changed");
+    assert!(auth_only(&a, &content));
+    assert!(!auth_only(&a, &a));
+    for key in a
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| *k != "auth_plugins")
+    {
+        let mut changed = b.clone();
+        changed[key] = json!("different");
+        assert!(!auth_only(&a, &changed), "accepted changed {key}");
+    }
+    for plugins in [json!([]), json!([{}, {}]), Value::Null] {
+        let mut changed = b.clone();
+        changed["auth_plugins"] = plugins;
+        assert!(!auth_only(&a, &changed));
+    }
+}
+
+#[test]
+fn auth_plugins_missing_stale_or_corrupt_facts_keep_the_old_digest_rule() {
+    let root = tempfile::tempdir().unwrap();
+    let a = facts("a");
+    let b = facts("b");
+    let record = record(&a);
+    assert_eq!(compat(root.path(), &a).verdict(&record), Verdict::Adopt);
+    assert!(matches!(
+        compat(root.path(), &b).verdict(&record),
+        Verdict::Replace(_)
+    ));
+    let mut stale = record.clone();
+    stale.holder.identity.start = "reused-pid".into();
+    write(root.path(), &stale, &a);
+    assert!(read(root.path(), &record).is_none());
+    assert!(matches!(
+        compat(root.path(), &b).verdict(&record),
+        Verdict::Replace(_)
+    ));
+    write(root.path(), &record, &a);
+    let mut corrupt: Value =
+        serde_json::from_slice(&std::fs::read(path(root.path())).unwrap()).unwrap();
+    corrupt["digest"] = json!("bad");
+    std::fs::write(path(root.path()), serde_json::to_vec(&corrupt).unwrap()).unwrap();
+    assert!(read(root.path(), &record).is_none());
+}
+
+#[test]
+fn auth_plugins_sidecar_is_authoritative_in_both_update_directions() {
+    let root = tempfile::tempdir().unwrap();
+    let a = facts("a");
+    let b = facts("b");
+    let record = record(&a);
+    write(root.path(), &record, &a);
+    assert_eq!(compat(root.path(), &b).verdict(&record), Verdict::Adopt);
+    write(root.path(), &record, &b);
+    assert_eq!(compat(root.path(), &b).verdict(&record), Verdict::Adopt);
+    assert!(auth_only(&read(root.path(), &record).unwrap().facts, &a));
+    assert_eq!(compat(root.path(), &a).verdict(&record), Verdict::Adopt);
+    for key in a
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| *k != "auth_plugins")
+    {
+        let mut changed = a.clone();
+        changed[key] = json!("different");
+        assert!(
+            matches!(
+                compat(root.path(), &changed).verdict(&record),
+                Verdict::Replace(_)
+            ),
+            "accepted changed {key}"
+        );
+    }
+    let mut loader = compat(root.path(), &b);
+    loader.digests.get_mut(held::HOST_ID).unwrap().plugin = Ok("new-loader".into());
+    assert!(matches!(loader.verdict(&record), Verdict::Replace(_)));
+}
+
+#[test]
+fn auth_plugins_sidecar_leaves_holder_records_and_legacy_decisions_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let a = facts("a");
+    let b = facts("b");
+    let record = record(&a);
+    let before = serde_json::to_vec(&record).unwrap();
+    write(root.path(), &record, &b);
+    assert!(
+        crate::staging::check(
+            &crate::holder::holders_dir(root.path()),
+            &Compat::this_build()
+        )
+        .is_ok(),
+        "a holder scan mistook the sidecar for a record"
+    );
+    let decoded: HolderRecord = serde_json::from_slice(&before).unwrap();
+    assert_eq!(decoded, record);
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), before);
+    // Without sidecar support, the unchanged holder digest still decides adoption.
+    let mut legacy = compat(root.path(), &b);
+    legacy.opencode2_launch = None;
+    assert!(matches!(legacy.verdict(&decoded), Verdict::Replace(_)));
+    assert_eq!(compat(root.path(), &b).verdict(&decoded), Verdict::Adopt);
+}
+
+#[test]
+fn auth_plugins_pending_facts_force_a_check_even_when_the_target_digest_matches() {
+    let root = tempfile::tempdir().unwrap();
+    let a = facts("a");
+    let b = facts("b");
+    let record = record(&a);
+    write(root.path(), &record, &b);
+    let mut pending = read(root.path(), &record).unwrap();
+    pending.state = State::Pending;
+    write_private_atomically(&path(root.path()), &serde_json::to_vec(&pending).unwrap()).unwrap();
+    let pending = read(root.path(), &record).unwrap();
+    assert!(pending.needs_update(&a));
+    assert!(pending.needs_update(&b));
+    assert_eq!(compat(root.path(), &a).verdict(&record), Verdict::Adopt);
+    assert_eq!(compat(root.path(), &b).verdict(&record), Verdict::Adopt);
+    let mut other = b.clone();
+    other["env"] = json!({"OTHER":"new"});
+    assert!(!pending.needs_update(&other));
+    assert!(matches!(
+        compat(root.path(), &other).verdict(&record),
+        Verdict::Replace(_)
+    ));
+}

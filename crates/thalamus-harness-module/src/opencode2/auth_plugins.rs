@@ -1,0 +1,244 @@
+//! Sign-in plugin updates keep the shared server, but only after an isolated launch
+//! proves the candidate configuration loads. The holder may predate this module and
+//! remains the only writer of its record; the module keeps accepted facts in its own sidecar.
+
+use super::*;
+use crate::holder::record::{write_private_atomically, HolderRecord};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use thalamus_harness::process_identity::ProcessIdentity;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Facts {
+    holder: ProcessIdentity,
+    pub facts: Value,
+    pub digest: String,
+    #[serde(default)]
+    pub state: State,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum State {
+    Pending,
+    #[default]
+    Applied,
+}
+
+impl Facts {
+    pub(crate) fn needs_update(&self, current: &Value) -> bool {
+        auth_only(&self.facts, current)
+            || (self.state == State::Pending && same_launch_except_auth(&self.facts, current))
+    }
+}
+
+#[cfg(test)]
+static INTERRUPT_AFTER_CONFIG: Mutex<std::collections::BTreeSet<PathBuf>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+pub(crate) fn interrupt_after_config_for_test(root: &Path) {
+    INTERRUPT_AFTER_CONFIG
+        .lock()
+        .unwrap()
+        .insert(root.to_owned());
+}
+
+fn path(root: &Path) -> PathBuf {
+    // Holder scans, including those in older modules, treat every .json as a holder
+    // record. Keep the JSON sidecar under another extension so they ignore it.
+    crate::holder::holders_dir(root).join("opencode2.launch-facts")
+}
+
+pub(crate) fn read(root: &Path, record: &HolderRecord) -> Option<Facts> {
+    if record.host_id != held::HOST_ID {
+        return None;
+    }
+    let facts: Facts = serde_json::from_slice(&std::fs::read(path(root)).ok()?).ok()?;
+    (facts.holder == record.holder.identity
+        && facts.digest == crate::holder::digest::launch_digest(&facts.facts))
+    .then_some(facts)
+}
+
+pub(crate) fn expectation(root: &Path) -> Option<(PathBuf, Value)> {
+    let config = configured(root).ok()??;
+    let relay = crate::config::VaultRelayConfig::read(root).ok()?.enabled;
+    Some((root.to_owned(), launch_facts(&config, relay).ok()?))
+}
+
+/// Additions and removals still replace the server. An update keeps the plugin count
+/// and changes only the paths or contents of the sign-in plugins already configured.
+pub(crate) fn auth_only(old: &Value, new: &Value) -> bool {
+    old != new && same_launch_except_auth(old, new)
+}
+
+fn same_launch_except_auth(old: &Value, new: &Value) -> bool {
+    let (Some(old), Some(new)) = (old.as_object(), new.as_object()) else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (
+        old.get("auth_plugins").and_then(Value::as_array),
+        new.get("auth_plugins").and_then(Value::as_array),
+    ) else {
+        return false;
+    };
+    a.len() == b.len()
+        && old.len() == new.len()
+        && old
+            .iter()
+            .all(|(key, value)| key == "auth_plugins" || new.get(key) == Some(value))
+}
+
+impl Opencode2Host {
+    pub(super) fn record_launch_facts(&self, record: &HolderRecord) -> std::io::Result<()> {
+        let facts = launch_facts(&self.config, self.vault_relay.get().is_some())?;
+        self.write_launch_facts(record, facts, State::Applied)
+    }
+
+    fn write_launch_facts(
+        &self,
+        record: &HolderRecord,
+        facts: Value,
+        state: State,
+    ) -> std::io::Result<()> {
+        let recorded = Facts {
+            holder: record.holder.identity.clone(),
+            digest: crate::holder::digest::launch_digest(&facts),
+            facts,
+            state,
+        };
+        write_private_atomically(&path(&self.data_root), &serde_json::to_vec(&recorded)?)
+    }
+
+    pub(super) async fn update_auth_plugins(&self, held: &held::Held) {
+        let Some(old) = read(&self.data_root, &held.record) else {
+            return;
+        };
+        let Ok(facts) = launch_facts(&self.config, self.vault_relay.get().is_some()) else {
+            return;
+        };
+        if !old.needs_update(&facts) {
+            return;
+        }
+        let result = self.check_auth_plugins().await;
+        let result = result.and_then(|config| {
+            // Copy the exact configuration the launcher tested, including its encoded
+            // plugin URIs. No live data or database is copied into the test server.
+            let live = self.state_dir.join("opencode.json");
+            // A crash between the two renames must not leave old facts claiming that
+            // the new config was never installed. Pending facts force a checked rewrite
+            // on the next start, even when it asks for the original configuration.
+            self.write_launch_facts(&held.record, facts.clone(), State::Pending)
+                .map_err(|e| e.to_string())?;
+            write_private_atomically(
+                &live,
+                &serde_json::to_vec(&config).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            self.loader.reset();
+            #[cfg(test)]
+            if INTERRUPT_AFTER_CONFIG
+                .lock()
+                .unwrap()
+                .remove(&self.data_root)
+            {
+                return Err(
+                    "interrupted after config rename before facts were marked applied".into(),
+                );
+            }
+            self.write_launch_facts(&held.record, facts, State::Applied)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(error) = result {
+            let plugins = self
+                .config
+                .hosts
+                .plugins
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = format!("OpenCode 2 sign-in plugin update ({plugins}) failed: {error}");
+            tracing::warn!(target: "opencode2", %reason, "keeping the shared server after its sign-in plugin update failed");
+            *self.auth_plugin_failure.lock().unwrap() = Some(reason);
+        }
+    }
+
+    async fn check_auth_plugins(&self) -> Result<Value, String> {
+        let root = self
+            .data_root
+            .join(format!("auth-plugin-check-{}", message_id()));
+        crate::holder::record::private_dir(&root).map_err(|e| e.to_string())?;
+        let test = Arc::new(Self::new(self.ledger.clone(), self.config.clone(), &root));
+        // Use the normal holder/launcher path so the plugins' registration requests
+        // reach this module's endpoint. There are no sessions in the private tree.
+        if let Some(this) = self.this.get() {
+            let _ = test.this.set(this.clone());
+        }
+        if let Some(vault) = self.vault_relay.get() {
+            test.set_vault_relay(vault.clone());
+        }
+        let mut server = None;
+        let started = test.launch(&mut server, 1).await;
+        let result = match started {
+            Ok(client) => {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                let checked = tokio::time::timeout_at(deadline, async {
+                    let config: Value = serde_json::from_slice(
+                        &std::fs::read(test.state_dir.join("opencode.json"))
+                            .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let plugins = self
+                        .vault_accessor()
+                        .into_iter()
+                        .chain(self.config.hosts.plugins.clone())
+                        .chain([self.config.loaded_plugin().to_owned()])
+                        .map(std::fs::canonicalize)
+                        .collect::<std::io::Result<Vec<_>>>()
+                        .map_err(|e| e.to_string())?;
+                    loop {
+                        let listing = client
+                            .get_bytes("/api/plugin")
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let listing: Value =
+                            serde_json::from_slice(&listing).map_err(|e| e.to_string())?;
+                        if let Some(failed) = listing["data"]
+                            .as_array()
+                            .and_then(|rows| rows.iter().find(|p| p["state"]["status"] == "failed"))
+                        {
+                            return Err(format!(
+                                "plugin {} failed to load: {}",
+                                failed["source"]["path"], failed["state"]
+                            ));
+                        }
+                        if plugins
+                            .iter()
+                            .all(|p| crate::plugin_swap::active(&listing, p))
+                        {
+                            return Ok(config);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                })
+                .await;
+                checked.unwrap_or_else(|_| Err("plugins were not all active within 30 s".into()))
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        if let Some(server) = server.take() {
+            server.held.stop("auth_plugin_check_complete").await?;
+            let _ = server.held.end(STOP_WITHIN).await;
+            drop(server);
+        }
+        // Never erase the process inventory until the holder proves all its processes
+        // gone. A failed cleanup is degraded, not permission to signal an unrelated pid.
+        test.gone_within(STOP_WITHIN).await?;
+        std::fs::remove_dir_all(root).map_err(|e| e.to_string())?;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests;

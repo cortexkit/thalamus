@@ -206,6 +206,8 @@ pub struct Compat {
     /// Where [`Self::digests`] were measured, when a host's expectation may be measured
     /// again ([`Self::measured_again`]).
     pub source: Option<Source>,
+    /// The shared OpenCode server's current launch facts and module-owned sidecar folder.
+    pub opencode2_launch: Option<(std::path::PathBuf, serde_json::Value)>,
     /// The holders the start's preflight found silent, shared with that preflight.
     pub silent: SilentHolders,
     /// The verdicts the start's preflight reached, shared with that preflight.
@@ -241,6 +243,7 @@ impl Compat {
                 .collect(),
             digests: BTreeMap::new(),
             source: None,
+            opencode2_launch: None,
             silent: SilentHolders::default(),
             judged: JudgedHosts::default(),
         }
@@ -310,10 +313,20 @@ impl Compat {
             }
             Ok(_) => {}
         }
+        let sidecar = self
+            .opencode2_launch
+            .as_ref()
+            .and_then(|(root, _)| crate::opencode2::auth_plugins::read(root, record));
+        let held_launch = sidecar
+            .as_ref()
+            .map_or(&record.launch_digest, |s| &s.digest);
         match &expected.launch {
-            Ok(launch) if *launch == record.launch_digest => Verdict::Adopt,
+            Ok(launch) if launch == held_launch && sidecar.as_ref().is_none_or(|s| s.state == crate::opencode2::auth_plugins::State::Applied) => Verdict::Adopt,
+            Ok(_) if sidecar.as_ref().zip(self.opencode2_launch.as_ref()).is_some_and(|(s, (_, facts))| {
+                s.needs_update(facts)
+            }) => Verdict::Adopt,
             Ok(launch) if expected.replace_changed_launch => Verdict::Replace(format!(
-                "{host}: launch digest {} differs from this build's {launch}", record.launch_digest
+                "{host}: launch digest {held_launch} differs from this build's {launch}"
             )),
             Err(reason) if expected.replace_changed_launch => Verdict::Leave(format!(
                 "{host}: this build's launch digest can't be computed ({reason})"

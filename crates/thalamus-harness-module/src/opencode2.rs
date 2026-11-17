@@ -60,6 +60,7 @@ mod ended_tests;
 #[cfg(test)]
 mod models_tests;
 use ended_runs::withdraw_parked;
+pub(crate) mod auth_plugins;
 pub(crate) mod ending;
 pub(crate) mod held;
 #[cfg(test)]
@@ -836,6 +837,7 @@ pub struct Opencode2Host {
     /// shared with its handle. Kept after the server stops until another start replaces
     /// them; health reads never start a server.
     login_outcomes: Mutex<Arc<[launcher::LoginOutcome]>>,
+    auth_plugin_failure: Mutex<Option<String>>,
     /// Whether a server is wanted: set when an operation first asks for one, cleared when
     /// the module shuts it down. Changed only under `server`'s lock. The watcher keeps a
     /// wanted server up ([`watch`]).
@@ -1191,7 +1193,7 @@ impl Opencode2Host {
             .login_outcomes
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let failures: Vec<_> = outcomes
+        let mut failures: Vec<_> = outcomes
             .iter()
             .filter(|outcome| !outcome.signed_in)
             .map(|outcome| {
@@ -1203,6 +1205,7 @@ impl Opencode2Host {
                 )
             })
             .collect();
+        failures.extend(self.auth_plugin_failure.lock().unwrap().clone());
         (!failures.is_empty()).then(|| failures.join("; "))
     }
 
@@ -1281,6 +1284,7 @@ impl Opencode2Host {
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
             login_outcomes: Mutex::new(Arc::from([])),
+            auth_plugin_failure: Mutex::new(None),
             wanted: std::sync::atomic::AtomicBool::new(false),
             shut_down: std::sync::atomic::AtomicBool::new(false),
             watch: Mutex::new(Watch::default()),
@@ -2202,6 +2206,7 @@ impl Opencode2Host {
         }
         tracing::info!(target: "opencode2", holder,
             "adopted the OpenCode 2 server an earlier module instance left under its holder");
+        self.update_auth_plugins(&attached).await;
         Ok(Reached::Client(self.attached(server, attached)))
     }
 
@@ -2481,6 +2486,9 @@ impl Opencode2Host {
             // Never admitted: its holder stops it, and the next start finds its record.
             let _ = attached.stop("readiness_failed").await;
             return Err(failed(error));
+        }
+        if let Err(error) = self.record_launch_facts(&record) {
+            tracing::warn!(target: "opencode2", %error, "could not record the OpenCode 2 launch facts");
         }
         let client = self.attached(server, attached);
         *self

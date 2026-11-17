@@ -685,6 +685,7 @@ pub(crate) fn start_compat(root: &std::path::Path) -> crate::holder::compat::Com
         source.commit.as_deref(),
     );
     compat.source = Some(source);
+    compat.opencode2_launch = crate::opencode2::auth_plugins::expectation(root);
     compat
 }
 
