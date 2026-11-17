@@ -3030,8 +3030,9 @@ impl Runner {
             HOST_START_EXTENSION => {
                 Box::pin(async move { text(Box::pin(self.host_start(binding, &params)).await?) })
             }
-            ops::SESSION_REFRESH => Box::pin(async move {
-                text(
+            ops::SESSION_REFRESH => {
+                Box::pin(async move {
+                    text(
                 self.refresh(binding, &params)
                     .await
                     .inspect(|_| {
@@ -3052,11 +3053,13 @@ impl Runner {
                     .inspect_err(|refusal| {
                         // A refused plan change otherwise leaves no trace here: the owner
                         // sees only the reply.
-                        tracing::warn!(target: "runner", code = %refusal.code, detail = ?refusal.detail,
+                        tracing::warn!(target: "runner", session = ?binding.session_ref().ok(),
+                        caller = ?binding.principal, code = %refusal.code, detail = ?refusal.detail,
                         generation = ?params.get("generation"), "a plan change was refused");
                     })?,
             )
-            }),
+                })
+            }
             ops::SESSION_REFRESH_POLICY => {
                 Box::pin(async move { text(self.refresh_policy(binding, &params).await?) })
             }
