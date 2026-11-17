@@ -93,6 +93,37 @@ async fn pi_upload_begin_refuses_types_it_cannot_send_inline() {
     }
 }
 
+#[tokio::test]
+async fn pi_checks_the_selected_models_image_modality_before_accepting_a_send() {
+    for images in [false, true] {
+        let f = fixture();
+        for model in &mut f.pi.state.lock().unwrap().models {
+            model["input"] = if images {
+                json!(["text", "image"])
+            } else {
+                json!(["text"])
+            };
+        }
+        let core = adopted_head(&f, "pi-model-input").await;
+        let head = call_as(&f.endpoint.runner, &core, "session.head", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            head["input"]["attachments"],
+            if images { "yes" } else { "no" }
+        );
+        let (id, _) = upload(&f, &core).await;
+        let sent = call_as(&f.endpoint.runner, &core, "session.send", json!({
+            "send_id":"model-photo", "prompt":"look", "content":[{"type":"upload","upload_id":id}]
+        })).await;
+        if images {
+            assert!(sent.is_ok(), "{sent:?}");
+        } else {
+            assert_eq!(sent.unwrap_err().code, "media_unsupported");
+        }
+    }
+}
+
 // A host may normalize an image before journaling it. Keep the upload's original
 // digest readable as long as the message is in history, just as for OpenCode 2.
 #[tokio::test]
@@ -243,33 +274,42 @@ async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    replies.insert("read-inline".into(), page);
-    let blocks = call_as(
-        &f.endpoint.runner,
-        &core,
-        "session.read",
-        json!({"media":"blocks"}),
-    )
-    .await
-    .unwrap();
-    assert!(
-        blocks.to_string().contains(PNG),
-        "the stored image was not served: {blocks}"
-    );
-    replies.insert("read-blocks".into(), blocks);
-    replies.insert(
-        "read".into(),
-        call_as(&f.endpoint.runner, &core, "session.read", json!({}))
+    let ordinal = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["role"] == "user")
+        .unwrap()["ordinal"]
+        .clone();
+    // Record the photo's real one-entry page, not Pi's unrelated system entry,
+    // which names the temporary installation's account and checkout folders.
+    for (name, mode) in [
+        ("read", None),
+        ("read-inline", Some("inline")),
+        ("read-blocks", Some("blocks")),
+    ] {
+        let mut params = json!({"from_ordinal":ordinal,"limit":1});
+        if let Some(mode) = mode {
+            params["media"] = json!(mode);
+        }
+        let reply = call_as(&f.endpoint.runner, &core, "session.read", params)
             .await
-            .unwrap(),
-    );
+            .unwrap();
+        if mode == Some("blocks") {
+            assert!(
+                reply.to_string().contains(PNG),
+                "the stored image was not served: {reply}"
+            );
+        }
+        replies.insert(name.into(), reply);
+    }
     let bytes = STANDARD.decode(PNG).unwrap();
     let digest = cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes);
     let descriptors = call_as(
         &f.endpoint.runner,
         &core,
         "session.read",
-        json!({"media":"descriptors"}),
+        json!({"from_ordinal":ordinal,"limit":1,"media":"descriptors"}),
     )
     .await
     .unwrap();
