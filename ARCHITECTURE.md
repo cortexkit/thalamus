@@ -331,7 +331,17 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   the hosts: the Pi attach endpoint, after registering every hosted Pi head an earlier
   instance left under its holder as recovering (its attach waits, `503 recovering`,
   until its holder is adopted), then OpenCode 2, whose server is adopted from its holder
-  when one was left, then Claude Code's MCP server and gateway. Only then does the
+  when one was left, then Claude Code's MCP server and gateway. An OpenCode 2 server
+  found ended (a stop that ended the hosts, a crash, a lost holder) has its end recorded
+  beside its holder record first (`holders/opencode2.ending`, since the next server's
+  holder replaces that record), and its runs end only through the next server, launched
+  once the ended holder is proven gone (or adopted, when an instance died between the
+  launch and the ending), before that server is handed to anything else: each prompt the
+  ended server was handed and never stored is withdrawn from its session's inbox, where
+  the next server would otherwise run it later as a run no send owns, and handed over
+  again, once, in order (a steer whose turn ended starts a run of its own); only a
+  delivery that can't be proven so keeps an unknown outcome. An ending recorded for a
+  holder not proven gone ends nothing, and leaves the server Unknown. Only then does the
   restart sweep mark every in-flight delivery `outcome_unknown`, except one handed to a
   host a holder kept, which settles from that host. Then serve; recovery runs in the
   background, and a session on a held host resumes on it, never launched again. A
@@ -343,7 +353,8 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   live sessions are recorded, under a holder (`<data>/holders/opencode2.json`): the
   module reaches it only through the holder's host-call listener and never learns its
   address or password, and a later module instance adopts the holder. A watcher starts
-  it again once its holder reports its exit and is gone. A server that has answered no
+  it again once its holder reports its exit and is gone; the ended server's runs then end
+  through the new one, as at a start. A server that has answered no
   liveness probe for 120 s (at least 8 in a row) is kept and named degraded on health,
   because stopping it ends every session's turn in flight; the operator's remedy is to
   disable the module and enable it again. A hosted Pi that exits is started again after
