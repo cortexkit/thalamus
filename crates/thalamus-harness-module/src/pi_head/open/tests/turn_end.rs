@@ -31,6 +31,16 @@ async fn two_steers_held_at_a_normal_turn_end_start_one_ordered_successor() {
     f.pi.state.lock().unwrap().hold = Some("prompt");
     settle(&f, &key).await;
     let given = given_to_pi(&f, 5).await;
+    let commands = f.pi.commands.lock().unwrap().clone();
+    for command in commands
+        .iter()
+        .filter(|command| command["type"] == "prompt" || command["type"] == "steer")
+    {
+        assert!(
+            command.get("images").is_none(),
+            "a text-only replay changed shape: {command}"
+        );
+    }
     assert_eq!(
         &given[3..],
         &[

@@ -319,9 +319,14 @@ impl PiHeadHost {
             };
             let first = async {
                 if pending.contains(&0) {
-                    send(0, rpc.replay_call(&replay.key(&replay.members[0]), json!({
-                        "type":"prompt", "message":to_pi(&requests[0].text), "images":images[0], "streamingBehavior":"followUp"
-                    })).await);
+                    send(
+                        0,
+                        rpc.replay_call(
+                            &replay.key(&replay.members[0]),
+                            PiRpc::delivery_command(&to_pi(&requests[0].text), &images[0], false),
+                        )
+                        .await,
+                    );
                 }
             };
             let rest = async {
@@ -330,9 +335,11 @@ impl PiHeadHost {
                         index,
                         rpc.replay_call(
                             &replay.key(&replay.members[index]),
-                            json!({
-                                "type":"steer", "message":to_pi(&requests[index].text), "images":images[index]
-                            }),
+                            PiRpc::delivery_command(
+                                &to_pi(&requests[index].text),
+                                &images[index],
+                                true,
+                            ),
                         )
                         .await,
                     );

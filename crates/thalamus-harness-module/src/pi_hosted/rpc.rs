@@ -392,6 +392,19 @@ impl PiRpc {
         images: &[Value],
         steer: bool,
     ) -> Result<(), RpcError> {
+        self.call_with_subject(
+            Self::delivery_command(message, images, steer),
+            HANDOFF_DEADLINE,
+            Some(delivery),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Replays use the same command shape as first handoffs. The holder hashes the
+    /// whole command to recognize a retried write, so adding an empty image list
+    /// would make an existing text-only replay look like a conflicting command.
+    pub(crate) fn delivery_command(message: &str, images: &[Value], steer: bool) -> Value {
         let mut command = if steer {
             json!({"type": "steer", "message": message})
         } else {
@@ -400,9 +413,7 @@ impl PiRpc {
         if !images.is_empty() {
             command["images"] = json!(images);
         }
-        self.call_with_subject(command, HANDOFF_DEADLINE, Some(delivery))
-            .await
-            .map(drop)
+        command
     }
 
     /// Run the extension command `line` (`/name args`) in Pi: a `prompt` naming the

@@ -5,6 +5,18 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::AsyncReadExt;
 
+#[test]
+fn text_only_delivery_commands_keep_the_pre_image_holder_fingerprint_shape() {
+    assert_eq!(
+        PiRpc::delivery_command("text", &[], false),
+        json!({"type":"prompt","message":"text","streamingBehavior":"followUp"})
+    );
+    assert_eq!(
+        PiRpc::delivery_command("text", &[], true),
+        json!({"type":"steer","message":"text"})
+    );
+}
+
 #[tokio::test]
 async fn prompts_and_steers_carry_pi_image_content_without_changing_text() {
     let pi = FakePi::start();
