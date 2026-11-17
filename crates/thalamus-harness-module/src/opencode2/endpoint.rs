@@ -37,6 +37,7 @@ pub(crate) fn plugin_protocol() -> String {
 }
 
 pub const SURFACE: &str = "/oc2/surface";
+pub const REGISTRATIONS: &str = "/oc2/registrations";
 pub const SURFACE_CONFIRM: &str = "/oc2/surface/confirm";
 pub const TOOLS_EXECUTE: &str = "/oc2/tools/execute";
 pub const TOOLS_WAIT: &str = "/oc2/tools/wait";
@@ -392,6 +393,60 @@ impl Endpoint {
     }
 
     pub async fn exchange(&self, token: &str, path: &str, value: Value) -> (StatusCode, Value) {
+        self.exchange_headers(token, path, &[], value).await
+    }
+
+    pub(crate) async fn exchange_headers(
+        &self,
+        token: &str,
+        path: &str,
+        headers: &[(String, String)],
+        value: Value,
+    ) -> (StatusCode, Value) {
+        if !secret_eq(&self.token, token) {
+            return (StatusCode::UNAUTHORIZED, json!({"error": "not_admitted"}));
+        }
+        let location = if path == REGISTRATIONS {
+            value["location"].as_str().map(str::to_owned)
+        } else {
+            let session = value["session_id"].as_str().unwrap_or_default();
+            self.host.loader_location(session).or_else(|| {
+                let reference = self
+                    .host
+                    .forks()
+                    .flight(session)
+                    .map(|flight| flight.session_ref.clone())
+                    .or_else(|| {
+                        self.runner
+                            .live_native_session(super::HARNESS, session)
+                            .ok()
+                            .flatten()
+                    })?;
+                self.runner
+                    .session(&reference)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.project_root)
+            })
+        };
+        if let Some(location) = &location {
+            self.host.loader.hear(location, headers);
+        }
+        if path == REGISTRATIONS && self.host.loader.enabled() {
+            return self
+                .host
+                .loader
+                .answer(self.registrations(location.as_deref()).await);
+        }
+        let answer = self.exchange_inner(token, path, value).await;
+        if matches!(path, SURFACE | TOOLS_EXECUTE | TOOLS_WAIT) {
+            self.host.loader.answer(answer)
+        } else {
+            answer
+        }
+    }
+
+    async fn exchange_inner(&self, token: &str, path: &str, value: Value) -> (StatusCode, Value) {
         // A model request's exchange is timed from here ([`crate::logging::step_exchange`]).
         let arrived = std::time::Instant::now();
         if !matches!(
@@ -601,6 +656,35 @@ impl Endpoint {
             StatusCode::OK,
             result.unwrap_or_else(|reason| json!({"accepted": false, "reason": reason})),
         )
+    }
+
+    async fn registrations(&self, location: Option<&str>) -> (StatusCode, Value) {
+        let Some(location) = location.filter(|s| std::path::Path::new(s).is_absolute()) else {
+            return (StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
+        };
+        let mut sessions =
+            match self
+                .runner
+                .loader_registrations(super::HARNESS, Some(location), None)
+            {
+                Ok(sessions) => sessions,
+                Err(reason) => return (StatusCode::SERVICE_UNAVAILABLE, json!({"error":reason})),
+            };
+        for flight in self.host.forks().flights() {
+            if self
+                .runner
+                .session(&flight.session_ref)
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.project_root == location)
+            {
+                sessions.push(crate::plugin_swap::registration(
+                    &flight.child,
+                    &flight.tools,
+                ));
+            }
+        }
+        (StatusCode::OK, json!({"sessions":sessions}))
     }
 
     /// [`Endpoint::request`], for tests.
@@ -1397,6 +1481,7 @@ mod tests {
     use crate::runner::stand_in::{fixture, owner, Fixture};
 
     include!("compaction_away_tests.rs");
+    include!("loader_tests.rs");
 
     /// The endpoint of `f`'s session.
     fn endpoint_for(f: &Fixture) -> Arc<Endpoint> {
@@ -1407,6 +1492,7 @@ mod tests {
             crate::opencode2::Config {
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
+                loader: None,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -2217,6 +2303,7 @@ mod tests {
             crate::opencode2::Config {
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
+                loader: None,
                 providers: json!({}),
                 hosts: Default::default(),
             },

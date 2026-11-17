@@ -1,0 +1,187 @@
+//! Desired plugin versions and the loader reports rebuilt from calls after each restart.
+
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(crate) struct Reports {
+    desired: Option<Result<Value, String>>,
+    state: Mutex<State>,
+}
+
+struct State {
+    started: Instant,
+    since: Instant,
+    reports: BTreeMap<String, Report>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            since: Instant::now(),
+            reports: BTreeMap::new(),
+        }
+    }
+}
+
+struct Report {
+    loader: String,
+    version: String,
+    failed: BTreeSet<String>,
+    heard: Instant,
+    heard_ms: u64,
+}
+
+impl Reports {
+    pub(crate) fn configured(loader: Option<&Path>, version: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            desired: loader.map(|_| {
+                let entry = std::fs::canonicalize(version.join("index.ts"))
+                    .map_err(|error| format!("plugin entry {}: {error}", version.display()))?;
+                let digest = crate::holder::digest::content_digest(version)
+                    .map_err(|error| format!("plugin version {}: {error}", version.display()))?;
+                Ok(json!({"version": digest, "entry": entry}))
+            }),
+            state: Mutex::default(),
+        })
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.desired.is_some()
+    }
+
+    /// Add after `Runner::answer_once` reads its saved reply: a retry after a module
+    /// update must name the version wanted now, not the earlier instance's version.
+    pub(crate) fn answer(
+        &self,
+        mut answer: (hyper::StatusCode, Value),
+    ) -> (hyper::StatusCode, Value) {
+        if let Some(desired) = &self.desired {
+            match desired {
+                Ok(plugin) => {
+                    answer.1["plugin"] = plugin.clone();
+                }
+                Err(_) => {
+                    return (
+                        hyper::StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error":"plugin_unavailable"}),
+                    )
+                }
+            }
+        }
+        answer
+    }
+
+    pub(crate) fn hear(&self, location: &str, headers: &[(String, String)]) {
+        if !self.enabled() || location.is_empty() {
+            return;
+        }
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .filter(|s| !s.is_empty())
+        };
+        let (Some(loader), Some(version)) =
+            (header("x-thalamus-loader"), header("x-thalamus-plugin"))
+        else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        let report = state
+            .reports
+            .entry(location.to_owned())
+            .or_insert_with(|| Report {
+                loader: loader.into(),
+                version: String::new(),
+                failed: BTreeSet::new(),
+                heard: Instant::now(),
+                heard_ms: 0,
+            });
+        if report.version != version {
+            tracing::info!(target: "plugin", %location, %loader, %version, previous = %report.version, "loader reported its plugin version");
+        }
+        report.loader = loader.into();
+        report.version = version.into();
+        report.failed.extend(
+            header("x-thalamus-plugin-failed")
+                .into_iter()
+                .flat_map(|s| s.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        );
+        report.heard = Instant::now();
+        report.heard_ms = crate::now().0;
+    }
+
+    pub(crate) fn reported(&self, location: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state
+            .reports
+            .get(location)
+            .is_some_and(|r| r.heard >= state.since)
+    }
+
+    pub(crate) fn reset(&self) {
+        self.state.lock().unwrap().since = Instant::now();
+    }
+
+    pub(crate) fn health(&self) -> (Vec<String>, Value) {
+        let state = self.state.lock().unwrap();
+        let mut errors = Vec::new();
+        if let Some(Err(error)) = &self.desired {
+            errors.push(error.clone());
+        }
+        let wanted = self
+            .desired
+            .as_ref()
+            .and_then(|v| v.as_ref().ok())
+            .map(|v| &v["version"]);
+        let reports: Vec<Value> = state.reports.iter().map(|(location, report)| {
+            for failed in &report.failed { errors.push(format!("{location}: plugin version {failed} failed")); }
+            let old = state.started.elapsed() >= Duration::from_secs(3600)
+                && wanted.is_some_and(|v| v != &report.version);
+            json!({"location": location, "loader": report.loader, "version": report.version,
+                "failed": report.failed, "last_heard": report.heard_ms,
+                "level": if old { "info" } else { "ok" },
+                "reason": old.then(|| format!("{location}: still using older plugin version {}", report.version))})
+        }).collect();
+        (errors, json!(reports))
+    }
+}
+
+/// A listing can contain an active plugin and a failed duplicate without an id.
+/// Absence is not readiness either: configured plugins disappear during a rebuild.
+pub(crate) fn active(listing: &Value, folder: &Path) -> bool {
+    let Some(entries) = listing["data"].as_array() else {
+        return false;
+    };
+    let matches = |entry: &&Value| {
+        entry["source"]["path"].as_str().is_some_and(|path| {
+            let path = Path::new(path);
+            path == folder
+                || std::fs::canonicalize(path)
+                    .is_ok_and(|path| path == folder || path == folder.join("index.ts"))
+        })
+    };
+    let mut ours = entries.iter().filter(matches).peekable();
+    ours.peek().is_some() && ours.all(|entry| entry["state"]["status"] == "active")
+}
+
+pub(crate) fn registration(session: &str, surface: &Value) -> Value {
+    let tools = surface["tools"].as_array().cloned().unwrap_or_default();
+    let allowed: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    json!({"session_id":session, "tools":tools, "allowed":allowed})
+}
+
+#[cfg(test)]
+mod tests;

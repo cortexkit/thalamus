@@ -440,7 +440,12 @@ pub(crate) fn launch_for(
         "this build names no commit (it isn't a clean build), so no extension folder belongs to it",
     )?;
     let extension_folder = settings.data.join(format!("pi-extension-{commit}"));
-    let extension = extension_folder.join("index.ts");
+    let extension = settings
+        .hosted
+        .loader
+        .as_ref()
+        .unwrap_or(&extension_folder)
+        .join("index.ts");
     if !extension.is_file() {
         return Err(format!(
             "no extension is placed for this build: {} has no index.ts",
@@ -539,7 +544,10 @@ pub(crate) fn head_digests(
 ) -> Result<crate::holder::compat::Digests, String> {
     let commit =
         commit.ok_or("this build names no commit, so no extension folder belongs to it")?;
-    let extension = data.join(format!("pi-extension-{commit}"));
+    let extension = hosted
+        .loader
+        .clone()
+        .unwrap_or_else(|| data.join(format!("pi-extension-{commit}")));
     Ok(crate::holder::compat::Digests {
         algorithm: crate::holder::digest::ALGORITHM.into(),
         launch: crate::holder::digest::launch_digest(&launch_facts(record, hosted, home, relay)?),
@@ -598,7 +606,10 @@ pub(crate) fn launch_digests(
         let plugin = match commit {
             None => Err("this build names no commit, so no extension folder belongs to it".into()),
             Some(commit) => {
-                let extension = root.join(format!("pi-extension-{commit}"));
+                let extension = hosted
+                    .loader
+                    .clone()
+                    .unwrap_or_else(|| root.join(format!("pi-extension-{commit}")));
                 crate::holder::digest::content_digest(&extension).map_err(|error| {
                     format!("the extension folder {}: {error}", extension.display())
                 })
@@ -616,6 +627,7 @@ pub(crate) fn launch_digests(
                 algorithm: crate::holder::digest::ALGORITHM.into(),
                 launch,
                 plugin,
+                replace_changed_launch: hosted.loader.is_some(),
             },
         );
     }
@@ -1060,15 +1072,19 @@ pub(super) fn stdin_broken_at_handover(ops: &[OpRecord]) -> Option<String> {
 
 /// How the extension's requests that reach the module through head `hash`'s holder are
 /// answered: by the attach endpoint, while it serves.
-fn plugin_answerer(settings: &Settings, hash: &str) -> PluginAnswerer {
+fn plugin_answerer(settings: &Settings, hash: &str, head: &str) -> PluginAnswerer {
     let endpoint = settings.endpoint.clone();
     let hash = hash.to_owned();
-    Arc::new(move |path: String, value: Value| {
+    let head = head.to_owned();
+    Arc::new(move |path: String, headers, value: Value| {
         let (endpoint, hash) = (endpoint.clone(), hash.clone());
+        let head = head.clone();
         Box::pin(async move {
             match endpoint.as_ref().and_then(std::sync::Weak::upgrade) {
                 Some(endpoint) => {
-                    let (status, answer) = endpoint.exchange_held(&hash, &path, value).await;
+                    let (status, answer) = endpoint
+                        .exchange_held_headers(&hash, &head, &path, &headers, value)
+                        .await;
                     (status.as_u16(), answer)
                 }
                 None => (503, serde_json::json!({"error": "recovering"})),
@@ -1100,7 +1116,7 @@ async fn adopt(found: &HolderRecord, settings: &Settings) -> Result<HeldHead, St
         settings.generation,
         settings.hello_wait,
         sender,
-        Some(plugin_answerer(settings, &hash)),
+        Some(plugin_answerer(settings, &hash, &pi.head)),
         &settings.compat,
     )
     .await?;
@@ -1545,7 +1561,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     settings.generation,
                     settings.hello_wait,
                     sender,
-                    Some(plugin_answerer(&settings, &hash)),
+                    Some(plugin_answerer(&settings, &hash, &record.name)),
                     &settings.compat,
                 )
                 .await;

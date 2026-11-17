@@ -339,6 +339,15 @@ impl Client {
             .ok_or(ClientError::InvalidResponse)
     }
 
+    /// Plugin readiness is local to a folder, not established by the default location.
+    pub async fn plugins(&self, directory: &str) -> Result<Value, ClientError> {
+        let path = format!("/api/plugin?location[directory]={}", segment(directory));
+        self.http
+            .json("GET", &path, None, BUDGET)
+            .await?
+            .ok_or(ClientError::Gone)
+    }
+
     /// The server's event stream: one `data:` line per event, each a JSON object with
     /// its `type`. It ends when the server stops.
     pub async fn events(&self) -> Result<hyper::body::Incoming, ClientError> {

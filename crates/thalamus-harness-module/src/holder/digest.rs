@@ -30,8 +30,9 @@
 //! The variables the module itself inherits are not covered either: they are the daemon's,
 //! not the host's configuration.
 //!
-//! The plugin digest is the content of the plugin folder: OpenCode 2's bridge plugin
-//! folder, or a Pi head's extension folder.
+//! The plugin digest is the content of the host-loaded folder: the fixed loader when
+//! configured, otherwise OpenCode 2's bridge plugin or a Pi head's extension. With a loader,
+//! implementation changes keep the host, but changed launch settings replace it.
 
 use super::compat::{Digests, Expectation, Source};
 use sha2::{Digest, Sha256};
@@ -214,16 +215,17 @@ fn opencode2_expectation(root: &Path, relay: bool) -> Option<Expectation> {
     let launch = crate::opencode2::launch_facts(&config, relay)
         .map(|facts| launch_digest(&facts))
         .map_err(|error| format!("the OpenCode 2 server's launch can't be read: {error}"));
-    let plugin = content_digest(&config.plugin).map_err(|error| {
+    let plugin = content_digest(config.loaded_plugin()).map_err(|error| {
         format!(
             "the OpenCode 2 plugin folder {}: {error}",
-            config.plugin.display()
+            config.loaded_plugin().display()
         )
     });
     Some(Expectation {
         algorithm: ALGORITHM.into(),
         launch,
         plugin,
+        replace_changed_launch: config.loader.is_some(),
     })
 }
 

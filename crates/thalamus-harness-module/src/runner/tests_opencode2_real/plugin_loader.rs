@@ -1,0 +1,173 @@
+use super::*;
+
+const LOADER: &str = r#"
+import {readFileSync, closeSync, appendFileSync} from 'node:fs';
+const key = Symbol.for('thalamus.test.loader-link');
+const link = globalThis[key] ??= (() => {
+  const fd = Number(process.env.THALAMUS_BRIDGE_TOKEN_FD);
+  try { return {url:process.env.THALAMUS_BRIDGE_URL, token:readFileSync(fd, 'utf8').trim()}; }
+  finally { closeSync(fd); }
+})();
+export default {id:'thalamus', async setup(ctx) {
+  async function call(route, value) {
+    const response = await fetch(link.url + route, {method:'POST', headers:{
+      'content-type':'application/json', authorization:'Bearer ' + link.token,
+      'x-thalamus-loader':'stand-in-loader', 'x-thalamus-plugin':'stand-in-version',
+      'x-thalamus-plugin-failed':'stand-in-bad-version'}, body:JSON.stringify(value)});
+    if (!response.ok) throw new Error(route + ':' + response.status);
+    const reply = await response.json();
+    appendFileSync(process.env.THALAMUS_LOADER_TEST_REPORT, JSON.stringify({route, location:ctx.location.directory, reply}) + '\n');
+    return reply;
+  }
+  await call('/oc2/registrations', {location:ctx.location.directory});
+  await ctx.session.hook('prompt', event => call('/oc2/surface', {session_id:event.sessionID}));
+  await ctx.session.hook('title', () => {throw new Error('no-test-title');});
+}};
+"#;
+
+async fn rig(label: &str) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
+    let folder = crate::tests::scratch::scratch(&format!("{label}-loader"));
+    let loader = folder.join("loader");
+    std::fs::create_dir_all(&loader).unwrap();
+    std::fs::write(
+        loader.join("package.json"),
+        r#"{"name":"thalamus-loader-test","type":"module","main":"./index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(loader.join("index.mjs"), LOADER).unwrap();
+    let report = folder.join("report.jsonl");
+    let hosts = crate::opencode2::Hosts {
+        env: [(
+            "THALAMUS_LOADER_TEST_REPORT".into(),
+            report.display().to_string(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let rig = Rig::start_full_loader(label, None, hosts, false, None, Some(loader.clone())).await;
+    (rig, loader, report)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version() {
+    let (mut rig, _loader, report) = rig("real-plugin-loader-keep").await;
+    let binding = rig.binding("ses_loader");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Say hello", "send_id":"one", "model":model()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let pid = server_api(&rig, "GET", "/api/info", None)["pid"].clone();
+    assert!(pid.as_u64().unwrap() > 0);
+    let old = crate::holder::digest::content_digest(&rig.config.plugin).unwrap();
+    let version = rig.root.join("new-version");
+    std::fs::create_dir(&version).unwrap();
+    std::fs::write(version.join("index.ts"), "export default {};").unwrap();
+    rig.config.plugin = version.clone();
+    rig.restart_keeping_hosts(None).await.unwrap();
+    assert_eq!(server_api(&rig, "GET", "/api/info", None)["pid"], pid);
+    let next = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Say hello again", "send_id":"two"}),
+        )
+        .await;
+    assert_eq!(next["state"], "completed", "{next}");
+    let rows: Vec<Value> = std::fs::read_to_string(report)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let versions: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r["reply"]["plugin"]["version"].as_str())
+        .collect();
+    assert!(versions.contains(&old.as_str()), "{rows:?}");
+    let wanted = crate::holder::digest::content_digest(&version).unwrap();
+    assert_eq!(versions.last(), Some(&wanted.as_str()));
+    let reports = rig.running.host().loader_report_for_test(false);
+    assert!(reports.as_array().unwrap().iter().any(
+        |r| r["loader"] == "stand-in-loader" && r["failed"] == json!(["stand-in-bad-version"])
+    ));
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_and_retries_once() {
+    let (rig, loader, _report) = rig("real-plugin-loader-refuse").await;
+    let binding = rig.binding("ses_loader_refuse");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Before the failure", "send_id":"before", "model":model()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    rig._watcher.abort();
+    let native = native_of(&rig, &binding);
+    let before = server_message_ids(&rig, &native);
+    std::fs::write(
+        loader.join("index.mjs"),
+        format!("{LOADER}\nthrow new Error('LOADER_EVALUATION_FAILED');\n"),
+    )
+    .unwrap();
+    let location = rig
+        .runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .project_root;
+    let path = format!("/api/plugin?location[directory]={location}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let listing = server_api(&rig, "GET", &path, None);
+        if listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["source"]["path"] == json!(loader) && p["state"]["status"] == "failed")
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no failed loader entry: {listing}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    rig.running.host().loader_report_for_test(true);
+    let pending = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt":"NEVER_REACHED_LOADER", "send_id":"blocked"}),
+        )
+        .await;
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let reference = binding.session_ref().unwrap();
+    rig.runner.observe(&reference).await;
+    rig.runner.observe(&reference).await;
+    let answer = rig
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id":"blocked"}),
+        )
+        .await;
+    assert_eq!(answer["state"], "not_delivered", "{answer}");
+    assert_eq!(answer["reason"], "handover_failed", "{answer}");
+    let id = json!(["prefrontal-core", "blocked"]).to_string();
+    let ended: super::super::SendRecord = rig
+        .runner
+        .store
+        .read(&reference, |tx| tx.send(&id))
+        .unwrap()
+        .unwrap();
+    assert!(ended.redelivered && ended.delivery_id.contains(":again:start"));
+    assert_eq!(server_message_ids(&rig, &native), before);
+    rig.running.shutdown().await;
+}

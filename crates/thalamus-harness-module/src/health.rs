@@ -66,6 +66,7 @@ pub struct Health {
     lease_store: RwLock<Weak<SqliteStore>>,
     runner: RwLock<Weak<crate::runner::Runner>>,
     opencode2: RwLock<Weak<crate::opencode2::Opencode2Host>>,
+    loaders: RwLock<Vec<Weak<crate::plugin_swap::Reports>>>,
 }
 
 impl Default for Health {
@@ -99,11 +100,17 @@ impl Default for Health {
             lease_store: RwLock::new(Weak::new()),
             runner: RwLock::new(Weak::new()),
             opencode2: RwLock::new(Weak::new()),
+            loaders: RwLock::default(),
         }
     }
 }
 
 impl Health {
+    pub(crate) fn loader_reports(&self, reports: &Arc<crate::plugin_swap::Reports>) {
+        if reports.enabled() {
+            self.loaders.write().unwrap().push(Arc::downgrade(reports));
+        }
+    }
     pub(crate) fn opencode2(&self, host: &Arc<crate::opencode2::Opencode2Host>) {
         *self.opencode2.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(host);
     }
@@ -315,6 +322,19 @@ impl Health {
         r.held_settings = flagged;
     }
     pub fn report(&self) -> (HealthStatus, Option<String>, Value) {
+        let loaders: Vec<_> = self
+            .loaders
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|loader| loader.health())
+            .collect();
+        let loader_failure = loaders
+            .iter()
+            .flat_map(|(errors, _)| errors)
+            .next()
+            .cloned();
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
             .then_some("daemon control disconnected".to_string());
@@ -374,6 +394,7 @@ impl Health {
             &restored,
             &moved_rows,
             &sign_in,
+            &loader_failure,
             &r.routing_outbox,
             &r.agent_streams,
             &refusing_steps,
@@ -408,6 +429,10 @@ impl Health {
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
+        }
+        if !loaders.is_empty() {
+            metrics["components"]["plugin_loaders"] = json!({"ready":loader_failure.is_none(),
+                "reason":loader_failure, "reports":loaders.iter().flat_map(|(_, reports)| reports.as_array().into_iter().flatten()).collect::<Vec<_>>()});
         }
         metrics["sessions_refusing_steps"] = json!(sessions_refusing_steps);
         metrics["host_orphans"] = json!(thalamus_harness::process_identity::recovery_snapshot());

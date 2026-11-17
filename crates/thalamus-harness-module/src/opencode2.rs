@@ -47,6 +47,7 @@ use thalamus_harness_opencode::{
 
 pub mod driver;
 pub mod endpoint;
+mod loader;
 #[cfg(test)]
 pub(crate) mod retry_observation;
 pub(crate) use endpoint::plugin_protocol;
@@ -95,8 +96,11 @@ pub const MESSAGE_ENCODING: &str = "host-message-v1";
 pub struct Config {
     /// The pinned OpenCode 2 executable.
     pub executable: PathBuf,
-    /// The plugin directory loaded into the server (`opencode2-plugin/thalamus`).
+    /// The plugin version directory, loaded directly when no loader is configured.
     pub plugin: PathBuf,
+    /// Fixed loader folder. Without it the server loads the plugin directly.
+    #[serde(default)]
+    pub loader: Option<PathBuf>,
     /// Provider configuration written into the server's own config file.
     #[serde(default = "empty_object")]
     pub providers: Value,
@@ -173,7 +177,7 @@ pub(crate) fn launch_facts(config: &Config, relay: bool) -> std::io::Result<Valu
         "executable": file_digest(&config.executable)?,
         "arguments": thalamus_harness_opencode::host::served_arguments(0),
         "env": env,
-        "providers": if config.providers.is_object() { config.providers.clone() } else { json!({}) },
+        "providers": config.server_providers(),
         "disabled_builtins": BUILTINS
             .iter()
             .map(|name| format!("opencode.tool.{name}"))
@@ -200,7 +204,7 @@ pub(crate) fn launch_digests(
     Ok(crate::holder::compat::Digests {
         algorithm: crate::holder::digest::ALGORITHM.into(),
         launch: crate::holder::digest::launch_digest(&launch_facts(config, relay)?),
-        plugin: crate::holder::digest::content_digest(&config.plugin)?,
+        plugin: crate::holder::digest::content_digest(config.loaded_plugin())?,
     })
 }
 
@@ -763,6 +767,7 @@ pub(crate) fn publish_test_endpoint(server: &str, endpoint: Option<ServerEndpoin
 
 pub struct Opencode2Host {
     ledger: SharedLedger,
+    loader: Arc<crate::plugin_swap::Reports>,
     config: Config,
     /// The server's private HOME, XDG roots and database live here.
     state_dir: PathBuf,
@@ -1234,7 +1239,10 @@ impl Opencode2Host {
     }
 
     pub fn new(ledger: SharedLedger, config: Config, root: &std::path::Path) -> Self {
+        let loader =
+            crate::plugin_swap::Reports::configured(config.loader.as_deref(), &config.plugin);
         Self {
+            loader,
             ledger,
             config,
             state_dir: root.join("opencode2-server"),
@@ -1710,6 +1718,7 @@ impl Opencode2Host {
 
     /// Where an Unknown or silent server is named.
     pub fn set_health(&self, health: Arc<crate::health::Health>) {
+        health.loader_reports(&self.loader);
         let _ = self.health.set(health);
     }
 
@@ -1770,7 +1779,7 @@ impl Opencode2Host {
     /// How the plugin's requests are answered: by the plugin endpoint, while it serves.
     fn plugin_answerer(&self) -> held::PluginAnswerer {
         let host = self.this.get().cloned().unwrap_or_default();
-        Arc::new(move |path: String, value: Value| {
+        Arc::new(move |path: String, headers, value: Value| {
             let host = host.clone();
             Box::pin(async move {
                 let endpoint = host.upgrade().and_then(|host| {
@@ -1785,8 +1794,9 @@ impl Opencode2Host {
                 });
                 match endpoint {
                     Some(endpoint) => {
-                        let (status, answer) =
-                            endpoint.exchange(endpoint.token(), &path, value).await;
+                        let (status, answer) = endpoint
+                            .exchange_headers(endpoint.token(), &path, &headers, value)
+                            .await;
                         (status.as_u16(), answer)
                     }
                     None => (503, json!({"error": "recovering"})),
@@ -1819,7 +1829,7 @@ impl Opencode2Host {
         }
         self.vault_relay
             .get()
-            .map(|_| self.config.plugin.join(VAULT_ACCESSOR_PLUGIN))
+            .map(|_| self.config.loaded_plugin().join(VAULT_ACCESSOR_PLUGIN))
     }
 
     /// Start every later server without the vault accessor plugin, even while the relay is
@@ -2294,6 +2304,7 @@ impl Opencode2Host {
         server: &mut Option<Server>,
         generation: u64,
     ) -> Result<Arc<Client>, Value> {
+        self.loader.reset();
         #[cfg(test)]
         if let Some(seam) = self.seams.launch.get() {
             return seam();
@@ -2308,7 +2319,7 @@ impl Opencode2Host {
             tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start");
             refusal(start_failure(&error, &self.config.executable), error)
         };
-        let mut providers = self.config.providers.clone();
+        let mut providers = self.config.server_providers();
         if !providers.is_object() {
             providers = json!({});
         }
@@ -2319,7 +2330,7 @@ impl Opencode2Host {
         let bridge = launcher::BridgeLaunch {
             resume_session: None,
             system: None,
-            plugin: self.config.plugin.clone(),
+            plugin: self.config.loaded_plugin().to_path_buf(),
             // The holder sets the plugin's link: its own listener and token.
             url: String::new(),
             token: String::new(),
@@ -3477,7 +3488,17 @@ impl Host for Opencode2Host {
                     .collect(),
             );
         }
-        match client.prompt(&session.0, body).await {
+        let delivered = match self.loader_ready(&client, &session.0).await {
+            Ok(()) => client.prompt(&session.0, body).await,
+            Err(message) => Err(thalamus_harness_opencode::http::ClientError::NotSent(
+                thalamus_harness_opencode::http::NotSent {
+                    cause: thalamus_harness::ledger::not_forwarded_causes::NOT_FORWARDED,
+                    blocking: None,
+                    message: Some(message),
+                },
+            )),
+        };
+        match delivered {
             Ok(_) => Ok(receipt),
             // Its holder proved the prompt never reached the server: it can never land.
             Err(thalamus_harness_opencode::http::ClientError::NotSent(not_sent)) => {
@@ -3738,6 +3759,7 @@ mod tests {
             Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                loader: None,
                 providers: json!({}),
                 hosts: Hosts::default(),
             },
@@ -3828,6 +3850,7 @@ mod tests {
             Config {
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
+                loader: None,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -3885,6 +3908,7 @@ mod tests {
             Config {
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
+                loader: None,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -3930,6 +3954,7 @@ mod tests {
             Config {
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
+                loader: None,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -4090,6 +4115,7 @@ mod tests {
                 Config {
                     executable: root.join("opencode"),
                     plugin: root.join("plugin"),
+                    loader: None,
                     providers: json!({}),
                     hosts: Hosts {
                         plugins: vec![root.join("auth")],
@@ -4362,6 +4388,7 @@ mod tests {
             Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                loader: None,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -4458,6 +4485,7 @@ mod tests {
             Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                loader: None,
                 providers: json!({}),
                 hosts: Default::default(),
             },
@@ -4501,6 +4529,7 @@ mod tests {
             Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                loader: None,
                 providers: json!({}),
                 hosts: Default::default(),
             },

@@ -88,6 +88,8 @@ pub struct Expectation {
     pub algorithm: String,
     pub launch: Result<String, String>,
     pub plugin: Result<String, String>,
+    /// Loader-enabled hosts keep only implementation updates, not changed launches.
+    pub replace_changed_launch: bool,
 }
 
 impl From<Digests> for Expectation {
@@ -96,6 +98,7 @@ impl From<Digests> for Expectation {
             algorithm: digests.algorithm,
             launch: Ok(digests.launch),
             plugin: Ok(digests.plugin),
+            replace_changed_launch: false,
         }
     }
 }
@@ -107,6 +110,7 @@ impl Expectation {
             algorithm: super::digest::ALGORITHM.into(),
             launch: Err(reason.clone()),
             plugin: Err(reason),
+            replace_changed_launch: false,
         }
     }
 
@@ -126,6 +130,8 @@ impl Expectation {
 /// be the one the host loaded. A launch digest that differs only means the host runs
 /// settings this build wouldn't launch it with now (a newer auth package or Node, say); the
 /// host gets them at its next launch, and stopping it for that would cut every turn on it.
+/// Loader-enabled hosts instead replace on changed launch settings; implementation-only
+/// updates keep both digests unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// This build's configuration doesn't name the host: it is judged on its protocols
@@ -306,6 +312,12 @@ impl Compat {
         }
         match &expected.launch {
             Ok(launch) if *launch == record.launch_digest => Verdict::Adopt,
+            Ok(launch) if expected.replace_changed_launch => Verdict::Replace(format!(
+                "{host}: launch digest {} differs from this build's {launch}", record.launch_digest
+            )),
+            Err(reason) if expected.replace_changed_launch => Verdict::Leave(format!(
+                "{host}: this build's launch digest can't be computed ({reason})"
+            )),
             Ok(launch) => Verdict::AdoptFlagged(format!(
                 "{host}: launch digest {} differs from this build's {launch}; the host keeps its settings until its next launch",
                 record.launch_digest
@@ -510,5 +522,34 @@ mod tests {
         unconfigured.host_id = "pi-elsewhere".into();
         assert_eq!(compat.verdict(&unconfigured), Verdict::NotConfigured);
         assert_eq!(compat.check(&unconfigured), Ok(()));
+    }
+
+    #[test]
+    fn plugin_loader_launch_changes_replace_while_legacy_launch_changes_only_flag() {
+        let record = record();
+        let mut compat = Compat::this_build();
+        let expected = Digests {
+            algorithm: "algorithm/1".into(),
+            launch: "sha256:new-launch".into(),
+            plugin: record.plugin.digest.clone(),
+        };
+        compat
+            .digests
+            .insert(record.host_id.clone(), expected.into());
+        assert!(matches!(compat.verdict(&record), Verdict::AdoptFlagged(_)));
+        compat
+            .digests
+            .get_mut(&record.host_id)
+            .unwrap()
+            .replace_changed_launch = true;
+        assert!(
+            matches!(compat.verdict(&record), Verdict::Replace(why) if why.contains("launch digest"))
+        );
+        compat.digests.get_mut(&record.host_id).unwrap().launch = Ok(record.launch_digest.clone());
+        assert_eq!(compat.verdict(&record), Verdict::Adopt);
+        compat.digests.get_mut(&record.host_id).unwrap().plugin = Ok("sha256:new-loader".into());
+        assert!(
+            matches!(compat.verdict(&record), Verdict::Replace(why) if why.contains("plugin digest"))
+        );
     }
 }

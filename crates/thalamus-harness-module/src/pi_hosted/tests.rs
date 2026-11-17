@@ -473,6 +473,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
     Settings {
         data: layout.data.clone(),
         hosted: HostedHeadsConfig {
+            loader: None,
             pi: layout.root.join("bin/pi"),
             node: layout.root.join("node"),
             env: [(
@@ -573,6 +574,64 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     )
     .unwrap_err();
     assert!(error.contains("@cortexkit/pi-anthropic-auth"), "{error}");
+}
+
+#[test]
+fn plugin_loader_pi_launch_and_digests_use_the_fixed_folder_not_the_version() {
+    let layout = Layout::new("demo");
+    let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+    let head = check(&layout.data, "demo", &layout.session_file).unwrap();
+    let mut settings = settings(&layout, &home, Some("aaaaaaaaa"));
+    for (relative, content) in [
+        ("bin/pi", "pi"),
+        ("node/node", "node"),
+        ("thalamus-harness/pi-extension-aaaaaaaaa/index.ts", "old"),
+        ("thalamus-harness/pi-extension-bbbbbbbbb/index.ts", "new"),
+        ("loader/index.ts", "fixed"),
+    ] {
+        let path = layout.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let loader = layout.root.join("loader");
+    settings.hosted.loader = Some(loader.clone());
+    assert_eq!(
+        launch_for(&head, &settings, "token").unwrap().extensions[0],
+        loader.join("index.ts")
+    );
+    let before = head_digests(
+        &head,
+        &settings.hosted,
+        &home,
+        false,
+        &layout.data,
+        Some("aaaaaaaaa"),
+    )
+    .unwrap();
+    let after = head_digests(
+        &head,
+        &settings.hosted,
+        &home,
+        false,
+        &layout.data,
+        Some("bbbbbbbbb"),
+    )
+    .unwrap();
+    assert_eq!(before, after);
+    std::fs::write(loader.join("index.ts"), "changed loader").unwrap();
+    assert_ne!(
+        before.plugin,
+        head_digests(
+            &head,
+            &settings.hosted,
+            &home,
+            false,
+            &layout.data,
+            Some("bbbbbbbbb")
+        )
+        .unwrap()
+        .plugin
+    );
 }
 
 /// With the vault relay, a head's launch carries the relay's address, its token and the

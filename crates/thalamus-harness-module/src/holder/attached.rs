@@ -36,11 +36,12 @@ pub(crate) enum End {
     Lost(String),
 }
 
-/// How the host's plugin requests are answered: by path and JSON body, with the status and
-/// the JSON answer.
+/// How the host's plugin requests are answered: by path, headers and JSON body, with
+/// the status and JSON answer. Loader reports travel in the headers, not the body.
 pub(crate) type PluginAnswerer = Arc<
     dyn Fn(
             String,
+            Vec<(String, String)>,
             Value,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = (u16, Value)> + Send>>
         + Send
@@ -446,6 +447,7 @@ async fn read(
                 path,
                 body,
                 resent,
+                headers,
                 ..
             })) => {
                 let (writer, plugin) = (writer.clone(), plugin.clone());
@@ -458,7 +460,7 @@ async fn read(
                                 "a tool call with no call key was sent again after a lost link; it is answered as one that may have run, and isn't run again");
                             answer
                         }
-                        _ => answer_plugin(plugin, &method, &path, &body).await,
+                        _ => answer_plugin(plugin, &method, &path, headers, &body).await,
                     };
                     let _ = writer
                         .lock()
@@ -647,6 +649,7 @@ async fn answer_plugin(
     plugin: Option<PluginAnswerer>,
     method: &str,
     path: &str,
+    headers: Vec<(String, String)>,
     body: &str,
 ) -> (u16, Value) {
     use base64::Engine;
@@ -654,7 +657,7 @@ async fn answer_plugin(
         return (503, json!({"error": "recovering"}));
     };
     if method == "GET" {
-        return plugin(path.to_owned(), Value::Null).await;
+        return plugin(path.to_owned(), headers, Value::Null).await;
     }
     if method != "POST" {
         return (405, json!({"error": "method_not_allowed"}));
@@ -666,7 +669,7 @@ async fn answer_plugin(
         return (400, json!({"error": "invalid_request"}));
     };
     let path = path.split('?').next().unwrap_or_default().to_owned();
-    plugin(path, value).await
+    plugin(path, headers, value).await
 }
 
 #[cfg(test)]

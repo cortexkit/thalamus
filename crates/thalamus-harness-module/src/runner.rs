@@ -3197,3 +3197,4 @@ fn decode_strict<T: serde::de::DeserializeOwned>(
         Refusal::invalid(field)
     })
 }
+mod loader_registrations;

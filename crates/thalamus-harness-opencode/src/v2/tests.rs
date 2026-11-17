@@ -6,6 +6,60 @@ use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 
 #[tokio::test]
+async fn plugin_loader_listing_reads_the_exact_location_through_the_holder() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let listing = json!({"location":{"directory":"/head/a b"}, "data":[
+        {"id":"thalamus", "source":{"type":"local","path":"/loader"}, "state":{"status":"active"}},
+        {"source":{"type":"local","path":"/loader"}, "state":{"status":"failed","error":"bad"}}
+    ]});
+    let expected = listing.clone();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Some(sent)));
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(socket),
+                service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                    sent.lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .send((request.method().to_string(), request.uri().to_string()))
+                        .unwrap();
+                    let body = listing.to_string();
+                    async move {
+                        Ok::<_, Infallible>(
+                            hyper::Response::builder()
+                                .header(hyper::header::CONTENT_TYPE, "application/json")
+                                .body(Full::new(bytes::Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+    });
+    let client = Client::through_holder(HolderEndpoint {
+        base_url: format!("http://{address}"),
+        token: "test".into(),
+        generation: Some(2),
+    })
+    .unwrap();
+    assert_eq!(client.plugins("/head/a b").await.unwrap(), expected);
+    assert_eq!(
+        received.await.unwrap(),
+        (
+            "GET".into(),
+            "/api/plugin?location[directory]=%2Fhead%2Fa%20b".into()
+        )
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_fork_session_is_rooted_in_the_heads_explicit_location() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

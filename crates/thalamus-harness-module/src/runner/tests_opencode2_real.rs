@@ -24,6 +24,7 @@ mod number_fill;
 mod oversized_event;
 mod parked_at_stop;
 pub(super) mod plan_view_record;
+mod plugin_loader;
 mod promote;
 mod send_answers_early;
 mod steer_before_start;
@@ -223,6 +224,17 @@ impl Rig {
         claude: bool,
         vault: Option<bool>,
     ) -> Self {
+        Self::start_full_loader(label, mc, hosts, claude, vault, None).await
+    }
+
+    async fn start_full_loader(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+        hosts: crate::opencode2::Hosts,
+        claude: bool,
+        vault: Option<bool>,
+        loader: Option<std::path::PathBuf>,
+    ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
@@ -278,6 +290,7 @@ impl Rig {
         let config = crate::opencode2::Config {
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
+            loader,
             providers,
             hosts,
         };
@@ -358,6 +371,18 @@ impl Rig {
         // As a module start does: the server's holder takes this start at the store's
         // lease epoch, and an Unknown or silent server is named on health.
         host.set_generation(generation);
+        if config.loader.is_some() {
+            let mut compat = crate::holder::compat::Compat::this_build();
+            let mut expected: crate::holder::compat::Expectation =
+                crate::opencode2::launch_digests(config, vault.is_some())
+                    .unwrap()
+                    .into();
+            expected.replace_changed_launch = true;
+            compat
+                .digests
+                .insert(crate::opencode2::held::HOST_ID.into(), expected);
+            host.set_compat(compat);
+        }
         if let Some((hello, reask)) = waits {
             host.set_waits(hello, reask);
         }

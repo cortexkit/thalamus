@@ -95,6 +95,7 @@ fn micros(time: std::time::Duration) -> u64 {
 }
 
 pub struct Endpoint {
+    loader: std::sync::OnceLock<Arc<crate::plugin_swap::Reports>>,
     runner: Arc<Runner>,
     host: Arc<PiHeadHost>,
     source: Arc<dyn HeadPlanSource>,
@@ -116,6 +117,44 @@ pub struct Endpoint {
     this: std::sync::Weak<Self>,
 }
 impl Endpoint {
+    pub(crate) fn configure_loader(
+        &self,
+        loader: &std::path::Path,
+        version: &std::path::Path,
+        health: &crate::health::Health,
+    ) {
+        let reports = crate::plugin_swap::Reports::configured(Some(loader), version);
+        health.loader_reports(&reports);
+        let _ = self.loader.set(reports);
+    }
+
+    fn loader_answer(&self, path: &str, answer: (StatusCode, Value)) -> (StatusCode, Value) {
+        if matches!(
+            path,
+            shim_v4::PI_OPEN
+                | shim_v4::PI_STEP
+                | shim_v4::PI_TOOLS_EXECUTE
+                | shim_v4::PI_TOOLS_WAIT
+        ) {
+            if let Some(loader) = self.loader.get() {
+                return loader.answer(answer);
+            }
+        }
+        answer
+    }
+
+    async fn registrations(&self, hash: &str) -> (StatusCode, Value) {
+        let Some(session) = self.host.held_session(hash) else {
+            return (StatusCode::OK, json!({"sessions":[]}));
+        };
+        match self
+            .runner
+            .loader_registrations(crate::pi_head::HARNESS, None, Some(&session))
+        {
+            Ok(sessions) => (StatusCode::OK, json!({"sessions":sessions})),
+            Err(reason) => (StatusCode::SERVICE_UNAVAILABLE, json!({"error":reason})),
+        }
+    }
     pub fn new(
         runner: Arc<Runner>,
         host: Arc<PiHeadHost>,
@@ -160,6 +199,7 @@ impl Endpoint {
                 });
             }));
             Self {
+                loader: std::sync::OnceLock::new(),
                 runner,
                 host,
                 source,
@@ -246,6 +286,16 @@ impl Endpoint {
     }
 
     pub async fn exchange(&self, token: &str, path: &str, value: Value) -> (StatusCode, Value) {
+        self.exchange_headers(token, path, &[], value).await
+    }
+
+    async fn exchange_headers(
+        &self,
+        token: &str,
+        path: &str,
+        headers: &[(String, String)],
+        value: Value,
+    ) -> (StatusCode, Value) {
         if !shim_v4::pi_route(path) {
             return (StatusCode::NOT_FOUND, json!({"error":"unknown_route"}));
         }
@@ -262,7 +312,10 @@ impl Endpoint {
         if !authorized {
             return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
         }
-        self.admitted(path, value).await
+        if let Some(loader) = self.loader.get() {
+            loader.hear(session, headers);
+        }
+        self.loader_answer(path, self.admitted(path, value).await)
     }
 
     /// A request from a held Pi's extension, which reached the module through the Pi's
@@ -271,6 +324,37 @@ impl Endpoint {
     /// launch as any attach is; any other request must name a session bound to that Pi. A
     /// long poll comes as a `GET` whose question is its query, with a null body.
     pub async fn exchange_held(&self, hash: &str, path: &str, value: Value) -> (StatusCode, Value) {
+        self.exchange_held_headers(hash, hash, path, &[], value)
+            .await
+    }
+
+    pub(crate) async fn exchange_held_headers(
+        &self,
+        hash: &str,
+        head: &str,
+        path: &str,
+        headers: &[(String, String)],
+        value: Value,
+    ) -> (StatusCode, Value) {
+        if let Some(loader) = self.loader.get() {
+            loader.hear(&format!("pi:{head}"), headers);
+        }
+        if path == "/pi/registrations" && self.loader.get().is_some() {
+            return self
+                .loader
+                .get()
+                .unwrap()
+                .answer(self.registrations(hash).await);
+        }
+        self.loader_answer(path, self.exchange_held_inner(hash, path, value).await)
+    }
+
+    async fn exchange_held_inner(
+        &self,
+        hash: &str,
+        path: &str,
+        value: Value,
+    ) -> (StatusCode, Value) {
         let (path, value) = match path.split_once('?') {
             Some((route, query)) if value.is_null() && route == shim_v4::WATCH => {
                 (route.to_owned(), shim_v4::watch_query(query))
@@ -1100,10 +1184,21 @@ impl Endpoint {
             .and_then(|s| s.strip_prefix("Bearer "))
             .unwrap_or_default()
             .to_owned();
+        let headers = request
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(|value| (name.to_string(), value.to_owned()))
+            })
+            .collect::<Vec<_>>();
         let result = if request.method() == hyper::Method::GET && path == shim_v4::WATCH {
-            self.exchange(
+            self.exchange_headers(
                 &token,
                 &path,
+                &headers,
                 shim_v4::watch_query(request.uri().query().unwrap_or_default()),
             )
             .await
@@ -1120,7 +1215,7 @@ impl Endpoint {
             .await
             {
                 Ok(Ok(body)) => match serde_json::from_slice(&body.to_bytes()) {
-                    Ok(value) => self.exchange(&token, &path, value).await,
+                    Ok(value) => self.exchange_headers(&token, &path, &headers, value).await,
                     Err(_) => (StatusCode::BAD_REQUEST, json!({"error":"invalid_request"})),
                 },
                 _ => (StatusCode::BAD_REQUEST, json!({"error":"invalid_request"})),

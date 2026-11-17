@@ -200,6 +200,7 @@ impl Rig {
             Config {
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
+                loader: None,
                 providers: json!({}),
                 hosts: Default::default(),
             },

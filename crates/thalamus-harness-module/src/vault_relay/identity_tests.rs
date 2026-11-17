@@ -363,6 +363,7 @@ async fn opencode2_module() {
         crate::opencode2::Config {
             executable: opencode,
             plugin,
+            loader: None,
             providers: json!({}),
             hosts: crate::opencode2::Hosts {
                 env: configured_env(),

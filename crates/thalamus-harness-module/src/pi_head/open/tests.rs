@@ -127,6 +127,7 @@ pub(crate) struct Fixture {
 const TEST_LAUNCH: &str = "test-launch-token";
 const TEST_SESSION_FILE: &str = "/must-not-be-opened/pi.jsonl";
 
+mod loader;
 mod not_delivered;
 pub(crate) fn fixture() -> Fixture {
     fixture_with(|handle| Arc::new(handle))

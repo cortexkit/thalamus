@@ -19,6 +19,7 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
         Config {
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
+            loader: None,
             providers: json!({}),
             hosts: Default::default(),
         },
@@ -143,6 +144,7 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
         Config {
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
+            loader: None,
             providers: json!({}),
             hosts: Default::default(),
         },

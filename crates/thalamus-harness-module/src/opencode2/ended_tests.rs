@@ -21,6 +21,7 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
         Config {
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
+            loader: None,
             providers: json!({}),
             hosts: Default::default(),
         },

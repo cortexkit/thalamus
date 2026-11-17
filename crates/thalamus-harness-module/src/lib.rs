@@ -99,3 +99,4 @@ pub(crate) mod step_cost;
 #[cfg(test)]
 mod tests;
 pub use thalamus_harness::process_identity;
+mod plugin_swap;

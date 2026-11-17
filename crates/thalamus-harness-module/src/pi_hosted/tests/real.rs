@@ -365,6 +365,7 @@ impl Rig {
         Settings {
             data: self.data.clone(),
             hosted: HostedHeadsConfig {
+                loader: None,
                 pi: self.pi.clone(),
                 node: self.node.clone(),
                 env: [
@@ -2478,3 +2479,4 @@ async fn promoted_send_joins_the_turn(delivery: Value) {
     );
     hosted.shutdown().await;
 }
+mod plugin_loader;

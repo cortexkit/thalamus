@@ -277,6 +277,15 @@ impl Forks {
             .cloned()
     }
 
+    pub(crate) fn flights(&self) -> Vec<Arc<Flight>> {
+        self.children
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// The forks' clock, in Unix milliseconds: the wall clock, or the time a test set
     /// ([`test_clock_ms`]).
     pub(crate) fn now_ms(&self) -> u64 {

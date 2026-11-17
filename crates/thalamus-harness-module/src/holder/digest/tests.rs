@@ -113,6 +113,36 @@ fn each_change_to_how_the_server_launches_changes_its_launch_digest() {
     );
 }
 
+#[test]
+fn plugin_loader_server_digests_ignore_version_changes_and_loaders_enforce_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = opencode2(dir.path());
+    config.providers["permission"] = json!("allow");
+    assert_eq!(config.server_providers(), config.providers);
+    let loader = dir.path().join("loader");
+    std::fs::create_dir(&loader).unwrap();
+    std::fs::write(loader.join("index.ts"), "fixed loader").unwrap();
+    config.loader = Some(loader.clone());
+    let before = crate::opencode2::launch_digests(&config, false).unwrap();
+    std::fs::write(config.plugin.join("index.ts"), "next implementation").unwrap();
+    assert_eq!(
+        before,
+        crate::opencode2::launch_digests(&config, false).unwrap()
+    );
+    std::fs::write(loader.join("index.ts"), "next loader").unwrap();
+    assert_ne!(
+        before.plugin,
+        crate::opencode2::launch_digests(&config, false)
+            .unwrap()
+            .plugin
+    );
+    assert_eq!(config.loaded_plugin(), loader);
+    assert_eq!(
+        config.server_providers()["permission"].to_string(),
+        r#"{"*":"deny","thalamus":"allow"}"#
+    );
+}
+
 /// A head's digests don't depend on the build commit: two builds whose extension folders
 /// hold the same content give equal digests, and a launch's fresh tokens never enter them.
 /// A change to Pi's executable, the session file it resumes (an argument), a variable or
@@ -149,6 +179,7 @@ fn a_heads_digests_ignore_the_build_commit_and_change_with_its_launch() {
         agent_dir: root.join("heads/demo/agent"),
     };
     let hosted = crate::config::HostedHeadsConfig {
+        loader: None,
         pi: root.join("pi/node_modules/pi/dist/cli.js"),
         node: root.join("node"),
         env: [("ANTHROPIC_AUTH_ACCOUNT".to_owned(), "work".to_owned())].into(),

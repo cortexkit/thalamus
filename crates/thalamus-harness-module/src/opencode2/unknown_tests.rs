@@ -17,6 +17,7 @@ async fn an_unknown_server_refuses_operations_at_once_and_only_the_watcher_asks_
         Config {
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
+            loader: None,
             providers: json!({}),
             hosts: Default::default(),
         },

@@ -630,6 +630,15 @@ async fn start_pi(
         )),
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
+    if let Some(loader) = config
+        .hosted_heads
+        .as_ref()
+        .and_then(|hosted| hosted.loader.as_deref())
+    {
+        let commit = crate::pi_hosted::build_commit()
+            .ok_or("a Pi loader needs this build's extension commit")?;
+        endpoint.configure_loader(loader, &root.join(format!("pi-extension-{commit}")), health);
+    }
     let discovery = crate::pi_head::open::discovery_path(root);
     // Every head an earlier instance left running under its holder: its attach waits
     // (`503 recovering`) until this instance's supervisor adopts it, rather than being

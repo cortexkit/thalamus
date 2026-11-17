@@ -32,6 +32,9 @@ pub struct HostedHeadsConfig {
     pub pi: PathBuf,
     /// The folder holding the Node binary Pi runs on: the first `PATH` entry.
     pub node: PathBuf,
+    /// Fixed loader folder; without it Pi loads the build's extension directly.
+    #[serde(default)]
+    pub loader: Option<PathBuf>,
     /// Variables for the extensions Pi loads, such as the ones anthropic-auth reads to
     /// reach the vault, as `opencode2.hosts.env` gives them to the OpenCode 2 server's
     /// plugins.
@@ -85,7 +88,10 @@ impl PiConfig {
 
 impl HostedHeadsConfig {
     fn check(&self) -> Result<(), String> {
-        for (field, path) in [("pi", &self.pi), ("node", &self.node)] {
+        for (field, path) in [("pi", &self.pi), ("node", &self.node)]
+            .into_iter()
+            .chain(self.loader.as_ref().map(|loader| ("loader", loader)))
+        {
             if !path.is_absolute() {
                 return Err(format!(
                     "module config: pi.hosted_heads.{field} must be an absolute path, not {}",
