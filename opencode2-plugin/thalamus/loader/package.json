@@ -1,0 +1,6 @@
+{
+  "name": "@cortexkit/thalamus-opencode2-loader",
+  "private": true,
+  "type": "module",
+  "main": "./index.ts"
+}
