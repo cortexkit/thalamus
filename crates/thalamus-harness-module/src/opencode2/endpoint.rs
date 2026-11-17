@@ -844,6 +844,12 @@ impl Endpoint {
                 };
                 let mut surface = surface.map_err(|_| "shim_unavailable")?;
                 surface["managed"] = json!(true);
+                // The cache policy of the session's run, for a prompt's admission and for a
+                // run's first request that goes out without asking. A model request's own
+                // answer replaces it below with the policy for the provider it names.
+                self.runner
+                    .answer_run_cache(reference, super::HARNESS, &mut surface)
+                    .map_err(|_| "shim_unavailable")?;
                 phases.mark("surface");
                 // Before a model request (`step: true`), the session's compaction runs
                 // first: the request renders from the plan it answers, or is refused.
@@ -1007,7 +1013,7 @@ impl Endpoint {
                     // The cache policy the request's run renders under, which the plugin
                     // hands to the auth plugin through the routing handle's `cache()`.
                     self.runner
-                        .answer_cache(reference, provider, &mut surface)
+                        .answer_cache(reference, super::HARNESS, provider, &mut surface)
                         .map_err(|_| "shim_unavailable")?;
                     // What the plugin keys a report about this request with, should it have
                     // to queue one: the run the request belongs to and the store it was

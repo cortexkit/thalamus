@@ -563,6 +563,28 @@ test("a request names its model, and the module's turn notes reach the routing a
   assert.deepEqual(handle.turn_notes(), []);
 });
 
+test("a prompt's admission hands the auth plugin its run's cache policy before the run's first request", async () => {
+  const ctx = context();
+  const policy = { ttl: "short", keep_warm: "off" };
+  let answer: unknown = { ...plan, cache: { ttl: "long", keep_warm: "auto" } };
+  const endpoint = module({ "/oc2/surface": () => answer });
+  const thalamus = createThalamus({ call: endpoint.call });
+  const accessor = (globalThis as { [key: symbol]: unknown })[Symbol.for("cortexkit.routing")] as RoutingAccessor;
+  const handle = accessor("ses_run_cache")!;
+  const fields = { sessionID: "ses_run_cache", tools: { board: {} }, model: { providerID: "anthropic", id: "claude-opus-5-5" },
+    messages: [{ role: "user", content: "go" }] };
+  await thalamus.context(ctx, request(fields));
+  assert.deepEqual(handle.cache(), { ttl: "long", keep_warm: "auto" });
+  // The next run's plan changed only its policy: the prompt's admission lists it.
+  answer = { ...plan, cache: policy };
+  await thalamus.prompt(ctx, prompted({ sessionID: "ses_run_cache", prompt: { text: "next" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
+  assert.deepEqual(handle.cache(), policy);
+  // An admission answer listing none (an older module) leaves what the session had.
+  answer = { ...plan };
+  await thalamus.prompt(ctx, prompted({ sessionID: "ses_run_cache", prompt: { text: "again" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
+  assert.deepEqual(handle.cache(), policy);
+});
+
 test("a request's cache policy reaches the routing accessor, and a plan tool call running in the module is a tool wait", async () => {
   const ctx = context();
   const policy = { ttl: "long", keep_warm: "auto" };

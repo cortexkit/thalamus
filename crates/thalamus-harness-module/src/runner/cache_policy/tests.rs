@@ -13,7 +13,8 @@ const LISTED: &str = "anthropic";
 /// `anthropic` declares.
 fn declared() -> Fixture {
     let f = fixture();
-    f.runner.declare_cache_policy(&[LISTED.to_owned()]);
+    f.runner
+        .declare_cache_policy(crate::opencode2::HARNESS, &[LISTED.to_owned()]);
     f.provider
         .texts
         .lock()
@@ -54,7 +55,12 @@ fn refused_field(refusal: Refusal) -> String {
 fn answered(f: &Fixture, provider: &str) -> Value {
     let mut answer = json!({});
     f.runner
-        .answer_cache(&session_ref(), Some(provider), &mut answer)
+        .answer_cache(
+            &session_ref(),
+            crate::opencode2::HARNESS,
+            Some(provider),
+            &mut answer,
+        )
         .unwrap();
     answer["cache"].clone()
 }
@@ -568,8 +574,10 @@ async fn touches_move_only_the_clock_and_stops_are_recorded() {
 /// provider is asked.
 async fn compaction_rig(listed: &[&str]) -> Rig {
     let rig = Rig::new(Shape::Opencode2, Shape::Opencode2.turns(0, 2, 2, 1_000)).await;
-    rig.runner
-        .declare_cache_policy(&listed.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>());
+    rig.runner.declare_cache_policy(
+        crate::opencode2::HARNESS,
+        &listed.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>(),
+    );
     rig.mc
         .unrecorded
         .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -753,4 +761,50 @@ async fn an_expired_session_drops_its_cache_facts() {
     drop(guard);
     assert_eq!(f.runner.cache_facts(&reference), None);
     assert!(f.runner.cache_facts(other).is_some());
+}
+
+/// Each harness declares the group from its own configuration: a provider listed for
+/// OpenCode 2 leaves Pi undeclared, and a Pi listing declares it for Pi alone, with Pi's
+/// `role.describe` naming `cache_policy`.
+#[tokio::test]
+async fn each_harness_declares_from_its_own_providers() {
+    let f = declared();
+    let pi = crate::pi_head::HARNESS;
+    assert!(f.runner.declares_cache_policy(crate::opencode2::HARNESS));
+    assert!(!f.runner.declares_cache_policy(pi));
+    assert!(!f.runner.lists_cache_provider(pi, LISTED));
+    let undeclared = f
+        .runner
+        .describe_cache_policy(pi, json!({"capabilities": []}));
+    assert_eq!(undeclared["capabilities"], json!([]));
+    f.runner.declare_cache_policy(pi, &[LISTED.to_owned()]);
+    assert!(f.runner.declares_cache_policy(pi));
+    assert!(f.runner.lists_cache_provider(pi, LISTED));
+    assert!(!f.runner.lists_cache_provider(pi, "openai"));
+    let described = f
+        .runner
+        .describe_cache_policy(pi, json!({"capabilities": []}));
+    assert_eq!(described["capabilities"], json!(["cache_policy"]));
+}
+
+/// The answer at a run's start lists the request of the run, for the provider of the
+/// model serving the session: a run's first request that goes out without asking
+/// renders under it, so a refresh that changed only the request reaches that run too.
+#[tokio::test]
+async fn a_run_start_answer_lists_the_runs_request() {
+    let f = declared();
+    let policy = json!({"ttl": "long", "keep_warm": "auto"});
+    f.call(
+        &owner(),
+        "session.send",
+        plan_send("planned", policy.clone()),
+    )
+    .await
+    .unwrap();
+    f.observe(&session_ref()).await;
+    let mut answer = json!({});
+    f.runner
+        .answer_run_cache(&session_ref(), crate::opencode2::HARNESS, &mut answer)
+        .unwrap();
+    assert_eq!(answer["cache"], policy);
 }

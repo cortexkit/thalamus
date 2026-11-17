@@ -591,7 +591,20 @@ impl Endpoint {
                             json!({"asks": self.runner.run_start_asks(reference)});
                         surface
                     })
-                    .map_err(|_| "shim_unavailable");
+                    .map_err(|_| "shim_unavailable")
+                    .and_then(|mut surface| {
+                        // The run's cache policy, which a first request that goes out
+                        // without asking renders under.
+                        self.runner
+                            .answer_cache(
+                                reference,
+                                crate::pi_head::HARNESS,
+                                value["provider"].as_str(),
+                                &mut surface,
+                            )
+                            .map_err(|_| "shim_unavailable")?;
+                        Ok(surface)
+                    });
             }
             shim_v4::PI_SURFACE_CONFIRM => {
                 return self.confirm_surface(reference, session, &value).await
@@ -888,6 +901,11 @@ impl Endpoint {
                 "a model step was refused: its turn notes could not be read");
             return Ok(json!({"refused": "tool_result_unrecorded"}));
         }
+        // The cache policy the request's run renders under, which the extension hands to
+        // the auth plugin through the routing handle's `cache()`.
+        self.runner
+            .answer_run_cache(reference, crate::pi_head::HARNESS, &mut answer)
+            .map_err(|_| "shim_unavailable")?;
         let session_record = self
             .runner
             .session(reference)

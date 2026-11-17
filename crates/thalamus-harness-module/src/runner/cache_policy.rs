@@ -1,6 +1,7 @@
 //! Session cache policy (llm-runner `cache_policy`, contract §9.3.5) on a host whose auth
-//! plugins write the provider request: OpenCode 2, through the routing accessor its plugin
-//! installs (`opencode2-plugin/thalamus/routing.ts`).
+//! plugins write the provider request: OpenCode 2 and hosted Pi heads, through the routing
+//! accessor their plugin or extension installs (`opencode2-plugin/thalamus/routing.ts`,
+//! `pi-extension/thalamus/head/routing.ts`).
 //!
 //! The runner never caches or warms anything itself. It takes the caller's request, keeps
 //! it fixed for each run, hands it to the auth plugin, and keeps the clock the plugin's
@@ -14,7 +15,9 @@
 //!   replaces it at once, and a run takes the value in effect when it starts
 //!   (`RunRecord::cache`), so a refresh reaches the next run and never one in progress.
 //! - **The step answer.** Each model request's answer lists, as `cache`, the request its
-//!   run renders under, with `keep_warm` always stated ([`Runner::answer_cache`]). The
+//!   run renders under, with `keep_warm` always stated ([`Runner::answer_cache`]); so does
+//!   the answer at a run's start, which a run's first request that goes out without
+//!   asking relies on ([`Runner::answer_run_cache`]). The
 //!   answer is `null`, meaning "use the plugin's own settings", for a run whose plan
 //!   carried no request and for a provider the configuration doesn't list. Core states a
 //!   request on every plan it sends a runner declaring the group, so `null` remains only
@@ -32,10 +35,11 @@
 //!   never moves `last_prompt_tokens`, all of which come from the requests the host
 //!   stores. The clock is how a step proves `cache_expired` to the session's compaction
 //!   provider ([`Runner::cache_expired`], `neutral::rides`).
-//! - **Declaring.** OpenCode 2 declares the group only while its configuration names at
-//!   least one provider whose auth plugin reads `cache()` (`opencode2.hosts.cache_policy`).
-//!   Without it, `plan.cache` and a top-level `cache` are refused by name, as before, and
-//!   every step answer's `cache` is `null`.
+//! - **Declaring.** A harness declares the group only while its configuration names at
+//!   least one provider whose auth plugin reads `cache()`: `opencode2.hosts.cache_policy`
+//!   for OpenCode 2, `pi.hosted_heads.cache_policy` for Pi. Without it, `plan.cache` and a
+//!   top-level `cache` are refused by name, as before, and every answer's `cache` is
+//!   `null`. Claude Code declares none: no auth plugin writes its requests.
 use super::*;
 use cortexkit_role_llm_runner::cache::{self, Cache, ErrorBody};
 
@@ -54,13 +58,13 @@ pub(crate) mod kinds {
 /// cut.
 const MAX_REASON_BYTES: usize = 256;
 
-/// What the runner keeps in memory for cache policy: the providers whose auth plugin
-/// reads the request, and each session's newest cache facts.
+/// What the runner keeps in memory for cache policy: per harness, the providers whose auth
+/// plugin reads the request, and each session's newest cache facts.
 #[derive(Default)]
 pub(crate) struct State {
-    /// The providers OpenCode 2's configuration names (`hosts.cache_policy`). Any at all
-    /// declares the group for OpenCode 2 sessions.
-    providers: std::sync::RwLock<Vec<String>>,
+    /// The providers each harness's configuration names, by harness. Any at all declares
+    /// the group for that harness's sessions.
+    providers: std::sync::RwLock<BTreeMap<String, Vec<String>>>,
     sessions: Mutex<BTreeMap<String, Facts>>,
 }
 
@@ -256,41 +260,38 @@ fn stop_of(report: &Value) -> Option<Stop> {
 }
 
 impl Runner {
-    /// Takes OpenCode 2's configured providers whose auth plugin reads the request.
-    pub(crate) fn declare_cache_policy(&self, providers: &[String]) {
-        *self
-            .cache
+    /// Takes the providers `harness`'s configuration names as ones whose auth plugin reads
+    /// the request.
+    pub(crate) fn declare_cache_policy(&self, harness: &str, providers: &[String]) {
+        self.cache
             .providers
             .write()
-            .unwrap_or_else(|p| p.into_inner()) = providers.to_vec();
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(harness.to_owned(), providers.to_vec());
     }
 
-    /// Whether sessions on `harness` take a cache policy: OpenCode 2's, while its
-    /// configuration names a provider whose auth plugin reads it.
+    /// Whether sessions on `harness` take a cache policy: while its configuration names a
+    /// provider whose auth plugin reads it.
     pub(crate) fn declares_cache_policy(&self, harness: &str) -> bool {
-        harness == crate::opencode2::HARNESS
-            && !self
-                .cache
-                .providers
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_empty()
+        self.cache
+            .providers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(harness)
+            .is_some_and(|providers| !providers.is_empty())
     }
 
-    /// Whether the configuration lists `provider` as one whose auth plugin, in an
-    /// OpenCode 2 session (`harness`), reads the session's request and reports its cache
-    /// touches. Only then does a model request to it get the request, and only then can
-    /// the runner's clock prove its cache expired. Other hosts' plugins get no request
-    /// yet, so their sessions never qualify.
+    /// Whether the configuration lists `provider` as one whose auth plugin, in a session on
+    /// `harness`, reads the session's request and reports its cache touches. Only then does
+    /// a model request to it get the request, and only then can the runner's clock prove
+    /// its cache expired. Claude Code's sessions never qualify.
     pub(crate) fn lists_cache_provider(&self, harness: &str, provider: &str) -> bool {
-        harness == crate::opencode2::HARNESS
-            && self
-                .cache
-                .providers
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .any(|listed| listed == provider)
+        self.cache
+            .providers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(harness)
+            .is_some_and(|providers| providers.iter().any(|listed| listed == provider))
     }
 
     /// Whether the session's clock proves its prompt cache expired by `now_ms` (rule RD3
@@ -343,10 +344,10 @@ impl Runner {
             .remove(session_ref);
     }
 
-    /// OpenCode 2's `role.describe`, with `cache_policy` among its capabilities while the
-    /// group is declared.
-    pub(crate) fn describe_cache_policy(&self, mut describe: Value) -> Value {
-        if self.declares_cache_policy(crate::opencode2::HARNESS) {
+    /// `harness`'s `role.describe`, with `cache_policy` among its capabilities while the
+    /// group is declared for it.
+    pub(crate) fn describe_cache_policy(&self, harness: &str, mut describe: Value) -> Value {
+        if self.declares_cache_policy(harness) {
             if let Some(capabilities) = describe["capabilities"].as_array_mut() {
                 capabilities.push(json!(cortexkit_role_llm_runner::capabilities::CACHE_POLICY));
             }
@@ -380,12 +381,11 @@ impl Runner {
     pub(crate) fn answer_cache(
         &self,
         session_ref: &str,
+        harness: &str,
         provider: Option<&str>,
         answer: &mut Value,
     ) -> Result<(), Error> {
-        // Only OpenCode 2's endpoint asks.
-        let listed = provider
-            .is_some_and(|provider| self.lists_cache_provider(crate::opencode2::HARNESS, provider));
+        let listed = provider.is_some_and(|provider| self.lists_cache_provider(harness, provider));
         answer[FIELD] = match listed
             .then(|| self.request_cache(session_ref))
             .transpose()?
@@ -397,6 +397,27 @@ impl Runner {
             _ => Value::Null,
         };
         Ok(())
+    }
+
+    /// [`Runner::answer_cache`] for an answer at a run's start, which names no request:
+    /// the provider is the one of the model serving the session, or, before any run has
+    /// named one, the model the session was launched with. A run's first request that goes
+    /// out without asking renders under the policy this answer lists, so a refresh that
+    /// changed only the policy reaches that run from its first request.
+    pub(crate) fn answer_run_cache(
+        &self,
+        session_ref: &str,
+        harness: &str,
+        answer: &mut Value,
+    ) -> Result<(), Error> {
+        let provider = match self.serving_model(session_ref) {
+            Some(model) => Some(model.provider),
+            None => self
+                .session(session_ref)
+                .map_err(|r| r.message)?
+                .and_then(|session| session.launch.model.map(|model| model.provider)),
+        };
+        self.answer_cache(session_ref, harness, provider.as_deref(), answer)
     }
 
     /// The session's cache facts since this module started, if the auth plugin reported

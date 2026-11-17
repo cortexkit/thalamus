@@ -481,6 +481,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
                 "/vault/connection.json".to_owned(),
             )]
             .into(),
+            cache_policy: Vec::new(),
         },
         home: home.to_path_buf(),
         commit: commit.map(str::to_owned),

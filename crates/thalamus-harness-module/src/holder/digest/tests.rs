@@ -183,6 +183,7 @@ fn a_heads_digests_ignore_the_build_commit_and_change_with_its_launch() {
         pi: root.join("pi/node_modules/pi/dist/cli.js"),
         node: root.join("node"),
         env: [("ANTHROPIC_AUTH_ACCOUNT".to_owned(), "work".to_owned())].into(),
+        cache_policy: Vec::new(),
     };
     let digests = |record: &crate::pi_hosted::HeadRecord,
                    hosted: &crate::config::HostedHeadsConfig,

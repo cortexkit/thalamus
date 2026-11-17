@@ -618,6 +618,17 @@ export function createThalamus({
     lastAsked.set(session, { turn_notes: surface.turn_notes, plan_notes: surface.plan_notes, cache: surface.cache, limits: surface.limits });
     if (lastAsked.size > LAST_ASKED_KEPT) lastAsked.delete(lastAsked.keys().next().value!);
   };
+  // The cache policy of the run a prompt starts, from the module's answer at its admission.
+  // A run's first request may go out without asking, and then uses the facts of the last
+  // request that asked, so those take the new run's policy too: a plan change that only
+  // changed the policy reaches the run from its first request. A module that lists none
+  // (one older than this plugin) changes nothing.
+  const takeRunCache = (session: string, cache: Surface["cache"] | undefined) => {
+    if (cache === undefined) return;
+    rememberCache(session, cache);
+    const facts = lastAsked.get(session);
+    if (facts) facts.cache = cache;
+  };
   // Per session, what the module said about which requests must ask it (asks.ts).
   const asks = createAsks();
   // Per session, the sends the module delivered with the results of the tool calls
@@ -821,6 +832,7 @@ export function createThalamus({
   async function admit(ctx: HostContext, sessionID: string) {
     const surface = await surfaceOf(sessionID);
     promptAdmitted(sessionID, surface.run_start);
+    takeRunCache(sessionID, surface.cache);
     await ensure(ctx, surface.tools);
   }
 

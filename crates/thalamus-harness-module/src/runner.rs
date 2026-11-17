@@ -2928,7 +2928,10 @@ impl Runner {
                 {
                     return text(self.describe_restart_survival(
                         binding,
-                        describe_pi_with(self.turn_system_cleared()),
+                        self.describe_cache_policy(
+                            crate::pi_head::HARNESS,
+                            describe_pi_with(self.turn_system_cleared()),
+                        ),
                     ));
                 }
                 // A Claude Code session's caller is told what Claude Code sessions get,
@@ -2942,9 +2945,10 @@ impl Runner {
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {
                     return text(self.describe_restart_survival(
                         binding,
-                        self.describe_cache_policy(describe_opencode2_with(
-                            self.turn_system_cleared(),
-                        )),
+                        self.describe_cache_policy(
+                            crate::opencode2::HARNESS,
+                            describe_opencode2_with(self.turn_system_cleared()),
+                        ),
                     ));
                 }
                 // Advertised limits must be enforced by every registered host.

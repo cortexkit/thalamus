@@ -6,18 +6,22 @@
 // also told when routing refused the request an account, as `{refused: {...}}`, and then
 // sends nothing; a router that couldn't be asked still answers `null`. The same handle
 // lists the session's turn notes (`turn_notes()`), which the Anthropic auth plugin places
-// in the request it writes, and takes its reports about them.
+// in the request it writes, and takes its reports about them. It also answers the cache
+// policy of the session's current run (`cache()`), as the OpenCode bridge plugin's handle
+// does (opencode2-plugin/thalamus/routing.ts): the auth plugin then takes the cache
+// lifetime and keep-warm mode from the plan rather than its own settings.
 //
 // A fork's model call (head/forks.ts) names the fork's own session. Its handle relays on
 // the head's connection, naming the fork, and the module answers from the fork's own
 // admission: the head's account, or a refusal. Its turn notes are the ones the fork's
 // base request was sent with, so a head that moved on doesn't change the fork's request.
+// It has no cache policy: a fork never warms the head's cache.
 //
 // A caller may pass a shorter deadline, `{ deadlineMs }`. No call waits longer than
 // MAX_DEADLINE_MS, because an account choice sits in front of the provider request.
 import type { HeadSession } from "./bootstrap.ts";
 import type { HeadConnection } from "./connect.ts";
-import type { RoutingChoice, TurnNote } from "../wire.ts";
+import type { CachePolicy, RoutingChoice, TurnNote } from "../wire.ts";
 
 export const MAX_DEADLINE_MS = 2000;
 
@@ -30,6 +34,7 @@ export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
   report(report: unknown): void;
   turn_notes(): TurnNote[];
+  cache(): CachePolicy | null;
 };
 // The accessor an auth plugin finds on the process.
 export type RoutingAccessor = (sessionId: string) => RoutingHandle | null;
@@ -83,17 +88,43 @@ export function validTurnNotes(notes: unknown): TurnNote[] {
     : [];
 }
 
+// A cache policy from the module's answer worth keeping: an object whose `ttl` and
+// `keep_warm` are strings when present, and whose `hours`, when present, names `from`,
+// `to` and `tz`. The module has checked it against the contract; this only keeps a
+// malformed answer from reaching the auth plugin.
+export function validCachePolicy(policy: unknown): policy is CachePolicy {
+  if (typeof policy !== "object" || policy === null || Array.isArray(policy)) return false;
+  const { ttl, keep_warm, hours } = policy as Record<string, unknown>;
+  const text = (value: unknown) => value === undefined || typeof value === "string";
+  const window = hours as Record<string, unknown> | null | undefined;
+  return text(ttl) && text(keep_warm) && (hours === undefined
+    || (typeof window === "object" && window !== null && typeof window.from === "string"
+      && typeof window.to === "string" && typeof window.tz === "string"));
+}
+
+// A copy holding only the policy's own members, so neither the module's answer nor the
+// auth plugin's edits reach each other.
+export function copyCachePolicy(policy: CachePolicy): CachePolicy {
+  const copy: CachePolicy = {};
+  if (policy.ttl !== undefined) copy.ttl = policy.ttl;
+  if (policy.keep_warm !== undefined) copy.keep_warm = policy.keep_warm;
+  if (policy.hours !== undefined) copy.hours = { from: policy.hours.from, to: policy.hours.to, tz: policy.hours.tz };
+  return copy;
+}
+
 // What a fork's session is relayed under: its head's session and connection, and the
 // turn notes its base request was sent with.
 export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: TurnNote[] };
 
 // `session(id)` answers the attached head for a Pi session id, or nothing. `turnNotes(id)`
 // answers the session's live turn notes as the module listed them in its answer to the
-// session's newest model request. `fork(id)` answers a fork's session while its question
-// is being asked.
-export function installRouting({ session, turnNotes = () => [], fork = () => undefined }: {
+// session's newest model request, and `cache(id)` the cache policy the module listed for
+// the session's current run, or nothing. `fork(id)` answers a fork's session while its
+// question is being asked.
+export function installRouting({ session, turnNotes = () => [], cache = () => undefined, fork = () => undefined }: {
   session: (id: string) => Pick<HeadSession, "connection"> | undefined;
   turnNotes?: (id: string) => unknown;
+  cache?: (id: string) => unknown;
   fork?: (id: string) => ForkRoute | undefined;
 }) {
   const sequences = new WeakMap<HeadConnection, number>();
@@ -145,6 +176,19 @@ export function installRouting({ session, turnNotes = () => [], fork = () => und
           return Array.isArray(notes) ? notes.map((note: TurnNote) => ({ ...note })) : [];
         } catch {
           return [];
+        }
+      },
+      // The cache policy of the session's current run, exactly the members the module
+      // listed, or `null` when it listed none, answered nothing since this extension
+      // loaded, or the session is a fork: the auth plugin then keeps its own settings.
+      // Synchronous; each call answers a fresh copy.
+      cache() {
+        try {
+          if (forked || !served()) return null;
+          const policy = cache(sessionId);
+          return validCachePolicy(policy) ? copyCachePolicy(policy) : null;
+        } catch {
+          return null;
         }
       },
     };

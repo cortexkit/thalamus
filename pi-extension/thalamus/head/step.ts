@@ -421,7 +421,8 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // model the request goes to, which tells the module whether the request can carry turn
 // notes. A rejected promise refuses the request; a refusal the module didn't make itself
 // is reported to it, so the run ends with its reason. `onTurnNotes(notes)` gets the
-// session's live turn notes from each answer, for the routing accessor's `turn_notes()`.
+// session's live turn notes from each answer, for the routing accessor's `turn_notes()`,
+// and `onCache(policy)` the run's cache policy from each answer, for its `cache()`.
 // With a `recorder` and the Pi `session` id, a render the recorder's switch asks for is
 // written to disk as a step record (head/record.ts); such a session's requests are always
 // rendered in full. With `asks` and the `session` id, each request works out whether it
@@ -434,6 +435,7 @@ export type StepOptions = {
   now?: () => number;
   deadlineMs?: number;
   onTurnNotes?: (notes: TurnNote[] | undefined) => void;
+  onCache?: (policy: unknown) => void;
   recorder?: Recorder;
   session?: string;
   asks?: Asks;
@@ -442,7 +444,7 @@ export type StepOptions = {
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
-  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, recorder, session, asks }: StepOptions) {
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, recorder, session, asks }: StepOptions) {
   // The session's last request rendered from a plan, kept to join the next one from
   // (head/stitch.ts), and how the request now going out was built, for its report. A
   // session's requests come one at a time, so one of each is enough.
@@ -543,6 +545,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // The module has already taken the notes out of the plan's rides, so none is
       // appended to its tool result here; the auth plugin places them.
       onTurnNotes(answer?.turn_notes);
+      onCache(answer?.cache);
       const generation = Number.isSafeInteger(answer?.generation) ? answer!.generation! : null;
       if (!answer?.plan && answer?.held?.same === true && !("not" in prepared)) {
         // The request the session holds still stands, and the answer leaves out the plan:

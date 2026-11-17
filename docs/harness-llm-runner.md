@@ -57,8 +57,9 @@ The module also serves the `compaction-runner/v1` ops (`session.entries`,
 it end to end; anything else is refused when a send or plan asks for it.
 `session.export` is a Thalamus extension, not an llm-runner op (see
 [Moving a head to Broca](#moving-a-head-to-broca-sessionexport)). `thalamus-harness` adds
-`cache_policy` to its capabilities only while its configuration lists a provider whose
-auth plugin reads the policy, which none does by default (see
+`cache_policy` to an OpenCode 2 or Pi session's capabilities only while its configuration
+lists, for that host, a provider whose auth plugin reads the policy, which none does by
+default (see
 [Session cache policy](#session-cache-policy-cache_policy)). It adds `restart_survival`
 for a session whose host is kept across a module restart: an OpenCode 2 session or a
 hosted Pi head, while the module's `carry_containment` setting is on (the setting that
@@ -418,21 +419,21 @@ question even if capabilities or the plugin's hint changed.
 
 ## Session cache policy (`cache_policy`)
 
-On OpenCode 2 a caller may ask how a session's prompt cache lives and is kept warm
-(llm-runner §9.3.5): `cache: {ttl?, keep_warm?, hours?: {from, to, tz}}`. The runner
-never caches or warms anything itself. It carries the request to the auth plugins inside
-the OpenCode 2 server, which write each provider request, and keeps the clock their
-reports move.
+On OpenCode 2 and on hosted Pi heads a caller may ask how a session's prompt cache lives
+and is kept warm (llm-runner §9.3.5): `cache: {ttl?, keep_warm?, hours?: {from, to, tz}}`.
+The runner never caches or warms anything itself. It carries the request to the auth
+plugins inside the OpenCode 2 server or the Pi process, which write each provider request,
+and keeps the clock their reports move.
 
-- **Declaring.** `thalamus-harness` declares `cache_policy` only while
-  `opencode2.hosts.cache_policy` in its configuration lists at least one provider, by the
-  provider id OpenCode 2 uses (for example `"cache_policy": ["anthropic"]`). List a
-  provider only once the auth plugin release loaded for it reads the policy through the
-  routing accessor's `cache()`: declaring tells callers their request reaches a plugin
-  that acts on it. The list is empty by default, and no release reads `cache()` yet, so
-  nothing is declared. Undeclared, a plan's `cache` is refused naming `plan.cache` and a
-  send's top-level `cache` naming `cache`, as before the group existed. Pi heads don't
-  declare it.
+- **Declaring.** `thalamus-harness` declares `cache_policy` for a host only while its
+  configuration lists at least one provider for it, by the provider id the host uses:
+  `opencode2.hosts.cache_policy` for OpenCode 2 and `pi.hosted_heads.cache_policy` for Pi
+  (for example `"cache_policy": ["anthropic"]`). List a provider only once the auth plugin
+  release loaded for it reads the policy through the routing accessor's `cache()`:
+  declaring tells callers their request reaches a plugin that acts on it. Both lists are
+  empty by default, so nothing is declared. Undeclared, a plan's `cache` is refused naming
+  `plan.cache` and a send's top-level `cache` naming `cache`, as before the group existed.
+  Claude Code sessions don't declare it.
 - **Where it goes.** A plan carries it as `plan.cache`. A session without a plan may carry
   it as a top-level `cache` on its creating send only: any later send carrying `cache` is
   refused naming `cache`, even with the same value, and so is a send carrying both a plan
@@ -450,14 +451,17 @@ reports move.
   never a run in progress.
 - **What the plugin reads.** Each model request's answer from the module lists the
   request its run renders under, as `cache`, with `keep_warm` always stated (`off` when
-  the request left it out). A run whose plan carried no request, and a request to a
+  the request left it out). So does the answer at each run's start (a prompt's admission
+  on OpenCode 2, the run's surface on Pi), since a run's first request can go out without
+  asking the module. A run whose plan carried no request, and a request to a
   provider the configuration doesn't list, get `null`, and the auth plugin keeps its own
   settings. Core states a request on every plan it sends a runner declaring the group,
   so `null` remains for sessions created before it did, which keep the warming they had.
-  The runner itself warms nothing for a run without a request. The bridge plugin hands the
-  value to the auth plugin through the routing handle's synchronous `cache()`, which is
-  also `null` before the module has answered any request of the session since the server
-  started. The handle's `tool_wait()` answers `{since}`, the time the oldest plan tool
+  The runner itself warms nothing for a run without a request. The bridge plugin or the
+  Pi extension hands the value to the auth plugin through the routing handle's
+  synchronous `cache()`, which is also `null` before the module has answered any request
+  of the session since the host started, and always for a fork's session (`session.fork_prepare`), which never warms its head's cache. On OpenCode 2
+  the handle's `tool_wait()` answers `{since}`, the time the oldest plan tool
   call of the session still running in the module was handed to it, or `null`.
 - **Reports.** The auth plugin reports through the handle's `report`:
   `{kind: "cache_touch", at, ttl_ms, source}`, with the lifetime the provider applied in

@@ -14,10 +14,12 @@ const SESSION = "pi-session";
 
 // A connector that records every module call. Watches wait until a reply is
 // offered, the way the module holds an unchanged watch as a long poll.
-function connector({ opened = {}, toolReply, eventsDelayMs = 0 }: {
+function connector({ opened = {}, toolReply, eventsDelayMs = 0, surface }: {
   opened?: object;
   toolReply?: (payload: ToolExecuteBody) => unknown;
   eventsDelayMs?: number;
+  // What the module answers at each run's start; without it that call fails.
+  surface?: () => unknown;
 } = {}) {
   // What the extension sent on each route, and the order its turn-end calls and controls
   // arrived in. `wrote` counts the turn ends it told the module of.
@@ -40,6 +42,9 @@ function connector({ opened = {}, toolReply, eventsDelayMs = 0 }: {
       open: async () => ({ lineage: "line", first_ordinal: 0, seq: 0, run_control: "rpc", ...opened }),
       tool: async (payload: ToolExecuteBody, deadline: number) => { calls.tool.push({ payload, deadline }); return toolReply!(payload); },
       cancelTool: async () => ({}),
+      ...(surface ? { surface: async () => surface() } : {}),
+      // Routing has no account to give; an auth plugin then keeps its own choice.
+      routing: async () => ({ choice: null }),
       // A turn ended: the module reads Pi's journal itself, so the call names no entry.
       wrote: async (...sent: unknown[]) => {
         assert.deepEqual(sent, [], "a turn end hands the module no entry");
@@ -416,5 +421,19 @@ test("a turn-end call that fails is tried again", async (t) => {
   pi.start("hello");
   await pi.idle();
   await until(() => pi.module.calls.wrote >= 1, "the turn-end call got through");
+  assert.deepEqual(pi.errors, []);
+});
+
+test("each run's surface hands the auth plugin the run's cache policy, and one listing none clears it", async (t) => {
+  let cache: unknown = { ttl: "long", keep_warm: "auto" };
+  const pi = await managedPi(t, { module: connector({ surface: () => ({ cache }) }) });
+  type Handle = { cache(): unknown };
+  const routing = (globalThis as { [key: symbol]: (id: string) => Handle | null })[Symbol.for("cortexkit.routing")]!;
+  assert.equal(routing(SESSION)!.cache(), null, "nothing is listed before a run starts");
+  await pi.pi.emit("before_agent_start", {}, pi.ctx);
+  assert.deepEqual(routing(SESSION)!.cache(), { ttl: "long", keep_warm: "auto" });
+  cache = null;
+  await pi.pi.emit("before_agent_start", {}, pi.ctx);
+  assert.equal(routing(SESSION)!.cache(), null, "a run whose plan names no policy leaves the plugin's settings");
   assert.deepEqual(pi.errors, []);
 });

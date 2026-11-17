@@ -10,13 +10,13 @@ import type { BoundaryEvent } from "./marker.ts";
 import { createRecorder } from "./record.ts";
 import type { Recorder } from "./record.ts";
 import { createKeptRequests, registerForks } from "./forks.ts";
-import { installRouting, validTurnNotes } from "./routing.ts";
+import { copyCachePolicy, installRouting, validCachePolicy, validTurnNotes } from "./routing.ts";
 import { createStep, loadPiHelpers } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
 import { registerPlanTools } from "./tools.ts";
 import { createWindow, registerWindow } from "./window.ts";
 import type { AgentMessage, ExtensionAPI, ExtensionContext } from "../host.ts";
-import type { TurnNote } from "../wire.ts";
+import type { CachePolicy, TurnNote } from "../wire.ts";
 
 // Composes the head-mode adapters for a Pi the Pi heads module started: attach, the
 // window with its step renderer, the module's watch, compaction markers, and the plan's
@@ -87,6 +87,14 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // Each session's live turn notes, from the module's answer to its newest model
   // request, for the routing accessor.
   const turnNotes = new Map<string, TurnNote[]>();
+  // Each session's run cache policy, from the module's answer at the run's start and to
+  // each of its model requests that asked, for the routing accessor's `cache()`. An
+  // answer listing none clears it, and the auth plugin keeps its own settings.
+  const caches = new Map<string, CachePolicy>();
+  const keepCache = (id: string, policy: unknown) => {
+    if (validCachePolicy(policy)) caches.set(id, copyCachePolicy(policy));
+    else caches.delete(id);
+  };
   // What the module said ahead about which of each session's model requests must ask it
   // (head/asks.ts): the step reports with it, the plan tools' answers and each run's
   // surface feed it.
@@ -191,6 +199,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
           if (kept.length > 0) turnNotes.set(sessionID, kept);
           else turnNotes.delete(sessionID);
         },
+        onCache: (policy) => keepCache(sessionID, policy),
         asks, session: sessionID,
         ...(clean ? { clean } : {}), ...(records ? { recorder: records } : {}) }),
       // The turn's live lifecycle and text go out before the module reads the entries
@@ -263,7 +272,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // A managed session compacts only through its provider's view.
   pi.on("session_before_compact", (_event, ctx) => (managed.session(ctx.sessionManager.getSessionId()) ? refuseOwnCompaction() : undefined));
   // The plan's tools install for a session once it is fully attached (`attached` above).
-  const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError, asks });
+  const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError, asks, onRunCache: keepCache });
   setUp = { tools: tools.attached, window: windowHooks.attached };
   // Registered after the plan tools, whose request check runs first (head/forks.ts).
   const kept = createKeptRequests();
@@ -282,8 +291,10 @@ export function registerManagedHead(pi: ExtensionAPI, {
   });
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
   // Auth plugins in Pi ask routing for an account through the same accessor our
-  // OpenCode bridge plugin exposes, and read the session's turn notes there.
-  const activate = () => installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [], fork: forks.route });
+  // OpenCode bridge plugin exposes, and read the session's turn notes and cache policy
+  // there.
+  const activate = () => installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [],
+    cache: (id) => caches.get(id), fork: forks.route });
   if (!deferActivation) activate();
 
   pi.on("session_shutdown", (_event, ctx) => {
@@ -292,6 +303,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     helpers.delete(id);
     markers.delete(id);
     turnNotes.delete(id);
+    caches.delete(id);
     asks.forget(id);
     kept.forget(id);
   });

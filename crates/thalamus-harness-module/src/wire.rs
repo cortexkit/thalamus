@@ -630,6 +630,9 @@ async fn start_pi(
         )),
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
+    if let Some(hosted) = &config.hosted_heads {
+        runner.declare_cache_policy(crate::pi_head::HARNESS, &hosted.cache_policy);
+    }
     if let Some(loader) = config
         .hosted_heads
         .as_ref()

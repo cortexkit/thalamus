@@ -346,7 +346,7 @@ pub async fn start(
     host: Arc<Opencode2Host>,
 ) -> Result<Running, crate::Error> {
     let endpoint = endpoint::Endpoint::new(runner.clone(), host.clone());
-    runner.declare_cache_policy(&host.config.hosts.cache_policy);
+    runner.declare_cache_policy(HARNESS, &host.config.hosts.cache_policy);
     // The plugin reaches the endpoint through the server's holder.
     let _ = host.plugin.set(Arc::downgrade(&endpoint));
     let _ = host.this.set(Arc::downgrade(&host));

@@ -82,6 +82,10 @@ export type RidePlan = { items: PlanItem[]; drop?: Record<string, string[]> };
 // `runner::turn_notes::TurnNote`: a note the auth plugin places after a tool call's
 // result.
 export type TurnNote = { after_tool_use_id: string; text: string };
+// A run's prompt-cache policy (llm-runner `cache_policy`), as the module lists it for the
+// auth plugin: the lifetime to ask for (`none`, `short`, `long`) and the keep-warm mode
+// (`off`, `hours`, `always`, `auto`), with the `hours` window that mode names.
+export type CachePolicy = { ttl?: string; keep_warm?: string; hours?: { from: string; to: string; tz: string } };
 
 // The model and limits Pi reports for a session at attach (head/bootstrap.ts
 // `reportedModel`), in the shape `pi_head::open` records.
@@ -180,6 +184,8 @@ export type StepAnswer = {
   plan?: HostPlan;
   ride_plan?: RidePlan;
   turn_notes?: TurnNote[];
+  // The cache policy of the request's run, or null for the auth plugin's own settings.
+  cache?: CachePolicy | null;
   // The store the module answers from, and the run the request belongs to: what a report
   // about the request is keyed with if it has to be queued.
   store_epoch?: string;
@@ -229,6 +235,8 @@ export type SurfaceAnswer = {
   // Whether the run's first request has anything to ask the module for: a reason, or null
   // for none (the module's `Runner::run_start_asks`).
   run_start?: { asks?: string | null };
+  // The cache policy of the run, or null for the auth plugin's own settings.
+  cache?: CachePolicy | null;
 };
 export type ConfirmBody = { generation: number; verified: boolean; reason?: string };
 // The surface in effect after the confirmation. `abort` names why the run must stop

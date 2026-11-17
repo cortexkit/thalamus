@@ -150,10 +150,13 @@ impl Runner {
                 drop(guard.take());
                 let fetch = async {
                     let selected = source.plan(request).await?;
-                    let spec = plan::PlanSpec::decode(
+                    // A plan's `cache` is taken while Pi declares `cache_policy`, and
+                    // refused by name otherwise, as on a send.
+                    let spec = plan::PlanSpec::decode_with(
                         &selected.plan,
                         self.implements_compaction_for("pi"),
                         super::GROUPS_PI,
+                        self.declares_cache_policy(crate::pi_head::HARNESS),
                     )?;
                     // Only the scope owner's own sender entry may carry `yields`
                     // (`notice_yield`), refused before the plan is fetched or stored.
@@ -198,6 +201,7 @@ impl Runner {
                 let tools_digest = admitted.tools_digest.clone();
                 // Core records the attach's model and repeats it on every send.
                 frozen.insert("model".into(), request.recorded_model());
+                super::cache_policy::accept(&mut frozen, spec.cache.as_ref());
                 super::rich_ui::freeze(&mut frozen, admitted.rich_ui.as_ref());
                 super::rich_ui::freeze_answers(
                     &mut frozen,

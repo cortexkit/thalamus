@@ -26,6 +26,8 @@ struct Source {
     /// Whether the plan also names `occipital`, the person's own sender (see
     /// `with_person_sender`).
     person: AtomicBool,
+    /// Whether the plan carries [`PLAN_CACHE`] as its `plan.cache`.
+    cache: AtomicBool,
 }
 
 /// `plan` with `occipital` named as the person's own sender (llm-runner `call_yield`'s
@@ -60,6 +62,10 @@ pub(crate) fn note_template() -> cortexkit_role_llm_runner::delivery_order::Temp
 /// and rendering tags when asked to. With `senders` it also names `stopper`, a sender
 /// allowed to interrupt as an app's Stop is, and `notifier`, a sender allowed to start
 /// a run with the `note` template.
+/// The cache request a plan carries when its source is asked for one.
+static PLAN_CACHE: std::sync::LazyLock<Value> =
+    std::sync::LazyLock::new(|| json!({"ttl": "long", "keep_warm": "auto"}));
+
 pub(crate) fn head_plan(compaction: bool, render_tags: bool, senders: bool) -> Value {
     let mut plan: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
@@ -99,6 +105,9 @@ impl HeadPlanSource for Source {
         }
         if self.person.load(Ordering::SeqCst) {
             plan = with_person_sender(plan);
+        }
+        if self.cache.load(Ordering::SeqCst) {
+            plan["cache"] = PLAN_CACHE.clone();
         }
         Ok(HeadPlan {
             plan: plan.as_object().unwrap().clone(),
@@ -264,6 +273,43 @@ async fn a_tool_answer_says_what_the_next_model_request_must_ask_for() {
         "{surface}"
     );
 }
+/// A hosted Pi head takes a plan's `plan.cache` while the Pi configuration lists the
+/// provider whose auth plugin reads it. The run's start answer and each model request's
+/// answer then list that request, with `keep_warm` stated, for the extension to hand the
+/// auth plugin through the routing handle's `cache()`; a provider the configuration
+/// doesn't list is answered `null`, so its plugin keeps its own settings.
+#[tokio::test]
+async fn a_declared_pi_head_lists_its_plans_cache_request() {
+    let f = fixture();
+    f.endpoint
+        .runner
+        .declare_cache_policy(crate::pi_head::HARNESS, &["test".to_owned()]);
+    f.source.cache.store(true, Ordering::SeqCst);
+    let token = open(&f, "pi-one").await["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let listed = pi_route(
+        &f,
+        &token,
+        shim_v4::PI_SURFACE,
+        json!({"provider": "test", "model": "pi-model"}),
+    )
+    .await;
+    assert_eq!(listed["cache"], *PLAN_CACHE, "{listed}");
+    let unlisted = pi_route(
+        &f,
+        &token,
+        shim_v4::PI_SURFACE,
+        json!({"provider": "probe", "model": "probe"}),
+    )
+    .await;
+    assert_eq!(unlisted["cache"], Value::Null, "{unlisted}");
+    let step = pi_route(&f, &token, shim_v4::PI_STEP, json!({"at_ms": 1})).await;
+    assert!(step.get("refused").is_none(), "{step}");
+    assert_eq!(step["cache"], *PLAN_CACHE, "{step}");
+}
+
 /// [`fixture`], with the module reaching tool providers through what `serve` makes of the
 /// fake provider's handle, so a test can change what a provider answers.
 /// The endpoint handler must take up an inherited call even when the provider has
@@ -420,6 +466,7 @@ fn fixture_in(
         senders: AtomicBool::new(false),
         pre_user: AtomicBool::new(false),
         person: AtomicBool::new(false),
+        cache: AtomicBool::new(false),
     });
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(

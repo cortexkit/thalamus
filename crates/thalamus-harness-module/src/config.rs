@@ -40,6 +40,12 @@ pub struct HostedHeadsConfig {
     /// plugins.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The providers whose auth plugin in a hosted Pi reads the session's cache policy
+    /// through the routing handle's `cache()` (llm-runner `cache_policy`), as
+    /// `opencode2.hosts.cache_policy` names them for OpenCode 2. The module declares the
+    /// group for Pi sessions only while this names at least one. Empty by default.
+    #[serde(default)]
+    pub cache_policy: Vec<String>,
 }
 
 /// Variables a hosted head's launch sets itself, which `hosted_heads.env` may not replace.

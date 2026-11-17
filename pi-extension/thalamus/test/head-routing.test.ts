@@ -10,9 +10,9 @@ const key = Symbol.for("cortexkit.routing");
 // The accessor installRouting puts on the process, called as an auth plugin calls it.
 const routing = (sessionId: string) => (globalThis as { [key]?: RoutingAccessor })[key]!(sessionId);
 
-// One attached head whose connection answers each routing request with `answer`, and
-// whose live turn notes are `notes`.
-function rig(answer: (payload: RoutingBody) => unknown, notes: TurnNote[] = []) {
+// One attached head whose connection answers each routing request with `answer`, whose
+// live turn notes are `notes`, and whose run's cache policy is what `cache()` answers.
+function rig(answer: (payload: RoutingBody) => unknown, notes: TurnNote[] = [], cache: () => unknown = () => undefined) {
   const requests: { payload: RoutingBody & { [field: string]: unknown }; deadline: number }[] = [];
   let current: Pick<HeadSession, "connection"> | undefined = {
     connection: fake<HeadSession["connection"]>({
@@ -26,6 +26,7 @@ function rig(answer: (payload: RoutingBody) => unknown, notes: TurnNote[] = []) 
   installRouting({
     session: (id) => (id === "attached" && current ? { ...current } : undefined),
     turnNotes: (id) => (id === "attached" ? notes : []),
+    cache: (id) => (id === "attached" ? cache() : undefined),
   });
   return { requests, detach: () => { current = undefined; } };
 }
@@ -144,4 +145,24 @@ test("turn_note_reports_go_to_the_module_like_any_other_report", async () => {
     { op: "report", sequence: 1, report: { kind: "turn_notes_supported", model: "claude-opus-5-5", supported: true } },
     { op: "report", sequence: 2, report: { kind: "turn_note_skipped", after_tool_use_id: "toolu_1", reason: "before_user_message" } },
   ]);
+});
+
+test("cache_answers_the_runs_policy_as_a_fresh_copy_and_null_otherwise", () => {
+  let policy: unknown = { ttl: "long", keep_warm: "hours", hours: { from: "22:00", to: "06:00", tz: "Etc/UTC" }, extra: 1 };
+  const r = rig(() => ({}), [], () => policy);
+  const handle = routing("attached")!;
+  const read = handle.cache()!;
+  assert.deepEqual(read, { ttl: "long", keep_warm: "hours", hours: { from: "22:00", to: "06:00", tz: "Etc/UTC" } },
+    "only the policy's own members");
+  read.hours!.tz = "changed by a caller";
+  assert.equal(handle.cache()!.hours!.tz, "Etc/UTC", "a caller's edit never reaches the next read");
+  policy = { keep_warm: "off" };
+  assert.deepEqual(handle.cache(), { keep_warm: "off" }, "the newest policy, read at each call");
+  for (const bad of [undefined, null, "long", [], { ttl: 5 }, { keep_warm: "hours", hours: { from: "22:00" } }]) {
+    policy = bad;
+    assert.equal(handle.cache(), null, `${JSON.stringify(bad)} is no policy`);
+  }
+  policy = { keep_warm: "auto" };
+  r.detach();
+  assert.equal(handle.cache(), null, "a detached head answers none");
 });

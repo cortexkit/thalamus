@@ -413,6 +413,7 @@ impl Rig {
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), value))
                 .collect(),
+                cache_policy: Vec::new(),
             },
             home: self.home.clone(),
             commit: Some(self.commit.clone()),
