@@ -1834,7 +1834,9 @@ impl Opencode2Host {
 
     /// The vault accessor plugin the server and its logins load before the auth plugins,
     /// while the vault relay is switched on: [`VAULT_ACCESSOR_PLUGIN`] in the plugin
-    /// directory. Off, there is none, and both load the plugins they always have.
+    /// version folder, even when a loader loads that version, since the accessor imports
+    /// the version's own vault client and the loader folder holds only the loader. Off,
+    /// there is none, and both load the plugins they always have.
     fn vault_accessor(&self) -> Option<PathBuf> {
         #[cfg(test)]
         if self
@@ -1845,7 +1847,7 @@ impl Opencode2Host {
         }
         self.vault_relay
             .get()
-            .map(|_| self.config.loaded_plugin().join(VAULT_ACCESSOR_PLUGIN))
+            .map(|_| self.config.plugin.join(VAULT_ACCESSOR_PLUGIN))
     }
 
     /// Start every later server without the vault accessor plugin, even while the relay is
@@ -4120,11 +4122,12 @@ mod tests {
     }
 
     /// While the vault relay is switched on, the server and its logins load the vault
-    /// accessor plugin from the plugin directory before the auth plugins, whether the relay
-    /// started or not. Off, the launch names none and loads only the configured plugins.
+    /// accessor plugin from the plugin version folder before the auth plugins, whether the
+    /// relay started or not, and also when a loader loads that version: the loader folder
+    /// holds no accessor. Off, the launch names none and loads only the configured plugins.
     #[test]
     fn the_vault_accessor_plugin_loads_only_while_the_relay_is_on() {
-        let host = |label: &str| {
+        let host = |label: &str, loader: bool| {
             let root = crate::tests::scratch::scratch(label);
             let (_store, ledger) = crate::tests::open(&root.join("store.db"));
             Opencode2Host::new(
@@ -4132,7 +4135,7 @@ mod tests {
                 Config {
                     executable: root.join("opencode"),
                     plugin: root.join("plugin"),
-                    loader: None,
+                    loader: loader.then(|| root.join("loader")),
                     providers: json!({}),
                     hosts: Hosts {
                         plugins: vec![root.join("auth")],
@@ -4142,24 +4145,34 @@ mod tests {
                 &root,
             )
         };
-        let off = host("opencode2-accessor-off");
+        let off = host("opencode2-accessor-off", false);
         let launch = off.host_config();
         assert_eq!(launch.vault_accessor, None);
         assert_eq!(launch.plugins, off.config.hosts.plugins);
-        for vault in [
-            crate::vault_relay::HostVault::Relay(crate::vault_relay::Launch {
-                address: "/relay.sock".into(),
-                token: "t".repeat(64),
-            }),
-            crate::vault_relay::HostVault::Unavailable,
+        for (vault, loader) in [
+            (
+                crate::vault_relay::HostVault::Relay(crate::vault_relay::Launch {
+                    address: "/relay.sock".into(),
+                    token: "t".repeat(64),
+                }),
+                false,
+            ),
+            (crate::vault_relay::HostVault::Unavailable, false),
+            (
+                crate::vault_relay::HostVault::Relay(crate::vault_relay::Launch {
+                    address: "/relay.sock".into(),
+                    token: "t".repeat(64),
+                }),
+                true,
+            ),
         ] {
-            let on = host("opencode2-accessor-on");
+            let on = host("opencode2-accessor-on", loader);
             on.set_vault_relay(vault.clone());
             let launch = on.host_config();
             assert_eq!(
                 launch.vault_accessor,
                 Some(on.config.plugin.join("vault-accessor")),
-                "{vault:?}"
+                "{vault:?} loader={loader}"
             );
             assert_eq!(launch.plugins, on.config.hosts.plugins);
         }

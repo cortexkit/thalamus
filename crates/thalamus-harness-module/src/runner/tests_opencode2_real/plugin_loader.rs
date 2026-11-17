@@ -26,6 +26,15 @@ export default {id:'thalamus', async setup(ctx) {
 "#;
 
 async fn rig(label: &str) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
+    rig_with_vault(label, None).await
+}
+
+/// `vault`: as [`Rig::start_full_loader`]'s, whether the server reaches the vault through
+/// the module's relay and loads the vault accessor plugin.
+async fn rig_with_vault(
+    label: &str,
+    vault: Option<bool>,
+) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
     let folder = crate::tests::scratch::scratch(&format!("{label}-loader"));
     let loader = folder.join("loader");
     std::fs::create_dir_all(&loader).unwrap();
@@ -44,8 +53,31 @@ async fn rig(label: &str) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
         .into(),
         ..Default::default()
     };
-    let rig = Rig::start_full_loader(label, None, hosts, false, None, Some(loader.clone())).await;
+    let rig = Rig::start_full_loader(label, None, hosts, false, vault, Some(loader.clone())).await;
     (rig, loader, report)
+}
+
+/// The module's servers run with the vault relay on. The vault accessor plugin is part of
+/// the plugin version, not of the loader, so a server behind a loader still loads it from
+/// the version's folder: the loader folder holds none, and naming it there kept the server
+/// from starting at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plugin_loader_starts_with_the_vault_relay_on() {
+    // A short label: the vault relay's socket path lives under it.
+    let (mut rig, loader, _report) = rig_with_vault("plv", Some(true)).await;
+    assert!(!loader
+        .join(crate::opencode2::VAULT_ACCESSOR_PLUGIN)
+        .exists());
+    let binding = rig.binding("ses_loader_vault");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Say hello", "send_id":"one", "model":model()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    rig.running.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
