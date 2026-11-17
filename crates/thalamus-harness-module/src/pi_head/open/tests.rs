@@ -123,6 +123,15 @@ pub(crate) struct Fixture {
     /// A stand-in for the RPC pipe of the Pi [`payload`]'s attach comes from.
     pi: crate::pi_hosted::rpc::tests::FakePi,
 }
+
+pub(crate) fn allow_head_forks(f: &Fixture, reference: &str, caller: &str) {
+    crate::runner::store::Store::open(f.store.clone())
+        .unwrap()
+        .with_high_water(crate::high_water::test_handle(&f.store))
+        .write(reference, |tx| tx.put_fork_callers(&[caller.to_owned()]))
+        .unwrap();
+}
+
 /// The launch token [`payload`] names, and the session file it was given for.
 const TEST_LAUNCH: &str = "test-launch-token";
 const TEST_SESSION_FILE: &str = "/must-not-be-opened/pi.jsonl";

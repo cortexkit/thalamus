@@ -19,20 +19,9 @@ impl RealLoader {
         };
         let hosted = this.start(&this.versions.a, "a").await;
         let runner = open_tests::runner(&this.rig.f);
+        this.rig.adopt(&runner, false).await;
         if forks {
-            let mut plan = open_tests::head_plan(false, false, false);
-            plan["fork_callers"] = json!(["prefrontal-core"]);
-            let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
-            open_tests::call_as(
-                &runner,
-                &this.rig.core(),
-                "session.adopt",
-                json!({"send_id":format!("adopt:{identity}"), "plan":plan}),
-            )
-            .await
-            .unwrap();
-        } else {
-            this.rig.adopt(&runner, false).await;
+            open_tests::allow_head_forks(&this.rig.f, &this.rig.reference(), "prefrontal-core");
         }
         (this, hosted)
     }
@@ -120,11 +109,12 @@ async fn real_hosted_pi_real_loader_switch_at_run_start_preserves_requests() {
     control.turn("one").await;
     control.turn("two").await;
     let unchanged = request_bodies(control.rig.mock.1);
-    assert_eq!(changed.len(), 2, "{changed:?}");
-    assert_eq!(unchanged.len(), 2, "{unchanged:?}");
+    // The rig makes FIRST_CONTACT while creating its session, before hosting it.
+    assert_eq!(changed.len(), 3, "{changed:?}");
+    assert_eq!(unchanged.len(), 3, "{unchanged:?}");
     assert_eq!(
-        changed[1].as_bytes(),
-        unchanged[1].as_bytes(),
+        changed[2].as_bytes(),
+        unchanged[2].as_bytes(),
         "second run changed"
     );
     hosted.shutdown().await;
