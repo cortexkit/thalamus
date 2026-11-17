@@ -1,0 +1,12 @@
+{
+  "providers": {
+    "aft": {
+      "events": 2,
+      "reads": 0
+    }
+  },
+  "reader": {
+    "failures": 0,
+    "reason": null
+  }
+}
