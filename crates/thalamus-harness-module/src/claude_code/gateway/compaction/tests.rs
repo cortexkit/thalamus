@@ -156,7 +156,16 @@ fn request(suffix: &str, messages: &[&str]) -> String {
 /// The request as the gateway sends it: its messages from the compaction view, then its
 /// plan text, as `serve` renders a request of a session that compacts.
 async fn sent(host: &Host, body: &str) -> Result<Option<String>, Refused> {
-    let Some(compacted) = messages(host, &hosted(), body.as_bytes(), &rendering()).await? else {
+    sent_as(host, &hosted(), body).await
+}
+
+/// [`sent`], for the session `session`.
+async fn sent_as(
+    host: &Host,
+    session: &HostedSession,
+    body: &str,
+) -> Result<Option<String>, Refused> {
+    let Some(compacted) = messages(host, session, body.as_bytes(), &rendering()).await? else {
         return Ok(None);
     };
     let top = Rendering {
@@ -861,6 +870,12 @@ fn plain_host(count: usize) -> Host {
 async fn counting_on_numbers_the_newest_messages_as_the_plan_does() {
     use session::*;
     let recording = crate::opencode2::retry_observation::start().await;
+    // A session of its own: other tests here run the gateway on the shared session while
+    // this one records, and their counted steps would be recorded too.
+    let session = HostedSession {
+        session_ref: "ses_ref_counting_on".to_owned(),
+        ..hosted()
+    };
     for (count, late) in [(4, vec![A1, R1]), (6, vec![P2])] {
         let host = plain_host(count);
         for raw in &late {
@@ -876,13 +891,12 @@ async fn counting_on_numbers_the_newest_messages_as_the_plan_does() {
         messages.push(marked_last(session::ALL[count - 1]));
         let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
         let body = request("317", &messages);
-        let rendered = sent(&host, &body).await.unwrap().unwrap();
-        // The plan numbered every message, the newest ones too.
+        let rendered = sent_as(&host, &session, &body).await.unwrap().unwrap();
         assert!(rendered.contains("\u{00a7}"), "{rendered}");
         assert!(host.refused.lock().unwrap().is_empty());
     }
     let counted: Vec<Value> = recording
-        .rows("ses_ref_1")
+        .rows("ses_ref_counting_on")
         .into_iter()
         .filter(|row| row["kind"] == "step_counted")
         .collect();
@@ -892,6 +906,47 @@ async fn counting_on_numbers_the_newest_messages_as_the_plan_does() {
     for row in &counted {
         assert_eq!(row["outcome"], "same", "{counted:?}");
     }
+}
+
+/// When the session file held none of the request's messages at the first ask, as on the
+/// first request after the file was read afresh, nothing is counted: counting the whole
+/// window would leave out the view's edits to it, and such a request is rendered in full.
+#[tokio::test]
+async fn a_request_with_no_message_known_at_the_first_ask_is_not_counted() {
+    let recording = crate::opencode2::retry_observation::start().await;
+    let host = plain_host(4);
+    for raw in &session::ALL[..4] {
+        host.late
+            .lock()
+            .unwrap()
+            .insert(hash(raw.as_bytes()), Duration::from_millis(100));
+    }
+    let mut messages: Vec<String> = session::ALL[..3]
+        .iter()
+        .map(|raw| (*raw).to_owned())
+        .collect();
+    messages.push(marked_last(session::ALL[3]));
+    let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
+    // A session of its own: other tests here record their counted steps under the
+    // shared session while this one records.
+    let session = HostedSession {
+        session_ref: "ses_ref_unknown_at_first".to_owned(),
+        ..hosted()
+    };
+    let body = request("317", &messages);
+    let compacted = super::messages(&host, &session, body.as_bytes(), &rendering()).await;
+    assert!(matches!(compacted, Ok(Some(_))), "the step was refused");
+    let counted: Vec<Value> = recording
+        .rows("ses_ref_unknown_at_first")
+        .into_iter()
+        .filter(|row| row["kind"] == "step_counted")
+        .collect();
+    assert_eq!(counted.len(), 1, "{counted:?}");
+    assert_eq!(counted[0]["newest"], 4, "{counted:?}");
+    assert_eq!(
+        counted[0]["outcome"], "not counted: no message known at the first ask",
+        "{counted:?}"
+    );
 }
 
 /// The runner's refusal reaches Claude Code with the runner's code, which the runner has

@@ -585,16 +585,24 @@ fn compare_counted(
             if ready.known[from..].iter().any(|known| known.mid == *mid)
                 && parts.iter().any(|part| !part.rides.is_empty()))
     });
-    let outcome = match counted_messages(ready, from, rendering, marker) {
-        Err(why) => format!("failed: {why}"),
-        Ok(counted) if counted == sent => "same".to_owned(),
-        Ok(counted) => {
-            let at = counted
-                .iter()
-                .zip(sent)
-                .position(|(counted, sent)| counted != sent)
-                .unwrap_or_else(|| counted.len().min(sent.len()));
-            format!("differs at message {} of {}", at + 1, sent.len())
+    // With no message known at the first ask (the first request after the session file
+    // was read afresh, as after a module restart), counting would number the whole
+    // window and leave out the view's edits to it; a request sent without waiting would
+    // be rendered in full there instead, so there is nothing to compare.
+    let outcome = if from == 0 {
+        "not counted: no message known at the first ask".to_owned()
+    } else {
+        match counted_messages(ready, from, rendering, marker) {
+            Err(why) => format!("failed: {why}"),
+            Ok(counted) if counted == sent => "same".to_owned(),
+            Ok(counted) => {
+                let at = counted
+                    .iter()
+                    .zip(sent)
+                    .position(|(counted, sent)| counted != sent)
+                    .unwrap_or_else(|| counted.len().min(sent.len()));
+                format!("differs at message {} of {}", at + 1, sent.len())
+            }
         }
     };
     tracing::info!(target: "claude_code", session, newest, rides,
