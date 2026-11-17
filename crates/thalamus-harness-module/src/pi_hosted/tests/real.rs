@@ -203,11 +203,26 @@ struct Rig {
     session: String,
     stderr: PathBuf,
     probe: PathBuf,
+    loader: Option<TestLoader>,
     /// The generation the next supervisor attaches to each head's holder at: each start of
     /// the rig's module takes a higher one, as each module start raises its lease's epoch.
     generation: std::sync::atomic::AtomicU64,
     /// The vault relay each head the rig's module starts is launched with, if any.
     relay: std::sync::Mutex<Option<crate::vault_relay::HostVault>>,
+}
+
+struct TestLoader {
+    folder: PathBuf,
+    version: PathBuf,
+    health: std::sync::Arc<crate::health::Health>,
+}
+
+impl TestLoader {
+    fn configure(&self, settings: &mut Settings, endpoint: &crate::pi_head::open::Endpoint) {
+        endpoint.configure_loader(&self.folder, &self.version, &self.health);
+        settings.hosted.loader = Some(self.folder.clone());
+        settings.health = Some(self.health.clone());
+    }
 }
 
 /// The models the stand-in model service serves, as Pi's `models.json` lists them:
@@ -329,6 +344,11 @@ export default function anthropicAuthStandIn() {
     );
     let stderr = data.join("pi-heads/demo/pi.stderr");
     let probe = root.join("auth-probe");
+    let loader = std::env::var_os("THALAMUS_PI_LOADER").map(|_| TestLoader {
+        folder: crate::tests::loader_versions::stage_loader("pi-extension", &root),
+        version: repo.join("pi-extension/thalamus"),
+        health: std::sync::Arc::new(crate::health::Health::default()),
+    });
     Rig {
         f,
         _dir: dir,
@@ -344,6 +364,7 @@ export default function anthropicAuthStandIn() {
         session,
         stderr,
         probe,
+        loader,
         generation: std::sync::atomic::AtomicU64::new(1),
         relay: std::sync::Mutex::new(None),
     }
@@ -362,7 +383,18 @@ impl Rig {
         host: std::sync::Arc<crate::pi_head::PiHeadHost>,
         endpoint: &std::sync::Arc<crate::pi_head::open::Endpoint>,
     ) -> Settings {
-        Settings {
+        self.settings_for_loader(host, endpoint, self.loader.as_ref())
+    }
+
+    // Loader replacement tests choose their own version before configuring the endpoint:
+    // an endpoint keeps the first loader configuration it receives.
+    fn settings_for_loader(
+        &self,
+        host: std::sync::Arc<crate::pi_head::PiHeadHost>,
+        endpoint: &std::sync::Arc<crate::pi_head::open::Endpoint>,
+        loader: Option<&TestLoader>,
+    ) -> Settings {
+        let mut settings = Settings {
             data: self.data.clone(),
             hosted: HostedHeadsConfig {
                 loader: None,
@@ -403,7 +435,11 @@ impl Rig {
             session_files: Default::default(),
             test_hook: None,
             stdin_unknown: None,
+        };
+        if let Some(loader) = loader {
+            loader.configure(&mut settings, endpoint);
         }
+        settings
     }
 
     /// The module goes, keeping its heads, and starts again as a new process would: the
@@ -544,6 +580,14 @@ async fn ended(
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_runs_restarts_and_stops() {
     let rig = rig().await;
+    let settings = rig.settings(open_tests::host(&rig.f));
+    let loader_enabled = std::env::var_os("THALAMUS_PI_LOADER").is_some();
+    assert_eq!(
+        settings.hosted.loader.is_some(),
+        loader_enabled,
+        "THALAMUS_PI_LOADER selects the hosted loader"
+    );
+    assert_eq!(settings.health.is_some(), loader_enabled);
     let hosted = rig.start().await;
     let first = running_pid(&rig.data).expect("the head's Pi has a process record");
     let seen: Value = serde_json::from_slice(
@@ -569,6 +613,22 @@ async fn real_hosted_pi_head_runs_restarts_and_stops() {
         .iter()
         .any(|capture| capture["body"].to_string().contains("HOSTED_FIRST")));
     stored(&rig.session_file, "HOSTED_FIRST", &rig.stderr).await;
+    if let Some(loader) = &rig.loader {
+        let health = loader.health.report().2;
+        let reports = health["components"]["plugin_loaders"]["reports"]
+            .as_array()
+            .expect("the hosted loader reported its version");
+        let report = reports
+            .iter()
+            .find(|report| report["loader"] == "pi-loader/1")
+            .unwrap_or_else(|| panic!("no real Pi loader report: {health}"));
+        assert_eq!(
+            report["version"],
+            crate::tests::loader_versions::Versions::digest(&loader.version),
+            "{health}"
+        );
+        eprintln!("THALAMUS_PI_LOADER loader report: {report}");
+    }
 
     // Killed, the head's Pi is started again and attaches again: the next send reaches
     // the new Pi and completes there.

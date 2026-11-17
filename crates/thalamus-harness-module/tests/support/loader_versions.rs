@@ -26,6 +26,23 @@ fn copy_folder(source: &Path, destination: &Path) {
     }
 }
 
+pub(crate) fn stage_loader(host: &str, root: &Path) -> PathBuf {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(host)
+        .join("thalamus/loader");
+    let loader = root.join("loader");
+    copy_folder(&source, &loader);
+    if host == "opencode2-plugin" {
+        std::fs::write(
+            loader.join("package.json"),
+            r#"{"name":"thalamus-real-loader-test","type":"module","main":"./index.ts"}"#,
+        )
+        .unwrap();
+    }
+    loader
+}
+
 impl Versions {
     pub(crate) fn new(host: &str) -> Self {
         let root = super::scratch::scratch(&format!("real-{host}-versions"));
@@ -33,15 +50,7 @@ impl Versions {
             .join("../..")
             .join(host)
             .join("thalamus");
-        let loader = root.join("loader");
-        copy_folder(&source.join("loader"), &loader);
-        if host == "opencode2-plugin" {
-            std::fs::write(
-                loader.join("package.json"),
-                r#"{"name":"thalamus-real-loader-test","type":"module","main":"./index.ts"}"#,
-            )
-            .unwrap();
-        }
+        let loader = stage_loader(host, &root);
         let a = root.join("a");
         let b = root.join("b");
         let again = root.join("a-prime");

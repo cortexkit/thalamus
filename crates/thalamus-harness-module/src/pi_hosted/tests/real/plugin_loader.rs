@@ -29,14 +29,17 @@ impl RealLoader {
     async fn start(&self, version: &Path, tag: &str) -> Hosted {
         std::os::unix::fs::symlink(version, self.rig.data.join(format!("pi-extension-{tag}")))
             .unwrap();
-        self.rig
-            .f
-            .endpoint
-            .configure_loader(&self.versions.loader, version, &self.health);
-        let mut settings = self.rig.settings(open_tests::host(&self.rig.f));
-        settings.hosted.loader = Some(self.versions.loader.clone());
+        let loader = TestLoader {
+            folder: self.versions.loader.clone(),
+            version: version.to_owned(),
+            health: self.health.clone(),
+        };
+        let mut settings = self.rig.settings_for_loader(
+            open_tests::host(&self.rig.f),
+            &self.rig.f.endpoint,
+            Some(&loader),
+        );
         settings.commit = Some(tag.into());
-        settings.health = Some(self.health.clone());
         let hosted = start_with(settings);
         until(
             "the real loader's head to attach",
