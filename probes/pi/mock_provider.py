@@ -13,6 +13,8 @@ sent, and answers from markers in the newest user text:
   finish. A release that comes before the reply reaches its hold is kept for it.
 - `TOOL_TURN`: while the newest message is that user text, the answer is a `bash` tool call
   (`printf PROBE_TOOL`); once a tool result follows it the answer is plain text `PROBE_DONE`.
+- `STREAM_TOOL_INPUT`: a `bash` tool call in three chunks, held after the second until
+  `POST /release`, then `PROBE_DONE` after the tool result.
 - `EDIT_TURN`: while the newest message is that user text, the answer is an `edit` tool
   call on `notes.txt`; once a tool result follows it the answer is plain text `PROBE_DONE`.
 - `GATE_DENY`: as `TOOL_TURN`, but the command prints `PROBE_GATE`, which the probe
@@ -60,7 +62,7 @@ class Mock(BaseHTTPRequestHandler):
     release = threading.Event()
     arrived = threading.Event()
     hold_next = False
-    # Set by `POST /release`: the `HOLD_TURN` reply holding its second piece goes on.
+    # Set by `POST /release`: a reply holding its remaining pieces goes on.
     turn_released = threading.Event()
 
     def log_message(self, format, *args):
@@ -104,6 +106,8 @@ class Mock(BaseHTTPRequestHandler):
             return self._error(400, "PROBE_FAILURE")
         if "LIMIT_429" in newest_user and not has_tool_result:
             return self._error(429, "PROBE_USAGE_LIMIT")
+        if "STREAM_TOOL_INPUT" in newest_user and messages[-1].get("role") == "user":
+            return self._stream_tool_input()
         delta: dict[str, object] = {"role": "assistant", "content": "PROBE_DONE"}
         finish = "stop"
         usage = {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}
@@ -189,6 +193,37 @@ class Mock(BaseHTTPRequestHandler):
             self.wfile.write(payload.encode())
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _stream_tool_input(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def chunk(delta, finish=None):
+            return {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
+                    "model": "probe", "choices": [{"index": 0, "delta": delta,
+                                                    "finish_reason": finish}]}
+
+        try:
+            for index, text in enumerate(('{"command":"printf ', 'SAMPLE_', 'TOOL"}')):
+                if index == 2:
+                    # Let the test take a snapshot of two accumulated chunks before finishing.
+                    if not Mock.turn_released.wait(timeout=30):
+                        return
+                    Mock.turn_released.clear()
+                call = {"index": 0, "function": {"arguments": text}}
+                if index == 0:
+                    call.update({"id": "call_stream_input", "type": "function"})
+                    call["function"]["name"] = "bash"
+                delta = {"tool_calls": [call]}
+                if index == 0:
+                    delta["role"] = "assistant"
+                self.wfile.write(("data: " + json.dumps(chunk(delta)) + "\n\n").encode())
+                self.wfile.flush()
+            self.wfile.write(("data: " + json.dumps(chunk({}, "tool_calls")) +
+                              "\n\ndata: [DONE]\n\n").encode())
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _anthropic(self, body):
         """Answer an Anthropic Messages request as a stream: `PROBE_DONE`, or, when the

@@ -239,6 +239,8 @@ LOCAL_HOST_BINARY = {
     # default level; a variant the model can't run is refused before the model is called.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_clears_a_steer_an_abort_left_in_pis_queue",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_streams_live_after_a_template_send",
+    # Real Pi and its loopback model: record tool input while it streams and on mid-call attach.
+    "thalamus-harness-module pi_hosted::tests::real::tool_input_delta::real_pi_records_tool_input_delta",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
     # Held turn-end steers start their own run, including after a restart between the
@@ -768,6 +770,8 @@ LOCAL_HOST_BINARY = {
     # subscribers (and a mid-call attach) while it runs, and the order Claude Code runs a
     # call and writes its answer in, which publishing the running call's start rests on.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens",
+    # Real Claude Code and its gateway: record tool input while it streams and on mid-call attach.
+    "thalamus-harness-module runner::tests_claude_code_real::tool_input_delta::real_claude_code_records_tool_input_delta",
     # The same real host publishes a hint per model step, including a provider refusal.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_failed_step_publishes_a_failed_hint",

@@ -13,6 +13,7 @@ use thalamus_harness::process_identity::read_identity;
 mod host_unavailable;
 mod plan_view;
 mod send_answers_early;
+mod tool_input_delta;
 mod turn_end;
 
 /// The stand-in model service, stopped on drop.

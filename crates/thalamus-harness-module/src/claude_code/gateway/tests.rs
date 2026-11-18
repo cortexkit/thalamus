@@ -519,6 +519,24 @@ pub(crate) struct Provider {
     pub(crate) received: Arc<Mutex<Vec<Received>>>,
     pub(crate) replies: Arc<Mutex<VecDeque<Reply>>>,
     pub(crate) pace: Arc<Mutex<Option<std::time::Duration>>>,
+    hold: Arc<Mutex<Option<StreamHold>>>,
+}
+
+struct StreamHold {
+    after_events: usize,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl Provider {
+    /// Hold the next response after `after_events` SSE events, until `notify_one`.
+    pub(crate) fn hold_next_stream(&self, after_events: usize) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.hold.lock().unwrap() = Some(StreamHold {
+            after_events,
+            release: release.clone(),
+        });
+        release
+    }
 }
 
 /// `body` cut after each server-sent event (each blank line), for a paced answer.
@@ -541,13 +559,21 @@ pub(crate) async fn provider() -> Provider {
     let received: Arc<Mutex<Vec<Received>>> = Arc::default();
     let replies: Arc<Mutex<VecDeque<Reply>>> = Arc::default();
     let pace: Arc<Mutex<Option<std::time::Duration>>> = Arc::default();
-    let (record, queue, paced) = (received.clone(), replies.clone(), pace.clone());
+    let hold: Arc<Mutex<Option<StreamHold>>> = Arc::default();
+    let (record, queue, paced, held) = (
+        received.clone(),
+        replies.clone(),
+        pace.clone(),
+        hold.clone(),
+    );
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (record, queue, paced) = (record.clone(), queue.clone(), paced.clone());
+            let (record, queue, paced, held) =
+                (record.clone(), queue.clone(), paced.clone(), held.clone());
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request: Request<Incoming>| {
-                    let (record, queue, paced) = (record.clone(), queue.clone(), paced.clone());
+                    let (record, queue, paced, held) =
+                        (record.clone(), queue.clone(), paced.clone(), held.clone());
                     async move {
                         let (parts, body) = request.into_parts();
                         let body = body.collect().await.unwrap().to_bytes().to_vec();
@@ -562,14 +588,27 @@ pub(crate) async fn provider() -> Provider {
                             .pop_front()
                             .unwrap_or_else(default_reply);
                         let pause = *paced.lock().unwrap();
-                        let body = match pause {
-                            None => Full::new(Bytes::from(reply.body)).boxed_unsync(),
-                            Some(pause) => {
+                        let hold = held.lock().unwrap().take();
+                        let body = match (pause, hold) {
+                            (None, None) => Full::new(Bytes::from(reply.body)).boxed_unsync(),
+                            (pause, hold) => {
                                 use futures_util::StreamExt;
                                 let frames = futures_util::stream::iter(events_of(reply.body))
-                                    .then(move |event| async move {
-                                        tokio::time::sleep(pause).await;
-                                        Ok::<_, Infallible>(hyper::body::Frame::data(event))
+                                    .enumerate()
+                                    .then(move |(index, event)| {
+                                        let release = hold
+                                            .as_ref()
+                                            .filter(|hold| index == hold.after_events)
+                                            .map(|hold| hold.release.clone());
+                                        async move {
+                                            if let Some(release) = release {
+                                                release.notified().await;
+                                            }
+                                            if let Some(pause) = pause {
+                                                tokio::time::sleep(pause).await;
+                                            }
+                                            Ok::<_, Infallible>(hyper::body::Frame::data(event))
+                                        }
                                     });
                                 http_body_util::StreamBody::new(frames).boxed_unsync()
                             }
@@ -595,6 +634,7 @@ pub(crate) async fn provider() -> Provider {
         received,
         replies,
         pace,
+        hold,
     }
 }
 

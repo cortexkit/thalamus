@@ -45,6 +45,7 @@ mod retention;
 mod selection;
 mod send_answers_early;
 mod stop_all;
+mod tool_input_delta;
 mod tools;
 mod turn_end_steers;
 mod whole_reply;
