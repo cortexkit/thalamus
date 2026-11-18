@@ -60,6 +60,12 @@ pub const PI_WROTE: &str = "/pi/wrote";
 pub const PI_FORK_TAKE: &str = "/pi/fork/take";
 /// The extension hands back the model answer of a fork's attempt, or why it made none.
 pub const PI_FORK_ANSWER: &str = "/pi/fork/answer";
+/// Permission for the next send in a fork run.
+pub const PI_FORK_STEP: &str = "/pi/fork/step";
+/// The usage of one model reply, before the extension starts its calls.
+pub const PI_FORK_REPORT: &str = "/pi/fork/report";
+/// One model tool call on the fork's own run, not the head's transcript.
+pub const PI_FORK_TOOL: &str = "/pi/fork/tool";
 pub fn pi_route(path: &str) -> bool {
     matches!(
         path,
@@ -88,6 +94,9 @@ pub fn pi_route(path: &str) -> bool {
             | PI_WROTE
             | PI_FORK_TAKE
             | PI_FORK_ANSWER
+            | PI_FORK_STEP
+            | PI_FORK_REPORT
+            | PI_FORK_TOOL
     )
 }
 pub const BATCH: &str = "/bridge/v4/shim/batch";

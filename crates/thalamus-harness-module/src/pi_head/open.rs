@@ -544,6 +544,9 @@ impl Endpoint {
             }
             shim_v4::PI_FORK_TAKE => return Ok(self.runner.pi_fork_take(reference, &value).await),
             shim_v4::PI_FORK_ANSWER => return Ok(self.runner.pi_fork_answer(reference, &value)),
+            shim_v4::PI_FORK_STEP => return Ok(self.runner.pi_fork_step(reference, &value).await),
+            shim_v4::PI_FORK_REPORT => return Ok(self.runner.pi_fork_report(reference, &value)),
+            shim_v4::PI_FORK_TOOL => return Ok(self.runner.pi_fork_tool(reference, &value).await),
             shim_v4::PI_SURFACE => {
                 // A pending change reaches its reconcile point at this run's start when the
                 // run goes to another provider or model than the previous request, or when

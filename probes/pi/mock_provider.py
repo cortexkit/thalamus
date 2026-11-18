@@ -45,6 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # A distinctive duration, so the probe can find exactly this tool's process and nothing else.
 LONG_TOOL_COMMAND = "sleep 41.731; printf PROBE_LONG"
+FORK_FINAL = "Answer now from what you have; no more tools."
 
 
 def _text_of(message):
@@ -54,6 +55,29 @@ def _text_of(message):
     if isinstance(content, list):
         return "".join(part.get("text", "") for part in content if isinstance(part, dict))
     return ""
+
+
+def _fork_probe(messages):
+    """Fork-only scenarios, starting at the current question rather than earlier asks."""
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        text = _text_of(message)
+        if message.get("role") != "user" or not text or text == FORK_FINAL:
+            continue
+        marker = re.search(r"\bFORK_PROBE_(PAIR|LOOP|TIMEOUT)\b", text)
+        if not marker:
+            return None
+        suffix = messages[i + 1:]
+        step = 1 + sum(m.get("role") == "assistant" for m in suffix)
+        mode = marker.group(1)
+        if mode == "LOOP" or step == 1:
+            return step, f"checking-{step}", ["read", "edit"] if mode == "PAIR" else ["read"]
+        if mode == "PAIR":
+            results = [m for m in suffix if m.get("role") == "tool"]
+            if [_text_of(m) for m in results] != ["FORK_READ_RESULT", "This tool isn't available on a quick question."]:
+                return step, "missing results", []
+        return step, "FORK_PROBE_ANSWER", []
+    return None
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -147,6 +171,17 @@ class Mock(BaseHTTPRequestHandler):
                 "index": 0, "id": "call_edit_%d" % len(Mock.requests), "type": "function",
                 "function": {"name": "edit", "arguments": json.dumps(arguments)}}]}
             finish = "tool_calls"
+        fork = _fork_probe(messages)
+        if fork:
+            step, text, calls = fork
+            delta = {"role": "assistant", "content": text}
+            if calls:
+                delta["tool_calls"] = [
+                    {"index": i, "id": f"fork_call_{step}_{i}", "type": "function",
+                     "function": {"name": name, "arguments": "{}"}}
+                    for i, name in enumerate(calls)]
+            finish = "tool_calls" if calls else "stop"
+            usage = {"prompt_tokens": 20 + step, "completion_tokens": 4 + step, "total_tokens": 24 + 2 * step}
         # `SLOW_TURN` answers like a real model: after a pause, its text in two pieces
         # with a gap, so the host's lifecycle and live text spread over the turn.
         held = "HOLD_TURN" in newest_user
@@ -233,7 +268,20 @@ class Mock(BaseHTTPRequestHandler):
         newest_user = _text_of(users[-1]) if users else ""
         signed = re.search(r"THINK_SIGNED:([A-Za-z0-9_]+)", newest_user)
         blocks = []
-        if signed:
+        fork = _fork_probe(body.get("messages", []))
+        stop, input_tokens, output_tokens = "end_turn", 11, 2
+        if fork:
+            step, text, calls = fork
+            blocks.append(({"type": "thinking", "thinking": ""},
+                           [{"type": "thinking_delta", "thinking": f"considering-{step}"},
+                            {"type": "signature_delta", "signature": f"signature-{step}"}]))
+            blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": text}]))
+            for i, name in enumerate(calls):
+                blocks.append(({"type": "tool_use", "id": f"fork_call_{step}_{i}", "name": name, "input": {}},
+                               [{"type": "input_json_delta", "partial_json": "{}"}]))
+            stop = "tool_use" if calls else "end_turn"
+            input_tokens, output_tokens = 20 + step, 4 + step
+        elif signed:
             marker = signed.group(1)
             blocks.append(({"type": "thinking", "thinking": ""},
                            [{"type": "thinking_delta", "thinking": "Thought " + marker},
@@ -244,14 +292,14 @@ class Mock(BaseHTTPRequestHandler):
         events = [("message_start", {"type": "message_start", "message": {
             "id": "msg_probe", "type": "message", "role": "assistant", "model": body.get("model", "probe"),
             "content": [], "stop_reason": None, "stop_sequence": None,
-            "usage": {"input_tokens": 11, "output_tokens": 0}}})]
+            "usage": {"input_tokens": input_tokens, "output_tokens": 0}}})]
         for index, (block, deltas) in enumerate(blocks):
             events.append(("content_block_start", {"type": "content_block_start", "index": index, "content_block": block}))
             for delta in deltas:
                 events.append(("content_block_delta", {"type": "content_block_delta", "index": index, "delta": delta}))
             events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
-        events.append(("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                                         "usage": {"output_tokens": 2}}))
+        events.append(("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+                                         "usage": {"output_tokens": output_tokens}}))
         events.append(("message_stop", {"type": "message_stop"}))
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

@@ -115,7 +115,7 @@ export function copyCachePolicy(policy: CachePolicy): CachePolicy {
 
 // What a fork's session is relayed under: its head's session and connection, and the
 // turn notes its base request was sent with.
-export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: TurnNote[] };
+export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: TurnNote[]; runId?: string };
 
 // `session(id)` answers the attached head for a Pi session id, or nothing. `turnNotes(id)`
 // answers the session's live turn notes as the module listed them in its answer to the
@@ -133,17 +133,20 @@ export function installRouting({ session, turnNotes = () => [], cache = () => un
     const forked = session(sessionId) ? undefined : fork(sessionId);
     const connection = forked ? forked.connection : session(sessionId)?.connection;
     if (!connection?.routing) return null;
-    const named = forked ? { fork_session: sessionId } : {};
+    const named = forked ? { fork_session: sessionId, ...(forked.runId ? { run_id: forked.runId } : {}) } : {};
     // The head may detach or re-attach while a plugin holds this handle; a handle for
     // a connection no longer serving the session answers nothing, as if the accessor
     // were absent. A fork's handle lasts while its question is asked on that connection.
-    const served = () => (forked ? fork(sessionId)?.connection === connection : session(sessionId)?.connection === connection);
+    const served = () => (forked ? fork(sessionId) === forked : session(sessionId)?.connection === connection);
+    const gone = (asks: boolean): RoutingRefusal | null => forked && asks
+      ? { refused: { code: "account_selection_refused", routing_code: "fork_not_asking" } }
+      : null;
     return {
       async accountFor(request, options) {
         try {
-          if (!served()) return null;
-          const wait = deadline(options);
           const asks = request?.refusals === true;
+          if (!served()) return gone(asks);
+          const wait = deadline(options);
           const reply = await connection.routing(
             { op: "account_for", provider: request?.provider, model: request?.modelId, ...(asks ? { refusals: true as const } : {}),
               ...(typeof request?.warmCredentialId === "string" && request.warmCredentialId ? { warm_credential: request.warmCredentialId } : {}),
@@ -151,7 +154,7 @@ export function installRouting({ session, turnNotes = () => [], cache = () => un
               ...named },
             wait,
           );
-          if (!served()) return null;
+          if (!served()) return gone(asks);
           if (valid(reply?.choice)) return reply!.choice!;
           return asks ? refusal(reply?.refused) : null;
         } catch {

@@ -7,6 +7,7 @@ import { fileQueue } from "./outbox.ts";
 import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
   ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, ForkAnswerBody, ForkTakeAnswer, ForkTakeBody, MarkerAnswer, OpenAnswer, OpenBody, PiToolOrder,
+  ForkReportBody, ForkStepAnswer, ForkStepBody, ForkToolBody, ToolOutcome,
   OpenState, PreUserAnswer, PreUserBody, RenderFailedAnswer, RenderFailedBody, Reply, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
 } from "../wire.ts";
@@ -242,6 +243,7 @@ export type ConnectorOptions = {
 export type HeadConnection = {
   open(payload: OpenBody): Promise<OpenState>;
   setToolOrder(order: PiToolOrder): void;
+  toolGeneration(): number | undefined;
   watch(payload: WatchBody): Promise<WindowState>;
   ride(payload: Record<string, unknown>): Promise<unknown>;
   hold(payload: Record<string, unknown>): Promise<unknown>;
@@ -256,6 +258,9 @@ export type HeadConnection = {
   routing(payload: RoutingBody, deadline?: number): Promise<RoutingAnswer>;
   forkTake(payload: ForkTakeBody): Promise<ForkTakeAnswer>;
   forkAnswer(payload: ForkAnswerBody): Promise<unknown>;
+  forkStep(payload: ForkStepBody): Promise<ForkStepAnswer>;
+  forkReport(payload: ForkReportBody): Promise<{ accepted?: boolean }>;
+  forkTool(payload: ForkToolBody, deadline: number): Promise<ToolOutcome>;
   step(payload: StepBody, deadline?: number): Promise<StepAnswer>;
   stepRefused(payload: StepRefusedBody): Promise<unknown>;
   renderFailed(payload: RenderFailedBody): Promise<RenderFailedAnswer>;
@@ -497,6 +502,7 @@ export function createHeadConnector({
       return opening;
     },
     setToolOrder(order) { toolOrder = order; },
+    toolGeneration: () => toolOrder?.generation,
     // The module holds an unchanged watch for up to 25 s before answering.
     // The first poll after a cold attach carries the order of the tools installed from
     // the open answer. Later polls can also report the order after restoring a surface.
@@ -529,6 +535,9 @@ export function createHeadConnector({
     // an attempt whose answer doesn't come, and a new attempt is a new question.
     forkTake: (payload) => routePath("/pi/fork/take", payload, deadlineMs, "once"),
     forkAnswer: (payload) => routePath("/pi/fork/answer", payload, deadlineMs, "once"),
+    forkStep: (payload) => routePath("/pi/fork/step", payload, deadlineMs, "once"),
+    forkReport: (payload) => routePath("/pi/fork/report", payload, deadlineMs, "once"),
+    forkTool: (payload, deadline) => routePath("/pi/fork/tool", payload, deadline, "once"),
     // Before a model request: the session's compaction runs and the module answers the
     // request's render plan, or a refusal, or nothing for a session that doesn't compact.
     // The module may wait on its provider first, so the caller passes the deadline.

@@ -1,11 +1,12 @@
 // Forks of a head: a side question answered from the head's request as of the moment the
 // fork was prepared (llm-runner `fork_answer`).
 //
-// The module prepares a fork and, for each question, writes `/thalamus-fork <fork> <attempt>`
+// The module prepares a fork and, for each question, writes `/thalamus-fork <fork> <attempt> <run>`
 // to this Pi as a prompt. Pi runs an extension command at once, even while the head
 // streams, and writes nothing of it to the session (Pi 1.5.0 `AgentSession.prompt`). The
-// command takes the question from the module, makes ONE model request itself, outside
-// Pi's agent loop, and hands the answer back. Nothing is written to the head.
+// command takes the question from the module and asks the model outside Pi's agent loop.
+// A tool-aware fork reports each reply to the module before forwarding its calls. Nothing
+// is written to the head.
 //
 // The request reuses the head's prompt cache: it is the head's request as of the fork's
 // preparation, as it went out (its system message, tool declarations and messages, kept
@@ -17,8 +18,9 @@
 // extension no longer keeps is refused, never replaced by a newer request.
 import type { ForkRoute } from "./routing.ts";
 import type { HeadConnection } from "./connect.ts";
-import type { AgentMessage, ExtensionAPI, ExtensionContext, PiModel } from "../host.ts";
-import type { ForkTake, TurnNote } from "../wire.ts";
+import { piResult } from "./tools.ts";
+import type { AgentMessage, AssistantMessage, ExtensionAPI, ExtensionContext, PiModel, ToolCallBlock, ToolResultMessage } from "../host.ts";
+import type { ForkRun, ForkTake, ToolOutcome, TurnNote } from "../wire.ts";
 
 type ForkEffort = NonNullable<ForkTake["effort"]>;
 const EFFORTS = ["low", "medium", "high", "xhigh"] as const;
@@ -55,6 +57,7 @@ export type KeptRequest = {
   leaf: string | undefined;
   model: PiModel;
   thinking: ThinkingLevel | undefined;
+  generation?: number;
   turnNotes: TurnNote[];
 };
 
@@ -147,13 +150,17 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     return undefined;
   }
 
-  async function ask(head: string, ctx: ExtensionContext, forkId: string, attempt: number) {
+  async function ask(head: string, ctx: ExtensionContext, forkId: string, attempt: number, runId?: string) {
     const link = connection(head);
     if (!link) return;
-    const take = await link.forkTake({ fork_id: forkId, attempt });
+    const take = await link.forkTake({ fork_id: forkId, attempt, ...(runId ? { run_id: runId } : {}) });
     if ("refused" in take) return;
+    if (take.run_id && runId && take.run_id !== runId) return;
+    runId = take.run_id ?? runId;
+    const run: ForkRun | undefined = runId && take.fork_tools ? { fork_id: forkId, run_id: runId } : undefined;
+    if (take.fork_tools && !run) return;
     const answer = (body: { message: unknown; effort_applied?: ForkEffort } | ReturnType<typeof refused>) =>
-      link.forkAnswer({ fork_id: forkId, attempt, ...body });
+      link.forkAnswer({ fork_id: forkId, attempt, ...(runId ? { run_id: runId } : {}), ...body });
     const base = kept.sentBy(head, take.based_at_ms);
     const model = base?.model;
     if (!base || !model || model.provider !== take.model.provider || model.id !== take.model.id) {
@@ -163,20 +170,27 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     if (!after.ok) return answer(refused("fork_base_unavailable", "the head's history changed since the fork's preparation"));
     const stop = new AbortController();
     flights.get(forkId)?.stop.abort();
-    flights.set(forkId, { attempt, stop, session: take.session, route: { head, connection: link, turnNotes: base.turnNotes } });
+    flights.set(forkId, { attempt, stop, session: take.session, route: { head, connection: link, turnNotes: base.turnNotes, ...(runId ? { runId } : {}) } });
     try {
-      const question = userMessage(take.question, now());
-      const branch = branchOf(forkId, take, model);
-      const sent = await asSent(base);
-      const messages = [...sent, ...(after.answer ? [after.answer] : []), ...branch, question];
-      const llm = await (await convertToLlm())(messages as AgentMessage[]);
+      const final = await send(base, link, take).catch((error: unknown) => {
+        // This failure is not a model reply, so it has no step report of its own.
+        const text = error instanceof Error ? error.message : String(error);
+        return { message: { role: "assistant", content: [], stopReason: "error", errorMessage: text.slice(0, 300) } };
+      });
+      await answer(final);
+    } finally {
+      if (flights.get(forkId)?.stop === stop) flights.delete(forkId);
+    }
+
+    async function send(base: KeptRequest, link: HeadConnection, take: ForkTake) {
+      const question = userMessage(take.framing === undefined ? take.question : `${take.framing}\n\n${take.question}`, now());
+      const branch = branchOf(forkId, take, base.model);
+      const prefix = [...await asSent(base), ...(after.ok && after.answer ? [after.answer] : []), ...branch, question];
+      const convert = await convertToLlm();
       const settings = pi.getSettings();
       const effort = lowered(take.effort, base.thinking);
-      // `cortexkitFork` is ours, not Pi's: Pi passes unknown options through to the
-      // provider, where the auth plugin reads it. A lowered effort is asked of the auth
-      // plugin, which places it inline before the question and keeps the head's effort
-      // at the top level, only on models where that keeps the head's cached prefix; it
-      // says on the reply whether it did (`effortApplied`).
+      // The auth plugin applies an inline effort hint without changing the head's
+      // top-level effort or cached prefix, and tells us on the reply if it did.
       const options: Record<string, unknown> = {
         sessionId: take.session,
         cortexkitFork: { headSessionId: head, ...(effort ? { effort } : {}) },
@@ -186,17 +200,46 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
         ...(Number.isSafeInteger(take.max_tokens) ? { maxTokens: take.max_tokens } : {}),
         signal: stop.signal,
       };
-      const message = await ctx.modelRegistry.streamSimple(base.model, { messages: llm } as never, options as never).result();
-      branches.set(forkId, [...branch, question, message as AgentMessage]);
-      const applied = effort ? appliedEffort(message) : undefined;
-      await answer({ message, ...(applied ? { effort_applied: applied } : {}) });
-    } catch (error) {
-      // A request that couldn't be made is answered as a failed one, so the module stops
-      // waiting at once rather than at its limit.
-      const text = error instanceof Error ? error.message : String(error);
-      await answer({ message: { role: "assistant", content: [], stopReason: "error", errorMessage: text.slice(0, 300) } });
-    } finally {
-      if (flights.get(forkId)?.stop === stop) flights.delete(forkId);
+      const suffix: AgentMessage[] = [];
+      for (;;) {
+        const grant = run && await link.forkStep({ ...run, generation: base.generation });
+        if (grant && grant.step === undefined) return refused(grant.refused ?? "fork_step_refused", "the fork cannot send another model request");
+        const messages = [...prefix, ...suffix, ...(grant?.append ? [userMessage(grant.append, now())] : [])];
+        const llm = await convert(messages);
+        stop.signal.throwIfAborted();
+        const sendOptions = grant?.append && base.model.api === "anthropic-messages"
+          ? { ...options, onPayload: appendAfterToolResults(grant.append) }
+          : options;
+        const message: AssistantMessage = await ctx.modelRegistry.streamSimple(base.model, { messages: llm } as never, sendOptions as never).result();
+        const applied = effort ? appliedEffort(message) : undefined;
+        const final = { message, ...(applied ? { effort_applied: applied } : {}) };
+        if (!run || grant?.step === undefined) {
+          branches.set(forkId, [...branch, question, message]);
+          return final;
+        }
+        const step = grant.step;
+        const report = await link.forkReport({ ...run, step, message });
+        if (report.accepted !== true) throw new Error("the fork reply was not recorded");
+        // The module owns the committed branch. Drop any native cache from a previous
+        // tool-free ask so it cannot hide a newly committed question/answer pair.
+        branches.delete(forkId);
+        if (message.stopReason !== "stop" && message.stopReason !== "length" && message.stopReason !== "toolUse") return final;
+        const calls = message.content.filter((block) => block.type === "toolCall");
+        if (!take.tool_calls || calls.length === 0) return final;
+
+        // Keep the native assistant blocks intact; each tool call is paired with one
+        // normal tool-result message even when the module refused to dispatch it.
+        suffix.push(message);
+        for (const call of calls) {
+          stop.signal.throwIfAborted();
+          const outcome = await link.forkTool({ ...run, step, name: call.name, tool_call_id: call.id, arguments: call.arguments },
+            (take.tool_wait_ms ?? 0) + 5_000);
+          suffix.push(toolResult(call, outcome, now()));
+        }
+        // The module marks its last grant with the answer-now text. It, not the local
+        // loop, maps a tool call in that reply to step_limit and keeps its pre-call text.
+        if (grant.append) return final;
+      }
     }
   }
 
@@ -236,7 +279,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       const thinking = pi.getThinkingLevel();
       kept.keep(id, {
         at: now(), messages: event.messages, systemText: systemText(id), leaf: ctx.sessionManager.getLeafEntry?.()?.id,
-        model: ctx.model, thinking, turnNotes: turnNotes(id).map((note) => ({ ...note })),
+        model: ctx.model, thinking, generation: connection(id)?.toolGeneration?.(), turnNotes: turnNotes(id).map((note) => ({ ...note })),
       });
     } catch (error) {
       onError(error);
@@ -247,21 +290,21 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
   pi.registerCommand("thalamus-fork", {
     description: "Answers a fork's question for Thalamus; sent by the module, not typed.",
     handler: async (args: string, ctx: ExtensionContext) => {
-      const [forkId, attemptText] = args.trim().split(/\s+/);
+      const [forkId, attemptText, runId] = args.trim().split(/\s+/);
       const attempt = Number(attemptText);
       const head = ctx.sessionManager.getSessionId();
       if (!forkId || !Number.isSafeInteger(attempt) || !connection(head)) return;
       // The work runs on its own: Pi's prompt for this command answers at once, and the
       // head's own turn is never held by a fork.
-      void ask(head, ctx, forkId, attempt).catch(onError);
+      void ask(head, ctx, forkId, attempt, runId).catch(onError);
     },
   });
   pi.registerCommand("thalamus-fork-stop", {
     description: "Stops a fork's question for Thalamus; sent by the module, not typed.",
     handler: async (args: string) => {
-      const [forkId, attemptText] = args.trim().split(/\s+/);
+      const [forkId, attemptText, runId] = args.trim().split(/\s+/);
       const flight = forkId ? flights.get(forkId) : undefined;
-      if (flight && flight.attempt === Number(attemptText)) flight.stop.abort();
+      if (flight && flight.attempt === Number(attemptText) && flight.route.runId === runId) flight.stop.abort();
     },
   });
 
@@ -290,6 +333,31 @@ export function declarations(messages: readonly AgentMessage[]): { toolsAdded?: 
 
 function userMessage(text: string, timestamp: number): AgentMessage {
   return { role: "user", content: [{ type: "text", text }], timestamp } as unknown as AgentMessage;
+}
+
+function toolResult(call: ToolCallBlock, outcome: ToolOutcome, timestamp: number): ToolResultMessage {
+  const isError = outcome.outcome !== "completed";
+  const result = piResult(outcome.outcome === "completed" ? outcome.result : outcome);
+  return { role: "toolResult", toolCallId: call.id, toolName: call.name, content: result.content, isError, timestamp };
+}
+
+// Pi serializes adjacent tool results together, but puts a following user message
+// in a separate entry. Move only the final instruction into the results' user entry.
+function appendAfterToolResults(text: string) {
+  return (payload: unknown) => {
+    type Block = { type?: string; text?: string };
+    type Message = { role?: string; content?: Block[] };
+    const body = payload as { messages?: Message[] } | null;
+    const messages = body?.messages;
+    const results = messages?.at(-2);
+    const instruction = messages?.at(-1);
+    if (results?.role === "user" && Array.isArray(results.content) && results.content[0]?.type === "tool_result"
+        && instruction?.role === "user" && instruction.content?.length === 1
+        && instruction.content[0]?.type === "text" && instruction.content[0].text === text) {
+      return { ...body, messages: [...messages!.slice(0, -2), { ...results, content: [...results.content, ...instruction.content] }] };
+    }
+    return payload;
+  };
 }
 
 function assistantMessage(text: string, model: { provider?: string; id?: string; api?: string }): AgentMessage {

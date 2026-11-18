@@ -284,18 +284,22 @@ export type MarkerAnswer = {
 // `fork_session` names a fork of the head (head/forks.ts) the question or report is for:
 // the module then answers from the fork's own admission, the head's account frozen when
 // the fork was prepared.
-export type RoutingBody =
-  | { op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; candidates?: unknown; refusals?: true; fork_session?: string }
-  | { op: "report"; sequence: number; report: unknown; fork_session?: string };
+export type RoutingBody = ({ op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; candidates?: unknown; refusals?: true }
+  | { op: "report"; sequence: number; report: unknown }) & { fork_session?: string; run_id?: string };
 
 // POST /pi/fork/take: what the module asks of one attempt of a fork's question
 // (head/forks.ts). `based_at_ms` is when the fork was prepared, by the module's clock;
 // `at`, the head's newest stored entry then. `branch` is the fork's earlier questions and
 // answers, oldest first. `session` is the fork's own session, which the model call names.
-export type ForkTakeBody = { fork_id: string; attempt: number };
+export type ForkTakeBody = { fork_id: string; attempt: number; run_id?: string };
 export type ForkTake = {
   fork_id: string;
   attempt: number;
+  run_id?: string;
+  fork_tools?: boolean;
+  tool_calls?: boolean;
+  tool_wait_ms?: number;
+  framing?: string;
   session: string;
   head: string;
   based_at_ms: number;
@@ -310,9 +314,15 @@ export type ForkTake = {
 export type ForkTakeAnswer = ForkTake | { refused: { code: string; message?: string } };
 // POST /pi/fork/answer: the attempt's model answer, Pi's own `AssistantMessage`, or why
 // none could be asked for.
-export type ForkAnswerBody =
-  | { fork_id: string; attempt: number; message: unknown; effort_applied?: "low" | "medium" | "high" }
-  | { fork_id: string; attempt: number; refused: { code: string; message?: string } };
+export type ForkAnswerBody = ForkTakeBody & (
+  | { message: unknown; effort_applied?: "low" | "medium" | "high" }
+  | { refused: { code: string; message?: string } });
+
+export type ForkRun = { fork_id: string; run_id: string };
+export type ForkStepBody = ForkRun & { generation?: number };
+export type ForkStepAnswer = { step?: number; append?: string; refused?: string };
+export type ForkReportBody = ForkRun & { step: number; message: unknown };
+export type ForkToolBody = ForkRun & { step: number; name: string; tool_call_id: string; arguments: unknown };
 export type RoutingChoice = {
   account_id: string;
   credential_id?: string;

@@ -25,6 +25,9 @@ pub(crate) fn config_path(root: &Path) -> PathBuf {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PiConfig {
+    /// Let quick questions run the head's read-only tools when the caller opts in.
+    #[serde(default)]
+    pub fork_tools: bool,
     /// How listed heads are started. Without it no hosted head starts.
     #[serde(default)]
     pub hosted_heads: Option<HostedHeadsConfig>,
@@ -37,6 +40,7 @@ pub struct PiConfig {
 impl Default for PiConfig {
     fn default() -> Self {
         Self {
+            fork_tools: false,
             hosted_heads: None,
             drain_max_minutes: default_drain_max_minutes(),
         }

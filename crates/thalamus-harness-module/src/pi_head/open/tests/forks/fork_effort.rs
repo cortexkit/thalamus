@@ -48,7 +48,7 @@ async fn fork_effort_pi_handoff_confirmation_replay_and_identity() {
     assert_eq!(take["effort"], "low");
     assert_eq!(take["requires_adaptive"], true);
     head_request(&f.endpoint, HEAD, shim_v4::PI_FORK_ANSWER,
-        json!({"fork_id": fork_id, "attempt": 1, "message": message("stop", json!([{"type":"text", "text":"Answer."}])), "effort_applied": "low"})).await.unwrap();
+        json!({"fork_id": fork_id, "attempt": 1, "run_id": take["run_id"], "message": message("stop", json!([{"type":"text", "text":"Answer."}])), "effort_applied": "low"})).await.unwrap();
     let reply = pending.await.unwrap().unwrap();
     assert_eq!(reply["effort_applied"], "low");
     let stored: AskRecord = store(&f)
@@ -101,8 +101,7 @@ async fn fork_effort_pi_unlisted_model_and_unconfirmed_effort_are_omitted() {
         until_commands(&f, index + 1).await;
         let take = take(&f, &fork_id, 1).await;
         assert!(take.get("effort").is_none());
-        let mut body =
-            json!({"fork_id":fork_id, "attempt":1, "message":message("stop", json!([]))});
+        let mut body = json!({"fork_id":fork_id, "attempt":1, "run_id":take["run_id"], "message":message("stop", json!([]))});
         if let Some(applied) = applied {
             body["effort_applied"] = json!(applied);
         }

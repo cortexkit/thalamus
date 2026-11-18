@@ -120,6 +120,32 @@ test("a_detached_head_answers_nothing_through_a_handle_taken_earlier", async () 
   assert.equal(r.requests.length, 0, "nothing reached the module after the head detached");
 });
 
+test("a fork routing handle cannot join a successor on the same head connection", async () => {
+  const requests: RoutingBody[] = [];
+  let answerOld!: (answer: unknown) => void;
+  const connection = fake<HeadSession["connection"]>({
+    async routing(body: RoutingBody) {
+      requests.push(body);
+      return body.run_id === "first" ? new Promise((resolve) => { answerOld = resolve; }) : { choice: { account_id: "second-account" } };
+    },
+  });
+  let route = { head: "attached", connection, turnNotes: [], runId: "first" };
+  installRouting({ session: () => undefined, fork: (id) => id === "pi-fork-same" ? route : undefined });
+  const first = routing("pi-fork-same")!;
+  const request = { provider: "anthropic", modelId: "m", refusals: true };
+  const awaitingFirst = first.accountFor(request);
+  assert.equal(requests[0]?.run_id, "first");
+  route = { ...route, runId: "second" };
+  answerOld({ choice: { account_id: "first-account" } });
+  const refusal = { refused: { code: "account_selection_refused", routing_code: "fork_not_asking" } };
+  assert.deepEqual(await awaitingFirst, refusal);
+  assert.deepEqual(await first.accountFor(request), refusal);
+  first.report({ outcome: "late" });
+  assert.equal(requests.length, 1, "the old handle cannot send on the successor");
+  assert.deepEqual(await routing("pi-fork-same")!.accountFor(request), { account_id: "second-account" });
+  assert.equal(requests[1]?.run_id, "second");
+});
+
 test("reports_go_out_in_order_and_never_throw", async () => {
   const r = rig(() => { throw new Error("module down"); });
   const handle = routing("attached")!;

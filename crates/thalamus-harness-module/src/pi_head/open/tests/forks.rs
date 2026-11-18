@@ -7,6 +7,8 @@ use crate::runner::Refusal;
 use cortexkit_role_llm_runner::{errors, ops};
 
 mod fork_effort;
+#[path = "../../../runner/fork/pi/tools_tests.rs"]
+mod tools_tests;
 
 const HEAD: &str = "fork-head";
 const CALLER: &str = "prefrontal-core";
@@ -128,10 +130,32 @@ async fn take(f: &Fixture, fork_id: &str, attempt: u64) -> Value {
         &f.endpoint,
         HEAD,
         shim_v4::PI_FORK_TAKE,
-        json!({"fork_id": fork_id, "attempt": attempt}),
+        callback(f, fork_id, attempt),
     )
     .await
     .unwrap()
+}
+
+fn run_from_command(command: &Value) -> &str {
+    command["message"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .nth(3)
+        .unwrap()
+}
+
+fn callback(f: &Fixture, fork_id: &str, attempt: u64) -> Value {
+    let mut body = json!({"fork_id": fork_id, "attempt": attempt});
+    let prefix = format!("/thalamus-fork {fork_id} {attempt} ");
+    if let Some(command) = fork_commands(f).into_iter().rfind(|cmd| {
+        cmd["message"]
+            .as_str()
+            .is_some_and(|text| text.starts_with(&prefix))
+    }) {
+        body["run_id"] = json!(run_from_command(&command));
+    }
+    body
 }
 
 /// Pi's `AssistantMessage` for a fork's request.
@@ -150,14 +174,11 @@ fn message_with_cache_split(stop: &str, content: Value) -> Value {
 }
 
 async fn answer(f: &Fixture, fork_id: &str, attempt: u64, message: Value) -> Value {
-    head_request(
-        &f.endpoint,
-        HEAD,
-        shim_v4::PI_FORK_ANSWER,
-        json!({"fork_id": fork_id, "attempt": attempt, "message": message}),
-    )
-    .await
-    .unwrap()
+    let mut body = callback(f, fork_id, attempt);
+    body["message"] = message;
+    head_request(&f.endpoint, HEAD, shim_v4::PI_FORK_ANSWER, body)
+        .await
+        .unwrap()
 }
 
 /// A prepared fork's question goes to the head's Pi as the fork command, a `prompt`
@@ -171,15 +192,18 @@ async fn a_forks_question_goes_to_the_extension_and_its_answer_is_the_asks() {
     let fork_id = prepare(&f, &core).await.unwrap();
     let asked = ask(&f, &core, &fork_id, "ask-1", "What is the plan?");
     let commands = until_commands(&f, 1).await;
+    let run_id = run_from_command(&commands[0]);
+    assert!(run_id.starts_with("fork_run_"));
     assert_eq!(
         commands[0],
-        json!({"type": "prompt", "message": format!("/thalamus-fork {fork_id} 1"),
+        json!({"type": "prompt", "message": format!("/thalamus-fork {fork_id} 1 {run_id}"),
             "id": commands[0]["id"]}),
         "the command carries no streamingBehavior"
     );
     let taken = take(&f, &fork_id, 1).await;
     assert_eq!(taken["fork_id"], fork_id.as_str(), "{taken}");
     assert_eq!(taken["attempt"], 1);
+    assert_eq!(taken["run_id"], run_id);
     assert_eq!(taken["head"], HEAD);
     assert_eq!(taken["at"], "a1", "the head's newest entry at prepare");
     assert!(taken["session"]
@@ -335,16 +359,17 @@ async fn an_attempt_past_the_ask_limit_is_stopped() {
         .unwrap();
     assert_eq!(reply["finish"], "model_error");
     assert_eq!(reply["answer"], "");
-    let messages: Vec<Value> = until_commands(&f, 2)
-        .await
+    let commands = until_commands(&f, 2).await;
+    let run_id = run_from_command(&commands[0]);
+    let messages: Vec<Value> = commands
         .iter()
         .map(|command| command["message"].clone())
         .collect();
     assert_eq!(
         messages,
         [
-            json!(format!("/thalamus-fork {fork_id} 1")),
-            json!(format!("/thalamus-fork-stop {fork_id} 1"))
+            json!(format!("/thalamus-fork {fork_id} 1 {run_id}")),
+            json!(format!("/thalamus-fork-stop {fork_id} 1 {run_id}"))
         ]
     );
 }

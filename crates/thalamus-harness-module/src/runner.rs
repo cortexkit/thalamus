@@ -1082,6 +1082,8 @@ fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::desc
     .with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
+const PI_FORK_PROVIDERS: &[&str] = &["anthropic"];
+
 pub fn describe_pi() -> Value {
     describe_pi_with(TURN_SYSTEM_CLEARED)
 }
@@ -2967,12 +2969,18 @@ impl Runner {
                 if binding.harness() == crate::pi_head::HARNESS
                     && self.hosts.contains_key(crate::pi_head::HARNESS)
                 {
+                    let mut description = describe_pi_with(self.turn_system_cleared());
+                    if let Some(tools) =
+                        self.fork_tools_description(crate::pi_head::HARNESS, PI_FORK_PROVIDERS)
+                    {
+                        description["fork_tools"] = tools;
+                        if let Some(capabilities) = description["capabilities"].as_array_mut() {
+                            capabilities.push(json!("fork_tools"));
+                        }
+                    }
                     return text(self.describe_restart_survival(
                         binding,
-                        self.describe_cache_policy(
-                            crate::pi_head::HARNESS,
-                            describe_pi_with(self.turn_system_cleared()),
-                        ),
+                        self.describe_cache_policy(crate::pi_head::HARNESS, description),
                     ));
                 }
                 // A Claude Code session's caller is told what Claude Code sessions get,

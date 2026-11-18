@@ -7,20 +7,20 @@
 //!
 //! - Prepare creates nothing on the host. The fork's own session (`pi-fork-<id>`) names
 //!   its model request to the auth plugin and to billing.
-//! - An ask writes `/thalamus-fork <fork_id> <attempt>` to the head's Pi as a `prompt`.
+//! - An ask writes `/thalamus-fork <fork_id> <attempt> <run_id>` to the head's Pi as a `prompt`.
 //!   Pi runs an extension command at once, even while the head streams, and stores
-//!   nothing of it. The extension takes the attempt's question (`/pi/fork/take`), which
-//!   passes the attempt's checks first: its base still stands and routing admitted the
-//!   head's account. It then hands the model's answer back (`/pi/fork/answer`).
+//!   nothing of it. The extension takes the question (`/pi/fork/take`). A tool-aware run
+//!   then asks for each send, reporting the reply before forwarding its calls, and hands
+//!   back its final answer only once (`/pi/fork/answer`).
 //! - The auth plugin asks for the fork's account on the head's routing route, naming the
 //!   fork's session (`fork_session`); it is answered from the attempt's admission, never
 //!   from routing's own pick.
-//! - The module bills each answered request itself, with one `fork_answer` payer row
-//!   written with the answer.
+//! - The module bills each answered request itself. For tool-aware runs it records each
+//!   reply before any call can block the final answer.
 //!
 //! An attempt the module stops waiting for (past [`super::ASK_LIMIT`]) is stopped with
-//! `/thalamus-fork-stop <fork_id> <attempt>` and answered `model_error`, as OpenCode 2's
-//! is; whatever the extension sends for it later is dropped.
+//! `/thalamus-fork-stop <fork_id> <attempt> <run_id>` and answered `model_error`;
+//! any later reply from the extension is dropped.
 use super::*;
 use crate::payer::report::{Row, Usage};
 use crate::pi_head::PiHeadHost;
@@ -57,6 +57,27 @@ fn refused(code: &str, message: &str) -> Value {
 
 /// The refusal of an extension call about an attempt the module no longer waits for.
 const NOT_WAITING: &str = "fork_not_asking";
+
+fn matches_run(flight: &Flight, value: &Value) -> bool {
+    match value.get("run_id") {
+        Some(run_id) => run_id == &flight.run_id,
+        // An older extension may still be loaded during a host update. It cannot
+        // drive a tool-aware run, where attempt alone is not a sufficient identity.
+        None => flight.tool_run.get().is_none(),
+    }
+}
+
+fn message_model<'a>(message: &'a Value, model: &'a Value) -> (&'a str, &'a str) {
+    let field = |key, fallback| {
+        message
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .or_else(|| model.get(fallback).and_then(Value::as_str))
+            .unwrap_or_default()
+    };
+    (field("provider", "providerID"), field("model", "id"))
+}
 
 #[async_trait::async_trait]
 impl ForkHost for PiHeadHost {
@@ -114,6 +135,7 @@ impl ForkHost for PiHeadHost {
         let mut take = json!({
             "fork_id": fork.fork_id,
             "attempt": record.attempt,
+            "run_id": record.run_id,
             "session": fork.child,
             "head": fork.head,
             "based_at_ms": fork.based_at_ms,
@@ -175,7 +197,10 @@ impl ForkHost for PiHeadHost {
             Some((Some(rpc), true)) => rpc,
             _ => return Err(pi_unavailable(fork)),
         };
-        let line = format!("{FORK_COMMAND} {} {}", fork.fork_id, flight.attempt);
+        let line = format!(
+            "{FORK_COMMAND} {} {} {}",
+            fork.fork_id, flight.attempt, flight.run_id
+        );
         match rpc.command(&line).await {
             Ok(()) => {}
             Err(
@@ -203,10 +228,11 @@ impl ForkHost for PiHeadHost {
                     "the extension couldn't make a fork's model request; the question fails");
                 return Ok(ForkReply::failed(RunUsage::new()));
             }
-            if started.elapsed() > limit {
+            // Tool-aware runs already have a deadline that starts before the command.
+            if flight.tool_run.get().is_none() && started.elapsed() > limit {
                 tracing::warn!(target: "runner", fork = %fork.fork_id,
                     "a fork's question took too long; its request is stopped");
-                stop(&rpc, fork, flight.attempt).await;
+                stop(&rpc, fork, flight).await;
                 return Ok(ForkReply::failed(RunUsage::new()));
             }
             tokio::time::sleep(ANSWER_POLL).await;
@@ -228,7 +254,7 @@ impl ForkHost for PiHeadHost {
         let flight = self.flight(runner, fork, ask_id, &ask.question, record);
         if let Ok(Some(session)) = runner.session(&fork.session_ref) {
             if let Some((Some(rpc), true)) = self.fork_link(&session.key) {
-                stop(&rpc, fork, record.attempt).await;
+                stop(&rpc, fork, &flight).await;
             }
         }
         tracing::info!(target: "runner", fork = %fork.fork_id, ask = %ask_id,
@@ -245,7 +271,7 @@ impl ForkHost for PiHeadHost {
             return;
         };
         if let Some((Some(rpc), true)) = self.fork_link(&session.key) {
-            stop(&rpc, fork, flight.attempt).await;
+            stop(&rpc, fork, &flight).await;
         }
     }
 
@@ -255,9 +281,13 @@ impl ForkHost for PiHeadHost {
     }
 }
 
-/// Tell the extension to stop attempt `attempt` of `fork`.
-async fn stop(rpc: &crate::pi_hosted::rpc::PiRpc, fork: &ForkRecord, attempt: u64) {
-    let line = format!("{STOP_COMMAND} {} {attempt}", fork.fork_id);
+/// Stop only this run; two consecutive asks can have the same attempt number.
+async fn stop(rpc: &crate::pi_hosted::rpc::PiRpc, fork: &ForkRecord, flight: &Flight) {
+    let attempt = flight.attempt;
+    let line = format!(
+        "{STOP_COMMAND} {} {attempt} {}",
+        fork.fork_id, flight.run_id
+    );
     if let Err(error) = rpc.command(&line).await {
         tracing::warn!(target: "runner", fork = %fork.fork_id, attempt, %error,
             "a fork's request couldn't be stopped");
@@ -292,17 +322,9 @@ fn cache_write_split(message: &Value, write: u64) -> Option<(u64, u64)> {
 pub(crate) fn message_reply(message: &Value, provider: &str, model: &str) -> ForkReply {
     let stop = message["stopReason"].as_str().unwrap_or_default();
     let failed = !matches!(stop, "stop" | "length" | "toolUse");
-    let counts = counts(message);
     let mut usage = RunUsage::new();
-    if !failed || counts.is_some() {
-        let mut step = StepUsage::unreported();
-        if let Some((input, read, write, output)) = counts {
-            step.input_tokens = Some(input);
-            step.cached_input_tokens = Some(read);
-            step.cache_write_tokens = Some(write);
-            step.output_tokens = Some(output);
-        }
-        usage.record_step(provider, model, None, step);
+    if !failed || counts(message).is_some() {
+        usage.record_step(provider, model, None, step_usage(message));
     }
     if failed {
         return ForkReply::failed(usage);
@@ -330,6 +352,17 @@ pub(crate) fn message_reply(message: &Value, provider: &str, model: &str) -> For
         messages: Vec::new(),
         payer: None,
     }
+}
+
+fn step_usage(message: &Value) -> StepUsage {
+    let mut step = StepUsage::unreported();
+    if let Some((input, read, write, output)) = counts(message) {
+        step.input_tokens = Some(input);
+        step.cached_input_tokens = Some(read);
+        step.cache_write_tokens = Some(write);
+        step.output_tokens = Some(output);
+    }
+    step
 }
 
 /// The payer row of a fork's model request whose answer is `message`, under the fork's
@@ -397,9 +430,19 @@ impl Runner {
     fn pi_fork_flight(&self, reference: &str, value: &Value) -> Option<Arc<Flight>> {
         let fork_id = value["fork_id"].as_str()?;
         let attempt = value["attempt"].as_u64()?;
-        self.pi_forks()?
-            .flying(fork_id)
-            .filter(|flight| flight.session_ref == reference && flight.attempt == attempt)
+        self.pi_forks()?.flying(fork_id).filter(|flight| {
+            flight.session_ref == reference
+                && flight.attempt == attempt
+                && matches_run(flight, value)
+        })
+    }
+
+    fn pi_tool_flight(&self, reference: &str, value: &Value) -> Option<Arc<Flight>> {
+        let fork_id = value["fork_id"].as_str()?;
+        let run_id = value["run_id"].as_str()?;
+        let flight = self.fork_run_flight(crate::pi_head::HARNESS, fork_id, run_id)?;
+        let run = flight.tool_run.get()?;
+        (flight.session_ref == reference && run.is_live(fork_id, run_id)).then_some(flight)
     }
 
     /// The checks an attempt passes once, before the extension makes its model request:
@@ -431,6 +474,20 @@ impl Runner {
                 attempt = %value["attempt"], "a fork's question was taken after the module stopped waiting for it");
             return refused(NOT_WAITING, "the module no longer waits for this attempt");
         };
+        if let Some(run) = flight.tool_run.get() {
+            if !run.is_live(&flight.fork_id, &flight.run_id) {
+                return refused(NOT_WAITING, "the module no longer waits for this run");
+            }
+            let mut take = flight.step.clone();
+            take["fork_tools"] = json!(true);
+            take["tool_calls"] = json!(run.policy.allowed_tools.is_some());
+            take["tool_wait_ms"] =
+                json!(self.pi_forks().map(|forks| forks.ask_limit().as_millis()));
+            if let Some(framing) = &run.policy.framing {
+                take["framing"] = json!(framing);
+            }
+            return take;
+        }
         match self.pi_fork_admit(&flight).await {
             Ok(()) => {
                 #[cfg(test)]
@@ -443,13 +500,91 @@ impl Runner {
         }
     }
 
+    pub(crate) async fn pi_fork_step(&self, reference: &str, value: &Value) -> Value {
+        let Some(flight) = self.pi_tool_flight(reference, value) else {
+            return json!({"refused": NOT_WAITING});
+        };
+        let harness = crate::pi_head::HARNESS;
+        let grant = self
+            .fork_step_for(harness, &flight.fork_id, &flight.run_id)
+            .await;
+        if grant["step"] == 1 {
+            // Match the kept request's generation, never the current head's tool names.
+            self.fork_tool_base(
+                harness,
+                &flight.fork_id,
+                &flight.run_id,
+                value["generation"].as_u64(),
+            );
+        }
+        grant
+    }
+
+    pub(crate) fn pi_fork_report(&self, reference: &str, value: &Value) -> Value {
+        let Some(flight) = self.pi_tool_flight(reference, value) else {
+            return json!({"accepted": false});
+        };
+        let message = &value["message"];
+        let Some(step) = value["step"]
+            .as_u64()
+            .filter(|_| message["role"] == "assistant")
+        else {
+            return json!({"accepted": false});
+        };
+        let Ok(Some(fork)) = self
+            .store
+            .read(reference, |tx| tx.fork::<ForkRecord>(&flight.fork_id))
+        else {
+            return json!({"accepted": false});
+        };
+        let (provider, model) = message_model(message, &fork.model);
+        let payer = self.pi_fork_payer(&fork, &flight, message, provider, model);
+        let recorded = self.fork_step_report(
+            crate::pi_head::HARNESS,
+            &flight.fork_id,
+            &flight.run_id,
+            step,
+            provider,
+            model,
+            step_usage(message),
+            payer,
+        );
+        match recorded {
+            Ok(accepted) => json!({"accepted": accepted}),
+            Err(error) => {
+                tracing::warn!(target: "runner", fork = %flight.fork_id, step, code = %error.code,
+                    "could not record a Pi fork reply");
+                json!({"accepted": false})
+            }
+        }
+    }
+
+    pub(crate) async fn pi_fork_tool(&self, reference: &str, value: &Value) -> Value {
+        let Some(flight) = self.pi_tool_flight(reference, value) else {
+            return json!({"outcome": "cancelled"});
+        };
+        let outcome = self
+            .fork_tool_execute(
+                crate::pi_head::HARNESS,
+                &flight.fork_id,
+                &flight.run_id,
+                value["step"].as_u64().unwrap_or_default(),
+                value["name"].as_str().unwrap_or_default(),
+                value["tool_call_id"].as_str().unwrap_or_default(),
+                value["arguments"].clone(),
+            )
+            .await;
+        json!(outcome)
+    }
+
     /// `/pi/fork/answer` from session `reference`'s extension: the attempt's model answer
     /// (Pi's `AssistantMessage`), or why it made none. An answer for an attempt the module
     /// no longer waits for, or one that never passed its checks, is dropped.
     pub(crate) fn pi_fork_answer(&self, reference: &str, value: &Value) -> Value {
-        let flight = self
-            .pi_fork_flight(reference, value)
-            .filter(|flight| matches!(flight.gate.get(), Some(Ok(()))));
+        let flight = self.pi_fork_flight(reference, value).filter(|flight| {
+            matches!(flight.gate.get(), Some(Ok(())))
+                || (flight.tool_run.get().is_some() && value.get("refused").is_some())
+        });
         let Some(flight) = flight else {
             tracing::info!(target: "runner", session = %reference, fork = %value["fork_id"],
                 attempt = %value["attempt"], "a fork's answer came for an attempt no longer waited for; dropped");
@@ -472,7 +607,12 @@ impl Runner {
                 .collect();
             tracing::info!(target: "runner", fork = %flight.fork_id, %code, %message,
                 "the extension couldn't make a fork's model request");
-            flight.refuse(Refusal::new(code, &message, None));
+            let refuse = || flight.refuse(Refusal::new(code, &message, None));
+            if let Some(run) = flight.tool_run.get() {
+                run.while_live(refuse);
+            } else {
+                refuse();
+            }
             return json!({});
         }
         let message = &value["message"];
@@ -481,19 +621,8 @@ impl Runner {
         }) else {
             return json!({});
         };
-        let provider = message["provider"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .or_else(|| fork.model["providerID"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let model = message["model"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .or_else(|| fork.model["id"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let mut reply = message_reply(message, &provider, &model);
+        let (provider, model) = message_model(message, &fork.model);
+        let mut reply = message_reply(message, provider, model);
         reply.effort_applied = effort::confirmed(
             effort::level(&flight.step["effort"]),
             effort::level(&value["effort_applied"]),
@@ -508,8 +637,13 @@ impl Runner {
             tracing::warn!(target: "runner", fork = %flight.fork_id, attempt = flight.attempt,
                 stop = %message["stopReason"], %error, "a fork's model request failed");
         }
-        reply.payer = self.pi_fork_payer(&fork, &flight, message, &provider, &model);
-        if !flight.answer(reply) {
+        let answered = if let Some(run) = flight.tool_run.get() {
+            run.while_live(|| flight.answer(reply)).unwrap_or(false)
+        } else {
+            reply.payer = self.pi_fork_payer(&fork, &flight, message, provider, model);
+            flight.answer(reply)
+        };
+        if !answered {
             tracing::info!(target: "runner", fork = %flight.fork_id, attempt = flight.attempt,
                 "a second answer came for a fork's attempt; dropped");
         }
@@ -577,7 +711,12 @@ impl Runner {
         let flight = self
             .pi_forks()
             .and_then(|forks| forks.flight(fork_session))
-            .filter(|flight| flight.session_ref == reference);
+            .filter(|flight| flight.session_ref == reference && matches_run(flight, value));
+        let flight = flight.filter(|flight| {
+            flight.tool_run.get().is_none_or(|run| {
+                run.is_live(&flight.fork_id, &flight.run_id) && flight.steps() > 0
+            })
+        });
         let Some(flight) = flight else {
             return json!({"choice": null, "refused": {
                 "code": cortexkit_role_llm_runner::errors::provider_codes::ACCOUNT_SELECTION_REFUSED,
