@@ -223,6 +223,7 @@ fn print_profile(profile: Profile, ticks: usize) {
 /// One minute's backstop pass, with intake writes five times per watcher tick. Both
 /// clocks advance without sleeping; CPU is measured only while the sweep runs, not
 /// during setup or intake. Run alone in release mode with `--ignored --nocapture`.
+/// Set `THALAMUS_MEASURE_DRAIN_TICK` to measure just one drain check on the same fixture.
 #[tokio::test(start_paused = true)]
 #[ignore = "a measurement: run in release mode with --ignored --nocapture"]
 async fn sweep_cost_with_frozen_plans_and_intake() {
@@ -353,6 +354,10 @@ async fn sweep_cost_with_frozen_plans_and_intake() {
     tokio::time::advance(Duration::from_secs(60)).await;
     // Measure the production path; functional tests still compare hits with SQLite.
     let _no_shadow = store::session_facts::without_shadow();
+    if std::env::var_os("THALAMUS_MEASURE_DRAIN_TICK").is_some() {
+        measure_drain_tick(&rig);
+        return;
+    }
     let mut ticks = Vec::new();
     let mut profile = Profile::default();
     for tick in 0..60 {
@@ -401,4 +406,24 @@ async fn sweep_cost_with_frozen_plans_and_intake() {
         total as f64 / checks as f64
     );
     print_profile(PROFILE.with_borrow_mut(|slot| slot.take().unwrap()), checks);
+}
+
+fn measure_drain_tick(rig: &stand_in::Fixture) {
+    let host = crate::opencode2::held::HOST_ID;
+    rig.runner.begin_host_drain(
+        host,
+        held_ends::HeldHost::Opencode2,
+        "measure a changed launch".into(),
+        Duration::from_secs(600),
+    );
+    let started = std::time::Instant::now();
+    let cpu = cpu_us();
+    let idle = rig.runner.host_drain_idle(host).unwrap();
+    println!(
+        "drain tick: {} us CPU, {} us wall",
+        cpu_us() - cpu,
+        started.elapsed().as_micros()
+    );
+    assert!(!idle, "the ten running turns must keep the old server busy");
+    assert_eq!(rig.runner.host_drain_health()[host]["running_turns"], 10);
 }

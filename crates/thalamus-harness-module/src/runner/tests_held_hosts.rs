@@ -902,6 +902,65 @@ async fn a_host_drain_holds_new_turns_without_host_wait_but_accepts_a_steer() {
     assert_eq!(given_to_host(&f, "new turn"), 1);
 }
 
+#[tokio::test]
+async fn a_host_drain_reads_only_projected_work_before_the_first_sweep() {
+    let f = held_fixture();
+    let queued = queued_behind_a_turn(&f).await;
+    let busy = owner().session_ref().unwrap();
+    let mut other = owner();
+    other.identity = BindIdentity::new(crate::opencode2::HARNESS, "drain-idle");
+    let idle = other.session_ref().unwrap();
+    f.call(&other, "session.send", send("settled turn", "settled"))
+        .await
+        .unwrap();
+    f.handover_finished(&idle).await;
+    let idle_native = f.runner.session(&idle).unwrap().unwrap().host.unwrap().id;
+    f.host.answer(&idle_native.0, "settled");
+    f.observe(&idle).await;
+
+    for reference in [&busy, &idle] {
+        let mut session = f.runner.session(reference).unwrap().unwrap();
+        crate::runner::tests_sweep_cost::large_change(&mut session, 24);
+        f.runner
+            .store
+            .write(reference, |tx| {
+                tx.put_session(&session, f.runner.now())?;
+                if reference == &busy {
+                    // Simulate a literal paused row on a session already selected by the
+                    // other run's pending hand-over, without needing such rows indexed.
+                    let mut run = tx
+                        .live_runs_on::<RunRecord>(&session.lineage)?
+                        .into_iter()
+                        .find(|run| run.state == "active")
+                        .unwrap();
+                    run.state = "paused".into();
+                    tx.put_run(&run.run_id, &run)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(run_state(&f, &queued["run_id"]), "pending");
+    assert_eq!(
+        f.runner.store.outstanding_turn_session_refs().unwrap(),
+        [busy]
+    );
+    f.runner.begin_host_drain(
+        "test-update",
+        crate::runner::held_ends::HeldHost::Opencode2,
+        "launch changed".into(),
+        std::time::Duration::from_secs(600),
+    );
+    let (health, decoded_bytes) =
+        crate::runner::tests_sweep_cost::decoded_bytes(|| f.runner.host_drain_health());
+    assert!(
+        decoded_bytes < 20_000,
+        "drain decoded {decoded_bytes} bytes of runner records"
+    );
+    assert_eq!(health["test-update"]["running_turns"], 2, "{health}");
+    assert_eq!(health["test-update"]["held_sends"], 0, "{health}");
+}
+
 /// A turn on the held host that finished, then a send `held` accepted while the session's
 /// first history intake ran, which holds a send that would start a run: recorded with its
 /// run pending, never handed to the host, so the ledger has no receipt of it.

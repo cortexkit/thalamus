@@ -55,12 +55,20 @@ pub(crate) enum HeldHost {
 
 impl HeldHost {
     pub(super) fn runs(&self, session: &SessionRecord) -> bool {
+        self.runs_on(&session.harness, session.content.as_ref())
+    }
+
+    pub(super) fn runs_on(
+        &self,
+        harness: &str,
+        content: Option<&store::harness_content::ContentLocator>,
+    ) -> bool {
         match self {
-            Self::Opencode2 => session.harness == crate::opencode2::HARNESS,
+            Self::Opencode2 => harness == crate::opencode2::HARNESS,
             Self::PiHead(file) => {
-                session.harness == crate::pi_head::HARNESS
+                harness == crate::pi_head::HARNESS
                     && matches!(
-                        &session.content,
+                        content,
                         Some(store::harness_content::ContentLocator::Pi { file: held, .. })
                             if same_file(held, file)
                     )

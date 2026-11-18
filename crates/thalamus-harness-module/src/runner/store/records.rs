@@ -5,6 +5,26 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 impl super::Store {
+    /// The sweep's open-run and outstanding-send candidates, derived from committed
+    /// rows so a drain can see work before the first sweep or between two visits.
+    pub(in crate::runner) fn outstanding_turn_session_refs(
+        &self,
+    ) -> Result<Vec<String>, crate::Error> {
+        Ok(self.db.with_read(|conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT session_ref FROM harness_runner_run INDEXED BY harness_runner_live_run
+                 WHERE json_extract(summary,'$.state') IN ('active','pending')
+                 UNION
+                 SELECT session_ref FROM harness_runner_send INDEXED BY harness_runner_live_send
+                 WHERE json_extract(record,'$.state')='accepted'
+                   AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending'
+                        OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)",
+            )?;
+            let rows = query.query_map([], |row| row.get(0))?;
+            rows.collect()
+        })?)
+    }
+
     pub(in crate::runner) fn placement_live_runs(&self) -> Result<usize, crate::Error> {
         #[cfg(test)]
         let _cost = super::super::tests_sweep_cost::work("placement live runs SQL and decode");
@@ -28,6 +48,77 @@ impl super::Store {
                 Ok(count + 1)
             })
         })?)
+    }
+}
+
+impl Tx<'_> {
+    pub(in crate::runner) fn drain_counts(
+        &self,
+        lineage: &str,
+    ) -> rusqlite::Result<(usize, usize)> {
+        let mut active = 0;
+        let mut pending = std::collections::BTreeSet::new();
+        let mut runs = self.tx.prepare_cached(
+            "SELECT run_id, json_extract(summary,'$.state') FROM harness_runner_run
+             INDEXED BY harness_runner_live_run
+             WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2
+               AND json_extract(summary,'$.state') IN ('active','pending')",
+        )?;
+        let rows = runs.query_map(params![self.session_ref, lineage], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, state) = row?;
+            if state == "active" {
+                active += 1;
+            } else {
+                pending.insert(id);
+            }
+        }
+        // A production pause leaves the run indexed as active. Also respect a
+        // literal paused row on an already-selected session without scanning every
+        // session's old runs for a state the runner doesn't write.
+        active += self
+            .tx
+            .prepare_cached(
+                "SELECT count(*) FROM harness_runner_run
+             WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2
+               AND json_extract(summary,'$.state')='paused'",
+            )?
+            .query_row(params![self.session_ref, lineage], |row| {
+                row.get::<_, usize>(0)
+            })?;
+
+        let mut sends = self.tx.prepare_cached(
+            "SELECT json_extract(s.record,'$.run_id'),
+                    COALESCE(d.state IN ('handed_to_host','outcome_unknown','landed'),0),
+                    json_extract(s.record,'$.delivered') IS NULL AND json_type(s.record,'$.prompt') IS 'text'
+             FROM harness_runner_send s INDEXED BY harness_runner_live_send
+             LEFT JOIN harness_delivery d ON d.id=json_extract(s.record,'$.delivery_id')
+             WHERE s.session_ref=?1 AND json_extract(s.record,'$.lineage')=?2
+               AND json_extract(s.record,'$.state')='accepted'
+               AND (COALESCE(json_extract(s.record,'$.delivered.as'),'pending')='pending'
+                    OR json_extract(s.record,'$.reconcile_deadline_ms') IS NOT NULL)",
+        )?;
+        let rows = sends.query_map(params![self.session_ref, lineage], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut held = 0;
+        for row in rows {
+            let (run, handed, unhanded_prompt) = row?;
+            if handed {
+                // A prompt can reach the host before observation marks its run
+                // active. Count it once, even if more than one send joins it.
+                active += usize::from(pending.remove(&run));
+            } else if unhanded_prompt {
+                held += 1;
+            }
+        }
+        Ok((active, held))
     }
 }
 

@@ -1,10 +1,9 @@
 //! A planned host update holds only sends that would start a turn on that host.
 //! The hold also covers the time between the old holder's stop and the new host's readiness.
 
-use super::{held_ends::HeldHost, Error, Runner, SendRecord, SendState, SessionRecord};
+use super::{held_ends::HeldHost, Error, Runner, SessionRecord};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
-use thalamus_harness::ledger::ReceiptState;
 use tokio::time::Instant;
 
 #[derive(Default)]
@@ -189,49 +188,17 @@ impl Runner {
 
     fn drain_work(&self, host: &HeldHost) -> Result<Work, Error> {
         let mut work = Work::default();
-        for reference in self.store.session_refs()? {
-            let Some((turns, held)) = self.store.snapshot(&reference, |tx| {
-                let Some(session) = tx
-                    .session::<SessionRecord>()?
-                    .filter(|session| host.runs(session))
+        for reference in self.store.outstanding_turn_session_refs()? {
+            let Some((turns, held)) = self.store.sweep_facts(&reference, |tx, session| {
+                let Some(session) =
+                    session.filter(|s| host.runs_on(&s.harness, s.content.as_ref()))
                 else {
                     return Ok(None);
                 };
-                let mut turns = tx
-                    .live_runs::<super::read::RunMeta>()?
-                    .into_iter()
-                    .filter(|run| {
-                        run.lineage == session.lineage
-                            && matches!(run.state.as_str(), "active" | "paused")
-                    })
-                    .map(|run| run.run_id)
-                    .collect::<std::collections::BTreeSet<_>>();
-                let mut held = 0;
-                for send in tx.live_sends_on::<SendRecord>(&session.lineage)? {
-                    let receipt = tx.delivery_receipt(&send.delivery_id)?;
-                    if receipt.is_some_and(|receipt| {
-                        matches!(
-                            receipt.state,
-                            ReceiptState::HandedToHost
-                                | ReceiptState::OutcomeUnknown
-                                | ReceiptState::Landed { .. }
-                        )
-                    }) {
-                        // A prompt can reach the host before its pending run becomes active.
-                        if tx
-                            .run::<super::RunRecord>(&send.run_id)?
-                            .is_some_and(|run| run.state == "pending")
-                        {
-                            turns.insert(send.run_id);
-                        }
-                    } else if send.state == SendState::Accepted
-                        && send.delivered.is_none()
-                        && send.prompt.is_some()
-                    {
-                        held += 1;
-                    }
+                if session.expired_at.is_none() && !tx.has_window_on(&session.lineage)? {
+                    return Ok(None);
                 }
-                Ok(Some((turns.len(), held)))
+                tx.drain_counts(&session.lineage).map(Some)
             })?
             else {
                 continue;
