@@ -1,0 +1,1 @@
+{"answer":"PROBE_DONE","finish":"end_turn","usage":{"by_model":[{"input_tokens":1,"model":"claude-opus-5-5","output_tokens":1,"provider":"claude","steps":1,"unreported_steps":0,"variant":"high"}],"input_tokens":1,"output_tokens":1,"steps":1,"unreported_steps":0}}
