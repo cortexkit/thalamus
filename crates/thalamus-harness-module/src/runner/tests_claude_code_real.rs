@@ -2738,7 +2738,12 @@ async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write(
             );
             match results.get(id) {
                 Some(decision) => {
-                    assert!(call["finished_at"].is_u64(), "{call}");
+                    // A call run while its message was keyed by content hash has no times:
+                    // the tool lane recorded it under that key.
+                    assert!(
+                        call["finished_at"].is_u64() || call["started_at"].is_null(),
+                        "{call}"
+                    );
                     let refused = matches!(decision.as_str(), Some("deny" | "denied" | "reject"));
                     assert_eq!(call["unanswered"] == "denied", refused, "{call}");
                 }
