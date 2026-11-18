@@ -226,32 +226,25 @@ fn private_file(path: &Path) -> io::Result<fs::File> {
 }
 
 fn copy_database(source: &Path, target: &Path) -> io::Result<()> {
+    // On macOS the standard library's copy clones the file when the volume supports it
+    // (APFS), so a large database copies in constant time there too.
     #[cfg(target_os = "macos")]
-    if clone_macos(source, target).is_ok() {
+    {
         use std::os::unix::fs::PermissionsExt;
+        fs::copy(source, target)?;
         fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
         return fs::File::open(target)?.sync_all();
     }
-    let mut input = fs::File::open(source)?;
-    let mut output = private_file(target)?;
-    #[cfg(target_os = "linux")]
-    if rustix::fs::ioctl_ficlone(&output, &input).is_ok() {
-        return output.sync_all();
-    }
-    io::copy(&mut input, &mut output)?;
-    output.sync_all()
-}
-
-#[cfg(target_os = "macos")]
-fn clone_macos(source: &Path, target: &Path) -> io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let target = CString::new(target.as_os_str().as_bytes())?;
-    // Both C strings remain live for the call, and the target is in our private staging directory.
-    if unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), 0) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut input = fs::File::open(source)?;
+        let mut output = private_file(target)?;
+        #[cfg(target_os = "linux")]
+        if rustix::fs::ioctl_ficlone(&output, &input).is_ok() {
+            return output.sync_all();
+        }
+        io::copy(&mut input, &mut output)?;
+        output.sync_all()
     }
 }
 
