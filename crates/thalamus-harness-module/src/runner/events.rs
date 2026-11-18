@@ -1639,6 +1639,7 @@ impl Runner {
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
+                        structured_request: None,
                         // Provisional, as for a send's run: the head reports a run whose
                         // prompt was handed to the host as active before it lands, and
                         // its stamp then. Landing overwrites it from the plan in effect.
@@ -3013,6 +3014,37 @@ impl Runner {
                     host_failed.insert(run.run_id.clone());
                 }
                 run.ended_at = Some(now);
+                if let Some(frozen) = &run.structured_request {
+                    let text = rows
+                        .as_ref()
+                        .zip(attribution.as_ref())
+                        .and_then(|(rows, owners)| {
+                            rows.iter()
+                                .zip(owners)
+                                .rev()
+                                .find(|(row, owner)| {
+                                    owner.as_deref() == Some(run.run_id.as_str())
+                                        && row.role == "assistant"
+                                        && row.error.is_none()
+                                })
+                                .map(|(row, _)| {
+                                    cortexkit_role_llm_runner::run::join_text_parts(&row.text)
+                                })
+                        })
+                        .unwrap_or_default();
+                    let produced = if run.state == "completed"
+                        && frozen.mode
+                            == cortexkit_role_llm_runner::structured_output::Mode::FinalText
+                    {
+                        super::structured::Produced::FinalText(&text)
+                    } else {
+                        super::structured::Produced::Nothing
+                    };
+                    run.structured_output = Some(
+                        serde_json::to_value(frozen.result(produced, vec![]))
+                            .expect("structured result is JSON"),
+                    );
+                }
                 changed_runs.insert(run.run_id.clone());
                 session.last_activity = now;
                 let mut event =
@@ -3174,6 +3206,7 @@ impl Runner {
                 started_at: None,
                 ended_at: None,
                 structured_output: None,
+                structured_request: None,
                 // Provisional, as for a send's run: landing fixes them from the plan in
                 // effect as the run starts.
                 rich_ui: super::rich_ui::for_start(&session),
@@ -4152,6 +4185,7 @@ impl Runner {
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
+                        structured_request: None,
                         // Provisional, as for a send's run: landing fixes them from the
                         // plan in effect as the run starts.
                         rich_ui: super::rich_ui::for_start(session),

@@ -200,7 +200,7 @@ export type ToolOutcome =
 // `rides`, on a settled call's answer, lists the sends the module delivered with this
 // call's result, as a plan lists them on the call's tool part: the request that carries
 // the result appends each one's text to it, whether or not that request asks.
-export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome; step_asks?: string; rides?: Ride[] };
+export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome; step_asks?: string; rides?: Ride[]; run_over?: true };
 
 // One live session of a project folder, as `/oc2/registrations` answers it: its plan tools
 // as `/oc2/surface` gives them, and the names its gate lets through.

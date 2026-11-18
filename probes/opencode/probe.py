@@ -190,6 +190,15 @@ class Mock(BaseHTTPRequestHandler):
                 "tool_calls": [{"id": "call_absent", "type": "function", "function": {
                     "name": "todowrite", "arguments": '{"todos":[]}'}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "TWO_STEP_SUBMIT" in text and not any(m.get("tool_call_id") == "call_submit" for m in messages):
+            # A normal tool step first, then submit: both requests must carry exactly
+            # the same submit_result definition from the run's frozen schema.
+            first = not any(m.get("role") == "tool" for m in messages)
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": "call_probe" if first else "call_submit", "type": "function", "function": {
+                    "name": "bash" if first else "submit_result",
+                    "arguments": '{"command":"printf BEFORE_SUBMIT","description":"Print a probe marker"}' if first else '{"verdict":"pass"}'}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif "SUBMIT_TURN" in text and not any(m.get("role") == "tool" for m in messages):
             # One step with a call before submit_result and one after it, for the
             # runner's structured output (llm-runner 9.4).

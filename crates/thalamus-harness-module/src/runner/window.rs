@@ -287,11 +287,11 @@ impl Runner {
             state["cut"] = json!(head.cut);
             // A session answering its structured output as final text records its replies
             // as never cleaned, so every exposure keeps that text as the model wrote it.
-            state["raw_replies"] = json!(super::structured::raw_final_text(&session.frozen));
             state["acked"] = json!(acked);
             let newest = tx.newest_entry_run(&session.lineage)?.flatten();
             let mut run: Option<super::read::RunMeta> = match newest.as_deref() { Some(id) => tx.run_state(id)?, None => None };
             if run.is_none() {run=tx.live_runs::<super::read::RunMeta>()?.into_iter().rev().find(|run|run.state=="active");}
+            state["raw_replies"] = json!(run.as_ref().and_then(|run| run.structured_request.as_ref()).is_some_and(|r| r.mode == cortexkit_role_llm_runner::structured_output::Mode::FinalText));
             let facts=match &run {Some(run)=>tx.run_facts(&session.lineage,&run.run_id)?,None=>None};
             let steps=facts.as_ref().map_or(0,|facts|facts.completed_steps);
             // Wire limits must be exact JavaScript integers. OpenCode still applies

@@ -332,6 +332,11 @@ impl HeadTools {
             .as_str()
             .filter(well_formed)
             .ok_or("invalid_request")?;
+        if op == ToolOp::Execute {
+            if let Some(reply) = self.runner.structured_tool_call(reference, value).await? {
+                return Ok(reply);
+            }
+        }
         // A call the host names by a durable key apart from the model's call id (a model
         // may reuse a call id) is recorded, and runs at most once whatever replies are
         // lost (`durable`). One without is known by its call id, in memory only.

@@ -31,6 +31,7 @@ mod plugin_loader_versions;
 mod promote;
 mod send_answers_early;
 mod steer_before_start;
+mod structured_output;
 mod subscribe_replay_reach;
 mod tool_result_views;
 

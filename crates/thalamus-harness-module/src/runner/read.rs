@@ -607,7 +607,7 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
         return None;
     }
     match item["state"]["error"]["message"].as_str()? {
-        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT => {
+        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT | "skipped_after_submit" => {
             Some(cortexkit_role_llm_runner::tool_calls::outcomes::NOT_EXECUTED)
         }
         crate::opencode2::endpoint::TOOL_NOT_SELECTED => {
@@ -734,6 +734,8 @@ pub(super) struct RunMeta {
     #[serde(default)]
     pub structured_output: Option<Value>,
     #[serde(default)]
+    pub structured_request: Option<super::structured::Frozen>,
+    #[serde(default)]
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
 }
 impl RunMeta {
@@ -799,18 +801,18 @@ fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::Last
     Some(head)
 }
 
-/// The `structured_output` result of an ended run of a session that froze the member:
+/// The `structured_output` result of an ended run that froze the member:
 /// the one fixed when a `submit_result` call ended the run, the validated final text of
 /// a completed `final_text` run, and `absent` for every other ending. `None` while the
-/// run is still going, and for a session admitted without the member.
+/// run is still going, and for a run admitted without the member.
 fn structured_of(
-    session: &SessionRecord,
+    _session: &SessionRecord,
     run: &RunMeta,
     final_text: Option<&str>,
 ) -> Option<cortexkit_role_llm_runner::structured_output::StructuredOutputResult> {
-    use super::structured::{result, Produced};
+    use super::structured::Produced;
     use cortexkit_role_llm_runner::structured_output::Mode;
-    let request = super::structured::of_session(&session.frozen)?;
+    let request = run.structured_request.as_ref()?;
     if !run.terminal() {
         return None;
     }
@@ -821,7 +823,7 @@ fn structured_of(
         (Mode::FinalText, "completed", Some(text)) => Produced::FinalText(text),
         _ => Produced::Nothing,
     };
-    Some(result(&request, produced, Vec::new()))
+    Some(request.result(produced, Vec::new()))
 }
 
 /// A page envelope's `delivered_as`, as an entry stores it.
@@ -2335,7 +2337,7 @@ impl Runner {
                 value["final_step_finish_reason"] = json!(finish);
             }
             // The same result `run.result` serves, read from it so the two always agree.
-            if super::structured::of_session(&session.frozen).is_some() {
+            if run.structured_request.is_some() {
                 let result = self.run_result_of(session_ref, session, run).await?;
                 if let Some(structured) = result.get("structured_output") {
                     value["structured_output"] = structured.clone();
@@ -2417,7 +2419,10 @@ impl Runner {
                 // The final text as every exposure shows it: cleaned of tag notation
                 // when this run rendered tags, as written otherwise, and never cleaned
                 // when it is a structured output's final text.
-                let clean = run.tag_rendered && !super::structured::raw_final_text(&session.frozen);
+                let clean = run.tag_rendered
+                    && !run.structured_request.as_ref().is_some_and(|r| {
+                        r.mode == cortexkit_role_llm_runner::structured_output::Mode::FinalText
+                    });
                 let parts: Vec<String> = row
                     .text
                     .iter()

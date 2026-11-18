@@ -253,12 +253,6 @@ pub const GROUPS: &[&str] = &[
     groups::USER_COMMANDS,
     groups::ATTACHMENTS,
     groups::ADOPT,
-    // `submit_tool` and `final_text`, frozen per session (`structured`).
-    groups::STRUCTURED_OUTPUT,
-    // OpenCode dispatches each call as its part finishes streaming, so a call the model
-    // emitted before `submit_result` may already have run; only later calls are skipped.
-    groups::SUBMIT_STREAMED_SIBLINGS,
-    groups::STRUCTURED_OUTPUT_PER_SESSION,
     // The session's spend, counted once per step as it is stored (`store::session_usage`).
     groups::SESSION_USAGE,
     // The caller's own send grant, from the session's plan.
@@ -580,6 +574,8 @@ pub const OPS_PI: &[&str] = &[
 /// shape or need plugin behaviour OpenCode 2's plugin doesn't have yet, so they aren't
 /// declared.
 pub const GROUPS_OPENCODE2: &[&str] = &[
+    groups::STRUCTURED_OUTPUT,
+    groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
     groups::ADOPT,
     groups::QUEUE,
@@ -1013,7 +1009,15 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     }
     groups_for_harness(harness).contains(&group)
         && (SEND_PROMOTE_DECLARED || group != groups::SEND_PROMOTE)
+        && (STRUCTURED_OUTPUT_DECLARED
+            || !matches!(
+                group,
+                groups::STRUCTURED_OUTPUT | groups::SUBMIT_STREAMED_SIBLINGS
+            ))
 }
+
+/// Kept off until prefrontal's readers accept `test-vectors/structured-output-v1`.
+const STRUCTURED_OUTPUT_DECLARED: bool = false;
 
 /// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
 /// §9.24): every build does, now that the conformance kit's promotion cases pass.
@@ -1027,8 +1031,13 @@ pub fn declared(list: &[&'static str]) -> Vec<&'static str> {
     list.iter()
         .copied()
         .filter(|item| {
-            SEND_PROMOTE_DECLARED
-                || (*item != groups::SEND_PROMOTE && *item != ops::SESSION_PROMOTE)
+            (SEND_PROMOTE_DECLARED
+                || (*item != groups::SEND_PROMOTE && *item != ops::SESSION_PROMOTE))
+                && (STRUCTURED_OUTPUT_DECLARED
+                    || !matches!(
+                        *item,
+                        groups::STRUCTURED_OUTPUT | groups::SUBMIT_STREAMED_SIBLINGS
+                    ))
         })
         .collect()
 }
@@ -1752,11 +1761,14 @@ pub(crate) struct RunRecord {
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
-    /// A `submit_tool` run that ended by its counted `submit_result` call: the
-    /// `structured_output` result, fixed when it ended. Other runs of a session that
-    /// froze `structured_output` derive theirs when read ([`structured`]).
+    /// The structured-output result fixed at the run's end. Readers also derive an
+    /// absent result for endings written by older builds that did not record one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<Value>,
+    /// The run's admitted schema bytes and enforcement. Unknown JSON members are
+    /// ignored by older builds, so this addition does not raise the store version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_request: Option<structured::Frozen>,
     /// The rich UI stamp of the plan in effect when the run started, fixed then: a
     /// later plan change never restamps it. Absent for an unstamped plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1852,6 +1864,8 @@ pub struct Runner {
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     cache: cache_policy::State,
+    submitted: Mutex<BTreeMap<(String, String), structured::Submission>>,
+    structured_output_enabled: std::sync::atomic::AtomicBool,
     lifecycle: lifecycle::Lifecycle,
     late_landing_proofs: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
@@ -2248,6 +2262,10 @@ impl Runner {
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
+            submitted: Mutex::default(),
+            structured_output_enabled: std::sync::atomic::AtomicBool::new(
+                STRUCTURED_OUTPUT_DECLARED,
+            ),
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
@@ -2856,6 +2874,7 @@ impl Runner {
                     .store
                     .snapshot(&binding.session_ref()?, |tx| tx.admission())?;
                 delivery::check_notice_yield(binding, object, admission.as_ref())?;
+                self.structured_preflight(binding, object)?;
             }
         }
         if method != ops::ROLE_DESCRIBE
@@ -2965,12 +2984,13 @@ impl Runner {
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {
+                    let description = self.describe_structured_output(
+                        binding,
+                        describe_opencode2_with(self.turn_system_cleared()),
+                    );
                     return text(self.describe_restart_survival(
                         binding,
-                        self.describe_cache_policy(
-                            crate::opencode2::HARNESS,
-                            describe_opencode2_with(self.turn_system_cleared()),
-                        ),
+                        self.describe_cache_policy(crate::opencode2::HARNESS, description),
                     ));
                 }
                 // Advertised limits must be enforced by every registered host.

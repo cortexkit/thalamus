@@ -1,25 +1,14 @@
-//! `structured_output` (llm-runner §9.4) on OpenCode 1: a run asked for a JSON value
-//! shaped by a JSON Schema.
-//!
-//! The member is fixed when the session is admitted, like the run limits
-//! ([`super::run_params`]): the host registers `submit_result` with the schema when it
-//! starts, and OpenCode 1 cannot change a host's tool definitions afterwards, so a run
-//! with another schema, or with none, would still be offered the first one. A later
-//! send therefore repeats the member exactly; one that omits it or differs is refused
-//! naming `structured_output`. The contract asks callers to do exactly that once a
-//! session has used a schema, because dropping or changing it loses the cached prompt.
-//!
-//! `submit_tool`: OpenCode 1's plugin offered `submit_result` with the schema as its
-//! input schema and answered it itself, so a run ended `completed` after the step that
-//! submitted. No host offers `submit_result` now (none reads the launch's `submit`
-//! definition), so no run ends by a submission and such a run's result reads `absent`.
-//!
-//! `final_text`: only on a run offered no tools, which the contract's own check
-//! enforces. The run's final text is parsed and validated.
-//!
-//! Enforcement is `best_effort` with `host_unsupported` for both modes: OpenCode gives
-//! a plugin no way to send the schema in a constrained form (no strict tool or response
-//! format), whatever the route supports, so this runner never claims enforcement.
+//! Per-run structured output on OpenCode 2. The lane's provisional answers are kept
+//! in memory; intake reconstructs the terminal result from the stored submit step,
+//! committing its calls and the run end together, including after a restart.
+mod intake;
+mod lane;
+pub(super) use intake::finish_step;
+pub(super) use lane::Submission;
+#[cfg(test)]
+mod tests;
+
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use cortexkit_role_llm_runner::structured_output::{
@@ -34,10 +23,10 @@ const SUBMIT_DESCRIPTION: &str = "Submit the task's result. Its input is the res
 shaped by this tool's input schema. Calling this tool ends the task: call it once, \
 when the work is done, and make no other tool call after it.";
 
-/// The session's `structured_output`, decoded from the send, or `None` when the send
+/// The run's `structured_output`, decoded from the send, or `None` when the send
 /// names none. A malformed member is refused naming its field.
 pub(super) fn parse(object: &Map<String, Value>) -> Result<Option<StructuredOutput>, Refusal> {
-    let Some(value) = object.get(FIELD).filter(|v| !v.is_null()) else {
+    let Some(value) = object.get(FIELD) else {
         return Ok(None);
     };
     let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
@@ -56,17 +45,15 @@ pub(super) fn admit(request: &StructuredOutput, tools: &[String]) -> Result<(), 
     Ok(())
 }
 
-/// A later send's member against the one the session froze (`structured_output_per_session`):
-/// the same mode, name and schema, the schema compared by its JCS bytes, or the send is
-/// refused naming `structured_output`. Absent on both is the same member.
+/// A joining steer may omit the member, but cannot replace the running request.
 pub(super) fn check_follow(
     object: &Map<String, Value>,
-    frozen: &Map<String, Value>,
+    frozen: Option<&Frozen>,
 ) -> Result<(), Refusal> {
     // A malformed member names its own field before the comparison does.
     let sent = parse(object)?;
-    let same = match (sent, of_session(frozen)) {
-        (None, None) => true,
+    let same = match (sent, frozen.map(Frozen::request)) {
+        (None, _) => true,
         (Some(sent), Some(frozen)) => {
             sent.mode == frozen.mode
                 && sent.name == frozen.name
@@ -78,6 +65,51 @@ pub(super) fn check_follow(
         return Err(Refusal::invalid(FIELD));
     }
     Ok(())
+}
+
+/// Stored additively on the record that admits a run. Rendering decodes the schema
+/// from its canonical bytes, never from a later send or a session-wide setting.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Frozen {
+    pub mode: Mode,
+    pub name: Option<String>,
+    pub schema_jcs: String,
+    pub enforcement: String,
+    pub reason: String,
+}
+
+impl Frozen {
+    pub(super) fn new(request: &StructuredOutput) -> Result<Self, Refusal> {
+        Ok(Self {
+            mode: request.mode,
+            name: request.name.clone(),
+            schema_jcs: String::from_utf8(request.schema_jcs().map_err(Refusal::invalid)?)
+                .expect("JCS is UTF-8"),
+            enforcement: enforcement::BEST_EFFORT.into(),
+            reason: reasons::HOST_UNSUPPORTED.into(),
+        })
+    }
+
+    pub(super) fn request(&self) -> StructuredOutput {
+        let mut request = StructuredOutput::new(
+            self.mode,
+            serde_json::from_str(&self.schema_jcs).expect("admitted JCS is JSON"),
+        );
+        request.name = self.name.clone();
+        request
+    }
+
+    pub(super) fn result(
+        &self,
+        produced: Produced<'_>,
+        skipped: Vec<SkippedSibling>,
+    ) -> StructuredOutputResult {
+        let mut result = result(&self.request(), produced, skipped);
+        result.enforcement = self.enforcement.clone();
+        result.reason = Some(self.reason.clone());
+        debug_assert_eq!(result.well_formed(), Ok(()));
+        result
+    }
 }
 
 /// The session's frozen member, if it froze one.
@@ -134,6 +166,7 @@ pub(super) enum Produced<'a> {
     Nothing,
     /// A completed `final_text` run's joined final text.
     FinalText(&'a str),
+    Submit(Value),
 }
 
 /// The run's `structured_output` result (`run.result` and `run.status`).
@@ -155,6 +188,7 @@ pub(super) fn result(
     };
     let value = match produced {
         Produced::Nothing => return finish(base(validation::ABSENT), Vec::new()),
+        Produced::Submit(value) => value,
         Produced::FinalText(text) => match serde_json::from_str::<Value>(text) {
             Ok(value) => value,
             Err(error) => {
@@ -179,7 +213,7 @@ pub(super) fn result(
 }
 
 #[cfg(test)]
-mod tests {
+mod legacy_tests {
     use super::*;
 
     fn submit(schema: Value) -> StructuredOutput {
@@ -191,26 +225,23 @@ mod tests {
     }
 
     #[test]
-    fn a_later_send_repeats_the_member_or_is_refused_naming_it() {
+    fn a_joining_steer_cannot_replace_the_frozen_member() {
         let value = json!({"mode":"submit_tool","schema":object_schema()});
         let frozen: Map<String, Value> = [(FIELD.to_owned(), value.clone())].into_iter().collect();
         let same: Map<String, Value> = frozen.clone();
-        assert!(check_follow(&same, &frozen).is_ok());
-        for sent in [
-            Map::new(),
-            [(
-                FIELD.to_owned(),
-                json!({"mode":"submit_tool","schema":{"type":"object"}}),
-            )]
-            .into_iter()
-            .collect(),
+        let frozen = Frozen::new(&parse(&frozen).unwrap().unwrap()).unwrap();
+        assert!(check_follow(&same, Some(&frozen)).is_ok());
+        for value in [
+            json!({"mode":"submit_tool","schema":{"type":"object"}}),
+            json!({"mode":"final_text","schema":object_schema()}),
         ] {
-            let refusal = check_follow(&sent, &frozen).unwrap_err();
+            let sent = [(FIELD.to_owned(), value)].into_iter().collect();
+            let refusal = check_follow(&sent, Some(&frozen)).unwrap_err();
             assert_eq!(refusal.detail.as_ref().unwrap()["field"], FIELD);
         }
-        // A session that froze none refuses a later send that names one.
-        assert!(check_follow(&frozen, &Map::new()).is_err());
-        assert!(check_follow(&Map::new(), &Map::new()).is_ok());
+        // A run that froze none refuses a joining send that names a schema.
+        assert!(check_follow(&same, None).is_err());
+        assert!(check_follow(&Map::new(), Some(&frozen)).is_ok());
         // The schema is compared by its JCS bytes: member order doesn't matter.
         let reordered: Map<String, Value> = [(
             FIELD.to_owned(),
@@ -218,7 +249,7 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        assert!(check_follow(&reordered, &frozen).is_ok());
+        assert!(check_follow(&reordered, Some(&frozen)).is_ok());
         // A name the first send didn't carry is a different member.
         let named: Map<String, Value> = [(
             FIELD.to_owned(),
@@ -226,7 +257,7 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        assert!(check_follow(&named, &frozen).is_err());
+        assert!(check_follow(&named, Some(&frozen)).is_err());
     }
 
     #[test]

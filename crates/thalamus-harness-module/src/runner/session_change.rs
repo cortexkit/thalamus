@@ -1249,14 +1249,15 @@ impl Runner {
         let due = session.change.pending.as_ref().filter(|pending| {
             !pending.surfaces().is_empty() && ready(&session, pending, self.now())
         });
-        Ok(match due {
+        let value = match due {
             Some(pending) => {
                 tracing::info!(target: "runner", session = %session_ref,
                     generation = pending.generation, "offered a plan change for install in place");
                 install_offer(&session, pending)
             }
             None => surface(&session),
-        })
+        };
+        self.structured_surface(session_ref, value)
     }
 
     /// The session's surface in effect, offering no pending change: what a later model
@@ -1267,7 +1268,7 @@ impl Runner {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
-        Ok(surface(&session))
+        self.structured_surface(session_ref, surface(&session))
     }
 
     /// [`Self::surface_in_effect`] read from the session's record without taking its lock:
@@ -1277,7 +1278,7 @@ impl Runner {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
-        Ok(surface(&session))
+        self.structured_surface(session_ref, surface(&session))
     }
 
     /// The run a host is starting: the one pending run whose starting prompt the host

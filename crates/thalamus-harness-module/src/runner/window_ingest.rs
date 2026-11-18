@@ -466,14 +466,14 @@ impl Runner {
                 for owner in owners.iter().flatten() {
                     if !policy.contains_key(owner) {
                         if let Some(run) = tx.run_state::<super::RunRecord>(owner)? {
-                            policy.insert(owner.clone(), run.tag_rendered);
+                            policy.insert(owner.clone(), (run.tag_rendered,
+                                run.structured_request.as_ref().is_some_and(|r| r.mode == cortexkit_role_llm_runner::structured_output::Mode::FinalText)));
                         }
                     }
                 }
                 Ok(policy)
             })
             .map_err(unreadable!())?;
-        let raw_replies = super::structured::raw_final_text(&session.frozen);
         let inputs: Vec<_> = raw
             .iter()
             .zip(&tags)
@@ -500,12 +500,15 @@ impl Runner {
                         // A session answering its structured output as final text stores
                         // every reply as never cleaned, whatever the plugin reported: that
                         // text is the output, and a tag-like string inside it is the value.
-                        tag_rendered: !raw_replies
+                        tag_rendered: !owner
+                            .as_ref()
+                            .and_then(|id| policy.get(id))
+                            .is_some_and(|(_, raw)| *raw)
                             && message.tag_rendered.unwrap_or_else(|| {
                                 owner
                                     .as_ref()
                                     .and_then(|owner| policy.get(owner))
-                                    .copied()
+                                    .map(|(tags, _)| *tags)
                                     .unwrap_or(session.render_tags)
                             }),
                     },
@@ -754,6 +757,9 @@ impl Runner {
                     ) {
                         closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
                     }
+                    if session.harness == crate::opencode2::HARNESS {
+                        super::structured::finish_step(tx, codec, &message.message, owner, now)?;
+                    }
                 }
                 self.window_step_evidence(tx, &batch.steps)?;
                 let (_, mut state) = tx.transport()?;
@@ -833,6 +839,7 @@ impl Runner {
                 self.store.window_changed(session_ref);
                 "window_ingest_failed"
             })?;
+        self.forget_committed_submissions(session_ref);
         if let Some(run_id) = started_person {
             // A crash after recording the start can leave this metadata-only change
             // pending for one more run; no model-request bytes depend on the write.
@@ -1037,6 +1044,7 @@ fn person_run(
         started_at: Some(now),
         ended_at: None,
         structured_output: None,
+        structured_request: None,
         rich_ui: super::rich_ui::of_frozen(&session.frozen),
         // A run the person started in the host carries no decision, and runs under
         // whatever model the host has in use.

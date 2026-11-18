@@ -253,7 +253,9 @@ const DEADLINE_FIELD: &str = "expires_at_ms";
 
 /// The digest of every member that makes up a send's identity. `delivery` is part of it,
 /// with an absent value meaning `queue`.
-fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>, Refusal> {
+pub(super) fn field_digests(
+    object: &Map<String, Value>,
+) -> Result<BTreeMap<String, String>, Refusal> {
     let mut fields = BTreeMap::new();
     for (name, value) in object.iter().filter(|(k, v)| {
         // A `session_class` label is ignored by this runner, which doesn't declare its
@@ -275,7 +277,10 @@ fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>
 /// Records hold such a mark's digest as it was sent, so it is set aside here, on both
 /// sides, never left out of what is stored: a record kept before this rule still
 /// matches its exact retry.
-fn reused_field(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Option<String> {
+pub(super) fn reused_field(
+    old: &BTreeMap<String, String>,
+    new: &BTreeMap<String, String>,
+) -> Option<String> {
     let unset = composition_digest(&Value::Bool(false)).ok();
     let member = |fields: &BTreeMap<String, String>, name: &str| -> Option<String> {
         fields
@@ -1046,6 +1051,10 @@ impl Runner {
             return Err(super::recovery_reads::recovering());
         }
 
+        // Decode, check declaration and compile before waking or observing the host:
+        // every structured-output refusal leaves the store untouched.
+        self.structured_admit(binding.harness(), &object, record.as_ref())?;
+
         // A top-level cache policy is checked before anything is written, the wake of a
         // parked session below included: only a planless session's creating send carries
         // one (`cache_policy`). A send to an expired session creates it afresh.
@@ -1060,6 +1069,17 @@ impl Runner {
             delivery::prepare(binding, record.as_ref(), &request, &describe, || {
                 numbering.clone()
             })?;
+        if prepared.1 == "steer"
+            || prepared.2.as_ref().is_some_and(|order| {
+                order
+                    .modes
+                    .contains(&cortexkit_role_llm_runner::delivery_order::Mode::Steer)
+            })
+        {
+            if let Some(run) = self.structured_run(&session_ref)? {
+                super::structured::check_follow(&object, run.structured_request.as_ref())?;
+            }
+        }
         if record
             .as_ref()
             .is_some_and(|session| session.parked || session.parked_recovery)
@@ -1681,7 +1701,7 @@ impl Runner {
             native_id: head.clone(),
             open_id: launch_id(session_ref, lineage_no, 0),
             no_tools: limits.no_tools,
-            submit: structured.as_ref().and_then(super::structured::submit_tool),
+            submit: None,
             agent,
             host_text_rules: selected_host.host_text_rules(),
         };
@@ -1818,15 +1838,6 @@ impl Runner {
             baseline.applied_generation,
         );
         super::cache_policy::accept(&mut frozen, cache.as_ref());
-        if let Some(value) = object
-            .get(cortexkit_role_llm_runner::structured_output::FIELD)
-            .filter(|v| !v.is_null())
-        {
-            frozen.insert(
-                cortexkit_role_llm_runner::structured_output::FIELD.to_owned(),
-                value.clone(),
-            );
-        }
         let lineage = format!(
             "lin_{}",
             short(&format!(
@@ -1985,6 +1996,10 @@ impl Runner {
             client_message_id(&object)?,
             route_decision_id(&object)?,
             first_model,
+            structured
+                .as_ref()
+                .map(super::structured::Frozen::new)
+                .transpose()?,
             Some(interactive),
             Some(reference_slots),
             super::attachments::upload_ids(&object)?,
@@ -2119,7 +2134,6 @@ impl Runner {
             None
         };
         super::run_params::check_follow(&object, &session.frozen)?;
-        super::structured::check_follow(&object, &session.frozen)?;
         if let Some(seconds) = retention {
             let limits = Retention::new(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS);
             let check = cortexkit_role_llm_runner::send::SendRequest::new(&prompt, &send_id)
@@ -2184,6 +2198,10 @@ impl Runner {
             client_message_id(&object)?,
             route_decision_id(&object)?,
             send_model,
+            super::structured::parse(&object)?
+                .as_ref()
+                .map(super::structured::Frozen::new)
+                .transpose()?,
             None,
             None,
             super::attachments::upload_ids(&object)?,
@@ -2214,6 +2232,7 @@ impl Runner {
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
         send_model: Option<RunModel>,
+        structured_request: Option<super::structured::Frozen>,
         interactive: Option<bool>,
         reference_slots: Option<super::output_refs::Catalog>,
         uploads: Vec<String>,
@@ -2234,6 +2253,7 @@ impl Runner {
             client_message_id,
             route_decision_id,
             send_model,
+            structured_request,
             interactive,
             reference_slots,
             uploads,
@@ -2261,6 +2281,7 @@ impl Runner {
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
         send_model: Option<RunModel>,
+        structured_request: Option<super::structured::Frozen>,
         interactive: Option<bool>,
         reference_slots: Option<super::output_refs::Catalog>,
         uploads: Vec<String>,
@@ -2432,6 +2453,14 @@ impl Runner {
         // A run keeps the decision it started under: a joining send may omit it, but
         // may not name another one.
         if may_join {
+            if structured_request.as_ref().is_some_and(|sent| {
+                Some(sent)
+                    != active
+                        .as_ref()
+                        .and_then(|run| run.structured_request.as_ref())
+            }) {
+                return Err(Refusal::invalid("structured_output"));
+            }
             let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
             request.route_decision_id = route_decision_id.clone();
             // `Some(None)`: the active run started without a decision, so naming one
@@ -2603,6 +2632,7 @@ impl Runner {
                         started_at: None,
                         ended_at: Some(now),
                         structured_output: None,
+                        structured_request: structured_request.clone(),
                         rich_ui: None,
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
@@ -2635,6 +2665,7 @@ impl Runner {
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
+                        structured_request: structured_request.clone(),
                         // Provisional: the head reports a run whose prompt was handed
                         // to the host as active before it lands, and its stamp then.
                         // Landing overwrites it from the plan in effect at that point.

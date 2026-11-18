@@ -449,6 +449,7 @@ LOCAL_HOST_BINARY = {
     # and a run lists its tool calls from its stored replies.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_runs_tool_calls_are_listed",
+    "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_structured_output_freezes_tools_and_records_the_submit_lane",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text",
     # The same server: a turn of two model steps queues one step hint per step, with the
     # token counts OpenCode stored, ahead of the turn's end.

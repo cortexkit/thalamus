@@ -99,7 +99,7 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     // llm-runner 0.8 removed the `tags` group, and this build calls no compaction
     // provider, so it declares neither (a plan naming one is refused at admission).
     assert!(!decoded.declares("compaction") && !decoded.declares("tags"));
-    assert!(decoded.declares("structured_output"));
+    assert!(!decoded.declares("structured_output"));
     assert!(decoded.declares("session_change"));
     assert!(decoded.declares("call_identity"));
     // Step hints are published only for the harnesses whose own describe declares them

@@ -453,6 +453,7 @@ fn hand_over_withdrawn(
                     started_at: None,
                     ended_at: None,
                     structured_output: None,
+                    structured_request: None,
                     // Provisional, as for a send's run: landing fixes them from the plan
                     // in effect as the run starts.
                     rich_ui: super::rich_ui::for_start(session),
