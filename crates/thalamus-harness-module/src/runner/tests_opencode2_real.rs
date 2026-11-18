@@ -12863,6 +12863,13 @@ async fn a_step_needs_a_pass_unless_its_newest_message_is_stored_and_no_rewrite_
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };
     let driver = TestDriver::hosting(&f.runner, &key);
+    // A driver that just started hasn't yet checked the session's newest reply against its
+    // server: a reply stored before it was final may have changed there since.
+    assert!(
+        driver.bring_in_needed(&newest),
+        "the newest reply wasn't checked since the driver started"
+    );
+    driver.newest_reply_checked();
     assert!(
         !driver.bring_in_needed(&newest),
         "stored, with no rewrite waiting"

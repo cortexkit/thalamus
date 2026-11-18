@@ -148,20 +148,39 @@ async fn real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_p
                     .unwrap()),
         "the later streamed answer was not indexed: {later:?}"
     );
+    // OpenCode 2.3.0 marks the abandoned reply finished when the next turn starts, and the
+    // module takes it in again as the server now holds it. From then on it stays as it is:
+    // in its place, under the digest of the body the server serves.
+    let mut settled: Option<String> = None;
     for _ in 0..3 {
         rig.running.driver().bring_in(&native).await.unwrap();
+        let lineage = rig.runner.session(&reference).unwrap().unwrap().lineage;
         let stored = rig
             .runner
             .store
-            .snapshot(&reference, |tx| tx.entry_index_by_mid(&lineage, &mid))
-            .unwrap()
+            .snapshot(&reference, |tx| tx.entry_by_mid(&lineage, &mid))
+            .expect("the abandoned reply can't be read back")
             .unwrap();
         assert_eq!(
-            (stored.ordinal, &stored.entry_digest),
-            (entry.ordinal, &entry.entry_digest),
-            "the abandoned reply was stored again or changed"
+            stored.ordinal, entry.ordinal,
+            "the abandoned reply was stored again"
         );
-        assert_unsettled(&rig, &reference, &mid);
+        let now = rows(&rig, &native)
+            .into_iter()
+            .find(|row| row["id"] == mid)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored.raw).unwrap(),
+            now,
+            "the abandoned reply is not served as the server holds it"
+        );
+        if let Some(digest) = &settled {
+            assert_eq!(
+                &stored.entry_digest, digest,
+                "the abandoned reply was taken in again with nothing changed"
+            );
+        }
+        settled = Some(stored.entry_digest);
     }
     let count = rig
         .store
@@ -174,5 +193,238 @@ async fn real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_p
         })
         .unwrap();
     assert_eq!(count, 1, "the abandoned reply must be stored once");
+    rig.running.shutdown().await;
+}
+
+/// A reply the server was writing when it stopped, cut while its `bash` call ran, as the
+/// module stored it once a new server ran.
+struct CutCall {
+    native: String,
+    reference: String,
+    mid: String,
+    /// The digest the reply was stored under: that of its body with the call running.
+    digest: String,
+}
+
+/// Whether `row` holds a tool call still running.
+fn runs_a_call(row: &Value) -> bool {
+    row["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| item["type"] == "tool" && item["state"]["status"] == "running")
+}
+
+/// Start a turn whose `bash` call the tool provider holds, kill the server while the call
+/// runs, and let the module take the session in from the new server: the reply is stored
+/// unfinished, its call still running, as the killed server left it.
+async fn cut_mid_call(rig: &Rig, binding: &super::super::Binding) -> CutCall {
+    let reference = binding.session_ref().unwrap();
+    // Only a tool answering in `tool-result/v1` can hold a call.
+    rig.provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"held": {"reason": "waiting for consent"}}),
+    );
+    // Read through a compaction provider, as Magic Context reads a session: every body
+    // it reads is checked against its digest.
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let run = started(
+        rig,
+        binding,
+        json!({
+            "prompt": "TOOL_TURN held while the server stops.", "send_id": "held",
+            "model": model(), "plan": managed
+        }),
+    )
+    .await;
+    let native = native_of(rig, binding);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mid = loop {
+        if let Some(reply) = rows(rig, &native).into_iter().find(runs_a_call) {
+            break reply["id"].as_str().unwrap().to_owned();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the model's call never ran: {:?}",
+            rows(rig, &native)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let pid = rig.running.server_pid().await.unwrap();
+    assert!(std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    new_server(rig, pid).await;
+    let left = rows(rig, &native)
+        .into_iter()
+        .find(|row| row["id"] == mid)
+        .unwrap();
+    assert!(
+        runs_a_call(&left) && !left["time"]["completed"].is_number(),
+        "the new server changed the cut reply before any turn: {left}"
+    );
+    rig.running.driver().bring_in(&native).await.unwrap();
+    assert!(
+        rig.runner.message_stored(&reference, &mid).unwrap(),
+        "the cut reply was not stored as the killed server left it"
+    );
+    let lineage = rig.runner.session(&reference).unwrap().unwrap().lineage;
+    let digest = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.entry_index_by_mid(&lineage, &mid))
+        .unwrap()
+        .unwrap()
+        .entry_digest;
+    let status = settle(&rig.runner, binding, &run, 60).await;
+    assert_ne!(status["state"], "completed", "{status}");
+    CutCall {
+        native,
+        reference,
+        mid,
+        digest,
+    }
+}
+
+fn history_version(rig: &Rig, reference: &str) -> u64 {
+    rig.store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT json_extract(record,'$.history_version') FROM harness_runner_session WHERE session_ref=?1",
+                [reference],
+                |row| row.get::<_, u64>(0),
+            )
+        })
+        .unwrap()
+}
+
+/// The stored entry of `cut`'s reply, its body read back from the server and checked
+/// against its digest as every read does.
+fn read_back(rig: &Rig, cut: &CutCall) -> Result<(String, Value), crate::Error> {
+    let lineage = rig.runner.session(&cut.reference).unwrap().unwrap().lineage;
+    let entry = rig
+        .runner
+        .store
+        .snapshot(&cut.reference, |tx| tx.entry_by_mid(&lineage, &cut.mid))?
+        .unwrap();
+    Ok((
+        entry.entry_digest,
+        serde_json::from_str(&entry.raw).unwrap(),
+    ))
+}
+
+/// OpenCode interrupted the cut reply's call, which changed its row (OpenCode 2.3.0 may
+/// also mark the reply finished then), and the module took the reply in again as the
+/// server holds it now, in a rewrite of the session's history made after `version`.
+fn assert_taken_in_again(rig: &Rig, cut: &CutCall, version: u64) {
+    let now = rows(rig, &cut.native)
+        .into_iter()
+        .find(|row| row["id"] == cut.mid)
+        .unwrap();
+    assert!(
+        !runs_a_call(&now),
+        "OpenCode did not interrupt the cut reply's call: {now}"
+    );
+    let (digest, body) = read_back(rig, cut).expect("the cut reply is not readable");
+    assert_ne!(digest, cut.digest, "the reply kept its earlier digest");
+    assert_eq!(body, now, "the reply is not served as the server holds it");
+    assert!(
+        history_version(rig, &cut.reference) > version,
+        "taking the reply in again did not raise the history version"
+    );
+}
+
+/// The live case: a pass stored the cut reply before the new server interrupted its call.
+/// The module takes the changed reply in again, so a read of it (Magic Context reads each
+/// turn's history this way) serves it instead of refusing it as changed, and the next turn
+/// runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_takes_in_again_a_cut_reply_whose_call_the_next_turn_interrupted() {
+    let rig = Rig::start_with("real-opencode2-cut-call", Some(Arc::default())).await;
+    let binding = rig.binding("ses_cutcall");
+    let cut = cut_mid_call(&rig, &binding).await;
+    let version = history_version(&rig, &cut.reference);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Answer after the server replacement.", "send_id": "later"}),
+        )
+        .await;
+    assert_eq!(
+        status["state"], "completed",
+        "the turn after the server replacement did not run: {status}"
+    );
+    assert_taken_in_again(&rig, &cut, version);
+    rig.running.shutdown().await;
+}
+
+/// The stuck case: a build without the check left the cut reply pinned to its body from
+/// before OpenCode interrupted its call, so every read of it is refused (which failed each
+/// turn of a session Magic Context reads). The next module start takes the reply in again,
+/// and the next turn runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body() {
+    use crate::opencode2::driver::provisional::UNCHECKED;
+    let mut rig = Rig::start_with("real-opencode2-cut-call-start", Some(Arc::default())).await;
+    let binding = rig.binding("ses_cutcallstart");
+    let cut = cut_mid_call(&rig, &binding).await;
+    UNCHECKED.lock().unwrap().insert(cut.native.clone());
+    // A turn whose model answers only after 30 seconds: before its model request, OpenCode
+    // marks the cut reply's call interrupted, which changes the reply's row after the
+    // module stored it. Its own reply is still being written, so the cut reply stays the
+    // newest the module stores, as with the session this repairs.
+    started(
+        &rig,
+        &binding,
+        json!({"prompt": "STALL_TURN after the server replacement.", "send_id": "stuck"}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while rows(&rig, &cut.native)
+        .iter()
+        .any(|row| row["id"] == cut.mid && runs_a_call(row))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "OpenCode never interrupted the cut reply's call"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // Every read of the reply is now refused: the state a build without the check leaves
+    // a session in.
+    read_back(&rig, &cut).expect_err("the pinned reply was read");
+    assert_eq!(
+        rig.runner
+            .newest_reply(&cut.reference)
+            .unwrap()
+            .map(|reply| reply.mid),
+        Some(cut.mid.clone()),
+        "the pinned reply is not the newest the module stores"
+    );
+    let version = history_version(&rig, &cut.reference);
+    UNCHECKED.lock().unwrap().remove(&cut.native);
+    rig.restart().await;
+    rig.running.driver().bring_in(&cut.native).await.unwrap();
+    assert_taken_in_again(&rig, &cut, version);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Answer after the module started again.", "send_id": "after"}),
+        )
+        .await;
+    assert_eq!(
+        status["state"], "completed",
+        "the turn after the start did not run: {status}"
+    );
     rig.running.shutdown().await;
 }

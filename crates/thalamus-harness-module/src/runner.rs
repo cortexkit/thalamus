@@ -52,6 +52,7 @@ pub mod plan;
 pub(crate) mod plan_notes;
 mod plan_view;
 mod promote;
+pub(crate) mod provisional_reply;
 pub(crate) mod read;
 mod record_patch;
 mod recovery;

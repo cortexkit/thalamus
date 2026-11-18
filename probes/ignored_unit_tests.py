@@ -60,6 +60,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::attest::real_claude_code_attest_resolves_view_tags_and_keeps_send_marks",
     # A real server killed during streamed output leaves a partial reply for live intake.
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_prompt",
+    # A real server killed while a reply's call runs; the next server interrupts the call.
+    "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_takes_in_again_a_cut_reply_whose_call_the_next_turn_interrupted",
+    "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body",
     # Exact first-request HTTP 400 length refusals, then normal replies, with a compaction provider.
     "thalamus-harness-module runner::tests_opencode2_real::length_refusal::real_opencode2_length_refusal_anthropic",
     "thalamus-harness-module runner::tests_opencode2_real::length_refusal::real_opencode2_length_refusal_openai",

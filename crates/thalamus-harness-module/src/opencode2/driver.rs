@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, Weak};
 use thalamus_harness_opencode::v2::Client;
 
 pub(crate) mod moved;
+pub(crate) mod provisional;
 mod schedule;
 
 /// Messages per page read from the server, and per batch handed to the runner.
@@ -84,6 +85,10 @@ pub struct Driver {
     /// Per session, the moved rows file a pass refused ([`moved`]), until a later check
     /// passes or the file is gone.
     refused: Mutex<HashMap<String, moved::Refused>>,
+    /// Per session, what the driver knows of its newest stored reply: final, or stored
+    /// before it was final, so it may still change on the server ([`provisional`]). A
+    /// session not listed has a newest reply not checked since the driver started.
+    newest_replies: Mutex<HashMap<String, provisional::NewestReply>>,
     /// For tests: `true` keeps the event stream down (it is left, and not connected
     /// again until this is `false`), and how many times it connected.
     #[cfg(test)]
@@ -109,6 +114,7 @@ impl Driver {
             rewritten: Mutex::new(HashMap::new()),
             seqs: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
+            newest_replies: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             #[cfg(test)]
             stream_down: tokio::sync::watch::channel(false).0,
@@ -383,12 +389,14 @@ impl Driver {
         self.rewritten.lock().unwrap().remove(native);
         self.seqs.lock().unwrap().remove(native);
         self.refused.lock().unwrap().remove(native);
+        self.newest_replies.lock().unwrap().remove(native);
     }
 
     /// Whether a step of `native` needs a pass before it reads the session: `false` only
     /// when `newest`, the newest message the step renders, is already stored and no
-    /// rewrite of a stored message waits for a pass, so a pass would hand the runner
-    /// nothing the step reads. Anything it can't tell answers `true`.
+    /// rewrite of a stored message waits for a pass, and the session's newest reply is
+    /// known final ([`provisional`]), so a pass would hand the runner nothing the step
+    /// reads. Anything it can't tell answers `true`.
     pub(crate) fn bring_in_needed(&self, native: &str, newest: &str) -> bool {
         if self
             .rewritten
@@ -397,6 +405,12 @@ impl Driver {
             .get(native)
             .is_some_and(|mids| !mids.is_empty())
         {
+            return true;
+        }
+        if !matches!(
+            self.newest_replies.lock().unwrap().get(native),
+            Some(provisional::NewestReply::Final(_))
+        ) {
             return true;
         }
         let (Some(runner), Some((_, reference))) =
@@ -501,6 +515,19 @@ impl Driver {
         // Noted before the server's messages are read: a reply this pass hands over drops
         // only the calls handed out before the read ([`crate::runner::DispatchMark`]).
         let read_at = runner.dispatch_mark();
+        let launched_at_ms = self.host.launched_at_ms(&client).await;
+        // A newest reply that changed on the server since it was stored is taken in again
+        // first, so the read below and every read after it find the line as the server
+        // holds it ([`provisional`]).
+        let retaken = Box::pin(self.check_newest_reply(
+            &runner,
+            &client,
+            native,
+            &reference,
+            read_at,
+            launched_at_ms,
+        ))
+        .await?;
         let record = runner
             .session(&reference)
             .map_err(|refusal| stored(format!("{refusal:?}")))?
@@ -622,13 +649,12 @@ impl Driver {
             .iter()
             .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row_hash(row))))
             .collect();
-        let launched_at_ms = self.host.launched_at_ms(&client).await;
         let handed = Handed {
             hashes,
             launched_at_ms,
         };
         let unchanged = self.handed.lock().unwrap().get(native) == Some(&handed);
-        if quiet && unchanged && !removed && !took_file {
+        if quiet && unchanged && !removed && !took_file && !retaken {
             return Ok((Activity::Unknown, false));
         }
         let kept = started.elapsed();
@@ -690,7 +716,7 @@ impl Driver {
             self.note_turn_ends(&runner, native, &reference, survivor.as_deref(), &fresh);
         }
         let host = self.host.clone();
-        ingest(
+        let stored_now = ingest(
             &runner,
             &reference,
             &lineage,
@@ -701,6 +727,7 @@ impl Driver {
         )
         .await
         .map_err(|error| handing_failure(error.to_string(), oldest))?;
+        self.note_stored_replies(native, &stored_now);
         self.handed
             .lock()
             .unwrap()
@@ -726,16 +753,16 @@ impl Driver {
             "a pass handed the runner messages");
         // The session's agent stream, if it has one, follows what this pass handed over:
         // a note never blocks, and the stream is written by its own task.
-        if removed {
+        if removed || retaken {
             crate::agent_streams::note(&reference, crate::agent_streams::Change::Removed);
         }
-        if removed || !unchanged {
+        if removed || retaken || !unchanged {
             crate::agent_streams::note(&reference, crate::agent_streams::Change::Finished);
             if activity == Activity::Idle {
                 crate::agent_streams::note(&reference, crate::agent_streams::Change::RunEnded);
             }
         }
-        Ok((activity, removed || !unchanged || took_file))
+        Ok((activity, removed || retaken || !unchanged || took_file))
     }
 
     /// Keep in the host how each turn among `fresh` ended ([`turn_ends`]), each named by
@@ -1036,7 +1063,7 @@ pub(crate) fn release_run(runner: &Runner, reference: &str) {
 /// unfinished reply from the current server are stored; the rest wait for a later pass.
 /// An unfinished reply older than `launched_at_ms` is stored as abandoned. `read_at` is where the
 /// runner's hand-outs of calls stood when the messages were read
-/// ([`Runner::batch_read_at`]).
+/// ([`Runner::batch_read_at`]). Answers what [`store_rows`] stored.
 pub(crate) async fn ingest(
     runner: &Arc<Runner>,
     reference: &str,
@@ -1045,7 +1072,7 @@ pub(crate) async fn ingest(
     read_at: crate::runner::DispatchMark,
     launched_at_ms: Option<u64>,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
-) -> Result<(), crate::Error> {
+) -> Result<Stored, crate::Error> {
     let stored = store_rows(
         runner,
         reference,
@@ -1060,7 +1087,7 @@ pub(crate) async fn ingest(
     .await?;
     settle_replies(runner, reference, &stored.replies).await;
     after_intake(runner, reference, stored.wrote).await;
-    Ok(())
+    Ok(stored)
 }
 
 /// What [`store_rows`] stored.
@@ -1071,6 +1098,9 @@ pub(crate) struct Stored {
     pub replies: Vec<Value>,
     /// The id of the unfinished reply it stopped at, when it stopped at one.
     pub stopped_at: Option<String>,
+    /// The unfinished replies it stored as they stood because the server that streamed
+    /// them was gone (`launched_at_ms`), oldest first. OpenCode may still change them.
+    pub abandoned: Vec<String>,
 }
 
 /// The first part of [`ingest`]: land the receipts of `fresh`'s delivered messages and
@@ -1109,6 +1139,7 @@ pub(crate) async fn store_rows(
     let mut replies = Vec::new();
     let mut stopped_at = None;
     let mut abandoned = std::collections::HashSet::new();
+    let mut abandoned_order = Vec::new();
     for row in fresh {
         if model_role(&row).is_none() {
             continue;
@@ -1126,6 +1157,7 @@ pub(crate) async fn store_rows(
             }) {
                 if let Some(id) = id {
                     abandoned.insert(id.to_owned());
+                    abandoned_order.push(id.to_owned());
                 }
                 messages.push(message(row)?);
                 continue;
@@ -1165,6 +1197,7 @@ pub(crate) async fn store_rows(
         wrote,
         replies,
         stopped_at,
+        abandoned: abandoned_order,
     })
 }
 
@@ -2133,6 +2166,19 @@ impl TestDriver {
     /// first, as the host answers it ([`Opencode2Host::bring_in_needed`]).
     pub(crate) fn bring_in_needed(&self, newest: &str) -> bool {
         self.driver.host.bring_in_needed(&self.native, newest)
+    }
+
+    /// Record the session's newest reply as checked and final, as a pass that read it
+    /// back finished from the server does.
+    pub(crate) fn newest_reply_checked(&self) {
+        let reference = self.driver.host.hosted(&self.native).unwrap().1;
+        let runner = self.driver.runner.upgrade().unwrap();
+        let newest = runner
+            .newest_reply(&reference)
+            .unwrap()
+            .map(|reply| reply.mid);
+        self.driver
+            .know_reply(&self.native, provisional::NewestReply::Final(newest));
     }
 
     /// Hand the driver the event OpenCode publishes when it rewrites stored message `mid`.
