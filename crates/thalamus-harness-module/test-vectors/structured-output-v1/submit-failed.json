@@ -1,0 +1,68 @@
+{
+  "run_result": {
+    "final_message": {
+      "mid": "m0004",
+      "ordinal": 2,
+      "text": ""
+    },
+    "finish": "stop",
+    "run_id": "run_de09060cdd69c851050125f5",
+    "state": "completed",
+    "structured_output": {
+      "enforcement": "best_effort",
+      "errors": [
+        "#/n: \"wrong\" is not of type \"integer\""
+      ],
+      "mode": "submit_tool",
+      "reason": "host_unsupported",
+      "skipped_siblings": [],
+      "validation": "failed",
+      "value": {
+        "n": "wrong"
+      }
+    },
+    "usage": {
+      "by_model": [
+        {
+          "model": "",
+          "provider": "",
+          "steps": 1,
+          "unreported_steps": 1
+        }
+      ],
+      "steps": 1,
+      "unreported_steps": 1
+    }
+  },
+  "run_status": {
+    "final_step_finish_reason": "stop",
+    "finish": "stop",
+    "state": "completed",
+    "structured_output": {
+      "enforcement": "best_effort",
+      "errors": [
+        "#/n: \"wrong\" is not of type \"integer\""
+      ],
+      "mode": "submit_tool",
+      "reason": "host_unsupported",
+      "skipped_siblings": [],
+      "validation": "failed",
+      "value": {
+        "n": "wrong"
+      }
+    },
+    "undelivered_steers": [],
+    "usage": {
+      "by_model": [
+        {
+          "model": "",
+          "provider": "",
+          "steps": 1,
+          "unreported_steps": 1
+        }
+      ],
+      "steps": 1,
+      "unreported_steps": 1
+    }
+  }
+}
