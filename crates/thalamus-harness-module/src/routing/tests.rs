@@ -3642,6 +3642,11 @@ fn refusal_timing_reads_each_spelling_into_its_own_member() {
         ),
         (Some(1.5), Some(7_000))
     );
+    // A wait named in milliseconds becomes whole seconds, rounded up.
+    assert_eq!(
+        refusal_timing(&json!({"retry_after_ms": 1_500, "reset_at_ms": 9_000}), 100),
+        (Some(2.0), Some(9_000))
+    );
     // A hold naming `until_ms` only: 5_100 - 100 is 5 s; 5_101 rounds up to 6 s.
     assert_eq!(
         refusal_timing(&json!({"until_ms": 5_100}), 100),

@@ -628,6 +628,11 @@ fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
         .as_u64()
         .map(|secs| secs as f64)
         .or_else(|| detail["retry_after_secs"].as_f64())
+        .or_else(|| {
+            // Some refusals name the wait in milliseconds; a caller waits whole seconds.
+            let ms = detail["retry_after_ms"].as_u64()?;
+            Some(ms.div_ceil(1000) as f64)
+        })
         .filter(|secs| secs.is_finite() && *secs >= 0.0)
         .or_else(|| {
             let until = detail["until_ms"].as_u64()?;
