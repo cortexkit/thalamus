@@ -850,8 +850,67 @@ impl DisplayState {
                 self.active.insert(key.clone());
                 self.show_as(&key, event["mid"].is_null(), part, kind, raw, Some(order));
             }
+            "tool_input_delta" => self.tool_input(event, order),
             _ => {}
         }
+    }
+
+    /// Take a chunk of a tool call's arguments as the model writes them. Readers can parse
+    /// a call's streamed arguments only from their start, so a call streams only once its
+    /// first chunk is seen, and that chunk, the first a reader gets of the call (its first
+    /// after a reset, and the whole text a new subscriber starts from), carries the call's
+    /// `tool_name`. The host names the tool on its first chunk; a call whose first chunk
+    /// came without a name isn't streamed, and readers get it once it is stored.
+    /// Arguments are shown as written: tag markers are a reply text's, not a call's.
+    fn tool_input(&mut self, event: &Value, order: u64) {
+        let live_id = event["live_id"]
+            .as_str()
+            .filter(|id| cortexkit_role_llm_runner::live::validate_live_id(id).is_ok());
+        let (Some(key), Some(part), Some(call), Some(delta)) = (
+            event["mid"].as_str().or(live_id),
+            event["part"].as_str(),
+            event["tool_call_id"].as_str(),
+            event["delta"].as_str(),
+        ) else {
+            return;
+        };
+        let live = event["mid"].is_null();
+        let slot = (key.to_owned(), part.to_owned());
+        let mut chunk = match self.parts.get_mut(&slot) {
+            Some(whole) if whole["tool_call_id"] == call && whole["tool_name"].is_string() => {
+                let joined = format!("{}{delta}", whole["delta"].as_str().unwrap_or(""));
+                whole["delta"] = json!(joined);
+                let mut chunk = whole.clone();
+                if let Some(object) = chunk.as_object_mut() {
+                    object.remove("tool_name");
+                }
+                chunk
+            }
+            Some(_) => return,
+            None => {
+                let Some(name) = event["tool_name"].as_str().filter(|name| !name.is_empty()) else {
+                    // Kept with no text, so the call's later chunks are known to have
+                    // lost their start and are dropped too.
+                    self.parts.insert(
+                        slot,
+                        json!({"type": "tool_input_delta", "tool_call_id": call, "delta": ""}),
+                    );
+                    return;
+                };
+                let mut whole = json!({"type": "tool_input_delta", "part": part,
+                    "tool_call_id": call, "tool_name": name, "delta": delta});
+                whole[if live { "live_id" } else { "mid" }] = json!(key);
+                self.parts.insert(slot, whole.clone());
+                self.active.insert(key.to_owned());
+                whole
+            }
+        };
+        if delta.is_empty() {
+            return;
+        }
+        chunk["delta"] = json!(delta);
+        chunk["_order"] = json!(order);
+        let _ = self.sender.send(chunk);
     }
 
     /// Move a message's live parts from its `live_id` to the `mid` it was stored under.
@@ -2441,6 +2500,63 @@ mod display_state_tests {
         let mut frames = raw.sender.subscribe();
         raw.canonical(&text("§60§ Tides"));
         assert_eq!(frames.try_recv().unwrap()["delta"], "§60§ Tides");
+    }
+
+    /// A tool call's arguments stream as written. Only the call's first chunk names the
+    /// tool, so a reader knows where the call's arguments begin; after a reset, and in the
+    /// text a new subscriber starts from, the first chunk names it again. A call whose first
+    /// chunk came without a name doesn't stream.
+    #[test]
+    fn a_tool_calls_arguments_stream_and_only_their_first_chunk_names_the_tool() {
+        let input = |delta: &str, name: Option<&str>| {
+            let mut event = json!({"type": "tool_input_delta", "mid": "m", "part": "1",
+                "tool_call_id": "call_1", "delta": delta});
+            if let Some(name) = name {
+                event["tool_name"] = json!(name);
+            }
+            event
+        };
+        let mut state = DisplayState {
+            clean_text: true,
+            ..DisplayState::default()
+        };
+        let mut frames = state.sender.subscribe();
+        state.canonical(&input("{\"text\":\"§6", Some("say")));
+        state.canonical(&input("0§ hi\"}", Some("say")));
+        let first = frames.try_recv().unwrap();
+        assert_eq!(first["type"], "tool_input_delta");
+        assert_eq!(first["tool_name"], "say");
+        assert_eq!(first["tool_call_id"], "call_1");
+        assert_eq!((&first["mid"], &first["part"]), (&json!("m"), &json!("1")));
+        let second = frames.try_recv().unwrap();
+        assert!(second.get("tool_name").is_none(), "{second}");
+        // Arguments are shown as written, tag-like text included.
+        assert_eq!(
+            format!(
+                "{}{}",
+                first["delta"].as_str().unwrap(),
+                second["delta"].as_str().unwrap()
+            ),
+            "{\"text\":\"§60§ hi\"}"
+        );
+        // A new subscriber starts from the whole text, named.
+        let replay = state.replay(false);
+        assert_eq!(replay[0]["type"], "display_reset");
+        assert_eq!(replay[1]["tool_name"], "say");
+        assert_eq!(replay[1]["delta"], "{\"text\":\"§60§ hi\"}");
+        // After a reset the call streams again from a named first chunk.
+        state.canonical(&json!({"type": "display_reset"}));
+        assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
+        state.canonical(&input("{\"text\":", Some("say")));
+        assert_eq!(frames.try_recv().unwrap()["tool_name"], "say");
+        // A call first seen without its name doesn't stream at all, not even once a later
+        // chunk names it: those chunks are no longer its start.
+        let mut unnamed = DisplayState::default();
+        let mut none = unnamed.sender.subscribe();
+        unnamed.canonical(&input("{", None));
+        unnamed.canonical(&input("\"a\":1}", Some("say")));
+        assert!(none.try_recv().is_err());
+        assert!(unnamed.replay(false).len() <= 1);
     }
 
     /// A stored assistant message hands over by its `message_finished` event, never by a

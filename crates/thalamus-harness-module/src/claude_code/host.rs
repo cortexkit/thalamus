@@ -3120,6 +3120,31 @@ async fn forward_live(
                             "mid": message, "part": part, "delta": text}}));
                     }
                 }
+                LiveFrame::ToolInput {
+                    message,
+                    index,
+                    call,
+                    name,
+                    text,
+                } => {
+                    shown.insert(message.clone());
+                    let part = index.to_string();
+                    if let Some(last) = batch.last_mut().filter(|last| {
+                        last["event"]["type"] == "tool_input_delta"
+                            && last["event"]["mid"] == message.as_str()
+                            && last["event"]["part"] == part.as_str()
+                    }) {
+                        let joined =
+                            format!("{}{text}", last["event"]["delta"].as_str().unwrap_or(""));
+                        last["event"]["delta"] = json!(joined);
+                    } else {
+                        // Every chunk names the tool; the runner keeps the name only on the
+                        // first chunk a reader gets of the call.
+                        batch.push(json!({"kind": "display", "event": {
+                            "type": "tool_input_delta", "mid": message, "part": part,
+                            "tool_call_id": call, "tool_name": name, "delta": text}}));
+                    }
+                }
                 LiveFrame::Ended { message, complete } => {
                     if shown.remove(&message) && !complete {
                         // Claude Code may still store what it got of the response, with the

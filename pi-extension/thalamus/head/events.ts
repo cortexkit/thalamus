@@ -23,10 +23,10 @@ type MessageState = {
   liveUsed: boolean;
   startedSent: boolean;
   ended: boolean;
-  parts: Map<string, { type: string; text: string }>;
+  parts: Map<string, { type: string; text: string; call?: string; name?: string }>;
 };
 // Pi's message and tool events, as far as the stream reads them.
-type MessageEvent = { message: AgentMessage; assistantMessageEvent?: { type?: string; contentIndex?: number; delta?: string } };
+type MessageEvent = { message: AgentMessage; assistantMessageEvent?: { type?: string; contentIndex?: number; delta?: string; partial?: AgentMessage } };
 // `partialResult` is an update's result so far, which the stream doesn't report.
 type ToolEvent = { toolCallId: string; toolName?: string; args?: unknown; isError?: boolean; result?: unknown; partialResult?: unknown };
 type TurnEvent = { message?: AgentMessage; messageEntryId?: string; toolResults?: AgentMessage[]; toolResultEntryIds?: string[] };
@@ -81,9 +81,7 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
     for (const state of states()) {
       if (state.ended || state.message.role !== "assistant") continue;
       for (const [part, value] of state.parts) {
-        if (value.text) result.push(frame("display", {
-          type: value.type, ...key(state), part, delta: value.text,
-        }));
+        if (value.text) result.push(frame("display", { ...replayed(part, value), ...key(state) }));
       }
     }
     return result;
@@ -200,6 +198,23 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
     state.parts.set(part, { type, text: previous + text });
     if (text) emit("display", { type, part, delta: text }, state);
   }
+  // A tool call's arguments as the model writes them (`toolcall_delta`), named by the
+  // call's id and tool, which Pi's message so far holds at that content index. Every chunk
+  // names the tool; the runner keeps the name only on the first a reader gets.
+  function toolInput(state: MessageState, index: number | undefined, text: string, partial: AgentMessage | undefined) {
+    const content = ((partial ?? state.message) as { content?: unknown[] }).content;
+    const call = typeof index === "number" ? content?.[index] as { type?: string; id?: unknown; name?: unknown } | undefined : undefined;
+    if (call?.type !== "toolCall" || typeof call.id !== "string" || typeof call.name !== "string" || !text) return;
+    const part = String(index);
+    const previous = state.parts.get(part)?.text ?? "";
+    state.parts.set(part, { type: "tool_input_delta", text: previous + text, call: call.id, name: call.name });
+    emit("display", { type: "tool_input_delta", part, tool_call_id: call.id, tool_name: call.name, delta: text }, state);
+  }
+  function replayed(part: string, value: { type: string; text: string; call?: string; name?: string }) {
+    return value.type === "tool_input_delta"
+      ? { type: value.type, part, tool_call_id: value.call, tool_name: value.name, delta: value.text }
+      : { type: value.type, part, delta: value.text };
+  }
   function finalText(state: MessageState) {
     if (state.message.role !== "assistant") return;
     for (const [index, part] of (state.message.content ?? []).entries()) {
@@ -214,7 +229,7 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
         for (const current of states()) {
           if (current.ended) continue;
           for (const [part, value] of current.parts) {
-            if (value.text) emit("display", { type: value.type, part, delta: value.text }, current);
+            if (value.text) emit("display", replayed(part, value), current);
           }
         }
       } else delta(state, index, type, text.slice(before.length));
@@ -252,6 +267,8 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
       const update = event.assistantMessageEvent;
       if (update?.type === "text_delta" || update?.type === "thinking_delta") {
         delta(state, update.contentIndex, update.type === "text_delta" ? "text_delta" : "reasoning_delta", update.delta!);
+      } else if (update?.type === "toolcall_delta") {
+        toolInput(state, update.contentIndex, update.delta ?? "", update.partial);
       }
     },
     messageEnd(event: MessageEvent, ctx: ExtensionContext) {

@@ -69,6 +69,34 @@ test("attach_replay_orders_controls_before_display_reset_and_absolute_parts", as
   r.events.close();
 });
 
+test("a_tool_calls_arguments_stream_named_by_call_and_tool_and_replay_on_attach", async () => {
+  const r = rig(), message = assistant();
+  r.events.agentStart();
+  r.ids.set(message, "assistant-entry");
+  r.events.messageStart({ message });
+  const partial = fake<AgentMessage>({ role: "assistant", stopReason: "stop",
+    content: [{ type: "text", text: "" }, { type: "toolCall", id: "toolu_1", name: "say", arguments: {} }] });
+  const input = (delta: string) => r.events.messageUpdate({ message, assistantMessageEvent: {
+    type: "toolcall_delta", contentIndex: 1, delta, partial } });
+  input("{\"text\":\"Hel");
+  input("lo\"}");
+  // A delta at an index that holds no tool call (Pi's message so far disagrees) streams nothing.
+  r.events.messageUpdate({ message, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: "x", partial } });
+  await r.drain();
+  assert.deepEqual(r.frames().filter((item) => item.kind === "display").map(({ event }) => event), [
+    { type: "tool_input_delta", mid: "assistant-entry", part: "1", tool_call_id: "toolu_1", tool_name: "say", delta: "{\"text\":\"Hel" },
+    { type: "tool_input_delta", mid: "assistant-entry", part: "1", tool_call_id: "toolu_1", tool_name: "say", delta: "lo\"}" },
+  ]);
+  r.posts.length = 0;
+  r.events.attach();
+  await r.drain();
+  assert.deepEqual(r.frames().filter((item) => item.kind === "display").map(({ event }) => event), [
+    { type: "display_reset" },
+    { type: "tool_input_delta", mid: "assistant-entry", part: "1", tool_call_id: "toolu_1", tool_name: "say", delta: "{\"text\":\"Hello\"}" },
+  ]);
+  r.events.close();
+});
+
 test("one_seq_spans_control_and_display_lanes_and_attach", async () => {
   const r = rig(), message = assistant();
   r.events.agentStart();

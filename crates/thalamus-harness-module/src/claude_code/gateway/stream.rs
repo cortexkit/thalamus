@@ -132,6 +132,16 @@ pub enum LiveFrame {
         reasoning: bool,
         text: String,
     },
+    /// A chunk of the arguments the model is writing for tool call `call` (`name`, the
+    /// model's name for the tool), content block `index` of response `message`
+    /// (`input_json_delta`): JSON text, which parses only once the call's arguments end.
+    ToolInput {
+        message: String,
+        index: u64,
+        call: String,
+        name: String,
+        text: String,
+    },
     /// The response ended: `complete` when its whole stream reached Claude Code (through
     /// `message_stop`). Claude Code may store an incomplete one (cut, failed, or no longer
     /// read) as far as it got, or never, in which case what it showed is withdrawn.
@@ -156,6 +166,9 @@ pub(super) struct Tee<B> {
     message_id: Option<String>,
     /// How many content blocks the stream has started so far.
     blocks: usize,
+    /// The tool calls the stream has started, by content block index: their id and the
+    /// model's name for their tool, which their argument chunks don't repeat.
+    calls_by_block: std::collections::HashMap<u64, (String, String)>,
     /// The kept request this is the response to, and its reply as it is put together:
     /// the reply is kept beside the request once the response ends (`kept.rs`).
     kept: Option<(Arc<KeptRequest>, Assembler)>,
@@ -196,6 +209,7 @@ impl<B> Tee<B> {
             live: None,
             message_id: None,
             blocks: 0,
+            calls_by_block: Default::default(),
             kept: None,
         }
     }
@@ -379,6 +393,22 @@ impl<B> Tee<B> {
                     return None;
                 };
                 let delta = value.get("delta")?;
+                if delta.get("type").and_then(Value::as_str)? == "input_json_delta" {
+                    let text = delta.get("partial_json").and_then(Value::as_str);
+                    if let (Some((call, name)), Some(text)) = (
+                        self.calls_by_block.get(&index).cloned(),
+                        text.filter(|t| !t.is_empty()),
+                    ) {
+                        self.tell(LiveFrame::ToolInput {
+                            message,
+                            index,
+                            call,
+                            name,
+                            text: text.to_owned(),
+                        });
+                    }
+                    return None;
+                }
                 let (reasoning, text) = match delta.get("type").and_then(Value::as_str)? {
                     "text_delta" => (false, delta.get("text")),
                     "thinking_delta" => (true, delta.get("thinking")),
@@ -412,6 +442,15 @@ impl<B> Tee<B> {
                 self.blocks += 1;
                 if let Some(block) = value.get("content_block") {
                     self.call_seen(self.message_id.as_deref(), block);
+                    if let ("tool_use", Some(index), Some(call), Some(name)) = (
+                        block["type"].as_str().unwrap_or_default(),
+                        value.get("index").and_then(Value::as_u64),
+                        block["id"].as_str(),
+                        block["name"].as_str(),
+                    ) {
+                        self.calls_by_block
+                            .insert(index, (call.to_owned(), name.to_owned()));
+                    }
                 }
                 let top = scan::object(data, &scan::root(data).ok()?).ok()?;
                 let block = scan::member(&top, "content_block")?;
@@ -804,6 +843,53 @@ mod tests {
             assert_eq!(
                 *told.lock().unwrap(),
                 [("msg_updates".into(), 2)],
+                "chunks of {size}"
+            );
+        }
+    }
+
+    /// A tool call's arguments are told as they pass, under the call's id and the model's
+    /// name for its tool from the call's block start, and every byte still goes on as it
+    /// came (the tool's name in that start is renamed for Claude Code, as always).
+    #[tokio::test]
+    async fn a_tool_calls_arguments_are_told_under_its_call_and_tool() {
+        use super::LiveFrame;
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_live\",\"content\":[],\"usage\":{\"input_tokens\":3}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_say\",\"name\":\"say\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\":\\\"Hel\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"lo\\\"}\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let input = |text: &str| LiveFrame::ToolInput {
+            message: "msg_live".into(),
+            index: 1,
+            call: "toolu_say".into(),
+            name: "say".into(),
+            text: text.into(),
+        };
+        for size in [1, 5, stream.len()] {
+            let (told, _) = live_through(stream, size).await;
+            assert_eq!(
+                told,
+                vec![
+                    LiveFrame::Started {
+                        message: "msg_live".into()
+                    },
+                    input("{\"text\":\"Hel"),
+                    input("lo\"}"),
+                    LiveFrame::Ended {
+                        message: "msg_live".into(),
+                        complete: true
+                    },
+                ],
                 "chunks of {size}"
             );
         }
