@@ -3,8 +3,8 @@
 `real_runner_conformance` (`tests/live.rs`) runs the
 `cortexkit-role-llm-runner-conformance = 0.17.55` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
-on a stock OpenCode **2.3.0** server, or, with `KIT_HOST=claude-code`, on real Claude
-Code **2.1.326** (see [Claude Code](#claude-code)). It is an opt-in, Linux-only test
+on a stock OpenCode **2.3.2** server, or, with `KIT_HOST=claude-code`, on real Claude
+Code **2.1.327** (see [Claude Code](#claude-code)). It is an opt-in, Linux-only test
 (`#[ignore]`d, and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
 that the module and its private daemon start.
 
@@ -32,8 +32,8 @@ sessions), `conformance-stranger` (a caller the runner must refuse) and
 the tool providers `conformance-tools` (`conformance_echo`) and `conformance-compaction`. Every supervised executable passes
 through `cortexkit_test_support::ckdev_binary`.
 
-The module's configuration names the OpenCode 2.3.0 binary (`THALAMUS_OPENCODE2_BIN`,
-whose `--version` must be exactly `opencode v2.3.0`) and the repository's
+The module's configuration names the OpenCode 2.3.2 binary (`THALAMUS_OPENCODE2_BIN`,
+whose `--version` must be exactly `opencode v2.3.2`) and the repository's
 `opencode2-plugin/thalamus`. The server's providers point at a loopback model in the
 test process that answers the kit's scripts over both the OpenAI-compatible and the
 Anthropic Messages protocols, so no provider account or network is used. Routes are
@@ -143,7 +143,7 @@ KIT_HOST_PARTS=1 KIT_CASES=host_parts_agree_with_display_rows,read_display_facts
 `KIT_HOST=claude-code` (unset or `opencode2` keeps OpenCode 2) runs the same cases on
 the module's Claude Code host, which starts one headless `claude` per session. The
 module's configuration gets a `claude_code` section naming the binary in
-`THALAMUS_CLAUDE_CODE_BIN`, whose `--version` must be `2.1.326 (Claude Code)`
+`THALAMUS_CLAUDE_CODE_BIN`, whose `--version` must be `2.1.327 (Claude Code)`
 (`probes/claude-code-linux/fetch.sh` stages it), and the repository's
 `claude-code-plugin/thalamus` plugin. The rig's runner routes and its reads of the
 module's store name the session's harness as `claude-code`, where the OpenCode 2 runs
@@ -219,22 +219,22 @@ From the Thalamus checkout, on a 16-vCPU Linux job with network access:
 ```sh
 set -euo pipefail
 export CARGO_TARGET_DIR="$PWD/target/linux-kit"
-probes/opencode-linux/fetch.sh "$CARGO_TARGET_DIR/opencode-linux-2.3.0"
+probes/opencode-linux/fetch.sh "$CARGO_TARGET_DIR/opencode-linux-2.3.2"
 probes/harness-llm-runner-conformance/linux-kit.sh \
   <subconscious repository> \
-  "$CARGO_TARGET_DIR/opencode-linux-2.3.0/opencode"
+  "$CARGO_TARGET_DIR/opencode-linux-2.3.2/opencode"
 ```
 
-For Claude Code, stage Claude Code 2.1.326 and name it instead:
+For Claude Code, stage Claude Code 2.1.327 and name it instead:
 
 ```sh
-probes/claude-code-linux/fetch.sh "$CARGO_TARGET_DIR/claude-code-linux-2.1.326"
+probes/claude-code-linux/fetch.sh "$CARGO_TARGET_DIR/claude-code-linux-2.1.327"
 KIT_HOST=claude-code probes/harness-llm-runner-conformance/linux-kit.sh \
   <subconscious repository> \
-  "$CARGO_TARGET_DIR/claude-code-linux-2.1.326/claude"
+  "$CARGO_TARGET_DIR/claude-code-linux-2.1.327/claude"
 ```
 
-`probes/opencode-linux/fetch.sh` downloads OpenCode 2.3.0's Linux x64 package and
+`probes/opencode-linux/fetch.sh` downloads OpenCode 2.3.2's Linux x64 package and
 checks the archive's and the binary's SHA-256 before staging it. `linux-kit.sh` takes
 the subconscious repository, the OpenCode binary and, optionally, the daemon commit it
 expects. It extracts the pinned daemon commit into job storage without touching the
@@ -255,7 +255,7 @@ KIT_CASES=attachments_restart_gone,crash_at_Terminal \
 
 The kit has no case-selection API, so the script extracts the kit crate the lockfile
 pins, checks its checksum and filters only the loop over its cases; case bodies and
-assertions are unchanged. It fetches OpenCode 2.3.0 itself, or Claude Code 2.1.326 with
+assertions are unchanged. It fetches OpenCode 2.3.2 itself, or Claude Code 2.1.327 with
 `KIT_HOST=claude-code`; set `KIT_SUBCONSCIOUS_SOURCE` to the subconscious repository it
 extracts the daemon from. `KIT_KEEP_LOGS=1` keeps the cases' logs, and each Claude Code
 session folder's launch prompt and session files, under the evidence folder.

@@ -966,7 +966,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     from loader_probe import opencode_loader, pi_loader
     try:
-        for name, binary, run, expected in (("opencode", args.opencode, (lambda binary, output: opencode_loader(binary, output, args.loader_controls)) if args.opencode_loader else lambda binary, output: opencode(binary, output, args.opencode_startup_bad, any(link_modes), args.opencode_link_controls, args.opencode_location_control, args.opencode_safety_control), "opencode v2.3.0"),
+        for name, binary, run, expected in (("opencode", args.opencode, (lambda binary, output: opencode_loader(binary, output, args.loader_controls)) if args.opencode_loader else lambda binary, output: opencode(binary, output, args.opencode_startup_bad, any(link_modes), args.opencode_link_controls, args.opencode_location_control, args.opencode_safety_control), "opencode v2.3.2"),
                                              ("pi", args.pi, (lambda binary, output: pi_loader(binary, output, args.loader_controls)) if args.pi_loader else lambda binary, output: pi(binary, output, args.pi_extension_suffix), "1.5.2" if args.pi_loader else "1.5.0")):
             if binary is None:
                 continue

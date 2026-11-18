@@ -782,7 +782,7 @@ impl Fixture {
 fn version_output_is_accepted_only_in_its_measured_form() {
     let parse = |text: &str| parse_version_output(text).map_err(|e| e.to_string());
     assert_eq!(parse("opencode v2.0.26\n").unwrap(), "2.0.26");
-    assert_eq!(parse("opencode v2.3.0\n").unwrap(), "2.3.0");
+    assert_eq!(parse("opencode v2.3.2\n").unwrap(), "2.3.2");
     // OpenCode 1 printed a bare version; no OpenCode 1 build is accepted in any form.
     for refused in [
         "2.0.26",

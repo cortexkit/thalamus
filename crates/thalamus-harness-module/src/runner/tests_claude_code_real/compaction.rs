@@ -1349,12 +1349,12 @@ async fn uncompacted_requests(label: &str) -> Vec<String> {
 }
 
 /// The capture [`real_claude_code_without_a_compaction_provider_forwards_as_before`]
-/// compares with, recorded on Claude Code 2.1.326 with that test's capture override.
-/// Apart from the billing version and suffix, its four raw requests match the 2.1.318
-/// capture from commit 591b70116, before the gateway rendered compaction views.
+/// compares with, recorded on Claude Code 2.1.327 with that test's capture override.
+/// Its four raw requests match the 2.1.326 capture except for the `cc_version` value
+/// (including its three-character suffix) in the `x-anthropic-billing-header` system block.
 const UNCOMPACTED_CAPTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.326.json"
+    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.327.json"
 );
 
 /// A Claude Code session whose plan names no compaction provider is forwarded exactly as
@@ -1363,7 +1363,7 @@ const UNCOMPACTED_CAPTURE: &str = concat!(
 /// `THALAMUS_CC_CAPTURE_TO` naming a file, the
 /// test writes what it received there instead, which is how the capture was taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.327 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
     let received = uncompacted_requests("real-claude-code-uncompacted").await;
     assert_eq!(received.len(), 4, "a request per step");

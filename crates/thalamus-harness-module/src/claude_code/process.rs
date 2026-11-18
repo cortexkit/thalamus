@@ -18,7 +18,7 @@ use tokio::io::AsyncReadExt;
 
 /// The one Claude Code version the host runs: the session file's request journal and the
 /// stream-json events it reads are internal to Claude Code and change between releases.
-pub const PINNED_VERSION: &str = "2.1.326";
+pub const PINNED_VERSION: &str = "2.1.327";
 
 /// How long `claude --version` may take.
 const VERSION_GRACE: Duration = Duration::from_secs(20);
@@ -1018,7 +1018,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(session_folder(Path::new(other)), None, "{other}");
         }
-        assert_eq!(parse_version("2.1.326 (Claude Code)\n"), Some("2.1.326"));
+        assert_eq!(parse_version("2.1.327 (Claude Code)\n"), Some("2.1.327"));
         assert_eq!(parse_version("2.1.319"), None);
     }
 }
