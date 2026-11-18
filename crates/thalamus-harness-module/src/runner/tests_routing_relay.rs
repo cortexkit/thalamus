@@ -119,6 +119,10 @@ fn report(sequence: u64, report: Value) -> Value {
 }
 
 fn vector(name: &str, value: Value) {
+    vector_in("routing-relay-0.55-v1", name, value);
+}
+
+fn vector_in(directory: &str, name: &str, value: Value) {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
     if let Some(root) = std::env::var_os("THALAMUS_ROUTING_RELAY_VECTORS") {
         let root = std::path::PathBuf::from(root);
@@ -126,11 +130,78 @@ fn vector(name: &str, value: Value) {
         std::fs::write(root.join(name), bytes).unwrap();
     } else {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("test-vectors/routing-relay-0.55-v1");
+            .join("test-vectors")
+            .join(directory);
         assert_eq!(
             std::fs::read_to_string(root.join(name)).unwrap(),
             bytes,
             "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn timing_refusals_are_recorded_for_opted_in_plugins() {
+    for (name, refused, plugin_code, timing_field, timing) in [
+        (
+            "09-pool-reserve-limited.json",
+            r#"{"code":"account_pool_reserve_limited","message":"no account admitted: account_pool_reserve_limited","detail":{"code":"account_pool_reserve_limited","decision_id":"acd_c66ed050137a0c950562c46e","exclusions":[{"account_id":"identity-0","pool":{"name":"gemini","scope":{"kind":"every_model"},"window_minutes":300},"reason":"confirmed_fence"},{"account_id":"identity-1","reason":"below_reserve","window":"five_hour"}],"reset_at_ms":1784721690000,"retry_after_s":150}}"#,
+            "account_limit_exhausted",
+            "resets_at_ms",
+            json!(1_784_721_690_000u64),
+        ),
+        (
+            "10-selection-unavailable.json",
+            r#"{"code":"account_selection_unavailable","message":"Routing is awaiting its first credential listing; retry shortly.","detail":{"cause":"credential_listing_not_loaded","code":"account_selection_unavailable","decision_id":null,"exclusions":[{"account_id":"identity-0","reason":"routing just started and hasn't read the credential list yet"},{"account_id":"identity-1","reason":"routing just started and hasn't read the credential list yet"}],"retry_after_ms":3000,"retry_after_s":3}}"#,
+            "account_selection_refused",
+            "retry_after_secs",
+            json!(3.0),
+        ),
+    ] {
+        let refused: Value = serde_json::from_str(refused).unwrap();
+        let (f, session, _, router) = rig(Some(&[]), vec![Err(refused.clone())], None).await;
+        let mut ask = account_for("timing-refusal");
+        ask["refusals"] = json!(true);
+        let reply = f.runner.route_account_reply(&session, &ask).await;
+        assert_eq!(reply["refused"]["code"], plugin_code);
+        assert_eq!(reply["refused"]["routing_code"], refused["code"]);
+        assert_eq!(reply["refused"][timing_field], timing);
+        vector_in(
+            "routing-relay-refusal-timing-v1",
+            name,
+            json!({"plugin_request": ask, "wire": router.wire(),
+                "scripted_router_refusal": refused, "plugin_reply": reply}),
+        );
+    }
+}
+
+#[tokio::test]
+async fn timing_refusal_milliseconds_round_up_without_seconds() {
+    let refused = json!({"code": "account_selection_unavailable", "detail": {
+        "cause": "credential_listing_not_loaded", "retry_after_ms": 1501}});
+    let (f, session, _, _) = rig(Some(&[]), vec![Err(refused)], None).await;
+    let mut ask = account_for("timing-refusal-millis");
+    ask["refusals"] = json!(true);
+    let reply = f.runner.route_account_reply(&session, &ask).await;
+    assert_eq!(reply["refused"]["code"], "account_selection_refused");
+    assert_eq!(reply["refused"]["retry_after_secs"], json!(2.0));
+}
+
+#[test]
+fn timing_refusal_vectors_have_checksums() {
+    use sha2::{Digest, Sha256};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/routing-relay-refusal-timing-v1");
+    let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+    assert_eq!(sums.lines().count(), 2);
+    for line in sums.lines() {
+        let (digest, name) = line.split_once("  ").unwrap();
+        assert_eq!(
+            digest,
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(root.join(name)).unwrap())
+            )
         );
     }
 }
