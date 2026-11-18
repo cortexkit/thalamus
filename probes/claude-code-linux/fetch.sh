@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage Claude Code 2.1.326's glibc x64 Linux binary, the one version the module's Claude
+# Stage Claude Code 2.1.327's glibc x64 Linux binary, the one version the module's Claude
 # Code host accepts, for the host's real-Claude-Code tests on a Linux build machine.
 #
 #   probes/claude-code-linux/fetch.sh [destination-directory]
@@ -11,10 +11,10 @@ set -euo pipefail
 # are checked against the checksums below before anything is moved into place, so a
 # changed upload can never be staged under this version's name. The tests then name the
 # staged binary in THALAMUS_CLAUDE_CODE_BIN.
-version=2.1.326
+version=2.1.327
 url=https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-$version.tgz
-archive_sha256=113a6b58f9ee5a94b8bb841252070f60ff5f295b3d28c7f40b480a5b54f5579b
-binary_sha256=b6b3647d981130dc44fc670846ae97b6cde531ffb667cf9c4d17cfcafb38cb37
+archive_sha256=689e2d16ad7beaeff567cb996b0046db47d33e25e3a3806b169080e6646437bc
+binary_sha256=343c744baa14bfd38286a7cb90871051f04379956da6c5b803a9e66019a76ac9
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 if [[ $# -gt 1 ]]; then
     echo "Usage: $0 [destination-directory]" >&2
