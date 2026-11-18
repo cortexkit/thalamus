@@ -3365,8 +3365,7 @@ fn a_detached_test_read_grant_survives_modules_and_cannot_mutate_stop_or_grant()
         };
         let stopped = client::stop_once(&forged, 1, "forged")
             .await
-            .err()
-            .expect("a read token stopped the host");
+            .expect_err("a read token stopped the host");
         assert!(
             matches!(stopped, client::ClientError::Refused { code, .. } if code == "bad_proof")
         );
