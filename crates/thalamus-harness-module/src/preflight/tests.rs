@@ -176,8 +176,13 @@ fn held_with(
         },
         ..Default::default()
     };
-    let launched =
-        crate::holder::launch(data, &crate::holder::image().unwrap(), &spec).expect("launched");
+    let launched = crate::holder::launch(
+        data,
+        &crate::holder::image().unwrap(),
+        &spec,
+        &crate::holder::secret::random_hex(32),
+    )
+    .expect("launched");
     let path = crate::holder::record::record_path(&launched.dir, host_id);
     wait_until(
         Duration::from_secs(20),
@@ -233,7 +238,8 @@ async fn a_holder_this_build_cant_serve_refuses_live_or_paused_and_a_gone_one_ne
     let dir = launched.dir.clone();
     let before = record_bytes(&launched);
     let this_build = Compat::this_build();
-    let live = check_holders(&dir, &this_build, Duration::from_secs(5)).await;
+    let secrets = crate::module_secrets::snapshot_for(&[&launched]);
+    let live = check_holders(&dir, &this_build, &secrets, Duration::from_secs(5)).await;
     assert!(
         live.len() == 1 && live[0].contains("pi-head/99"),
         "the live holder: {live:?}"
@@ -241,7 +247,7 @@ async fn a_holder_this_build_cant_serve_refuses_live_or_paused_and_a_gone_one_ne
     let holder = launched.record.holder.identity.clone();
     assert!(matches!(signal_process(&holder, libc::SIGSTOP), Ok(true)));
     let started = Instant::now();
-    let paused = check_holders(&dir, &this_build, Duration::from_millis(800)).await;
+    let paused = check_holders(&dir, &this_build, &secrets, Duration::from_millis(800)).await;
     assert!(matches!(signal_process(&holder, libc::SIGCONT), Ok(true)));
     assert!(
         paused.len() == 1 && paused[0].contains("pi-head/99"),
@@ -251,7 +257,7 @@ async fn a_holder_this_build_cant_serve_refuses_live_or_paused_and_a_gone_one_ne
     let mut older = Compat::this_build();
     older.plugin_protocols.insert("pi-head/99".into());
     assert_eq!(
-        check_holders(&dir, &older, Duration::from_secs(5)).await,
+        check_holders(&dir, &older, &secrets, Duration::from_secs(5)).await,
         Vec::<String>::new(),
         "a build serving the protocol in use beside its own refused"
     );
@@ -262,7 +268,7 @@ async fn a_holder_this_build_cant_serve_refuses_live_or_paused_and_a_gone_one_ne
     );
     end(&mut launched);
     assert_eq!(
-        check_holders(&dir, &this_build, Duration::from_secs(5)).await,
+        check_holders(&dir, &this_build, &secrets, Duration::from_secs(5)).await,
         Vec::<String>::new(),
         "a Gone record refused the start"
     );
@@ -282,7 +288,13 @@ async fn the_preflight_waits_on_every_holder_at_once() {
         assert!(matches!(signal_process(holder, libc::SIGSTOP), Ok(true)));
     }
     let started = Instant::now();
-    let problems = check_holders(&first.dir, &Compat::this_build(), Duration::from_secs(2)).await;
+    let problems = check_holders(
+        &first.dir,
+        &Compat::this_build(),
+        &crate::module_secrets::snapshot_for(&[&first, &second]),
+        Duration::from_secs(2),
+    )
+    .await;
     let took = started.elapsed();
     for holder in &paused {
         assert!(matches!(signal_process(holder, libc::SIGCONT), Ok(true)));
@@ -307,13 +319,20 @@ async fn a_holder_silent_at_the_preflight_isnt_waited_on_again_at_adoption() {
     assert!(matches!(signal_process(&holder, libc::SIGSTOP), Ok(true)));
     let compat = Compat::this_build();
     let wait = Duration::from_secs(2);
+    let secrets = crate::module_secrets::Secrets::stand_in_for(&[&first]);
     assert_eq!(
-        check_holders(&first.dir, &compat, wait).await,
+        check_holders(
+            &first.dir,
+            &compat,
+            &crate::module_secrets::snapshot_for(&[&first]),
+            wait
+        )
+        .await,
         Vec::<String>::new()
     );
     let attach = || {
         crate::holder::attached::Attached::attach(
-            &first.dir,
+            &secrets,
             &first.record,
             1,
             wait,
@@ -359,6 +378,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
     let (serving, mut watched) = tokio::sync::watch::channel(crate::wire::Serving::Starting);
     let started = {
         let (health, drain, ack) = (health.clone(), drain.clone(), ack(&path));
+        let secrets = crate::module_secrets::snapshot_for(&[&launched]);
         tokio::spawn(async move {
             crate::wire::open_compatible_within(
                 &ack,
@@ -368,6 +388,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
                 Duration::from_secs(2),
                 Duration::from_millis(300),
                 &Default::default(),
+                &secrets,
             )
             .await
             .map(|opened| opened.map(|_| ()).map_err(|error| error.to_string()))
@@ -429,6 +450,7 @@ async fn a_drain_while_refused_ends_the_start_without_opening_the_store() {
     let (serving, mut watched) = tokio::sync::watch::channel(crate::wire::Serving::Starting);
     let started = {
         let (health, drain, ack) = (health.clone(), drain.clone(), ack(&path));
+        let secrets = crate::module_secrets::snapshot_for(&[&launched]);
         tokio::spawn(async move {
             crate::wire::open_compatible_within(
                 &ack,
@@ -438,6 +460,7 @@ async fn a_drain_while_refused_ends_the_start_without_opening_the_store() {
                 Duration::from_secs(2),
                 Duration::from_secs(60),
                 &Default::default(),
+                &secrets,
             )
             .await
             .is_none()
@@ -483,11 +506,13 @@ async fn of_two_instances_started_at_once_the_one_losing_the_lease_changes_nothi
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let start = |barrier: Arc<tokio::sync::Barrier>| {
         let (data, path) = (data.path().to_path_buf(), path.clone());
+        let secrets = crate::module_secrets::snapshot_for(&[&launched]);
         tokio::spawn(async move {
             check(
                 &data,
                 &descriptor(&path),
                 &Compat::this_build(),
+                &secrets,
                 Duration::from_secs(5),
             )
             .await
@@ -512,7 +537,7 @@ async fn of_two_instances_started_at_once_the_one_losing_the_lease_changes_nothi
     let (store, _, _) = &winner;
     assert_eq!(store.epoch(), earlier + 1, "the lease rose more than once");
     let classified = crate::holder::classify::classify(
-        &launched.dir,
+        &crate::module_secrets::Secrets::stand_in_for(&[&launched]),
         &crate::holder::record::record_path(&launched.dir, "shared"),
         store.epoch(),
         Duration::from_secs(5),
@@ -577,7 +602,13 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
         .digests
         .insert("second".into(), expected.clone().into());
     assert_eq!(
-        check_holders(&dir, &compat, Duration::from_secs(5)).await,
+        check_holders(
+            &dir,
+            &compat,
+            &crate::module_secrets::snapshot_for(&[&flagged, &same]),
+            Duration::from_secs(5)
+        )
+        .await,
         Vec::<String>::new(),
         "a launch digest refused the start"
     );
@@ -587,7 +618,7 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
     );
     for host in ["opencode2", "second"] {
         let classified = crate::holder::classify::classify(
-            &dir,
+            &crate::module_secrets::Secrets::stand_in_for(&[&flagged, &same]),
             &crate::holder::record::record_path(&dir, host),
             1,
             Duration::from_secs(5),
@@ -628,12 +659,18 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
     let mut replaced = held_with(data.path(), "opencode2", &[], Some(other_plugin));
     let compat = crate::wire::start_compat(data.path());
     assert_eq!(
-        check_holders(&dir, &compat, Duration::from_secs(5)).await,
+        check_holders(
+            &dir,
+            &compat,
+            &crate::module_secrets::snapshot_for(&[&replaced]),
+            Duration::from_secs(5)
+        )
+        .await,
         Vec::<String>::new(),
         "a plugin digest refused the start"
     );
     let classified = crate::holder::classify::classify(
-        &dir,
+        &crate::module_secrets::Secrets::stand_in_for(&[&replaced]),
         &crate::holder::record::record_path(&dir, "opencode2"),
         2,
         Duration::from_secs(5),

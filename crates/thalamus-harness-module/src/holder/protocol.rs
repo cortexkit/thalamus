@@ -226,6 +226,13 @@ pub enum ToHolder {
         id: u64,
         generation: u64,
     },
+    /// A detached read-only grant for conformance tests, separate from any module
+    /// instance. Never shipped.
+    #[cfg(feature = "test-support")]
+    ReadGrantForTest {
+        id: u64,
+        generation: u64,
+    },
     Describe {
         protocol: String,
         proof: String,
@@ -333,6 +340,15 @@ fn the_prompt_connection_refusal_seam_is_absent_from_default_builds() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("unknown variant"), "{error}");
+}
+
+#[cfg(all(test, not(feature = "test-support")))]
+#[test]
+fn the_detached_read_grant_command_is_absent_from_default_builds() {
+    let error =
+        serde_json::from_str::<ToHolder>(r#"{"type":"read_grant_for_test","id":1,"generation":1}"#)
+            .unwrap_err();
+    assert!(error.to_string().contains("unknown variant"));
 }
 
 impl ToHolder {

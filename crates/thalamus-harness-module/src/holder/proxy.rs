@@ -82,11 +82,20 @@ const UNPROVEN_BODY_WITHIN: Duration = Duration::from_secs(1);
 const RETIRED_TOKENS: usize = 16;
 
 /// Where a module instance, or a reader, makes its host calls.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyGrant {
     /// `http://127.0.0.1:<port>`.
     pub endpoint: String,
     pub token: String,
+}
+
+impl std::fmt::Debug for ProxyGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyGrant")
+            .field("endpoint", &self.endpoint)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -228,6 +237,8 @@ struct Grants {
     /// Read-only grants, by grant id.
     readers: BTreeMap<u64, String>,
     next_reader: u64,
+    #[cfg(feature = "test-support")]
+    test_reader: Option<ProxyGrant>,
     /// Reads in flight, by who made them, so they can be cancelled.
     reads: Vec<(Caller, tokio::task::AbortHandle)>,
 }
@@ -293,6 +304,25 @@ impl Proxy {
                 token,
             },
         )
+    }
+
+    /// The conformance tests' single read grant survives attachment generations, but
+    /// exists only in this holder's memory. Retries cannot allocate more grants.
+    #[cfg(feature = "test-support")]
+    pub(super) fn grant_reader_for_test(&self) -> ProxyGrant {
+        let mut grants = self.grants();
+        if let Some(grant) = &grants.test_reader {
+            return grant.clone();
+        }
+        let grant = ProxyGrant {
+            endpoint: self.endpoint.clone(),
+            token: super::secret::random_hex(32),
+        };
+        grants.next_reader += 1;
+        let id = grants.next_reader;
+        grants.readers.insert(id, grant.token.clone());
+        grants.test_reader = Some(grant.clone());
+        grant
     }
 
     /// End read-only grant `id` and cancel its reads in flight.

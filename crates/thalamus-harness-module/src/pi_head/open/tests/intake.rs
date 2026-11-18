@@ -568,7 +568,7 @@ async fn real_pi_a_call_closed_without_a_result_is_served_as_an_error_and_can_be
     // no result row between them, as Pi leaves a turn cut short before its call ran.
     let file = session_file(pi.root.path());
     let cwd = pi.root.path().join("work");
-    let _ = pi.child.kill().await;
+    pi.stop().await;
     let journal = std::fs::read_to_string(&file).unwrap();
     let rows: Vec<Value> = journal
         .lines()

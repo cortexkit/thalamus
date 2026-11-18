@@ -46,7 +46,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use thalamus_harness_opencode::{http::HolderEndpoint, v2::Client};
+use thalamus_harness_opencode::v2::Client;
 
 pub const SUBCOMMAND: &str = "session-rows";
 
@@ -384,27 +384,11 @@ fn head_line(
     }))
 }
 
-/// A read-only client of the server whose holder `record` names, and the connection to the
-/// holder its grant lasts for.
+/// Offline commands cannot attest as the module to read its private vault space.
 async fn client(
-    record: &std::path::Path,
+    _record: &std::path::Path,
 ) -> Result<(Client, crate::holder::client::ReadGrantConnection), String> {
-    let found = crate::holder::record::read_record(record)
-        .map_err(|error| format!("reading the holder record: {error}"))?
-        .ok_or("there is no holder record there")?;
-    let dir = record.parent().ok_or("the holder record has no folder")?;
-    let credentials = crate::holder::client::Credentials::of(dir, &found)
-        .map_err(|error| format!("reading the holder's secret: {error}"))?;
-    let (grant, connection) = crate::holder::client::read_grant(&credentials)
-        .await
-        .map_err(|error| format!("the holder didn't grant reads: {error}"))?;
-    let client = Client::through_holder(HolderEndpoint {
-        base_url: grant.endpoint,
-        token: grant.token,
-        generation: None,
-    })
-    .map_err(|error| error.to_string())?;
-    Ok((client, connection))
+    Err("the holder's secret now lives in the module's vault space; read rows from a private copy of the server's store using the saved-rows source instead".into())
 }
 
 async fn read(args: &Args) -> Result<Vec<Value>, String> {
@@ -429,8 +413,8 @@ async fn read(args: &Args) -> Result<Vec<Value>, String> {
             file,
             head: Some(of),
         } => {
-            let newest = newest_cursor(file_rows(file)?)?;
             let (client, _grant) = client(&of.holder).await?;
+            let newest = newest_cursor(file_rows(file)?)?;
             let models = client
                 .models(&of.directory)
                 .await
@@ -515,6 +499,29 @@ pub fn run(args: Vec<OsString>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn holder_sources_refuse_before_reading_files_or_requesting_a_grant() {
+        for args in [
+            vec!["--holder", "/missing/holder.json", "--session", "one"],
+            vec![
+                "--rows",
+                "/missing/rows.jsonl",
+                "--head",
+                "--holder",
+                "/missing/holder.json",
+                "--model",
+                "test/model",
+                "--directory",
+                "/project",
+            ],
+        ] {
+            let args = parse(args.into_iter().map(OsString::from).collect()).unwrap();
+            let error = read(&args).await.unwrap_err();
+            assert!(error.contains("secret now lives in the module's vault space"));
+            assert!(error.contains("private copy of the server's store"));
+        }
+    }
 
     #[test]
     fn rows_are_numbered_as_entries_and_markers_are_named() {

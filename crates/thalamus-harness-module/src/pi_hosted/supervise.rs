@@ -62,6 +62,7 @@ const AUTH_PACKAGE_SUFFIX: &str = "@cortexkit/pi-anthropic-auth";
 /// Everything a head's start resolves against.
 pub(crate) struct Settings {
     pub data: PathBuf,
+    pub secrets: crate::module_secrets::Secrets,
     pub hosted: HostedHeadsConfig,
     /// The person's home folder: `HOME` for each head, and where the shared Pi settings
     /// naming anthropic-auth live.
@@ -254,6 +255,7 @@ pub(crate) fn commit_of(revision: &str, state: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     data: PathBuf,
+    secrets: crate::module_secrets::Secrets,
     config: Option<HostedHeadsConfig>,
     host: Arc<PiHeadHost>,
     vault_relay: Option<crate::vault_relay::HostVault>,
@@ -278,6 +280,7 @@ pub fn start(
     };
     start_with(Settings {
         data,
+        secrets,
         hosted,
         home: home.into(),
         commit: build_commit(),
@@ -920,7 +923,7 @@ async fn watch_run(
 /// holder's events, and each command goes out as one `mutate` line, its id carrying this
 /// instance's generation. Once a line may be partly written, or the holder refuses lines
 /// behind one that may be, no more lines are written and `broken` says why.
-fn held_rpc(
+pub(crate) fn held_rpc(
     name: &str,
     attached: Arc<Attached>,
     mut events: tokio::sync::mpsc::UnboundedReceiver<HeldEvent>,
@@ -1111,7 +1114,7 @@ async fn adopt(found: &HolderRecord, settings: &Settings) -> Result<HeldHead, St
     settings.host.recovering_pi(&hash, pi.session_file.clone());
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
     let attached = Attached::attach(
-        &crate::holder::holders_dir(&settings.data),
+        &settings.secrets,
         found,
         settings.generation,
         settings.hello_wait,
@@ -1191,10 +1194,10 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         }),
     };
     let image = crate::holder::image().map_err(|error| error.to_string())?;
-    let data = settings.data.clone();
-    let launched = tokio::task::spawn_blocking(move || crate::holder::launch(&data, &image, &spec))
+    let launched = settings
+        .secrets
+        .launch(&settings.data, &image, &spec)
         .await
-        .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
     // The holder is this process's child: reap it whenever it exits.
     let mut child = launched.child;
@@ -1211,7 +1214,11 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
 
 /// Stop the held head `attached` speaks for, fenced at its generation, and wait until its
 /// holder, keeper and Pi are proven gone, at most [`STOP_BOUND`]: whether they are.
-async fn stop_held(attached: &Attached, reason: &str) -> bool {
+async fn stop_held(
+    attached: &Attached,
+    reason: &str,
+    secrets: &crate::module_secrets::Secrets,
+) -> bool {
     if attached.ended().is_none() {
         if let Err(error) = attached.stop(reason).await {
             tracing::warn!(target: "pi_hosted", %error, "a held Pi head's holder didn't take the stop");
@@ -1219,15 +1226,22 @@ async fn stop_held(attached: &Attached, reason: &str) -> bool {
     }
     let deadline = tokio::time::Instant::now() + STOP_BOUND;
     let _ = attached.end(STOP_BOUND).await;
-    wait_gone(&attached.record, deadline).await
+    wait_gone(&attached.record, deadline, secrets).await
 }
 
 /// Wait until `found`'s holder, keeper and host are proven gone, at most until `deadline`:
 /// whether they are.
-async fn wait_gone(found: &HolderRecord, deadline: tokio::time::Instant) -> bool {
+async fn wait_gone(
+    found: &HolderRecord,
+    deadline: tokio::time::Instant,
+    secrets: &crate::module_secrets::Secrets,
+) -> bool {
     loop {
         if record::absence(found) == Absence::Gone {
-            return true;
+            return secrets
+                .delete(&crate::module_secrets::holder_name(&found.host_id))
+                .await
+                .is_ok();
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
@@ -1246,7 +1260,7 @@ async fn retire(found: HolderRecord, settings: Arc<Settings>) {
     match adopt(&found, &settings).await {
         Ok(held) => {
             settings.host.release_pi_hashed(&held.hash);
-            if !stop_held(&held.attached, "removed").await {
+            if !stop_held(&held.attached, "removed", &settings.secrets).await {
                 tracing::warn!(target: "pi_hosted", %head, "a held Pi head that is no longer listed isn't proven gone after its stop");
             }
         }
@@ -1427,7 +1441,7 @@ async fn replace_head(
     let name = &record.name;
     let hash = found.pi.as_ref().map(|pi| pi.launch_token_hash.clone());
     let attached = match Attached::attach_to_replace(
-        &crate::holder::holders_dir(&settings.data),
+        &settings.secrets,
         found,
         settings.generation,
         settings.hello_wait,
@@ -1450,7 +1464,7 @@ async fn replace_head(
     };
     tracing::warn!(target: "pi_hosted", head = %name, %why,
         "hosted Pi head runs an extension this build doesn't serve; it alone is stopped through its holder and started fresh");
-    if !stop_held(&attached, "replaced").await {
+    if !stop_held(&attached, "replaced", &settings.secrets).await {
         let reason = format!("its Pi, to be replaced ({why}), isn't proven gone after its stop");
         tracing::warn!(target: "pi_hosted", head = %name, %reason, "hosted Pi head is unknown");
         unknown(settings, name, Some(reason));
@@ -1556,7 +1570,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     .map(|pi| pi.launch_token_hash.clone())
                     .unwrap_or_default();
                 let classified = classify_found(
-                    &dir,
+                    &settings.secrets,
                     found,
                     settings.generation,
                     settings.hello_wait,
@@ -1601,7 +1615,12 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 drop(attached);
                 unknown(&settings, &name, None);
                 let settled = end_runs(&settings, &file, reason).await
-                    && wait_gone(&gone, tokio::time::Instant::now() + STOP_BOUND).await;
+                    && wait_gone(
+                        &gone,
+                        tokio::time::Instant::now() + STOP_BOUND,
+                        &settings.secrets,
+                    )
+                    .await;
                 if !settled && !pause(settings.reask, &mut stop).await {
                     return;
                 }
@@ -1676,7 +1695,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
         {
             settings.host.release_pi_hashed(&hash);
             tracing::info!(target: "pi_hosted", head = %name, "a held Pi head runs on another session file than it is listed with; stopping it");
-            stop_held(&attached, "relisted").await;
+            stop_held(&attached, "relisted", &settings.secrets).await;
             continue;
         }
         let pid = attached
@@ -1777,7 +1796,13 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 }
                 // A new Pi starts only once the old holder, keeper and Pi are proven gone.
                 loop {
-                    if wait_gone(&attached.record, tokio::time::Instant::now() + STOP_BOUND).await {
+                    if wait_gone(
+                        &attached.record,
+                        tokio::time::Instant::now() + STOP_BOUND,
+                        &settings.secrets,
+                    )
+                    .await
+                    {
                         break;
                     }
                     tracing::warn!(target: "pi_hosted", head = %name, "the exited Pi head's holder isn't proven gone yet");
@@ -1821,7 +1846,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 return;
             }
             RunEnd::Stop => {
-                if stop_held(&attached, "stopped").await {
+                if stop_held(&attached, "stopped", &settings.secrets).await {
                     tracing::info!(target: "pi_hosted", head = %name, pid, "hosted Pi head stopped");
                 } else {
                     tracing::warn!(target: "pi_hosted", head = %name, pid, "hosted Pi head isn't proven gone after its stop");
@@ -1829,7 +1854,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 return;
             }
             RunEnd::Unmanaged(reason) => {
-                let gone = stop_held(&attached, "unattached").await;
+                let gone = stop_held(&attached, "unattached", &settings.secrets).await;
                 tracing::warn!(target: "pi_hosted", head = %name, pid, %reason, gone,
                     "hosted Pi head stopped: nothing would control it");
                 failures = failures.saturating_add(1);
@@ -1839,7 +1864,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 // stopped or followed by another: it is stopped through its holder, its
                 // runs end by that name, and a fresh Pi starts on its session file once
                 // the old one is proven gone.
-                let gone = stop_held(&attached, "stdin_broken").await;
+                let gone = stop_held(&attached, "stdin_broken", &settings.secrets).await;
                 tracing::warn!(target: "pi_hosted", head = %name, pid, %why, gone,
                     "hosted Pi head stopped: its stdin can carry no more commands");
                 let file = ran_on(&attached.record, &record);
@@ -1855,7 +1880,13 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     }
                 }
                 runs_ended_for = Some(attached.record.holder.identity.clone());
-                while !wait_gone(&attached.record, tokio::time::Instant::now() + STOP_BOUND).await {
+                while !wait_gone(
+                    &attached.record,
+                    tokio::time::Instant::now() + STOP_BOUND,
+                    &settings.secrets,
+                )
+                .await
+                {
                     tracing::warn!(target: "pi_hosted", head = %name, "the stopped Pi head's holder isn't proven gone yet");
                     if !pause(settings.reask, &mut stop).await {
                         return;

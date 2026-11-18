@@ -176,6 +176,10 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
           warn(ctx, `Its holder's link could not be read (${holder.failure}).`);
           return;
         }
+        if (!holder?.link) {
+          warn(ctx, "Only a Pi head under a Thalamus holder can attach; this Pi has no holder link.");
+          return;
+        }
         const version = await readVersion() as string;
         if (!SUPPORTED_VERSIONS.has(version)) {
           warn(ctx, `Unsupported Pi version ${typeof version === "string" ? version : "unknown"}; use Pi 1.5.2.`);
@@ -198,7 +202,7 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
         }
         asked = true;
         const queues = outboxDir(env);
-        connection = connect(holder?.link ? { link: holder.link, ...(queues ? { outboxDir: queues } : {}) } : {});
+        connection = connect({ link: holder.link, ...(queues ? { outboxDir: queues } : {}) });
         const request = { session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version, launch, forks: 1 as const };
         const initial = await connection.open({ ...request, model: reportedModel(ctx.model) });
         if (sessions.get(id) !== session) { connection.close(); return; }

@@ -1035,7 +1035,7 @@ async fn real_pi_fork_after_a_pi_restart_has_no_base() {
     core_turn(&runner, &core, &mut pi, "plain", "PLAIN_TURN").await;
     let fork_id = prepare(&f, &core).await.unwrap();
     let original = session_file(pi.root.path());
-    let _ = pi.child.kill().await;
+    pi.stop().await;
     let again = start_real_pi_on(
         &f,
         &["--session".into(), original.into()],

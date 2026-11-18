@@ -4,6 +4,8 @@ use std::{io::Write, path::PathBuf};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 
+mod module_secrets_fixture;
+
 fn core_scope_sync() -> Value {
     let mut sync = json!({"op":"scope.sync","generation":1,"scopes":[
         {"ref":"not-carrier","scope_epoch":1,"kind":"head"},
@@ -42,6 +44,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 "identity_scope":[],"concurrency":"module_managed"}]);
         }
     }
+    if id == "claustrum" {
+        manifest["capabilities"] = json!({"provides":[subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY],
+            "requires":[],"must_never_reach":[]});
+        manifest["provides"] = json!([{"role":"management_surface",
+            "operations":[
+                {"name":"module_secret.list","kind":"query"},
+                {"name":"module_secret.get","kind":"query"},
+                {"name":"module_secret.put","kind":"mutate"},
+                {"name":"module_secret.delete","kind":"mutate"}
+            ],"config_schema":{"type":"object"},"observability":[],
+            "identity_scope":[],"concurrency":"module_managed"}]);
+    }
     let hello = json!({"manifest":manifest,"protocol_ver":2,"launch_nonce":nonce.value()});
     write_frame(
         &mut stream,
@@ -78,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         )
         .await?;
     }
+    let mut secrets = module_secrets_fixture::Vault::default();
     while let Some(request) = read_frame(&mut stream).await? {
         if request.header.ty == FrameType::Ping {
             write_frame(
@@ -128,6 +143,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             continue;
         }
         let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        if id == "claustrum" {
+            let (ty, response) = if let Some(response) =
+                secrets.control(request.header.channel, request.header.epoch, &body)
+            {
+                (FrameType::Response, response)
+            } else if std::env::var_os("FIXTURE_VAULT_READY")
+                .is_some_and(|path| !std::path::Path::new(&path).exists())
+            {
+                // Older vaults send this transport refusal without an error class,
+                // rather than the absent-item response not_found.
+                (
+                    FrameType::Error,
+                    json!({"code":"unknown_method","message":"stand-in vault not ready"}),
+                )
+            } else {
+                let response = secrets.answer(request.header.channel, request.header.epoch, &body);
+                std::fs::write(&evidence, secrets.metadata().to_string())?;
+                (FrameType::Response, response)
+            };
+            write_frame(
+                &mut stream,
+                &Frame::build(
+                    ty,
+                    flags,
+                    request.header.channel,
+                    request.header.epoch,
+                    request.header.corr,
+                    response.to_string().into_bytes(),
+                )?,
+            )
+            .await?;
+            continue;
+        }
         if id == "magic-context" && body["op"] != "route.bind" && body["op"] != "health.check" {
             let mut file = std::fs::OpenOptions::new()
                 .create(true)

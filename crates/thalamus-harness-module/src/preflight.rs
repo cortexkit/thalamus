@@ -71,9 +71,11 @@ pub async fn check(
     data: &Path,
     descriptor: &StorageDescriptor,
     compat: &Compat,
+    secrets: &crate::module_secrets::Snapshot,
     wait: Duration,
 ) -> Result<StoreVersions, Refusal> {
-    let mut problems = check_holders(&crate::holder::holders_dir(data), compat, wait).await;
+    let mut problems =
+        check_holders(&crate::holder::holders_dir(data), compat, secrets, wait).await;
     let descriptor = descriptor.clone();
     let store = tokio::task::spawn_blocking(move || check_store(&descriptor))
         .await
@@ -91,7 +93,12 @@ pub async fn check(
 /// What this build can't serve of the holders whose records are in `dir`. Every holder not
 /// proven Gone is asked `describe` at once, so the wait is one `wait` whatever their
 /// number.
-pub async fn check_holders(dir: &Path, compat: &Compat, wait: Duration) -> Vec<String> {
+pub async fn check_holders(
+    dir: &Path,
+    compat: &Compat,
+    secrets: &crate::module_secrets::Snapshot,
+    wait: Duration,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -125,22 +132,32 @@ pub async fn check_holders(dir: &Path, compat: &Compat, wait: Duration) -> Vec<S
             }
         }
     }
-    let answers =
-        futures_util::future::join_all(judged.iter().map(|found| judge(dir, found, compat, wait)))
-            .await;
+    let answers = futures_util::future::join_all(
+        judged
+            .iter()
+            .map(|found| judge(found, compat, secrets, wait)),
+    )
+    .await;
     problems.extend(answers.into_iter().flatten());
     problems
 }
 
 /// What this build can't serve of the holder `found` names: of the record it describes when
 /// it answers within `wait`, otherwise of `found` itself.
-async fn judge(dir: &Path, found: &HolderRecord, compat: &Compat, wait: Duration) -> Vec<String> {
-    let described = match Credentials::of(dir, found) {
-        Ok(credentials) => tokio::time::timeout(wait, client::describe(&credentials))
-            .await
-            .ok(),
-        Err(_) => None,
-    };
+async fn judge(
+    found: &HolderRecord,
+    compat: &Compat,
+    secrets: &crate::module_secrets::Snapshot,
+    wait: Duration,
+) -> Vec<String> {
+    let secret = secrets.get(&crate::module_secrets::holder_name(&found.host_id));
+    let described =
+        match Credentials::of(secret.map(|secret| secret.value.expose().as_slice()), found) {
+            Ok(credentials) => tokio::time::timeout(wait, client::describe(&credentials))
+                .await
+                .ok(),
+            Err(_) => None,
+        };
     match described {
         Some(Ok(description)) => {
             compat

@@ -15,6 +15,10 @@ path = "../../crates/thalamus-harness-module/src/main.rs"
 name = "conformance-provider"
 path = "src/provider.rs"
 
+[[bin]]
+name = "harness-native-fixture"
+path = "../../crates/thalamus-harness-module/tests/support/native_fixture.rs"
+
 [dependencies]
 thalamus-harness-module = { path = "../../crates/thalamus-harness-module", features = ["test-support", "runner-crash-hooks"] }
 subc-protocol = "=0.37.2"
@@ -22,6 +26,7 @@ subc-transport = "=0.18.0"
 subc-os = "=0.1.41"
 cortexkit-role-tool-provider = "=0.15.10"
 serde_json = "1"
+base64 = "0.22"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 
@@ -43,5 +48,4 @@ async-nats = "=0.50.0"
 nkeys = "=0.4.5"
 futures-util = "0.3"
 sha2 = "0.10"
-# The media fixtures send image bytes base64-encoded, as MCP tool results carry them.
-base64 = "0.22"
+rand = "0.8"

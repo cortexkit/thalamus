@@ -138,12 +138,32 @@ async fn wait_for_file(path: &std::path::Path) {
     }
 }
 
+async fn wait_json(path: &std::path::Path, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(value) = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            if ready(&value) {
+                return value;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fixture did not publish the expected metadata"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
 async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() {
     use std::os::unix::process::CommandExt;
     let rig = scratch::scratch("real-daemon");
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    let vault = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
     assert_eq!(binary.file_name().unwrap(), "ckdev-thalamus-harness");
     let source = pinned_daemon::build_ck_subc();
     let daemon_binary = ckdev_binary(&source);
@@ -168,11 +188,17 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
     for dir in [&config, &runtime, &data] {
         scratch::create_private_dir_all(dir).unwrap();
     }
+    let harness_config = rig.join("harness-config.json");
+    std::fs::write(&harness_config, br#"{"vault_relay":{"enabled":true}}"#).unwrap();
+    let vault_ready = rig.join("vault-ready");
+    let vault_metadata = rig.join("vault-metadata.json");
     std::fs::write(
         config.join("subc.jsonc"),
         serde_json::to_vec_pretty(&json!({
             "version":1,"storage":{"backend":"sqlite","data_home":data},
-            "modules":{MODULE_ID:{"program":wrapper,"reserved":true,"registration_channel":true,"args":[]}}
+            "modules":{MODULE_ID:{"program":wrapper,"reserved":true,"registration_channel":true,"args":[],
+                    "env":{"THALAMUS_HARNESS_CONFIG":harness_config}},
+                "claustrum":{"program":vault,"reserved":true,"env":{"FIXTURE_EVIDENCE":vault_metadata,"FIXTURE_VAULT_READY":vault_ready}}}
         }))
         .unwrap(),
     )
@@ -227,6 +253,86 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Older vaults send unknown_method without an error class: startup waits and
+    // health names that wait. The real registration/consumer claim path is used throughout.
+    loop {
+        let health = rpc(
+            &mut consumer,
+            0,
+            0,
+            corr,
+            json!({"op":"supervisor.health_probe","module_id":MODULE_ID}),
+        )
+        .await;
+        corr += 1;
+        if health["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("waiting for claustrum module secrets"))
+        {
+            assert!(health["status"]
+                .as_str()
+                .is_some_and(|status| status.eq_ignore_ascii_case("degraded")));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "health never named the vault wait"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !vault_metadata.exists(),
+        "startup wrote a secret before the vault answered"
+    );
+    std::fs::write(&vault_ready, "ready").unwrap();
+    wait_json(&vault_metadata, |metadata| {
+        metadata["items"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["owner"] == MODULE_ID && item["name"] == "vault-relay.token")
+        })
+    })
+    .await;
+    // The vault stays running while a second runner process reads the first one's
+    // item through its own claim. No holder lives, so the relay then rotates it.
+    rpc(
+        &mut consumer,
+        0,
+        0,
+        corr,
+        json!({"op":"supervisor.set_enabled","module_id":MODULE_ID,"enabled":false}),
+    )
+    .await;
+    corr += 1;
+    wait_for_file(&exit_file).await;
+    std::fs::remove_file(&exit_file).unwrap();
+    rpc(
+        &mut consumer,
+        0,
+        0,
+        corr,
+        json!({"op":"supervisor.set_enabled","module_id":MODULE_ID,"enabled":true}),
+    )
+    .await;
+    corr += 1;
+    wait_json(&vault_metadata, |metadata| {
+        let read = metadata["reads"].as_array().is_some_and(|reads| {
+            reads.iter().any(|read| {
+                read["owner"] == MODULE_ID
+                    && read["name"] == "vault-relay.token"
+                    && read["version"] == 1
+            })
+        });
+        let rotated = metadata["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["owner"] == MODULE_ID
+                    && item["name"] == "vault-relay.token"
+                    && item["version"] == 2
+            })
+        });
+        read && rotated
+    })
+    .await;
     let identity = BindIdentity::new("harness-e2e", "test-session");
     let target = RouteTarget::ManagementSurface {
         module_id: MODULE_ID.into(),
@@ -235,7 +341,7 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         &mut consumer,
         &mut corr,
         json!({"op":"route.open","target":target,"identity":identity}),
-        deadline,
+        Instant::now() + Duration::from_secs(60),
     )
     .await
     .unwrap_or_else(|error| panic!("{error}"));

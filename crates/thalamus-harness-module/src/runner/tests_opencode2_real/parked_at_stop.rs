@@ -237,6 +237,7 @@ async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to
         rig.generation,
         None,
         rig.vault.as_ref(),
+        &rig.secrets,
     )
     .await;
     assert!(
@@ -282,6 +283,7 @@ async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to
         rig.generation,
         None,
         rig.vault.as_ref(),
+        &rig.secrets,
     )
     .await;
     running.host().start_server().await.unwrap();

@@ -91,11 +91,21 @@ async fn one_start(
     assert!(std::env::var_os("THALAMUS_HARNESS_CONFIG").is_none());
     std::fs::create_dir_all(root).unwrap();
     std::fs::write(root.join("config.json"), br#"{"pi":{}}"#).unwrap();
+    let legacy = [
+        root.join("holders/stale.secret"),
+        root.join("vault-relay/token"),
+        root.join("pi-heads.json"),
+    ];
+    for path in &legacy {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, crate::holder::secret::random_hex(32)).unwrap();
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let connection_path = root.join("connection.json");
     let key = vec![7; 32];
     let daemon_id = [9; 16];
-    let version = "snapshot-test";
+    // SDK consumers require a supported daemon version before they open routes.
+    let version = "0.49.3";
     subc_transport::connection_file::write_atomic(
         &connection_path,
         &ConnectionInfo {
@@ -113,7 +123,7 @@ async fn one_start(
     )
     .unwrap();
     // Each simulated instance is unregistered and uses this fixture's TCP daemon.
-    let task = tokio::spawn(run_inner(connection_path, |_| {}, None));
+    let mut task = tokio::spawn(run_inner(connection_path, |_| {}, None));
     let (mut control, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
         .unwrap()
@@ -160,6 +170,8 @@ async fn one_start(
     )
     .await
     .unwrap();
+    let mut sdk = tokio::task::JoinSet::new();
+    let vault = crate::module_secrets::test_daemon::State::default();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let changed = probe.changed.notified();
@@ -173,17 +185,31 @@ async fn one_start(
                 break;
             }
             tokio::select! {
+                ended = &mut task => panic!("module startup ended before its compatibility consumers: {ended:?}"),
                 _ = changed => {}
                 accepted = listener.accept() => {
-                    // Optional services are not part of startup's digest contract.
-                    // Refuse their own connections instead of leaving authentication pending.
-                    drop(accepted.unwrap().0);
+                    sdk.spawn(crate::module_secrets::test_daemon::serve(accepted.unwrap().0,
+                        key.clone(), daemon_id, version.into(), vault.clone()));
                 }
             }
         }
     })
     .await
     .expect("the module did not reach all three compatibility consumers");
+    for path in legacy {
+        assert!(
+            !path.exists(),
+            "startup left a legacy secret file: {}",
+            path.display()
+        );
+    }
+    assert!(
+        vault.lock().unwrap().metadata()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "startup copied a legacy file into the vault"
+    );
     drop(control);
     drop(listener);
     tokio::time::timeout(Duration::from_secs(10), task)

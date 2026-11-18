@@ -1,13 +1,17 @@
 //! What the conformance adapter does to the shared OpenCode 2 server directly, as a
 //! person or OpenCode itself would: type a turn, write a message no send produced,
-//! undo history, list the command menu. The server's address and password come from the
-//! module's owner-only attach file, and a session's OpenCode 2 id from the runner's
-//! session record.
+//! undo history, list the command menu. A holder-minted read-only grant is requested
+//! once on the private test connection and cached in memory across module outages.
+//! A session's OpenCode 2 id comes from the runner's session record.
 use cortexkit_role_harness::HarnessError;
 use cortexkit_role_llm_runner_conformance::{Reply, RunnerRoute};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+use thalamus_harness_module::{holder::proxy::ProxyGrant, process_identity::ProcessIdentity};
 use thalamus_harness_opencode::v2::Client;
 
 fn error(e: impl std::fmt::Display) -> HarnessError {
@@ -157,7 +161,74 @@ pub fn import_call(
 struct HostClient {
     client: Client,
     root: std::path::PathBuf,
-    _grant: thalamus_harness_module::holder::client::ReadGrantConnection,
+}
+
+type HostKey = (PathBuf, u32, String, u32, u32);
+
+#[derive(Default)]
+pub struct ReadGrants {
+    grants: tokio::sync::Mutex<BTreeMap<HostKey, ProxyGrant>>,
+}
+
+impl ReadGrants {
+    async fn get(&self, root: &Path, holder: &ProcessIdentity) -> Result<ProxyGrant, HarnessError> {
+        self.get_with(root, holder, || async {
+            let route = super::route::Route::open(&root.join("runtime/subc-connection.json"),
+                json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},
+                    "identity":subc_protocol::BindIdentity::new("conformance-native", "read-oracle")}))
+                .await.map_err(|_| error("the private native test connection is unavailable"))?;
+            match route.request("harness.test_read_grant", json!({"host_id":"opencode2"})).await {
+                Ok(Reply::Response(reply)) => Ok(reply),
+                _ => Err(error("the private native read grant is unavailable")),
+            }
+        }).await
+    }
+
+    async fn get_with<F, Fut>(
+        &self,
+        root: &Path,
+        holder: &ProcessIdentity,
+        fetch: F,
+    ) -> Result<ProxyGrant, HarnessError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Value, HarnessError>>,
+    {
+        let key = (
+            root.to_owned(),
+            holder.pid,
+            holder.start.clone(),
+            holder.group,
+            holder.uid,
+        );
+        let mut grants = self.grants.lock().await;
+        if let Some(grant) = grants.get(&key) {
+            return Ok(grant.clone());
+        }
+        let reply = fetch().await?;
+        let returned: ProcessIdentity = serde_json::from_value(reply["holder"].clone())
+            .map_err(|_| error("the private native read grant is invalid"))?;
+        if &returned != holder {
+            return Err(error(
+                "the private native read grant belongs to another holder",
+            ));
+        }
+        let grant: ProxyGrant = serde_json::from_value(reply["grant"].clone())
+            .map_err(|_| error("the private native read grant is invalid"))?;
+        grants.insert(key, grant.clone());
+        Ok(grant)
+    }
+
+    /// Ask while the module is healthy, before a restart experiment takes it away.
+    pub(super) async fn prepare(&self, root: &Path) -> Result<(), HarnessError> {
+        let record = thalamus_harness_module::holder::record::read_record(
+            &root.join("data/cortexkit/thalamus-harness/holders/opencode2.json"),
+        )
+        .map_err(error)?
+        .ok_or_else(|| error("the shared server has no holder record"))?;
+        self.get(root, &record.holder.identity).await?;
+        Ok(())
+    }
 }
 
 impl std::ops::Deref for HostClient {
@@ -219,24 +290,24 @@ impl HostClient {
     }
 }
 
-/// A grant kept for this client and the kit session's independent native id.
-async fn host(root: &Path, name: &str) -> Result<(HostClient, String), HarnessError> {
-    use thalamus_harness_module::holder::{
-        client::{read_grant, Credentials},
-        record::read_record,
-    };
+/// A cached grant and the kit session's independent native id.
+async fn host(
+    root: &Path,
+    name: &str,
+    grants: &ReadGrants,
+) -> Result<(HostClient, String), HarnessError> {
+    use thalamus_harness_module::holder::record::read_record;
     let folder = root.join("data/cortexkit/thalamus-harness/holders");
     let record = read_record(&folder.join("opencode2.json"))
         .map_err(error)?
         .ok_or_else(|| error("the shared server has no holder record"))?;
-    let credentials = Credentials::of(&folder, &record).map_err(error)?;
-    let (grant, connection) = read_grant(&credentials).await.map_err(error)?;
+    let grant = grants.get(root, &record.holder.identity).await?;
     let client = Client::through_holder(thalamus_harness_opencode::http::HolderEndpoint {
         base_url: grant.endpoint,
         token: grant.token,
         generation: None,
     })
-    .map_err(error)?;
+    .map_err(|_| error("the private native read grant has no valid endpoint"))?;
     let native = session(root, name)?["host"]["native_id"]
         .as_str()
         .ok_or_else(|| error("the session has no OpenCode 2 session yet"))?
@@ -245,7 +316,6 @@ async fn host(root: &Path, name: &str) -> Result<(HostClient, String), HarnessEr
         HostClient {
             client,
             root: root.into(),
-            _grant: connection,
         },
         native,
     ))
@@ -281,8 +351,9 @@ pub async fn notices_stored_output(
     root: &Path,
     name: &str,
     arguments: &Value,
+    grants: &ReadGrants,
 ) -> Result<(String, u32, String, String), HarnessError> {
-    let (client, native) = host(root, name).await?;
+    let (client, native) = host(root, name, grants).await?;
     for message in messages(&client, &native).await? {
         let Some(items) = message["content"].as_array() else {
             continue;
@@ -331,8 +402,9 @@ pub async fn runner_commands(
     root: &Path,
     name: &str,
     frozen: &[cortexkit_role_llm_runner::user_commands::FrozenUserCommand],
+    grants: &ReadGrants,
 ) -> Result<Vec<String>, HarnessError> {
-    let (client, _) = host(root, name).await?;
+    let (client, _) = host(root, name, grants).await?;
     let directory = root.join("project");
     let path = format!(
         "/api/command?location[directory]={}",
@@ -434,8 +506,13 @@ fn native_command_observation_reports_only_runner_registered_names() {
 /// Undo `mid` and everything after it on the server, the way OpenCode 2's own client
 /// does: stage the revert, then commit it. OpenCode stages from the user message that
 /// starts `mid`'s turn, so the commit removes from that boundary.
-pub async fn revert(root: &Path, name: &str, mid: &str) -> Result<(), HarnessError> {
-    let (client, native) = host(root, name).await?;
+pub async fn revert(
+    root: &Path,
+    name: &str,
+    mid: &str,
+    grants: &ReadGrants,
+) -> Result<(), HarnessError> {
+    let (client, native) = host(root, name, grants).await?;
     let before = messages(&client, &native).await?;
     let requested = before
         .iter()
@@ -611,13 +688,17 @@ async fn observe_revert_with_budget<R: RunnerRoute + ?Sized>(
 
 /// Every message OpenCode 2 stores for kit session `name`, oldest first, read from the
 /// shared server.
-pub async fn stored_messages(root: &Path, name: &str) -> Result<Vec<Value>, HarnessError> {
-    let (client, native) = host(root, name).await?;
+pub async fn stored_messages(
+    root: &Path,
+    name: &str,
+    grants: &ReadGrants,
+) -> Result<Vec<Value>, HarnessError> {
+    let (client, native) = host(root, name, grants).await?;
     messages(&client, &native).await
 }
 
-pub async fn active(root: &Path, name: &str) -> Result<bool, HarnessError> {
-    let (client, native) = host(root, name).await?;
+pub async fn active(root: &Path, name: &str, grants: &ReadGrants) -> Result<bool, HarnessError> {
+    let (client, native) = host(root, name, grants).await?;
     client.active(&native).await.map_err(error)
 }
 
@@ -837,7 +918,11 @@ fn message_text(message: &Value) -> String {
 /// that sender and the notice's text. The text is the send's prompt while the module still
 /// keeps it (until the host holds the message), else the text of the messages OpenCode 2
 /// stored for that send's delivery. Nothing here is read from a runner reply.
-pub async fn provider_notices(root: &Path, name: &str) -> Result<Vec<Value>, HarnessError> {
+pub async fn provider_notices(
+    root: &Path,
+    name: &str,
+    grants: &ReadGrants,
+) -> Result<Vec<Value>, HarnessError> {
     let notices: Vec<(String, Value)> = sends(root, name)?
         .into_iter()
         .filter(|(_, record)| record["sender"].is_string() && record["marks"]["notice"] == true)
@@ -846,7 +931,7 @@ pub async fn provider_notices(root: &Path, name: &str) -> Result<Vec<Value>, Har
         return Ok(Vec::new());
     }
     // A session the host doesn't hold yet has no stored messages to read.
-    let stored = match host(root, name).await {
+    let stored = match host(root, name, grants).await {
         Ok((client, native)) => messages(&client, &native).await?,
         Err(_) => Vec::new(),
     };
@@ -874,8 +959,13 @@ pub async fn provider_notices(root: &Path, name: &str) -> Result<Vec<Value>, Har
 
 /// The person types `prompt` into the session on the shared server, as their attached
 /// app would; OpenCode starts the turn itself. Returns once OpenCode holds the message.
-pub async fn person_turn(root: &Path, name: &str, prompt: &str) -> Result<(), HarnessError> {
-    let (client, native) = host(root, name).await?;
+pub async fn person_turn(
+    root: &Path,
+    name: &str,
+    prompt: &str,
+    grants: &ReadGrants,
+) -> Result<(), HarnessError> {
+    let (client, native) = host(root, name, grants).await?;
     client
         .request(
             "POST",
@@ -1029,5 +1119,54 @@ mod revert_observer_tests {
         let route = Reads::new(vec![]);
         observe_revert(&route, None).await;
         assert!(route.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod read_grant_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn an_oracle_asks_once_per_holder_and_keeps_its_grant_when_its_module_route_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let holder = thalamus_harness_module::process_identity::read_identity(std::process::id())
+            .unwrap()
+            .unwrap();
+        let grants = ReadGrants::default();
+        let calls = AtomicUsize::new(0);
+        let token = thalamus_harness_module::holder::secret::random_hex(32);
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let first = runtime()
+            .block_on(grants.get_with(root.path(), &holder, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"holder":holder,"grant":{"endpoint":"http://127.0.0.1:1","token":token}}))
+            }))
+            .unwrap();
+        let cached = runtime()
+            .block_on(grants.get_with(root.path(), &holder, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(error("the module is away"))
+            }))
+            .unwrap();
+        assert!(first.token == cached.token);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut replacement = holder.clone();
+        replacement.start = format!("{}-replacement", replacement.start);
+        runtime()
+            .block_on(grants.get_with(root.path(), &replacement, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(
+                    json!({"holder":replacement,"grant":{"endpoint":"http://127.0.0.1:2",
+                "token":thalamus_harness_module::holder::secret::random_hex(32)}}),
+                )
+            }))
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

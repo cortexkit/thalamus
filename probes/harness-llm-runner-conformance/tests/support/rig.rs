@@ -410,6 +410,8 @@ pub struct Subject {
     daemon: PathBuf,
     harness: PathBuf,
     provider: PathBuf,
+    vault: PathBuf,
+    pub(super) native_read_grants: Arc<native::ReadGrants>,
     /// The host's executable: stock OpenCode 2.3.0, or Claude Code at the version the
     /// module pins.
     executable: PathBuf,
@@ -636,6 +638,7 @@ impl Subject {
         ));
         let harness = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
         let provider = ckdev_binary(env!("CARGO_BIN_EXE_conformance-provider"));
+        let vault = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
         let model = model::Model::start();
         let cleared_routes = cleared_rides_opted_in().then(|| tempfile::tempdir().unwrap());
         if let Some(folder) = &cleared_routes {
@@ -648,6 +651,8 @@ impl Subject {
             daemon,
             harness,
             provider,
+            vault,
+            native_read_grants: Arc::default(),
             executable,
             repo,
             captures: Mutex::new(capture::Captures::default()),
@@ -856,7 +861,8 @@ impl Subject {
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
                 "conformance-stop-outsider":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
-                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
+                "claustrum":{"program":self.vault,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":root.join("vault-metadata.json")}},
+                "thalamus-harness":{"program":self.harness,"reserved":true,"registration_channel":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
             }}),
         )?;
         if let Some(bus) = &bus {
@@ -1139,7 +1145,9 @@ impl LlmRunnerSubject for Subject {
             other => return Err(error(format!("baseline read failed: {other:?}"))),
         };
         let host_commands = match self.host {
-            Host::OpenCode2 => native::runner_commands(&root, session, &frozen).await?,
+            Host::OpenCode2 => {
+                native::runner_commands(&root, session, &frozen, &self.native_read_grants).await?
+            }
             Host::ClaudeCode => claude_code::runner_commands(
                 &root,
                 session,
@@ -1561,7 +1569,7 @@ impl LlmRunnerSubject for Subject {
             ));
         }
         if let Some(prompt) = prompt {
-            native::person_turn(&handle.root, session, prompt).await?;
+            native::person_turn(&handle.root, session, prompt, &self.native_read_grants).await?;
             // The turn has started once the runner holds it as a run: OpenCode stores the
             // message first, and the plugin reports it to the runner afterwards.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -1802,7 +1810,8 @@ impl LlmRunnerSubject for Subject {
             Some(route) => native::revert_observation(route, mid).await,
             None => None,
         };
-        let result: Result<(), HarnessError> = native::revert(&handle.root, session, mid).await;
+        let result: Result<(), HarnessError> =
+            native::revert(&handle.root, session, mid, &self.native_read_grants).await;
         if result.is_ok() {
             if let Some(route) = &route {
                 native::observe_revert(route, observation).await;
@@ -1820,7 +1829,13 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<(String, u32, String, String), HarnessError> {
         match self.host {
             Host::OpenCode2 => {
-                native::notices_stored_output(&handle.root, session, arguments).await
+                native::notices_stored_output(
+                    &handle.root,
+                    session,
+                    arguments,
+                    &self.native_read_grants,
+                )
+                .await
             }
             Host::ClaudeCode => {
                 claude_code::notices_stored_output(&handle.root, session, arguments)
@@ -2072,8 +2087,7 @@ impl LlmRunnerSubject for Subject {
             .await?;
             run = status["run_id"].as_str().map(str::to_owned);
         }
-        let run =
-            run.ok_or_else(|| error(format!("the person's send started no run: {sent}")))?;
+        let run = run.ok_or_else(|| error(format!("the person's send started no run: {sent}")))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             let status = ask(&owner, "run.status", json!({"run_id": run})).await?;
@@ -2089,7 +2103,8 @@ impl LlmRunnerSubject for Subject {
                 }
             }
         }
-        let stored = native::stored_messages(&handle.root, session).await?;
+        let stored =
+            native::stored_messages(&handle.root, session, &self.native_read_grants).await?;
         let row = stored
             .iter()
             .find(|row| {
@@ -2130,7 +2145,8 @@ impl LlmRunnerSubject for Subject {
             .collect();
         let stored = blocking({
             let (root, name) = (root.clone(), session.to_owned());
-            async move { native::stored_messages(&root, &name).await }
+            let grants = self.native_read_grants.clone();
+            async move { native::stored_messages(&root, &name, &grants).await }
         })?
         .ok()?;
         let message = stored.iter().find(|message| message["id"] == mid);
@@ -2543,7 +2559,8 @@ impl LlmRunnerSubject for Subject {
                 .copied();
             observation
         };
-        observation.notices = native::provider_notices(&root, session).await?;
+        observation.notices =
+            native::provider_notices(&root, session, &self.native_read_grants).await?;
         Ok(observation)
     }
     /// The module's store rows for the session, and how many plan fetches (`tool.catalog`

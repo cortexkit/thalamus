@@ -59,12 +59,12 @@ fn running(recorded: &ProcessIdentity) -> Result<bool, String> {
     }
 }
 
-/// Classify the host whose holder record is at `path` (its secret in `dir`), attaching as
+/// Classify the host whose holder record is at `path`, reading its secret from Claustrum and attaching as
 /// this instance at `generation` when the holder answers within `wait` and its record
 /// passes `compat`. Events go to `events` and plugin requests to `plugin`, as for
 /// [`Attached::attach`].
 pub(crate) async fn classify(
-    dir: &Path,
+    secrets: &crate::module_secrets::Secrets,
     path: &Path,
     generation: u64,
     wait: Duration,
@@ -74,7 +74,7 @@ pub(crate) async fn classify(
 ) -> Classification {
     match record::read_record(path) {
         Ok(Some(found)) => {
-            classify_found(dir, found, generation, wait, events, plugin, compat).await
+            classify_found(secrets, found, generation, wait, events, plugin, compat).await
         }
         Ok(None) => Classification::Absent,
         Err(error) => Classification::Unknown(format!("its holder record can't be read: {error}")),
@@ -83,7 +83,7 @@ pub(crate) async fn classify(
 
 /// [`classify`] for the holder record `found`, already read.
 pub(crate) async fn classify_found(
-    dir: &Path,
+    secrets: &crate::module_secrets::Secrets,
     found: HolderRecord,
     generation: u64,
     wait: Duration,
@@ -92,11 +92,22 @@ pub(crate) async fn classify_found(
     compat: &super::compat::Compat,
 ) -> Classification {
     let present = match record::absence(&found) {
-        Absence::Gone => return Classification::Gone(found),
+        Absence::Gone => {
+            if secrets
+                .delete(&crate::module_secrets::holder_name(&found.host_id))
+                .await
+                .is_err()
+            {
+                return Classification::Unknown(
+                    "its secret could not be deleted from claustrum".into(),
+                );
+            }
+            return Classification::Gone(found);
+        }
         Absence::NotProven(present) => present,
     };
     let attached =
-        match Attached::attach(dir, &found, generation, wait, events, plugin, compat).await {
+        match Attached::attach(secrets, &found, generation, wait, events, plugin, compat).await {
             Ok(attached) => attached,
             Err(why) => {
                 return Classification::Unknown(format!(

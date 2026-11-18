@@ -104,7 +104,7 @@ async fn four_streamed_turns(f: &Fixture) -> FourTurns {
     // session, and the stream all of it.
     let file = session_file(pi.root.path());
     let cwd = pi.root.path().join("work");
-    let _ = pi.child.kill().await;
+    pi.stop().await;
     streaming.settle().await;
     let original = std::fs::read(&file).unwrap();
     assert_eq!(streaming.replay(&reference).file, original);
@@ -163,7 +163,7 @@ async fn real_pi_session_file_is_rebuilt_exactly_from_its_stream() {
     assert_eq!(resumed.session, session, "Pi resumed another session");
     core_turn(&runner, &core, &mut resumed, "t5", "Fifth turn.").await;
     let sent_before = sent_with(resumed.port, "Fifth turn.");
-    let _ = resumed.child.kill().await;
+    resumed.stop().await;
 
     // The disk is lost: the module starts on the restored store, and the session file is
     // rebuilt from its stream.
@@ -214,7 +214,7 @@ async fn real_pi_resyncs_a_store_a_turn_ahead_of_its_rebuilt_session_file() {
     assert_eq!(resumed.session, session, "Pi resumed another session");
     core_turn(&runner, &core, &mut resumed, "t5", "Fifth turn.").await;
     let sent_before = sent_with(resumed.port, "Fifth turn.");
-    let _ = resumed.child.kill().await;
+    resumed.stop().await;
 
     // The file is lost and rebuilt from its stream; the module keeps running on its store,
     // which still holds the fifth turn.

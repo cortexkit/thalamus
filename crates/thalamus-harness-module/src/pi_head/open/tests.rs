@@ -585,6 +585,10 @@ pub(crate) fn restarted(f: &Fixture) -> Arc<Endpoint> {
 pub(crate) fn parts(endpoint: &Endpoint) -> (Arc<Runner>, Arc<PiHeadHost>) {
     (endpoint.runner.clone(), endpoint.host.clone())
 }
+
+pub(crate) fn boot(f: &Fixture) -> &str {
+    &f.endpoint.boot
+}
 /// Whether a Pi has attached `session` to `f`'s endpoint.
 pub(crate) fn attached(f: &Fixture, session: &str) -> bool {
     attached_to(&f.endpoint, session)
@@ -1091,46 +1095,6 @@ async fn runtime_plan_source_fails_closed() {
     assert!(f.endpoint.host.attached.lock().unwrap().is_empty());
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn listener_publishes_private_discovery_and_serves_pi_only() {
-    use std::os::unix::fs::PermissionsExt;
-    let f = fixture();
-    let path = f._dir.path().join("discovery.json");
-    std::fs::write(&path, "stale").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let listener = listen(f.endpoint.clone(), path.clone()).await.unwrap();
-    assert_eq!(
-        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let discovery: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let address = discovery["origin"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("http://")
-        .unwrap();
-    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
-    let body = payload("pi-one").to_string();
-    let request = format!("POST /pi/open HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", discovery["token"].as_str().unwrap(), body.len());
-    client.write_all(request.as_bytes()).await.unwrap();
-    let mut response = String::new();
-    client.read_to_string(&mut response).await.unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert!(reply["session_token"].as_str().is_some());
-    assert_eq!(
-        f.endpoint
-            .exchange(&f.endpoint.boot, "/bridge/v4/shim/cut", payload("pi-one"))
-            .await
-            .0,
-        StatusCode::NOT_FOUND
-    );
-    drop(listener);
-    assert!(!path.exists());
-}
-
 #[tokio::test]
 async fn simultaneous_opens_share_one_fetch_and_credential() {
     let f = fixture();
@@ -1383,7 +1347,7 @@ use std::time::{Duration, Instant};
 /// supervisor does for a Pi it starts, and gives Pi a launch token the same way.
 /// `PI_BIN` names the `pi` binary (Pi 1.5.2, the only release a head attaches from).
 pub(crate) struct RealPi {
-    child: tokio::process::Child,
+    child: std::process::Child,
     mock: std::process::Child,
     /// Pi's RPC pipe, through which the module reads Pi's run state and stops turns.
     pub(crate) rpc: Arc<crate::pi_hosted::rpc::PiRpc>,
@@ -1397,14 +1361,39 @@ pub(crate) struct RealPi {
     pub(crate) session: String,
     /// Pi's home, agent and session folders.
     root: tempfile::TempDir,
-    _listener: Listener,
+    _attached: Arc<crate::holder::attached::Attached>,
+    _secrets: crate::module_secrets::Secrets,
 }
 
 impl Drop for RealPi {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
         let _ = self.mock.kill();
         let _ = self.mock.wait();
+    }
+}
+
+impl RealPi {
+    pub(crate) async fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let path = crate::holder::record::record_path(
+            &crate::holder::holders_dir(self.root.path()),
+            "real-pi",
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let record = crate::holder::record::read_record(&path).unwrap().unwrap();
+            if crate::holder::record::absence(&record) == crate::holder::record::Absence::Gone {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the stopped Pi is not proven gone"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
 
@@ -1477,7 +1466,7 @@ thread_local! {
 /// request's render under `<that folder>/<test name>/`: the request as the extension was
 /// handed it, the module's answer, the entries it read and the messages it answered (the
 /// extension's `head/record.ts`). The extension's tests replay those records. The switch
-/// is the file the extension reads beside the module's discovery file, in `root`.
+/// is the file the extension reads in `THALAMUS_PI_RECORD_SWITCH_DIR`, in `root`.
 /// [`RECORDING`] overrides this for one rig.
 fn record_steps(root: &Path) {
     let out = match (
@@ -1533,10 +1522,7 @@ async fn start_real_pi_on(
         .with_test_writer()
         .try_init();
     let root = tempfile::tempdir().unwrap();
-    let discovery = root.path().join("pi-heads.json");
     record_steps(root.path());
-    let listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
-    eprintln!("pi head test: listening");
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut mock = Command::new("python3")
@@ -1590,7 +1576,8 @@ async fn start_real_pi_on(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let mut child = tokio::process::Command::new(&pi)
+    let mut command = Command::new(&pi);
+    command
         .args(["--mode", "rpc", "--session-dir"])
         .arg(root.path().join("sessions"))
         .args(extra)
@@ -1618,20 +1605,81 @@ async fn start_real_pi_on(
         .env("PI_SKIP_VERSION_CHECK", "1")
         .env("PI_TELEMETRY", "0")
         .env("PI_CODING_AGENT_DIR", &agent)
-        .env("THALAMUS_HEAD_DISCOVERY_FILE", &discovery)
+        .env("THALAMUS_PI_RECORD_SWITCH_DIR", root.path())
         .env(crate::pi_hosted::LAUNCH_ENV, &token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
+        .stderr(Stdio::inherit());
+    let hash = crate::pi_head::launch_hash(&token);
+    let spec = crate::holder::LaunchSpec {
+        host_id: "real-pi".into(),
+        kind: "pi".into(),
+        program: command.get_program().into(),
+        args: command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+        env: command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect(),
+        env_clear: true,
+        cwd: command.get_current_dir().map(Path::to_path_buf),
+        pi: Some(crate::holder::record::PiEntry {
+            head: "real-pi".into(),
+            session_file: PathBuf::new(),
+            launch_token_hash: hash.clone(),
+        }),
+        plugin_link: Some(crate::holder::plugin::PluginLink {
+            url_variable: "THALAMUS_HOLDER_ENDPOINT".into(),
+            token_variable: String::new(),
+            token_fd_variable: Some("THALAMUS_HOLDER_TOKEN_FD".into()),
+            withhold_token: false,
+        }),
+        rpc: true,
+        ..Default::default()
+    };
+    let secrets = crate::module_secrets::Secrets::stand_in();
+    let launched = secrets
+        .launch(root.path(), &crate::holder::image().unwrap(), &spec)
+        .await
         .unwrap();
-    eprintln!("pi head test: pi spawned");
-    let rpc = crate::pi_hosted::rpc::PiRpc::spawn(
-        "real-pi",
-        child.stdout.take().unwrap(),
-        child.stdin.take().unwrap(),
+    f.endpoint.host.recovering_pi(&hash, PathBuf::new());
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+    let endpoint = f.endpoint.clone();
+    let plugin: crate::holder::attached::PluginAnswerer = Arc::new(move |path, headers, value| {
+        let endpoint = endpoint.clone();
+        let hash = hash.clone();
+        Box::pin(async move {
+            let (status, body) = endpoint
+                .exchange_held_headers(&hash, "real-pi", &path, &headers, value)
+                .await;
+            (status.as_u16(), body)
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = (u16, Value)> + Send>>
+    });
+    let attached = Arc::new(
+        crate::holder::attached::Attached::attach(
+            &secrets,
+            &launched.record,
+            1,
+            Duration::from_secs(10),
+            sender,
+            Some(plugin),
+            &Default::default(),
+        )
+        .await
+        .unwrap(),
     );
+    eprintln!("pi head test: pi spawned");
+    let (broken, _) = tokio::sync::watch::channel(None);
+    let rpc = crate::pi_hosted::held_rpc("real-pi", attached.clone(), events, Arc::new(broken));
     let (tx, rx) = mpsc::channel::<Value>();
     rpc.tap(tx);
     // Pi makes its session file itself here, so the launch names none in advance.
@@ -1649,8 +1697,7 @@ async fn start_real_pi_on(
             // Pi reports an extension's notices and errors as events on stdout.
             events.extend(rx.try_iter());
             panic!(
-                "Pi never attached; discovery file present: {}; events: {}",
-                discovery.exists(),
+                "Pi never attached through its holder; events: {}",
                 serde_json::to_string(&events).unwrap()
             );
         }
@@ -1658,7 +1705,7 @@ async fn start_real_pi_on(
     }
 
     RealPi {
-        child,
+        child: launched.child,
         mock,
         rpc,
         rx,
@@ -1666,7 +1713,8 @@ async fn start_real_pi_on(
         port,
         session,
         root,
-        _listener: listener,
+        _attached: attached,
+        _secrets: secrets,
     }
 }
 
@@ -4401,7 +4449,7 @@ async fn real_pi_head_a_tool_change_strips_earlier_signed_reasoning() {
 
     // Pi restarts on the same session, as a hosted head does when its module restarts.
     let original = session_file(pi.root.path());
-    let _ = pi.child.kill().await;
+    pi.stop().await;
     let mut again =
         start_real_pi_on(&f, &["--session".into(), original.into()], None, claude).await;
     core_turn(&runner, &core, &mut again, "sixth", "Sixth turn.").await;
@@ -6328,7 +6376,7 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
     // reminder's carrier up among the tool part's stored ids, which on Pi are positions,
     // not call ids, and refused every reattach after a reminder had ridden.
     let original = session_file(pi.root.path());
-    let _ = pi.child.kill().await;
+    pi.stop().await;
     let mut again = start_real_pi_with(&f, &["--session".into(), original.into()]).await;
     core_turn(&runner, &core, &mut again, "reattached", "REATTACHED_TURN").await;
 }

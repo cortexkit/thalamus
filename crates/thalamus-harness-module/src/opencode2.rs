@@ -67,6 +67,8 @@ pub(crate) mod held;
 mod replace_tests;
 pub(crate) mod short_answer;
 pub(crate) mod stored_media;
+#[cfg(feature = "test-support")]
+mod test_grants;
 #[cfg(test)]
 mod unknown_tests;
 mod unresolved;
@@ -243,7 +245,7 @@ pub struct Running {
 
 impl Running {
     /// The host this module start brought up.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn host(&self) -> &Arc<Opencode2Host> {
         &self.host
     }
@@ -787,6 +789,7 @@ pub struct Opencode2Host {
     /// What this build serves of a server an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
     compat: std::sync::Mutex<Arc<crate::holder::compat::Compat>>,
+    secrets: std::sync::Mutex<Option<crate::module_secrets::Secrets>>,
     /// The plugin endpoint, which answers the plugin's requests the holder passes on.
     plugin: OnceLock<std::sync::Weak<endpoint::Endpoint>>,
     /// This host, for the tasks that answer its plugin's requests; set by [`start`].
@@ -1262,6 +1265,16 @@ impl Opencode2Host {
             // new holder starts from.
             generation: std::sync::atomic::AtomicU64::new(1),
             compat: std::sync::Mutex::new(Arc::new(crate::holder::compat::Compat::this_build())),
+            secrets: std::sync::Mutex::new({
+                #[cfg(test)]
+                {
+                    Some(crate::module_secrets::Secrets::stand_in())
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            }),
             plugin: OnceLock::new(),
             this: OnceLock::new(),
             #[cfg(test)]
@@ -1729,6 +1742,18 @@ impl Opencode2Host {
         *self.compat.lock().unwrap_or_else(|p| p.into_inner()) = compat.into();
     }
 
+    pub fn set_secrets(&self, secrets: crate::module_secrets::Secrets) {
+        *self.secrets.lock().unwrap() = Some(secrets);
+    }
+
+    fn secrets(&self) -> Result<crate::module_secrets::Secrets, Value> {
+        self.secrets
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| refusal("host_unavailable", "the module's vault is not connected"))
+    }
+
     fn compat(&self) -> Arc<crate::holder::compat::Compat> {
         self.compat
             .lock()
@@ -2073,7 +2098,7 @@ impl Opencode2Host {
         }
     }
 
-    /// The server's holder record and secret folder, and its record path.
+    /// The server's holder record path.
     fn record_path(&self) -> PathBuf {
         crate::holder::record::record_path(&self.holders_dir, held::HOST_ID)
     }
@@ -2124,7 +2149,7 @@ impl Opencode2Host {
             }
         }
         let found = classify(
-            &self.holders_dir,
+            &self.secrets()?,
             &self.record_path(),
             generation,
             self.waits().0,
@@ -2224,7 +2249,7 @@ impl Opencode2Host {
     ) -> Result<Reached, Value> {
         let holder = found.holder.identity.clone();
         let attached = crate::holder::attached::Attached::attach_to_replace(
-            &self.holders_dir,
+            &self.secrets()?,
             &found,
             generation,
             self.waits().0,
@@ -2407,11 +2432,7 @@ impl Opencode2Host {
             stderr: None,
         };
         let image = crate::holder::image().map_err(|error| unavailable(&error))?;
-        let data = self.data_root.clone();
-        let launched =
-            tokio::task::spawn_blocking(move || crate::holder::launch(&data, &image, &spec))
-                .await
-                .map_err(|error| unavailable(&error))?;
+        let launched = self.secrets()?.launch(&self.data_root, &image, &spec).await;
         let launched = match launched {
             Ok(launched) => launched,
             Err(crate::holder::LaunchError::Held(roles)) => {
@@ -2453,7 +2474,7 @@ impl Opencode2Host {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
         let attached = held::Held::attach(
-            &self.holders_dir,
+            &self.secrets()?,
             &record,
             generation,
             self.waits().0,
@@ -2716,7 +2737,18 @@ impl Opencode2Host {
                 Ok(Some(record))
                     if crate::holder::record::absence(&record)
                         != crate::holder::record::Absence::Gone => {}
-                Ok(_) => return,
+                Ok(_) => {
+                    if let Ok(secrets) = self.secrets() {
+                        if secrets
+                            .delete(&crate::module_secrets::holder_name(held::HOST_ID))
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(target: "opencode2", "the stopped holder's secret could not be deleted from claustrum");
+                        }
+                    }
+                    return;
+                }
                 Err(_) => {}
             }
             if tokio::time::Instant::now() >= deadline {

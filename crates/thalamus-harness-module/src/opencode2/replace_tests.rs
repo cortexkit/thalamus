@@ -41,13 +41,12 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
         },
         ..Default::default()
     };
-    let data = root.clone();
-    let mut launched = tokio::task::spawn_blocking(move || {
-        crate::holder::launch(&data, &crate::holder::image().unwrap(), &spec)
-    })
-    .await
-    .unwrap()
-    .expect("the holder launched");
+    let mut launched = host
+        .secrets()
+        .unwrap()
+        .launch(&root, &crate::holder::image().unwrap(), &spec)
+        .await
+        .expect("the holder launched");
     std::thread::spawn(move || {
         let _ = launched.child.wait();
     });
@@ -166,13 +165,12 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
         },
         ..Default::default()
     };
-    let data = root.clone();
-    let mut launched = tokio::task::spawn_blocking(move || {
-        crate::holder::launch(&data, &crate::holder::image().unwrap(), &spec)
-    })
-    .await
-    .unwrap()
-    .expect("the holder launched");
+    let mut launched = host
+        .secrets()
+        .unwrap()
+        .launch(&root, &crate::holder::image().unwrap(), &spec)
+        .await
+        .expect("the holder launched");
     std::thread::spawn(move || {
         let _ = launched.child.wait();
     });

@@ -2,11 +2,9 @@
 use super::*;
 use crate::bridge::shim_v4::{self, Transport};
 use crate::runner::{plan::HeadPlanSource, plan_notes::RunStart, Runner};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{body::Incoming, Request, Response, StatusCode};
+use hyper::StatusCode;
 use rand::RngCore;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 mod intake;
 
@@ -1196,152 +1194,6 @@ impl Endpoint {
         self.take_in_later(&reference);
         Ok(reply)
     }
-
-    async fn http(
-        self: Arc<Self>,
-        request: Request<Incoming>,
-    ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
-        let path = request.uri().path().to_owned();
-        let token = request
-            .headers()
-            .get("authorization")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .unwrap_or_default()
-            .to_owned();
-        let headers = request
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|value| (name.to_string(), value.to_owned()))
-            })
-            .collect::<Vec<_>>();
-        let result = if request.method() == hyper::Method::GET && path == shim_v4::WATCH {
-            self.exchange_headers(
-                &token,
-                &path,
-                &headers,
-                shim_v4::watch_query(request.uri().query().unwrap_or_default()),
-            )
-            .await
-        } else if request.method() != hyper::Method::POST {
-            (
-                StatusCode::METHOD_NOT_ALLOWED,
-                json!({"error":"method_not_allowed"}),
-            )
-        } else {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                Limited::new(request.into_body(), 4 * 1024 * 1024).collect(),
-            )
-            .await
-            {
-                Ok(Ok(body)) => match serde_json::from_slice(&body.to_bytes()) {
-                    Ok(value) => self.exchange_headers(&token, &path, &headers, value).await,
-                    Err(_) => (StatusCode::BAD_REQUEST, json!({"error":"invalid_request"})),
-                },
-                _ => (StatusCode::BAD_REQUEST, json!({"error":"invalid_request"})),
-            }
-        };
-        Ok(Response::builder()
-            .status(result.0)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(result.1.to_string())))
-            .unwrap())
-    }
-}
-
-/// Owns discovery and all accepted connections; dropping it invalidates the boot
-/// endpoint and cancels pending long polls before the store closes.
-pub struct Listener {
-    task: tokio::task::JoinHandle<()>,
-    discovery: PathBuf,
-    published: Vec<u8>,
-}
-impl Drop for Listener {
-    fn drop(&mut self) {
-        self.task.abort();
-        if std::fs::read(&self.discovery).ok().as_deref() == Some(self.published.as_slice()) {
-            let _ = std::fs::remove_file(&self.discovery);
-        }
-    }
-}
-
-/// The attach endpoint's discovery file, in the module's data folder `root`. Every head
-/// the module starts is told where it is in its launch environment
-/// (`THALAMUS_HEAD_DISCOVERY_FILE`); the extension's own default names the same file in
-/// the default data folder.
-pub fn discovery_path(root: &Path) -> PathBuf {
-    root.join("pi-heads.json")
-}
-
-fn publish(path: &Path, bytes: &[u8]) -> Result<(), crate::Error> {
-    use std::io::Write;
-    std::fs::create_dir_all(path.parent().ok_or("discovery path has no parent")?)?;
-    let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<(), crate::Error> {
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        #[cfg(windows)]
-        {
-            // Set a protected owner-only ACL before putting any credential in the file.
-            let status = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; $acl=New-Object System.Security.AccessControl.FileSecurity; $acl.SetOwner($sid); $acl.SetAccessRuleProtection($true,$false); $rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','Allow'); $acl.AddAccessRule($rule); Set-Acl -LiteralPath $env:THALAMUS_HEAD_ACL_PATH -AclObject $acl"])
-                .env("THALAMUS_HEAD_ACL_PATH", &temporary).status()?;
-            if !status.success() {
-                return Err("discovery ACL failed".into());
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        return Err("owner-only discovery unsupported".into());
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-pub async fn listen(endpoint: Arc<Endpoint>, discovery: PathBuf) -> Result<Listener, crate::Error> {
-    let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let origin = format!("http://{}", socket.local_addr()?);
-    let published =
-        serde_json::to_vec(&json!({"version":1,"origin":origin,"token":endpoint.boot}))?;
-    publish(&discovery, &published)?;
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                result = socket.accept() => {
-                    let Ok((stream, _)) = result else { break; };
-                    let endpoint = endpoint.clone();
-                    connections.spawn(async move {
-                        let service = hyper::service::service_fn(move |request| endpoint.clone().http(request));
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
-                    });
-                }
-                _ = connections.join_next(), if !connections.is_empty() => {}
-            }
-        }
-    });
-    Ok(Listener {
-        task,
-        discovery,
-        published,
-    })
 }
 
 /// A model is taken only with both of Pi's limits, so the runner never guesses a

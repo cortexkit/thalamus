@@ -92,14 +92,10 @@ fn the_backup_catalog_is_the_modules_own() {
     );
 }
 
-/// The Pi attach endpoint's discovery file lives in the module's data folder.
+/// Each hosted Pi head has its own agent folder in the module's data folder.
 #[test]
-fn the_pi_discovery_file_is_in_the_data_folder() {
+fn a_hosted_pi_agent_folder_is_in_the_data_folder() {
     let root = std::path::Path::new("/data/cortexkit/thalamus-harness");
-    assert_eq!(
-        thalamus_harness_module::pi_head::open::discovery_path(root),
-        root.join("pi-heads.json")
-    );
     assert_eq!(
         thalamus_harness_module::pi_hosted::agent_folder(root, "antauth"),
         root.join("pi-heads/antauth/agent")

@@ -51,6 +51,7 @@ pub struct Rig {
     pub data: PathBuf,
     pub markers: PathBuf,
     standins: Vec<Child>,
+    secret: String,
 }
 
 impl Rig {
@@ -74,6 +75,7 @@ impl Rig {
             data,
             markers,
             standins: Vec::new(),
+            secret: thalamus_harness_module::holder::secret::random_hex(32),
         }
     }
 
@@ -99,14 +101,18 @@ impl Rig {
     }
 
     pub fn credentials(&self) -> Credentials {
-        Credentials::of(&self.dir(), &self.record().expect("a record")).unwrap()
+        Credentials::of(
+            Some(self.secret.as_bytes()),
+            &self.record().expect("a record"),
+        )
+        .unwrap()
     }
 
     /// Launch from this test process, which plays the module, and reap the holder when it
     /// exits. Its exit status goes to `holder-exits`, which a failing case prints: a holder
     /// whose log can't be read leaves no other trace of how it ended.
     pub fn launch(&self, spec: &LaunchSpec) -> Result<HolderRecord, LaunchError> {
-        let mut launched = client::launch(&self.data, &self.image, spec)?;
+        let mut launched = client::launch(&self.data, &self.image, spec, &self.secret)?;
         let exits = self.root.join("holder-exits");
         std::thread::spawn(move || {
             let pid = launched.child.id();
@@ -221,13 +227,18 @@ impl Rig {
                 })
                 .to_string(),
             )
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(log.try_clone().unwrap())
             .stderr(log);
         if let Some(overrides) = overrides {
             command.env(OVERRIDE, overrides.to_string());
         }
-        self.standins.push(command.spawn().unwrap());
+        let mut child = command.spawn().unwrap();
+        {
+            use std::io::Write;
+            writeln!(child.stdin.take().unwrap(), "{}", self.secret).unwrap();
+        }
+        self.standins.push(child);
         let marker = pause_at.map(|point| {
             self.markers
                 .join(format!("paused-{}", point.replace(':', "-")))
@@ -514,7 +525,9 @@ fn standin_module() {
             ..LaunchSpec::default()
         },
     };
-    let launched = client::launch(&path("data"), &path("image"), &spec);
+    let mut secret = String::new();
+    std::io::stdin().read_line(&mut secret).unwrap();
+    let launched = client::launch(&path("data"), &path("image"), &spec, secret.trim());
     std::fs::write(path("result"), format!("{:?}", launched.map(|l| l.record))).unwrap();
     loop {
         std::thread::park();
@@ -523,7 +536,7 @@ fn standin_module() {
 
 /// A held host runs as holder → keeper → host, each the next one's parent, all in the
 /// module's process group and session, none holding the module's stdout or stderr. The
-/// record and the secret are owner-only and name each process. `describe` needs the secret
+/// record is owner-only and names each process; the secret never reaches a file. `describe` needs the secret
 /// and changes nothing; a wrong secret or an unknown protocol version is refused.
 #[test]
 fn a_holder_runs_its_host_recorded_and_answers_describe() {
@@ -567,14 +580,13 @@ fn a_holder_runs_its_host_recorded_and_answers_describe() {
         }
     }
     #[cfg(unix)]
-    for path in [
-        record::record_path(&rig.dir(), HOST_ID),
-        record::secret_path(&rig.dir(), HOST_ID),
-    ] {
+    {
         use std::os::unix::fs::PermissionsExt;
+        let path = record::record_path(&rig.dir(), HOST_ID);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{}", path.display());
     }
+    assert!(!record::secret_path(&rig.dir(), HOST_ID).exists());
 
     let runtime = runtime();
     let credentials = rig.credentials();
@@ -830,7 +842,7 @@ fn kill_at(label: &str, point: Option<&str>, victim: Victim) -> Left {
         }
         if let Some(record) = &record {
             if record.host.is_some() {
-                let credentials = Credentials::of(&rig.dir(), record).unwrap();
+                let credentials = Credentials::of(Some(rig.secret.as_bytes()), record).unwrap();
                 if runtime()
                     .block_on(client::describe(&credentials))
                     .is_ok_and(|described| described.host_alive)
@@ -3322,6 +3334,79 @@ fn a_read_grant_reads_only_and_ends_with_its_connection() {
         assert_eq!((status, error_code(&body).as_str()), (401, "unauthorized"));
     });
     assert_eq!(rig.mutations("reader"), 0);
+}
+
+/// The private oracle's read token outlives a module attachment, but neither changes
+/// the host nor proves a control command. It expires with the holder itself.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_detached_test_read_grant_survives_modules_and_cannot_mutate_stop_or_grant() {
+    let rig = Rig::new("holder-detached-reader");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let identity = rig.record().unwrap().holder.identity;
+    let credentials = rig.credentials();
+    let grant = runtime().block_on(async {
+        let mut module = client::hello(&credentials, "first", 1).await.unwrap();
+        let grant = module.read_grant_for_test().await.unwrap();
+        drop(module);
+        for path in ["/mutate?name=detached-reader", "/stop", "/grant"] {
+            let reader = grant.clone();
+            let (status, _, body) = tokio::task::spawn_blocking(move || {
+                proxy_call(&reader, None, "POST", path, &[("x-thalamus-op", "forged")])
+            })
+            .await
+            .unwrap();
+            assert_eq!((status, error_code(&body).as_str()), (403, "read_only"));
+        }
+        let forged = Credentials {
+            endpoint: credentials.endpoint.clone(),
+            secret: grant.token.clone(),
+        };
+        let stopped = client::stop_once(&forged, 1, "forged")
+            .await
+            .err()
+            .expect("a read token stopped the host");
+        assert!(
+            matches!(stopped, client::ClientError::Refused { code, .. } if code == "bad_proof")
+        );
+        let minted = client::read_grant(&forged)
+            .await
+            .err()
+            .expect("a read token minted another grant");
+        assert!(matches!(minted, client::ClientError::Refused { code, .. } if code == "bad_proof"));
+        let mut module = client::hello(&credentials, "second", 2).await.unwrap();
+        let same = module.read_grant_for_test().await.unwrap();
+        assert!(
+            same.token == grant.token,
+            "a retry minted another oracle grant"
+        );
+        drop(module);
+        let reader = grant.clone();
+        let (status, _, body) =
+            tokio::task::spawn_blocking(move || proxy_call(&reader, None, "GET", "/raw", &[]))
+                .await
+                .unwrap();
+        assert_eq!((status, body.as_slice()), (200, RAW_ANSWER.as_bytes()));
+        grant
+    });
+    assert_eq!(rig.mutations("detached-reader"), 0);
+    assert!(matches!(
+        thalamus_harness::process_identity::signal_process(&identity, libc::SIGKILL),
+        Ok(true)
+    ));
+    wait_until(Duration::from_secs(10), "the holder to exit", || {
+        thalamus_harness::process_identity::proven_gone(&identity)
+    });
+    if let Ok(mut stream) = std::net::TcpStream::connect(grant.endpoint.strip_prefix("http://").unwrap()) {
+        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let request = format!("GET /raw HTTP/1.1\r\nHost: holder\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", grant.token);
+        if stream.write_all(request.as_bytes()).is_ok() {
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response);
+            assert!(!response.starts_with(b"HTTP/1.1 200"), "a dead holder served the read grant");
+        }
+    }
 }
 
 /// With `token_fd_variable`, the plugin's token reaches the host through an inherited pipe,

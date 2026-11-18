@@ -18,9 +18,9 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness --migration-chains` | Print every store migration chain this build applies, as `{"<namespace>": <highest version>}`, and exit without opening a store. See [data model](data-model.md). |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
 | `ck-thalamus-harness restore-install <restored-db> [--into <dir>]` | Place a store Engram restored over the stopped module's store; see [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
-| `ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]` | Print every row of an OpenCode 2 session on the module's server, read through the server's holder (`<holder-record>` is `holders/opencode2.json` in the module's data folder; the holder's secret beside it proves the command, which may only read), as JSON lines `{"id", "number", "compaction"}`. With `--head`, print one line: the session's model, the facts the runner sends its compaction provider at Setup (context window, output reserve, provider rules) and its newest entry. |
+| `ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]` | Refused: holder secrets live in the module's private vault space, which an offline command cannot read. Use the saved-rows source with rows from a private copy of the server's store instead. |
 | `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]` | Read a Pi session journal, read-only, and print its active branch as JSON lines `{"mid", "entry", "pi"}`. With `--head`, print the newest entry and the branch's latest model with its provider rules; a journal holds no context window. |
-| `ck-thalamus-harness session-rows --rows <rows.jsonl> [--head --holder <holder-record> --model <provider>/<id> --directory <folder>]` | Print the same lines as the server source for a moved OpenCode 2 session's rows file (one message per line, oldest first, as the server's API serves them), read as a stream, with no server. With `--head`, print the head line; the file holds no session record, so `--model` and `--directory` name the session's model and folder, and the holder is asked only for that folder's model list. |
+| `ck-thalamus-harness session-rows --rows <rows.jsonl> [--head --holder <holder-record> --model <provider>/<id> --directory <folder>]` | Print a moved OpenCode 2 session's rows file (one JSON message per line, oldest first), read as a stream, with no server. The `--head` mode is refused too: its live model-limits lookup needs the holder's vault-only secret. Plain saved-rows reads remain offline. |
 | `ck-thalamus-harness install-moved-rows --data <module data folder> --session <id> --from <rows.jsonl>` | Check a moved OpenCode 2 session's rows file (every line one JSON message with an `id`, no id twice, at least one line), read as a stream, and put an owner-only copy in the module's `moved-rows` folder, never replacing one waiting or already taken. Works with the module running or stopped. The first time the module reads the session's new messages from its OpenCode 2 server (when its owner starts the session on the runner, or at a server event before that), it checks the file against the server (its newest page and 32 lines read by id, spread over the file) and takes it in through the ordinary intake, a batch at a time, instead of listing the session from the server; a file the server disagrees with is refused, the session is named on health (`moved_rows`), and the session is not listed instead. |
 | `ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>` | Put the first view of a session moved onto this runner into the module's `moved-views` folder; the runner checks and applies it before the session's next step. |
 | `ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>` | List a Pi head for the module to run headless (§3). |
@@ -112,35 +112,38 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |
 | `opencode2-server/`, `hosts/` | The shared server's private state and its process record, which names the server's holder as its owner. |
-| `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the shared server and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.secret`, which a module instance proves itself with; `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log` (the host's output, with its secrets masked, at most 1 MiB per launch), each with `<host id>.holder.log.prev` and `<host id>.host.log.prev`, the previous launch's copy, which each launch replaces. For the shared server only, while an ended server's runs are still to end: `opencode2.ending` (JSON `{"holder", "reason"}`: the ended holder's identity and the reason its runs end with), written before the next server is launched, since that server's holder replaces `opencode2.json`, and removed once those runs have ended; it has no `.json` ending, so no reader takes it for a holder record. It lives outside the store and changes nothing in it, so an older build a store is rolled back to opens that store unchanged. |
+| `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the shared server and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log` (the host's output, with its secrets masked, at most 1 MiB per launch), each with `<host id>.holder.log.prev` and `<host id>.host.log.prev`, the previous launch's copy, which each launch replaces. Control secrets live only in Claustrum as `holder.<host id>`, not in this folder. For the shared server only, while an ended server's runs are still to end: `opencode2.ending` (JSON `{"holder", "reason"}`: the ended holder's identity and the reason its runs end with), written before the next server is launched, since that server's holder replaces `opencode2.json`, and removed once those runs have ended; it has no `.json` ending, so no reader takes it for a holder record. It lives outside the store and changes nothing in it. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
-| `vault-relay/` | Owner-only, while the vault relay is on: `relay.sock`, the relay's socket, at the same path on every start; `token`, the token a host's plugins name to it. A start keeps the token while any holder record is not proven Gone (by pid and start time), since that holder's host carries it, and makes a new one when every record is Gone or there are none. |
+| `vault-relay/` | Owner-only, while the vault relay is on: `relay.sock`, the relay's socket, at the same path on every start. The token lives in Claustrum as `vault-relay.token`: reused while any holder record is not proven Gone (by pid and start time), replaced once every record is Gone or there are none. |
 | `claude-code/roots.json` | Claude Code billing roots, including the runner's `owner_session` name from the build that sends request-id step keys; see [Claude Code notes](harness-llm-runner.md#claude-code-notes). |
 | `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
 | `moved-views/` | First views placed by `install-moved-view`. |
 | `moved-rows/` | Owner-only. Moved sessions' rows files placed by `install-moved-rows`, as `<session id>.jsonl` while they wait, renamed `<session id>.jsonl.taken` once taken in. |
-| `pi-heads.json` | The Pi attach endpoint's discovery file (§3.1). |
 | `hosted-heads/<name>.json` | One owner-only record per listed Pi head. |
 | `pi-heads/<name>/agent/` | A hosted head's Pi agent folder. Pi's stderr goes to `pi-heads/<name>/pi.stderr`. |
 | `hosted-heads-processes/` | Process records of running hosted heads. |
 | `pi-extension-<commit>/` | The Pi extension placed for a build, named by the first nine hex digits of its commit. |
+
+Deployment across the vault-only secret boundary is terminal: stop and replace every
+holder before placing the build. The module waits for Claustrum before preflight and
+removes legacy secret files at startup. A rollback to a file-reading build must also
+be terminal; older builds cannot recover secrets from the vault.
+The daemon's module entry must enable `registration_channel` so its vault consumer
+can attest the module's own claim.
 
 ## 3. Pi heads
 
 ### 3.1 Identity and attach
 
 The module hosts Pi heads when its configuration has a `pi` section: it registers the
-Pi host, listens on the Pi attach endpoint and runs the hosted-head supervisor. Without
+Pi host, serves the holder-facing Pi attach endpoint and runs the hosted-head supervisor. Without
 the section, none of those start. `{}` hosts heads but starts no listed head; heads
 start only when the section has `hosted_heads` (§3.2). Any other field is refused by
 name. Session references use runner `thalamus-harness` and harness `pi`, and every route
 a Pi head's session opens attests `thalamus-harness`.
 
-The module publishes a discovery file holding its loopback address and a token,
-owner-only, as `pi-heads.json` in its data folder. Every head the module starts is given
-its path in `THALAMUS_HEAD_DISCOVERY_FILE`; without that variable, the extension looks
-in the default data folder, `<data home>/cortexkit/thalamus-harness/pi-heads.json`. The
-Thalamus extension in each head's Pi reads it to attach. A head attaches only from
+Every head attaches through its holder's plugin connection; there is no discovery file
+or direct attach listener. A Pi without a holder link remains unattached. A head attaches only from
 Pi 1.5.2, and only with Pi's compaction and cache warming switched off.
 
 A Pi tool call the module keys is keyed `<Pi session id>/<assistant entry id>/<call id>`,

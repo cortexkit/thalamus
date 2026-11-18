@@ -1,6 +1,10 @@
 import test from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { registerManagedHead } from "../head/compose.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import type { PiHelpers } from "../head/step.ts";
@@ -120,7 +124,7 @@ async function managedPi(t: TestContext, { module = connector(), loadHelpers = a
   host.manager.sessionID = SESSION;
   const errors: unknown[] = [];
   const head = registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
-    headOptions: { env, launch: "ab".repeat(32), readVersion: async () => "1.5.2", connect: () => module.connection } });
+    headOptions: { env, launch: "ab".repeat(32), holder: { link: { origin: "http://127.0.0.1:1", token: randomBytes(32).toString("hex") } }, readVersion: async () => "1.5.2", connect: () => module.connection } });
   // Pi reads nothing from its RPC pipe until every session_start handler has returned, so
   // session_start must return whether or not the module has answered the open yet.
   const returned = await Promise.race([host.pi.emit("session_start", {}, host.ctx).then(() => true),
@@ -142,6 +146,25 @@ test("a turn's end tells the module Pi wrote, and its run state is left to Pi's 
   assert.equal(pi.module.calls.wrote, 1, "once for the turn");
   assert.deepEqual(pi.module.calls.state, [], "the extension reported Pi's loop state");
   assert.deepEqual(pi.errors, []);
+});
+
+test("step recording needs its dedicated switch folder and ignores the old discovery setting", async (t) => {
+  for (const enabled of [true, false]) {
+    await t.test(enabled ? "dedicated folder" : "unset", async (t) => {
+      const root = mkdtempSync(join(tmpdir(), "pi-record-switch-"));
+      t.after(() => rmSync(root, { recursive: true, force: true }));
+      const out = join(root, "records");
+      writeFileSync(join(root, "thalamus-step-records.json"), JSON.stringify({ until_ms: Date.now() + 60_000, dir: out }));
+      const env = enabled ? { THALAMUS_PI_RECORD_SWITCH_DIR: root }
+        : { THALAMUS_HEAD_DISCOVERY_FILE: join(root, "pi-heads.json") };
+      const pi = await managedPi(t, { env });
+      pi.start("hello");
+      await pi.idle();
+      if (enabled) await until(() => existsSync(join(out, SESSION)) && readdirSync(join(out, SESSION)).some((name) => name.endsWith(".json")), "the step record");
+      else assert.equal(existsSync(out), false, "recording started without its dedicated variable");
+      assert.deepEqual(pi.errors, []);
+    });
+  }
 });
 
 test("a turn's lifecycle reaches the module named by the entries Pi stored", async (t) => {

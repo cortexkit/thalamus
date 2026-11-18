@@ -97,6 +97,7 @@ pub struct HolderLaunch {
     pub record: HolderRecord,
     /// The holder: this module's child, so the caller reaps it.
     pub child: std::process::Child,
+    pub credentials: Credentials,
 }
 
 /// `sha256:<hex>` of the file at `path`, computed once per path.
@@ -138,7 +139,9 @@ pub fn launch(
     data: &Path,
     holder_exe: &Path,
     spec: &LaunchSpec,
+    secret: &str,
 ) -> Result<HolderLaunch, LaunchError> {
+    super::secret::validate(secret.as_bytes())?;
     if spec.rpc && spec.term_grace.is_some() {
         return Err(io::Error::other("rpc and term_grace cannot be set together").into());
     }
@@ -182,6 +185,7 @@ pub fn launch(
     let mut child = command.spawn()?;
     let launched = (|| -> Result<HolderRecord, LaunchError> {
         let holder_spec = HolderSpec {
+            control_secret: secret.to_owned(),
             host_id: spec.host_id.clone(),
             dir: dir.clone(),
             kind: spec.kind.clone(),
@@ -260,7 +264,15 @@ pub fn launch(
         Ok(first)
     })();
     match launched {
-        Ok(record) => Ok(HolderLaunch { dir, record, child }),
+        Ok(record) => {
+            let credentials = Credentials::of(Some(secret.as_bytes()), &record)?;
+            Ok(HolderLaunch {
+                dir,
+                record,
+                child,
+                credentials,
+            })
+        }
         Err(error) => {
             // Never released, so it launched nothing; it is still our unreaped child.
             let _ = child.kill();
@@ -305,19 +317,33 @@ impl From<io::Error> for ClientError {
 }
 
 /// What a module needs to speak to a holder: its control endpoint and its secret.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Credentials {
     pub endpoint: String,
     pub secret: String,
 }
 
 impl Credentials {
-    /// The credentials `record` names, with the secret read from the holders folder `dir`.
-    pub fn of(dir: &Path, record: &HolderRecord) -> io::Result<Self> {
+    /// The credentials `record` names, using a value already read from Claustrum.
+    pub fn of(secret: Option<&[u8]>, record: &HolderRecord) -> io::Result<Self> {
         Ok(Self {
             endpoint: record.control_endpoint.clone(),
-            secret: super::secret::read(&record::secret_path(dir, &record.host_id))?,
+            secret: super::secret::validate(secret.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the holder secret is absent from claustrum",
+                )
+            })?)?,
         })
+    }
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("endpoint", &self.endpoint)
+            .field("secret", &"<redacted>")
+            .finish()
     }
 }
 
@@ -734,6 +760,20 @@ pub struct AttachmentWriter {
 }
 
 impl AttachmentWriter {
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn read_grant_for_test(&mut self) -> Result<u64, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        protocol::send(
+            &mut self.writer,
+            &ToHolder::ReadGrantForTest {
+                id,
+                generation: self.generation,
+            },
+        )
+        .await?;
+        Ok(id)
+    }
     #[cfg(all(test, feature = "test-support", debug_assertions))]
     pub(crate) async fn refuse_prompts_for_test(&mut self) -> Result<u64, ClientError> {
         let id = self.next_id;
@@ -925,6 +965,22 @@ impl Attachment {
             generation: self.generation,
         };
         self.request(id, message).await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn read_grant_for_test(&mut self) -> Result<super::proxy::ProxyGrant, ClientError> {
+        let id = self.take_id();
+        let result = self
+            .request(
+                id,
+                ToHolder::ReadGrantForTest {
+                    id,
+                    generation: self.generation,
+                },
+            )
+            .await?;
+        serde_json::from_value(result)
+            .map_err(|_| ClientError::Unexpected("invalid read grant reply".into()))
     }
 
     /// Take the host's events after position `from` (or from a full catch-up, for none);

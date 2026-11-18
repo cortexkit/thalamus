@@ -12,7 +12,6 @@
 
 pub(crate) use crate::holder::attached::{End, HeldEvent, PluginAnswerer};
 use crate::holder::{attached::Attached, record::HolderRecord};
-use std::path::Path;
 use std::sync::Arc;
 use thalamus_harness_opencode::{http::HolderEndpoint, v2::Client};
 
@@ -30,11 +29,11 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    /// Attach to the holder `record` names (its secret is in `dir`) as this module
+    /// Attach to the holder `record` names, using its secret in Claustrum, as this module
     /// instance at `generation`, waiting at most `wait` ([`crate::holder::hello_wait`]).
     /// Events go to `events`, and plugin requests are answered by `plugin`.
     pub(crate) async fn attach(
-        dir: &Path,
+        secrets: &crate::module_secrets::Secrets,
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
@@ -43,7 +42,7 @@ impl Held {
         compat: &crate::holder::compat::Compat,
     ) -> Result<Self, String> {
         let attached =
-            Attached::attach(dir, record, generation, wait, events, plugin, compat).await?;
+            Attached::attach(secrets, record, generation, wait, events, plugin, compat).await?;
         Self::from_attached(attached)
     }
 

@@ -284,6 +284,9 @@ impl Rig {
                     "carry_containment": true,
                     "registration_channel": true,
                     "env": env,
+                }, "claustrum": {
+                    "program": fixture_exe, "reserved": true,
+                    "env": {"FIXTURE_EVIDENCE": root.join("vault-metadata.json")},
                 }, "prefrontal-core": {
                     "program": fixture_exe, "reserved": true,
                     "env": {"FIXTURE_EVIDENCE": root.join("scope-owner.json"), "FIXTURE_WORKDIR": root.join("work-demo"), "FIXTURE_HEAD_PLAN": head_plan},
@@ -502,17 +505,20 @@ impl Rig {
         });
     }
 
-    /// The module's data folder, once its Pi attach endpoint has published its discovery
-    /// file (`pi-heads.json`) there: the parent of the store the daemon gave it.
+    /// The module's data folder, once startup writes its backup catalog after opening
+    /// the store. Pi attaches through its holder, with no discovery file.
     async fn module_data(&self) -> PathBuf {
         let deadline = Instant::now() + MODULE_START;
         loop {
-            if let Some(discovery) = find_file(&self.root.join("data"), "pi-heads.json", 5) {
-                return discovery.parent().unwrap().to_path_buf();
+            if let Some(catalog) = find_file(&self.root.join("data"), "engram-catalog.json", 5) {
+                let root = catalog.parent().unwrap();
+                assert!(!root.join("pi-heads.json").exists());
+                assert!(!root.join("vault-relay/token").exists());
+                return root.to_path_buf();
             }
             assert!(
                 Instant::now() < deadline,
-                "the module published no Pi discovery file under {}",
+                "the module wrote no backup catalog under {}",
                 self.root.join("data").display()
             );
             sleep(Duration::from_millis(100)).await;

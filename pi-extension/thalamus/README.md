@@ -110,22 +110,11 @@ durable key, and a cancel is kept and sent once the module answers again. A head
 attached: a run that starts while the attach is still settling waits for it, and is
 stopped, with nothing sent to the model, if the attach doesn't come.
 
-A Pi with no holder reads the discovery file `$THALAMUS_HEAD_DISCOVERY_FILE` instead,
-falling back to
-`<data home>/cortexkit/thalamus-harness/pi-heads.json` (`$XDG_DATA_HOME`, or
-`~/.local/share`). The module publishes it atomically as
-a regular file, mode **0600** owned by the current user on Unix, or with an owner-only
-access-control list (DACL) on Windows:
+A Pi with no holder link remains unattached. There is no discovery file or fallback
+connection. Step recording is separately opt-in: `THALAMUS_PI_RECORD_SWITCH_DIR` names
+the folder holding `thalamus-step-records.json`; recording stays off when it is unset.
 
-```json
-{"version":1,"origin":"http://127.0.0.1:12345","token":"opaque-per-boot-token"}
-```
-
-The token changes at every module start. Same-user processes can read the file, so the
-token is not proof of a process's identity. Only numeric loopback origins are accepted;
-redirects, oversized replies and waits over five seconds are refused.
-
-`POST /pi/open` carries the token as a bearer, a protocol-4 envelope (`protocol_version`,
+`POST /pi/open` carries the holder's token as a bearer, a protocol-4 envelope (`protocol_version`,
 `request_id`, `session_id`) and `session_file`, `cwd`, `pi_version`, `launch` (the launch
 token above), and `model` (Pi's provider, id and API, with its context window and output
 limit; the module refuses an open without both). The module asks core for the head's plan,

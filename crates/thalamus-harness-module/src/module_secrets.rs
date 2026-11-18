@@ -1,0 +1,354 @@
+//! Agent Runner's private values in Claustrum. No operation falls back to disk.
+
+use cortexkit_claustrum_client::{
+    ClaustrumCredentialResolver, CredentialErrorClass, ModuleSecret, ModuleSecretError,
+    ModuleSecretSummary, ModuleSecretWritten, Secret,
+};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+
+pub(crate) const RELAY_TOKEN: &str = "vault-relay.token";
+const BACKOFF: Duration = Duration::from_millis(250);
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod stand_in;
+#[cfg(test)]
+pub(crate) mod test_daemon;
+#[cfg(test)]
+#[path = "../tests/support/module_secrets_fixture.rs"]
+mod test_wire_fixture;
+#[cfg(test)]
+mod tests;
+
+#[async_trait::async_trait]
+pub(crate) trait Vault: Send + Sync {
+    async fn list(&self) -> Result<Vec<ModuleSecretSummary>, ModuleSecretError>;
+    async fn get(&self, name: &str) -> Result<ModuleSecret, ModuleSecretError>;
+    async fn put(
+        &self,
+        name: &str,
+        value: Secret<Vec<u8>>,
+        version: Option<u64>,
+    ) -> Result<ModuleSecretWritten, ModuleSecretError>;
+    async fn delete(&self, name: &str, version: Option<u64>) -> Result<(), ModuleSecretError>;
+}
+
+#[async_trait::async_trait]
+impl Vault for ClaustrumCredentialResolver {
+    async fn list(&self) -> Result<Vec<ModuleSecretSummary>, ModuleSecretError> {
+        self.module_secret_list().await
+    }
+    async fn get(&self, name: &str) -> Result<ModuleSecret, ModuleSecretError> {
+        self.module_secret_get(name).await
+    }
+    async fn put(
+        &self,
+        name: &str,
+        value: Secret<Vec<u8>>,
+        version: Option<u64>,
+    ) -> Result<ModuleSecretWritten, ModuleSecretError> {
+        self.module_secret_put(name, value, version, None).await
+    }
+    async fn delete(&self, name: &str, version: Option<u64>) -> Result<(), ModuleSecretError> {
+        self.module_secret_delete(name, version).await
+    }
+}
+
+#[derive(Clone)]
+pub struct Secrets(Arc<dyn Vault>);
+
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secrets(<redacted>)")
+    }
+}
+
+pub type Snapshot = BTreeMap<String, ModuleSecret>;
+
+impl Secrets {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stand_in() -> Self {
+        Self::new(Arc::new(stand_in::StandIn::default()))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stand_in_for(launches: &[&crate::holder::HolderLaunch]) -> Self {
+        Self::new(Arc::new(stand_in::StandIn::from_launches(launches)))
+    }
+    pub(crate) fn new(vault: Arc<dyn Vault>) -> Self {
+        Self(vault)
+    }
+
+    /// Create and persist the control secret before the synchronous holder launch.
+    pub async fn launch(
+        &self,
+        data: &Path,
+        image: &Path,
+        spec: &crate::holder::LaunchSpec,
+    ) -> Result<crate::holder::client::HolderLaunch, crate::holder::LaunchError> {
+        use crate::holder::{record, LaunchError};
+        let path = record::record_path(&crate::holder::holders_dir(data), &spec.host_id);
+        if let Some(found) = record::read_record(&path)? {
+            if let record::Absence::NotProven(roles) = record::absence(&found) {
+                return Err(LaunchError::Held(roles));
+            }
+        }
+        let name = holder_name(&spec.host_id);
+        if name.len() > 64
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'.' | b'_' | b'-')
+            })
+        {
+            return Err(std::io::Error::other("the holder id cannot name a vault secret").into());
+        }
+        let secret = crate::holder::secret::random_hex(32);
+        let previous = self.get(&name).await.map_err(|_| {
+            std::io::Error::other("the holder secret could not be read from claustrum")
+        })?;
+        self.put(
+            &name,
+            secret.as_bytes(),
+            previous.map(|value| value.version),
+        )
+        .await
+        .map_err(|_| std::io::Error::other("the holder secret could not be stored in claustrum"))?;
+        let (data, image, spec) = (data.to_owned(), image.to_owned(), spec.clone());
+        tokio::task::spawn_blocking(move || crate::holder::launch(&data, &image, &spec, &secret))
+            .await
+            .map_err(|_| std::io::Error::other("the holder launch task failed"))?
+    }
+
+    pub async fn credentials(
+        &self,
+        record: &crate::holder::record::HolderRecord,
+    ) -> Result<crate::holder::client::Credentials, crate::Error> {
+        let secret = self.get(&holder_name(&record.host_id)).await?;
+        Ok(crate::holder::client::Credentials::of(
+            secret
+                .as_ref()
+                .map(|secret| secret.value.expose().as_slice()),
+            record,
+        )?)
+    }
+
+    /// Read before compatibility checks or opening the store: holders must remain
+    /// untouched while the vault is unavailable.
+    pub(crate) async fn snapshot(
+        &self,
+        root: &Path,
+        health: &crate::health::Health,
+    ) -> Result<Snapshot, crate::Error> {
+        health.preflight(Some("waiting for claustrum module secrets".into()));
+        let started = std::time::Instant::now();
+        let mut logged = false;
+        let mut names = vec![RELAY_TOKEN.to_owned()];
+        let dir = crate::holder::holders_dir(root);
+        match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "json")
+                    {
+                        if let Ok(Some(record)) = crate::holder::record::read_record(&path) {
+                            names.push(holder_name(&record.host_id));
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        loop {
+            match self.read_snapshot(&names).await {
+                Ok(snapshot) => {
+                    health.preflight(None);
+                    return Ok(snapshot);
+                }
+                Err(error) if retryable(&error) => {
+                    if !logged && started.elapsed() >= Duration::from_secs(3) {
+                        tracing::warn!(target: "lifecycle", "waiting for claustrum module secrets");
+                        logged = true;
+                    }
+                    tokio::time::sleep(BACKOFF).await;
+                }
+                Err(_) => return Err("claustrum module secrets refused startup".into()),
+            }
+        }
+    }
+
+    async fn read_snapshot(&self, names: &[String]) -> Result<Snapshot, ModuleSecretError> {
+        self.0.list().await?;
+        let mut snapshot = Snapshot::new();
+        for name in names {
+            match self.0.get(name).await {
+                Ok(secret) => {
+                    snapshot.insert(name.clone(), secret);
+                }
+                Err(error) if absent(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn get(&self, name: &str) -> Result<Option<ModuleSecret>, crate::Error> {
+        loop {
+            match self.0.get(name).await {
+                Ok(secret) => return Ok(Some(secret)),
+                Err(error) if absent(&error) => return Ok(None),
+                Err(error) if retryable(&error) => tokio::time::sleep(BACKOFF).await,
+                Err(_) => return Err("claustrum module secret read refused".into()),
+            }
+        }
+    }
+
+    /// Reconcile a lost reply by reading, never by blindly replaying a write.
+    pub(crate) async fn put(
+        &self,
+        name: &str,
+        value: &[u8],
+        version: Option<u64>,
+    ) -> Result<u64, crate::Error> {
+        loop {
+            match self.0.put(name, Secret::new(value.to_vec()), version).await {
+                Ok(written) => return Ok(written.version),
+                Err(error) if retryable(&error) => {
+                    tokio::time::sleep(BACKOFF).await;
+                    if let Some(found) = self.get(name).await? {
+                        if found.value.expose() == value {
+                            return Ok(found.version);
+                        }
+                        if Some(found.version) != version {
+                            return Err("claustrum module secret changed during write".into());
+                        }
+                    } else if version.is_some() {
+                        return Err("claustrum module secret disappeared during write".into());
+                    }
+                }
+                Err(_) => return Err("claustrum module secret write refused".into()),
+            }
+        }
+    }
+
+    pub(crate) async fn delete(&self, name: &str) -> Result<(), crate::Error> {
+        while let Some(found) = self.get(name).await? {
+            match self.0.delete(name, Some(found.version)).await {
+                Ok(()) => return Ok(()),
+                Err(error) if absent(&error) => return Ok(()),
+                Err(error) if retryable(&error) => tokio::time::sleep(BACKOFF).await,
+                Err(_) => return Err("claustrum module secret deletion refused".into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// After preflight passes, discard secrets of recorded processes proven gone.
+    pub(crate) async fn prune_gone(&self, root: &Path) -> Result<(), crate::Error> {
+        let entries = match std::fs::read_dir(crate::holder::holders_dir(root)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            if let Ok(Some(found)) = crate::holder::record::read_record(&path) {
+                if crate::holder::record::absence(&found) == crate::holder::record::Absence::Gone {
+                    self.delete(&holder_name(&found.host_id)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn connect(
+    connection_file: &Path,
+    health: &crate::health::Health,
+) -> (Secrets, Arc<ClaustrumCredentialResolver>) {
+    health.preflight(Some("waiting for claustrum module secrets".into()));
+    let started = std::time::Instant::now();
+    let mut logged = false;
+    loop {
+        if let Ok(consumer) =
+            subc_client_rs::SubcConsumer::connect(connection_file, Default::default()).await
+        {
+            let resolver = Arc::new(ClaustrumCredentialResolver::with_consumer(Arc::new(
+                consumer,
+            )));
+            return (Secrets::new(resolver.clone()), resolver);
+        }
+        if !logged && started.elapsed() >= Duration::from_secs(3) {
+            tracing::warn!(target: "lifecycle", "waiting for claustrum module secrets");
+            logged = true;
+        }
+        tokio::time::sleep(BACKOFF).await;
+    }
+}
+
+pub(crate) fn holder_name(host_id: &str) -> String {
+    format!("holder.{host_id}")
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn snapshot_for(launches: &[&crate::holder::HolderLaunch]) -> Snapshot {
+    launches
+        .iter()
+        .map(|launch| {
+            let name = holder_name(&launch.record.host_id);
+            (
+                name.clone(),
+                ModuleSecret {
+                    name,
+                    version: 1,
+                    protected: false,
+                    value: Secret::new(launch.credentials.secret.as_bytes().to_vec()),
+                },
+            )
+        })
+        .collect()
+}
+
+fn absent(error: &ModuleSecretError) -> bool {
+    matches!(error, ModuleSecretError::Other(error) if error.class == CredentialErrorClass::CredentialAbsent)
+}
+
+fn retryable(error: &ModuleSecretError) -> bool {
+    matches!(error, ModuleSecretError::Other(error)
+        if error.retryable() || error.is_transport()
+            || matches!(error.code(), "unknown_module" | "unknown_method"))
+}
+
+/// Remove the old secret files; older builds must not recover their contents on rollback.
+pub(crate) fn remove_legacy_files(root: &Path) -> std::io::Result<()> {
+    let dir = crate::holder::holders_dir(root);
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "secret")
+                {
+                    remove_if_present(&path)?;
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    remove_if_present(&root.join("vault-relay/token"))?;
+    remove_if_present(&root.join("pi-heads.json"))
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}

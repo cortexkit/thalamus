@@ -171,12 +171,13 @@ pub struct Opened {
 /// Start the relay when the module configuration in `root` turns it on, answering from
 /// `vault`, and have the servers `opencode2` starts carry it. Off, nothing starts, the
 /// host keeps the configured vault settings, and `None` is answered.
-pub fn open_for_hosts(
+pub async fn open_for_hosts(
     root: &Path,
     vault: impl FnOnce() -> Arc<dyn Vault>,
     opencode2: Option<&crate::opencode2::Opencode2Host>,
+    secrets: &crate::module_secrets::Secrets,
 ) -> Result<Option<Opened>, crate::Error> {
-    let opened = open_configured(root, vault)?;
+    let opened = open_configured(root, vault, secrets).await?;
     if let (Some(opened), Some(host)) = (&opened, opencode2) {
         host.set_vault_relay(opened.hosts.clone());
     }
@@ -188,15 +189,17 @@ pub fn open_for_hosts(
 /// stops the start, as the other sections of the file do. A relay that can't start
 /// doesn't: the module goes on serving every host's sessions, the cause is logged, and the
 /// hosts get the hosted marker without a relay ([`HostVault::Unavailable`]).
-pub fn open_configured(
+pub async fn open_configured(
     root: &Path,
     vault: impl FnOnce() -> Arc<dyn Vault>,
+    secrets: &crate::module_secrets::Secrets,
 ) -> Result<Option<Opened>, crate::Error> {
     let config = crate::config::VaultRelayConfig::read(root)?;
     if !config.enabled {
         return Ok(None);
     }
-    match Relay::start(root, vault()) {
+    let token = server::start_token(root, secrets).await?;
+    match Relay::start(root, vault(), token) {
         Ok(relay) => {
             tracing::info!(target: "vault_relay", address = %relay.launch().address,
                 "the vault relay is serving the hosts' auth plugins");

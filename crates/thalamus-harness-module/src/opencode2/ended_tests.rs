@@ -44,13 +44,12 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
         },
         ..Default::default()
     };
-    let data = root.clone();
-    let mut launched = tokio::task::spawn_blocking(move || {
-        crate::holder::launch(&data, &crate::holder::image().unwrap(), &spec)
-    })
-    .await
-    .unwrap()
-    .expect("the holder launched");
+    let mut launched = host
+        .secrets()
+        .unwrap()
+        .launch(&root, &crate::holder::image().unwrap(), &spec)
+        .await
+        .expect("the holder launched");
     std::thread::spawn(move || {
         let _ = launched.child.wait();
     });

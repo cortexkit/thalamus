@@ -1,10 +1,4 @@
-//! The control secret, `<module data>/holders/<host id>.secret`.
-//!
-//! The holder creates it when it starts, readable by this user alone, and a module instance
-//! reads it to answer the holder's challenge on the control protocol. A process that can read
-//! the module's data folder can already read every store and token there, so the secret adds
-//! no new exposure; it keeps every other local user, and anything that only reaches the
-//! loopback port, from commanding the holder.
+//! Control secrets made by the module, kept in Claustrum and sent to holders on stdin.
 //!
 //! The answer to a challenge is HMAC-SHA256 keyed by the secret over the holder's one-time
 //! nonce, so the secret itself never crosses the connection and an answer can't be replayed
@@ -12,19 +6,12 @@
 
 use sha2::Sha256;
 use std::io;
-use std::path::Path;
 
-/// Create a new secret at `path`, owner-only, written under a temporary name and renamed into
-/// place, and answer it.
-pub fn create(path: &Path) -> io::Result<String> {
-    let secret = random_hex(32);
-    super::record::write_private_atomically(path, secret.as_bytes())?;
-    Ok(secret)
-}
-
-/// The secret at `path`.
-pub fn read(path: &Path) -> io::Result<String> {
-    let text = std::fs::read_to_string(path)?;
+/// Validate a value read from the module's private vault space.
+pub fn validate(bytes: &[u8]) -> io::Result<String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "the holder secret is malformed")
+    })?;
     let secret = text.trim();
     if secret.len() != 64 || !secret.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(io::Error::new(
@@ -91,17 +78,9 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_is_private_and_proves_only_its_own_challenge() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("host.secret");
-        let secret = create(&path).unwrap();
-        assert_eq!(read(&path).unwrap(), secret);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
+    fn a_secret_proves_only_its_own_challenge() {
+        let secret = random_hex(32);
+        assert!(validate(secret.as_bytes()).unwrap() == secret);
         let answer = proof(&secret, "nonce-1");
         assert!(verify(&secret, "nonce-1", &answer));
         assert!(!verify(&secret, "nonce-2", &answer));

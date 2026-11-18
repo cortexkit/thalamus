@@ -232,13 +232,12 @@ impl Rig {
             }),
             ..Default::default()
         };
-        let data = root.clone();
-        let mut launched = tokio::task::spawn_blocking(move || {
-            crate::holder::launch(&data, &crate::holder::image().unwrap(), &spec)
-        })
-        .await
-        .unwrap()
-        .expect("the holder launched");
+        let mut launched = host
+            .secrets()
+            .unwrap()
+            .launch(&root, &crate::holder::image().unwrap(), &spec)
+            .await
+            .expect("the holder launched");
         std::thread::spawn(move || {
             let _ = launched.child.wait();
         });
@@ -256,7 +255,7 @@ impl Rig {
         .expect("the holder recorded its server");
         let (events, _events) = tokio::sync::mpsc::unbounded_channel();
         let attached = held::Held::attach(
-            &host.holders_dir,
+            &host.secrets().unwrap(),
             &record,
             1,
             Duration::from_secs(10),
@@ -328,7 +327,7 @@ impl Rig {
         }
         let (events, _events) = tokio::sync::mpsc::unbounded_channel();
         let attached = held::Held::attach(
-            &self.host.holders_dir,
+            &self.host.secrets().unwrap(),
             &self.record,
             generation,
             Duration::from_secs(10),
@@ -431,7 +430,7 @@ async fn a_lost_input_is_resolved_from_the_server_and_the_sessions_inputs_go_on(
     host.unresolved.ops.lock().unwrap().clear();
     let (events, _events) = tokio::sync::mpsc::unbounded_channel();
     let attached = held::Held::attach(
-        &host.holders_dir,
+        &host.secrets().unwrap(),
         record,
         2,
         Duration::from_secs(10),

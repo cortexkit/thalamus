@@ -1,7 +1,7 @@
 // Step records: what a model request's render was handed and what it handed back, written
 // to disk so the render can be replayed and compared byte for byte.
 //
-// Recording is off unless the folder holding the module's discovery file also holds a
+// Recording is off unless THALAMUS_PI_RECORD_SWITCH_DIR names a folder holding the
 // switch file, `thalamus-step-records.json`:
 //
 //   { "until_ms": <epoch ms>, "dir": "<absolute folder>", "sessions": ["<session id>", ...] }
@@ -28,7 +28,7 @@ import { isAbsolute, join } from "node:path";
 import type { EntryReader } from "./step.ts";
 import type { SessionEntry } from "../host.ts";
 
-// The switch file's name, beside the module's discovery file.
+// The switch file's name inside THALAMUS_PI_RECORD_SWITCH_DIR.
 export const SWITCH_FILE = "thalamus-step-records.json";
 // How long a read of the switch file is trusted.
 const SWITCH_READ_MS = 5_000;

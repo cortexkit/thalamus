@@ -31,6 +31,7 @@ struct Layout {
     root: PathBuf,
     data: PathBuf,
     session_file: PathBuf,
+    secrets: crate::module_secrets::Secrets,
 }
 
 impl Layout {
@@ -59,6 +60,7 @@ impl Layout {
             root,
             data,
             session_file,
+            secrets: crate::module_secrets::Secrets::stand_in(),
         }
     }
 
@@ -472,6 +474,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
     let (_, ledger) = crate::tests::open(&store);
     Settings {
         data: layout.data.clone(),
+        secrets: layout.secrets.clone(),
         hosted: HostedHeadsConfig {
             loader: None,
             pi: layout.root.join("bin/pi"),

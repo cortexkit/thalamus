@@ -164,6 +164,8 @@ class Staging(unittest.TestCase):
         command = f"stage_refuse_test_hooks {shlex.quote(str(image))}"
         for marker, name in [
             (b"THALAMUS_TEST_HOLDER_OVERRIDE", "holder test override"),
+            (b"read_grant_for_test", "holder read-grant command"),
+            (b"harness.test_read_grant", "private read-grant query"),
             (b"THALAMUS_RUNNER_CRASH_DIR", "runner crash points"),
             (b"THALAMUS_RESTART_HANDOFF_DIR", "runner handoff barrier folder"),
             (b"runner-model-inputs.jsonl", "runner model-input capture"),

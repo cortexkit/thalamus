@@ -165,6 +165,7 @@ async fn a_full_start_records_exactly_the_reported_chains() {
         &root.join("subc.json"),
         None,
         &Default::default(),
+        &crate::module_secrets::Secrets::stand_in(),
     )
     .unwrap();
     let recorded: std::collections::BTreeMap<String, u32> = store
@@ -197,6 +198,7 @@ pub(crate) fn started_schema(path: &Path) -> Vec<(String, String, String)> {
         &path.with_file_name("subc.json"),
         None,
         &Default::default(),
+        &crate::module_secrets::Secrets::stand_in(),
     )
     .unwrap();
     let schema = store

@@ -8,7 +8,7 @@
 //!
 //! A connection must name the start's token first, compared in constant time; a
 //! connection naming another is closed without an answer. A start makes a new token,
-//! kept owner-only as `vault-relay/token`, unless some holder record is not proven Gone:
+//! kept in Claustrum as `vault-relay.token`, unless some holder record is not proven Gone:
 //! that holder's host carries the token in its launch environment, so the start takes
 //! the kept one again (on Windows, every start makes a new one). The token and the
 //! socket's address reach a host only through its launch environment.
@@ -878,24 +878,11 @@ pub struct Relay {
     socket: std::path::PathBuf,
 }
 
-/// A new token: 32 bytes from the operating system's generator, as 64 hex characters.
-fn new_token() -> String {
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The file in the relay's folder that keeps its token across a restart, owner-only.
-#[cfg(unix)]
-const TOKEN_FILE: &str = "token";
-
 /// Whether some holder record in the data folder `data` is not proven Gone, judged by pid
 /// and start time alone ([`crate::holder::record::absence`]), before any holder is asked
 /// anything. Such a holder's host may still run and carries the relay's token in its
 /// environment. A record or folder that can't be read counts as not proven Gone.
-#[cfg(unix)]
-fn a_holder_may_live(data: &Path) -> bool {
+pub(crate) fn a_holder_may_live(data: &Path) -> bool {
     use crate::holder::record::{absence, read_record, Absence};
     let dir = crate::holder::holders_dir(data);
     let entries = match std::fs::read_dir(&dir) {
@@ -927,54 +914,48 @@ fn a_holder_may_live(data: &Path) -> bool {
     false
 }
 
-/// This start's token. While some holder record in `data` is not proven Gone, the token
-/// kept in the relay's `folder` is used again: that holder's host carries it, whether this
-/// module instance adopts the holder now, on a later re-ask, or never. Otherwise, or when
-/// no usable token is kept, a new one is made and kept, owner-only, for the next start. A
-/// token that can't be kept still serves this start.
-#[cfg(unix)]
-fn start_token(data: &Path, folder: &Path) -> String {
-    use std::os::unix::fs::PermissionsExt;
-    let path = folder.join(TOKEN_FILE);
+/// Reuse the vault's token while any holder may live; otherwise replace its version.
+pub(crate) async fn start_token(
+    data: &Path,
+    secrets: &crate::module_secrets::Secrets,
+) -> Result<String, crate::Error> {
+    let kept = secrets.get(crate::module_secrets::RELAY_TOKEN).await?;
     if a_holder_may_live(data) {
-        match std::fs::read_to_string(&path) {
-            Ok(kept)
-                if kept.len() == 64
-                    && kept
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
-            {
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                tracing::info!(target: "vault_relay",
+        if let Some(token) = kept.as_ref().and_then(|secret| {
+            let bytes = secret.value.expose();
+            (bytes.len() == 64
+                && bytes
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)))
+            .then(|| String::from_utf8(bytes.clone()).ok())
+            .flatten()
+        }) {
+            tracing::info!(target: "vault_relay",
                     "a held host may still run; the vault relay keeps its token");
-                return kept;
-            }
-            Ok(_) => tracing::warn!(target: "vault_relay",
-                "the vault relay's kept token is malformed; a new one is made, and held hosts can't reach the relay with theirs"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(target: "vault_relay", %error,
-                "the vault relay's kept token can't be read; a new one is made, and held hosts can't reach the relay with theirs"),
+            return Ok(token);
         }
     }
-    let token = new_token();
-    if let Err(error) = crate::holder::record::write_private_atomically(&path, token.as_bytes()) {
-        tracing::warn!(target: "vault_relay", %error,
-            "the vault relay's new token could not be kept; hosts that outlive this start can't reach the next one's relay");
-    }
-    token
+    let token = crate::holder::secret::random_hex(32);
+    secrets
+        .put(
+            crate::module_secrets::RELAY_TOKEN,
+            token.as_bytes(),
+            kept.map(|secret| secret.version),
+        )
+        .await?;
+    Ok(token)
 }
 
 impl Relay {
     /// Open the relay's channel for this start, in the data folder `data`, answering
     /// from `vault`. The socket's path is the same on every start, and so is the token
     /// while some held host may still run ([`start_token`]).
-    pub fn start(data: &Path, vault: Arc<dyn Vault>) -> Result<Self, crate::Error> {
+    pub fn start(data: &Path, vault: Arc<dyn Vault>, token: String) -> Result<Self, crate::Error> {
         let shared = Shared::new(vault);
+        let token: Arc<str> = token.into();
         #[cfg(unix)]
         {
             let (listener, socket) = bind(data)?;
-            let folder = socket.parent().unwrap_or(data);
-            let token: Arc<str> = start_token(data, folder).into();
             let accept = tokio::spawn(accept_unix(listener, shared.clone(), token.clone()));
             Ok(Self {
                 launch: Launch {
@@ -989,10 +970,9 @@ impl Relay {
         #[cfg(windows)]
         {
             let _ = data;
-            let token: Arc<str> = new_token().into();
             let name = format!(
                 r"\\.\pipe\thalamus-harness-vault-relay-{}",
-                &new_token()[..32]
+                &crate::holder::secret::random_hex(16)
             );
             let first = tokio::net::windows::named_pipe::ServerOptions::new()
                 .first_pipe_instance(true)

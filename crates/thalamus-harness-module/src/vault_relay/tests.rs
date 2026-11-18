@@ -95,8 +95,20 @@ mod relay {
 
     fn start(dir: &std::path::Path) -> (Relay, Arc<StandIn>) {
         let vault = StandIn::new();
-        let relay = Relay::start(dir, vault.clone()).unwrap();
+        let relay =
+            Relay::start(dir, vault.clone(), crate::holder::secret::random_hex(32)).unwrap();
         (relay, vault)
+    }
+
+    async fn start_kept(
+        dir: &std::path::Path,
+        secrets: &crate::module_secrets::Secrets,
+    ) -> (Relay, Arc<StandIn>) {
+        let vault = StandIn::new();
+        let token = super::super::server::start_token(dir, secrets)
+            .await
+            .unwrap();
+        (Relay::start(dir, vault.clone(), token).unwrap(), vault)
     }
 
     /// A plugin's connection to the relay, speaking its line protocol.
@@ -243,7 +255,9 @@ mod relay {
         let vault = || -> Arc<dyn Vault> { StandIn::new() };
         // Off (no `vault_relay` section): no socket, and the configured settings.
         let off = host();
-        assert!(open_for_hosts(dir.path(), vault, Some(&off))
+        let secrets = crate::module_secrets::Secrets::stand_in();
+        assert!(open_for_hosts(dir.path(), vault, Some(&off), &secrets)
+            .await
             .unwrap()
             .is_none());
         assert!(
@@ -258,7 +272,8 @@ mod relay {
         )
         .unwrap();
         let on = host();
-        let relay = open_for_hosts(dir.path(), vault, Some(&on))
+        let relay = open_for_hosts(dir.path(), vault, Some(&on), &secrets)
+            .await
             .unwrap()
             .unwrap()
             .relay
@@ -320,9 +335,15 @@ mod relay {
             "the vault relay is switched on but did not start; the hosts' auth plugins get no vault until a module start opens it",
         ]);
         let vault = || -> Arc<dyn Vault> { StandIn::new() };
-        let opened = open_for_hosts(dir.path(), vault, Some(&host))
-            .expect("the module's start goes on")
-            .expect("the configuration turns the relay on");
+        let opened = open_for_hosts(
+            dir.path(),
+            vault,
+            Some(&host),
+            &crate::module_secrets::Secrets::stand_in(),
+        )
+        .await
+        .expect("the module's start goes on")
+        .expect("the configuration turns the relay on");
         assert!(opened.relay.is_none());
         assert_eq!(opened.hosts, HostVault::Unavailable);
         let logged = lines.taken();
@@ -1151,27 +1172,28 @@ mod relay {
     }
 
     /// A module restart while a holder record isn't proven Gone (alive, or unreadable)
-    /// keeps the relay's token, kept owner-only in its folder: a plugin of that holder's
+    /// keeps the relay's token in Claustrum: a plugin of that holder's
     /// host reaches the next start's relay at the same address with the token its launch
     /// gave it, and reads. The holder is judged by pid and start time alone and is never
     /// asked anything, so the token stays valid even when the module instance adopts that
     /// holder late, or never.
     #[tokio::test]
     async fn a_restart_keeps_the_token_while_a_holder_record_is_not_proven_gone() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let (relay, _) = start(dir.path());
+        let secrets = crate::module_secrets::Secrets::stand_in();
+        let (relay, _) = start_kept(dir.path(), &secrets).await;
         let old = relay.launch();
-        let kept = dir.path().join("vault-relay/token");
-        assert_eq!(std::fs::read_to_string(&kept).unwrap(), old.token);
-        assert_eq!(
-            std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(!dir.path().join("vault-relay/token").exists());
+        let kept = secrets
+            .get(crate::module_secrets::RELAY_TOKEN)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(kept.value.expose() == old.token.as_bytes());
         held(dir.path(), "opencode2", alive());
         held(dir.path(), "pi-gone", gone());
         relay.shutdown();
-        let (relay, _) = start(dir.path());
+        let (relay, _) = start_kept(dir.path(), &secrets).await;
         assert_eq!(relay.launch(), old);
         let mut client = Client::connect(&old, "anthropic-auth").await;
         assert!(client
@@ -1187,7 +1209,7 @@ mod relay {
             "{",
         )
         .unwrap();
-        let (relay, _) = start(dir.path());
+        let (relay, _) = start_kept(dir.path(), &secrets).await;
         assert_eq!(relay.launch(), old);
     }
 
@@ -1196,19 +1218,30 @@ mod relay {
     #[tokio::test]
     async fn a_start_whose_holder_records_are_all_gone_makes_a_new_token() {
         let dir = tempfile::tempdir().unwrap();
-        let (relay, _) = start(dir.path());
+        let secrets = crate::module_secrets::Secrets::stand_in();
+        let (relay, _) = start_kept(dir.path(), &secrets).await;
+        let old_version = secrets
+            .get(crate::module_secrets::RELAY_TOKEN)
+            .await
+            .unwrap()
+            .unwrap()
+            .version;
         let old = relay.launch();
         held(dir.path(), "opencode2", gone());
         held(dir.path(), "pi-demo", gone());
         relay.shutdown();
-        let (relay, _) = start(dir.path());
+        let (relay, _) = start_kept(dir.path(), &secrets).await;
         let new = relay.launch();
         assert_eq!(new.address, old.address);
-        assert_ne!(new.token, old.token);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("vault-relay/token")).unwrap(),
-            new.token
-        );
+        assert!(new.token != old.token);
+        let kept = secrets
+            .get(crate::module_secrets::RELAY_TOKEN)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(kept.value.expose() == new.token.as_bytes());
+        assert_eq!(kept.version, old_version + 1);
+        assert!(!dir.path().join("vault-relay/token").exists());
         let mut stale = Client::open(&new.address).await;
         stale
             .send(json!({"token": old.token, "plugin": "anthropic-auth"}))

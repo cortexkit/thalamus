@@ -62,11 +62,15 @@ async fn an_unknown_server_refuses_operations_at_once_and_only_the_watcher_asks_
     };
     crate::holder::record::private_dir(&host.holders_dir).unwrap();
     crate::holder::record::write_record(&host.record_path(), &record).unwrap();
-    crate::holder::secret::create(&crate::holder::record::secret_path(
-        &host.holders_dir,
-        held::HOST_ID,
-    ))
-    .unwrap();
+    host.secrets()
+        .unwrap()
+        .put(
+            &crate::module_secrets::holder_name(held::HOST_ID),
+            crate::holder::secret::random_hex(32).as_bytes(),
+            None,
+        )
+        .await
+        .unwrap();
     let wait = Duration::from_millis(500);
     host.set_waits(wait, Duration::from_secs(30));
 

@@ -56,11 +56,6 @@ impl RealLoader {
         self.health = std::sync::Arc::new(crate::health::Health::default());
         let host = open_tests::host(&self.rig.f);
         crate::pi_hosted::recovering(&self.rig.data, &host);
-        self.rig.listener = Some(
-            listen(self.rig.f.endpoint.clone(), self.rig.discovery.clone())
-                .await
-                .unwrap(),
-        );
         tokio::spawn(open_tests::runner(&self.rig.f).background_recovery());
         self.rig
             .generation

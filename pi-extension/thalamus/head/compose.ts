@@ -4,7 +4,6 @@ import { createAsks } from "./asks.ts";
 import { MANAGED_HEAD_ENV } from "./connect.ts";
 import { createEvents, registerEvents } from "./events.ts";
 import { registerPreUser } from "./input.ts";
-import { dirname } from "node:path";
 import { createMarker, refuseOwnCompaction } from "./marker.ts";
 import type { BoundaryEvent } from "./marker.ts";
 import { createRecorder } from "./record.ts";
@@ -78,10 +77,9 @@ export function registerManagedHead(pi: ExtensionAPI, {
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), recorder, deferActivation = false,
 }: ComposeOptions = {}) {
   const head = registerHead(pi, headOptions);
-  // Step records are switched by a file beside the module's discovery file, so only a
-  // head the module told where that file is can be recorded (head/record.ts).
-  const discovery = (headOptions?.env ?? process.env).THALAMUS_HEAD_DISCOVERY_FILE;
-  const records = recorder ?? (discovery ? createRecorder(dirname(discovery), undefined, onError) : undefined);
+   // Recording is opt-in: the folder contains the recorder's expiring switch file.
+   const recordSwitchDir = (headOptions?.env ?? process.env).THALAMUS_PI_RECORD_SWITCH_DIR;
+   const records = recorder ?? (recordSwitchDir ? createRecorder(recordSwitchDir, undefined, onError) : undefined);
   const helpers = new Map<string | undefined, PiHelpers>();
   const markers = new Map<string, ReturnType<typeof createMarker>>();
   // Each session's live turn notes, from the module's answer to its newest model

@@ -343,7 +343,13 @@ async fn a_host_whose_plugin_cant_be_measured_is_left_and_measured_again_at_the_
 
     let compat = crate::wire::start_compat(root);
     assert_eq!(
-        crate::preflight::check_holders(&dir, &compat, std::time::Duration::from_millis(500)).await,
+        crate::preflight::check_holders(
+            &dir,
+            &compat,
+            &Default::default(),
+            std::time::Duration::from_millis(500)
+        )
+        .await,
         Vec::<String>::new(),
         "an unmeasurable plugin refused the start"
     );

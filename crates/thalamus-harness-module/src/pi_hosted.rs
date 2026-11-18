@@ -5,8 +5,8 @@
 //! which keeps Pi running across a module restart, and keeps it running. The module
 //! controls that Pi over Pi's RPC mode ([`rpc`]), carried by its holder attachment: it
 //! reads from Pi's own events whether a turn runs, stops turns, and has Pi run each run's
-//! model. The Thalamus extension inside Pi attaches the session through the head discovery
-//! file and carries everything about messages: deliveries, each request's render, and the
+//! model. The Thalamus extension inside Pi attaches the session through the holder's
+//! plugin connection and carries messages: deliveries, each request's render, and the
 //! plan's tools and system text. An attach names the launch token its Pi was started with
 //! ([`LAUNCH_ENV`]), which ties the session to that Pi's RPC pipe; the holder's record
 //! keeps the token's hash, so a later module instance that adopts the Pi takes its attach
@@ -35,6 +35,8 @@ pub mod rpc;
 mod supervise;
 #[cfg(test)]
 pub(crate) use supervise::head_digests;
+#[cfg(test)]
+pub(crate) use supervise::held_rpc;
 pub(crate) use supervise::{build_commit, launch_digests};
 #[cfg(unix)]
 pub use supervise::{recovering, start, Hosted};

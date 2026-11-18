@@ -5,14 +5,13 @@
 //! (`crate::opencode2::held`) and each hosted Pi head (`crate::pi_hosted`).
 
 use super::{
-    client::{self as holders, AttachmentWriter, ClientError, Credentials, Mutation},
+    client::{self as holders, AttachmentWriter, ClientError, Mutation},
     protocol::{ExitNotice, FromHolder, OpRecord},
     proxy::ProxyGrant,
     record::HolderRecord,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// What the host's subscriber takes from the holder's buffer of the host's events.
@@ -73,6 +72,8 @@ pub(crate) struct Attached {
     replies: Arc<Mutex<Replies>>,
     ended: tokio::sync::watch::Receiver<Option<End>>,
     reader: tokio::task::JoinHandle<()>,
+    #[cfg(feature = "test-support")]
+    read_grant_for_test: tokio::sync::OnceCell<ProxyGrant>,
 }
 
 impl Drop for Attached {
@@ -84,6 +85,25 @@ impl Drop for Attached {
 }
 
 impl Attached {
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn read_grant_for_test(&self) -> Result<ProxyGrant, String> {
+        let grant = self
+            .read_grant_for_test
+            .get_or_try_init(|| async {
+                let id = self
+                    .writer
+                    .lock()
+                    .await
+                    .read_grant_for_test()
+                    .await
+                    .map_err(|_| "the holder refused the private read-grant request")?;
+                let reply = self.answer(id, super::hello_wait()).await?;
+                serde_json::from_value(reply)
+                    .map_err(|_| "the holder's private read-grant reply is invalid".to_owned())
+            })
+            .await?;
+        Ok(grant.clone())
+    }
     #[cfg(all(test, feature = "test-support", debug_assertions))]
     pub(crate) async fn refuse_prompts_for_test(&self) -> Result<(), String> {
         let id = self
@@ -119,14 +139,14 @@ impl Attached {
             .unwrap();
         assert_eq!(answer["closed"], true);
     }
-    /// Attach to the holder `record` names (its secret is in `dir`) as this module
+    /// Attach to the holder `record` names, reading its secret from Claustrum, as this module
     /// instance at `generation`, waiting at most `wait` ([`crate::holder::hello_wait`]), and
     /// subscribe to the host's events from a full catch-up. Events go to `events`, and
     /// plugin requests are answered by `plugin`. The holder's record as it stands at the
     /// `hello` must pass `compat`: a holder this build can't serve is left unattached, with
     /// its `highest_generation` as it was.
     pub(crate) async fn attach(
-        dir: &Path,
+        secrets: &crate::module_secrets::Secrets,
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
@@ -134,26 +154,32 @@ impl Attached {
         plugin: Option<PluginAnswerer>,
         compat: &super::compat::Compat,
     ) -> Result<Self, String> {
-        Self::attach_for(dir, record, generation, wait, events, plugin, compat, false).await
+        Self::attach_for(
+            secrets, record, generation, wait, events, plugin, compat, false,
+        )
+        .await
     }
 
     /// [`Self::attach`] to a host this build is to replace
     /// ([`super::client::to_replace`]), only to stop it: its events are dropped, and its
     /// plugin's requests are answered `503 recovering`.
     pub(crate) async fn attach_to_replace(
-        dir: &Path,
+        secrets: &crate::module_secrets::Secrets,
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
         compat: &super::compat::Compat,
     ) -> Result<Self, String> {
         let (events, _dropped) = tokio::sync::mpsc::unbounded_channel();
-        Self::attach_for(dir, record, generation, wait, events, None, compat, true).await
+        Self::attach_for(
+            secrets, record, generation, wait, events, None, compat, true,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn attach_for(
-        dir: &Path,
+        secrets: &crate::module_secrets::Secrets,
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
@@ -162,7 +188,9 @@ impl Attached {
         compat: &super::compat::Compat,
         to_replace: bool,
     ) -> Result<Self, String> {
-        let credentials = Credentials::of(dir, record)
+        let credentials = secrets
+            .credentials(record)
+            .await
             .map_err(|error| format!("the holder's secret can't be read: {error}"))?;
         // The start's preflight already waited the hello bound on this holder, which didn't
         // answer: it is Unknown now, and the re-ask sends a real `hello`.
@@ -218,6 +246,8 @@ impl Attached {
             replies,
             ended,
             reader,
+            #[cfg(feature = "test-support")]
+            read_grant_for_test: tokio::sync::OnceCell::new(),
         })
     }
 

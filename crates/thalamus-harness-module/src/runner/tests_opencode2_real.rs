@@ -58,6 +58,7 @@ pub(super) struct Rig {
     // would find the real one.
     mc: Option<Arc<super::test_providers::Mc>>,
     vault: Option<RigVault>,
+    secrets: crate::module_secrets::Secrets,
     _model: Kill,
     _watcher: tokio::task::JoinHandle<()>,
     /// The generation the current start attaches to the server's holder at. A real start
@@ -185,6 +186,24 @@ impl crate::native_tools::Provider for Pushing {
 }
 
 impl Rig {
+    async fn assert_private_secrets(&self) {
+        assert!(self
+            .secrets
+            .get("holder.opencode2")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(!self.root.join("pi-heads.json").exists());
+        assert!(!self.root.join("vault-relay/token").exists());
+        for entry in std::fs::read_dir(crate::holder::holders_dir(&self.root)).unwrap() {
+            assert!(entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_none_or(|extension| extension != "secret"));
+        }
+    }
+
     pub(super) async fn start(label: &str) -> Self {
         Self::start_with(label, None).await
     }
@@ -318,10 +337,20 @@ impl Rig {
             .unwrap()
             .insert("prefrontal-core".into(), "Frozen OpenCode 2 system".into());
         let generation = store.epoch().max(1);
+        let secrets = crate::module_secrets::Secrets::stand_in();
+        let relay_token = if vault.is_some() {
+            Some(
+                crate::vault_relay::server::start_token(&root, &secrets)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         let vault = vault.map(|accessor| {
             let vault = crate::vault_relay::stand_in::StandIn::new();
             RigVault {
-                relay: crate::vault_relay::Relay::start(&root, vault.clone())
+                relay: crate::vault_relay::Relay::start(&root, vault.clone(), relay_token.unwrap())
                     .expect("the vault relay started"),
                 vault,
                 accessor,
@@ -337,6 +366,7 @@ impl Rig {
             generation,
             None,
             vault.as_ref(),
+            &secrets,
         )
         .await;
         running
@@ -356,6 +386,7 @@ impl Rig {
             config,
             mc,
             vault,
+            secrets,
             _model: model,
             _watcher: watcher,
             generation,
@@ -375,6 +406,7 @@ impl Rig {
         generation: u64,
         waits: Option<(std::time::Duration, std::time::Duration)>,
         vault: Option<&RigVault>,
+        secrets: &crate::module_secrets::Secrets,
     ) -> (
         Arc<Runner>,
         crate::opencode2::Running,
@@ -388,6 +420,7 @@ impl Rig {
         // As a module start does: the server's holder takes this start at the store's
         // lease epoch, and an Unknown or silent server is named on health.
         host.set_generation(generation);
+        host.set_secrets(secrets.clone());
         if config.loader.is_some() {
             let mut compat = crate::holder::compat::Compat::this_build();
             let mut expected: crate::holder::compat::Expectation =
@@ -453,6 +486,7 @@ impl Rig {
             self.generation,
             None,
             self.vault.as_ref(),
+            &self.secrets,
         )
         .await;
         running
@@ -487,6 +521,7 @@ impl Rig {
             self.generation,
             waits,
             self.vault.as_ref(),
+            &self.secrets,
         )
         .await;
         let reached = running.host().start_server().await;
@@ -533,6 +568,7 @@ impl Rig {
             config,
             mc,
             vault,
+            secrets,
             _model,
             _watcher,
             generation,
@@ -587,8 +623,17 @@ impl Rig {
         .unwrap();
         // The new instance opens its relay over the same folder and stand-in vault: its token
         // is the old one while the server's holder may still run.
+        let relay_token = if vault.is_some() {
+            Some(
+                crate::vault_relay::server::start_token(&root, &secrets)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         let vault = vault.map(|(vault, accessor)| RigVault {
-            relay: crate::vault_relay::Relay::start(&root, vault.clone())
+            relay: crate::vault_relay::Relay::start(&root, vault.clone(), relay_token.unwrap())
                 .expect("the vault relay started again"),
             vault,
             accessor,
@@ -604,6 +649,7 @@ impl Rig {
             generation,
             waits,
             vault.as_ref(),
+            &secrets,
         )
         .await;
         let reached = running.host().start_server().await;
@@ -619,6 +665,7 @@ impl Rig {
             config,
             mc,
             vault,
+            secrets,
             _model,
             _watcher: watcher,
             generation,
@@ -10998,6 +11045,7 @@ async fn real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation()
         rig.generation,
         None,
         rig.vault.as_ref(),
+        &rig.secrets,
     )
     .await;
     running.host().start_server().await.unwrap();
@@ -11677,6 +11725,7 @@ async fn new_server(rig: &Rig, old: u32) -> u32 {
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_restart() {
     let rig = Rig::start("real-opencode2-turn-across-restart").await;
+    rig.assert_private_secrets().await;
     let binding = rig.binding("ses_across");
     let status = rig
         .turn(
@@ -11693,6 +11742,7 @@ async fn real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_rest
 
     let (rig, reached) = rig.reopened(None).await;
     reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
+    rig.assert_private_secrets().await;
     assert!(rig.store.epoch() > epoch, "the store wasn't opened again");
     assert_eq!(
         rig.running.server_pid().await,
@@ -12129,9 +12179,7 @@ async fn real_opencode2_a_launch_on_a_held_state_tree_is_refused() {
         .count();
     assert_eq!(servers, 1, "a second server runs");
     // Stop the first one through its holder, as the lost record's next start can't.
-    let credentials =
-        crate::holder::client::Credentials::of(&crate::holder::holders_dir(&rig.root), &record)
-            .unwrap();
+    let credentials = rig.secrets.credentials(&record).await.unwrap();
     let attached = crate::holder::client::hello(&credentials, "test-cleanup", rig.generation + 1)
         .await
         .unwrap();
@@ -16472,7 +16520,7 @@ export default {
 /// The vault through the relay across a module restart, in the shared server: the server
 /// keeps running under its holder, and its auth plugin keeps the vault client it took
 /// before the restart. The new instance's relay takes the token kept in
-/// `<data>/vault-relay/`, since the server's holder isn't proven gone. A read asked while
+/// Claustrum, since the server's holder isn't proven gone. A read asked while
 /// the relay is away waits, reconnects to the same socket with the same token, and
 /// succeeds. The plugin's watches open before the restart keep delivering after it:
 /// neither ends.
@@ -16485,11 +16533,23 @@ async fn real_opencode2_the_vault_accessor_reads_and_watches_across_a_module_res
     let (rig, report, ask) = vault_probe_rig("v15r", files.path()).await;
     let pid = rig.running.server_pid().await.expect("a running server");
     let token = rig.vault.as_ref().unwrap().relay.launch().token;
-    assert_eq!(
-        std::fs::read_to_string(rig.root.join("vault-relay/token")).unwrap(),
-        token,
+    let kept = rig
+        .secrets
+        .get(crate::module_secrets::RELAY_TOKEN)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        kept.value.expose() == token.as_bytes(),
         "the relay's token isn't the one kept"
     );
+    assert!(!rig.root.join("vault-relay/token").exists());
+    assert!(!rig.root.join("pi-heads.json").exists());
+    assert!(!crate::holder::record::secret_path(
+        &crate::holder::holders_dir(&rig.root),
+        "opencode2"
+    )
+    .exists());
     let asked = ask.clone();
     let (rig, reached) = rig
         .reopened_after(None, std::time::Duration::from_secs(1), move |_| {
@@ -16500,9 +16560,8 @@ async fn real_opencode2_the_vault_accessor_reads_and_watches_across_a_module_res
         .await;
     reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
     let vault = rig.vault.as_ref().unwrap();
-    assert_eq!(
-        vault.relay.launch().token,
-        token,
+    assert!(
+        vault.relay.launch().token == token,
         "the restart made a new relay token"
     );
     assert_eq!(

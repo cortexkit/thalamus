@@ -5,7 +5,7 @@
 //! the two.
 
 use crate::bridge::shim_v4::{self, EventBatch, WindowIngest};
-use crate::pi_head::open::{listen, tests as open_tests};
+use crate::pi_head::open::tests as open_tests;
 use serde_json::{json, Value};
 
 const SESSION: &str = "pi-reply-order";
@@ -24,14 +24,7 @@ fn entry(id: &str, parent: Option<&str>, message: Value) -> Value {
 async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_once_stored() {
     let f = open_tests::fixture();
     let dir = tempfile::tempdir().unwrap();
-    // The module's attach token, as the discovery file gives it to Pi's extension.
-    let discovery = dir.path().join("discovery.json");
-    let _listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
-    let boot = serde_json::from_slice::<Value>(&std::fs::read(&discovery).unwrap()).unwrap()
-        ["token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let boot = open_tests::boot(&f).to_owned();
     // The turn's prompt and its reply, as Pi writes them to its journal.
     let prompt = entry(
         "entry-prompt",

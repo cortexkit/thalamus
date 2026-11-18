@@ -2,7 +2,7 @@
 //! loopback stand-in for the model service (probes/pi/mock_provider.py).
 
 use super::*;
-use crate::pi_head::open::{listen, tests as open_tests};
+use crate::pi_head::open::tests as open_tests;
 use crate::runner::host::Host;
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
@@ -191,8 +191,7 @@ struct Rig {
     f: open_tests::Fixture,
     _dir: tempfile::TempDir,
     data: PathBuf,
-    discovery: PathBuf,
-    listener: Option<crate::pi_head::open::Listener>,
+    secrets: crate::module_secrets::Secrets,
     mock: Mock,
     pi: PathBuf,
     node: PathBuf,
@@ -260,8 +259,6 @@ async fn rig() -> Rig {
     let f = open_tests::fixture();
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    let discovery = root.join("run/pi-heads.json");
-    let listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
     let mock = Mock::start(&repo);
     let node = node_dir();
 
@@ -353,8 +350,7 @@ export default function anthropicAuthStandIn() {
         f,
         _dir: dir,
         data,
-        discovery,
-        listener: Some(listener),
+        secrets: crate::module_secrets::Secrets::stand_in(),
         mock,
         pi,
         node,
@@ -396,6 +392,7 @@ impl Rig {
     ) -> Settings {
         let mut settings = Settings {
             data: self.data.clone(),
+            secrets: self.secrets.clone(),
             hosted: HostedHeadsConfig {
                 loader: None,
                 pi: self.pi.clone(),
@@ -444,10 +441,10 @@ impl Rig {
     }
 
     /// The module goes, keeping its heads, and starts again as a new process would: the
-    /// supervisor lets each head's holder go, the endpoint stops listening, everything the
+    /// supervisor lets each head's holder go, the old endpoint is dropped, everything the
     /// old instance holds is dropped with the store's lease, and a new instance comes up over
     /// the store opened again from its file. It registers the held heads as recovering,
-    /// listens on the same discovery file, runs its recovery, and starts a supervisor at the
+    /// serves the new holder-facing endpoint, runs its recovery, and starts a supervisor at the
     /// next generation, which adopts the held Pi.
     async fn reopen(&mut self, hosted: Hosted) -> Hosted {
         self.go_away(hosted).await;
@@ -458,7 +455,6 @@ impl Rig {
     /// their holders, which answer the extension `503 recovering` until it comes back.
     async fn go_away(&mut self, hosted: Hosted) {
         hosted.release().await;
-        drop(self.listener.take());
         let placeholder = open_tests::fixture();
         let old = std::mem::replace(&mut self.f, placeholder);
         self.f = open_tests::reopened(old).await;
@@ -469,11 +465,6 @@ impl Rig {
     async fn come_back(&mut self) -> Hosted {
         let host = open_tests::host(&self.f);
         crate::pi_hosted::recovering(&self.data, &host);
-        self.listener = Some(
-            listen(self.f.endpoint.clone(), self.discovery.clone())
-                .await
-                .unwrap(),
-        );
         tokio::spawn(open_tests::runner(&self.f).background_recovery());
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -487,7 +478,22 @@ impl Rig {
             open_tests::attached(&self.f, &self.session)
         })
         .await;
+        self.assert_private_secrets().await;
         hosted
+    }
+
+    async fn assert_private_secrets(&self) {
+        assert!(self.secrets.get("holder.pi-demo").await.unwrap().is_some());
+        assert!(!self.data.join("pi-heads.json").exists());
+        assert!(!self.data.join("vault-relay/token").exists());
+        let dir = crate::holder::holders_dir(&self.data);
+        for entry in std::fs::read_dir(dir).unwrap() {
+            assert!(entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_none_or(|extension| extension != "secret"));
+        }
     }
 
     fn reference(&self) -> String {
@@ -920,7 +926,7 @@ async fn real_hosted_pi_head_stop_cancels_the_turn_and_runs_an_untaken_steer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
-    let mut rig = rig().await;
+    let rig = rig().await;
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();
@@ -936,16 +942,13 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
 
     // The module stops: its head's Pi with it, and its endpoint.
     hosted.shutdown().await;
-    drop(rig.listener.take());
+    rig.f.endpoint.close();
     assert!(read_identity(first).unwrap().is_none());
 
-    // The restarted module: new memory on the same store, the same discovery file, and
+    // The restarted module: new memory on the same store, a new holder-facing endpoint, and
     // the recovery a module runs as it starts.
     let restarted = open_tests::restarted(&rig.f);
     let (runner, host) = open_tests::parts(&restarted);
-    let _listener = listen(restarted.clone(), rig.discovery.clone())
-        .await
-        .unwrap();
     tokio::spawn(runner.background_recovery());
     let hosted = start_with(rig.settings_for(host.clone(), &restarted));
     until(
@@ -1036,6 +1039,7 @@ async fn real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evid
         || open_tests::attached(&rig.f, &rig.session),
     )
     .await;
+    rig.assert_private_secrets().await;
     assert_eq!(
         read_identity(pi).unwrap(),
         Some(identity.clone()),
@@ -1412,7 +1416,7 @@ async fn real_hosted_pi_head_attaches_after_an_outage_at_its_start_and_offers_th
 async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
     use crate::runner::store::tool_call_records::CallState;
     crate::head_tools::set_wait_slice_for_test(Duration::from_millis(500));
-    let mut rig = rig().await;
+    let rig = rig().await;
     let provider = open_tests::provider(&rig.f);
     provider
         .result_formats
@@ -1476,13 +1480,10 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
 
     // A crash: the module is gone before Pi stops, so nothing the extension sends as its
     // tool is aborted reaches a module.
-    drop(rig.listener.take());
+    rig.f.endpoint.close();
     hosted.shutdown().await;
     let restarted = open_tests::restarted(&rig.f);
     let (runner, host) = open_tests::parts(&restarted);
-    let _listener = listen(restarted.clone(), rig.discovery.clone())
-        .await
-        .unwrap();
     tokio::spawn(runner.background_recovery());
     let hosted = start_with(rig.settings_for(host.clone(), &restarted));
     until(
@@ -2064,7 +2065,10 @@ async fn real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_rela
     )
     .unwrap();
     let vault = StandIn::new();
-    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
+    let token = crate::vault_relay::server::start_token(&rig.data, &rig.secrets)
+        .await
+        .unwrap();
+    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone(), token).unwrap();
     let mut settings = rig.settings(open_tests::host(&rig.f));
     // The rig's settings name a vault connection (CLAUSTRUM_SUBC_CONNECTION); the relay
     // replaces it.
@@ -2151,7 +2155,10 @@ async fn real_hosted_pi_heads_vault_accessor_reads_and_watches_across_a_module_r
     let report = PathBuf::from(format!("{}.vault", rig.probe.display()));
     let ask = PathBuf::from(format!("{}.ask", rig.probe.display()));
     let vault = StandIn::new();
-    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
+    let token = crate::vault_relay::server::start_token(&rig.data, &rig.secrets)
+        .await
+        .unwrap();
+    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone(), token).unwrap();
     let token = relay.launch().token;
     *rig.relay.lock().unwrap() = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
     let hosted = rig.start().await;
@@ -2173,10 +2180,12 @@ async fn real_hosted_pi_heads_vault_accessor_reads_and_watches_across_a_module_r
     rig.go_away(hosted).await;
     real_tests::ask_read(&ask, 1);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
-    assert_eq!(
-        relay.launch().token,
-        token,
+    let kept_token = crate::vault_relay::server::start_token(&rig.data, &rig.secrets)
+        .await
+        .unwrap();
+    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone(), kept_token).unwrap();
+    assert!(
+        relay.launch().token == token,
         "the restart made a new relay token"
     );
     *rig.relay.lock().unwrap() = Some(crate::vault_relay::HostVault::Relay(relay.launch()));

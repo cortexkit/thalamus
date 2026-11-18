@@ -1,10 +1,5 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { readTokenFd } from "../launch.ts";
 import { encode, failure, MAX_BYTES, within } from "../transport.ts";
 import type { CodedError } from "../transport.ts";
@@ -16,8 +11,6 @@ import type {
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
 } from "../wire.ts";
 
-const exec = promisify(execFile);
-const DISCOVERY_BYTES = 16_384;
 const OPEN_DEADLINE_MS = 5_000;
 // An attach waits in the module for the session's lock (up to 10 s) and the store (up to
 // 5 s), and a first attach fetches the plan. A shorter deadline here gives up on an
@@ -53,14 +46,11 @@ const HOLDER_LINK = Symbol.for("thalamus.pi.holder-link.v1");
 // The module reads the journal before it answers, and waits up to 10 s for a busy store.
 const WROTE_DEADLINE_MS = 15_000;
 
-// Where the module listens and the credential a request carries: the boot's discovery
-// token for an open, the session's own token after it. Through a holder, both are the
-// holder's: its plugin listener and its bearer token.
+// The holder's plugin listener and the bearer token every request carries.
 export type Credentials = { origin: string; token: string };
 
 // The holder link a Pi under a holder was given: `{link}`, or `{failure}` naming why it
-// can't be used. Undefined for a Pi with no holder, which finds the module through the
-// discovery file instead.
+// can't be used. Undefined for a Pi with no holder, which cannot attach.
 export type HolderLink = { link: Credentials; failure?: undefined } | { link?: undefined; failure: string } | undefined;
 
 // Takes the holder link once, at extension load, before any tool can run: the address
@@ -95,70 +85,6 @@ export function takeHolderLink(env: NodeJS.ProcessEnv = process.env, {
   return { link };
 }
 
-// The module tells every head it starts where its discovery file is. Without that, the
-// file is where the module keeps it in its default data folder,
-// `<data home>/cortexkit/thalamus-harness/pi-heads.json`.
-export function discoveryPath(env: NodeJS.ProcessEnv = process.env) {
-  return env.THALAMUS_HEAD_DISCOVERY_FILE
-    ?? join(env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "cortexkit", "thalamus-harness", "pi-heads.json");
-}
-
-// Windows mode bits do not describe access. Require a protected discretionary
-// access-control list owned by the current user, with no allow entry for another
-// security identifier (including inherited entries).
-async function ownerOnlyWindows(path: string) {
-  const script = `$ErrorActionPreference = 'Stop'
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl = Get-Acl -LiteralPath $env:THALAMUS_HEAD_ACL_PATH
-if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -ne $sid.Value -or -not $acl.AreAccessRulesProtected) { exit 1 }
-$ownerAllowed = $false
-foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
-  if ($rule.AccessControlType -eq 'Allow') {
-    if ($rule.IdentityReference.Value -ne $sid.Value) { exit 1 }
-    $ownerAllowed = $true
-  }
-}
-if (-not $ownerAllowed) { exit 1 }`;
-  await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-    env: { ...process.env, THALAMUS_HEAD_ACL_PATH: path }, windowsHide: true, timeout: OPEN_DEADLINE_MS,
-  });
-}
-
-// The module publishes {version: 1, origin, token} atomically and rotates the token
-// on every boot. That credential opens sessions only; each successful open returns
-// a session-scoped credential. A same-user shell can read the discovery file, so
-// neither credential is a process identity proof.
-export async function readDiscovery(path: string, {
-  platform = process.platform, uid = process.getuid?.(), checkWindowsAcl = ownerOnlyWindows,
-}: { platform?: string; uid?: number; checkWindowsAcl?: (path: string) => Promise<unknown> } = {}): Promise<Credentials> {
-  const before = await lstat(path);
-  if (!before.isFile() || before.isSymbolicLink()) throw failure("unsafe_discovery");
-  const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino) throw failure("unsafe_discovery");
-    if (platform === "win32") await checkWindowsAcl(path);
-    else if (uid === undefined || stat.uid !== uid || (stat.mode & 0o777) !== 0o600) throw failure("unsafe_discovery");
-    const buffer = Buffer.alloc(DISCOVERY_BYTES + 1);
-    let size = 0;
-    while (size < buffer.length) {
-      const { bytesRead } = await file.read(buffer, size, buffer.length - size, size);
-      if (!bytesRead) break;
-      size += bytesRead;
-    }
-    if (size > DISCOVERY_BYTES) throw failure("unsafe_discovery");
-    const value = JSON.parse(buffer.subarray(0, size).toString("utf8"));
-    const match = /^http:\/\/(127\.0\.0\.1|\[::1\]):([0-9]{1,5})\/?$/.exec(value?.origin ?? "");
-    if (value?.version !== 1 || !match || Number(match[2]) < 1 || Number(match[2]) > 65535
-        || typeof value.token !== "string" || !/^[\x21-\x7e]{1,4096}$/.test(value.token)) {
-      throw failure("unsafe_discovery");
-    }
-    return { origin: new URL(value.origin).origin, token: value.token };
-  } finally {
-    await file.close();
-  }
-}
-
 // A request as it is sent, made once for each logical request: every attempt of it (after
 // an outage, after a reopen) sends these very bytes, its request id included.
 type Prepared = { text: string; requestId: string };
@@ -170,7 +96,7 @@ function prepare(payload: Record<string, unknown>): Prepared {
 
 // Marks `error` as one of the failures an outage is made of (design "Plugins wait"): the
 // connection refused or lost, the request timed out, or a 5xx answer. Only a connection
-// to a holder waits them out; anywhere else they fail the request as before.
+// to a holder waits them out without switching transports.
 const OUTAGE = Symbol("thalamus.outage");
 function outageFailure<T>(error: T): T {
   if (error !== null && typeof error === "object") Object.defineProperty(error, OUTAGE, { value: true });
@@ -288,11 +214,9 @@ async function post(credentials: Credentials, request: Prepared,
 }
 
 export type ConnectorOptions = {
-  path?: string;
-  discover?: (path: string) => Promise<Credentials>;
   // The holder's link, for a Pi under a holder: every request, the open included, goes
   // there with the holder's token, and an outage is waited out on it.
-  link?: Credentials;
+  link: Credentials;
   fetchImpl?: typeof fetch;
   // Each request's deadline, the attach included unless `attachDeadlineMs` is given.
   deadlineMs?: number;
@@ -365,10 +289,10 @@ type Retry = "wait" | "once" | "queue";
 // the connection. Credentials never leave this implementation. A connector is for
 // one session only, with no arbitrary-route or caller-supplied-token escape hatch.
 export function createHeadConnector({
-  path = discoveryPath(), discover = readDiscovery, link, fetchImpl = fetch, deadlineMs: routeDeadlineMs, attachDeadlineMs,
+  link, fetchImpl = fetch, deadlineMs: routeDeadlineMs, attachDeadlineMs,
   outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(),
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), outboxDir, headers, observe,
-}: ConnectorOptions = {}): HeadConnection {
+}: ConnectorOptions): HeadConnection {
   const deadlineMs = routeDeadlineMs ?? OPEN_DEADLINE_MS;
   const attachDeadline = attachDeadlineMs ?? routeDeadlineMs ?? ATTACH_DEADLINE_MS;
   let session: string | undefined;
@@ -378,9 +302,6 @@ export function createHeadConnector({
   // How many times the session was opened again after a refused credential.
   let attaches = 0;
   let closed = false;
-  // Only a holder's link waits out an outage: it stays the same while module instances
-  // come and go behind it.
-  const waits = link !== undefined;
   // The outage in progress: when its first failure was seen.
   let outage: { since: number } | null = null;
   let pastOutages = 0;
@@ -446,7 +367,7 @@ export function createHeadConnector({
       try {
         return await post(credentials!, request, { fetchImpl, deadlineMs: left > 0 ? Math.min(deadline, left) : deadline, answered, headers, observe }, path);
       } catch (error) {
-        if (!waits || !isOutage(error)) throw error;
+        if (!isOutage(error)) throw error;
         failedAt ??= now();
         failed();
         if (retry === "queue") {
@@ -460,10 +381,10 @@ export function createHeadConnector({
     }
   }
   async function attach(): Promise<OpenState> {
-    const discovered = link ?? await discover(path);
+    if (!link) throw failure("holder_link_unavailable");
     if (closed) throw failure("closed");
     const previous = credentials;
-    credentials = discovered;
+    credentials = link;
     let reply: OpenAnswer;
     try {
       reply = await send("/pi/open", prepare(queue ? { ...metadata!, outbox: 1 } : metadata!), attachDeadline);
@@ -475,9 +396,8 @@ export function createHeadConnector({
     const { session_token, ...state } = reply;
     if (typeof state.store_epoch === "string") storeEpoch = state.store_epoch;
     needsDrain = true;
-    // Through a holder every request carries the holder's token, which the holder checks
-    // and the module never sees; the session's own token is for a direct connection.
-    credentials = link ?? { origin: discovered.origin, token: session_token };
+    // The holder checks its token; the module never sees it.
+    credentials = link;
     return state;
   }
   async function route(name: string, payload: object, deadline = deadlineMs, retry: Retry = "wait") {
@@ -492,19 +412,16 @@ export function createHeadConnector({
     const request = prepare(snapshot);
     // Through a holder the credential never changes, so a failed reopen doesn't stop a
     // route: it is sent, and a module that doesn't know the session asks for an open.
-    if (link) await opening.catch(() => {});
-    else await opening;
+    await opening.catch(() => {});
     const seen = attaches;
     try {
       return await send(path, request, deadline, retry);
     } catch (error) {
       if ((error as { code?: string } | null | undefined)?.code !== "head_reopen_required") throw error;
-      // A boot invalidates every in-memory session credential, and a new module instance
-      // behind a holder knows the session only once it is opened again. Concurrent route
-      // failures share one discovery/open instead of fetching the plan repeatedly.
+      // A new module instance behind a holder knows the session only once it is opened
+      // again. Concurrent route failures share one open instead of fetching the plan repeatedly.
       if (attaches === seen) {
         attaches += 1;
-        if (!link) credentials = undefined;
         opening = attach();
       }
       await opening;
@@ -572,7 +489,7 @@ export function createHeadConnector({
           || (session !== undefined && session !== snapshot.session_id)) return Promise.reject(failure("head_session_mismatch"));
       session = snapshot.session_id as string;
       metadata ??= snapshot;
-      if (waits && outboxDir && !queue) queue = fileQueue(join(outboxDir, `${encodeURIComponent(session)}.jsonl`));
+      if (outboxDir && !queue) queue = fileQueue(join(outboxDir, `${encodeURIComponent(session)}.jsonl`));
       opening ??= attach();
       return opening;
     },

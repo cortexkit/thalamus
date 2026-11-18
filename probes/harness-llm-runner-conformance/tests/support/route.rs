@@ -95,11 +95,24 @@ pub async fn rpc(
 fn role_answer(method: &str, body: Value) -> Result<Value, RouteFailure> {
     let bytes = serde_json::to_vec(&body).map_err(failure)?;
     cortexkit_role_llm_runner::wire::read_reply(&bytes).map_err(|error| {
+        if method == "harness.test_read_grant" {
+            return failure(format!(
+                "private read-grant reply has an invalid envelope ({})",
+                error.name()
+            ));
+        }
         failure(format!(
             "{method} reply is not exactly {{\"result\": <answer>}} ({}): {body}",
             error.name()
         ))
     })
+}
+
+#[test]
+fn a_malformed_private_read_grant_reply_never_prints_its_capability() {
+    let token = thalamus_harness_module::holder::secret::random_hex(32);
+    let failure = role_answer("harness.test_read_grant", json!({"token":token})).unwrap_err();
+    assert!(!failure.message.contains(&token));
 }
 
 pub struct Route {

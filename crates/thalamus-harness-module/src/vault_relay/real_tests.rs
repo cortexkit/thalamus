@@ -295,7 +295,9 @@ export default {
         &root,
         move || -> Arc<dyn super::Vault> { shared },
         Some(&host),
+        &crate::module_secrets::Secrets::stand_in(),
     )
+    .await
     .unwrap()
     .expect("the configuration turns the relay on")
     .relay
@@ -401,7 +403,7 @@ export default {
 
 /// The module's OpenCode 2 host with the vault relay switched on, a stand-in vault behind
 /// it, and the stand-in auth plugin `source` loaded with `hosts`' variables and logins.
-fn relayed_host(
+async fn relayed_host(
     root: &Path,
     source: &str,
     mut hosts: crate::opencode2::Hosts,
@@ -443,7 +445,9 @@ fn relayed_host(
         root,
         move || -> Arc<dyn super::Vault> { shared },
         Some(&host),
+        &crate::module_secrets::Secrets::stand_in(),
     )
+    .await
     .unwrap()
     .expect("the configuration turns the relay on")
     .relay
@@ -490,7 +494,8 @@ async fn real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin() 
             ],
             ..Default::default()
         },
-    );
+    )
+    .await;
     let host = Arc::new(host);
     let health = crate::health::Health::default();
     health.storage(None);
@@ -585,7 +590,8 @@ async fn real_opencode2_auth_plugins_find_the_vault_accessor_while_they_load() {
             .into(),
             ..Default::default()
         },
-    );
+    )
+    .await;
     host.start_server()
         .await
         .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));

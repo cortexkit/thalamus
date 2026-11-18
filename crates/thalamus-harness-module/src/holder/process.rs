@@ -177,10 +177,11 @@ pub const EVENT_BUFFER: usize = 4096;
 pub const EVENT_BUFFER_BYTES: usize = 32 << 20;
 
 /// The launch spec the module hands its holder: one JSON line on the holder's stdin.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HolderSpec {
+    pub control_secret: String,
     pub host_id: String,
-    /// The holders folder: the record, the secret, the logs and the stop report live here.
+    /// The holders folder: the record, logs and stop report live here, never the secret.
     pub dir: PathBuf,
     pub kind: String,
     pub program: PathBuf,
@@ -310,7 +311,7 @@ fn run_inner() -> io::Result<i32> {
             spec.host_id
         )));
     }
-    let secret = super::secret::create(&record::secret_path(&spec.dir, &spec.host_id))?;
+    let secret = super::secret::validate(spec.control_secret.as_bytes())?;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     let ready = Ready {
         control_endpoint: listener.local_addr()?.to_string(),
@@ -2046,7 +2047,7 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             answer_and_close(&mut write, answer).await;
         }
         #[cfg(feature = "test-support")]
-        ToHolder::CloseStdinForTest { .. } => {
+        ToHolder::CloseStdinForTest { .. } | ToHolder::ReadGrantForTest { .. } => {
             answer_and_close(
                 &mut write,
                 refused(code::BAD_REQUEST, "this request needs an attachment"),
@@ -2093,6 +2094,24 @@ fn on_attachment(
     replies: &mpsc::UnboundedSender<FromHolder>,
 ) -> Option<FromHolder> {
     match request {
+        #[cfg(feature = "test-support")]
+        ToHolder::ReadGrantForTest { id, generation } => {
+            if let Err((code, message)) = holder.fence(generation) {
+                return Some(refused_id(code, message, id));
+            }
+            match &holder.proxy {
+                Some(proxy) => Some(FromHolder::Reply {
+                    id,
+                    result: serde_json::to_value(proxy.grant_reader_for_test())
+                        .expect("a read grant serializes"),
+                }),
+                None => Some(refused_id(
+                    code::BAD_REQUEST,
+                    "the host has no read listener",
+                    id,
+                )),
+            }
+        }
         #[cfg(feature = "test-support")]
         ToHolder::CloseStdinForTest { id, generation } => {
             if let Err((code, message)) = holder.fence(generation) {

@@ -453,6 +453,7 @@ pub(crate) fn open_runner(
     connection_file_path: &std::path::Path,
     nonce: Option<&subc_os::LaunchNonce>,
     compat: &Arc<crate::holder::compat::Compat>,
+    secrets: &crate::module_secrets::Secrets,
 ) -> Result<OpenedRunner, Error> {
     #[cfg(test)]
     startup_compat_tests::received(root, "runner", compat);
@@ -489,6 +490,7 @@ pub(crate) fn open_runner(
         host.set_generation(attach_generation(root, store.epoch()));
         // A held server's record must pass what this build serves before it attaches.
         host.set_compat(compat.clone());
+        host.set_secrets(secrets.clone());
         host.set_health(health.clone());
         host
     });
@@ -594,17 +596,15 @@ pub(crate) fn open_runner(
     })
 }
 
-/// A configured Pi host's attach endpoint and hosted-head supervisor, kept alive together:
-/// dropping the listener stops it taking attaches and removes its discovery file.
+/// A configured Pi host's holder-facing attach endpoint and hosted-head supervisor.
 struct Pi {
     hosted: crate::pi_hosted::Hosted,
     /// Kept to close the heads' routes at a stop, before the runner seals its runs.
     endpoint: Arc<crate::pi_head::open::Endpoint>,
-    _listener: crate::pi_head::open::Listener,
 }
 
-/// Start the Pi attach endpoint for `host`, publishing its discovery file in `root`, and
-/// then the heads listed with `pi-head add`, which attach to it. Plans for attaching heads
+/// Start the holder-facing Pi attach endpoint for `host`, and then the heads listed
+/// with `pi-head add`, which attach through their holders. Plans for attaching heads
 /// come from core, reached through the daemon under this module's attested identity.
 #[allow(clippy::too_many_arguments)]
 async fn start_pi(
@@ -618,6 +618,7 @@ async fn start_pi(
     vault: Option<crate::vault_relay::HostVault>,
     generation: u64,
     compat: Arc<crate::holder::compat::Compat>,
+    secrets: crate::module_secrets::Secrets,
 ) -> Result<Pi, Error> {
     #[cfg(test)]
     startup_compat_tests::received(root, "pi", &compat);
@@ -642,16 +643,14 @@ async fn start_pi(
             .ok_or("a Pi loader needs this build's extension commit")?;
         endpoint.configure_loader(loader, &root.join(format!("pi-extension-{commit}")), health);
     }
-    let discovery = crate::pi_head::open::discovery_path(root);
     // Every head an earlier instance left running under its holder: its attach waits
     // (`503 recovering`) until this instance's supervisor adopts it, rather than being
     // refused as a Pi this instance never started.
     crate::pi_hosted::recovering(root, &host);
-    let listener = crate::pi_head::open::listen(endpoint.clone(), discovery.clone()).await?;
-    // Heads listed with `pi-head add` start once the endpoint they attach to listens,
-    // and stop before it goes away.
+    // The holder's plugin connection is the only path to the attach endpoint.
     let hosted = crate::pi_hosted::start(
         root.to_path_buf(),
+        secrets,
         config.hosted_heads,
         host,
         vault,
@@ -661,11 +660,7 @@ async fn start_pi(
         health.clone(),
         Arc::downgrade(runner),
     );
-    Ok(Pi {
-        hosted,
-        endpoint,
-        _listener: listener,
-    })
+    Ok(Pi { hosted, endpoint })
 }
 
 /// What this build serves of the hosts earlier instances left under holders in the module
@@ -751,6 +746,7 @@ async fn open_once_compatible(
     drain: &crate::drain::Drain,
     serving: &tokio::sync::watch::Sender<Serving>,
     silent: &crate::holder::compat::SilentHolders,
+    secrets: &crate::module_secrets::Snapshot,
 ) -> Option<Result<CompatibleStart, Error>> {
     open_compatible_within(
         ack,
@@ -760,6 +756,7 @@ async fn open_once_compatible(
         crate::holder::hello_wait(),
         crate::holder::reask_every(),
         silent,
+        secrets,
     )
     .await
 }
@@ -767,6 +764,7 @@ async fn open_once_compatible(
 /// [`open_once_compatible`], waiting at most `wait` for each holder's `describe` and
 /// running the preflight again every `reask` while it refuses. The holders that didn't
 /// answer the passing run are left in `silent` for the start's adoption.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_compatible_within(
     ack: &ModuleHelloAckBody,
     health: &Health,
@@ -775,6 +773,7 @@ pub(crate) async fn open_compatible_within(
     wait: Duration,
     reask: Duration,
     silent: &crate::holder::compat::SilentHolders,
+    secrets: &crate::module_secrets::Snapshot,
 ) -> Option<Result<CompatibleStart, Error>> {
     let mut prepared: Option<Arc<crate::holder::compat::Compat>> = None;
     loop {
@@ -802,7 +801,7 @@ pub(crate) async fn open_compatible_within(
                 #[cfg(test)]
                 startup_compat_tests::received(root, "preflight", &compat);
                 compat.judged.clear();
-                crate::preflight::check(root, descriptor, &compat, wait).await
+                crate::preflight::check(root, descriptor, &compat, secrets, wait).await
             }
             Err(_) => Ok(crate::preflight::StoreVersions::Missing),
         };
@@ -861,6 +860,8 @@ pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
 }
 
 mod registration;
+#[cfg(feature = "test-support")]
+mod test_grants;
 
 #[cfg(all(feature = "runner-crash-hooks", debug_assertions, unix))]
 mod control_close_hook;
@@ -1019,7 +1020,17 @@ async fn run_inner(
         claims.clone(),
     );
     tokio::pin!(serve);
-    let opened = tokio::select! {
+    let opening = async {
+        let root = module_data_root(&storage_descriptor(&ack)?)?;
+        let (secrets, resolver) =
+            crate::module_secrets::connect(&connection_file_path, &health).await;
+        let snapshot = secrets.snapshot(&root, &health).await?;
+        crate::module_secrets::remove_legacy_files(&root)?;
+        let opened =
+            open_once_compatible(&ack, &health, &drain, &serving, &silent, &snapshot).await;
+        Ok::<_, Error>((opened, secrets, resolver))
+    };
+    let (opened, secrets, resolver) = tokio::select! {
         result = &mut serve => {
             // The connection ended before the start passed its preflight: nothing was
             // opened or adopted, so this instance exits as it is.
@@ -1027,8 +1038,8 @@ async fn run_inner(
             health.connected(false);
             return registration::connection_result(result, registered_channel, drain.notice().is_some());
         }
-        opened = open_once_compatible(&ack, &health, &drain, &serving, &silent) => opened,
-    };
+        opened = opening => opened,
+    }?;
     let Some(opened) = opened else {
         // A drain came before the preflight passed: the store stays unopened and every
         // holder as it was. The instance exits once the daemon ends the connection.
@@ -1055,6 +1066,7 @@ async fn run_inner(
                     root,
                     compat,
                 }) => {
+                    secrets.prune_gone(&root).await?;
                     let high_water = ledger
                         .lock()
                         .map_err(|_| "ledger mutex poisoned")?
@@ -1116,6 +1128,7 @@ async fn run_inner(
                         &connection_file_path,
                         nonce.as_ref(),
                         &compat,
+                        &secrets,
                     )?;
                     runner.set_carry_containment(carry_containment);
                     observe(events.clone());
@@ -1152,7 +1165,9 @@ async fn run_inner(
                             ))
                         },
                         opencode2.as_deref(),
-                    )?;
+                        &secrets,
+                    )
+                    .await?;
                     // A configured Pi host's attach endpoint and the heads it starts, which reach
                     // the vault through the relay while it is on. If the endpoint can't start, only
                     // Pi heads are lost: every other host's sessions keep being served.
@@ -1168,6 +1183,7 @@ async fn run_inner(
                             vault_relay.as_ref().map(|opened| opened.hosts.clone()),
                             attach_generation(&root, store.epoch()),
                             compat.clone(),
+                            secrets.clone(),
                         )
                         .await
                         {
@@ -1210,7 +1226,7 @@ async fn run_inner(
         // session without them, while every other host's sessions keep being served.
         let claude_code = match (&runner, &ledger, claude_code) {
             (Some(runner), Some(ledger), Some(host)) => {
-                match start_claude_code(runner, ledger, host, &connection_file_path).await {
+                match start_claude_code(runner, ledger, host, resolver.clone()).await {
                     Ok(started) => Some(started),
                     Err(error) => {
                         tracing::error!(target: "lifecycle", %error,
@@ -1277,6 +1293,8 @@ async fn run_inner(
             serving.send_replace(Serving::Ready {
                 runner: runner.clone(),
                 events,
+                #[cfg(feature = "test-support")]
+                opencode2: opencode2.as_ref().map(|running| running.host().clone()),
                 restorer: agent_streams
                     .as_ref()
                     .map(|started| started.restorer.clone()),
@@ -1348,11 +1366,7 @@ async fn run_inner(
     // supervisor: dropped without either, it would stop every head. The rest of the Pi
     // parts (the attach listener) live until this stop is over.
     let (pi_hosted, _pi_parts) = match pi {
-        Some(Pi {
-            hosted,
-            endpoint,
-            _listener,
-        }) => (Some(hosted), Some((endpoint, _listener))),
+        Some(Pi { hosted, endpoint }) => (Some(hosted), Some(endpoint)),
         None => (None, None),
     };
     let pi_hosted = std::sync::Mutex::new(pi_hosted);
@@ -1449,7 +1463,7 @@ async fn start_claude_code(
     runner: &Arc<crate::runner::Runner>,
     ledger: &SharedLedger,
     host: Arc<crate::claude_code::host::ClaudeCodeHost>,
-    connection_file_path: &std::path::Path,
+    resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
 ) -> Result<ClaudeCode, Error> {
     use crate::claude_code::{gateway, mcp};
     let server = mcp::Server::new();
@@ -1459,7 +1473,7 @@ async fn start_claude_code(
         url: tools.url.clone(),
         lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
     });
-    let (upstream, vault) = claude_code_gateway_ends(connection_file_path)?;
+    let (upstream, vault) = claude_code_gateway_ends(resolver)?;
     let gateway = gateway::Gateway::start(gateway::GatewayConfig {
         upstream,
         sessions: host.clone(),
@@ -1556,7 +1570,7 @@ const _: () = {
 /// sends them instead to the loopback stand-in model its environment names, with one fixed
 /// test account (`claude_code::gateway::stand_in`); a shipped build has no such code.
 fn claude_code_gateway_ends(
-    connection_file_path: &std::path::Path,
+    resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
 ) -> Result<
     (
         crate::claude_code::gateway::Upstream,
@@ -1573,7 +1587,7 @@ fn claude_code_gateway_ends(
     }
     Ok((
         gateway::Upstream::anthropic(),
-        gateway::Vault::claustrum(connection_file_path.to_path_buf()),
+        gateway::Vault::new(resolver),
     ))
 }
 
@@ -1692,6 +1706,8 @@ async fn serve_with_services_and_drain<R: AsyncRead + Unpin>(
             runner,
             events,
             restorer,
+            #[cfg(feature = "test-support")]
+            opencode2: None,
         },
         None => Serving::Unavailable,
     };
@@ -1715,6 +1731,8 @@ pub(crate) enum Serving {
         runner: Arc<crate::runner::Runner>,
         events: Option<Arc<crate::session_events::Publisher>>,
         restorer: Option<Arc<crate::agent_streams::Restorer>>,
+        #[cfg(feature = "test-support")]
+        opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
     },
     /// No runner: the store didn't open.
     Unavailable,
@@ -1903,6 +1921,24 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                     let binding = routes
                         .get(&(frame.header.channel, frame.header.epoch))
                         .cloned();
+                    #[cfg(feature = "test-support")]
+                    if frame.body.len() <= MAX_REQUEST_BYTES && test_grants::is_request(&frame.body)
+                    {
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let (serving, egress, bound) =
+                            (serving.clone(), tx.clone(), binding.is_some());
+                        event_jobs.spawn(async move {
+                            if let Ok(response) = test_grants::answer(serving, &frame, bound).await
+                            {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
                     if event_operation(&frame).is_some() {
                         while event_jobs.try_join_next().is_some() {}
                         if event_jobs.len() >= QUEUE_CAPACITY {
@@ -2522,7 +2558,8 @@ mod runner_wire_tests {
         let connection_path = root.path().join("connection.json");
         let key = vec![7; 32];
         let daemon_id = [9; 16];
-        let version = "carry-containment-test";
+        // SDK consumers require a supported daemon version before they open routes.
+        let version = "0.49.3";
         connection_file::write_atomic(
             &connection_path,
             &ConnectionInfo {
@@ -2540,7 +2577,7 @@ mod runner_wire_tests {
         )
         .unwrap();
         // This fixture models an unregistered start over its private TCP connection.
-        let task = tokio::spawn(run_inner(connection_path, |_| {}, None));
+        let mut task = tokio::spawn(run_inner(connection_path, |_| {}, None));
         let (mut control, _) = listener.accept().await.unwrap();
         subc_transport::authenticate_server(
             &mut control,
@@ -2584,6 +2621,8 @@ mod runner_wire_tests {
         )
         .await
         .unwrap();
+        let mut sdk = tokio::task::JoinSet::new();
+        let vault = crate::module_secrets::test_daemon::State::default();
         loop {
             let request = Frame::build(
                 FrameType::Request,
@@ -2597,10 +2636,11 @@ mod runner_wire_tests {
             write_frame(&mut control, &request).await.unwrap();
             let response = loop {
                 tokio::select! {
+                    ended = &mut task => panic!("module startup ended before its runner: {ended:?}"),
                     frame = read_frame(&mut control) => break frame.unwrap().unwrap(),
                     accepted = listener.accept() => {
-                        // Refuse optional services' connections; only module control is served here.
-                        drop(accepted.unwrap().0);
+                        sdk.spawn(crate::module_secrets::test_daemon::serve(accepted.unwrap().0,
+                            key.clone(), daemon_id, version.into(), vault.clone()));
                     }
                 }
             };
@@ -2963,13 +3003,15 @@ mod runner_wire_tests {
     /// A build without the `test-support` feature ignores the stand-in variable: with it
     /// set to a loopback address, Claude Code's gateway still sends with a subscription,
     /// which goes to Anthropic (`Upstream::Subscription`). The
-    /// vault comes from the same branch, `Vault::claustrum`, since this build compiles no
+    /// vault comes from the shared startup resolver, since this build compiles no
     /// other vault: `claude_code::gateway::stand_in` exists only with the feature.
     #[cfg(not(feature = "test-support"))]
     #[test]
     fn a_build_without_test_support_never_redirects_the_claude_code_gateway() {
         std::env::set_var("THALAMUS_TEST_CLAUDE_CODE_UPSTREAM", "127.0.0.1:9");
-        let ends = claude_code_gateway_ends(std::path::Path::new("/nonexistent/subc.json"));
+        let ends = claude_code_gateway_ends(Arc::new(
+            cortexkit_claustrum_client::UnavailableCredentialResolver,
+        ));
         std::env::remove_var("THALAMUS_TEST_CLAUDE_CODE_UPSTREAM");
         let (upstream, _vault) = ends.expect("a shipped build's gateway ends never fail");
         assert_eq!(format!("{upstream:?}"), "Subscription");
@@ -2983,13 +3025,14 @@ mod runner_wire_tests {
     #[test]
     fn a_test_build_sends_to_the_named_loopback_stand_in_only() {
         use crate::claude_code::gateway::stand_in::UPSTREAM_ENV;
-        let connection = std::path::Path::new("/nonexistent/subc.json");
+        let resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver> =
+            Arc::new(cortexkit_claustrum_client::UnavailableCredentialResolver);
         std::env::set_var(UPSTREAM_ENV, "127.0.0.1:9");
-        let taken = claude_code_gateway_ends(connection);
+        let taken = claude_code_gateway_ends(resolver.clone());
         std::env::set_var(UPSTREAM_ENV, "10.0.0.7:443");
-        let remote = claude_code_gateway_ends(connection);
+        let remote = claude_code_gateway_ends(resolver.clone());
         std::env::remove_var(UPSTREAM_ENV);
-        let unset = claude_code_gateway_ends(connection);
+        let unset = claude_code_gateway_ends(resolver);
         let (upstream, _vault) = taken.expect("a loopback stand-in is taken");
         assert!(
             format!("{upstream:?}").contains("http://127.0.0.1:9"),

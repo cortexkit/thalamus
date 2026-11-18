@@ -431,6 +431,7 @@ pub(super) async fn observe(
     });
     let before = module(root).await?;
     let host_before = holder(root)?;
+    subject.native_read_grants.prepare(root).await?;
     native::record_native_message_schema(root, &session)?;
     let mut other = None;
     if matches!(point, RestartPoint::UnknownHost) {
@@ -588,7 +589,7 @@ pub(super) async fn observe(
                     .collect();
                 if !late.is_empty()
                     && native::pending_stops(root, &session)? == 0
-                    && !native::active(root, &session).await?
+                    && !native::active(root, &session, &subject.native_read_grants).await?
                 {
                     observed.late_interrupted_sessions = late;
                     observed.host_process_stops = rows
@@ -621,7 +622,7 @@ pub(super) async fn observe(
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            if !native::active(root, other_session).await? {
+            if !native::active(root, other_session, &subject.native_read_grants).await? {
                 return Err(error("owner Stop interrupted the other native session"));
             }
             observed.other_session_after = Some(
@@ -737,7 +738,7 @@ pub(super) async fn observe(
         later_run = Some(next_run.to_owned());
     }
     observed.resumed_frames = frames(&route, json!({"from":cursor})).await?;
-    let rows = native::stored_messages(root, &session).await?;
+    let rows = native::stored_messages(root, &session, &subject.native_read_grants).await?;
     if let Some(later) = later_run {
         observed.host_events =
             native_control_expectation(&rows, &run, &later, &observed.prior_frames)?;

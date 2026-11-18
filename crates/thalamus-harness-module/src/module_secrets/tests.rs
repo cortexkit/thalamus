@@ -1,0 +1,290 @@
+use super::*;
+use crate::holder::{
+    attached::Attached,
+    classify::{classify_found, Classification},
+    record,
+};
+use std::sync::atomic::Ordering;
+
+#[tokio::test]
+async fn a_lost_put_reply_is_read_back_before_any_retry() {
+    let vault = Arc::new(stand_in::StandIn::default());
+    vault.lose_next_put_reply.store(true, Ordering::SeqCst);
+    let secrets = Secrets::new(vault.clone());
+    let value = crate::holder::secret::random_hex(32);
+    assert_eq!(
+        secrets
+            .put("lost-reply", value.as_bytes(), None)
+            .await
+            .unwrap(),
+        1
+    );
+    let kept = vault.get("lost-reply").await.unwrap();
+    assert_eq!(kept.version, 1, "a lost reply replayed the write");
+    assert!(kept.value.expose() == value.as_bytes());
+}
+
+#[test]
+fn old_or_not_yet_started_vaults_are_waits_but_not_found_is_absent() {
+    for code in ["unknown_method", "unknown_module"] {
+        let error = cortexkit_claustrum_client::decode_wire_error(
+            &serde_json::to_vec(&serde_json::json!({"code":code,"message":"not ready"})).unwrap(),
+        );
+        let error = ModuleSecretError::Other(error);
+        assert!(retryable(&error));
+        assert!(!absent(&error));
+    }
+    let error = ModuleSecretError::Other(cortexkit_claustrum_client::CredentialResolverError::new(
+        CredentialErrorClass::CredentialAbsent,
+        "module secret absent",
+    ));
+    assert!(absent(&error));
+    assert!(!retryable(&error));
+}
+
+fn spec() -> crate::holder::LaunchSpec {
+    crate::holder::LaunchSpec {
+        host_id: "vault-proof".into(),
+        kind: "test".into(),
+        program: "/bin/sleep".into(),
+        args: vec!["600".into()],
+        env_clear: true,
+        ..Default::default()
+    }
+}
+
+fn no_secret_files(root: &Path) {
+    assert!(!root.join("pi-heads.json").exists());
+    assert!(!root.join("vault-relay/token").exists());
+    if let Ok(entries) = std::fs::read_dir(crate::holder::holders_dir(root)) {
+        for entry in entries {
+            assert!(entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_none_or(|extension| extension != "secret"));
+        }
+    }
+}
+
+async fn holder_record(root: &Path) -> record::HolderRecord {
+    let path = record::record_path(&crate::holder::holders_dir(root), "vault-proof");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(found) = record::read_record(&path).unwrap() {
+                if found.host.is_some() {
+                    return found;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn stop(launched: &mut crate::holder::HolderLaunch) {
+    let _ = launched.child.kill();
+    let _ = launched.child.wait();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = record::read_record(&record::record_path(
+            &launched.dir,
+            &launched.record.host_id,
+        ))
+        .unwrap()
+        .unwrap();
+        if record::absence(&found) == record::Absence::Gone {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the holder's processes did not end"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_launched_with_a_vault_secret_attaches_without_secret_files() {
+    let root = tempfile::tempdir().unwrap();
+    let secrets = Secrets::stand_in();
+    let mut launched = secrets
+        .launch(root.path(), &crate::holder::image().unwrap(), &spec())
+        .await
+        .unwrap();
+    let found = holder_record(root.path()).await;
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let attached = Attached::attach(
+        &secrets,
+        &found,
+        1,
+        Duration::from_secs(5),
+        events,
+        None,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attached.generation, 1);
+    let snapshot = secrets
+        .snapshot(root.path(), &crate::health::Health::default())
+        .await
+        .unwrap();
+    assert!(snapshot.contains_key("holder.vault-proof"));
+    assert!(crate::preflight::check_holders(
+        &launched.dir,
+        &Default::default(),
+        &snapshot,
+        Duration::from_secs(5)
+    )
+    .await
+    .is_empty());
+    let _relay = crate::vault_relay::server::start_token(root.path(), &secrets)
+        .await
+        .unwrap();
+    no_secret_files(root.path());
+    drop(attached);
+    stop(&mut launched).await;
+    let found = holder_record(root.path()).await;
+    let classified = classify_found(
+        &secrets,
+        found,
+        2,
+        Duration::from_secs(1),
+        tokio::sync::mpsc::unbounded_channel().0,
+        None,
+        &Default::default(),
+    )
+    .await;
+    assert!(matches!(classified, Classification::Gone(_)));
+    assert!(secrets.get("holder.vault-proof").await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_vault_secret_is_unknown_until_every_recorded_process_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let secrets = Secrets::stand_in();
+    let mut launched = secrets
+        .launch(root.path(), &crate::holder::image().unwrap(), &spec())
+        .await
+        .unwrap();
+    let found = holder_record(root.path()).await;
+    secrets.delete("holder.vault-proof").await.unwrap();
+    let classified = classify_found(
+        &secrets,
+        found,
+        1,
+        Duration::from_secs(1),
+        tokio::sync::mpsc::unbounded_channel().0,
+        None,
+        &Default::default(),
+    )
+    .await;
+    assert!(matches!(classified, Classification::Unknown(_)));
+    assert!(matches!(
+        secrets
+            .launch(root.path(), &crate::holder::image().unwrap(), &spec())
+            .await,
+        Err(crate::holder::LaunchError::Held(_))
+    ));
+    stop(&mut launched).await;
+    let classified = classify_found(
+        &secrets,
+        holder_record(root.path()).await,
+        2,
+        Duration::from_secs(1),
+        tokio::sync::mpsc::unbounded_channel().0,
+        None,
+        &Default::default(),
+    )
+    .await;
+    assert!(matches!(classified, Classification::Gone(_)));
+    no_secret_files(root.path());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_away_vault_degrades_startup_until_it_can_adopt_the_existing_holder() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = Arc::new(stand_in::StandIn::default());
+    let secrets = Secrets::new(vault.clone());
+    let mut launched = secrets
+        .launch(root.path(), &crate::holder::image().unwrap(), &spec())
+        .await
+        .unwrap();
+    let found = holder_record(root.path()).await;
+    vault.away.store(true, Ordering::SeqCst);
+    let health = Arc::new(crate::health::Health::default());
+    let start = {
+        let (secrets, health, root) = (secrets.clone(), health.clone(), root.path().to_owned());
+        tokio::spawn(async move { secrets.snapshot(&root, &health).await })
+    };
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !start.is_finished(),
+        "startup went past the unavailable vault"
+    );
+    let (status, reason, _) = health.report();
+    assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+    assert!(reason
+        .unwrap()
+        .contains("waiting for claustrum module secrets"));
+    assert_eq!(
+        record::read_record(&record::record_path(&launched.dir, "vault-proof"))
+            .unwrap()
+            .unwrap()
+            .highest_generation,
+        0
+    );
+    vault.away.store(false, Ordering::SeqCst);
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), start)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(crate::preflight::check_holders(
+        &launched.dir,
+        &Default::default(),
+        &snapshot,
+        Duration::from_secs(5)
+    )
+    .await
+    .is_empty());
+    let attached = Attached::attach(
+        &secrets,
+        &found,
+        2,
+        Duration::from_secs(5),
+        tokio::sync::mpsc::unbounded_channel().0,
+        None,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attached.generation, 2);
+    assert_eq!(health.report().2["components"]["preflight"]["ready"], true);
+    no_secret_files(root.path());
+    drop(attached);
+    stop(&mut launched).await;
+}
+
+#[test]
+fn first_start_removes_only_legacy_secret_files() {
+    let root = tempfile::tempdir().unwrap();
+    let holders = crate::holder::holders_dir(root.path());
+    std::fs::create_dir_all(&holders).unwrap();
+    std::fs::create_dir_all(root.path().join("vault-relay")).unwrap();
+    for path in [
+        holders.join("old.secret"),
+        root.path().join("vault-relay/token"),
+        root.path().join("pi-heads.json"),
+    ] {
+        std::fs::write(path, crate::holder::secret::random_hex(32)).unwrap();
+    }
+    let record = holders.join("old.json");
+    std::fs::write(&record, "{}").unwrap();
+    remove_legacy_files(root.path()).unwrap();
+    remove_legacy_files(root.path()).unwrap();
+    no_secret_files(root.path());
+    assert!(record.exists(), "cleanup removed a holder record");
+}
