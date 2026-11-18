@@ -323,6 +323,11 @@ pub const GROUPS_PI: &[&str] = &[
     groups::ADOPT,
     groups::QUEUE,
     groups::ATTACHMENTS,
+    // `media: "media_refs"` reads serve each message as an inline read does, except that
+    // an image carrying its bytes becomes, in place, the `media_ref` a descriptors read
+    // serves for it, taken from the record made when Pi's journal entry was stored.
+    // Readers fetch the bytes with `session.media_read`, from the journal.
+    groups::MEDIA_REFS,
     groups::SEND_STATUS,
     groups::RUN_STATUS,
     groups::RUN_OPS,

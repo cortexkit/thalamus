@@ -287,6 +287,7 @@ async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {
         ("read", None),
         ("read-inline", Some("inline")),
         ("read-blocks", Some("blocks")),
+        ("read-media-refs", Some("media_refs")),
     ] {
         let mut params = json!({"from_ordinal":ordinal,"limit":1});
         if let Some(mode) = mode {
@@ -299,6 +300,13 @@ async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {
             assert!(
                 reply.to_string().contains(PNG),
                 "the stored image was not served: {reply}"
+            );
+        }
+        if mode == Some("media_refs") {
+            let text = reply.to_string();
+            assert!(
+                text.contains("\"media_ref\"") && !text.contains(PNG) && !text.contains("media not shown"),
+                "the photo was not served as its media_ref: {reply}"
             );
         }
         replies.insert(name.into(), reply);

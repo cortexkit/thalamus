@@ -394,16 +394,18 @@ async fn media_refs_serve_an_image_without_a_media_record_as_descriptors_do() {
     );
 }
 
-/// OpenCode 2 and Claude Code declare `media_refs`. Every other runner refuses the mode by
-/// name before any read work, on `session.read` and on raw `session.history`; OpenCode 2
+/// OpenCode 2, Claude Code and Pi declare `media_refs`. Every other runner refuses the mode
+/// by name before any read work, on `session.read` and on raw `session.history`; OpenCode 2
 /// takes it.
 #[tokio::test]
 async fn media_refs_is_refused_by_name_where_the_group_is_not_declared() {
     use cortexkit_role_llm_runner::capabilities as groups;
     assert!(GROUPS_OPENCODE2.contains(&groups::MEDIA_REFS));
     assert!(GROUPS_CLAUDE_CODE.contains(&groups::MEDIA_REFS));
+    assert!(GROUPS_PI.contains(&groups::MEDIA_REFS));
     super::super::read::check_media_refs(Some(MediaMode::MediaRefs), GROUPS_CLAUDE_CODE).unwrap();
-    for (name, declared) in [("the fallback list", GROUPS), ("Pi", GROUPS_PI)] {
+    super::super::read::check_media_refs(Some(MediaMode::MediaRefs), GROUPS_PI).unwrap();
+    for (name, declared) in [("the fallback list", GROUPS)] {
         assert!(!declared.contains(&groups::MEDIA_REFS), "{name}");
         let refusal =
             super::super::read::check_media_refs(Some(MediaMode::MediaRefs), declared).unwrap_err();

@@ -54,6 +54,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "adopt",
         "queue",
         "attachments",
+        "media_refs",
         "send_status",
         "run_status",
         "run_ops",
