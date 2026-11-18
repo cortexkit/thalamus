@@ -181,6 +181,44 @@ async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
     rig.running.shutdown().await;
 }
 
+/// A server an earlier build launched has no sidecar. A start that adopts it unchanged
+/// records its launch facts, so the next start applies a sign-in plugin update in place
+/// rather than replacing the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+async fn real_opencode2_auth_plugins_update_in_place_on_a_server_launched_before_the_sidecar() {
+    let folder = crate::tests::scratch::scratch("auth-swap-no-sidecar");
+    let report = folder.join("report.jsonl");
+    let a = auth(&folder, "a", false);
+    let b = auth(&folder, "b", false);
+    let versions = Versions::new("opencode2-plugin");
+    let mut rig = rig("auth-swap-no-sidecar", a.clone(), &report, &versions).await;
+    let binding = rig.binding("ses_auth_swap_no_sidecar");
+    turn(&rig, &binding, "one").await;
+    let pid = server_api(&rig, "GET", "/api/info", None)["pid"].clone();
+    let sidecar = rig.root.join("holders/opencode2.launch-facts");
+    // As an earlier build left it: launched, with no sidecar.
+    std::fs::remove_file(&sidecar).unwrap();
+    rig.restart_keeping_hosts(None).await.unwrap();
+    assert_eq!(server_api(&rig, "GET", "/api/info", None)["pid"], pid);
+    assert!(
+        sidecar.exists(),
+        "adopting the server unchanged records its launch facts"
+    );
+    rig.config.hosts.plugins = vec![b.clone()];
+    rig.restart_keeping_hosts(None).await.unwrap();
+    assert_eq!(
+        server_api(&rig, "GET", "/api/info", None)["pid"],
+        pid,
+        "the sign-in update was applied in place"
+    );
+    test_servers(&report, "b", &pid);
+    assert!(configured_plugin(&rig, &b));
+    loaded(&rig, &b).await;
+    turn(&rig, &binding, "two").await;
+    rig.running.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_auth_plugins_failed_load_keeps_config_and_names_health() {

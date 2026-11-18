@@ -126,6 +126,12 @@ pub fn run(args: Vec<std::ffi::OsString>) -> i32 {
     }
     let mut compat = Compat::this_build();
     compat.digests = crate::holder::digest::expectations(Path::new(data));
+    // A sign-in plugin update is applied in place on a server whose launch facts the
+    // module recorded beside its holder record, as at a real start (`wire::start_compat`):
+    // the facts come from the candidate configuration, the record from the held hosts'
+    // data folder.
+    compat.opencode2_launch = crate::opencode2::auth_plugins::expectation(Path::new(data))
+        .and_then(|(_, facts)| Some((Path::new(holders).parent()?.to_owned(), facts)));
     match check(Path::new(holders), &compat) {
         Ok(decision) => {
             println!(

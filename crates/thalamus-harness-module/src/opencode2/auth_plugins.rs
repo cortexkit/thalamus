@@ -111,10 +111,18 @@ impl Opencode2Host {
     }
 
     pub(super) async fn update_auth_plugins(&self, held: &held::Held) {
-        let Some(old) = read(&self.data_root, &held.record) else {
+        let Ok(facts) = launch_facts(&self.config, self.vault_relay.get().is_some()) else {
             return;
         };
-        let Ok(facts) = launch_facts(&self.config, self.vault_relay.get().is_some()) else {
+        let Some(old) = read(&self.data_root, &held.record) else {
+            // A server an earlier build launched has no sidecar. When it runs exactly the
+            // launch this build would make, record that now, so a later sign-in plugin
+            // update can be applied in place instead of replacing the server.
+            if crate::holder::digest::launch_digest(&facts) == held.record.launch_digest {
+                if let Err(error) = self.write_launch_facts(&held.record, facts, State::Applied) {
+                    tracing::warn!(target: "opencode2", %error, "could not record the adopted OpenCode 2 server's launch facts");
+                }
+            }
             return;
         };
         if !old.needs_update(&facts) {
