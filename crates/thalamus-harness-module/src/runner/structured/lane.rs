@@ -9,27 +9,6 @@ pub(crate) struct Submission {
 }
 
 impl Runner {
-    pub(in crate::runner) fn describe_structured_output(
-        &self,
-        binding: &crate::runner::Binding,
-        mut description: Value,
-    ) -> Value {
-        if self.structured_enabled(binding.harness()) {
-            let groups = description["capabilities"]
-                .as_array_mut()
-                .expect("description has capabilities");
-            for group in [
-                cortexkit_role_llm_runner::capabilities::STRUCTURED_OUTPUT,
-                cortexkit_role_llm_runner::capabilities::SUBMIT_STREAMED_SIBLINGS,
-            ] {
-                if !groups.iter().any(|value| value == group) {
-                    groups.push(json!(group));
-                }
-            }
-        }
-        description
-    }
-
     pub(in crate::runner) fn forget_committed_submissions(&self, reference: &str) {
         let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
         submitted.retain(|(session, run), _| {
@@ -94,15 +73,6 @@ impl Runner {
 
     pub(crate) fn structured_enabled(&self, harness: &str) -> bool {
         harness == crate::opencode2::HARNESS
-            && self
-                .structured_output_enabled
-                .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enable_structured_output(&self) {
-        self.structured_output_enabled
-            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(in crate::runner) fn structured_admit(

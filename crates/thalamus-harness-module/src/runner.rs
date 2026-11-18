@@ -1009,15 +1009,7 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     }
     groups_for_harness(harness).contains(&group)
         && (SEND_PROMOTE_DECLARED || group != groups::SEND_PROMOTE)
-        && (STRUCTURED_OUTPUT_DECLARED
-            || !matches!(
-                group,
-                groups::STRUCTURED_OUTPUT | groups::SUBMIT_STREAMED_SIBLINGS
-            ))
 }
-
-/// Kept off until prefrontal's readers accept `test-vectors/structured-output-v1`.
-const STRUCTURED_OUTPUT_DECLARED: bool = false;
 
 /// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
 /// §9.24): every build does, now that the conformance kit's promotion cases pass.
@@ -1031,13 +1023,8 @@ pub fn declared(list: &[&'static str]) -> Vec<&'static str> {
     list.iter()
         .copied()
         .filter(|item| {
-            (SEND_PROMOTE_DECLARED
-                || (*item != groups::SEND_PROMOTE && *item != ops::SESSION_PROMOTE))
-                && (STRUCTURED_OUTPUT_DECLARED
-                    || !matches!(
-                        *item,
-                        groups::STRUCTURED_OUTPUT | groups::SUBMIT_STREAMED_SIBLINGS
-                    ))
+            SEND_PROMOTE_DECLARED
+                || (*item != groups::SEND_PROMOTE && *item != ops::SESSION_PROMOTE)
         })
         .collect()
 }
@@ -1865,7 +1852,6 @@ pub struct Runner {
     /// cache clock as that plugin reported it ([`cache_policy`]).
     cache: cache_policy::State,
     submitted: Mutex<BTreeMap<(String, String), structured::Submission>>,
-    structured_output_enabled: std::sync::atomic::AtomicBool,
     lifecycle: lifecycle::Lifecycle,
     late_landing_proofs: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
@@ -2263,9 +2249,6 @@ impl Runner {
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
             submitted: Mutex::default(),
-            structured_output_enabled: std::sync::atomic::AtomicBool::new(
-                STRUCTURED_OUTPUT_DECLARED,
-            ),
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
@@ -2984,10 +2967,7 @@ impl Runner {
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {
-                    let description = self.describe_structured_output(
-                        binding,
-                        describe_opencode2_with(self.turn_system_cleared()),
-                    );
+                    let description = describe_opencode2_with(self.turn_system_cleared());
                     return text(self.describe_restart_survival(
                         binding,
                         self.describe_cache_policy(crate::opencode2::HARNESS, description),

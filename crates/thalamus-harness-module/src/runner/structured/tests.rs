@@ -15,36 +15,46 @@ fn send(id: &str, member: Value) -> Value {
     json!({"prompt":"result please","send_id":id,"structured_output":member})
 }
 
+/// Only OpenCode 2 serves structured output: its describe names `structured_output` and
+/// `submit_streamed_siblings`, the other hosts' describes name neither, and the runner
+/// handles a structured result only for OpenCode 2 sessions.
 #[tokio::test]
-async fn declaration_is_off_in_shipping_and_the_test_switch_is_opencode2_only() {
+async fn opencode2_declares_structured_output_and_no_other_host_does() {
     use cortexkit_role_llm_runner::capabilities as groups;
-    for description in [
-        crate::runner::describe_opencode2(),
+    let names = |description: Value| -> Vec<String> {
+        description["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let opencode2 = names(crate::runner::describe_opencode2());
+    assert!(opencode2.iter().any(|v| v == groups::STRUCTURED_OUTPUT));
+    assert!(opencode2
+        .iter()
+        .any(|v| v == groups::SUBMIT_STREAMED_SIBLINGS));
+    for other in [
         crate::runner::describe_pi(),
         crate::runner::describe_claude_code(),
     ] {
-        let capabilities = description["capabilities"].as_array().unwrap();
-        assert!(!capabilities
+        let other = names(other);
+        assert!(!other
             .iter()
             .any(|v| v == groups::STRUCTURED_OUTPUT || v == groups::SUBMIT_STREAMED_SIBLINGS));
     }
     let f = fixture();
-    f.runner.enable_structured_output();
-    let enabled = f
+    let served = f
         .call(&owner(), ops::ROLE_DESCRIBE, json!({}))
         .await
         .unwrap();
-    assert!(enabled["capabilities"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v == groups::STRUCTURED_OUTPUT));
+    assert!(names(served).iter().any(|v| v == groups::STRUCTURED_OUTPUT));
+    assert!(f.runner.structured_enabled(crate::opencode2::HARNESS));
     assert!(!f.runner.structured_enabled(crate::pi_head::HARNESS));
     assert!(!f.runner.structured_enabled(crate::claude_code::HARNESS));
 }
 
 async fn start(f: &Fixture, mode: &str) -> (String, String) {
-    f.runner.enable_structured_output();
     let binding = owner();
     let reply = f
         .call(&binding, ops::SESSION_SEND, send("start", member(mode)))
@@ -59,18 +69,24 @@ async fn start(f: &Fixture, mode: &str) -> (String, String) {
 #[tokio::test]
 async fn admission_refusals_write_nothing() {
     let f = fixture();
-    let b = owner();
+    // A host that doesn't serve structured output refuses the member.
+    let mut on_pi = owner();
+    on_pi.identity.harness = crate::pi_head::HARNESS.into();
     let refusal = f
-        .call(&b, ops::SESSION_SEND, send("off", member("submit_tool")))
+        .call(
+            &on_pi,
+            ops::SESSION_SEND,
+            send("off", member("submit_tool")),
+        )
         .await
         .unwrap_err();
     assert_eq!(refusal.detail.unwrap()["field"], FIELD);
     assert!(f
         .runner
-        .session(&b.session_ref().unwrap())
+        .session(&on_pi.session_ref().unwrap())
         .unwrap()
         .is_none());
-    f.runner.enable_structured_output();
+    let b = owner();
     let cases = vec![
         (Value::Null, FIELD),
         (json!([]), FIELD),
@@ -511,7 +527,6 @@ async fn record_structured_output_samples() {
         "final-text-failed",
     ] {
         let f = fixture();
-        f.runner.enable_structured_output();
         let mode = if case.starts_with("final-text") {
             "final_text"
         } else {

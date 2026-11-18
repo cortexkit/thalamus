@@ -4,7 +4,6 @@ use super::*;
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_structured_output_freezes_tools_and_records_the_submit_lane() {
     let rig = Rig::start("real-opencode2-structured-output").await;
-    rig.runner.enable_structured_output();
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content":[{"type":"text","text":"BEFORE_SUBMIT"}]}),

@@ -2440,6 +2440,10 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "admission_reports",
         // A run's calls listed with their keys, outcomes and stored result sizes.
         "run_tool_calls",
+        // A send's per-run result schema, submitted through `submit_result` or read from
+        // the final text, with calls emitted after the submit answered skipped.
+        "structured_output",
+        "submit_streamed_siblings",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
@@ -2450,12 +2454,10 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         value["step_events"],
         json!({"granularity": "per_completed_step", "history_key": "harness"})
     );
-    for absent in ["held_calls", "structured_output"] {
-        assert!(
-            !capabilities.iter().any(|c| c == absent),
-            "declares {absent}"
-        );
-    }
+    assert!(
+        !capabilities.iter().any(|c| c == "held_calls"),
+        "declares held_calls"
+    );
     assert_eq!(
         value["delivery_order_modes"],
         json!(["tool_result", "turn_system_cleared", "steer", "idle_start"])
