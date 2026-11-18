@@ -1092,7 +1092,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
         relay.snapshot(),
         json!({
             "account_for":{"total":0,"chosen":0,"hold":0,"no_router":0,"refused":0,"unavailable":0,"timeout":0,"malformed":0},
-            "reports":{"total":0,"served":0,"exhausted":0,"credential_refused":0,"ignored_no_admission":0,"ignored_account_mismatch":0,"ignored_run_ended":0,"ignored_auth_failed":0},
+            "reports":{"total":0,"served":0,"exhausted":0,"credential_refused":0,"ignored_backoff_unsupported":0,"ignored_no_admission":0,"ignored_account_mismatch":0,"ignored_run_ended":0,"ignored_auth_failed":0},
             "observations":{"total":0,"sent":0,"duplicate":0,"refused":0,"away":0,"parked":0,"repeated":0,"unstored":0,"held":0},
         })
     );
@@ -1208,7 +1208,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     assert_eq!(
         relay.snapshot()["reports"],
         json!({
-            "total":10,"served":2,"exhausted":2,"credential_refused":0,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1,
+            "total":10,"served":2,"exhausted":2,"credential_refused":0,"ignored_backoff_unsupported":0,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1,
         })
     );
     assert_eq!(
@@ -1257,7 +1257,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
         relay.snapshot(),
         json!({
             "account_for":{"total":12,"chosen":2,"hold":3,"no_router":3,"refused":1,"unavailable":0,"timeout":1,"malformed":2},
-            "reports":{"total":141,"served":2,"exhausted":133,"credential_refused":0,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
+            "reports":{"total":141,"served":2,"exhausted":133,"credential_refused":0,"ignored_backoff_unsupported":0,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
             "observations":{"total":139,"sent":138,"duplicate":130,"refused":1,"away":1,"parked":0,"repeated":0,"unstored":0,"held":0},
         })
     );
@@ -1530,6 +1530,7 @@ async fn assert_filtered_route_fact(sample: &str, headers: Value, expected_heade
                 params: params.clone(),
             },
             100,
+            false,
             false,
         )
         .unwrap();
@@ -2862,7 +2863,7 @@ fn outbox_write_cost_per_observation() {
         .map(|observation| {
             let started = std::time::Instant::now();
             assert_eq!(
-                outbox.push(observation, 0, false).unwrap(),
+                outbox.push(observation, 0, false, false).unwrap(),
                 outbox::Pushed::Stored
             );
             started.elapsed()
@@ -3228,6 +3229,7 @@ async fn head_turn_account_params_are_recorded_from_the_real_serializer() {
                 "synthetic-run",
                 "anthropic",
                 "synthetic-model",
+                None,
                 None,
                 None,
                 None,

@@ -1,0 +1,101 @@
+[
+  [
+    {
+      "name": "01-first-placement",
+      "kind": "primary",
+      "calls": [
+        {"method":"accountFor","sessionId":"01-first-placement","args":[{"provider":"antigravity","modelId":"gemini-3-flash","refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"account_id":"identity-1","credential_id":"credential-1"}},
+        {"method":"report","sessionId":"01-first-placement","args":[{"kind":"billing","attempt_id":"331a1d71-e6f7-4792-b414-14a1883cc346","request_kind":"primary","credential_id":"credential-1","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"completed","account_id":"identity-1","status":200,"attempt":1,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"report","sessionId":"01-first-placement","args":[{"account_id":"identity-1","credential_id":"credential-1","outcome":"served","headers":{}}]}
+      ]
+    }
+  ],
+  [
+    {
+      "name": "02-generate-first-placement",
+      "kind": "generate",
+      "calls": [
+        {"method":"accountFor","sessionId":"02-generate-first-placement","args":[{"provider":"antigravity","modelId":"gemini-3-flash","refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"account_id":"identity-1","credential_id":"credential-1"}},
+        {"method":"report","sessionId":"02-generate-first-placement","args":[{"kind":"billing","attempt_id":"07cc18e9-cb9c-4670-b016-5102cc30cbf9","request_kind":"generate","credential_id":"credential-1","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"completed","account_id":"identity-1","status":200,"attempt":1,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"report","sessionId":"02-generate-first-placement","args":[{"account_id":"identity-1","credential_id":"credential-1","outcome":"served","headers":{}}]}
+      ]
+    },
+    {
+      "name": "02-compaction-first-placement",
+      "kind": "compaction",
+      "calls": [
+        {"method":"accountFor","sessionId":"02-compaction-first-placement","args":[{"provider":"antigravity","modelId":"gemini-3-flash","refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"account_id":"identity-1","credential_id":"credential-1"}},
+        {"method":"report","sessionId":"02-compaction-first-placement","args":[{"kind":"billing","attempt_id":"ab24a25f-9dcb-483b-9ef5-da2a58d4463b","request_kind":"compaction","credential_id":"credential-1","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"completed","account_id":"identity-1","status":200,"attempt":1,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"report","sessionId":"02-compaction-first-placement","args":[{"account_id":"identity-1","credential_id":"credential-1","outcome":"served","headers":{}}]}
+      ]
+    }
+  ],
+  [
+    {
+      "name": "03-exhausted-continue",
+      "kind": "primary",
+      "calls": [
+        {"method":"accountFor","sessionId":"03-exhausted-continue","args":[{"provider":"antigravity","modelId":"gemini-3-flash","refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"account_id":"identity-0","credential_id":"credential-0"}},
+        {"method":"report","sessionId":"03-exhausted-continue","args":[{"kind":"billing","attempt_id":"55cf9b65-e4cb-4e70-ae9a-07db6bc872bb","request_kind":"primary","credential_id":"credential-0","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"failed","account_id":"identity-0","status":429,"attempt":1,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"report","sessionId":"03-exhausted-continue","args":[{"account_id":"identity-0","credential_id":"credential-0","outcome":"exhausted","window":"5h","pool":"gemini","resets_at":1784725200000}]},
+        {"method":"accountFor","sessionId":"03-exhausted-continue","args":[{"provider":"antigravity","modelId":"gemini-3-flash","mode":"continue","request_id":{},"exhausted":{"account":"identity-0","credential_id":"credential-0","limit_window":"five_hour","observed_at_ms":1784721599000,"pool":"gemini","resets_at_ms":1784725200000},"hold_wait_max_s":300,"refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"account_id":"identity-1","credential_id":"credential-1"}},
+        {"method":"report","sessionId":"03-exhausted-continue","args":[{"kind":"billing","attempt_id":"e42911f2-7788-412a-ba9b-a123dee13878","request_kind":"primary","credential_id":"credential-1","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"completed","account_id":"identity-1","status":200,"attempt":2,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"report","sessionId":"03-exhausted-continue","args":[{"account_id":"identity-1","credential_id":"credential-1","outcome":"served","headers":{}}]}
+      ]
+    }
+  ],
+  [
+    {
+      "name": "04-signed-out-continue",
+      "kind": "primary",
+      "calls": [
+        {"method":"accountFor","sessionId":"04-signed-out-continue","args":[{"provider":"antigravity","modelId":"gemini-3-flash","refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"account_id":"identity-0","credential_id":"credential-0"}},
+        {"method":"report","sessionId":"04-signed-out-continue","args":[{"kind":"billing","attempt_id":"2137107d-f874-4263-93e2-549f0729a962","request_kind":"primary","credential_id":"credential-0","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"failed","account_id":"identity-0","status":403,"attempt":1,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"accountFor","sessionId":"04-signed-out-continue","args":[{"provider":"antigravity","modelId":"gemini-3-flash","mode":"continue","request_id":"1f7e471d-2e14-4c20-a00b-f5e2f9b9722f","exhausted":{"account":"identity-0","credential_id":"credential-0","limit_window":"signed_out","observed_at_ms":1784721600000},"hold_wait_max_s":0,"refusals":true,"candidates":{"view_digest":"c81035afdce1d0e75ee716a809d6383dd4edbbac7fa9ebe7dd295b861cf1ca28","accounts":[{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"account_id":"identity-1","credential_id":"credential-1"}},
+        {"method":"report","sessionId":"04-signed-out-continue","args":[{"kind":"billing","attempt_id":"4073fe3a-37c7-4bb2-9395-c7e0d4396d62","request_kind":"primary","credential_id":"credential-1","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"completed","account_id":"identity-1","status":200,"attempt":2,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"report","sessionId":"04-signed-out-continue","args":[{"account_id":"identity-1","credential_id":"credential-1","outcome":"served","headers":{}}]}
+      ]
+    }
+  ],
+  [
+    {
+      "name": "05-transient-backoff",
+      "kind": "primary",
+      "calls": [
+        {"method":"accountFor","sessionId":"05-transient-backoff","args":[{"provider":"antigravity","modelId":"gemini-3-flash","refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"account_id":"identity-0","credential_id":"credential-0"}},
+        {"method":"report","sessionId":"05-transient-backoff","args":[{"kind":"billing","attempt_id":"5e960523-a52f-4b07-922c-e3163e6944f2","request_kind":"primary","credential_id":"credential-0","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"failed","account_id":"identity-0","status":429,"attempt":1,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"report","sessionId":"05-transient-backoff","args":[{"kind":"transient_backoff","account_id":"identity-0","credential_id":"credential-0","retry_at_ms":1784721608000}]},
+        {"method":"report","sessionId":"05-transient-backoff","args":[{"kind":"wait","phase":"start","wait_id":"a25ebc77-b8bd-4bb8-b860-0cb14afcf62f","reason":"rate_limited","next_ms":1784721608000,"attempt":1,"message":"Rate limited. Retrying..."}]},
+        {"method":"report","sessionId":"05-transient-backoff","args":[{"kind":"wait","phase":"end","wait_id":"a25ebc77-b8bd-4bb8-b860-0cb14afcf62f","reason":"rate_limited","next_ms":1784721608000,"attempt":1,"message":"Rate limited. Retrying...","outcome":"resumed"}]},
+        {"method":"report","sessionId":"05-transient-backoff","args":[{"kind":"billing","attempt_id":"d9fb1e3d-e8f1-4969-ba53-04156e4a36c5","request_kind":"primary","credential_id":"credential-0","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"completed","account_id":"identity-0","status":200,"attempt":2,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"report","sessionId":"05-transient-backoff","args":[{"account_id":"identity-0","credential_id":"credential-0","outcome":"served","headers":{}}]}
+      ]
+    }
+  ],
+  [
+    {
+      "name": "06-first-refusal-with-retry",
+      "kind": "primary",
+      "calls": [
+        {"method":"accountFor","sessionId":"06-first-refusal-with-retry","args":[{"provider":"antigravity","modelId":"gemini-3-flash","refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"refused":{"code":"account_selection_refused","retry_after_secs":30,"reason":"vault.empty"}}}
+      ]
+    },
+    {
+      "name": "06-first-refusal-without-retry",
+      "kind": "primary",
+      "calls": [
+        {"method":"accountFor","sessionId":"06-first-refusal-without-retry","args":[{"provider":"antigravity","modelId":"gemini-3-flash","refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"refused":{"code":"account_selection_final"}}}
+      ]
+    },
+    {
+      "name": "06-continue-refusal",
+      "kind": "primary",
+      "calls": [
+        {"method":"accountFor","sessionId":"06-continue-refusal","args":[{"provider":"antigravity","modelId":"gemini-3-flash","refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"account_id":"identity-0","credential_id":"credential-0"}},
+        {"method":"report","sessionId":"06-continue-refusal","args":[{"kind":"billing","attempt_id":"8b4a6636-6e16-4d35-afb2-d149f87d975f","request_kind":"primary","credential_id":"credential-0","provider":"antigravity","model":"gemini-3-flash-medium","outcome":"failed","account_id":"identity-0","status":429,"attempt":1,"charge_basis":"subscription_included","cache":{"implicit":true}}]},
+        {"method":"report","sessionId":"06-continue-refusal","args":[{"account_id":"identity-0","credential_id":"credential-0","outcome":"exhausted","window":"5h","pool":"gemini","resets_at":1784725200000}]},
+        {"method":"accountFor","sessionId":"06-continue-refusal","args":[{"provider":"antigravity","modelId":"gemini-3-flash","mode":"continue","request_id":"80bb7fbb-d5b7-4435-a276-6bd2b88bed68","exhausted":{"account":"identity-0","credential_id":"credential-0","limit_window":"five_hour","observed_at_ms":1784721599000,"pool":"gemini","resets_at_ms":1784725200000},"hold_wait_max_s":300,"refusals":true,"candidates":{"view_digest":"004ad59d3b2d30838d2cb13326e7bfdf8617f84b9f831ae15eefe4c3b9bcc61b","accounts":[{"account_id":"identity-0","credential_id":"credential-0"},{"account_id":"identity-1","credential_id":"credential-1"}]}},{"deadlineMs":2000}],"answer":{"refused":{"code":"account_limit_exhausted","resets_at_ms":1784721690000,"reason":"pool.empty"}}}
+      ]
+    }
+  ]
+]

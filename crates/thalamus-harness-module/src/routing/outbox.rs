@@ -123,6 +123,8 @@ pub(super) struct Outbox {
     parked: AtomicU64,
     /// Wakes the sending task when a row is stored or the outbox is closed.
     stored: tokio::sync::Notify,
+    /// Wakes account questions waiting for rows from their own run to be answered.
+    removed: tokio::sync::Notify,
     parked_sink: Option<ParkedSink>,
     events: RwLock<Weak<crate::fact_events::Publisher>>,
     clock: (u64, tokio::time::Instant),
@@ -168,6 +170,7 @@ impl Outbox {
             held: AtomicU64::new(held),
             parked: AtomicU64::new(parked as u64),
             stored: tokio::sync::Notify::new(),
+            removed: tokio::sync::Notify::new(),
             parked_sink,
             events: RwLock::new(Weak::new()),
             clock: (crate::now().0, tokio::time::Instant::now()),
@@ -192,6 +195,7 @@ impl Outbox {
         observation: &Queued,
         now_ms: u64,
         advertised: bool,
+        require_router_reply: bool,
     ) -> Result<Pushed, Error> {
         let mut pending = self.lock();
         let events = self
@@ -237,7 +241,11 @@ impl Outbox {
         let Some(seq) = seq else {
             return Ok(Pushed::Repeat);
         };
-        if advertised {
+        // A fact publisher's acknowledgement does not tell us routing has applied
+        // a plugin's limit. Keep the stream copy, but wait for the direct reply.
+        if require_router_reply {
+            pending.stream_range_open = false;
+        } else if advertised {
             // Ignored duplicate inserts can consume sequence numbers. Only a mode
             // change closes a range; gaps with no stored row do not need metadata.
             let extend = pending.stream_range_open;
@@ -347,6 +355,7 @@ impl Outbox {
             if parked {
                 self.parked.fetch_sub(1, Ordering::Relaxed);
             }
+            self.removed.notify_waiters();
         }
         if row.parked.is_some() || matches!(deleted, Ok(Some(true))) {
             self.report_parked();
@@ -404,6 +413,42 @@ impl Outbox {
     /// last waited here.
     pub(super) async fn stored(&self) {
         self.stored.notified().await;
+    }
+
+    /// Wait on the durable rows, including a send in flight or rows spilled from
+    /// memory. The admission prefix is part of every observation's event id.
+    pub(super) async fn wait_for_admissions(
+        self: &Arc<Self>,
+        ids: Vec<String>,
+    ) -> Result<(), Error> {
+        let ranges: Arc<[_]> = ids
+            .into_iter()
+            .map(|id| (format!("{id}:"), format!("{id};")))
+            .collect();
+        loop {
+            let removed = self.removed.notified();
+            let outbox = self.clone();
+            let ranges = ranges.clone();
+            let pending = tokio::task::spawn_blocking(move || {
+                outbox.store.with_read(|connection| {
+                    let mut query = connection.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM harness_runner_routing_outbox \
+                         WHERE event_id >= ?1 AND event_id < ?2)",
+                    )?;
+                    for (start, end) in ranges.iter() {
+                        if query.query_row(params![start, end], |row| row.get::<_, bool>(0))? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+            })
+            .await??;
+            if !pending {
+                return Ok(());
+            }
+            removed.await;
+        }
     }
 
     /// How many rows the store holds, parked ones included.
@@ -521,12 +566,12 @@ mod tests {
         };
         let now = outbox.now_ms();
         assert_eq!(
-            outbox.push(&observation, now, true).unwrap(),
+            outbox.push(&observation, now, true, false).unwrap(),
             Pushed::Stored
         );
         for _ in 0..1025 {
             assert_eq!(
-                outbox.push(&observation, now, true).unwrap(),
+                outbox.push(&observation, now, true, false).unwrap(),
                 Pushed::Repeat
             );
         }
@@ -535,7 +580,10 @@ mod tests {
                 event_id: id.into(),
                 ..observation.clone()
             };
-            assert_eq!(outbox.push(&next, now, advertised).unwrap(), Pushed::Stored);
+            assert_eq!(
+                outbox.push(&next, now, advertised, false).unwrap(),
+                Pushed::Stored
+            );
         }
         assert_eq!(outbox.lock().stream_ranges.len(), 2);
         for eligible in [true, true, false, true] {
@@ -562,6 +610,7 @@ mod tests {
                         params: serde_json::json!({"event_id":id,"kind":"attempt"}),
                     },
                     100,
+                    false,
                     false,
                 )
                 .unwrap()
@@ -606,11 +655,11 @@ mod tests {
             params: serde_json::json!({"event_id":"admission:1:attempt","kind":"attempt","admission_id":"admission"}),
         };
         assert_eq!(
-            outbox.push(&observation, 100, false).unwrap(),
+            outbox.push(&observation, 100, false, false).unwrap(),
             Pushed::Stored
         );
         assert_eq!(
-            outbox.push(&observation, 101, false).unwrap(),
+            outbox.push(&observation, 101, false, false).unwrap(),
             Pushed::Repeat
         );
         let body: String = store
@@ -629,13 +678,16 @@ mod tests {
             event_id: "reject".into(),
             ..observation.clone()
         };
-        assert!(outbox.push(&rejected, 102, false).is_err());
+        assert!(outbox.push(&rejected, 102, false, false).is_err());
         let counts: (u64,u64) = store.with_read(|conn| conn.query_row("SELECT (SELECT count(*) FROM harness_runner_routing_outbox),(SELECT count(*) FROM harness_fact_outbox)", [], |r| Ok((r.get(0)?,r.get(1)?)))).unwrap();
         assert_eq!(counts, (1, 1));
         let mut large = observation.clone();
         large.event_id = "large".into();
         large.params["run_id"] = serde_json::json!("x".repeat(4096));
-        assert_eq!(outbox.push(&large, 103, false).unwrap(), Pushed::Stored);
+        assert_eq!(
+            outbox.push(&large, 103, false, false).unwrap(),
+            Pushed::Stored
+        );
         assert_eq!(outbox.held(), 2);
         assert_eq!(
             store
@@ -669,6 +721,7 @@ mod tests {
                         params: serde_json::json!({}),
                     },
                     100,
+                    false,
                     false,
                 )
                 .unwrap();

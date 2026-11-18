@@ -9,6 +9,9 @@ use crate::routing::Relay;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+#[path = "tests_routing_relay.rs"]
+mod relay_055;
+
 /// The runner's clock when the host's final attempt fails, in Unix milliseconds.
 const FAILED_AT: u64 = 1_767_225_600_000;
 

@@ -24,6 +24,7 @@ use outbox::{Next, Pushed};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
+const PRIOR_OBSERVATION_WAIT: Duration = Duration::from_millis(200);
 
 /// How many of the outbox's oldest observations the relay holds in memory
 /// ([`outbox::Outbox`]). The outbox itself has no bound: while routing is away it keeps
@@ -451,6 +452,7 @@ struct ReportCounters {
     served: AtomicU64,
     exhausted: AtomicU64,
     credential_refused: AtomicU64,
+    ignored_backoff_unsupported: AtomicU64,
     ignored_no_admission: AtomicU64,
     ignored_account_mismatch: AtomicU64,
     ignored_run_ended: AtomicU64,
@@ -499,6 +501,7 @@ enum AccountForError {
 pub(crate) struct Selection {
     pub admission: Admission,
     pub refused: Option<String>,
+    refusal_reason: Option<String>,
     /// Routing answered with an admission it had committed under this admission id
     /// earlier, which expired before it started ([`admission_id`]).
     pub expired: bool,
@@ -564,6 +567,7 @@ impl Selection {
         Self {
             admission,
             refused: None,
+            refusal_reason: None,
             retry_after_secs: None,
             resets_at_ms: None,
             unknown_provider: false,
@@ -573,7 +577,7 @@ impl Selection {
 
     /// Routing's refusal of the request, for an auth plugin that asked to be told of one
     /// (the shared `askRouting` helper's `refusals: true`): `{code, routing_code,
-    /// retry_after_secs?, resets_at_ms?}`. `code` is one of the runner contract's three
+    /// reason?, retry_after_secs?, resets_at_ms?}`. `code` is one of the runner contract's three
     /// account codes ([`run_error_code`]), `routing_code` is routing's own code verbatim,
     /// and the times are the ones the run's error would carry.
     ///
@@ -599,6 +603,9 @@ impl Selection {
             _ => return None,
         }
         let mut refused = json!({"code": run_error_code(code), "routing_code": code});
+        if let Some(reason) = &self.refusal_reason {
+            refused["reason"] = json!(reason);
+        }
         if let Some(secs) = self.retry_after_secs {
             refused["retry_after_secs"] = json!(secs);
         }
@@ -889,6 +896,7 @@ impl Relay {
                 "served": r.served.load(Ordering::Relaxed),
                 "exhausted": r.exhausted.load(Ordering::Relaxed),
                 "credential_refused": r.credential_refused.load(Ordering::Relaxed),
+                "ignored_backoff_unsupported": r.ignored_backoff_unsupported.load(Ordering::Relaxed),
                 "ignored_no_admission": r.ignored_no_admission.load(Ordering::Relaxed),
                 "ignored_account_mismatch": r.ignored_account_mismatch.load(Ordering::Relaxed),
                 "ignored_run_ended": r.ignored_run_ended.load(Ordering::Relaxed),
@@ -1126,6 +1134,7 @@ impl Relay {
             model,
             hold_wait_max_s,
             warm_credential,
+            None,
             decision_id,
             admission_id,
             false,
@@ -1146,6 +1155,7 @@ impl Relay {
         model: &str,
         hold_wait_max_s: Option<u64>,
         warm_credential: Option<&str>,
+        candidates: Option<&Value>,
         decision_id: Option<&str>,
         admission_id: Option<String>,
         head_scope: bool,
@@ -1164,6 +1174,8 @@ impl Relay {
             _ => None,
         };
         let id = admission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        self.wait_for_prior_observations(session, run, deadline)
+            .await;
         let result = tokio::time::timeout_at(deadline, async {
             let (module, mut capabilities) =
                 self.provider.target().await.map_err(|why| match why {
@@ -1199,6 +1211,9 @@ impl Relay {
             if let Some(credential) = warm_credential {
                 params["warm_credential"] = json!(credential);
             }
+            if let Some(candidates) = candidates {
+                params["candidates"] = candidates.clone();
+            }
             if let Some(decision) = decision_id {
                 params["decision_id"] = json!(decision);
             }
@@ -1213,6 +1228,13 @@ impl Relay {
         .await;
         let refused = match &result {
             Ok(Err(AccountForError::Refused(error))) => error["code"].as_str().map(str::to_owned),
+            _ => None,
+        };
+        let refusal_reason = match &result {
+            Ok(Err(AccountForError::Refused(error))) => error["detail"]["reason"]
+                .as_str()
+                .filter(|reason| usable_provider_code(reason))
+                .map(str::to_owned),
             _ => None,
         };
         // Routing's answer for a provider id it doesn't know. Logged as a warning each
@@ -1321,7 +1343,21 @@ impl Relay {
                     // that has ended, or for another provider or model, is never offered.
                     Some(until) => Admission::Hold {
                         retry_after_ms: until.saturating_sub(now()),
-                        account: self.run_choice(session, run, provider, model),
+                        account: self
+                            .run_choice(session, run, provider, model)
+                            .filter(|choice| {
+                                candidates
+                                    .filter(|view| !view.is_null())
+                                    .is_none_or(|view| {
+                                        view["accounts"].as_array().is_some_and(|accounts| {
+                                            accounts.iter().any(|account| {
+                                                account["account_id"] == choice.account_id
+                                                    && account["credential_id"]
+                                                        == choice.credential_id
+                                            })
+                                        })
+                                    })
+                            }),
                     },
                     // A hold that doesn't say until when can't be waited out.
                     None => Admission::Unavailable("malformed"),
@@ -1409,10 +1445,42 @@ impl Relay {
         Selection {
             admission,
             refused,
+            refusal_reason,
             retry_after_secs,
             resets_at_ms,
             unknown_provider,
             expired,
+        }
+    }
+
+    async fn wait_for_prior_observations(
+        &self,
+        session: &str,
+        run: &str,
+        deadline: tokio::time::Instant,
+    ) {
+        let ids: Vec<_> = self
+            .admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))
+            .into_iter()
+            .flatten()
+            .map(|a| a.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let bound = deadline.min(tokio::time::Instant::now() + PRIOR_OBSERVATION_WAIT);
+        let wait = tokio::time::timeout_at(bound, self.outbox.wait_for_admissions(ids)).await;
+        match wait {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "routing", session_ref = session, run_id = run, %error,
+                "account_for could not check the run's pending observations; asking anyway")
+            }
+            Err(_) => tracing::debug!(target: "routing", session_ref = session, run_id = run,
+                "account_for stopped waiting for the run's pending observations; asking anyway"),
         }
     }
 
@@ -1439,7 +1507,18 @@ impl Relay {
     }
 
     /// Stores one observation with `order` held by the caller.
-    fn observe(&self, admission: &Admitted, sequence: &str, kind: &str, mut fields: Value) {
+    fn observe(&self, admission: &Admitted, sequence: &str, kind: &str, fields: Value) {
+        self.store_observation(admission, sequence, kind, fields, false);
+    }
+
+    fn store_observation(
+        &self,
+        admission: &Admitted,
+        sequence: &str,
+        kind: &str,
+        mut fields: Value,
+        require_router_reply: bool,
+    ) {
         let counters = &self.counters.observations;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let event_id = format!("{}:{sequence}:{kind}", admission.id);
@@ -1459,7 +1538,9 @@ impl Relay {
             .is_some_and(|names| {
                 names.contains(cortexkit_role_routing::capabilities::ROUTE_FACT_STREAM)
             });
-        let stored = self.outbox.push(&observation, now_ms, advertised);
+        let stored = self
+            .outbox
+            .push(&observation, now_ms, advertised, require_router_reply);
         if matches!(stored, Ok(Pushed::Repeat)) {
             counters.repeated.fetch_add(1, Ordering::Relaxed);
         }
@@ -1527,7 +1608,12 @@ impl Relay {
         // what the plugin said about it and what became of that. A served report that is
         // passed on is the ordinary case and is only counted. The credential ids name
         // vault records; they are not credentials.
-        let outcome = report["outcome"].as_str().unwrap_or("unknown");
+        let backoff = report["kind"] == "transient_backoff";
+        let outcome = if backoff {
+            "transient_backoff"
+        } else {
+            report["outcome"].as_str().unwrap_or("unknown")
+        };
         let unheard = |why: &str, admitted: Option<&Admitted>| {
             tracing::info!(target: "routing", session_ref = session, outcome, why,
                 reported_credential = report["credential_id"].as_str(),
@@ -1543,7 +1629,7 @@ impl Relay {
         // send on an account of its own after routing gave it none, and its report then
         // matches no admission. Either way the session's runs went on after anything the
         // relay learned of their accounts before.
-        if report["outcome"] == "served" {
+        if outcome == "served" {
             self.account_events
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1599,11 +1685,11 @@ impl Relay {
         }
         drop(admissions);
         let seq = sequence.to_string();
-        match report["outcome"].as_str() {
+        match outcome {
             // The reply finished: routing hears which account served it, as an attempt
             // under the admission. (That the admission started it heard already, when
             // the account was handed on.)
-            Some("served") if another_account => {
+            "served" if another_account => {
                 // The plugin sent on an account of its own choosing, though routing had
                 // admitted another. Routing is told which, so it stops choosing an
                 // account the plugin has left; the response's headers are left out,
@@ -1624,7 +1710,7 @@ impl Relay {
                 self.store_starts();
                 self.observe(&admission, &seq, "attempt", attempt);
             }
-            Some("served") => {
+            "served" => {
                 counters.served.fetch_add(1, Ordering::Relaxed);
                 let mut attempt = json!({"run_id": admission.run,
                     "served_account_id": admission.account.account_id,
@@ -1679,7 +1765,7 @@ impl Relay {
                 self.store_starts();
                 self.observe(&admission, &seq, "attempt", attempt);
             }
-            Some("exhausted") => {
+            "exhausted" => {
                 counters.exhausted.fetch_add(1, Ordering::Relaxed);
                 // `window` is the limit's span; `pool` names the part of the account it
                 // covers, in routing's own pool names, and no pool means the whole
@@ -1734,13 +1820,13 @@ impl Relay {
                     has_reset = report["resets_at"].as_u64().is_some(),
                     "an auth plugin's limit report is passed to routing");
                 self.store_starts();
-                self.observe(&admission, &seq, "account_limit_exhausted", fields);
+                self.store_observation(&admission, &seq, "account_limit_exhausted", fields, true);
             }
             // The provider refused the key itself for a reason that outlasts the request,
             // such as a prepaid balance that is spent. That is a fact about the
             // credential, not a usage window, so routing hears `credential_refused` with
             // the provider's own code and parks the key for every runner.
-            Some("credential_refused") => {
+            "credential_refused" => {
                 // Only an API key is condemned this way. A subscription sign-in that is
                 // refused needs signing in again, and blocking it would take a working
                 // account from every runner.
@@ -1774,6 +1860,44 @@ impl Relay {
                     "credential_refused",
                     json!({"provider_code": code}),
                 );
+            }
+            "transient_backoff" if backoff => {
+                if !self
+                    .provider
+                    .capabilities(&admission.module)
+                    .is_some_and(|names| {
+                        names.contains(cortexkit_role_routing::capabilities::OBSERVE_BACKOFF)
+                    })
+                {
+                    counters
+                        .ignored_backoff_unsupported
+                        .fetch_add(1, Ordering::Relaxed);
+                    unheard("routing does not declare observe_backoff", Some(&admission));
+                    return;
+                }
+                let Some(retry_at_ms) = report["retry_at_ms"].as_u64() else {
+                    unheard("it names no usable retry time", Some(&admission));
+                    return;
+                };
+                let mut fields = json!({"run_id": admission.run,
+                    "served_account_id": admission.account.account_id, "retry_at_ms": retry_at_ms});
+                if let Some(credential) = report["credential_id"].as_str() {
+                    fields["credential_id"] = json!(credential);
+                }
+                match report.get("provider_code") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(code))
+                        if !code.is_empty() && code.chars().count() <= 128 =>
+                    {
+                        fields["provider_code"] = json!(code);
+                    }
+                    Some(_) => {
+                        unheard("it names no usable provider code", Some(&admission));
+                        return;
+                    }
+                }
+                self.store_starts();
+                self.store_observation(&admission, &seq, "transient_backoff", fields, true);
             }
             _ => {}
         }

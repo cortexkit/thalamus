@@ -36,6 +36,31 @@ test("a malformed answer or a failed call leaves the plugin's own choice", async
   assert.equal(accessor()(""), null);
 });
 
+test("a continuation carries the candidate view through a plain account question", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => {
+    bodies.push(body);
+    return { choice: null, refused: { code: "account_selection_final", routing_code: "account_unservable", reason: "candidates_disjoint" } };
+  }));
+  const candidates = { view_digest: "digest", accounts: [{ account_id: "a", credential_id: "c" }] };
+  const followUp = { mode: "continue", request_id: "selection", exhausted: { limit_window: "signed_out" } };
+  assert.deepEqual(await handleFor("ses_a").accountFor({ ...followUp, provider: "anthropic", modelId: "m", candidates, refusals: true }), {
+    refused: { code: "account_selection_final", routing_code: "account_unservable", reason: "candidates_disjoint" },
+  });
+  assert.deepEqual(bodies, [{ session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", candidates, refusals: true }]);
+});
+
+test("a transient backoff report is passed through verbatim", () => {
+  const calls: Recorded[] = [];
+  installRouting(fake<ModuleCall>(async (path: string, body: Record<string, unknown>) => {
+    calls.push({ path, body });
+    return {};
+  }));
+  const report = { kind: "transient_backoff", account_id: "a", credential_id: "c", retry_at_ms: 1_900_000_000_000, provider_code: "TryAgain" };
+  handleFor("ses_a").report(report);
+  assert.deepEqual(calls, [{ path: "/oc2/routing", body: { session_id: "ses_a", op: "report", sequence: 1, report } }]);
+});
+
 test("only a nonempty warm credential hint is forwarded without changing the account question", async () => {
   const bodies: Record<string, unknown>[] = [];
   installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => {

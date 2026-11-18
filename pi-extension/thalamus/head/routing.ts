@@ -28,7 +28,7 @@ export const MAX_DEADLINE_MS = 2000;
 // What an auth plugin passes when it asks for an account: the provider and model the
 // request goes to.
 // The warm credential avoids an account switch that would rewrite the conversation's prompt cache.
-export type AccountRequest = { provider?: string; modelId?: string; warmCredentialId?: string; refusals?: boolean };
+export type AccountRequest = { provider?: string; modelId?: string; warmCredentialId?: string; candidates?: unknown; refusals?: boolean };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -54,9 +54,9 @@ function valid(choice: RoutingChoice | null | undefined): choice is RoutingChoic
 
 // Routing's refusal of an account request, for a plugin that asked with `refusals: true`.
 // `code` is one of the runner contract's three account codes; `routing_code` is routing's
-// own code; the times say when to ask again and when the account's limit resets.
+// own code and reason; the times say when to ask again and when the account's limit resets.
 export type RoutingRefusal = {
-  refused: { code: string; routing_code?: string; retry_after_secs?: number; resets_at_ms?: number };
+  refused: { code: string; routing_code?: string; reason?: string; retry_after_secs?: number; resets_at_ms?: number };
 };
 const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "account_selection_final"];
 
@@ -64,10 +64,11 @@ const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "
 // checked, and nothing at all unless it names one of the three codes.
 function refusal(refused: unknown): RoutingRefusal | null {
   if (typeof refused !== "object" || refused === null) return null;
-  const { code, routing_code, retry_after_secs, resets_at_ms } = refused as Record<string, unknown>;
+  const { code, routing_code, reason, retry_after_secs, resets_at_ms } = refused as Record<string, unknown>;
   if (typeof code !== "string" || !REFUSAL_CODES.includes(code)) return null;
   const told: RoutingRefusal["refused"] = { code };
   if (typeof routing_code === "string") told.routing_code = routing_code;
+  if (typeof reason === "string" && /^[a-z0-9._-]{1,64}$/.test(reason)) told.reason = reason;
   if (typeof retry_after_secs === "number" && Number.isFinite(retry_after_secs) && retry_after_secs >= 0) {
     told.retry_after_secs = retry_after_secs;
   }
@@ -146,6 +147,7 @@ export function installRouting({ session, turnNotes = () => [], cache = () => un
           const reply = await connection.routing(
             { op: "account_for", provider: request?.provider, model: request?.modelId, ...(asks ? { refusals: true as const } : {}),
               ...(typeof request?.warmCredentialId === "string" && request.warmCredentialId ? { warm_credential: request.warmCredentialId } : {}),
+              ...(request?.candidates === undefined ? {} : { candidates: request.candidates }),
               ...named },
             wait,
           );

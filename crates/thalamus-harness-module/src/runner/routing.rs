@@ -83,6 +83,7 @@ impl Runner {
                         value["model"].as_str().unwrap_or(""),
                         hold_wait_max_s,
                         value.get("warm_credential"),
+                        value.get("candidates"),
                         super::answers::request_id(value),
                         |selection| refusals && selection.refusal().is_some(),
                     )
@@ -173,6 +174,7 @@ impl Runner {
             model,
             hold_wait_max_s,
             None,
+            None,
             request_id,
             |_| withholds,
         )
@@ -191,6 +193,7 @@ impl Runner {
         model: &str,
         hold_wait_max_s: Option<u64>,
         warm_credential: Option<&Value>,
+        candidates: Option<&Value>,
         request_id: Option<&str>,
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
     ) -> crate::routing::Selection {
@@ -240,13 +243,14 @@ impl Runner {
         };
         let warm_credential = warm_credential
             .filter(|_| run.model.as_ref().is_some_and(|route| route.model == model));
-        // A run started under the caller's routing decision checked it with routing at
-        // its start: its later requests for that same provider and model reuse that
-        // answer, and any request it still makes carries the decision.
-        let reused = run
-            .route_decision_id
-            .as_ref()
-            .and_then(|_| relay.run_choice(session, &run.run_id, provider, model));
+        // A run with a routing decision can reuse its earlier answer, unless the
+        // plugin names the credentials it can use now. Only routing can weigh that
+        // new constraint, and the question still carries the original decision.
+        let reused = if candidates.is_none() && run.route_decision_id.is_some() {
+            relay.run_choice(session, &run.run_id, provider, model)
+        } else {
+            None
+        };
         let selection = match (reused, request_id) {
             (Some(choice), _) => Selection::of(Admission::Chosen(choice)),
             (None, Some(request_id)) if crate::routing::DERIVED_ADMISSION_IDS => {
@@ -258,6 +262,7 @@ impl Runner {
                     model,
                     hold_wait_max_s,
                     warm_credential,
+                    candidates,
                     request_id,
                     head_scope,
                     deadline,
@@ -279,6 +284,7 @@ impl Runner {
                         model,
                         hold_wait_max_s,
                         hint.as_deref(),
+                        candidates,
                         run.route_decision_id.as_deref(),
                         None,
                         head_scope,
@@ -324,6 +330,7 @@ impl Runner {
         model: &str,
         hold_wait_max_s: Option<u64>,
         warm_credential: Option<&Value>,
+        candidates: Option<&Value>,
         request_id: &str,
         head_scope: bool,
         deadline: tokio::time::Instant,
@@ -388,6 +395,7 @@ impl Runner {
                     model,
                     hold_wait_max_s,
                     hint.as_deref(),
+                    candidates,
                     run.route_decision_id.as_deref(),
                     Some(crate::routing::admission_id(session, request_id, attempt)),
                     head_scope,

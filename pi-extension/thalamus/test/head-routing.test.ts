@@ -55,6 +55,22 @@ test("only_a_nonempty_warm_credential_hint_is_forwarded_without_changing_the_acc
   }
 });
 
+test("a_continuation_relays_candidates_as_a_plain_account_question", async () => {
+  const refused = { code: "account_selection_final", routing_code: "account_unservable", reason: "candidates_disjoint" };
+  const r = rig(() => ({ choice: null, refused }));
+  const candidates = { view_digest: "digest", accounts: [{ account_id: "a", credential_id: "c" }] };
+  const followUp = { mode: "continue", request_id: "selection", exhausted: { limit_window: "signed_out" } };
+  assert.deepEqual(await routing("attached")!.accountFor({ ...followUp, provider: "anthropic", modelId: "m", candidates, refusals: true }), { refused });
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", candidates, refusals: true });
+});
+
+test("an_attached_head_relays_a_backoff_report_verbatim", () => {
+  const r = rig(() => ({}));
+  const report = { kind: "transient_backoff", account_id: "a", credential_id: "c", retry_at_ms: 1_900_000_000_000, provider_code: "TryAgain" };
+  routing("attached")!.report(report);
+  assert.deepEqual(r.requests[0].payload, { op: "report", sequence: 1, report });
+});
+
 test("a_plugin_that_asks_for_refusals_is_told_of_one_and_no_other_plugin_is", async () => {
   let answer: unknown = { choice: null, refused: { code: "account_selection_refused", routing_code: "account_selection_unavailable", retry_after_secs: 30, extra: "dropped" } };
   const r = rig(() => answer);
