@@ -1,6 +1,6 @@
 # Claude Code gateway upstreams
 
-Claude Code still sends every model request to Agent Runner's loopback gateway. The
+Claude Code still sends every model request to Thalamus's loopback gateway. The
 gateway authenticates the launch key, renders the plan and compaction view, then chooses
 the upstream for the credential routing selected. It never launches Claude Code directly
 against a company endpoint.

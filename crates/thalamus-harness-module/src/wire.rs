@@ -113,7 +113,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
 }
 
 /// The module's name as people see it in the CortexKit apps.
-pub(crate) const DISPLAY_NAME: &str = "Agent Runner";
+pub(crate) const DISPLAY_NAME: &str = "Thalamus";
 
 /// The `(wire_api, auth_method)` pairs the shared OpenCode 2 server can drive: one per
 /// auth plugin it loads that signs in there. anthropic-auth drives Anthropic's Messages

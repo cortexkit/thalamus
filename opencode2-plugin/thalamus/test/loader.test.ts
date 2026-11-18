@@ -76,7 +76,7 @@ test("setup registers every hook, then the first version takes over the folder's
   assert.deepEqual(seen, ["a:instance", "a:hydrate:ses_a"]);
   assert.equal(calls[0]!.body && (calls[0]!.body as { location: string }).location, "/work/folder");
   assert.equal(calls[0]!.headers["x-thalamus-loader"], LOADER_ID);
-  // Agent Runner's module learns the loaded version before setup returns: it hands this
+  // Thalamus's module learns the loaded version before setup returns: it hands this
   // folder no prompt until then, and no hook runs before a prompt.
   assert.equal(calls.length, 2);
   assert.equal(calls[0]!.headers["x-thalamus-plugin"], "none");

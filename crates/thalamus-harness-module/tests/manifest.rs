@@ -32,12 +32,12 @@ fn session_event_manifest_declares_filter_headers() {
 }
 
 /// The CortexKit apps show a module by its manifest's `display_name`, on their
-/// Permissions pages among others. This module is shown as "Agent Runner", and the name
+/// Permissions pages among others. This module is shown as "Thalamus", and the name
 /// is on the manifest's wire form, where the daemon reads it.
 #[test]
-fn manifest_names_the_module_agent_runner() {
+fn manifest_names_the_module_thalamus() {
     let manifest = wire::manifest(None);
-    assert_eq!(manifest.display_name.as_deref(), Some("Agent Runner"));
+    assert_eq!(manifest.display_name.as_deref(), Some("Thalamus"));
     let wire_form = serde_json::to_value(&manifest).unwrap();
-    assert_eq!(wire_form["display_name"], "Agent Runner", "{wire_form}");
+    assert_eq!(wire_form["display_name"], "Thalamus", "{wire_form}");
 }
