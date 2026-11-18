@@ -191,6 +191,8 @@ impl ForkLane {
             }
         };
         run.base(base.request.generation);
+        // One deadline for the whole question: each send gets only what is left of it.
+        let deadline = tokio::time::Instant::now() + ask.limit;
         let mut suffix: Vec<Value> = Vec::new();
         loop {
             let grant = run.step().await?;
@@ -219,6 +221,7 @@ impl ForkLane {
                 }
             };
             ask.account = run.account();
+            ask.limit = deadline.saturating_duration_since(tokio::time::Instant::now());
             let sent = match self.send(base, &ask, body, effort).await {
                 Ok(sent) => sent,
                 Err(why) => {
