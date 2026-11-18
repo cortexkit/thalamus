@@ -143,6 +143,20 @@ async fn deliver(host: &Opencode2Host, client: Arc<Client>) -> Receipt {
 
 #[tokio::test]
 async fn an_answered_prompt_error_with_no_stored_message_is_not_sent_with_proof() {
+    assert_answered_500_is_not_sent(Value::Null).await;
+}
+
+#[tokio::test]
+async fn an_answered_unknown_error_500_is_not_sent_with_proof() {
+    assert_answered_500_is_not_sent(json!({
+        "_tag": "UnknownError",
+        "message": "Server failed to handle the request. Check server logs for details.",
+        "ref": "err_0123abcd",
+    }))
+    .await;
+}
+
+async fn assert_answered_500_is_not_sent(body: Value) {
     for parked in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let host = host(root.path(), false);
@@ -178,7 +192,7 @@ async fn an_answered_prompt_error_with_no_stored_message_is_not_sent_with_proof(
             )
             .unwrap();
         let mut answers = vec![
-            (500, Value::Null),
+            (500, body.clone()),
             (404, Value::Null),
             (
                 200,

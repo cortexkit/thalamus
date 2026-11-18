@@ -30,6 +30,7 @@ pub(super) mod plan_view_record;
 mod plugin_loader;
 mod plugin_loader_versions;
 mod promote;
+mod sealed_launch;
 mod send_answers_early;
 mod steer_before_start;
 mod structured_output;
@@ -271,6 +272,27 @@ impl Rig {
         loader: Option<std::path::PathBuf>,
         version: Option<std::path::PathBuf>,
     ) -> Self {
+        Self::start_configured(
+            label,
+            mc,
+            hosts,
+            claude,
+            vault,
+            (loader, version),
+            |_, _| {},
+        )
+        .await
+    }
+
+    async fn start_configured(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+        hosts: crate::opencode2::Hosts,
+        claude: bool,
+        vault: Option<bool>,
+        (loader, version): (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
+        configure: impl FnOnce(&std::path::Path, &mut Value),
+    ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
@@ -323,6 +345,7 @@ impl Rig {
                 },
             });
         }
+        configure(&root, &mut providers);
         let config = crate::opencode2::Config {
             executable,
             plugin: version.unwrap_or_else(|| repo.join("opencode2-plugin/thalamus")),
@@ -13990,6 +14013,17 @@ impl<'de> serde::Deserialize<'de> for Members {
 /// messages. Answers the fork's messages after the head's and the position of the head
 /// message that lost its breakpoint, or why it isn't one.
 fn appended_to(head: &str, fork: &str) -> Result<(Vec<Value>, Option<usize>), String> {
+    appended_to_field(head, fork, "messages", None)
+}
+
+/// Compare all ordered members, including those after the conversation. The caller may
+/// check a session-specific affinity member separately rather than require equal values.
+fn appended_to_field(
+    head: &str,
+    fork: &str,
+    field: &str,
+    affinity: Option<&str>,
+) -> Result<(Vec<Value>, Option<usize>), String> {
     let head: Members = serde_json::from_str(head).map_err(|e| e.to_string())?;
     let fork: Members = serde_json::from_str(fork).map_err(|e| e.to_string())?;
     let names = |members: &Members| {
@@ -14006,9 +14040,10 @@ fn appended_to(head: &str, fork: &str) -> Result<(Vec<Value>, Option<usize>), St
             names(&fork)
         ));
     }
+    let mut extension = None;
     for ((name, head), (_, fork)) in head.0.iter().zip(&fork.0) {
-        if name != "messages" {
-            if head.get() != fork.get() {
+        if name != field {
+            if affinity != Some(name.as_str()) && head.get() != fork.get() {
                 return Err(format!(
                     "member {name} differs:\n{}\n{}",
                     head.get(),
@@ -14054,9 +14089,9 @@ fn appended_to(head: &str, fork: &str) -> Result<(Vec<Value>, Option<usize>), St
             .iter()
             .map(|raw| serde_json::from_str(raw.get()).unwrap())
             .collect();
-        return Ok((appended, moved.first().copied()));
+        extension = Some((appended, moved.first().copied()));
     }
-    Err("no messages".into())
+    extension.ok_or_else(|| format!("no {field}"))
 }
 
 /// The headers that carry a session's affinity identity on the provider request.
@@ -14847,6 +14882,97 @@ async fn real_opencode2_fork_extends_the_heads_last_request_on_the_openai_route(
     let rig = Rig::start("real-opencode2-fork-openai").await;
     let binding = rig.binding("ses_fork_openai");
     fork_proof(&rig, &binding, model(), "/chat/completions", false).await;
+    rig.running.shutdown().await;
+}
+
+/// On Responses, the plan system text leads the input as a developer message. A fork
+/// must preserve that input prefix and the other request fields byte for byte, except
+/// for the cache key that names its own native session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.3.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_extends_the_heads_last_request_on_the_responses_route() {
+    let rig = sealed_launch::with_responses("real-opencode2-fork-responses").await;
+    let binding = rig.binding("ses_fork_responses");
+    let mut head_plan = plan(&["prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":"First head turn.", "send_id":"head-1",
+                "model":sealed_launch::responses_model(), "plan":head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Second head turn.", "send_id":"head-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let before = raw_requests(&rig);
+    assert_eq!(before.len(), 2);
+    let head = &before[1];
+    assert_eq!(head.path, "/v1/responses");
+    let body: Value = serde_json::from_str(&head.body).unwrap();
+    assert_eq!(body["prompt_cache_key"], native_of(&rig, &binding));
+    assert!(body.get("instructions").is_none(), "{body}");
+    assert_eq!(
+        body["input"][0],
+        json!({"type":"message", "role":"developer",
+        "content":"Frozen OpenCode 2 system"})
+    );
+    assert!(
+        body["input"].to_string().contains("Second head turn."),
+        "{body}"
+    );
+
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reply = fork_ask(
+        &rig,
+        &binding,
+        &fork,
+        "first",
+        "Private Responses fork question.",
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["finish"], "end_turn", "{reply}");
+    assert_eq!(reply["answer"], "PROBE_DONE", "{reply}");
+    let after = raw_requests(&rig);
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[2].path, head.path);
+    let fork_body: Value = serde_json::from_str(&after[2].body).unwrap();
+    let child = rig
+        .runner
+        .store
+        .read(&binding.session_ref().unwrap(), |tx| {
+            tx.fork::<super::fork::ForkRecord>(&fork)
+        })
+        .unwrap()
+        .unwrap()
+        .child;
+    assert_eq!(fork_body["prompt_cache_key"], child);
+    let (appended, changed) = appended_to_field(
+        &head.body,
+        &after[2].body,
+        "input",
+        Some("prompt_cache_key"),
+    )
+    .unwrap();
+    assert_eq!(changed, None, "a head input changed bytes");
+    assert_eq!(
+        appended,
+        [
+            json!({"type":"message", "role":"assistant", "status":"completed",
+            "content":[{"type":"output_text", "text":"PROBE_DONE"}]}),
+            json!({"type":"message", "role":"user",
+            "content":[{"type":"input_text", "text":"Private Responses fork question."}]}),
+        ]
+    );
     rig.running.shutdown().await;
 }
 

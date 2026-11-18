@@ -79,6 +79,25 @@ class Mock(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def openai_responses(self):
+        response_id = "resp_probe"
+        item = {"type": "message", "id": "msg_probe", "role": "assistant", "status": "completed",
+                "content": [{"type": "output_text", "text": "PROBE_DONE", "annotations": []}]}
+        events = [
+            {"type": "response.created", "response": {"id": response_id}},
+            {"type": "response.output_item.added", "output_index": 0, "item": {**item, "content": []}},
+            {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0,
+             "content_index": 0, "delta": "PROBE_DONE"},
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+            {"type": "response.completed", "response": {"id": response_id, "status": "completed",
+             "output": [item], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}},
+        ]
+        payload = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         # Headers too, by lowercase name: a session's prompt-cache identity travels in them.
@@ -102,6 +121,9 @@ class Mock(BaseHTTPRequestHandler):
             return
         if self.path.endswith("/messages"):
             self.anthropic(body)
+            return
+        if self.path.endswith("/responses"):
+            self.openai_responses()
             return
         text = json.dumps(body.get("messages", []))
         messages = body.get("messages", [])

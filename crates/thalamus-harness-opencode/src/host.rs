@@ -958,8 +958,11 @@ fn login(
     // is removed first, since they are created only if absent.
     let _ = fs::remove_file(&login_config);
     let mut file = private_file(&login_config)?;
-    serde_json::to_writer(&mut file, &serde_json::json!({ "plugin": plugins }))
-        .map_err(|e| HostError::Health(e.to_string()))?;
+    serde_json::to_writer(
+        &mut file,
+        &serde_json::json!({"plugin": plugins, "experimental": {"automations": false}}),
+    )
+    .map_err(|e| HostError::Health(e.to_string()))?;
     file.sync_all()?;
     drop(file);
     let output_file = state_dir.join("login-output.txt");
@@ -993,12 +996,13 @@ fn login(
             .env("OPENCODE_CONFIG", &login_config)
             .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
             .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+            .env("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "1")
             .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true")
             .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
-            .envs(&config.env)
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output);
+        plugin_environment(&mut command, config);
         let mut child = command.spawn()?;
         let started = std::time::Instant::now();
         let status = loop {
@@ -1168,8 +1172,11 @@ fn file_uri(path: &Path) -> Result<String, HostError> {
 /// `provider`, `model`, `enabled_providers`), which OpenCode 2 migrates, and `compaction`
 /// and `plugins`, its switches for host compaction and built-ins.
 fn launch_settings(bridge: Option<&BridgeLaunch>) -> Result<serde_json::Value, HostError> {
-    let mut settings =
-        serde_json::json!({"$schema":"https://opencode.ai/config.json","enabled_providers":[]});
+    let mut settings = serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "enabled_providers": [],
+        "experimental": {"automations": false},
+    });
     let Some(launch) = bridge else {
         return Ok(settings);
     };
@@ -1361,10 +1368,11 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
     // outside git, which reaches the operator's own `~/.opencode`) with its config,
     // plugin code, agents and commands, plus the project's `opencode.json` and its
     // AGENTS.md or CLAUDE.md; and it would scan `.claude/skills` and `.agents/skills`
-    // from the project upward. The first flag turns off all project configuration and
-    // instructions, the second the external skill scan.
+    // from the project upward. The project config switch doesn't cover ~/.claude/CLAUDE.md,
+    // so disable Claude instructions explicitly as well.
     command
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+        .env("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "1")
         .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
     // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide
     // without a private TMPDIR; it fetches a model catalogue unless told not to; and its
@@ -1374,6 +1382,22 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
         .env("TMPDIR", tree.state_dir.join("tmp"))
         .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
         .env("SHELL", "/bin/sh");
+}
+
+fn plugin_environment(command: &mut std::process::Command, config: &HostConfig) {
+    for (name, value) in &config.env {
+        match name.as_str() {
+            "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT" => {}
+            // Environment flags win over the config. OpenCode keeps the last value for
+            // a named flag and prefers that value to aliases and the `all` wildcard.
+            "OPENCODE_FLAGS" => {
+                command.env(name, format!("{value},-automations"));
+            }
+            _ => {
+                command.env(name, value);
+            }
+        }
+    }
 }
 
 /// The variable the server reads its password from.
@@ -1472,9 +1496,7 @@ fn prepare_held_sync(
     if bridge.native_tools {
         command.env("THALAMUS_NATIVE_TOOLS", "true");
     }
-    for (name, value) in &config.env {
-        command.env(name, value);
-    }
+    plugin_environment(&mut command, &config);
     let mut login_outcomes = Vec::new();
     if !config.logins.is_empty() {
         for failure in login(
@@ -1744,9 +1766,7 @@ fn prepare_spawn_mode(
                 command.env("THALAMUS_NATIVE_TOOLS", "true");
             }
         }
-        for (name, value) in &config.env {
-            command.env(name, value);
-        }
+        plugin_environment(&mut command, &config);
         // Logins run before the host serves, under its own private roots and its plugins'
         // variables, so they land in the database it serves from: on a first start, and on
         // a resume for any login added since that hasn't run in this folder yet.

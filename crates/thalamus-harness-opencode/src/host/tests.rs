@@ -847,6 +847,7 @@ async fn v2_launch_uses_api_info_and_pins_environment_and_config() {
     );
     assert_eq!(env["OPENCODE_DISABLE_MODELS_FETCH"], "true");
     assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "true");
+    assert_eq!(env["OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"], "1");
     assert_eq!(env["SHELL"], "/bin/sh");
     let settings: serde_json::Value =
         serde_json::from_slice(&fs::read(state_dir.join("opencode.json")).unwrap()).unwrap();
@@ -1806,7 +1807,7 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     write_executable(
         &executable,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$XDG_DATA_HOME\" \"$AUTH_ENROLLMENT\" \"$(cat \"$OPENCODE_CONFIG\")\" > {}\n[ \"$5\" = native-claude-vault ] || {{ echo '│  ■  Approve vault access first'; exit 1; }}\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$XDG_DATA_HOME\" \"$AUTH_ENROLLMENT\" \"$(cat \"$OPENCODE_CONFIG\")\" \"$OPENCODE_DISABLE_CLAUDE_CODE_PROMPT\" \"$OPENCODE_FLAGS\" > {}\n[ \"$5\" = native-claude-vault ] || {{ echo '│  ■  Approve vault access first'; exit 1; }}\n",
             seen.display()
         ).as_bytes(),
     )
@@ -1817,7 +1818,12 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
         inventory_dir: scratch.path().join("inventory"),
         plugins: vec![plugin.clone()],
         vault_accessor: None,
-        env: [("AUTH_ENROLLMENT".to_owned(), "/enrolled.json".to_owned())].into(),
+        env: [
+            ("AUTH_ENROLLMENT".into(), "/enrolled.json".into()),
+            ("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT".into(), "0".into()),
+            ("OPENCODE_FLAGS".into(), "all".into()),
+        ]
+        .into(),
         auth: Default::default(),
         logins: vec![Login {
             provider: "anthropic".into(),
@@ -1839,9 +1845,12 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     let loaded: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
     assert_eq!(
         loaded,
-        serde_json::json!({"plugin": [file_uri(&fs::canonicalize(&plugin).unwrap()).unwrap()]}),
-        "the login loads the host's plugins and nothing else"
+        serde_json::json!({"plugin": [file_uri(&fs::canonicalize(&plugin).unwrap()).unwrap()],
+            "experimental": {"automations": false}}),
+        "the login loads only the host's plugins, with automations off"
     );
+    assert_eq!(lines[4], "1");
+    assert_eq!(lines[5], "all,-automations");
     assert!(!state_dir.join("login-opencode.json").exists());
     // A login that ran is recorded and not run again; one added later runs on its own.
     fs::remove_file(&seen).unwrap();
@@ -1925,12 +1934,19 @@ fn a_login_loads_the_vault_accessor_before_the_auth_plugins() {
     };
     assert_eq!(
         loaded(Some(accessor.clone()), "relayed"),
-        format!(r#"{{"plugin":["{}","{}"]}}"#, uri(&accessor), uri(&auth)),
+        format!(
+            r#"{{"experimental":{{"automations":false}},"plugin":["{}","{}"]}}"#,
+            uri(&accessor),
+            uri(&auth)
+        ),
         "the accessor loads before the auth plugins"
     );
     assert_eq!(
         loaded(None, "direct"),
-        format!(r#"{{"plugin":["{}"]}}"#, uri(&auth)),
+        format!(
+            r#"{{"experimental":{{"automations":false}},"plugin":["{}"]}}"#,
+            uri(&auth)
+        ),
         "without a vault accessor the login loads the auth plugins alone, as before"
     );
 }
@@ -1954,17 +1970,17 @@ fn the_server_loads_the_vault_accessor_first_and_lists_nothing_new_without_one()
     assert_eq!(
         written(&config).unwrap(),
         format!(
-            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"plugin":["{}","{}"]}}"#,
+            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false}},"plugin":["{}","{}"]}}"#,
             uri(&auth),
             uri(&bridge.plugin)
         ),
-        "without a vault accessor the server's configuration is the one written before"
+        "without a vault accessor the server loads only auth plugins and the bridge"
     );
     config.vault_accessor = Some(accessor.clone());
     assert_eq!(
         written(&config).unwrap(),
         format!(
-            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"plugin":["{}","{}","{}"]}}"#,
+            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false}},"plugin":["{}","{}","{}"]}}"#,
             uri(&accessor),
             uri(&auth),
             uri(&bridge.plugin)

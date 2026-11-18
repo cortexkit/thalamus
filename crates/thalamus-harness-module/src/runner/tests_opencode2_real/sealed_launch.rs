@@ -1,0 +1,175 @@
+use super::*;
+use std::path::Path;
+
+fn configure_responses(_: &Path, providers: &mut Value) {
+    let mut responses = providers["provider"]["probe"].clone();
+    responses["name"] = json!("Loopback Responses");
+    responses["npm"] = json!("@ai-sdk/openai");
+    responses["models"] = json!({
+        "gpt-5": {"name": "Responses probe", "limit": {"context": 32768, "output": 1024}},
+    });
+    providers["provider"]["responses-probe"] = responses;
+    providers["enabled_providers"] = json!(["probe", "responses-probe"]);
+}
+
+pub(super) fn responses_model() -> Value {
+    json!({"provider":"responses-probe", "model":"gpt-5"})
+}
+
+pub(super) async fn with_responses(label: &str) -> Rig {
+    Rig::start_configured(
+        label,
+        None,
+        Default::default(),
+        false,
+        None,
+        (None, None),
+        configure_responses,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.3.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_does_not_discover_claude_instruction_files() {
+    let plugin = crate::tests::scratch::scratch("real-opencode2-claude-instruction-plugin");
+    let report = plugin.join("env.json");
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{"type":"module","main":"index.mjs"}"#,
+    )
+    .unwrap();
+    // The bridge also replaces system text. Check the actual server's switch so a
+    // clean request alone cannot hide a launch that forgot to disable discovery.
+    std::fs::write(
+        plugin.join("index.mjs"),
+        r#"
+import { writeFileSync } from 'node:fs';
+export default {id: 'test-claude-instructions', setup() {
+  writeFileSync(process.env.TEST_CLAUDE_ENV_REPORT, JSON.stringify({
+    home: process.env.HOME, disabled: process.env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT
+  }));
+}};
+"#,
+    )
+    .unwrap();
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![plugin],
+        env: [(
+            "TEST_CLAUDE_ENV_REPORT".into(),
+            report.display().to_string(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let home_canary = "THALAMUS_PRIVATE_HOME_CLAUDE_CANARY";
+    let work_canary = "THALAMUS_PRIVATE_PROJECT_CLAUDE_CANARY";
+    let rig = Rig::start_configured(
+        "real-opencode2-claude-instructions",
+        None,
+        hosts,
+        false,
+        None,
+        (None, None),
+        |root, providers| {
+            let state = root.join("opencode2-server");
+            for (dir, canary) in [
+                (state.join("home/.claude"), home_canary),
+                (state.join("work"), work_canary),
+            ] {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("CLAUDE.md"), canary).unwrap();
+            }
+            configure_responses(root, providers);
+        },
+    )
+    .await;
+    for (session, model) in [
+        ("ses_no_claude_chat", model()),
+        ("ses_no_claude_responses", responses_model()),
+    ] {
+        let binding = rig.binding(session);
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt":"Say hello", "send_id":"hello", "model":model,
+            "plan":plan(&["prefrontal-core"])}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let requests = raw_requests(&rig);
+    assert_eq!(
+        requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+        ["/v1/chat/completions", "/v1/responses"]
+    );
+    for request in requests {
+        assert!(
+            request.body.contains("Frozen OpenCode 2 system"),
+            "{}",
+            request.body
+        );
+        for canary in [home_canary, work_canary] {
+            assert!(
+                !request.body.contains(canary),
+                "{} sent {canary}",
+                request.path
+            );
+        }
+    }
+    let env: Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    let home = Path::new(env["home"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap(),
+        home_canary
+    );
+    assert_eq!(
+        env["disabled"], "1",
+        "the shared server did not disable Claude instruction discovery"
+    );
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.3.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plugin_environment_cannot_enable_automations() {
+    let rig = Rig::start_hosting(
+        "real-opencode2-disable-automations",
+        None,
+        crate::opencode2::Hosts {
+            env: [("OPENCODE_FLAGS".into(), "all,schedules,automations".into())].into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let settings: Value = serde_json::from_slice(
+        &std::fs::read(rig.root.join("opencode2-server/opencode.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["experimental"]["automations"], false);
+    assert!(settings["plugins"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("-opencode.tool.automation")));
+    let binding = rig.binding("ses_disabled_automations");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Say hello", "send_id":"hello", "model":model()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let native = native_of(&rig, &binding);
+    let reply = server_api(
+        &rig,
+        "GET",
+        &format!("/api/experimental/automation?sessionID={native}"),
+        None,
+    );
+    assert_eq!(reply["_tag"], "ForbiddenError", "{reply}");
+    assert!(
+        reply["message"].as_str().unwrap().contains("Automation"),
+        "{reply}"
+    );
+    rig.running.shutdown().await;
+}
