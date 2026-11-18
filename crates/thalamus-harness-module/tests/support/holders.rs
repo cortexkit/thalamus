@@ -3336,8 +3336,8 @@ fn a_read_grant_reads_only_and_ends_with_its_connection() {
     assert_eq!(rig.mutations("reader"), 0);
 }
 
-/// The private oracle's read token outlives a module attachment, but neither changes
-/// the host nor proves a control command. It expires with the holder itself.
+/// The test-only read token outlives a module attachment, but it neither changes the
+/// host nor proves a control command. It expires with the holder itself.
 #[cfg(feature = "test-support")]
 #[test]
 fn a_detached_test_read_grant_survives_modules_and_cannot_mutate_stop_or_grant() {
