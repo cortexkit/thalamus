@@ -519,15 +519,9 @@ impl Driver {
         // A newest reply that changed on the server since it was stored is taken in again
         // first, so the read below and every read after it find the line as the server
         // holds it ([`provisional`]).
-        let retaken = Box::pin(self.check_newest_reply(
-            &runner,
-            &client,
-            native,
-            &reference,
-            read_at,
-            launched_at_ms,
-        ))
-        .await?;
+        let retaken =
+            Box::pin(self.check_newest_reply(&runner, &client, native, &reference, read_at))
+                .await?;
         let record = runner
             .session(&reference)
             .map_err(|refusal| stored(format!("{refusal:?}")))?

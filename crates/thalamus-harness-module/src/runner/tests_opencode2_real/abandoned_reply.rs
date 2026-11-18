@@ -381,8 +381,9 @@ async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body()
     UNCHECKED.lock().unwrap().insert(cut.native.clone());
     // A turn whose model answers only after 30 seconds: before its model request, OpenCode
     // marks the cut reply's call interrupted, which changes the reply's row after the
-    // module stored it. Its own reply is still being written, so the cut reply stays the
-    // newest the module stores, as with the session this repairs.
+    // module stored it, and the compaction provider's read of the reply is then refused,
+    // so the step is refused and nothing newer is stored: the state the session this
+    // repairs was in.
     started(
         &rig,
         &binding,
@@ -414,8 +415,23 @@ async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body()
     let version = history_version(&rig, &cut.reference);
     UNCHECKED.lock().unwrap().remove(&cut.native);
     rig.restart().await;
-    rig.running.driver().bring_in(&cut.native).await.unwrap();
-    assert_taken_in_again(&rig, &cut, version);
+    // The start's first pass over the session takes the pinned reply in again, in a rewrite
+    // that raises the history version, and reads serve it. (The new server may change the
+    // reply once more a moment later, when the module ends the stalled turn's run there.)
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if history_version(&rig, &cut.reference) > version {
+            if let Ok((digest, _)) = read_back(&rig, &cut) {
+                assert_ne!(digest, cut.digest, "the reply kept its earlier digest");
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the start never took the pinned reply in again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let status = rig
         .turn(
             &binding,

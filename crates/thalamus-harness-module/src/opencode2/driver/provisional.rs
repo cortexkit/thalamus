@@ -15,9 +15,9 @@
 //! the session's history version ([`Runner::replace_after_prefix`]); the messages keep the
 //! runs and deliveries they were stored with. A reply counts as stored before it was final
 //! when the server still holds it unfinished, when this driver saw it stored or taken in
-//! unfinished, or when it was created before the current server's launch and finished
-//! after it, which only the new server's settling of an abandoned reply does. Any other
-//! finished reply is final, and a change to it is refused by reads as before. The check
+//! unfinished, or when the server holds it finished with neither the model's finish
+//! reason nor an error, which only OpenCode's settling of an abandoned reply leaves. Any
+//! other finished reply is final, and a change to it is refused by reads as before. The check
 //! also runs once for each session after the driver starts, which repairs a reply that an
 //! earlier build pinned to a body the server has since changed.
 use super::*;
@@ -43,8 +43,7 @@ impl Driver {
     /// Check `native`'s newest stored reply against the server unless it is known final,
     /// and take it in again when it changed since it was stored before it was final.
     /// Answers whether the session's history was rewritten. `read_at` is where the runner's
-    /// hand-outs of calls stood before the pass read the server, and `launched_at_ms` when
-    /// the current server was launched, if its holder recorded it.
+    /// hand-outs of calls stood before the pass read the server.
     pub(super) async fn check_newest_reply(
         &self,
         runner: &Arc<Runner>,
@@ -52,7 +51,6 @@ impl Driver {
         native: &str,
         reference: &str,
         read_at: crate::runner::DispatchMark,
-        launched_at_ms: Option<u64>,
     ) -> Result<bool, Failure> {
         #[cfg(test)]
         if UNCHECKED.lock().unwrap().contains(native) {
@@ -92,7 +90,7 @@ impl Driver {
         }
         let provisional = !finished
             || known == Some(NewestReply::Provisional(newest.mid.clone()))
-            || finished_by_this_server(&row, launched_at_ms);
+            || settled_unanswered(&row);
         if !provisional {
             self.know_reply(native, now);
             return Ok(false);
@@ -155,16 +153,9 @@ impl Driver {
     }
 }
 
-/// Whether `row`, a finished reply, was created before the current server's launch
-/// (`launched_at_ms`) and finished after it: a reply a stopped server left unfinished,
-/// which the current server finished when it settled it.
-fn finished_by_this_server(row: &Value, launched_at_ms: Option<u64>) -> bool {
-    let (Some(launched), Some(created), Some(completed)) = (
-        launched_at_ms,
-        row["time"]["created"].as_u64(),
-        row["time"]["completed"].as_u64(),
-    ) else {
-        return false;
-    };
-    created < launched && completed >= launched
+/// Whether `row`, a finished reply, holds neither the model's finish reason nor an error:
+/// OpenCode 2.3.0 finishes a reply that way only when it settles one a stopped server left
+/// unfinished, marking its running calls interrupted.
+fn settled_unanswered(row: &Value) -> bool {
+    row["finish"].is_null() && row["error"].is_null()
 }
