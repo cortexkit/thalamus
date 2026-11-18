@@ -747,6 +747,12 @@ export function createThalamus({
           if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
           const outcome = reply?.result;
           if (outcome?.outcome === "completed") return toolResult(outcome.result);
+          if (outcome?.outcome === "outcome_unknown" && outcome.code === "provider_route_closed") {
+            throw Object.assign(new Error("The connection to the tool provider closed during the call. Its outcome is unknown; check its effects before repeating it."), outcome);
+          }
+          if (outcome?.outcome === "provider_error" && outcome.code === "call_not_run") {
+            throw Object.assign(new Error(outcome.message), outcome);
+          }
           throw failure(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
         } finally {
           // A call whose answer never came (a deadline, a cancel, the module away) may

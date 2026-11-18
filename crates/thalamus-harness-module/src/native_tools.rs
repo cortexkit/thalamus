@@ -5,6 +5,7 @@ use cortexkit_role_tool_provider::{
     call::SchemaPin,
     catalog::{check_reply, reply_deadline_ms, CatalogAnswer, CatalogRequest, CatalogTool},
     result::ResultFormat,
+    withdraw::{CompletedResult, StartedOutcome, WithdrawAnswer, WithdrawArguments},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -525,6 +526,75 @@ pub(crate) trait CallLog: Send + Sync {
 /// (`errors::is_transient`).
 const WITHDRAW_BUDGET: Duration = Duration::from_secs(10);
 const WITHDRAW_ATTEMPTS: u32 = 3;
+
+/// Ask for a call's withdrawal on its existing route, or open one to the same provider
+/// under the call's scope. Only a transient route refusal warrants another attempt.
+pub(crate) async fn request_withdraw<
+    F: std::future::Future<Output = Result<OpenedRoute, Outcome>>,
+>(
+    route: Option<&Arc<dyn Route>>,
+    open: impl Fn() -> F,
+    arguments: WithdrawArguments,
+) -> Result<Value, String> {
+    let body = json!({"name": cortexkit_role_tool_provider::ops::TOOL_WITHDRAW,
+        "arguments": arguments});
+    for attempt in 1..=WITHDRAW_ATTEMPTS {
+        let sent = if let Some(route) = route.filter(|route| !route.is_closed()) {
+            route.request(body.clone(), WITHDRAW_BUDGET).await
+        } else {
+            match open().await {
+                Ok(opened) => {
+                    let sent = opened.route.request(body.clone(), WITHDRAW_BUDGET).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(250), opened.route.close())
+                        .await;
+                    sent
+                }
+                Err(outcome) => Err(outcome),
+            }
+        };
+        match sent {
+            Ok(answer) => return Ok(answer),
+            Err(Outcome::ProviderError { code, .. })
+                if cortexkit_role_tool_provider::errors::is_transient(&code)
+                    && attempt < WITHDRAW_ATTEMPTS =>
+            {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(Outcome::ProviderError { code, .. }) => return Err(code),
+            Err(_) => break,
+        }
+    }
+    Err("withdraw_unanswered".to_owned())
+}
+
+/// Relays may wrap the answer body in `result`. A completed answer's own `result`
+/// member is part of the answer, not such a wrapper.
+pub(crate) fn withdraw_answer_body(reply: &Value) -> &Value {
+    if reply.get("answer").is_some() {
+        reply
+    } else {
+        reply.get("result").unwrap_or(reply)
+    }
+}
+
+/// A withdrawal can carry the call's result or a known outcome code. Callers decide
+/// how to handle answers that do not carry either.
+pub(crate) fn withdraw_result(answer: WithdrawAnswer) -> Result<Outcome, WithdrawAnswer> {
+    match answer {
+        WithdrawAnswer::Completed {
+            result: CompletedResult::Retained(result),
+        } => Ok(Outcome::Completed { result }),
+        WithdrawAnswer::Completed {
+            result: CompletedResult::OutcomeOnly(code),
+        }
+        | WithdrawAnswer::AlreadyStarted {
+            outcome: StartedOutcome::Known(code),
+        } => Ok(Outcome::Completed {
+            result: json!({"content":[{"type":"text","text":format!("The provider retained only the call outcome: {code}.")}]}),
+        }),
+        answer => Err(answer),
+    }
+}
 
 /// What a call of one tool is sent under ([`Lane::dispatch_facts`]).
 pub(crate) struct DispatchFacts {
@@ -1910,52 +1980,13 @@ impl OwnerLane {
         call_id: &str,
         log: Option<&dyn CallLog>,
     ) -> Outcome {
-        use cortexkit_role_tool_provider::withdraw::{
-            CompletedResult, StartedOutcome, WithdrawAnswer, WithdrawArguments,
-        };
-        let body = json!({"name": cortexkit_role_tool_provider::ops::TOOL_WITHDRAW,
-            "arguments": WithdrawArguments::new(call_id)});
-        let mut reply = Err("withdraw_unanswered".to_owned());
-        for attempt in 1..=WITHDRAW_ATTEMPTS {
-            let sent = if route.is_closed() {
-                // The provider closed the call's route since it held the call; the
-                // provider keeps the call under this module's identity, not the route.
-                match self.open_for(session).await {
-                    Ok(opened) => {
-                        let sent = opened.route.request(body.clone(), WITHDRAW_BUDGET).await;
-                        let _ =
-                            tokio::time::timeout(Duration::from_millis(250), opened.route.close())
-                                .await;
-                        sent
-                    }
-                    Err(outcome) => Err(outcome),
-                }
-            } else {
-                route.request(body.clone(), WITHDRAW_BUDGET).await
-            };
-            match sent {
-                Ok(answer) => {
-                    // The reply's body is the answer itself (a `completed` answer has a
-                    // `result` member of its own); a relay may wrap it in `result`.
-                    reply = Ok(match answer.get("answer") {
-                        Some(_) => answer,
-                        None => answer.get("result").cloned().unwrap_or(answer),
-                    });
-                    break;
-                }
-                Err(Outcome::ProviderError { code, .. })
-                    if cortexkit_role_tool_provider::errors::is_transient(&code)
-                        && attempt < WITHDRAW_ATTEMPTS =>
-                {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(Outcome::ProviderError { code, .. }) => {
-                    reply = Err(code);
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
+        let reply = request_withdraw(
+            Some(route),
+            || self.open_for(session),
+            WithdrawArguments::new(call_id),
+        )
+        .await
+        .map(|reply| withdraw_answer_body(&reply).clone());
         let recorded = match &reply {
             Ok(answer) => answer.clone(),
             Err(why) => json!({"unanswered": why}),
@@ -1963,31 +1994,23 @@ impl OwnerLane {
         if let Some(log) = log {
             log.withdrawal(&recorded);
         }
-        let retained_only = |code: &str| Outcome::Completed {
-            result: json!({"content":[{"type":"text","text":format!("The provider retained only the call outcome: {code}.")}]}),
-        };
         let outcome = match reply.as_ref().map(WithdrawAnswer::decode) {
-            Ok(Ok(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. })) => {
-                Outcome::Cancelled
-            }
-            Ok(Ok(WithdrawAnswer::Completed {
-                result: CompletedResult::Retained(result),
-            })) => Outcome::Completed { result },
-            Ok(Ok(WithdrawAnswer::Completed {
-                result: CompletedResult::OutcomeOnly(code),
-            }))
-            | Ok(Ok(WithdrawAnswer::AlreadyStarted {
-                outcome: StartedOutcome::Known(code),
-            })) => retained_only(&code),
-            Ok(Ok(WithdrawAnswer::AlreadyStarted {
-                outcome: StartedOutcome::Unknown,
-            })) => Outcome::OutcomeUnknown {
-                code: "withdraw_already_started".into(),
+            Ok(Ok(answer)) => match withdraw_result(answer) {
+                Ok(outcome) => outcome,
+                Err(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. }) => {
+                    Outcome::Cancelled
+                }
+                Err(WithdrawAnswer::AlreadyStarted { .. }) => Outcome::OutcomeUnknown {
+                    code: "withdraw_already_started".into(),
+                },
+                Err(WithdrawAnswer::UnknownCall) => Outcome::OutcomeUnknown {
+                    code: "withdraw_unknown_call".into(),
+                },
+                Err(_) => Outcome::OutcomeUnknown {
+                    code: "withdraw_unclassified".into(),
+                },
             },
-            Ok(Ok(WithdrawAnswer::UnknownCall)) => Outcome::OutcomeUnknown {
-                code: "withdraw_unknown_call".into(),
-            },
-            Ok(Ok(WithdrawAnswer::Unclassified { .. })) | Ok(Err(_)) => Outcome::OutcomeUnknown {
+            Ok(Err(_)) => Outcome::OutcomeUnknown {
                 code: "withdraw_unclassified".into(),
             },
             Err(_) => Outcome::OutcomeUnknown {

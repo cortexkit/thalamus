@@ -12,13 +12,14 @@ use super::hm::{
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 /// Tools as `(name, capability tags)`.
 type Tools = Vec<(String, Vec<String>)>;
+type WithdrawReplies = BTreeMap<String, VecDeque<Result<Value, Outcome>>>;
 
 /// A tool provider that answers every `tool.catalog` with the tools the composition
 /// lists for it, so a plan's fetch always agrees with the plan unless a test says
@@ -40,6 +41,11 @@ pub struct FakeProvider {
     pub command_replies: Mutex<BTreeMap<String, Value>>,
     /// Model-facing replies keyed by the provider module and native tool name.
     pub tool_replies: Mutex<BTreeMap<(String, String), Value>>,
+    /// Requests dropped by the fake transport before the provider receives them.
+    pub undelivered_tools: Mutex<BTreeSet<(String, String)>>,
+    pub undelivered_count: std::sync::atomic::AtomicUsize,
+    /// Scripted `tool.withdraw` replies, consumed in order per module.
+    pub withdraw_replies: Mutex<WithdrawReplies>,
     /// Per module and tool, a replacement catalog description.
     pub tool_descriptions: Mutex<BTreeMap<(String, String), String>>,
     /// Per module and tool, a replacement catalog input schema.
@@ -179,6 +185,18 @@ fn digest(value: &Value) -> String {
 #[async_trait]
 impl Route for FakeRoute {
     async fn request(&self, body: Value, _timeout: Duration) -> Result<Value, Outcome> {
+        if body["name"].as_str().is_some_and(|name| {
+            self.provider
+                .undelivered_tools
+                .lock()
+                .unwrap()
+                .contains(&(self.module.clone(), name.to_owned()))
+        }) {
+            self.provider
+                .undelivered_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return std::future::pending().await;
+        }
         if !self
             .provider
             .unrecorded
@@ -197,6 +215,18 @@ impl Route for FakeRoute {
             });
         }
         let arguments = &body["arguments"];
+        if body["name"] == "tool.withdraw" {
+            if let Some(reply) = self
+                .provider
+                .withdraw_replies
+                .lock()
+                .unwrap()
+                .get_mut(&self.module)
+                .and_then(VecDeque::pop_front)
+            {
+                return reply;
+            }
+        }
         if body["name"] == "user_command.invoke" {
             if let Some(path) = self.provider.invocation_log.lock().unwrap().as_ref() {
                 use std::io::Write;

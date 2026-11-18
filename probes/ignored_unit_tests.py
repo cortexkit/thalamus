@@ -384,6 +384,8 @@ LOCAL_HOST_BINARY = {
     # A tool call held by its provider when the module stops is answered from its durable
     # record after the module comes back, and reaches the provider exactly once.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_survives_a_module_restart",
+    # An undelivered mutating tool gets its withdrawal result on the same server after a restart.
+    "thalamus-harness-module runner::tests_opencode2_real::dispatched_at_restart::real_opencode2_an_undelivered_dispatch_is_answered_after_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_run_endings",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_messages",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_photo_below_a_marker_survives_a_server_restart",

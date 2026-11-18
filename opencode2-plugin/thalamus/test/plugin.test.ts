@@ -846,6 +846,22 @@ test("a view edit the request can't render is reported, and the request is rende
 });
 
 
+test("a provider route closing mid-call tells the model to check before repeating", async () => {
+  const ctx = context();
+  const endpoint = module({
+    "/oc2/surface": plan,
+    "/oc2/tools/execute": { result: { outcome: "outcome_unknown", code: "provider_route_closed" } },
+  });
+  const thalamus = createThalamus({ call: endpoint.call });
+  await thalamus.prompt(ctx, prompted({ sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
+  const board = ctx.registered.get("board")!;
+  await assert.rejects(board.execute({ path: "a" }, { sessionID: "ses_1", id: "call_1", messageID: "msg_1" }), {
+    message: "The connection to the tool provider closed during the call. Its outcome is unknown; check its effects before repeating it.",
+    code: "provider_route_closed",
+    outcome: "outcome_unknown",
+  });
+});
+
 test("a tool call still running in the module is asked for again until it settles, and is stopped by its key", async () => {
   const ctx = context();
   let waits = 0;

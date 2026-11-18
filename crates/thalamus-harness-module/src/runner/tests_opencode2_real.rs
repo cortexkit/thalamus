@@ -15,6 +15,7 @@ mod aft_notices;
 mod agent_streams;
 mod attest;
 mod auth_plugins;
+mod dispatched_at_restart;
 mod first_send_hooks;
 mod fork_effort;
 mod host_unavailable;

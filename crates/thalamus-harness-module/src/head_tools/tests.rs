@@ -10,6 +10,8 @@ use subc_protocol::manifest::ExecutionMode;
 
 #[path = "away_tests.rs"]
 mod away_tests;
+#[path = "resume_withdraw_tests.rs"]
+mod resume_withdraw_tests;
 
 /// The plan every session here is opened with: the Broca worker fixture, whose `bash`
 /// tool the `aft` module serves.

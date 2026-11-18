@@ -5,17 +5,18 @@
 //! answered from the record, whatever the session's plan or catalog says by then.
 //!
 //! A call an earlier run of the module sent lost its provider's direct answer with that
-//! run. A held one still gets its result from the provider's late-results feed. Any
-//! other is lost: a call of a tool its provider declared `pure` when the call was sent is
-//! sent again under a key of its own, since a provider never runs a key it has seen
-//! twice, and any other is answered that it may have run, and is never sent again.
+//! run. A held one still gets its result from the provider's late-results feed. A
+//! tool declared `pure` when sent may be sent again under a new key. For any other
+//! unanswered call, ask its provider to withdraw it before waiting on the feed.
 use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::{
-    bounded_late, deliver_late_notice, late_waiter, read_late_once, stored_late_result, CallLog,
-    HandedBack, LateSource, NoticeDone, RouteSource, RELAY_MARGIN_MS,
+    bounded_late, deliver_late_notice, late_waiter, read_late_once, request_withdraw,
+    stored_late_result, withdraw_answer_body, withdraw_result, CallLog, HandedBack, LateSource,
+    NoticeDone, RouteSource, RELAY_MARGIN_MS,
 };
 use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
+use cortexkit_role_tool_provider::withdraw::{WithdrawAnswer, WithdrawArguments};
 use sha2::{Digest, Sha256};
 use subc_protocol::manifest::ExecutionMode;
 use tokio::sync::watch;
@@ -770,6 +771,109 @@ impl HeadTools {
         answer
     }
 
+    /// Ask on the scope and provider key recorded at dispatch, not the session's
+    /// current scope or plan. The module's route is stamped with the same carrier.
+    async fn withdraw_inherited(&self, reference: &str, record: &ToolCallRecord) -> Option<Value> {
+        let scope = serde_json::from_str::<SessionScope>(&record.scope).ok()?;
+        let plans = self.runner.plan_provider()?;
+        let session = self.runner.session(reference).ok().flatten()?;
+        let bind = session.session_bind().identity;
+        let arguments = WithdrawArguments::new(&record.provider_key)
+            .with_carrier(format!("reserved:{}", self.carrier));
+        request_withdraw(
+            None,
+            || async {
+                plans
+                    .open_detailed(&record.provider, Some(&bind), Some(&scope))
+                    .await
+                    .map_err(|error| {
+                        // Regular tool opens can report a typed refusal as unavailable.
+                        // Keep its code so withdrawal can distinguish a transient refusal.
+                        match error.refusal.and_then(|refusal| refusal.code) {
+                            Some(code) => Outcome::ProviderError {
+                                code,
+                                message: String::new(),
+                                detail: Value::Null,
+                            },
+                            None => error.outcome,
+                        }
+                    })
+            },
+            arguments,
+        )
+        .await
+        .ok()
+    }
+
+    async fn resume_unanswered(
+        self: Arc<Self>,
+        reference: String,
+        record: ToolCallRecord,
+        settled: watch::Sender<Option<Value>>,
+    ) {
+        let reply = self.withdraw_inherited(&reference, &record).await;
+        let (runner, ledger, carrier) = (self.runner.clone(), self.ledger.clone(), self.carrier);
+        drop(self);
+        let answer = reply.as_ref().and_then(|body| {
+            match WithdrawAnswer::decode(withdraw_answer_body(body)) {
+                Ok(WithdrawAnswer::Unclassified { .. }) | Err(_) => {
+                    tracing::warn!(target: "head_tools", provider = %record.provider,
+                    key = %record.call_key, answer = %body,
+                    "an inherited call's withdrawal returned an unreadable answer");
+                    None
+                }
+                Ok(answer) => Some(answer),
+            }
+        });
+        let outcome = match answer.map(withdraw_result) {
+            Some(Ok(outcome)) => Some(bounded_late(outcome)),
+            Some(Err(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. })) => {
+                Some(Outcome::ProviderError {
+                    code: "call_not_run".into(),
+                    message:
+                        "The call never reached its tool and did not run, so it is safe to repeat."
+                            .into(),
+                    detail: Value::Null,
+                })
+            }
+            // The provider has no record now, not proof that the call never ran.
+            Some(Err(WithdrawAnswer::UnknownCall)) => None,
+            _ => {
+                return await_late(runner, ledger, carrier, reference, record, settled).await;
+            }
+        };
+        let outcome = outcome.as_ref().map(outcome_json);
+        loop {
+            let recorded = if let Some(outcome) = &outcome {
+                runner.settle_tool_call(
+                    &reference,
+                    &record.call_key,
+                    &record.incarnation,
+                    record.dispatches,
+                    outcome,
+                )
+            } else {
+                runner.lose_tool_call(
+                    &reference,
+                    &record.call_key,
+                    &record.incarnation,
+                    record.dispatches,
+                )
+            };
+            match recorded {
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(target: "head_tools", key = %record.call_key, %error,
+                        "an inherited call's outcome was not recorded; retrying");
+                    tokio::time::sleep(OUTCOME_COMMIT_RETRY).await;
+                }
+            }
+        }
+        if let Some(answer) = recorded_answer(&runner, &reference, &record.call_key) {
+            let _ = settled.send(Some(answer));
+        }
+    }
+
     /// A call an earlier run of the module sent whose result was lost ([`Self::resend_or_lose`]),
     /// answered within `until`. `None` when its record moved on meanwhile.
     async fn lost_call(
@@ -1016,10 +1120,9 @@ impl HeadTools {
             .map(|(_, _, mode)| *mode)
     }
 
-    /// Take up again every call an earlier run of the module sent and still waits for: a
-    /// held call, or one of a tool that may not run twice, waits for its result on its
-    /// provider's late-results feed; a lost read-only call is sent again at once. Old
-    /// tombstones go.
+    /// Take up calls left open by an earlier run of the module. A held call waits on
+    /// the late-results feed; a lost read-only call may be resent. Other unanswered
+    /// calls ask the provider to withdraw before falling back to the feed. Old tombstones go.
     pub(super) fn resume(self: &Arc<Self>) {
         let Some(host) = self.host.clone() else {
             return;
@@ -1059,7 +1162,7 @@ impl HeadTools {
         tracing::info!(target: "head_tools", calls = open.len(), providers = %json!(providers),
             "plan tool calls inherited from an earlier module instance");
         for (reference, record) in open {
-            if record.state == CallState::Dispatched && pure(&record) {
+            if record.state == CallState::Dispatched {
                 let map_key = (reference.clone(), record.call_key.clone());
                 let Ok((settled, answer)) = self.claim(&map_key, Fingerprint::of_record(&record))
                 else {
@@ -1068,11 +1171,15 @@ impl HeadTools {
                 self.forget_uncollected(map_key.clone(), answer.clone());
                 let tools = self.clone();
                 tokio::spawn(async move {
-                    let taken_up = tools
-                        .resend_or_lose(None, &reference, &record, settled)
-                        .await;
-                    if taken_up != Some(true) {
-                        tools.release(&map_key, &answer);
+                    if pure(&record) {
+                        let taken_up = tools
+                            .resend_or_lose(None, &reference, &record, settled)
+                            .await;
+                        if taken_up != Some(true) {
+                            tools.release(&map_key, &answer);
+                        }
+                    } else {
+                        tools.resume_unanswered(reference, record, settled).await;
                     }
                 });
             } else {
