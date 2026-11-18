@@ -23,6 +23,17 @@ async fn real_opencode2_structured_output_freezes_tools_and_records_the_submit_l
         "{status}"
     );
     assert_eq!(status["structured_output"]["validation"], "passed");
+    // The plugin refuses the session's next model request once the module says the run is
+    // over, so OpenCode ends its turn with no third request. Give a third request time to
+    // appear, then check that none went out and that the run's ending stands.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let after = rig
+        .call(&binding, "run.status", json!({"run_id":run_id}))
+        .await;
+    assert_eq!(
+        after["state"], "completed",
+        "the refused request changed the run's ending: {after}"
+    );
     let requests: Vec<_> = rig
         .captures()
         .into_iter()
@@ -33,7 +44,11 @@ async fn real_opencode2_structured_output_freezes_tools_and_records_the_submit_l
                     .contains("TWO_STEP_SUBMIT")
         })
         .collect();
-    assert!(requests.len() >= 2, "{requests:?}");
+    assert_eq!(
+        requests.len(),
+        2,
+        "no model request after submit_result: {requests:?}"
+    );
     let definition = |request: &Value| {
         request["body"]["tools"]
             .as_array()
@@ -62,8 +77,5 @@ async fn real_opencode2_structured_output_freezes_tools_and_records_the_submit_l
             .any(|call| call["name"] == "submit_result" && call["outcome"] == "succeeded"),
         "{calls}"
     );
-    // The OpenCode plugin must use the lane's run_over answer to refuse the next
-    // model request. That plugin change is separate; here the stored submit step
-    // proves only the module's lane and terminal commit.
     rig.running.shutdown().await;
 }

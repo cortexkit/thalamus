@@ -133,7 +133,10 @@ export const PRE_USER_DEADLINE_MS = 10_000;
 const BUSY = new Set(["session_busy", "store_busy"]);
 const BUSY_PAUSE_MS = 200;
 // Step refusals the module decided and recorded itself.
-const MODULE_REFUSALS = new Set(["compaction_unavailable", "host_relaunch_failed", "max_steps_reached", "output_limit_reached"]);
+const MODULE_REFUSALS = new Set(["compaction_unavailable", "host_relaunch_failed", "max_steps_reached", "output_limit_reached", "thalamus_submit_done"]);
+// The tool that ends a structured-output run (llm-runner `submit_tool`): the module's
+// answer to the run's first call of it says the run is over.
+const SUBMIT_RESULT = "submit_result";
 // Where the runner marks a message it delivered, in the prompt's metadata.
 export const DELIVERY_KEY = "cortexkit_delivery";
 // OpenCode 2 wraps plugin tools into its code-mode `execute` tool unless they opt out;
@@ -659,6 +662,17 @@ export function createThalamus({
   // prompt starts: a reason it must ask, or none (`Surface.run_start`). Also called by a
   // replay of recorded requests, which admits no prompt.
   const promptAdmitted = (session: string, runStart: Surface["run_start"]) => asks.admitted(session, runStart);
+  // A structured-output run ends at its counted `submit_result` call. OpenCode starts each
+  // call as its part finishes streaming, so a call the model emitted after
+  // `submit_result` starts after it: it waits here for that answer, then goes to the
+  // module, which answers it skipped without running it. `submitting` holds each
+  // session's latest `submit_result` in flight.
+  const submitting = new Map<string, Promise<void>>();
+  // The sessions whose run the module said is over (`run_over` on a call's answer). The
+  // next model request of such a session is refused with no provider call, which ends
+  // OpenCode's turn; the module has already ended the run. Cleared when the session's
+  // next prompt is admitted.
+  const runOver = new Set<string>();
   // The registration the server offers `registered` from.
   let registration: Registration | undefined;
   // Registrations to remove once a later one is in place: the one it replaces, and any
@@ -693,7 +707,19 @@ export function createThalamus({
         // `tool_wait()`, to keep the session's cache warm while it waits.
         const finished = toolCallStarted(session_id);
         let settled = false;
+        // A call that starts while a `submit_result` of its session is in flight goes on
+        // only once that answer is back; a `submit_result` itself becomes the one later
+        // calls wait for.
+        const before = session_id === undefined ? undefined : submitting.get(session_id);
+        let submitted: (() => void) | undefined;
+        if (session_id !== undefined && tool.name === SUBMIT_RESULT) {
+          const done = new Promise<void>((resolve) => { submitted = resolve; });
+          const after = (before ?? Promise.resolve()).then(() => done);
+          submitting.set(session_id, after);
+          void after.then(() => { if (submitting.get(session_id) === after) submitting.delete(session_id); });
+        }
         try {
+          if (before) await before;
           // The reply limit is the one the call's own session's plan declares; the
           // registered definition stands in only for a session no request was seen of.
           const own = (session_id === undefined ? undefined : allowed.get(session_id)?.get(tool.name)) ?? tool;
@@ -717,6 +743,7 @@ export function createThalamus({
           }
           settled = true;
           if (session_id !== undefined) toolAnswered(session_id, call_id || undefined, reply);
+          if (session_id !== undefined && reply?.run_over === true) runOver.add(session_id);
           if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
           const outcome = reply?.result;
           if (outcome?.outcome === "completed") return toolResult(outcome.result);
@@ -725,6 +752,7 @@ export function createThalamus({
           // A call whose answer never came (a deadline, a cancel, the module away) may
           // have left something waiting that nobody said.
           if (!settled && session_id !== undefined) asks.toolSettled(session_id, "tool_answer_unknown");
+          submitted?.();
           finished();
           context?.signal?.removeEventListener?.("abort", cancel);
         }
@@ -831,6 +859,7 @@ export function createThalamus({
   // tools are registered when each prompt is admitted, ahead of the run's requests.
   async function admit(ctx: HostContext, sessionID: string) {
     const surface = await surfaceOf(sessionID);
+    runOver.delete(sessionID);
     promptAdmitted(sessionID, surface.run_start);
     takeRunCache(sessionID, surface.cache);
     await ensure(ctx, surface.tools);
@@ -857,6 +886,7 @@ export function createThalamus({
     // What the hook was handed, put back before a request is rendered a second time.
     const original = { messages: event.messages, system: event.system, tools: event.tools, options: event.options };
     try {
+      if (runOver.has(event.sessionID)) throw failure("thalamus_submit_done");
       // A view edit the request can't render is reported. When the module then serves the
       // view differently (without that part's replaces, or with no view), the request is
       // rendered again in full under the new plan, with nothing kept to join to. At most
