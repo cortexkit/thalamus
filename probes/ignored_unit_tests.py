@@ -216,6 +216,8 @@ LOCAL_HOST_BINARY = {
     # the store again and adopts the held Pi; Pi killed ends a run host_exited, its holder
     # killed ends one holder_lost.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence",
+    # Two real hosted heads restart independently after a change to their auth package.
+    "thalamus-harness-module pi_hosted::tests::real::host_update_drain::real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refused_at_attach_and_sent_nothing_is_started_again",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_applies_a_report_queued_while_the_module_was_away_once",
@@ -578,6 +580,10 @@ LOCAL_HOST_BINARY = {
     # the holder's evidence, each `interrupted` with its reason (holder_lost, keeper_lost,
     # host_exited, host_gone_at_start).
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_restart",
+    # On the real OpenCode server, a changed launch holds new turns through replacement.
+    # A busy turn completes on the old server unless it reaches the planned update bound.
+    "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_launch_update_drains_before_replacing_the_server",
+    "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_launch_update_interrupts_only_at_the_drain_bound",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_runs_end_by_their_holders_evidence_with_its_reason",
     # A fork's question in flight when the module stops keeping its hosts carries on
     # after the next start, on the server its holder kept, and answers what its turn

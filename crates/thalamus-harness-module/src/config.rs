@@ -1,5 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub(crate) const fn default_drain_max_minutes() -> u32 {
+    10
+}
+
+pub(crate) fn host_drain_max(minutes: u32) -> Duration {
+    Duration::from_secs(u64::from(minutes) * 60)
+}
 
 /// The module's configuration file: the file `THALAMUS_HARNESS_CONFIG` names, or
 /// `config.json` in the data folder `root`. Each section is read where it is used.
@@ -12,14 +21,26 @@ pub(crate) fn config_path(root: &Path) -> PathBuf {
 /// The `pi` section of the module's configuration file. With it, the module hosts Pi
 /// heads: it registers the Pi host, listens on the Pi attach endpoint and runs the
 /// hosted-head supervisor. Without it, none of those start. `{}` hosts Pi heads that
-/// attach by themselves and starts no listed head; any field but `hosted_heads` is
-/// refused by name.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+/// attach by themselves and starts no listed head.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PiConfig {
     /// How listed heads are started. Without it no hosted head starts.
     #[serde(default)]
     pub hosted_heads: Option<HostedHeadsConfig>,
+    /// How long a held head can finish its turn before a planned host update.
+    /// Zero replaces immediately.
+    #[serde(default = "default_drain_max_minutes")]
+    pub drain_max_minutes: u32,
+}
+
+impl Default for PiConfig {
+    fn default() -> Self {
+        Self {
+            hosted_heads: None,
+            drain_max_minutes: default_drain_max_minutes(),
+        }
+    }
 }
 
 /// What the module needs to start the Pi heads listed with
@@ -325,7 +346,7 @@ mod tests {
     /// Without a `pi` section the module hosts no Pi heads; with one, its `hosted_heads`
     /// say how listed heads start, and the other sections are not the Pi section's business.
     #[test]
-    fn the_pi_section_takes_only_hosted_heads() {
+    fn the_pi_section_configures_hosted_heads_and_the_drain_bound() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
             PiConfig::read_file(&dir.path().join("absent.json")).unwrap(),
@@ -336,6 +357,14 @@ mod tests {
         assert_eq!(
             read(r#"{"opencode2": {}, "pi": {}}"#).unwrap(),
             Some(PiConfig::default())
+        );
+        assert_eq!(PiConfig::default().drain_max_minutes, 10);
+        assert_eq!(
+            read(r#"{"pi": {"drain_max_minutes": 0}}"#)
+                .unwrap()
+                .unwrap()
+                .drain_max_minutes,
+            0
         );
         let config = read(
             r#"{"pi": {"hosted_heads": {"pi": "/opt/pi/bin/pi", "node": "/opt/node/bin",

@@ -81,7 +81,7 @@ fn auth_plugins_missing_stale_or_corrupt_facts_keep_the_old_digest_rule() {
     assert_eq!(compat(root.path(), &a).verdict(&record), Verdict::Adopt);
     assert!(matches!(
         compat(root.path(), &b).verdict(&record),
-        Verdict::Replace(_)
+        Verdict::Drain(_)
     ));
     let mut stale = record.clone();
     stale.holder.identity.start = "reused-pid".into();
@@ -89,7 +89,7 @@ fn auth_plugins_missing_stale_or_corrupt_facts_keep_the_old_digest_rule() {
     assert!(read(root.path(), &record).is_none());
     assert!(matches!(
         compat(root.path(), &b).verdict(&record),
-        Verdict::Replace(_)
+        Verdict::Drain(_)
     ));
     write(root.path(), &record, &a);
     let mut corrupt: Value =
@@ -122,7 +122,7 @@ fn auth_plugins_sidecar_is_authoritative_in_both_update_directions() {
         assert!(
             matches!(
                 compat(root.path(), &changed).verdict(&record),
-                Verdict::Replace(_)
+                Verdict::Drain(_)
             ),
             "accepted changed {key}"
         );
@@ -154,7 +154,7 @@ fn auth_plugins_sidecar_leaves_holder_records_and_legacy_decisions_unchanged() {
     // Without sidecar support, the unchanged holder digest still decides adoption.
     let mut legacy = compat(root.path(), &b);
     legacy.opencode2_launch = None;
-    assert!(matches!(legacy.verdict(&decoded), Verdict::Replace(_)));
+    assert!(matches!(legacy.verdict(&decoded), Verdict::Drain(_)));
     assert_eq!(compat(root.path(), &b).verdict(&decoded), Verdict::Adopt);
 }
 
@@ -178,6 +178,6 @@ fn auth_plugins_pending_facts_force_a_check_even_when_the_target_digest_matches(
     assert!(!pending.needs_update(&other));
     assert!(matches!(
         compat(root.path(), &other).verdict(&record),
-        Verdict::Replace(_)
+        Verdict::Drain(_)
     ));
 }

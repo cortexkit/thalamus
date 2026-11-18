@@ -110,6 +110,12 @@ impl Runner {
         if self.intake_running(reference) {
             return Ok(());
         }
+        let draining = self.has_host_drains()
+            && self
+                .store
+                .snapshot(reference, |tx| tx.session::<SessionRecord>())?
+                .is_some_and(|session| self.host_drain_phase(&session).is_some());
+        let cause = if draining { None } else { cause };
         let waiting = self.store.snapshot(reference, |tx| {
             let sends: Vec<SendRecord> = match lineage {
                 Some(lineage) => tx.live_sends_on(lineage)?,
@@ -123,6 +129,19 @@ impl Runner {
         })?;
         if !waiting {
             return Ok(());
+        }
+        if draining {
+            // A previously unreachable host can be adopted for a planned update.
+            // Do not carry a host-unavailable deadline into the drain.
+            return self.store.write(reference, |tx| {
+                let sends: Vec<SendRecord> = tx.live_sends()?;
+                for mut send in sends {
+                    if send.host_wait.take().is_some() {
+                        tx.put_send(&send.send_id, &send)?;
+                    }
+                }
+                Ok(())
+            });
         }
         let now = self.now();
         let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;

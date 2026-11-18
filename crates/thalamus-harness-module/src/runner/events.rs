@@ -1250,6 +1250,9 @@ impl Runner {
             self.dispatched_calls.forget(session_ref);
             return Ok(host::HostState::Unknown);
         }
+        if self.host_drain_phase(&session) == Some(super::host_drain::Phase::Stopping) {
+            return Ok(host::HostState::Unknown);
+        }
         // Startup can open the runner before the shared server publishes its endpoint.
         // That is not an unreadable message: leave delivery choices untouched until
         // the server is ready, when `host_ready` wakes the watcher without a backoff.
@@ -1409,14 +1412,14 @@ impl Runner {
             (&mut runs, &mut sends),
             &mut stored_runs,
         )?;
-        // While a moved head's first history intake runs, no run starts: a send that would
-        // start one waits, accepted, for the intake's end, which observes the session again
-        // (`Runner::end_intake`). Only a send joining the run already going goes now.
-        let intake = self.intake_running(session_ref);
+        // History intake and a host update both hold starts, not joins. The intake's end
+        // or the replacement host's readiness observes the waiting sends again.
+        let starts_held =
+            self.intake_running(session_ref) || self.host_drain_phase(&session).is_some();
         // A queued ordered send cannot start a run. Reserve the next owner's
         // pending run so its steers can be staged before that input starts the
         // host, rather than racing the first model request's transform.
-        let starting = (!intake
+        let starting = (!starts_held
             && state == host::HostState::Idle
             && !runs.iter().any(|run| run.state == "active"))
         .then(|| {
@@ -1635,7 +1638,11 @@ impl Runner {
                     // the next boundary falls through to the list's next mode.
                     continue;
                 }
-                if intake && mode != cortexkit_role_llm_runner::delivery_order::Mode::Steer {
+                let drain = self.host_drain_phase(&session);
+                if drain == Some(super::host_drain::Phase::Stopping)
+                    || ((starts_held || drain.is_some())
+                        && mode != cortexkit_role_llm_runner::delivery_order::Mode::Steer)
+                {
                     continue;
                 }
                 #[cfg(any(test, feature = "test-support"))]
@@ -1959,12 +1966,14 @@ impl Runner {
                 None => {
                     // Accepted but never handed over: the runner died between its record
                     // and the handoff, or held it while the session's first history
-                    // intake ran. Hand it over now, unless that intake still runs and it
-                    // would start a run.
-                    if intake
-                        && runs
-                            .iter()
-                            .any(|run| run.run_id == send.run_id && run.send_id == send.send_id)
+                    // intake or a host drain ran. Do not hand over during a stop, or
+                    // start a run before that intake or drain has finished.
+                    let drain = self.host_drain_phase(&session);
+                    if drain == Some(super::host_drain::Phase::Stopping)
+                        || ((starts_held || drain.is_some())
+                            && runs.iter().any(|run| {
+                                run.run_id == send.run_id && run.send_id == send.send_id
+                            }))
                     {
                         continue;
                     }
@@ -3107,6 +3116,11 @@ impl Runner {
                 }
                 events.push(event);
             }
+        }
+        // A pass may have released the session lock for host I/O while the updater began
+        // stopping. Leave the affected runs for the holder's proven exit to settle.
+        if self.host_drain_phase(&session) == Some(super::host_drain::Phase::Stopping) {
+            return Ok(host::HostState::Unknown);
         }
         // A run that ended on its host's error after routing kept its request from being
         // sent, or after its account reached its usage limit, with nothing of the run

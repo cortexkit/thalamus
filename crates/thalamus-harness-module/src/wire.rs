@@ -659,6 +659,7 @@ async fn start_pi(
         Arc::downgrade(&endpoint),
         health.clone(),
         Arc::downgrade(runner),
+        config.drain_max_minutes,
     );
     Ok(Pi { hosted, endpoint })
 }

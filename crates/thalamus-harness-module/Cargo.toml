@@ -115,6 +115,9 @@ jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+
 [dev-dependencies]
 # The contract's published session_ref vectors, which head-backup stream names
 # are checked against.

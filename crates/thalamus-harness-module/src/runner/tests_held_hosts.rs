@@ -859,6 +859,49 @@ fn given_to_host(f: &Fixture, text: &str) -> usize {
         })
 }
 
+#[tokio::test]
+async fn a_host_drain_holds_new_turns_without_host_wait_but_accepts_a_steer() {
+    let f = held_fixture();
+    let key = owner().session_ref().unwrap();
+    let first = f
+        .call(&owner(), "session.send", send("running input", "first"))
+        .await
+        .unwrap();
+    f.observe(&key).await;
+    f.runner.begin_host_drain(
+        "test-update",
+        crate::runner::held_ends::HeldHost::Opencode2,
+        "launch changed".into(),
+        std::time::Duration::from_secs(600),
+    );
+    let mut steer = send("steer on the old host", "steer");
+    steer["delivery"] = json!("steer");
+    f.call(&owner(), "session.send", steer).await.unwrap();
+    assert_eq!(
+        send_record(&f, "steer").run_id,
+        first["run_id"].as_str().unwrap()
+    );
+    assert_eq!(given_to_host(&f, "steer on the old host"), 1);
+    f.host.answer(&f.host.only(), "ended normally");
+    f.observe(&key).await;
+    let reply = f
+        .call(&owner(), "session.send", send("new turn", "held"))
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "pending", "{reply}");
+    assert!(reply["run_id"].is_null(), "{reply}");
+    f.runner
+        .host_waiting(&key, Some("host_unreachable"))
+        .unwrap();
+    f.observe(&key).await;
+    assert!(send_record(&f, "held").host_wait.is_none());
+    assert_eq!(given_to_host(&f, "new turn"), 0);
+    assert_eq!(f.runner.host_drain_health()["test-update"]["held_sends"], 1);
+    f.runner.finish_host_drain("test-update");
+    f.observe(&key).await;
+    assert_eq!(given_to_host(&f, "new turn"), 1);
+}
+
 /// A turn on the held host that finished, then a send `held` accepted while the session's
 /// first history intake ran, which holds a send that would start a run: recorded with its
 /// run pending, never handed to the host, so the ledger has no receipt of it.

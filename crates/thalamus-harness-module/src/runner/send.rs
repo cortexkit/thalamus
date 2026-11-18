@@ -2371,9 +2371,12 @@ impl Runner {
             .into_iter()
             .filter(|run| run.lineage == session.lineage)
             .collect();
-        let joined = match live.iter().rev().find(|run| run.state == "active") {
-            Some(run) => Some(run.run_id.clone()),
-            None if live.iter().any(|run| run.state == "pending") => {
+        let drain = self.host_drain_phase(&session);
+        let active_run = live.iter().rev().find(|run| run.state == "active");
+        let joined = match (drain, active_run) {
+            (Some(super::host_drain::Phase::Stopping), _) => None,
+            (_, Some(run)) => Some(run.run_id.clone()),
+            (_, None) if live.iter().any(|run| run.state == "pending") => {
                 // A native POST may be in flight before its user row or first model
                 // request is visible. Steers belong to that starting run too. An
                 // accepted queue entry with no handoff is not enough evidence to join it.
@@ -2402,7 +2405,7 @@ impl Runner {
                     .find(|run| run.state == "pending" && starting_runs.contains(&run.run_id))
                     .map(|run| run.run_id.clone())
             }
-            None => None,
+            (_, None) => None,
         };
         let active: Option<RunRecord> = match joined {
             Some(run_id) => self.store.read(session_ref, |tx| tx.run(&run_id))?,
@@ -2417,13 +2420,14 @@ impl Runner {
         let queue_waits = active.is_some();
         #[cfg(any(test, feature = "test-support"))]
         let queue_waits = queue_waits || super::test_queue::held(session_ref);
+        let held_for_update = drain.is_some() && !(delivery == "steer" && active.is_some());
         let ordered = if ordered.is_none()
-            && matches!(
-                session.harness.as_str(),
-                crate::opencode2::HARNESS | crate::claude_code::HARNESS
-            )
-            && delivery == "queue"
-            && queue_waits
+            && (held_for_update
+                || (matches!(
+                    session.harness.as_str(),
+                    crate::opencode2::HARNESS | crate::claude_code::HARNESS
+                ) && delivery == "queue"
+                    && queue_waits))
         {
             Some(delivery::idle_start(sender.clone().ok_or_else(|| {
                 Refusal::transient("accepted send has no sender identity")
@@ -2736,7 +2740,10 @@ impl Runner {
         // so its prompt lands after the whole history, and its run's first model step
         // doesn't wait behind the intake (OpenCode 2's plugin gives a step 30 s). A send
         // joining the running run goes at once, as always.
-        let starts_now = would_start && (joins || !self.intake_running(session_ref));
+        let drain = self.host_drain_phase(&session);
+        let starts_now = would_start
+            && drain != Some(super::host_drain::Phase::Stopping)
+            && (joins || (drain.is_none() && !self.intake_running(session_ref)));
         // A run started under the caller's routing decision checks it with routing
         // before its prompt reaches the host; a refused decision ends the run there.
         let decision_refused = match route_decision_id.as_deref() {
@@ -2897,7 +2904,7 @@ impl Runner {
         if let Some(request) = send
             .prompt
             .as_deref()
-            .filter(|_| !older_waits)
+            .filter(|_| !older_waits && self.host_drain_phase(&session).is_none())
             .and_then(|prompt| Self::delivery_request(&session, &send, prompt))
         {
             let _ = self
@@ -2930,7 +2937,7 @@ impl Runner {
     /// Stop the session's running turn on its host, for an interrupting send. A failed
     /// interrupt is not a send refusal: the send is durable, and the run it stops ends
     /// from what the host reports.
-    async fn interrupt_host(
+    pub(super) async fn interrupt_host(
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,

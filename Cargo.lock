@@ -2378,6 +2378,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "base64",
+ "broca-owner-only",
  "bytes",
  "cortexkit-agent-identity",
  "cortexkit-anthropic-policy",

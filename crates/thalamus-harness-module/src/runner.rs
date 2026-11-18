@@ -38,6 +38,7 @@ pub(crate) mod held_ends;
 mod history;
 mod hook_times;
 pub mod host;
+pub(crate) mod host_drain;
 pub(crate) mod host_journal;
 mod host_parts;
 mod host_wait;
@@ -1848,6 +1849,7 @@ pub struct Runner {
     model_limits: Mutex<BTreeMap<String, ModelLimits>>,
     /// Each moved head whose first history intake is running, by session ([`Intake`]).
     intakes: Mutex<BTreeMap<String, Intake>>,
+    host_drains: host_drain::Drains,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     restart_display_gaps: BTreeMap<String, Cursor>,
     /// Each session's plan tool calls handed out since its newest stored reply.
@@ -2231,6 +2233,7 @@ impl Runner {
             unserved_ops: Default::default(),
             model_limits: Mutex::new(BTreeMap::new()),
             intakes: Mutex::new(BTreeMap::new()),
+            host_drains: host_drain::Drains::default(),
             wake,
             clock,
             compaction: std::sync::RwLock::new(None),

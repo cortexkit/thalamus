@@ -1661,6 +1661,25 @@ impl PiHeadHost {
         rpc.busy() == Some(false) && !self.unstored(key, rpc)
     }
 
+    pub(crate) fn quiet_for_update(&self, rpc: &Arc<PiRpc>) -> bool {
+        let key = self
+            .attached
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(key, current)| {
+                current
+                    .rpc
+                    .as_ref()
+                    .is_some_and(|(_, bound)| Arc::ptr_eq(bound, rpc))
+                    .then(|| key.clone())
+            });
+        match key {
+            Some(key) => self.quiet(&key, rpc),
+            None => rpc.busy() == Some(false),
+        }
+    }
+
     /// Whether Pi may still hold a message session `key` was given and hasn't stored yet:
     /// one handed since Pi last stored a message. A delivery whose receipt has left
     /// `handed_to_host` since (the runner took it back, or recorded it as not delivered)

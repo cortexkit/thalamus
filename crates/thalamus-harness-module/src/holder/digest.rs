@@ -471,11 +471,17 @@ pub fn restart_plan(
     let compat = decision.is_none().then(|| crate::wire::start_compat(root));
     // The next build's reasons that name `host`, from its decision's list `member`.
     let named = |host: &str, member: &str| -> Option<String> {
+        let prefix = format!("{host}:");
         decision?[member]
             .as_array()?
             .iter()
             .filter_map(serde_json::Value::as_str)
-            .find(|reason| reason.starts_with(&format!("{host}:")))
+            .find(|reason| {
+                reason
+                    .strip_prefix(super::compat::DRAIN_PREFIX)
+                    .unwrap_or(reason)
+                    .starts_with(&prefix)
+            })
             .map(str::to_owned)
     };
     let mut plan: Vec<HostAtRestart> = held
@@ -493,6 +499,10 @@ pub fn restart_plan(
                             Some(format!("left unadopted until it can be measured: {why}")),
                         ),
                         super::compat::Verdict::AdoptFlagged(why) => ("kept", Some(why)),
+                        super::compat::Verdict::Drain(why) => (
+                            "kept",
+                            Some(format!("{}{why}", super::compat::DRAIN_PREFIX)),
+                        ),
                         _ => ("kept", None),
                     }
                 }

@@ -500,6 +500,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         reask: Duration::from_secs(1),
         compat: Default::default(),
         end_runs: None,
+        update: Default::default(),
         session_files: Default::default(),
         test_hook: None,
         stdin_unknown: None,

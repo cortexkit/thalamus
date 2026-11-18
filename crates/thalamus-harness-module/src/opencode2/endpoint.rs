@@ -1518,6 +1518,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             f.ledger.clone(),
             crate::opencode2::Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
                 loader: None,
@@ -2365,6 +2366,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             f.ledger.clone(),
             crate::opencode2::Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
                 loader: None,

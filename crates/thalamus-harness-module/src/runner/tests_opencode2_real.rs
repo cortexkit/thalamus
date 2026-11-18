@@ -19,6 +19,7 @@ mod dispatched_at_restart;
 mod first_send_hooks;
 mod fork_effort;
 mod host_unavailable;
+mod host_update_drain;
 mod length_refusal;
 mod long_session_cost;
 mod marker_unseen;
@@ -349,6 +350,7 @@ impl Rig {
         }
         configure(&root, &mut providers);
         let config = crate::opencode2::Config {
+            drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable,
             plugin: version.unwrap_or_else(|| repo.join("opencode2-plugin/thalamus")),
             loader,

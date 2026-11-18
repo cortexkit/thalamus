@@ -99,6 +99,7 @@ pub(crate) struct Settings {
     /// What this build serves of a head an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
     pub compat: Arc<crate::holder::compat::Compat>,
+    pub update: drain::Settings,
     /// Ends the runs on a head's Pi, by the session file Pi ran on, with a run-ending
     /// reason; whether they were ended. `None` ends nothing (no runner, as in a test).
     pub end_runs: Option<EndRuns>,
@@ -113,6 +114,9 @@ pub(crate) struct Settings {
     #[cfg(test)]
     pub stdin_unknown: Option<Arc<tokio::sync::Notify>>,
 }
+
+#[path = "drain.rs"]
+pub(super) mod drain;
 
 /// Where a head's task is, for [`Settings::test_hook`].
 #[cfg(test)]
@@ -264,6 +268,7 @@ pub fn start(
     endpoint: std::sync::Weak<crate::pi_head::open::Endpoint>,
     health: Arc<crate::health::Health>,
     runner: std::sync::Weak<crate::runner::Runner>,
+    drain_max_minutes: u32,
 ) -> Hosted {
     let Some(hosted) = config else {
         let (listed, _) = read_records(&folder(&data));
@@ -295,6 +300,10 @@ pub fn start(
         reask: crate::holder::reask_every(),
         serve_wait: crate::holder::hello_wait(),
         compat,
+        update: drain::Settings::new(
+            runner.clone(),
+            crate::config::host_drain_max(drain_max_minutes),
+        ),
         end_runs: Some(runner_ends(runner)),
         session_files: SessionFiles::default(),
         #[cfg(test)]
@@ -305,6 +314,7 @@ pub fn start(
 }
 
 pub(crate) fn start_with(settings: Settings) -> Hosted {
+    drain::begin_listed(&settings);
     let (stop, stopped) = watch::channel(Halt::Run);
     let task = tokio::spawn(supervise(Arc::new(settings), stopped));
     Hosted {
@@ -820,6 +830,8 @@ enum RunEnd {
     Unmanaged(String),
     /// A line to Pi's stdin may be partly written, so the pipe can carry no other line.
     StdinBroken(String),
+    /// The head is quiet, or its planned host update has reached the deadline.
+    Replace { bound: bool },
 }
 
 /// The Pi a run is watched on, and how often it is asked for its state once its attach
@@ -827,6 +839,7 @@ enum RunEnd {
 struct Nudge<'a> {
     rpc: &'a Arc<PiRpc>,
     every: Duration,
+    update: drain::Watch<'a>,
 }
 
 /// Waits for the first of the holder's report of Pi's end, the attachment's loss, a stop,
@@ -857,7 +870,23 @@ async fn watch_run(
         if let Some(why) = broken.borrow_and_update().clone() {
             return RunEnd::StdinBroken(why);
         }
+        nudge.update.ready(&attach.borrow());
+        if attached.ended().is_none() && *stop.borrow() == Halt::Run {
+            if let Some(outcome) = nudge.update.outcome(nudge.rpc) {
+                return outcome;
+            }
+        }
+        let update_poll = nudge.update.deadline().map(|deadline| {
+            let now = tokio::time::Instant::now();
+            if nudge.update.launched {
+                now + nudge.every
+            } else {
+                deadline.min(now + nudge.every)
+            }
+        });
         tokio::select! {
+            _ = tokio::time::sleep_until(update_poll.unwrap_or_else(tokio::time::Instant::now)),
+                if update_poll.is_some() => {}
             changed = broken.changed(), if writing => {
                 // The pipe's writer ended with nothing to report: the attachment ended,
                 // which the branch above reports.
@@ -1535,6 +1564,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
         // A Pi whose extension isn't this build's is stopped through its holder and started
         // fresh with this build's extension. Only this head: no other host is touched.
         if let Some(found) = found.as_ref() {
+            drain::begin(&settings, &record, found);
             if let (Absence::NotProven(_), Some(why)) = (
                 record::absence(found),
                 crate::holder::client::to_replace(&settings.compat, found),
@@ -1606,6 +1636,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 continue;
             }
             (None, Classification::Ended(attached, notice)) => {
+                drain::stopping(&settings, &name, false);
                 // Pi ended while no instance was attached: its runs end by that notice, and
                 // a new Pi starts once its holder, keeper and Pi are proven gone.
                 let file = ran_on(&attached.record, &record);
@@ -1627,6 +1658,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 continue;
             }
             (None, Classification::Gone(found)) => {
+                drain::stopping(&settings, &name, false);
                 // Every process its holder recorded is proven gone: the runs on it end by
                 // the recorded reason before a new Pi starts.
                 let reason = if found.exit_reason.is_none() && lost_holder {
@@ -1660,6 +1692,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 }
             }
             (None, Classification::Absent | Classification::Live(_)) => {
+                drain::stopping(&settings, &name, false);
                 match launch_head(
                     &dir,
                     &record,
@@ -1764,11 +1797,35 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             Nudge {
                 rpc: &rpc,
                 every: settings.poll,
+                update: drain::Watch {
+                    settings: &settings,
+                    name: &name,
+                    launched,
+                },
             },
             &name,
         )
         .await;
         drop(broke);
+        if let RunEnd::Replace { bound } = end {
+            let replaced =
+                drain::replace(&settings, &record, &attached, &rpc, bound, &mut stop).await;
+            settings.host.release_pi_hashed(&hash);
+            if replaced {
+                runs_ended_for = Some(attached.record.holder.identity.clone());
+                unknown(&settings, &name, None);
+            } else {
+                unknown(
+                    &settings,
+                    &name,
+                    Some("the drained Pi head isn't proven gone after its stop".into()),
+                );
+                if !pause(settings.reask, &mut stop).await {
+                    return;
+                }
+            }
+            continue;
+        }
         // A Pi let go runs on for the next instance, and what was handed to it may still
         // land there; from any other end, nothing handed to it lands.
         if matches!(end, RunEnd::Release) {
@@ -1778,7 +1835,11 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
         }
         drop(rpc);
         match end {
+            RunEnd::Replace { .. } => {
+                unreachable!("the planned replacement is handled before release")
+            }
             RunEnd::Exited(notice) => {
+                drain::stopping(&settings, &name, false);
                 tracing::warn!(
                     target: "pi_hosted",
                     head = %name,
@@ -1820,6 +1881,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 match holder_lost(&attached.record, HOLDER_LOSS_BOUND).await {
                     // The holder and Pi are proven gone: Pi's runs end `holder_lost`.
                     Some(true) => {
+                        drain::stopping(&settings, &name, false);
                         // Its record, Gone once its keeper has exited, carries no reason.
                         lost_holder = true;
                         let file = ran_on(&attached.record, &record);
@@ -1860,6 +1922,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 failures = failures.saturating_add(1);
             }
             RunEnd::StdinBroken(why) => {
+                drain::stopping(&settings, &name, false);
                 // No command can reach this Pi any more, so its turns can't be steered,
                 // stopped or followed by another: it is stopped through its holder, its
                 // runs end by that name, and a fresh Pi starts on its session file once

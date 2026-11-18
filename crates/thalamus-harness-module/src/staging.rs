@@ -43,7 +43,7 @@ pub struct Decision {
     /// Hosts whose plugin digest the candidate can't compute: each refuses the card.
     pub unmeasured: Vec<String>,
     /// Hosts the candidate would adopt although they run settings it wouldn't launch them
-    /// with: they allow a restart, and get those settings at their next launch.
+    /// with: they allow a restart, and get those settings after draining or at another launch.
     pub flagged: Vec<String>,
 }
 
@@ -87,6 +87,9 @@ pub fn check(holders: &Path, candidate: &Compat) -> Result<Decision, String> {
         match candidate.verdict(&found) {
             Verdict::Adopt => {}
             Verdict::AdoptFlagged(reason) => decision.flagged.push(reason),
+            Verdict::Drain(reason) => decision
+                .flagged
+                .push(format!("{}{reason}", crate::holder::compat::DRAIN_PREFIX)),
             Verdict::Replace(reason) => decision.replaced.push(reason),
             Verdict::NotConfigured => decision
                 .digests

@@ -45,6 +45,7 @@ use thalamus_harness_opencode::{
     v2::Client,
 };
 
+mod drain;
 pub mod driver;
 pub mod endpoint;
 mod loader;
@@ -117,6 +118,10 @@ pub struct Config {
     /// Auth plugins, their variables and login entries for the server.
     #[serde(default)]
     pub hosts: Hosts,
+    /// How long a held server can finish its turns before a planned host update.
+    /// Zero replaces immediately.
+    #[serde(default = "crate::config::default_drain_max_minutes")]
+    pub drain_max_minutes: u32,
 }
 
 /// The server's plugins loaded before the module's own (the person's auth plugins), the
@@ -358,7 +363,6 @@ pub async fn start(
     let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
     let _ = host.driver.set(Arc::downgrade(&driver));
     let _ = host.runner.set(Arc::downgrade(runner));
-    let watcher = Watcher(tokio::spawn(watch(Arc::downgrade(&host))));
     // A session's messages are read from the server, so a module that restarts holding
     // sessions reaches the server before serving reads, not when a session next runs. A
     // server an earlier instance left under its holder is adopted, never started again; one
@@ -382,6 +386,9 @@ pub async fn start(
             if let Err(error) = host.start_server().await {
                 tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
             }
+            if host.config.drain_max_minutes == 0 && host.maybe_replace_drained().await {
+                let _ = host.start_server().await;
+            }
         }
         Ok(_) => {
             // No session or earlier holder needs adoption. The first send may
@@ -393,6 +400,7 @@ pub async fn start(
             tracing::warn!(target: "opencode2", %error, "could not tell whether OpenCode 2 sessions are recorded");
         }
     }
+    let watcher = Watcher(tokio::spawn(watch(Arc::downgrade(&host))));
     Ok(Running {
         host,
         _endpoint: endpoint,
@@ -643,6 +651,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         };
         let watch = host.watch();
         let now = tokio::time::Instant::now();
+        host.maybe_replace_drained().await;
         let client = match host.seen().await {
             Seen::Unwanted => {
                 (liveness, retry, probed) = Default::default();
@@ -2245,57 +2254,9 @@ impl Opencode2Host {
         }
         tracing::info!(target: "opencode2", holder,
             "adopted the OpenCode 2 server an earlier module instance left under its holder");
+        self.begin_drain(&attached.record);
         self.update_auth_plugins(&attached).await;
         Ok(Reached::Client(self.attached(server, attached)))
-    }
-
-    /// Stop the server `found` names, whose plugin isn't this build's (`why`), through its
-    /// holder, attached at `generation` only for that; then its runs are recorded to end
-    /// `plugin_replaced` ([`ending`]), and the next reach launches a fresh server once the
-    /// record reads Gone. A holder that
-    /// can't be reached, or a server not proven gone after its stop, leaves the server
-    /// Unknown, its runs open, and the watcher asks again.
-    async fn replace(
-        &self,
-        found: crate::holder::record::HolderRecord,
-        why: String,
-        generation: u64,
-    ) -> Result<Reached, Value> {
-        let holder = found.holder.identity.clone();
-        let attached = crate::holder::attached::Attached::attach_to_replace(
-            &self.secrets()?,
-            &found,
-            generation,
-            self.waits().0,
-            &self.compat(),
-        )
-        .await
-        .map_err(|error| {
-            self.mark_unknown(format!(
-                "its server is to be replaced ({why}), but its holder can't be reached to stop it: {error}"
-            ))
-        })?;
-        tracing::warn!(target: "opencode2", holder = holder.pid, %why,
-            "the OpenCode 2 server runs a plugin this build doesn't serve; it alone is stopped through its holder and started fresh");
-        if attached.ended().is_none() {
-            if let Err(error) = attached.stop("replaced").await {
-                tracing::warn!(target: "opencode2", %error, "the replaced OpenCode 2 server's holder refused its stop");
-            }
-            let _ = attached.end(STOP_WITHIN).await;
-        }
-        drop(attached);
-        #[cfg(test)]
-        if let Some(seam) = self.seams.after_replace_stop.get() {
-            seam().await;
-        }
-        if let Err(unproven) = self.gone_within(self.stop_within()).await {
-            return Err(self.mark_unknown(format!(
-                "its server, to be replaced ({why}), {unproven} after its stop"
-            )));
-        }
-        self.mark_known();
-        self.record_ending(&holder, crate::runner::held_ends::PLUGIN_REPLACED)?;
-        Ok(Reached::Again)
     }
 
     /// Wait, for at most `within`, until the server's holder record reads Gone or there is
@@ -2404,9 +2365,13 @@ impl Opencode2Host {
                 .collect(),
             own_compaction: true,
         };
-        let prepared = launcher::prepare_held(host, bridge, resume)
+        self.stopping_for_drain();
+        let prepared = launcher::prepare_held(host, bridge, resume, self.database_backup())
             .await
-            .map_err(failed)?;
+            .map_err(|error| match error {
+                launcher::HostError::DatabaseBackup(error) => self.mark_unknown(error.to_string()),
+                other => failed(other),
+            })?;
         // What a later build compares before it keeps this server across a restart.
         let digests = launch_digests(&self.config, self.vault_relay.get().is_some())
             .map_err(|error| unavailable(&format!("the server's digests: {error}")))?;
@@ -2526,6 +2491,9 @@ impl Opencode2Host {
             tracing::warn!(target: "opencode2", %error, "could not record the OpenCode 2 launch facts");
         }
         let client = self.attached(server, attached);
+        if matches!(ending::read(&self.ending_path()), Ok(None)) {
+            self.finish_drain();
+        }
         *self
             .login_outcomes
             .lock()
@@ -3845,6 +3813,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             ledger,
             Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 loader: None,
@@ -3936,6 +3905,7 @@ mod tests {
         let host = Opencode2Host::new(
             ledger,
             Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
                 loader: None,
@@ -3994,6 +3964,7 @@ mod tests {
         let host = Opencode2Host::new(
             ledger,
             Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
                 loader: None,
@@ -4040,6 +4011,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             ledger,
             Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.path().join("opencode"),
                 plugin: root.path().join("plugin"),
                 loader: None,
@@ -4202,6 +4174,7 @@ mod tests {
             Opencode2Host::new(
                 ledger,
                 Config {
+                    drain_max_minutes: crate::config::default_drain_max_minutes(),
                     executable: root.join("opencode"),
                     plugin: root.join("plugin"),
                     loader: loader.then(|| root.join("loader")),
@@ -4485,6 +4458,7 @@ mod tests {
         let host = Opencode2Host::new(
             ledger,
             Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 loader: None,
@@ -4582,6 +4556,7 @@ mod tests {
         let host = Opencode2Host::new(
             ledger,
             Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 loader: None,
@@ -4626,6 +4601,7 @@ mod tests {
         let host = Opencode2Host::new(
             ledger,
             Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 loader: None,

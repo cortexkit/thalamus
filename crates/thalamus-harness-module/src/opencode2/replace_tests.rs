@@ -17,6 +17,7 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
     let host = Arc::new(Opencode2Host::new(
         ledger,
         Config {
+            drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
             loader: None,
@@ -141,6 +142,7 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
     let host = Arc::new(Opencode2Host::new(
         ledger,
         Config {
+            drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
             loader: None,

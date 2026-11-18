@@ -166,6 +166,7 @@ impl Opencode2Host {
             Some(Reach::Held(current.held.endpoint.clone())),
         );
         drop(server);
+        self.finish_drain();
         if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
             runner.host_ready();
         }

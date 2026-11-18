@@ -61,6 +61,7 @@ impl Rig {
         let root = crate::tests::scratch::scratch(label);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
         let config = crate::opencode2::Config {
+            drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
             loader: None,

@@ -2130,6 +2130,7 @@ impl TestDriver {
         let host = Arc::new(Opencode2Host::new(
             ledger,
             super::Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 loader: None,
@@ -2330,6 +2331,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             ledger,
             super::super::Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 loader: None,
@@ -2380,6 +2382,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             ledger,
             super::super::Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 loader: None,
@@ -2462,6 +2465,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             ledger,
             super::super::Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 providers: json!({}),
@@ -2631,6 +2635,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             ledger,
             super::super::Config {
+                drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
                 loader: None,

@@ -241,13 +241,17 @@ fn probe_models(port: u16) -> Value {
 }
 
 async fn rig() -> Rig {
-    let pi = std::fs::canonicalize(std::env::var("PI_BIN").expect("PI_BIN names the pi binary"))
-        .unwrap();
     let commit = commit_of(
         env!("CK_THALAMUS_HARNESS_BUILD_GIT_SHA"),
         env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE"),
     )
     .expect("this test needs a clean build: its extension folder is named by the commit");
+    rig_with_commit(commit).await
+}
+
+async fn rig_with_commit(commit: String) -> Rig {
+    let pi = std::fs::canonicalize(std::env::var("PI_BIN").expect("PI_BIN names the pi binary"))
+        .unwrap();
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_test_writer()
@@ -428,6 +432,7 @@ impl Rig {
             serve_wait: Duration::from_secs(10),
             reask: Duration::from_secs(1),
             compat: Default::default(),
+            update: Default::default(),
             end_runs: Some(super::super::supervise::runner_ends(
                 std::sync::Arc::downgrade(&open_tests::runner(&self.f)),
             )),
@@ -2550,4 +2555,5 @@ async fn promoted_send_joins_the_turn(delivery: Value) {
     );
     hosted.shutdown().await;
 }
+mod host_update_drain;
 mod plugin_loader;

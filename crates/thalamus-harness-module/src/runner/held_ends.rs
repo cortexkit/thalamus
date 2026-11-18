@@ -24,9 +24,7 @@ pub(crate) const KEEPER_LOST: &str = "keeper_lost";
 /// A line to a held Pi's stdin may be partly written, so no other command could reach that
 /// Pi: the module stopped it through its holder, and starts a fresh one.
 pub(crate) const HOST_STDIN_BROKEN: &str = "host_stdin_broken";
-/// The host ran a plugin (OpenCode 2's bridge plugin, or a Pi head's extension) other
-/// than this build's, which this build must not serve: the module stopped that host alone
-/// through its holder, and launches it fresh with its own plugin.
+/// The module replaced the host for a changed plugin or at the bound of a launch update.
 pub(crate) const PLUGIN_REPLACED: &str = "plugin_replaced";
 /// A module start found every process of the host's holder proven gone, with no recorded
 /// end that says more: the daemon's containment kill, or the holder's own orphan stop.
@@ -56,7 +54,7 @@ pub(crate) enum HeldHost {
 }
 
 impl HeldHost {
-    fn runs(&self, session: &SessionRecord) -> bool {
+    pub(super) fn runs(&self, session: &SessionRecord) -> bool {
         match self {
             Self::Opencode2 => session.harness == crate::opencode2::HARNESS,
             Self::PiHead(file) => {
@@ -164,6 +162,8 @@ impl Runner {
                 continue;
             };
             let _guard = self.lock(&session_ref).await;
+            let stopping_for_update =
+                self.host_drain_phase(&read) == Some(super::host_drain::Phase::Stopping);
             let withdrawn = match next {
                 Some(next) => self.withdraw_unstored(&session_ref, &read, next).await?,
                 None => BTreeSet::new(),
@@ -228,11 +228,25 @@ impl Runner {
                         ended.push(run.run_id.clone());
                     }
                     for send in sends.iter_mut().filter(|send| {
-                        proven.contains(&send.delivery_id)
-                            && send.lineage == session.lineage
-                            && send.state == SendState::Accepted
+                        send.lineage == session.lineage && send.state == SendState::Accepted
                     }) {
-                        hand_over_withdrawn(tx, &session_ref, session, send, &mut runs, now)?;
+                        // A steer accepted just before the stop fence could still be
+                        // waiting for its first hand-over. The dead turn cannot take it.
+                        let never_handed = stopping_for_update
+                            && send.delivery == "steer"
+                            && send.prompt.is_some()
+                            && tx.delivery_receipt(&send.delivery_id)?.is_none();
+                        if proven.contains(&send.delivery_id) || never_handed {
+                            hand_over_withdrawn(
+                                tx,
+                                &session_ref,
+                                session,
+                                send,
+                                &mut runs,
+                                now,
+                                never_handed,
+                            )?;
+                        }
                     }
                     Ok(ended)
                 },
@@ -363,6 +377,7 @@ fn hand_over_withdrawn(
     send: &mut SendRecord,
     runs: &mut Vec<RunRecord>,
     now: u64,
+    never_handed: bool,
 ) -> rusqlite::Result<()> {
     // A send settled otherwise, or on a session that takes nothing more, is left to the
     // observation, which reads the receipt as `not_sent`.
@@ -376,6 +391,13 @@ fn hand_over_withdrawn(
     let Some(text) = tx
         .delivery_receipt(&send.delivery_id)?
         .map(|receipt| receipt.request.text)
+        .or_else(|| {
+            if never_handed {
+                send.prompt.clone()
+            } else {
+                None
+            }
+        })
     else {
         return Ok(());
     };
@@ -432,6 +454,9 @@ fn hand_over_withdrawn(
                 }
                 tx.leave_run(&left, &send.send_id)?;
                 let earlier = super::send::start_withdrawn_steer(send, session_ref, text);
+                if never_handed {
+                    send.redelivered = false;
+                }
                 let run = RunRecord {
                     held_calls: Vec::new(),
                     tag_rendered: session.render_tags,

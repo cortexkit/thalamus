@@ -270,6 +270,7 @@ export default {
     let host = crate::opencode2::Opencode2Host::new(
         ledger,
         crate::opencode2::Config {
+            drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
             loader: None,
@@ -431,6 +432,7 @@ async fn relayed_host(
     let host = crate::opencode2::Opencode2Host::new(
         ledger,
         crate::opencode2::Config {
+            drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
             loader: None,

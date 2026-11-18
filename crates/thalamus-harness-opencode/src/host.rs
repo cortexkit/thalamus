@@ -152,6 +152,7 @@ pub enum HostError {
     BootstrapUnsupported(String),
     UnsupportedPlatform,
     Io(io::Error),
+    DatabaseBackup(io::Error),
     StartupTimeout,
     ChildExited,
     AuthenticationRejected,
@@ -186,6 +187,7 @@ impl fmt::Display for HostError {
                 write!(f, "OpenCode host lifecycle is unsupported on this platform")
             }
             Self::Io(e) => write!(f, "OpenCode host I/O: {e}"),
+            Self::DatabaseBackup(e) => write!(f, "OpenCode database backup: {e}"),
             Self::StartupTimeout => write!(f, "OpenCode startup exceeded its 30 second budget"),
             Self::ChildExited => write!(f, "OpenCode exited before admission"),
             Self::AuthenticationRejected => {
@@ -226,7 +228,7 @@ impl fmt::Display for HostError {
 impl std::error::Error for HostError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) => Some(error),
+            Self::Io(error) | Self::DatabaseBackup(error) => Some(error),
             Self::ReadinessFailed { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
@@ -1445,10 +1447,13 @@ pub fn served_arguments(port: u16) -> Vec<String> {
 
 /// Prepare a server for its holder to start ([`HeldLaunch`]): the version probe, the private
 /// tree (resumed when `resume`), the logins and the environment, under the start budget.
+/// `before_database` can preserve the previous server's files after the isolated version
+/// probe but before setup or a login can access the server's data directory.
 pub async fn prepare_held(
     config: HostConfig,
     bridge: BridgeLaunch,
     resume: bool,
+    before_database: impl FnOnce(&str) -> io::Result<()> + Send + 'static,
 ) -> Result<HeldLaunch, HostError> {
     let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
     let probed = probe_version(&config, deadline).await?;
@@ -1461,11 +1466,20 @@ pub async fn prepare_held(
         .transpose()?;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (config, probed, bridge, resume, plugin_dir, accessor_dir);
+        let _ = (
+            config,
+            probed,
+            bridge,
+            resume,
+            plugin_dir,
+            accessor_dir,
+            before_database,
+        );
         return Err(HostError::UnsupportedPlatform);
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tokio::task::spawn_blocking(move || {
+        before_database(&probed.version).map_err(HostError::DatabaseBackup)?;
         prepare_held_sync(config, probed, bridge, resume, plugin_dir, accessor_dir)
     })
     .await

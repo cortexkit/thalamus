@@ -130,8 +130,8 @@ impl Expectation {
 /// be the one the host loaded. A launch digest that differs only means the host runs
 /// settings this build wouldn't launch it with now (a newer auth package or Node, say); the
 /// host gets them at its next launch, and stopping it for that would cut every turn on it.
-/// Loader-enabled hosts instead replace on changed launch settings; implementation-only
-/// updates keep both digests unchanged.
+/// Loader-enabled hosts instead drain and replace on changed launch settings;
+/// implementation-only updates keep both digests unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// This build's configuration doesn't name the host: it is judged on its protocols
@@ -142,6 +142,8 @@ pub enum Verdict {
     /// The plugin digest is the recorded one, but the launch digest differs or can't be
     /// computed, as the reason says: adopted and served all the same.
     AdoptFlagged(String),
+    /// Only the launch digest differs: serve the host while its existing turns finish.
+    Drain(String),
     /// The plugin digest differs, or the digests were computed another way: this build
     /// must not serve the host's plugin. The host is to be stopped and launched fresh.
     Replace(String),
@@ -149,6 +151,9 @@ pub enum Verdict {
     /// replaced, and stays Unknown until a later ask can measure it.
     Leave(String),
 }
+
+/// How staging reports a planned replacement without changing its decision shape.
+pub(crate) const DRAIN_PREFIX: &str = "drains, then replaced: ";
 
 /// The verdict the start's preflight reached for each held host, by host id, so the start
 /// can name the hosts it adopts flagged ([`Verdict::AdoptFlagged`]) once. Clones share one
@@ -325,7 +330,7 @@ impl Compat {
             Ok(_) if sidecar.as_ref().zip(self.opencode2_launch.as_ref()).is_some_and(|(s, (_, facts))| {
                 s.needs_update(facts)
             }) => Verdict::Adopt,
-            Ok(launch) if expected.replace_changed_launch => Verdict::Replace(format!(
+            Ok(launch) if expected.replace_changed_launch => Verdict::Drain(format!(
                 "{host}: launch digest {held_launch} differs from this build's {launch}"
             )),
             Err(reason) if expected.replace_changed_launch => Verdict::Leave(format!(
@@ -350,7 +355,10 @@ impl Compat {
             return Err(problems.join("; "));
         }
         match self.verdict(record) {
-            Verdict::NotConfigured | Verdict::Adopt | Verdict::AdoptFlagged(_) => Ok(()),
+            Verdict::NotConfigured
+            | Verdict::Adopt
+            | Verdict::AdoptFlagged(_)
+            | Verdict::Drain(_) => Ok(()),
             Verdict::Replace(reason) => Err(format!("to be replaced: {reason}")),
             Verdict::Leave(reason) => Err(format!("left unadopted: {reason}")),
         }
@@ -556,7 +564,7 @@ mod tests {
             .unwrap()
             .replace_changed_launch = true;
         assert!(
-            matches!(compat.verdict(&record), Verdict::Replace(why) if why.contains("launch digest"))
+            matches!(compat.verdict(&record), Verdict::Drain(why) if why.contains("launch digest"))
         );
         compat.digests.get_mut(&record.host_id).unwrap().launch = Ok(record.launch_digest.clone());
         assert_eq!(compat.verdict(&record), Verdict::Adopt);
