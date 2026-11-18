@@ -866,6 +866,9 @@ pub struct Opencode2Host {
     /// How the watcher keeps the server up; tests shorten it.
     watch: Mutex<Watch>,
     attached: Mutex<BTreeMap<String, Attached>>,
+    /// Whether the driver has taken its first catch-up snapshot of `attached`. Both
+    /// the snapshot and a new binding's check use the `attached` lock.
+    caught_up: std::sync::atomic::AtomicBool,
     /// Each session's finished messages from the runner's window on, oldest first, read
     /// once from the server and then extended with the ones it adds, so a step reads only
     /// what is new and holds only the window. Memory only, within a byte budget; the
@@ -1313,6 +1316,7 @@ impl Opencode2Host {
             shut_down: std::sync::atomic::AtomicBool::new(false),
             watch: Mutex::new(Watch::default()),
             attached: Mutex::new(BTreeMap::new()),
+            caught_up: std::sync::atomic::AtomicBool::new(false),
             transcripts: tokio::sync::Mutex::new(Transcripts::default()),
             limits: Mutex::new(BTreeMap::new()),
             inputs: Mutex::new(BTreeMap::new()),
@@ -2622,6 +2626,28 @@ impl Opencode2Host {
             .collect()
     }
 
+    /// The native ids the holder's catch-up will wake. A binding added after the
+    /// snapshot must schedule its own pass instead of waiting for another event.
+    fn catch_up_sessions(&self) -> Vec<String> {
+        let attached = self.attached.lock().unwrap();
+        self.caught_up
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        attached
+            .values()
+            .map(|entry| entry.session.0.clone())
+            .collect()
+    }
+
+    /// Add a binding, returning whether an existing session missed startup catch-up.
+    fn attach_session(&self, key: &str, entry: Attached, created: bool) -> bool {
+        let mut attached = self.attached.lock().unwrap();
+        let already = attached
+            .get(key)
+            .is_some_and(|old| old.session == entry.session);
+        attached.insert(key.to_owned(), entry);
+        !created && !already && self.caught_up.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The running server's client, if the server is up, without starting it.
     pub(crate) async fn running_client(&self) -> Option<Arc<Client>> {
         self.server
@@ -3354,14 +3380,22 @@ impl Host for Opencode2Host {
                 }
             }
         }
-        self.attached.lock().unwrap().insert(
-            key.into(),
+        let needs_catch_up = self.attach_session(
+            key,
             Attached {
                 session: SessionId(native.0.clone()),
                 reference: launch.session_ref.clone(),
                 directory: launch.project_root.clone(),
             },
+            created,
         );
+        // Recovery can reattach the session after the holder's first catch-up. Queue
+        // its normal driver pass without waiting for any host I/O here.
+        if needs_catch_up {
+            if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
+                driver.wake(&native.0);
+            }
+        }
         Ok(Launched {
             session: SessionHandle {
                 id: SessionId(native.0.clone()),
@@ -4546,6 +4580,41 @@ mod tests {
         host.transcripts.lock().await.keep("ses_a", stale);
         host.events_connected(&["ses_a".to_owned()]).await;
         assert!(host.transcripts.lock().await.held.is_empty());
+    }
+
+    #[test]
+    fn an_existing_session_gets_one_startup_wake_in_either_order() {
+        let root = crate::tests::scratch::scratch("opencode2-catch-up-order");
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = || {
+            Opencode2Host::new(
+                ledger.clone(),
+                Config {
+                    drain_max_minutes: crate::config::default_drain_max_minutes(),
+                    executable: root.join("opencode"),
+                    plugin: root.join("plugin"),
+                    loader: None,
+                    providers: json!({}),
+                    hosts: Default::default(),
+                },
+                &root,
+            )
+        };
+        let binding = || Attached {
+            session: SessionId("ses_existing".into()),
+            reference: "ref-existing".into(),
+            directory: root.to_string_lossy().into_owned(),
+        };
+
+        let early = host();
+        assert!(!early.attach_session("key", binding(), false));
+        assert_eq!(early.catch_up_sessions(), ["ses_existing"]);
+
+        let late = host();
+        assert!(late.catch_up_sessions().is_empty());
+        assert!(late.attach_session("key", binding(), false));
+        assert!(!late.attach_session("key", binding(), false));
+        assert!(!late.attach_session("new-key", binding(), true));
     }
 
     /// Stopping or deleting a session drops the transcript the host kept for it.

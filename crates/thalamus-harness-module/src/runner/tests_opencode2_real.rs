@@ -439,6 +439,31 @@ impl Rig {
         crate::opencode2::Running,
         tokio::task::JoinHandle<()>,
     ) {
+        let (runner, running, watcher) = Self::open_with_watcher(
+            store, ledger, config, root, provider, mc, generation, waits, vault, secrets, true,
+        )
+        .await;
+        (runner, running, watcher.unwrap())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_with_watcher(
+        store: &Arc<cortexkit_store::SqliteStore>,
+        ledger: &crate::management::SharedLedger,
+        config: &crate::opencode2::Config,
+        root: &std::path::Path,
+        provider: &Arc<FakeProvider>,
+        mc: Option<&Arc<super::test_providers::Mc>>,
+        generation: u64,
+        waits: Option<(std::time::Duration, std::time::Duration)>,
+        vault: Option<&RigVault>,
+        secrets: &crate::module_secrets::Secrets,
+        watch: bool,
+    ) -> (
+        Arc<Runner>,
+        crate::opencode2::Running,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
         let host = Arc::new(crate::opencode2::Opencode2Host::new(
             ledger.clone(),
             config.clone(),
@@ -491,7 +516,7 @@ impl Rig {
             super::test_providers::attach_to_runner(&runner, store, mc);
         }
         // As a module start does: the watcher ends runs whose host went quiet.
-        let watcher = runner.spawn_watcher();
+        let watcher = watch.then(|| runner.spawn_watcher());
         let running = crate::opencode2::start(&runner, host.clone())
             .await
             .unwrap();
@@ -501,9 +526,16 @@ impl Rig {
     /// Stop the module and start it again over the same store, as a deploy does: the old
     /// server stops, a new runner and server come up, and restart recovery runs.
     async fn restart(&mut self) {
+        self.restart_with_catch_up_first(false).await;
+    }
+
+    /// If `catch_up_first`, keep recovery (including the runner watcher) from attaching
+    /// sessions until the driver's first catch-up, then withhold events that would
+    /// otherwise schedule another driver pass.
+    async fn restart_with_catch_up_first(&mut self, catch_up_first: bool) {
         self.running.shutdown().await;
         self._watcher.abort();
-        let (runner, running, watcher) = Self::open(
+        let (runner, running, watcher) = Self::open_with_watcher(
             &self.store,
             &self.ledger,
             &self.config,
@@ -514,6 +546,7 @@ impl Rig {
             None,
             self.vault.as_ref(),
             &self.secrets,
+            !catch_up_first,
         )
         .await;
         running
@@ -521,10 +554,27 @@ impl Rig {
             .start_server()
             .await
             .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
+        if catch_up_first {
+            let driver = running.driver();
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while driver.stream_connections() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the driver's first catch-up never ran");
+            let hosted = running.host().hosted_sessions();
+            assert!(
+                hosted.is_empty(),
+                "a binding recovered before catch-up: {hosted:?}"
+            );
+            tracing::info!(target: "opencode2_test", "the holder's first catch-up ran before any session reattached");
+            driver.keep_stream_down(true);
+        }
         runner.background_recovery().await;
+        self._watcher = watcher.unwrap_or_else(|| runner.spawn_watcher());
         self.runner = runner;
         self.running = running;
-        self._watcher = watcher;
     }
 
     /// Start the module again over the same store as a stop that keeps the hosts leaves it:

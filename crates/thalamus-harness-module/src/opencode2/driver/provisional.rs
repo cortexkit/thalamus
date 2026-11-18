@@ -22,12 +22,6 @@
 //! earlier build pinned to a body the server has since changed.
 use super::*;
 
-/// For tests: the sessions whose newest reply the driver never checks, as builds before
-/// the check behaved, so a test can leave a reply pinned to its earlier body.
-#[cfg(test)]
-pub(crate) static UNCHECKED: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
-    std::sync::LazyLock::new(Default::default);
-
 /// What the driver knows of a session's newest stored reply ([`Driver::newest_replies`]).
 /// A session with no entry has a newest reply not checked since the driver started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +47,10 @@ impl Driver {
         read_at: crate::runner::DispatchMark,
     ) -> Result<bool, Failure> {
         #[cfg(test)]
-        if UNCHECKED.lock().unwrap().contains(native) {
+        if self
+            .skip_reply_checks
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return Ok(false);
         }
         let stored = |detail: String| Failure::Ingest { detail, at: None };

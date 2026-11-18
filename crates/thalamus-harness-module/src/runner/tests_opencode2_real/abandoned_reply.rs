@@ -374,16 +374,15 @@ async fn real_opencode2_takes_in_again_a_cut_reply_whose_call_the_next_turn_inte
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body() {
-    use crate::opencode2::driver::provisional::UNCHECKED;
     let mut rig = Rig::start_with("real-opencode2-cut-call-start", Some(Arc::default())).await;
     let binding = rig.binding("ses_cutcallstart");
     let cut = cut_mid_call(&rig, &binding).await;
-    UNCHECKED.lock().unwrap().insert(cut.native.clone());
-    // A turn whose model answers only after 30 seconds: before its model request, OpenCode
-    // marks the cut reply's call interrupted, which changes the reply's row after the
-    // module stored it, and the compaction provider's read of the reply is then refused,
-    // so the step is refused and nothing newer is stored: the state the session this
-    // repairs was in.
+    rig.running
+        .driver()
+        .skip_reply_checks
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // OpenCode interrupts the cut reply's call before the model answers. Stall that
+    // answer so no newer reply can replace the cut one as the newest stored reply.
     started(
         &rig,
         &binding,
@@ -413,11 +412,11 @@ async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body()
         "the pinned reply is not the newest the module stores"
     );
     let version = history_version(&rig, &cut.reference);
-    UNCHECKED.lock().unwrap().remove(&cut.native);
-    rig.restart().await;
+    // Reproduce a startup where the holder's catch-up sees no attached sessions.
+    // No subsequent event should be needed to make the pinned reply readable again.
+    rig.restart_with_catch_up_first(true).await;
     // The start's first pass over the session takes the pinned reply in again, in a rewrite
-    // that raises the history version, and reads serve it. (The new server may change the
-    // reply once more a moment later, when the module ends the stalled turn's run there.)
+    // that raises the history version, and reads serve it.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         if history_version(&rig, &cut.reference) > version {
@@ -432,6 +431,7 @@ async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body()
         );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+    rig.running.driver().keep_stream_down(false);
     let status = rig
         .turn(
             &binding,

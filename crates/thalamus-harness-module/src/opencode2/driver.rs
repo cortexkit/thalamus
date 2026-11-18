@@ -89,6 +89,9 @@ pub struct Driver {
     /// before it was final, so it may still change on the server ([`provisional`]). A
     /// session not listed has a newest reply not checked since the driver started.
     newest_replies: Mutex<HashMap<String, provisional::NewestReply>>,
+    /// For tests: simulate an earlier driver that never checked for changed replies.
+    #[cfg(test)]
+    pub(crate) skip_reply_checks: std::sync::atomic::AtomicBool,
     /// For tests: `true` keeps the event stream down (it is left, and not connected
     /// again until this is `false`), and how many times it connected.
     #[cfg(test)]
@@ -115,6 +118,8 @@ impl Driver {
             seqs: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
             newest_replies: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            skip_reply_checks: Default::default(),
             live: Mutex::new(HashMap::new()),
             #[cfg(test)]
             stream_down: tokio::sync::watch::channel(false).0,
@@ -273,7 +278,7 @@ impl Driver {
         for queue in queues {
             queue.reconnected();
         }
-        for (_, _, native) in self.host.hosted_sessions() {
+        for native in self.host.catch_up_sessions() {
             self.wake(&native);
         }
         #[cfg(test)]
