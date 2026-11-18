@@ -13,6 +13,7 @@ mod abandoned_reply;
 mod account_wait;
 mod aft_notices;
 mod agent_streams;
+mod attest;
 mod auth_plugins;
 mod first_send_hooks;
 mod fork_effort;
