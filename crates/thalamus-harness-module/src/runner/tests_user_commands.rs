@@ -33,7 +33,8 @@ async fn a_hosted_sessions_provider_feeds_are_drained_with_nothing_waiting() {
             .lock()
             .unwrap()
             .push(json!({"kind":"result","event_id":format!("old-{i}"),
-            "call_key":format!("gone-{i}"),"result":{"content":[]}}));
+            "call_key":format!("gone-{i}"),"custodian":format!("reserved:{}", crate::MODULE_ID),
+            "result":{"content":[]}}));
     }
     f.runner.sweep().await;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
