@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
     call::SchemaPin,
     catalog::{check_reply, reply_deadline_ms, CatalogAnswer, CatalogRequest, CatalogTool},
+    errors::{is_transient, withdraw_retry_delay_ms, WITHDRAW_PENDING},
     result::ResultFormat,
     withdraw::{CompletedResult, StartedOutcome, WithdrawAnswer, WithdrawArguments},
 };
@@ -168,6 +169,21 @@ impl From<Outcome> for RouteOpenError {
         Self {
             outcome,
             refusal: None,
+        }
+    }
+}
+
+impl RouteOpenError {
+    pub(crate) fn withdraw_outcome(self) -> Outcome {
+        // A regular tool open can flatten a typed refusal to unavailable. Keep the
+        // code here so a withdrawal can tell a terminal refusal from a lost route.
+        match self.refusal.and_then(|refusal| refusal.code) {
+            Some(code) => Outcome::ProviderError {
+                code,
+                message: String::new(),
+                detail: Value::Null,
+            },
+            None => self.outcome,
         }
     }
 }
@@ -500,6 +516,7 @@ pub(crate) struct CallIdentity<'a> {
 }
 
 /// A call's durable record, as the lane running the call updates it.
+#[async_trait]
 pub(crate) trait CallLog: Send + Sync {
     /// The provider holds the call: its result comes on the provider's late-results feed.
     fn held(&self);
@@ -507,10 +524,9 @@ pub(crate) trait CallLog: Send + Sync {
     /// that takes the provider's stored feed entries for the call, so the result is never
     /// lost between the two.
     fn late(&self, outcome: &Outcome);
-    /// The held call was withdrawn from its provider ([`OwnerLane::withdraw`]), which
-    /// answered `answer`: the provider's reply as it came, or, when none came,
-    /// `{"unanswered": <why>}`.
-    fn withdrawal(&self, answer: &Value);
+    /// Record a withdrawal reply (or `{"unanswered": <why>}`). While the provider
+    /// has not confirmed the stop, record the retry time but leave the outcome open.
+    async fn withdrawal(&self, answer: &Value, outcome: Option<&Outcome>);
     /// The provider handed the call back on the person's steer, and the call ends now on
     /// `outcome`, its interim content, while the work goes on at the provider. Record that
     /// outcome with `call`, in one write, so the call's later result still reaches the
@@ -521,24 +537,31 @@ pub(crate) trait CallLog: Send + Sync {
     }
 }
 
-/// How long a provider has to answer a `tool.withdraw`, and how many times one is sent
-/// when the route refuses it with an error the contract says may clear by itself
-/// (`errors::is_transient`).
+/// Budget per request, and limit on transient refusals before the provider accepts
+/// the withdrawal. An accepted withdrawal has no attempt limit.
 const WITHDRAW_BUDGET: Duration = Duration::from_secs(10);
 const WITHDRAW_ATTEMPTS: u32 = 3;
 
 /// Ask for a call's withdrawal on its existing route, or open one to the same provider
-/// under the call's scope. Only a transient route refusal warrants another attempt.
+/// under the call's scope. After `withdraw_pending`, keep asking until an answer or
+/// terminal refusal, even if the route goes away in the meantime.
 pub(crate) async fn request_withdraw<
     F: std::future::Future<Output = Result<OpenedRoute, Outcome>>,
 >(
     route: Option<&Arc<dyn Route>>,
     open: impl Fn() -> F,
     arguments: WithdrawArguments,
+    pending: &mut bool,
+    log: Option<&dyn CallLog>,
 ) -> Result<Value, String> {
     let body = json!({"name": cortexkit_role_tool_provider::ops::TOOL_WITHDRAW,
         "arguments": arguments});
-    for attempt in 1..=WITHDRAW_ATTEMPTS {
+    let mut attempts = 0;
+    let mut backoff_ms = 1_000;
+    loop {
+        if !*pending {
+            attempts += 1;
+        }
         let sent = if let Some(route) = route.filter(|route| !route.is_closed()) {
             route.request(body.clone(), WITHDRAW_BUDGET).await
         } else {
@@ -554,17 +577,37 @@ pub(crate) async fn request_withdraw<
         };
         match sent {
             Ok(answer) => return Ok(answer),
-            Err(Outcome::ProviderError { code, .. })
-                if cortexkit_role_tool_provider::errors::is_transient(&code)
-                    && attempt < WITHDRAW_ATTEMPTS =>
-            {
+            Err(Outcome::ProviderError {
+                code,
+                message,
+                detail,
+            }) if code == WITHDRAW_PENDING => {
+                let error = subc_protocol::ErrorBody::new(code, message).with_detail(detail);
+                let delay_ms = withdraw_retry_delay_ms(&error, backoff_ms);
+                let next = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+                *pending = true;
+                if let Some(log) = log {
+                    log.withdrawal(
+                        &json!({"unanswered": WITHDRAW_PENDING, "retry_at": crate::now().0 + delay_ms}),
+                        None,
+                    ).await;
+                }
+                tokio::time::sleep_until(next).await;
+            }
+            Err(Outcome::ProviderError { code, .. }) if !is_transient(&code) => return Err(code),
+            Err(_) if *pending => {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            Err(Outcome::ProviderError { .. }) if attempts < WITHDRAW_ATTEMPTS => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             Err(Outcome::ProviderError { code, .. }) => return Err(code),
-            Err(_) => break,
+            Err(_) => return Err("withdraw_unanswered".to_owned()),
+        }
+        if *pending {
+            backoff_ms = (backoff_ms * 2).min(60_000);
         }
     }
-    Err("withdraw_unanswered".to_owned())
 }
 
 /// Relays may wrap the answer body in `result`. A completed answer's own `result`
@@ -594,6 +637,47 @@ pub(crate) fn withdraw_result(answer: WithdrawAnswer) -> Result<Outcome, Withdra
         }),
         answer => Err(answer),
     }
+}
+
+/// Settle a stopped call from its final withdrawal reply. Neither an unrecognized
+/// answer nor a terminal error proves that the call stopped.
+pub(crate) async fn finish_withdrawal(
+    reply: Result<Value, String>,
+    log: Option<&dyn CallLog>,
+    bound: impl FnOnce(Outcome) -> Outcome,
+) -> Outcome {
+    let (recorded, outcome) = match reply {
+        Ok(reply) => {
+            let answer = withdraw_answer_body(&reply);
+            let outcome = match WithdrawAnswer::decode(answer).map(withdraw_result) {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. })) => {
+                    Outcome::Cancelled
+                }
+                Ok(Err(WithdrawAnswer::AlreadyStarted { .. })) => Outcome::OutcomeUnknown {
+                    code: "withdraw_already_started".into(),
+                },
+                Ok(Err(WithdrawAnswer::UnknownCall)) => Outcome::OutcomeUnknown {
+                    code: "withdraw_unknown_call".into(),
+                },
+                _ => Outcome::OutcomeUnknown {
+                    code: "withdraw_unclassified".into(),
+                },
+            };
+            (answer.clone(), outcome)
+        }
+        Err(why) => (
+            json!({"unanswered": why}),
+            Outcome::OutcomeUnknown {
+                code: "withdraw_unanswered".into(),
+            },
+        ),
+    };
+    let outcome = bound(outcome);
+    if let Some(log) = log {
+        log.withdrawal(&recorded, Some(&outcome)).await;
+    }
+    outcome
 }
 
 /// What a call of one tool is sent under ([`Lane::dispatch_facts`]).
@@ -1977,46 +2061,20 @@ impl OwnerLane {
         &self,
         route: &Arc<dyn Route>,
         session: &SessionHandle,
+        tool: &CatalogTool,
         call_id: &str,
         log: Option<&dyn CallLog>,
     ) -> Outcome {
+        let mut pending = false;
         let reply = request_withdraw(
             Some(route),
             || self.open_for(session),
             WithdrawArguments::new(call_id),
+            &mut pending,
+            log,
         )
-        .await
-        .map(|reply| withdraw_answer_body(&reply).clone());
-        let recorded = match &reply {
-            Ok(answer) => answer.clone(),
-            Err(why) => json!({"unanswered": why}),
-        };
-        if let Some(log) = log {
-            log.withdrawal(&recorded);
-        }
-        let outcome = match reply.as_ref().map(WithdrawAnswer::decode) {
-            Ok(Ok(answer)) => match withdraw_result(answer) {
-                Ok(outcome) => outcome,
-                Err(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. }) => {
-                    Outcome::Cancelled
-                }
-                Err(WithdrawAnswer::AlreadyStarted { .. }) => Outcome::OutcomeUnknown {
-                    code: "withdraw_already_started".into(),
-                },
-                Err(WithdrawAnswer::UnknownCall) => Outcome::OutcomeUnknown {
-                    code: "withdraw_unknown_call".into(),
-                },
-                Err(_) => Outcome::OutcomeUnknown {
-                    code: "withdraw_unclassified".into(),
-                },
-            },
-            Ok(Err(_)) => Outcome::OutcomeUnknown {
-                code: "withdraw_unclassified".into(),
-            },
-            Err(_) => Outcome::OutcomeUnknown {
-                code: "withdraw_unanswered".into(),
-            },
-        };
+        .await;
+        let outcome = finish_withdrawal(reply, log, |outcome| bounded(tool, outcome)).await;
         self.held
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2129,12 +2187,13 @@ impl OwnerLane {
         }))
     }
 
-    /// Open a route to this module for `session`, bound as [`tool_bind`] says.
+    /// Reopen the original scope and bind, retaining typed refusals for withdrawal.
     async fn open_for(&self, session: &SessionHandle) -> Result<OpenedRoute, Outcome> {
         let bind = tool_bind(&session.native_id.0, self.bind.as_ref());
         self.provider
-            .open(&self.module_id, Some(&bind), Some(&self.scope))
+            .open_detailed(&self.module_id, Some(&bind), Some(&self.scope))
             .await
+            .map_err(RouteOpenError::withdraw_outcome)
     }
     fn deadline(tool: &CatalogTool, args: &Value) -> u64 {
         // reply_deadline_ms takes the greater of its result and the fallback.
@@ -2343,7 +2402,10 @@ impl OwnerLane {
                         // The provider held the call instead: the held reply ended the
                         // request, so the stop reaches the call only by withdrawing it.
                         match held_reason(tool, value) {
-                            Some(_) => self.withdraw(&route, &session, call_id, identity.log).await,
+                            Some(_) => {
+                                self.withdraw(&route, &session, tool, call_id, identity.log)
+                                    .await
+                            }
                             None => Outcome::Cancelled,
                         }
                     } else if let Some(reason) = held_reason(tool, value) {
@@ -2364,7 +2426,7 @@ impl OwnerLane {
                             biased;
                             // The held reply ended the request, so a CANCEL no longer
                             // reaches the call: it is withdrawn.
-                            _ = &mut cancelled => self.withdraw(&route, &session, call_id, identity.log).await,
+                            _ = &mut cancelled => self.withdraw(&route, &session, tool, call_id, identity.log).await,
                             result = self.await_held_result(&route, &session, call_id) => {
                                 let outcome = bounded(tool, Outcome::Completed { result });
                                 match identity.log {

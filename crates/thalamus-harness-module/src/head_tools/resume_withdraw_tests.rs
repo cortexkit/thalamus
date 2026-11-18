@@ -40,7 +40,11 @@ fn scope(hosted: &Hosted) -> crate::management::SessionScope {
 }
 
 async fn wait(hosted: &Hosted, tools: &HeadTools, call: &Value) -> Value {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    wait_within(hosted, tools, call, Duration::from_secs(8)).await
+}
+
+async fn wait_within(hosted: &Hosted, tools: &HeadTools, call: &Value, limit: Duration) -> Value {
+    tokio::time::timeout(limit, async {
         loop {
             let reply = hosted.call_on(tools, ToolOp::Wait, call).await.unwrap();
             if reply["pending"] != true {
@@ -73,6 +77,122 @@ fn route_error(code: &str) -> Outcome {
         message: code.into(),
         detail: Value::Null,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdraw_pending_stays_open_until_the_provider_confirms_it() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted
+        .provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    let pending = Outcome::ProviderError {
+        code: "withdraw_pending".into(),
+        message: "stop not confirmed".into(),
+        detail: json!({"retry_after_ms": 5_000}),
+    };
+    let final_answer = json!({"answer":"withdrawn"});
+    hosted.provider.withdraw_replies.lock().unwrap().insert(
+        "aft".into(),
+        [
+            Err(pending),
+            Err(Outcome::DeadlineExceeded),
+            Err(route_error("module_warming")),
+            Err(route_error("withdraw_pending")),
+            Ok(final_answer.clone()),
+        ]
+        .into(),
+    );
+    let call = bash("withdraw_pending", json!({"command":"touch notes"}));
+    let key = call["call_key"].as_str().unwrap();
+    let execute = hosted.execute(call.clone()).await.unwrap();
+    assert_eq!(execute, json!({"pending": true}));
+    assert_eq!(hosted.record(key).unwrap().state, CallState::Held);
+    assert_eq!(
+        hosted.call_on(&hosted.tools, ToolOp::Cancel, &call).await,
+        Ok(json!({"accepted": true}))
+    );
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    assert_eq!(withdraws(&hosted).len(), 1, "retried before the delay hint");
+    let record = hosted.record(key).unwrap();
+    assert_eq!(record.state, CallState::Held);
+    let saved = record.withdrawal.unwrap();
+    assert_eq!(saved["unanswered"], "withdraw_pending");
+    assert!(saved["retry_at"].as_u64().is_some());
+    assert_eq!(record.outcome, None);
+
+    let answer = wait_within(&hosted, &hosted.tools, &call, Duration::from_secs(20)).await;
+    assert_eq!(answer["result"], json!({"outcome":"cancelled"}));
+    let record = hosted.record(key).unwrap();
+    assert_eq!(record.state, CallState::Done);
+    assert_eq!(record.withdrawal, Some(final_answer));
+    assert_eq!(record.outcome.as_ref(), Some(&answer["result"]));
+    let request = json!({"name":"tool.withdraw", "arguments":{"call_key":key}});
+    assert_eq!(withdraws(&hosted), vec![request; 5]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_resumes_withdraw_pending_instead_of_waiting_for_a_late_result() {
+    let hosted = hosted().await;
+    let call = bash("withdraw_pending_restart", json!({"command":"touch notes"}));
+    let mut original_scope = scope(&hosted);
+    original_scope.epoch += 1;
+    let record = seed(&hosted, &call, &original_scope);
+    assert!(hosted
+        .runner
+        .tool_call_held(
+            &hosted.reference,
+            &record.call_key,
+            &record.incarnation,
+            record.dispatches
+        )
+        .unwrap());
+    assert!(hosted
+        .runner
+        .record_withdrawal(
+            &hosted.reference,
+            &record.call_key,
+            &record.incarnation,
+            record.dispatches,
+            &json!({"unanswered":"withdraw_pending"}),
+        )
+        .unwrap());
+    let final_answer = json!({"answer":"withdrawn"});
+    hosted.provider.withdraw_replies.lock().unwrap().insert(
+        "aft".into(),
+        [Err(Outcome::DeadlineExceeded), Ok(final_answer.clone())].into(),
+    );
+
+    let tools = hosted.restarted();
+    let answer = wait(&hosted, &tools, &call).await;
+    assert_eq!(answer["result"], json!({"outcome":"cancelled"}));
+    let saved = hosted.record(&record.call_key).unwrap();
+    assert_eq!(saved.state, CallState::Done);
+    assert_eq!(saved.withdrawal, Some(final_answer));
+    assert_eq!(saved.outcome.as_ref(), Some(&answer["result"]));
+    assert_eq!(saved.dispatches, 1);
+    assert_eq!(hosted.runs("bash"), 0);
+    assert_eq!(
+        withdraws(&hosted),
+        vec![
+            json!({"name":"tool.withdraw", "arguments": {
+                "call_key":record.provider_key, "carrier":format!("reserved:{}", crate::MODULE_ID)
+            }});
+            2
+        ],
+    );
+    assert!(hosted
+        .provider
+        .opened
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, bind, scope)| {
+            module == "aft" && bind.as_deref() == Some(SESSION) && scope == &original_scope
+        }));
 }
 
 #[tokio::test(start_paused = true)]

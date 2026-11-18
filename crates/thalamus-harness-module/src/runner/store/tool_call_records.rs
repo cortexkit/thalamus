@@ -108,12 +108,20 @@ pub(crate) struct ToolCallRecord {
     /// The provider's answer to the call's withdrawal (`tool.withdraw`), when the host
     /// stopped the call while its provider held it: `withdrawn` or `refused` (it never
     /// ran), `completed`, `already_started`, or any other reply as it came. A withdrawal
-    /// with no answer is `{"unanswered": <why>}`, which proves nothing about whether the
-    /// call stopped.
+    /// with no final answer is `{"unanswered": <why>}`, which proves nothing about whether
+    /// the call stopped. `withdraw_pending` also records the next retry's epoch milliseconds.
     pub withdrawal: Option<Value>,
 }
 
 impl ToolCallRecord {
+    /// The provider accepted the withdrawal but has yet to give a definitive answer.
+    /// A stopped or expired host request does not cancel the withdrawal itself.
+    pub(crate) fn withdrawal_retry_at(&self) -> Option<u64> {
+        let withdrawal = self.withdrawal.as_ref()?;
+        (withdrawal["unanswered"] == cortexkit_role_tool_provider::errors::WITHDRAW_PENDING)
+            .then(|| withdrawal["retry_at"].as_u64().unwrap_or_default())
+    }
+
     /// Whether this record says the module stopped the call before its provider answered
     /// it: a stop withdrew the call from a provider holding it, or cut off the module's
     /// request to the provider, which is then recorded as the outcome `cancelled`. The
@@ -305,8 +313,8 @@ impl Tx<'_> {
         Ok(changed)
     }
 
-    /// The provider answered call `key`'s withdrawal `answer`, while the call was out as
-    /// sent the `dispatches`-th time by `incarnation`.
+    /// Record the latest reply (including a pending withdrawal) for call `key`, while
+    /// the call was out as sent the `dispatches`-th time by `incarnation`.
     pub(crate) fn record_withdrawal(
         &self,
         key: &str,

@@ -175,12 +175,13 @@ struct Log {
     noticed: Arc<AtomicBool>,
 }
 
+#[async_trait]
 impl CallLog for Log {
     fn held(&self) {
         self.held.store(true, Ordering::SeqCst);
     }
     fn late(&self, _: &Outcome) {}
-    fn withdrawal(&self, _: &Value) {}
+    async fn withdrawal(&self, _: &Value, _: Option<&Outcome>) {}
     fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
         *self.yielded.lock().unwrap() = Some((call.clone(), outcome.clone()));
         let noticed = self.noticed.clone();

@@ -24,15 +24,15 @@ thalamus-harness-module = { path = "../../crates/thalamus-harness-module", featu
 subc-protocol = "=0.37.2"
 subc-transport = "=0.18.0"
 subc-os = "=0.1.41"
-cortexkit-role-tool-provider = "=0.15.10"
+cortexkit-role-tool-provider = "=0.15.12"
 serde_json = "1"
 base64 = "0.22"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 
 [dev-dependencies]
-cortexkit-role-llm-runner-conformance = "=0.17.75"
-cortexkit-role-llm-runner = "=0.8.62"
+cortexkit-role-llm-runner-conformance = "=0.17.77"
+cortexkit-role-llm-runner = "=0.8.63"
 cortexkit-role-harness = "=0.1.0"
 thalamus-harness-opencode = { path = "../../crates/thalamus-harness-opencode" }
 cortexkit-test-support = "0.1.6"

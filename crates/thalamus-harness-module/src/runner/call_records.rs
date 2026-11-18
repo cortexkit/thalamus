@@ -138,6 +138,26 @@ impl Runner {
         })
     }
 
+    /// Replace the pending withdrawal with its final reply and settle the call in
+    /// one write, so a restart can neither lose the retry nor repeat a settled call.
+    pub(crate) fn settle_withdrawal(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        answer: &Value,
+        outcome: &Value,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            let now = crate::now().0;
+            if !tx.record_withdrawal(key, incarnation, dispatches, answer, now)? {
+                return Ok(false);
+            }
+            tx.settle_tool_call(key, incarnation, dispatches, outcome, now)
+        })
+    }
+
     /// Call `key`'s result was lost ([`store::Tx::lose_tool_call`]).
     pub(crate) fn lose_tool_call(
         &self,
@@ -194,6 +214,13 @@ impl Runner {
         dispatches: u64,
     ) -> Result<bool, Error> {
         self.store.write(session_ref, |tx| {
+            // An accepted withdrawal is still reachable after restart and must stay open.
+            if tx
+                .tool_call_record(key)?
+                .is_some_and(|record| record.withdrawal_retry_at().is_some())
+            {
+                return Ok(false);
+            }
             tx.tool_call_unknown(key, incarnation, dispatches, crate::now().0)
         })
     }

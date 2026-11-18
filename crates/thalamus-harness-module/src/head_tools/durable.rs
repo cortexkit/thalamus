@@ -5,15 +5,16 @@
 //! answered from the record, whatever the session's plan or catalog says by then.
 //!
 //! A call an earlier run of the module sent lost its provider's direct answer with that
-//! run. A held one still gets its result from the provider's late-results feed. A
+//! run. An accepted withdrawal resumes first. Otherwise a held call gets its result
+//! from the provider's late-results feed. A
 //! tool declared `pure` when sent may be sent again under a new key. For any other
 //! unanswered call, ask its provider to withdraw it before waiting on the feed.
 use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::{
-    bounded_late, deliver_late_notice, late_waiter, read_late_once, request_withdraw,
-    stored_late_result, withdraw_answer_body, withdraw_result, CallLog, HandedBack, LateSource,
-    NoticeDone, RouteSource, RELAY_MARGIN_MS,
+    bounded_late, deliver_late_notice, finish_withdrawal, late_waiter, read_late_once,
+    request_withdraw, stored_late_result, withdraw_answer_body, withdraw_result, CallLog,
+    HandedBack, LateSource, NoticeDone, RouteOpenError, RouteSource, RELAY_MARGIN_MS,
 };
 use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
 use cortexkit_role_tool_provider::withdraw::{WithdrawAnswer, WithdrawArguments};
@@ -208,6 +209,7 @@ struct RecordLog {
     dispatches: u64,
 }
 
+#[async_trait::async_trait]
 impl CallLog for RecordLog {
     fn held(&self) {
         if let Err(error) = self.runner.tool_call_held(
@@ -220,15 +222,35 @@ impl CallLog for RecordLog {
         }
     }
 
-    fn withdrawal(&self, answer: &Value) {
-        if let Err(error) = self.runner.record_withdrawal(
-            &self.reference,
-            &self.key,
-            &self.incarnation,
-            self.dispatches,
-            answer,
-        ) {
-            tracing::warn!(target: "head_tools", key = %self.key, %error, "a withdrawal's answer was not recorded");
+    async fn withdrawal(&self, answer: &Value, outcome: Option<&Outcome>) {
+        let outcome = outcome.map(outcome_json);
+        loop {
+            let saved = if let Some(outcome) = &outcome {
+                self.runner.settle_withdrawal(
+                    &self.reference,
+                    &self.key,
+                    &self.incarnation,
+                    self.dispatches,
+                    answer,
+                    outcome,
+                )
+            } else {
+                self.runner.record_withdrawal(
+                    &self.reference,
+                    &self.key,
+                    &self.incarnation,
+                    self.dispatches,
+                    answer,
+                )
+            };
+            match saved {
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(target: "head_tools", key = %self.key, %error,
+                        "a withdrawal reply was not recorded; retrying the write");
+                    tokio::time::sleep(OUTCOME_COMMIT_RETRY).await;
+                }
+            }
         }
     }
 
@@ -518,7 +540,7 @@ impl HeadTools {
         if let Some(answer) = waiting {
             return self.answer_of_wait(&map_key, answer, until).await;
         }
-        if record.incarnation == self.incarnation {
+        if record.incarnation == self.incarnation || record.withdrawal_retry_at().is_some() {
             // This instance sent the call and no longer waits on it here: the record is
             // a moment ahead of the wait being entered, or the task sending the call
             // ended without an outcome. The call is not taken up again before the module
@@ -773,36 +795,34 @@ impl HeadTools {
 
     /// Ask on the scope and provider key recorded at dispatch, not the session's
     /// current scope or plan. The module's route is stamped with the same carrier.
-    async fn withdraw_inherited(&self, reference: &str, record: &ToolCallRecord) -> Option<Value> {
+    async fn withdraw_inherited(
+        &self,
+        reference: &str,
+        record: &ToolCallRecord,
+        pending: &mut bool,
+        log: &RecordLog,
+    ) -> Option<Result<Value, String>> {
         let scope = serde_json::from_str::<SessionScope>(&record.scope).ok()?;
         let plans = self.runner.plan_provider()?;
         let session = self.runner.session(reference).ok().flatten()?;
         let bind = session.session_bind().identity;
         let arguments = WithdrawArguments::new(&record.provider_key)
             .with_carrier(format!("reserved:{}", self.carrier));
-        request_withdraw(
-            None,
-            || async {
-                plans
-                    .open_detailed(&record.provider, Some(&bind), Some(&scope))
-                    .await
-                    .map_err(|error| {
-                        // Regular tool opens can report a typed refusal as unavailable.
-                        // Keep its code so withdrawal can distinguish a transient refusal.
-                        match error.refusal.and_then(|refusal| refusal.code) {
-                            Some(code) => Outcome::ProviderError {
-                                code,
-                                message: String::new(),
-                                detail: Value::Null,
-                            },
-                            None => error.outcome,
-                        }
-                    })
-            },
-            arguments,
+        Some(
+            request_withdraw(
+                None,
+                || async {
+                    plans
+                        .open_detailed(&record.provider, Some(&bind), Some(&scope))
+                        .await
+                        .map_err(RouteOpenError::withdraw_outcome)
+                },
+                arguments,
+                pending,
+                Some(log),
+            )
+            .await,
         )
-        .await
-        .ok()
     }
 
     async fn resume_unanswered(
@@ -811,9 +831,34 @@ impl HeadTools {
         record: ToolCallRecord,
         settled: watch::Sender<Option<Value>>,
     ) {
-        let reply = self.withdraw_inherited(&reference, &record).await;
+        let retry_at = record.withdrawal_retry_at();
+        let mut pending = retry_at.is_some();
+        if let Some(retry_at) = retry_at {
+            let wait = retry_at.saturating_sub(crate::now().0).min(60_000);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+        let log = RecordLog {
+            runner: self.runner.clone(),
+            reference: reference.clone(),
+            key: record.call_key.clone(),
+            incarnation: record.incarnation.clone(),
+            dispatches: record.dispatches,
+        };
+        let reply = self
+            .withdraw_inherited(&reference, &record, &mut pending, &log)
+            .await;
+        if pending {
+            if let Some(reply) = reply {
+                finish_withdrawal(reply, Some(&log), bounded_late).await;
+                if let Some(answer) = recorded_answer(&self.runner, &reference, &record.call_key) {
+                    let _ = settled.send(Some(answer));
+                }
+            }
+            return;
+        }
         let (runner, ledger, carrier) = (self.runner.clone(), self.ledger.clone(), self.carrier);
         drop(self);
+        let reply = reply.and_then(Result::ok);
         let answer = reply.as_ref().and_then(|body| {
             match WithdrawAnswer::decode(withdraw_answer_body(body)) {
                 Ok(WithdrawAnswer::Unclassified { .. }) | Err(_) => {
@@ -1120,7 +1165,8 @@ impl HeadTools {
             .map(|(_, _, mode)| *mode)
     }
 
-    /// Take up calls left open by an earlier run of the module. A held call waits on
+    /// Take up calls left open by an earlier run of the module. Resume pending
+    /// withdrawals before taking up the original call. Otherwise a held call waits on
     /// the late-results feed; a lost read-only call may be resent. Other unanswered
     /// calls ask the provider to withdraw before falling back to the feed. Old tombstones go.
     pub(super) fn resume(self: &Arc<Self>) {
@@ -1162,7 +1208,8 @@ impl HeadTools {
         tracing::info!(target: "head_tools", calls = open.len(), providers = %json!(providers),
             "plan tool calls inherited from an earlier module instance");
         for (reference, record) in open {
-            if record.state == CallState::Dispatched {
+            let pending = record.withdrawal_retry_at().is_some();
+            if record.state == CallState::Dispatched || pending {
                 let map_key = (reference.clone(), record.call_key.clone());
                 let Ok((settled, answer)) = self.claim(&map_key, Fingerprint::of_record(&record))
                 else {
@@ -1171,7 +1218,7 @@ impl HeadTools {
                 self.forget_uncollected(map_key.clone(), answer.clone());
                 let tools = self.clone();
                 tokio::spawn(async move {
-                    if pure(&record) {
+                    if !pending && pure(&record) {
                         let taken_up = tools
                             .resend_or_lose(None, &reference, &record, settled)
                             .await;
