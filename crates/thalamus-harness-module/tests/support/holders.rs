@@ -3398,13 +3398,21 @@ fn a_detached_test_read_grant_survives_modules_and_cannot_mutate_stop_or_grant()
     wait_until(Duration::from_secs(10), "the holder to exit", || {
         thalamus_harness::process_identity::proven_gone(&identity)
     });
-    if let Ok(mut stream) = std::net::TcpStream::connect(grant.endpoint.strip_prefix("http://").unwrap()) {
-        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    use std::io::{Read, Write};
+    if let Ok(mut stream) =
+        std::net::TcpStream::connect(grant.endpoint.strip_prefix("http://").unwrap())
+    {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
         let request = format!("GET /raw HTTP/1.1\r\nHost: holder\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", grant.token);
         if stream.write_all(request.as_bytes()).is_ok() {
             let mut response = Vec::new();
             let _ = stream.read_to_end(&mut response);
-            assert!(!response.starts_with(b"HTTP/1.1 200"), "a dead holder served the read grant");
+            assert!(
+                !response.starts_with(b"HTTP/1.1 200"),
+                "a dead holder served the read grant"
+            );
         }
     }
 }
