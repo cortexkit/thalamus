@@ -50,6 +50,8 @@ pub struct FakeProvider {
     pub tool_descriptions: Mutex<BTreeMap<(String, String), String>>,
     /// Per module and tool, a replacement catalog input schema.
     pub tool_schemas: Mutex<BTreeMap<(String, String), Value>>,
+    /// Catalog entries declared read-only for fork dispatch.
+    pub read_only_tools: Mutex<BTreeSet<(String, String)>>,
     /// Per module and tool, the result format its catalog entry declares
     /// (`tool-result/v1` lets the tool hold a call).
     pub result_formats: Mutex<BTreeMap<(String, String), String>>,
@@ -436,6 +438,7 @@ impl Route for FakeRoute {
         }
         {
             let formats = self.provider.result_formats.lock().unwrap().clone();
+            let read_only = self.provider.read_only_tools.lock().unwrap().clone();
             answer["tools"] = tools
                 .iter()
                 .map(|(name, capabilities)| {
@@ -467,6 +470,9 @@ impl Route for FakeRoute {
                     }
                     if let Some(format) = formats.get(&(self.module.clone(), name.clone())) {
                         tool["result_format"] = json!(format);
+                    }
+                    if read_only.contains(&(self.module.clone(), name.clone())) {
+                        tool["read_only"] = json!(true);
                     }
                     tool
                 })

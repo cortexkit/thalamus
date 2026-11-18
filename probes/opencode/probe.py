@@ -129,6 +129,32 @@ class Mock(BaseHTTPRequestHandler):
         messages = body.get("messages", [])
         last = messages[-1] if messages else {}
         asked = json.dumps(last.get("content")) if last.get("role") == "user" else ""
+        def fork_tools_reply():
+            # Find this ask, not one of the fork's earlier committed questions.
+            current = next(((i, m) for i, m in reversed(list(enumerate(messages)))
+                            if m.get("role") == "user"
+                            and m.get("content") != "Answer now from what you have; no more tools."), None)
+            if current is None:
+                return
+            i, question = current
+            mode = str(question["content"])
+            if "FORK_TOOLS_" not in mode:
+                return
+            steps = sum(m.get("role") == "assistant" for m in messages[i + 1:])
+            answer["usage"] = {"prompt_tokens": 11 + steps, "completion_tokens": 21 + steps, "total_tokens": 32 + 2 * steps}
+            if steps and "FORK_TOOLS_LOOP" not in mode:
+                return
+            names = ["fork_read"]
+            if "FORK_TOOLS_PAIR" in mode:
+                names.extend(["fork_unlisted", "not_a_registered_tool"])
+            answer["choices"][0]["message"]["content"] = f"Before call {steps + 1}."
+            answer["choices"][0]["message"]["tool_calls"] = [
+                {"id": f"call_fork_{steps}_{n}", "type": "function", "function": {"name": name, "arguments": "{}"}}
+                for n, name in enumerate(names)
+            ]
+            answer["choices"][0]["finish_reason"] = "tool_calls"
+
+        fork_tools_reply()
         # OpenCode 2.3.0 retries the same prompt instead of writing a continuation
         # user row. Cut that prompt once, so the retry can answer as it did on 2.2.3.
         incomplete = False

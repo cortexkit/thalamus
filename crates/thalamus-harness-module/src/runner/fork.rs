@@ -496,17 +496,13 @@ fn rows_reply_inner(rows: &[Value], granted: Option<u64>) -> ForkReply {
             .and_then(|row| Some((*row, tool_in(row)?))),
     };
     if let Some((row, at)) = terminal_tool {
-        let finish = match granted {
-            None => ReplyFinish::ToolCall,
-            Some(steps) if steps == tools::LAST_STEP && assistants.len() == steps as usize => {
-                ReplyFinish::StepLimit
-            }
-            Some(_) => return ForkReply::failed(usage),
-        };
+        if granted.is_some_and(|steps| assistants.len() != steps as usize) {
+            return ForkReply::failed(usage);
+        }
         return ForkReply {
             text: row_text(row, Some(at)),
             effort_applied: None,
-            finish,
+            finish: ReplyFinish::ToolCall,
             usage,
             messages: if granted.is_some() {
                 assistants

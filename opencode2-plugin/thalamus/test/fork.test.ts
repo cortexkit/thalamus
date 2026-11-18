@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { mkdtempSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BASE_FILE_KEPT_MS, branchMessages, createBaseFiles, forkQuestionMessages, notCarriedByJson } from "../fork.ts";
+import { BASE_FILE_KEPT_MS, branchMessages, createBaseFiles, forkQuestionMessages, forkSuffix, forkToolResults, notCarriedByJson } from "../fork.ts";
 import type { BaseFiles } from "../fork.ts";
 import type { HostContext, ModelRef, SessionContext, StoredRow, ToolCallEvent } from "../host.ts";
 import { createThalamus } from "../index.ts";
@@ -110,6 +110,29 @@ const answerRow = (extra: Record<string, unknown> = {}) => fake<StoredRow>({
 const answerMessage: Message = { id: "msg_a2", role: "assistant", content: [{ type: "text", text: "Second answer." }] };
 const question = (id: string, text: string): Message => ({ id, role: "user", content: [{ type: "text", text }] });
 const ids = (messages: readonly Message[]) => messages.map((message) => message.id);
+
+test("a fork continuation preserves the effort and call while refusing an invented tool normally", () => {
+  const asked = question("msg_q", "Question?");
+  const call: Message = { id: "msg_answer", role: "assistant", content: [
+    { type: "tool-call", id: "call_unknown", name: "invented", input: {} },
+  ] };
+  const nativeResult: Message = { role: "tool", content: [
+    { type: "tool-result", id: "call_unknown", name: "invented", result: { type: "error", value: "not found" } },
+  ] };
+  const handed = [asked, call, nativeResult];
+  const own = forkQuestionMessages(handed, new Set(["msg_q"]), "msg_q", { effort: "low", previous: "high" }, "Frame");
+  assert.deepEqual(own, [
+    { role: "system", content: [{ type: "effort", effort: "low", previous: "high" }] },
+    question("msg_q", "Frame\n\nQuestion?"),
+  ]);
+  const suffix = forkToolResults(forkSuffix(handed, "msg_q", "Answer now."), { board: {} });
+  assert.equal(suffix[0], call);
+  assert.deepEqual(suffix[1], { role: "tool", content: [
+    { type: "tool-result", id: "call_unknown", name: "invented", result: { type: "text", value: "This tool isn't available on a quick question." } },
+  ] });
+  assert.deepEqual(suffix[2], { role: "user", content: [{ type: "text", text: "Answer now." }] });
+  assert.deepEqual(handed[0], question("msg_q", "Question?"));
+});
 
 test("a fork's request is the head's kept request, its finished answer, then the fork's own messages", async () => {
   const { thalamus, head, ask } = await servedHead();

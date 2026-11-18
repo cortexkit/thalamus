@@ -522,7 +522,15 @@ async fn only_step_one_checks_the_base_and_reply_eight_can_finish_without_a_nint
         assert_eq!(hosted.messages.len(), 8);
         assert_eq!(hosted.messages.last().unwrap(), "eighth");
         let direct = run.finish_reply(&flight, rows_reply(&[eighth]));
-        for reply in [hosted, direct] {
+        assert_eq!(
+            hosted.finish,
+            if finish == ForkFinish::StepLimit {
+                ReplyFinish::ToolCall
+            } else {
+                ReplyFinish::EndTurn
+            }
+        );
+        for reply in [run.finish_reply(&flight, hosted), direct] {
             let decided = decide_reply("question", reply);
             assert_eq!(decided.reply.finish, finish);
             assert_eq!(decided.reply.answer, "reply eight");

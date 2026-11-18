@@ -125,12 +125,16 @@ impl ForkHost for Opencode2Host {
             .switch_model(&fork.child, model.clone())
             .await
             .map_err(|error| server_unavailable(fork, &json!({"message":error.to_string()})))?;
+        let mut delivery = json!({"fork_id": fork.fork_id});
+        if flight.tool_run.get().is_some() {
+            delivery["run_id"] = json!(flight.run_id);
+        }
         let body = json!({
             "id": question_mid,
             "text": question,
             // The plugin passes a prompt marked as the runner's own straight on, without
             // the session's pre-user hooks: a fork's question is not the person's typing.
-            "metadata": {crate::runner::store::entry_codec::opencode2::DELIVERY_KEY: {"fork_id": fork.fork_id}},
+            "metadata": {crate::runner::store::entry_codec::opencode2::DELIVERY_KEY: delivery},
             "delivery": "queue",
         });
         if flight.effort_change.is_some() {
@@ -141,6 +145,27 @@ impl ForkHost for Opencode2Host {
                 "a fork's question had no answer from the OpenCode 2 server");
         }
         fork_wait(runner, &client, fork, flight, question_mid).await
+    }
+
+    async fn interrupt(&self, runner: &Runner, fork: &ForkRecord) {
+        let Some(flight) = self.forks().flying(&fork.fork_id) else {
+            return;
+        };
+        if flight.tool_run.get().is_none() {
+            return;
+        }
+        if let Some(client) = self.running_client().await {
+            let _ = client.interrupt(&fork.child).await;
+            if let Ok(rows) =
+                fork_rows_after(&client, &fork.child, question_of(&flight), true).await
+            {
+                if let Err(error) = report_steps(runner, &flight, &rows, true) {
+                    tracing::warn!(target: "runner", fork = %fork.fork_id, code = %error.code,
+                        "could not save the interrupted OpenCode 2 fork's usage");
+                }
+                runner.fork_payer_rows(fork, &rows);
+            }
+        }
     }
 
     /// The attempt's turn runs on the shared server, which its holder kept across the
@@ -260,6 +285,91 @@ fn choose_effort(
 #[cfg(test)]
 mod effort_tests;
 
+fn question_of(flight: &Flight) -> &str {
+    flight.step["question"].as_str().unwrap_or_default()
+}
+
+fn assistant_rows(rows: &[Value]) -> impl Iterator<Item = &Value> {
+    rows.iter().filter(|row| row["type"] == "assistant")
+}
+
+fn report_steps(
+    runner: &Runner,
+    flight: &Flight,
+    rows: &[Value],
+    stopped: bool,
+) -> Result<(), Refusal> {
+    for (index, row) in assistant_rows(rows)
+        .take(flight.steps() as usize)
+        .enumerate()
+    {
+        let usage = crate::runner::usage::step(row);
+        if !usage.is_reported()
+            && (!row["time"]["completed"].is_number() || !row["error"].is_null())
+        {
+            continue;
+        }
+        let step = index as u64 + 1;
+        let provider = row["model"]["providerID"].as_str().unwrap_or_default();
+        let model = row["model"]["id"].as_str().unwrap_or_default();
+        if stopped {
+            runner.reconcile_stopped_step(flight, step, provider, model, usage)?;
+        } else {
+            runner.fork_step_report(
+                crate::opencode2::HARNESS,
+                &flight.fork_id,
+                &flight.run_id,
+                step,
+                provider,
+                model,
+                usage,
+                None,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl Opencode2Host {
+    /// A late executor callback from an earlier question cannot borrow the current grant.
+    pub(crate) async fn fork_tool_reply_matches(
+        &self,
+        flight: &Flight,
+        step: u64,
+        message_id: &str,
+    ) -> bool {
+        let Ok(client) = self.fork_client().await else {
+            return false;
+        };
+        let Ok(rows) = fork_rows_after(&client, &flight.child, question_of(flight), true).await
+        else {
+            return false;
+        };
+        let Ok(index) = usize::try_from(step.saturating_sub(1)) else {
+            return false;
+        };
+        let row = assistant_rows(&rows).nth(index);
+        row.is_some_and(|row| row["id"] == message_id)
+    }
+
+    /// OpenCode finalizes the prior reply before asking to send another request.
+    pub(crate) async fn report_fork_steps(
+        &self,
+        runner: &Runner,
+        flight: &Flight,
+    ) -> Result<(), Refusal> {
+        if flight.steps() == 0 {
+            return Ok(());
+        }
+        let failed = || Refusal::transient("the fork's model usage could not be read");
+        let client = self.fork_client().await.map_err(|_| failed())?;
+        let rows = fork_rows_after(&client, &flight.child, question_of(flight), true)
+            .await
+            .map_err(|_| failed())?;
+        report_steps(runner, flight, &rows, false)
+    }
+}
+
 /// Wait for the turn of the fork's question `question_mid`, already posted, to end,
 /// answering what it came to, or the refusal of its model request.
 async fn fork_wait(
@@ -271,14 +381,15 @@ async fn fork_wait(
 ) -> Result<ForkReply, Refusal> {
     let started = tokio::time::Instant::now();
     let mut seen_active = false;
+    let tool_aware = flight.tool_run.get().is_some();
     loop {
         tokio::time::sleep(ASK_POLL).await;
         let elapsed = started.elapsed();
-        if elapsed > ASK_LIMIT {
+        if !tool_aware && elapsed > ASK_LIMIT {
             tracing::warn!(target: "runner", fork = %fork.fork_id,
                 "a fork's question took too long; its turn is stopped");
             let _ = client.interrupt(&fork.child).await;
-            let rows = fork_rows_after(client, &fork.child, question_mid)
+            let rows = fork_rows_after(client, &fork.child, question_mid, false)
                 .await
                 .unwrap_or_default();
             runner.fork_payer_rows(fork, &rows);
@@ -303,7 +414,7 @@ async fn fork_wait(
             tracing::warn!(target: "runner", fork = %fork.fork_id, code = %refusal.code,
                 "the plugin couldn't make a fork's model request; the question fails");
         }
-        let Ok(rows) = fork_rows_after(client, &fork.child, question_mid).await else {
+        let Ok(rows) = fork_rows_after(client, &fork.child, question_mid, tool_aware).await else {
             continue;
         };
         let settled = rows
@@ -315,7 +426,21 @@ async fn fork_wait(
             });
         if settled || seen_active || refused.is_some() || elapsed > START_LIMIT {
             runner.fork_payer_rows(fork, &rows);
-            let mut reply = rows_reply(&rows);
+            let mut reply = if tool_aware {
+                let steps = flight.steps();
+                report_steps(runner, flight, &rows, false)?;
+                if flight
+                    .tool_run
+                    .get()
+                    .is_some_and(|run| run.policy.allowed_tools.is_some())
+                {
+                    rows_reply_for_steps(&rows, steps)
+                } else {
+                    rows_reply(&rows)
+                }
+            } else {
+                rows_reply(&rows)
+            };
             reply.effort_applied = flight.effort_applied();
             return Ok(reply);
         }
@@ -356,10 +481,11 @@ async fn fork_rows_after(
     client: &thalamus_harness_opencode::v2::Client,
     child: &str,
     question_mid: &str,
+    require_question: bool,
 ) -> Result<Vec<Value>, thalamus_harness_opencode::http::ClientError> {
     let (mut rows, _) = client.messages(child, "desc", None, 50).await?;
     let at = rows.iter().position(|row| row["id"] == question_mid);
-    rows.truncate(at.unwrap_or(rows.len()));
+    rows.truncate(at.unwrap_or(if require_question { 0 } else { rows.len() }));
     rows.reverse();
     Ok(rows)
 }

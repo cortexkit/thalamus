@@ -654,6 +654,11 @@ LOCAL_HOST_BINARY = {
     # read watermark is past its done time plus the grace period.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_children_are_billed_before_they_go",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_payer_rows_join_the_childs_stored_answers",
+    # Opted-in forks need the real OpenCode model loop, a loopback model, and a stand-in
+    # read-only provider (including a call held open through the ask deadline).
+    "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_continuation_is_isolated_and_billed",
+    "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_eighth_request_is_final",
+    "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_timeout_keeps_the_completed_request",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_gone_or_undeletable_fork_child_is_settled",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.326, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module

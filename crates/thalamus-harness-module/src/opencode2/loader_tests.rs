@@ -19,6 +19,7 @@ async fn plugin_loader_oc2_registrations_restore_only_live_location_tools_and_al
         Arc::new(Opencode2Host::new(
             f.ledger.clone(),
             crate::opencode2::Config {
+                fork_tools: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: "/not-executed".into(),
                 plugin: folder.clone(),

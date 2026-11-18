@@ -361,6 +361,7 @@ async fn opencode2_module() {
     let host = crate::opencode2::Opencode2Host::new(
         ledger,
         crate::opencode2::Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: opencode,
             plugin,

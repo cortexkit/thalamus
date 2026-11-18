@@ -118,6 +118,9 @@ pub struct Config {
     /// Auth plugins, their variables and login entries for the server.
     #[serde(default)]
     pub hosts: Hosts,
+    /// Enable tool-aware fork asks on this host.
+    #[serde(default)]
+    pub fork_tools: bool,
     /// How long a held server can finish its turns before a planned host update.
     /// Zero replaces immediately.
     #[serde(default = "crate::config::default_drain_max_minutes")]

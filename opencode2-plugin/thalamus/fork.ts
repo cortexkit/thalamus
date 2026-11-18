@@ -23,6 +23,7 @@ import type { ModelRef, StoredRow } from "./host.ts";
 
 // The module's refusal when a fork has no base.
 export const FORK_BASE_UNAVAILABLE = "fork_base_unavailable";
+export const FORK_TOOL_REFUSAL = "This tool isn't available on a quick question.";
 
 // The model messages OpenCode builds for a session's stored rows from its newest
 // compaction marker on, as it hands them to the hook. Each row is rebuilt with
@@ -74,18 +75,54 @@ function effortOnly(message: Message) {
 // Undefined when `effort` is given and the question isn't among the messages, so the
 // request is refused rather than sent at an effort the module would report wrongly.
 export function forkQuestionMessages(messages: readonly Message[], kept: ReadonlySet<string>, question: string,
-  effort: ForkEffortChange | undefined): Message[] | undefined {
+  effort: ForkEffortChange | undefined, framing?: string): Message[] | undefined {
   const asked = branchMessages(messages, kept).filter((message) => !effortOnly(message));
-  if (!effort) return asked;
+  if (!effort && framing === undefined) return asked;
   const at = asked.findIndex((message) => message.id === question);
   if (at < 0) return undefined;
+  if (framing !== undefined) {
+    const message = asked[at];
+    if (message.role !== "user") return undefined;
+    if (typeof message.content === "string") {
+      asked[at] = { ...message, content: `${framing}\n\n${message.content}` };
+    } else {
+      const [first, ...rest] = message.content;
+      if (first?.type !== "text") return undefined;
+      asked[at] = { ...message, content: [{ ...first, text: `${framing}\n\n${first.text}` }, ...rest] };
+    }
+  }
+  if (!effort) return asked;
   const marker = { role: "system", content: [{ type: "effort", effort: effort.effort, previous: effort.previous }] } as Message;
   return [...asked.slice(0, at), marker, ...asked.slice(at)];
 }
 
+// The host's native assistant reply and tool results, after the current question only.
+// Use the hook's messages directly so provider metadata and block order survive.
+export function forkSuffix(messages: readonly Message[], question: string, append?: string): Message[] {
+  const at = messages.findIndex((message) => message.id === question);
+  const suffix = at < 0 ? [] : messages.slice(at + 1).filter((message) => !effortOnly(message));
+  if (append !== undefined) suffix.push({ role: "user", content: [{ type: "text", text: append }] });
+  return suffix;
+}
+
+// OpenCode records an unresolvable call as a native error without invoking an
+// executable. Keep the assistant's call intact; carry the refusal as an ordinary
+// result under that same call id, including on later asks that carry the branch.
+export function forkToolResults(messages: readonly Message[], offered: object): Message[] {
+  return messages.map((message) => {
+    if (message.role !== "tool" || !Array.isArray(message.content)) return message;
+    return {
+      ...message,
+      content: message.content.map((part) => part.type === "tool-result" && !Object.hasOwn(offered, part.name)
+        ? { ...part, result: { type: "text", value: FORK_TOOL_REFUSAL } }
+        : part),
+    };
+  });
+}
+
 // A fork's base as a fork's requests start with it: the system text and tools, the
 // messages, and what the auth plugin writes beside them (the head's turn notes).
-export type ForkBase = { head: { system: unknown; tools: unknown }; messages: readonly Message[]; notes: readonly unknown[] | undefined };
+export type ForkBase = { head: { system: unknown; tools: unknown }; messages: readonly Message[]; notes: readonly unknown[] | undefined; generation?: number };
 
 // Why `value`, written out as JSON and read back, would not be sent as the same bytes:
 // the place of the first member that JSON changes, or undefined when there is none.
@@ -168,7 +205,8 @@ export function createBaseFiles(dir: string | undefined, now: () => number = Dat
       try {
         const base = JSON.parse(readFileSync(path, "utf8")) as Partial<ForkBase> | null;
         if (!base || typeof base.head !== "object" || base.head === null || !Array.isArray(base.messages)) return undefined;
-        return { head: base.head, messages: base.messages, notes: Array.isArray(base.notes) ? base.notes : undefined };
+        const generation = Number.isSafeInteger(base.generation) ? { generation: base.generation } : {};
+        return { head: base.head, messages: base.messages, notes: Array.isArray(base.notes) ? base.notes : undefined, ...generation };
       } catch {
         return undefined;
       }

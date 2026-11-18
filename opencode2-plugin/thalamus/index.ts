@@ -25,8 +25,8 @@ import type {
   ToolContext,
   ToolEditor,
 } from "./host.ts";
-import { FORK_BASE_UNAVAILABLE, createBaseFiles, forkQuestionMessages, rebuildFromMarker } from "./fork.ts";
-import type { BaseFiles, ForkBase, ForkEffortChange } from "./fork.ts";
+import { FORK_BASE_UNAVAILABLE, FORK_TOOL_REFUSAL, createBaseFiles, forkQuestionMessages, forkSuffix, forkToolResults, rebuildFromMarker } from "./fork.ts";
+import type { BaseFiles, ForkBase } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
 import { createAsks, followsToolResult } from "./asks.ts";
@@ -673,6 +673,9 @@ export function createThalamus({
   // OpenCode's turn; the module has already ended the run. Cleared when the session's
   // next prompt is admitted.
   const runOver = new Set<string>();
+  // The prompt supplies an attempt identity, not just the fork's session. The module
+  // also checks the assistant row on execute, so an old callback cannot join a new ask.
+  const forkRuns = new Map<string, { run_id: string; question: string; step?: number }>();
   // The registration the server offers `registered` from.
   let registration: Registration | undefined;
   // Registrations to remove once a later one is in place: the one it replaces, and any
@@ -697,6 +700,15 @@ export function createThalamus({
       async execute(input: unknown, context: ToolContext | undefined) {
         const session_id = context?.sessionID;
         const call_id = context?.id;
+        const fork = session_id === undefined ? undefined : forkRuns.get(session_id);
+        if (fork) {
+          if (!fork.step) return toolResult(FORK_TOOL_REFUSAL);
+          const answer = await call("/oc2/tools/execute", {
+            session_id, call_id, message_id: context?.messageID, tool: tool.name, args: input ?? {},
+            run_id: fork.run_id, step: fork.step,
+          }, UNDECLARED_CALL_MS + REPLY_MARGIN_MS).catch(() => undefined);
+          return toolResult(answer?.result?.outcome === "completed" ? answer.result.result : FORK_TOOL_REFUSAL);
+        }
         // The call's durable key: OpenCode 2 has no id of its own for a call, and a model
         // may reuse a call id in a later step, so the key names the assistant message too.
         // The module derives the same key from the stored message.
@@ -827,7 +839,7 @@ export function createThalamus({
   // it has nothing to bring in from OpenCode before answering.
   async function surfaceOf(sessionID: string, step = false, model: SessionContext["model"] | undefined = undefined,
     newest: string | undefined = undefined, timing: Timing | undefined = undefined, held: Held | undefined = undefined,
-    afterTool = false, freshResults: boolean | undefined = undefined) {
+    afterTool = false, freshResults: boolean | undefined = undefined, run_id?: string) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
@@ -837,6 +849,7 @@ export function createThalamus({
     if (step && held !== undefined) body.held = held;
     if (step && afterTool) body.after_tool = true;
     if (step && held !== undefined && freshResults !== undefined) body.fresh_results = freshResults;
+    if (run_id !== undefined) body.run_id = run_id;
     const until = now() + (step ? STEP_MS : ROUTE_MS);
     let answer = await call("/oc2/surface", body, until - now());
     let failed = moduleFailure(answer);
@@ -888,6 +901,7 @@ export function createThalamus({
     const input = recordDir === undefined ? undefined : requestText(event);
     const started = now();
     const timing: Timing = { wait_ms: 0, view_version: null, missing: [], cached: false };
+    const fork = forkRuns.get(event.sessionID);
     if (recordDir !== undefined) timing.record = {};
     // What the hook was handed, put back before a request is rendered a second time.
     const original = { messages: event.messages, system: event.system, tools: event.tools, options: event.options };
@@ -919,7 +933,8 @@ export function createThalamus({
         const detail = typeof thrown?.message === "string" ? thrown.message.slice(0, 300) : undefined;
         // A request refused although it had nothing to ask the module for says so.
         const unasked = timing.asked && timing.asked.must === undefined ? { unasked: true } : {};
-        await call("/oc2/step/refused", { session_id: event.sessionID, reason: code, detail, ...unasked }).catch(() => {});
+        const run = fork ? { run_id: fork.run_id } : {};
+        await call("/oc2/step/refused", { session_id: event.sessionID, reason: code, detail, ...run, ...unasked }).catch(() => {});
       }
       throw error;
     }
@@ -972,6 +987,21 @@ export function createThalamus({
   async function render(ctx: HostContext, event: SessionContext, timing: Timing) {
     // The request as OpenCode handed it over, before anything below replaces its messages.
     const handed: readonly Message[] = event.messages;
+    const forkRun = forkRuns.get(event.sessionID);
+    if (forkRun) {
+      timing.fork = true;
+      if (handed.findLast((message) => message.role === "user" && message.id)?.id !== forkRun.question) {
+        throw failure("fork_not_asking");
+      }
+      const started = now();
+      const surface = await surfaceOf(event.sessionID, true, event.model, undefined, timing, undefined, false, undefined, forkRun.run_id);
+      timing.wait_ms = now() - started;
+      if (surface.run_id !== forkRun.run_id || !surface.fork || !surface.step) throw failure("fork_not_asking");
+      if (timing.record) timing.record.surface = surface;
+      await renderFork(ctx, event, surface.fork, surface, timing.record);
+      forkRun.step = surface.step;
+      return;
+    }
     const asked = now();
     const newest = newestId(event.messages);
     // What this request appends to the session's last one, and the numbers counting gives
@@ -1035,7 +1065,7 @@ export function createThalamus({
     if (surface.fork) {
       timing.fork = true;
       stitcher.forget(event.sessionID);
-      return renderFork(ctx, event, surface.fork, timing.record, surface.effort);
+      return renderFork(ctx, event, surface.fork, surface, timing.record);
     }
     // The lowering rules the plan's view renders by. A session without a view's epoch
     // renders by the rules every request was rendered by before epochs were recorded.
@@ -1273,14 +1303,14 @@ export function createThalamus({
   // server, too many sessions) or whose stored messages no longer hold what that request
   // carried (an undo, a newer compaction marker) has no base: the fork is refused, never
   // answered from another request.
-  async function forkBase(ctx: HostContext, event: SessionContext, fork: ForkStep, record?: Gathered): Promise<ForkBase> {
+  async function forkBase(ctx: HostContext, event: SessionContext, fork: ForkStep, run_id?: string, record?: Gathered): Promise<ForkBase> {
     const gone = (why: string) => Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: ${why}`), { code: FORK_BASE_UNAVAILABLE });
     const preparedAt = fork.based_at_ms;
     const request = typeof preparedAt === "number" ? stitcher.sentBy(fork.head, preparedAt) : undefined;
     // No request of the head is kept at all: the base is rebuilt from its stored rows.
     // A head with kept requests, none of them old enough, has sent more than this
     // plugin keeps since the fork was prepared, and is refused as before.
-    if (!request && typeof preparedAt === "number" && !stitcher.keeps(fork.head)) return rebuiltBase(ctx, event, fork, preparedAt, record);
+    if (!request && typeof preparedAt === "number" && !stitcher.keeps(fork.head)) return rebuiltBase(ctx, event, fork, preparedAt, run_id, record);
     if (!request) throw gone("the request the head had sent when the fork was prepared isn't kept");
     const headRows = await ctx.session.context({ sessionID: fork.head });
     if (record) record.rows = headRows;
@@ -1298,7 +1328,8 @@ export function createThalamus({
     if ("not" in prepared) throw gone(`the head's answer can't be joined to its request (${prepared.not})`);
     if (!prepared.head) throw gone("the head's request went out without a kept system text and tools");
     const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under.epoch, event.model?.providerID));
-    return { head: prepared.head, messages, notes: request.beside as readonly unknown[] | undefined };
+    const generation = run_id === undefined ? undefined : request.under.generation ?? undefined;
+    return { head: prepared.head, messages, notes: request.beside as readonly unknown[] | undefined, generation };
   }
 
   // A fork's base for a head this plugin keeps no request of: OpenCode unloaded the
@@ -1315,9 +1346,10 @@ export function createThalamus({
   // message since the fork was prepared. A last reply that is not finished, or asks for
   // a tool, is left out, as the kept path leaves it out: the base then ends with the
   // request that reply answered.
-  async function rebuiltBase(ctx: HostContext, event: SessionContext, fork: ForkStep, preparedAt: number, record?: Gathered): Promise<ForkBase> {
+  async function rebuiltBase(ctx: HostContext, event: SessionContext, fork: ForkStep, preparedAt: number, run_id?: string, record?: Gathered): Promise<ForkBase> {
     const gone = (why: string) => Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: ${why}`), { code: FORK_BASE_UNAVAILABLE });
     const body: SurfaceBody = { session_id: event.sessionID, fork_base: true };
+    if (run_id !== undefined) body.run_id = run_id;
     if (typeof event.model?.id === "string" && event.model.id) body.model = event.model.id;
     if (typeof event.model?.providerID === "string" && event.model.providerID) body.provider = event.model.providerID;
     const answer = await call("/oc2/surface", body, STEP_MS);
@@ -1359,7 +1391,7 @@ export function createThalamus({
         input: structuredClone(inputSchema(tool)),
       }])),
     };
-    return { head, messages, notes: base.turn_notes as readonly unknown[] | undefined };
+    return { head, messages, notes: base.turn_notes as readonly unknown[] | undefined, generation: base.generation };
   }
 
   // A fork's model request (llm-runner `fork_answer`), in the head's empty child session:
@@ -1367,8 +1399,7 @@ export function createThalamus({
   // new question. The base is taken at the fork's first request and kept, so the fork
   // answers from the same request whatever the head does afterwards. `effort` is the
   // question's lowered effort, when the module lowered it (`forkQuestionMessages`).
-  async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep, record?: Gathered,
-    effort?: ForkEffortChange) {
+  async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep, surface: Surface, record?: Gathered) {
     let base = forkBases.get(fork.id) ?? baseFiles?.load(fork.id);
     if (!base) {
       // A fork that has asked before and lost its base must not be given another one:
@@ -1376,7 +1407,7 @@ export function createThalamus({
       if (fork.branch.length > 0) {
         throw Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: the fork's base is no longer kept`), { code: FORK_BASE_UNAVAILABLE });
       }
-      base = await forkBase(ctx, event, fork, record);
+      base = await forkBase(ctx, event, fork, surface.run_id, record);
       // Written once the request is on its way: the fork's own request doesn't wait.
       const taken = base;
       setTimeout(() => baseFiles?.save(fork.id, taken, onError), 0);
@@ -1388,12 +1419,18 @@ export function createThalamus({
     // The auth plugin writes the head's turn notes into the fork's request too, as it
     // did into the head's.
     rememberTurnNotes(event.sessionID, base.notes);
-    // The head's tools are offered byte for byte, but the gate refuses every call a
-    // fork's model makes: a fork only answers.
-    allowed.set(event.sessionID, new Map());
     const tools = base.head.tools as SessionContext["tools"];
     const offered: SessionContext["tools"] = event.tools ?? {};
-    if (Object.keys(tools).some((name) => !offered[name])) throw failure(FORK_BASE_UNAVAILABLE);
+    if (Object.keys(tools).some((name) => !Object.hasOwn(offered, name))) throw failure(FORK_BASE_UNAVAILABLE);
+    // Select all base tools. Only the module knows which of them the fork may run.
+    allowed.set(event.sessionID, new Map(surface.fork_tools ? Object.keys(tools).map((name) => [name, { name }]) : []));
+    if (surface.fork_tools && surface.step === 1) {
+      const answer = await call("/oc2/surface", {
+        session_id: event.sessionID, run_id: surface.run_id, fork_catalog: true, generation: base.generation,
+      });
+      if (!answer || !("managed" in answer) || answer.managed !== true) throw failure("fork_not_asking");
+      if (typeof answer.refused === "string") throw failure(answer.refused);
+    }
     let options = event.options;
     const cap = fork.limits?.max_output_tokens;
     if (Number.isSafeInteger(cap) && cap! > 0) {
@@ -1401,9 +1438,10 @@ export function createThalamus({
       options = { ...options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
     }
     event.system = base.head.system as SessionContext["system"];
-    const asked = forkQuestionMessages(event.messages, new Set([...fork.branch, fork.question]), fork.question, effort);
+    const asked = forkQuestionMessages(event.messages, new Set([...fork.branch, fork.question]), fork.question, surface.effort, surface.framing);
     if (!asked) throw failure("thalamus_fork_effort_unplaced");
-    event.messages = asRequestMessages([...base.messages, ...asked]);
+    const suffix = surface.fork_tools ? forkSuffix(event.messages, fork.question, surface.append) : [];
+    event.messages = asRequestMessages([...base.messages, ...forkToolResults([...asked, ...suffix], tools)]);
     event.tools = tools;
     event.options = options;
   }
@@ -1487,9 +1525,8 @@ export function createThalamus({
   }
 
   // No tool runs for a hosted session unless its plan names it, whatever asked for it.
-  // A fork's child session has no tool allowed at all (`renderFork`). Should one get past
-  // this gate anyway, the module refuses it too: `Endpoint::fork_request` answers a fork
-  // child's tool execute or wait as `tool_call_refused`, and never runs it.
+  // For tool-aware forks, `renderFork` selects every offered base tool so the module
+  // can give the model a normal result even when it refuses to dispatch the call.
   function gate(event: ToolCallEvent) {
     const names = allowed.get(event?.sessionID);
     if (!names || !names.has(event?.tool)) throw failure("tool_not_selected");
@@ -1506,7 +1543,13 @@ export function createThalamus({
   // just above needs the module anyway.
   async function prompt(ctx: HostContext, event: SessionPrompt) {
     await admit(ctx, event.sessionID);
-    if (event?.metadata?.[DELIVERY_KEY]) return;
+    const delivery = event?.metadata?.[DELIVERY_KEY] as { run_id?: unknown } | undefined;
+    if (typeof delivery?.run_id === "string") {
+      forkRuns.set(event.sessionID, { run_id: delivery.run_id, question: event.messageID });
+    } else {
+      forkRuns.delete(event.sessionID);
+    }
+    if (delivery) return;
     const text = event?.prompt?.text;
     if (typeof text !== "string") return;
     let reply: PreUserAnswer | NotHosted | Refused | undefined;

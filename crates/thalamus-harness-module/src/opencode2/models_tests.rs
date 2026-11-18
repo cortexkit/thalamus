@@ -12,6 +12,7 @@ async fn a_model_list_that_fails_once_is_read_on_the_second_try() {
     let host = Arc::new(Opencode2Host::new(
         ledger,
         Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),

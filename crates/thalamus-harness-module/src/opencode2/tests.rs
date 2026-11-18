@@ -7,6 +7,7 @@ fn failed_sign_ins_degrade_health_until_an_all_good_start() {
     let host = Arc::new(Opencode2Host::new(
         ledger,
         Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
@@ -98,6 +99,7 @@ async fn adoption_classification_follows_lifecycle_and_not_server_lock_contentio
     let host = Opencode2Host::new(
         ledger,
         Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.path().join("opencode"),
             plugin: root.path().join("plugin"),
@@ -157,6 +159,7 @@ async fn a_model_list_that_cant_be_read_leaves_the_model_unknown_not_unselectabl
     let host = Opencode2Host::new(
         ledger,
         Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.path().join("opencode"),
             plugin: root.path().join("plugin"),
@@ -204,6 +207,7 @@ async fn a_dead_holders_runs_end_once_and_spare_the_next_servers_runs() {
     let host = Arc::new(Opencode2Host::new(
         ledger,
         Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.path().join("opencode"),
             plugin: root.path().join("plugin"),
@@ -367,6 +371,7 @@ fn the_vault_accessor_plugin_loads_only_while_the_relay_is_on() {
         Opencode2Host::new(
             ledger,
             Config {
+                fork_tools: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
@@ -649,6 +654,7 @@ async fn a_reconnected_event_stream_keeps_only_the_transcripts_whose_missed_chan
     let host = Opencode2Host::new(
         ledger,
         Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
@@ -747,6 +753,7 @@ fn an_existing_session_gets_one_startup_wake_in_either_order() {
         Opencode2Host::new(
             ledger.clone(),
             Config {
+                fork_tools: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),
@@ -782,6 +789,7 @@ async fn a_stopped_or_deleted_session_leaves_no_kept_transcript() {
     let host = Opencode2Host::new(
         ledger,
         Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
@@ -827,6 +835,7 @@ async fn a_failed_turn_is_reported_for_the_run_whose_newest_prompt_opened_it() {
     let host = Opencode2Host::new(
         ledger,
         Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),

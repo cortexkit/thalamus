@@ -198,6 +198,7 @@ impl Rig {
         let host = Arc::new(Opencode2Host::new(
             ledger.clone(),
             Config {
+                fork_tools: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),

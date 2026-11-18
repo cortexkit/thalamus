@@ -240,6 +240,7 @@ mod relay {
             crate::opencode2::Opencode2Host::new(
                 ledger.clone(),
                 crate::opencode2::Config {
+                    fork_tools: false,
                     drain_max_minutes: crate::config::default_drain_max_minutes(),
                     executable: "/opt/opencode".into(),
                     plugin: "/opt/plugin".into(),
@@ -314,6 +315,7 @@ mod relay {
         let host = crate::opencode2::Opencode2Host::new(
             ledger,
             crate::opencode2::Config {
+                fork_tools: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: "/opt/opencode".into(),
                 plugin: "/opt/plugin".into(),

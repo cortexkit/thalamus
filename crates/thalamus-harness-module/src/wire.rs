@@ -479,10 +479,11 @@ pub(crate) fn open_runner(
     crate::fact_events::start_send_publishers(store.clone(), bus.clone(), health);
     // The shared OpenCode 2 server, when the module's configuration names one. It
     // starts when its first session needs it.
-    let opencode2 = crate::opencode2::configured(root)?.map(|config| {
+    let opencode2_config = crate::opencode2::configured(root)?;
+    let opencode2 = opencode2_config.as_ref().map(|config| {
         let host = Arc::new(crate::opencode2::Opencode2Host::new(
             ledger.clone(),
-            config,
+            config.clone(),
             root,
         ));
         // The server's holder takes this instance at a generation above every earlier
@@ -538,6 +539,9 @@ pub(crate) fn open_runner(
         )),
     )?;
     runner.set_fork_tools_on(crate::claude_code::HARNESS, claude_code_fork_tools);
+    if let Some(config) = &opencode2_config {
+        runner.configure_opencode2_fork_tools(config);
+    }
     if let Some((host, config)) = &pi {
         let rows = runner.seed_pi_session_files(host)?;
         runner.set_fork_tools_on(crate::pi_head::HARNESS, config.fork_tools);

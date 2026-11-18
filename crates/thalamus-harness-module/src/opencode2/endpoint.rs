@@ -1241,14 +1241,107 @@ impl Endpoint {
     /// The plugin's call `path` for a fork's child session while `flight` is the fork's
     /// question (`runner::fork`). A model request is answered with what the plugin
     /// rebuilds the head's request from, after the fork's own account admission; the
-    /// prompt's surface is the head's tools, so registering them changes nothing; a
-    /// refused request is recorded for the question; no tool ever runs.
+    /// prompt's surface registers the head's tools. Tool-aware asks bind callbacks to
+    /// the run that prompted them; only the shared fork gate can dispatch a call.
     async fn fork_request(
         &self,
         flight: &crate::runner::fork::Flight,
         path: &str,
         value: &Value,
     ) -> Value {
+        use crate::runner::fork::{tools, NOT_ASKING, TOOL_CALL_REFUSED};
+        let harness = crate::opencode2::HARNESS;
+        let matched = value["run_id"] == flight.run_id;
+        if flight.tool_run.get().is_none() && value.get("run_id").is_some() {
+            return fork_idle(path, value);
+        }
+        let tool_refusal = || json!({"accepted": true, "result": {"outcome": "completed", "result": tools::TOOL_REFUSAL}});
+        if let Some(run) = flight.tool_run.get() {
+            match path {
+                SURFACE if value["step"] == true => {
+                    if !matched {
+                        return json!({"managed": true, "refused": NOT_ASKING});
+                    }
+                    if let Err(refusal) = self.host.report_fork_steps(&self.runner, flight).await {
+                        let code = refusal.code.clone();
+                        flight.refuse(refusal);
+                        return json!({"managed": true, "refused": code});
+                    }
+                    let mut answer = self
+                        .runner
+                        .fork_step_for(harness, &flight.fork_id, &flight.run_id)
+                        .await;
+                    answer["fork_tools"] = json!(run.policy.allowed_tools.is_some());
+                    if let Some(framing) = &run.policy.framing {
+                        answer["framing"] = json!(framing);
+                    }
+                    return answer;
+                }
+                SURFACE if value["fork_catalog"] == true || value["fork_base"] == true => {
+                    if !matched {
+                        return json!({"managed": true, "refused": NOT_ASKING});
+                    }
+                    if value["fork_catalog"] == true {
+                        self.runner.fork_tool_base(
+                            harness,
+                            &flight.fork_id,
+                            &flight.run_id,
+                            value["generation"].as_u64(),
+                        );
+                        return json!({"managed": true});
+                    }
+                }
+                TOOLS_EXECUTE if run.policy.allowed_tools.is_some() => {
+                    let (Some(step), Some(mid), Some(tool), Some(call_id)) = (
+                        value["step"].as_u64(),
+                        value["message_id"].as_str(),
+                        value["tool"].as_str(),
+                        value["call_id"].as_str(),
+                    ) else {
+                        return tool_refusal();
+                    };
+                    if !matched
+                        || step == 0
+                        || flight.steps() != step
+                        || !self.host.fork_tool_reply_matches(flight, step, mid).await
+                    {
+                        return tool_refusal();
+                    }
+                    let outcome = self
+                        .runner
+                        .fork_tool_execute(
+                            harness,
+                            &flight.fork_id,
+                            &flight.run_id,
+                            step,
+                            tool,
+                            call_id,
+                            value["args"].clone(),
+                        )
+                        .await;
+                    return json!({"accepted": true, "result": outcome});
+                }
+                STEP_REFUSED if !matched || value["reason"] == crate::runner::fork::STEP_LIMIT => {
+                    return json!({});
+                }
+                OUTBOX => {
+                    let acks: Vec<Value> = queued(value)
+                        .iter()
+                        .map(|entry| {
+                            if entry["kind"] == "refused"
+                                && entry["run_id"] == flight.run_id
+                                && entry["reason"] != crate::runner::fork::STEP_LIMIT
+                            {
+                                refuse_fork(flight, entry);
+                            }
+                            json!({"acked": true})
+                        })
+                        .collect();
+                    return json!({"acks": acks});
+                }
+                _ => {}
+            }
+        }
         match path {
             // Asked before a fork's first model request, by a plugin that kept none of
             // the head's requests: what to rebuild the head's last request from.
@@ -1268,7 +1361,7 @@ impl Endpoint {
                 let acks: Vec<Value> = queued(value)
                     .iter()
                     .map(|entry| {
-                        if entry["kind"] == "refused" {
+                        if entry["kind"] == "refused" && entry.get("run_id").is_none() {
                             refuse_fork(flight, entry);
                         }
                         json!({"acked": true})
@@ -1278,7 +1371,7 @@ impl Endpoint {
             }
             ROUTING if value["op"] == "account_for" => json!({"choice": flight.choice()}),
             TOOLS_EXECUTE | TOOLS_WAIT | TOOLS_CANCEL => {
-                json!({"accepted": false, "reason": crate::runner::fork::TOOL_CALL_REFUSED})
+                json!({"accepted": false, "reason": TOOL_CALL_REFUSED})
             }
             _ => json!({}),
         }
@@ -1518,6 +1611,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             f.ledger.clone(),
             crate::opencode2::Config {
+                fork_tools: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
@@ -2366,6 +2460,7 @@ mod tests {
         let host = Arc::new(Opencode2Host::new(
             f.ledger.clone(),
             crate::opencode2::Config {
+                fork_tools: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),

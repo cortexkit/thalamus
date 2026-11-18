@@ -1057,6 +1057,8 @@ pub fn describe_opencode2() -> Value {
     describe_opencode2_with(TURN_SYSTEM_CLEARED)
 }
 
+const OPENCODE2_FORK_PROVIDERS: &[&str] = &["anthropic", "openai", "google", "google-antigravity"];
+
 /// [`describe_opencode2`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
 fn describe_opencode2_with(cleared: bool) -> Value {
     serde_json::to_value(describe_opencode2_contract(cleared)).expect("role.describe is JSON")
@@ -1866,6 +1868,7 @@ pub struct Runner {
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     cache: cache_policy::State,
+    opencode2_fork_providers: std::sync::OnceLock<Vec<String>>,
     submitted: Mutex<BTreeMap<(String, String), structured::Submission>>,
     lifecycle: lifecycle::Lifecycle,
     /// The tool order each Pi head reported for its installed plan, repopulated on attach.
@@ -2260,6 +2263,7 @@ impl Runner {
             restart_display_gaps,
             dispatched_calls: Default::default(),
             cache: Default::default(),
+            opencode2_fork_providers: Default::default(),
             lifecycle,
             pi_tool_orders: Mutex::default(),
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
@@ -2402,6 +2406,28 @@ impl Runner {
     ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
         delivery_describe_for(harness, self.turn_system_cleared())
     }
+    /// Advertise and admit tool-aware forks together, using the host's startup settings.
+    pub(crate) fn configure_opencode2_fork_tools(&self, config: &crate::opencode2::Config) {
+        if config.fork_tools {
+            let providers = &config.providers;
+            let ids = if let Some(enabled) = providers["enabled_providers"].as_array() {
+                enabled
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                providers["provider"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|items| items.keys().cloned())
+                    .collect()
+            };
+            let _ = self.opencode2_fork_providers.set(ids);
+        }
+        self.set_fork_tools_on(crate::opencode2::HARNESS, config.fork_tools);
+    }
+
     /// Host a compaction provider for sessions whose plan names one.
     pub(crate) fn set_compaction(&self, compaction: Arc<Compacting>) {
         // A session's provider reads its history as it answers a Setup or a ride: the
@@ -3003,7 +3029,19 @@ impl Runner {
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {
-                    let description = describe_opencode2_with(self.turn_system_cleared());
+                    let mut description = describe_opencode2_with(self.turn_system_cleared());
+                    let mut providers = OPENCODE2_FORK_PROVIDERS.to_vec();
+                    if let Some(configured) = self.opencode2_fork_providers.get() {
+                        providers.extend(configured.iter().map(String::as_str));
+                    }
+                    if let Some(framing) =
+                        self.fork_tools_description(crate::opencode2::HARNESS, &providers)
+                    {
+                        if let Some(capabilities) = description["capabilities"].as_array_mut() {
+                            capabilities.push(json!("fork_tools"));
+                        }
+                        description["fork_tools"] = framing;
+                    }
                     return text(self.describe_restart_survival(
                         binding,
                         self.describe_cache_policy(crate::opencode2::HARNESS, description),

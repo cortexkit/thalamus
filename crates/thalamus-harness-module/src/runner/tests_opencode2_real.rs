@@ -39,6 +39,8 @@ mod steer_before_start;
 mod structured_output;
 mod subscribe_replay_reach;
 mod tool_result_views;
+#[path = "fork/opencode2/tools_tests.rs"]
+mod tools_tests;
 
 struct Kill(std::process::Child);
 impl Drop for Kill {
@@ -350,6 +352,7 @@ impl Rig {
         }
         configure(&root, &mut providers);
         let config = crate::opencode2::Config {
+            fork_tools: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable,
             plugin: version.unwrap_or_else(|| repo.join("opencode2-plugin/thalamus")),

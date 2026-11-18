@@ -16,9 +16,11 @@
 //! Return the granted step with any calls the model makes in that reply. OpenCode
 //! passes the granted count to `rows_reply_for_steps` to read the actual eighth
 //! reply rather than any error row from its refused continuation.
-//! `Runner::fork_step_report` records per-request usage and billing before the host
-//! executes that reply's calls. Pi and Claude Code supply their payer row; OpenCode
-//! supplies `None` because its assistant rows already bill each request.
+//! `Runner::fork_step_report` records per-request usage and billing. Pi and Claude Code
+//! report before executing calls. OpenCode only writes usable counts when its assistant
+//! row settles, so it reports before continuing or after interrupting the native turn.
+//! A module crash during a tool may therefore leave that ask's usage incomplete on
+//! OpenCode. OpenCode supplies no payer row here; its native path already bills the reply.
 //!
 //! `Runner::fork_tool_execute` takes one native model call and waits for its result.
 //! Pass the tool result back to the model even when the gate refuses the call. This
@@ -660,7 +662,7 @@ impl Runner {
         provider: &str,
         model: &str,
         usage: StepUsage,
-        mut payer: Option<Row>,
+        payer: Option<Row>,
     ) -> Result<bool, Refusal> {
         if harness == crate::opencode2::HARNESS && payer.is_some() {
             return Err(Refusal::invalid("payer"));
@@ -671,34 +673,73 @@ impl Runner {
         let Some(run) = flight.tool_run.get() else {
             return Ok(false);
         };
-        if let Some(row) = &mut payer {
-            // The payer outbox deduplicates on attempt_id, not a separate step column.
-            row.attempt_id = format!("{run_id}/{step}");
+        run.while_live(|| {
+            self.save_fork_step_report(
+                &flight,
+                step,
+                StepReport {
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                    usage: usage.into(),
+                    payer,
+                },
+            )
+        })
+        .unwrap_or(Ok(false))
+    }
+
+    /// Records a stopped run's step from the host's own stored reply. It is for a host whose
+    /// reply carries its token counts only once its calls have run or been interrupted
+    /// (OpenCode 2), so no callback during the run could report them.
+    pub(super) fn reconcile_stopped_step(
+        &self,
+        flight: &Flight,
+        step: u64,
+        provider: &str,
+        model: &str,
+        usage: StepUsage,
+    ) -> Result<(), Refusal> {
+        let Some(run) = flight.tool_run.get() else {
+            return Ok(());
+        };
+        let calls = run.calls();
+        if calls.closed == Some(RunClose::Stopped) {
+            self.save_fork_step_report(
+                flight,
+                step,
+                StepReport {
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                    usage: usage.into(),
+                    payer: None,
+                },
+            )?;
         }
-        Ok(run
-            .while_live(|| {
-                self.store.write(&flight.session_ref, |tx| {
-                    tx.update_fork_flight(&flight, |tx, record| {
-                        if step == 0 || step > record.steps || record.reports.contains_key(&step) {
-                            return Ok(false);
-                        }
-                        if let Some(row) = &payer {
-                            tx.payer_fork_answer(row)?;
-                        }
-                        record.reports.insert(
-                            step,
-                            StepReport {
-                                provider: provider.to_owned(),
-                                model: model.to_owned(),
-                                usage: usage.into(),
-                                payer,
-                            },
-                        );
-                        Ok(true)
-                    })
-                })
+        Ok(())
+    }
+
+    fn save_fork_step_report(
+        &self,
+        flight: &Flight,
+        step: u64,
+        mut report: StepReport,
+    ) -> Result<bool, Refusal> {
+        if let Some(row) = &mut report.payer {
+            // The payer outbox deduplicates on attempt_id, not a separate step column.
+            row.attempt_id = format!("{}/{step}", flight.run_id);
+        }
+        Ok(self.store.write(&flight.session_ref, |tx| {
+            tx.update_fork_flight(flight, |tx, record| {
+                if step == 0 || step > record.steps || record.reports.contains_key(&step) {
+                    return Ok(false);
+                }
+                if let Some(row) = &report.payer {
+                    tx.payer_fork_answer(row)?;
+                }
+                record.reports.insert(step, report);
+                Ok(true)
             })
-            .unwrap_or(Ok(false))?)
+        })?)
     }
 
     pub(super) fn fork_withdraw_recovered(&self, calls: BTreeMap<String, CallRoute>) {

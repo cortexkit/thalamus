@@ -103,6 +103,7 @@ async fn an_executable_change_cannot_launch_when_the_database_copy_fails() {
         loader: None,
         providers: serde_json::json!({}),
         hosts: Default::default(),
+        fork_tools: false,
         drain_max_minutes: 10,
     };
     let host = Opencode2Host::new(ledger.clone(), config.clone(), root);

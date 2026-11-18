@@ -111,6 +111,10 @@ export type SurfaceBody = {
   // keeps no request of the fork's head: the answer is the head's surface and the plan
   // its last request was rendered from (`Runner::fork_base`).
   fork_base?: true;
+  run_id?: string;
+  // Freeze the catalog of the head request selected by renderFork, not the current plan.
+  fork_catalog?: true;
+  generation?: number;
 };
 export type Surface = {
   managed: true;
@@ -145,6 +149,11 @@ export type Surface = {
   plan_notes?: PlanNote[];
   // A fork's model request (`runner::fork`): which request of the head it is based on.
   fork?: ForkStep;
+  run_id?: string;
+  step?: number;
+  append?: string;
+  fork_tools?: boolean;
+  framing?: string;
   effort?: { effort: "low" | "medium" | "high"; previous: "low" | "medium" | "high" | "xhigh" | "max" };
   // The cache policy the request's run renders under, `null` for a provider whose auth
   // plugin the module doesn't hand one to.
@@ -185,7 +194,9 @@ export type ConfirmAnswer = { abort?: string };
 // POST /oc2/tools/execute, /oc2/tools/wait and /oc2/tools/cancel (head_tools.rs). The
 // call is keyed by `call_key` when OpenCode gives the assistant message id.
 export type ToolCallKey = { session_id: string | undefined; call_id: string | undefined; call_key: string | undefined };
-export type ToolExecuteBody = ToolCallKey & { tool: string; args: unknown };
+export type ToolExecuteBody = Omit<ToolCallKey, "call_key"> & {
+  call_key?: string; tool: string; args: unknown; message_id?: string; run_id?: string; step?: number;
+};
 // `native_tools::Outcome`, tagged by `outcome`.
 export type ToolOutcome =
   | { outcome: "completed"; result: unknown }
@@ -228,7 +239,7 @@ export type RowsBody = { session_id: string; marker: string };
 export type RowsAnswer = { row_texts?: string[] };
 
 // POST /oc2/step/refused: a model request the plugin refused, and why. Answers `{}`.
-export type StepRefusedBody = { session_id: string; reason: string; detail?: string };
+export type StepRefusedBody = { session_id: string; reason: string; detail?: string; run_id?: string };
 // POST /oc2/step/render_failed (`Runner::render_failed`): a view edit the request couldn't
 // render, under applied view `view_version`. Answered at once, never queued: `retry` says
 // the module now serves that view differently (without that part's replaces, or with no
