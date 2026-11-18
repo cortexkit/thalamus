@@ -104,6 +104,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
     "thalamus-harness-module pi_head::open::tests::attachments::real_pi_uploads_a_photo_to_the_model_and_reads_it_back",
+    # PI_BIN (Pi 1.5.2) and python3 (loopback model): records an app photo's tag read.
+    "thalamus-harness-module pi_head::open::tests::attest_photo::real_pi_tag_read_answers_an_app_photo_message",
     # PI_BIN (Pi 1.5.2) and python3 (loopback model): a fork of a real Pi head goes out as
     # the head's request as of its preparation, a tool call ends it, a restarted Pi has no
     # base for it, and a routing hold refuses it before any request.

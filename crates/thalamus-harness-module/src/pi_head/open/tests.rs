@@ -7,6 +7,7 @@ mod adopted_handoffs;
 mod aft_notices;
 mod agent_streams;
 mod attachments;
+mod attest_photo;
 mod export;
 mod forks;
 mod intake;
