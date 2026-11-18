@@ -16,6 +16,10 @@ const SKILL_WORDS: &str = "ATTEST_SKILL synthetic skill instructions.";
 const AFTER_SKILL_WORDS: &str = "ATTEST_AFTER_SKILL the row's own words.";
 const TEXT_ONLY_WORDS: &str = "ATTEST_TEXT_ONLY plain words.";
 const PHOTO_WORDS: &str = "ATTEST_WITH_PHOTO look at this photo.";
+const APP_TEXT_WORDS: &str = "ATTEST_APP_TEXT the person's words from the app.";
+const APP_TEXT_ID: &str = "app-message-text-1";
+const APP_PHOTO_WORDS: &str = "ATTEST_APP_PHOTO the person's photo from the app.";
+const APP_PHOTO_ID: &str = "app-message-photo-1";
 
 /// Write `body` as sample `name` when a folder is named, refusing personal data first.
 fn record(name: &str, body: &str) {
@@ -50,14 +54,16 @@ async fn exchange(
     (request, reply)
 }
 
-/// Three user rows, each cited by the number shown on its own text: one with text only,
-/// one with a photo attached (the text is part 0, before the file), and one with a skill
-/// whose text the model sees before the row's own (the row's text is part 1).
+/// Five user rows, each cited by the number shown on its own text: one with text only,
+/// one with a photo attached (the text is part 0, before the file), one with a skill
+/// whose text the model sees before the row's own (the row's text is part 1), and a
+/// person's text and a person's photo sent from their app through Occipital.
 ///
 /// OpenCode 2.3.0 writes a skill into a user row only for a prompt that attaches a skill
 /// its registry holds; a module-launched server finds no skill folders, so the skill row
 /// is put on the server through its own session import, which decodes it as the stored
-/// user row it keeps. The other two rows are sent by the runner as any person's prompt.
+/// user row it keeps. The first two rows are the runner's own sends, made as the session's
+/// owner (`prefrontal-core`), the last two a person's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
@@ -68,6 +74,8 @@ async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
     let reference = binding.session_ref().unwrap();
     let mut managed = plan(&["aft", "prefrontal-core"]);
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    // Occipital may start a turn on the idle session for the person, as the apps do.
+    managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
 
     // The skill row, in the shape OpenCode 2.3.0's prompt gives it: the skill's id and
     // name, and the text the skill prepared for the model.
@@ -120,15 +128,45 @@ async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
     let png = base64::engine::general_purpose::STANDARD
         .decode(PNG)
         .unwrap();
-    let upload = upload(&rig, &binding, &png).await;
+    let photo_upload = upload(&rig, &binding, &png).await;
     let status = rig
         .turn(
             &binding,
             json!({"prompt": PHOTO_WORDS, "send_id": "attest-photo",
-                "content": [{"type": "upload", "upload_id": upload}]}),
+                "content": [{"type": "upload", "upload_id": photo_upload}]}),
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
+    // The person's words arrive from their app through Occipital, with the app's own
+    // message id, as on a phone: the upload and the send are both Occipital's.
+    let mut phone = binding.clone();
+    phone.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    });
+    let app_upload = upload(&rig, &phone, &png).await;
+    for (send_id, client_message_id, send) in [
+        ("app-text", APP_TEXT_ID, json!({"prompt": APP_TEXT_WORDS})),
+        (
+            "app-photo",
+            APP_PHOTO_ID,
+            json!({"prompt": APP_PHOTO_WORDS,
+                "content": [{"type": "upload", "upload_id": app_upload}]}),
+        ),
+    ] {
+        let mut send = send;
+        send["send_id"] = json!(send_id);
+        send["client_message_id"] = json!(client_message_id);
+        send["delivery"] = json!(["idle_start"]);
+        let run_id = loop {
+            let reply = rig.call(&phone, "session.send", send.clone()).await;
+            if !reply["run_id"].is_null() {
+                break reply["run_id"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
+        let status = settle(&rig.runner, &binding, &run_id, 120).await;
+        assert_eq!(status["state"], "completed", "{send_id}: {status}");
+    }
     let status = rig
         .turn(
             &binding,
@@ -182,14 +220,35 @@ async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
         })
         .unwrap();
 
-    for (case, words, part, parts) in [
-        ("text-only", TEXT_ONLY_WORDS, 0usize, vec!["text"]),
-        ("text-and-photo", PHOTO_WORDS, 0, vec!["text", "file:0"]),
+    for (case, words, part, parts, app) in [
+        ("text-only", TEXT_ONLY_WORDS, 0usize, vec!["text"], None),
+        (
+            "text-and-photo",
+            PHOTO_WORDS,
+            0,
+            vec!["text", "file:0"],
+            None,
+        ),
         (
             "skill-then-text",
             AFTER_SKILL_WORDS,
             1,
             vec!["skill:0", "text"],
+            None,
+        ),
+        (
+            "app-text-only",
+            APP_TEXT_WORDS,
+            0,
+            vec!["text"],
+            Some(APP_TEXT_ID),
+        ),
+        (
+            "app-text-and-photo",
+            APP_PHOTO_WORDS,
+            0,
+            vec!["text", "file:0"],
+            Some(APP_PHOTO_ID),
         ),
     ] {
         let entry = facts["messages"]
@@ -258,7 +317,7 @@ async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
             );
             assert_eq!(answer["entry"]["message"]["skills"][0]["text"], SKILL_WORDS);
         }
-        if case == "text-and-photo" {
+        if case.ends_with("text-and-photo") {
             assert_eq!(units.as_array().unwrap().len(), 2, "{case}: {units}");
             assert_eq!(
                 answer["entry"]["message"]["files"]
@@ -278,6 +337,23 @@ async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
         .await;
         let read: Value = serde_json::from_str(&read_reply).unwrap();
         assert_eq!(read["messages"][0], answer["entry"], "{case}: {read}");
+        // A person's message through the apps names Occipital as its sender and carries
+        // the app's message id; the runner's own sends name the plan's sender and carry
+        // none.
+        let read_entry = &read["messages"][0];
+        match app {
+            Some(client_message_id) => {
+                assert_eq!(read_entry["sender"], "occipital", "{case}: {read_entry}");
+                assert_eq!(
+                    read_entry["client_message_id"], client_message_id,
+                    "{case}: {read_entry}"
+                );
+            }
+            None => assert!(
+                read_entry.get("client_message_id").is_none(),
+                "{case}: {read_entry}"
+            ),
+        }
 
         record(&format!("{case}.tag-read.request.json"), &tag_request);
         record(&format!("{case}.tag-read.reply.json"), &tag_reply);
