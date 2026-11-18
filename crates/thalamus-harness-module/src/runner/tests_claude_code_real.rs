@@ -2456,8 +2456,11 @@ async fn everything_read(rig: &Rig, binding: &super::Binding, runs: &[Value]) ->
 /// to the row holding its result, nor to the gate's record of it, which is kept under the
 /// answer's provider message id.
 fn without_result_facts(mut entry: Value) -> Value {
+    // A call's times come from the module's tool lane, found by the call's key, so a call
+    // whose message was keyed by content hash had none until its move to the provider id.
     let strip = |calls: Option<&mut Vec<Value>>| {
         for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
+            call.remove("started_at");
             call.remove("finished_at");
             call.remove("unanswered");
             call.remove("schema_pin");

@@ -6515,8 +6515,9 @@ fn pi_written_at(entry: &Value) -> u64 {
 /// Real Pi: each tool call is served with its key, `<Pi session id>/<reply entry
 /// id>/<call id>`, on read display facts, display rows and live tool events. Read display
 /// facts and display rows also carry the schema pin it ran under (the digest of the tool
-/// definition the plan froze for it) and its two times, when Pi stored the reply making
-/// the call and when it stored the call's result. A send that rode the call's result is
+/// definition the plan froze for it) and its two times, when the module dispatched the
+/// call and when its answer was recorded: after Pi stored the reply making the call, and
+/// before Pi stored the call's result. A send that rode the call's result is
 /// served as a notice on the result entry that carried it, under the same key, and
 /// announced live when it landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6577,15 +6578,16 @@ async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
     let time = &reply["tool_times"][0];
     assert_eq!(time["tool_call_id"], call_id, "{reply}");
     assert_eq!(time["call_key"], key, "{reply}");
-    assert_eq!(
-        time["started_at"],
-        pi_written_at(&reply["message"]),
-        "{reply}"
-    );
-    assert_eq!(
-        time["finished_at"],
-        pi_written_at(&result["message"]),
-        "{reply}"
+    let at = |member: &str| {
+        time[member]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no {member}: {reply}"))
+    };
+    assert!(
+        pi_written_at(&reply["message"]) <= at("started_at")
+            && at("started_at") <= at("finished_at")
+            && at("finished_at") <= pi_written_at(&result["message"]),
+        "the call's times fall between the reply's and the result's writes: {reply}"
     );
     assert!(
         time["schema_pin"]
