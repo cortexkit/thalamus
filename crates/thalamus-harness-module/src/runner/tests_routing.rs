@@ -557,7 +557,7 @@ async fn a_plugin_asking_for_refusals_is_told_one_and_the_run_ends_on_it() {
             .route_account_reply(&session, &question(asks))
             .await;
         let told = json!({"choice": null, "refused": {"code": "account_limit_exhausted",
-            "routing_code": "account_pool_exhausted", "retry_after_secs": 120.0,
+            "routing_code": "account_pool_exhausted",
             "resets_at_ms": 4_102_444_800_000u64}});
         assert_eq!(
             reply,

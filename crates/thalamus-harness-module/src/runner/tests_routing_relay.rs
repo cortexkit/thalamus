@@ -166,8 +166,12 @@ async fn timing_refusals_are_recorded_for_opted_in_plugins() {
         assert_eq!(reply["refused"]["code"], plugin_code);
         assert_eq!(reply["refused"]["routing_code"], refused["code"]);
         assert_eq!(reply["refused"][timing_field], timing);
+        if timing_field == "resets_at_ms" {
+            // The reset is the time to ask again; routing's later hint is not passed on.
+            assert!(reply["refused"].get("retry_after_secs").is_none());
+        }
         vector_in(
-            "routing-relay-refusal-timing-v1",
+            "routing-relay-refusal-timing-v2",
             name,
             json!({"plugin_request": ask, "wire": router.wire(),
                 "scripted_router_refusal": refused, "plugin_reply": reply}),
@@ -190,19 +194,27 @@ async fn timing_refusal_milliseconds_round_up_without_seconds() {
 #[test]
 fn timing_refusal_vectors_have_checksums() {
     use sha2::{Digest, Sha256};
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/routing-relay-refusal-timing-v1");
-    let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
-    assert_eq!(sums.lines().count(), 2);
-    for line in sums.lines() {
-        let (digest, name) = line.split_once("  ").unwrap();
-        assert_eq!(
-            digest,
-            format!(
-                "{:x}",
-                Sha256::digest(std::fs::read(root.join(name)).unwrap())
-            )
-        );
+    // v1 stays as published; v2 is what the relay answers since a named reset wins.
+    for set in [
+        "routing-relay-refusal-timing-v1",
+        "routing-relay-refusal-timing-v2",
+    ] {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-vectors")
+            .join(set);
+        let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+        assert_eq!(sums.lines().count(), 2, "{set}");
+        for line in sums.lines() {
+            let (digest, name) = line.split_once("  ").unwrap();
+            assert_eq!(
+                digest,
+                format!(
+                    "{:x}",
+                    Sha256::digest(std::fs::read(root.join(name)).unwrap())
+                ),
+                "{set}/{name}"
+            );
+        }
     }
 }
 

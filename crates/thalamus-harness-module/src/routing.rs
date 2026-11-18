@@ -579,7 +579,7 @@ impl Selection {
     /// (the shared `askRouting` helper's `refusals: true`): `{code, routing_code,
     /// reason?, retry_after_secs?, resets_at_ms?}`. `code` is one of the runner contract's three
     /// account codes ([`run_error_code`]), `routing_code` is routing's own code verbatim,
-    /// and the times are the ones the run's error would carry.
+    /// and the times are the run error's, except that a named reset replaces the seconds.
     ///
     /// None when routing gave the plugin something to act on (an account, or a hold on
     /// the account it runs on), when routing wasn't reached or its answer couldn't be
@@ -606,11 +606,13 @@ impl Selection {
         if let Some(reason) = &self.refusal_reason {
             refused["reason"] = json!(reason);
         }
-        if let Some(secs) = self.retry_after_secs {
-            refused["retry_after_secs"] = json!(secs);
-        }
-        if let Some(at_ms) = self.resets_at_ms {
-            refused["resets_at_ms"] = json!(at_ms);
+        // Routing's `reset_at_ms` is its time to ask again, and a `retry_after_s` beside it
+        // is only a hint that can be later. A plugin turns these into one Retry-After and
+        // prefers the seconds, so when a reset is named the seconds are left out.
+        match (self.resets_at_ms, self.retry_after_secs) {
+            (Some(at_ms), _) => refused["resets_at_ms"] = json!(at_ms),
+            (None, Some(secs)) => refused["retry_after_secs"] = json!(secs),
+            (None, None) => {}
         }
         Some(refused)
     }
