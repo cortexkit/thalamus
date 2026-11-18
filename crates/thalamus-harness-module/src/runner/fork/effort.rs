@@ -9,9 +9,42 @@ pub(crate) struct RecordedModel {
     pub requires_adaptive: bool,
 }
 
-// No host/model pair has been verified to preserve cache reads when fork effort changes.
-// Do not infer support from a provider's model name or its ability to accept an effort setting.
-pub(crate) const RECORDED_MODELS: &[RecordedModel] = &[];
+// The models whose effort a fork may lower on each host. Anthropic documents that a
+// per-message effort change leaves everything before it unchanged, so the cached prefix
+// still matches, while a top-level change can invalidate the cache
+// (platform.claude.com/docs/en/build-with-claude/effort-per-message, "Per-message or
+// top-level effort"). These four are also the models whose effort is changed mid-session
+// in daily use, with the cache holding. The same page refuses a changed per-message effort
+// on Sonnet 5.5 under `between_tools` thinking (and on Haiku 5.5 with thinking off), so
+// Opus and Sonnet 5.5 lower only under adaptive thinking. Add a model only with that
+// evidence: never from its name, or from its accepting an effort setting.
+pub(crate) const RECORDED_MODELS: &[RecordedModel] = &recorded_models();
+
+const fn recorded_models() -> [RecordedModel; 12] {
+    const fn on(host: &'static str, model: &'static str, requires_adaptive: bool) -> RecordedModel {
+        RecordedModel {
+            host,
+            provider: "anthropic",
+            model,
+            requires_adaptive,
+        }
+    }
+    let mut models = [on("", "", false); 12];
+    let hosts = [
+        crate::opencode2::HARNESS,
+        crate::pi_head::HARNESS,
+        crate::claude_code::HARNESS,
+    ];
+    let mut at = 0;
+    while at < hosts.len() {
+        models[at * 4] = on(hosts[at], "claude-fable-5-1", false);
+        models[at * 4 + 1] = on(hosts[at], "claude-fable-5-2", false);
+        models[at * 4 + 2] = on(hosts[at], "claude-opus-5-5", true);
+        models[at * 4 + 3] = on(hosts[at], "claude-sonnet-5-5", true);
+        at += 1;
+    }
+    models
+}
 
 /// A hint handed to a host that owns the frozen request. The host checks adaptive
 /// thinking when required and computes the lower effort from that request, not live state.

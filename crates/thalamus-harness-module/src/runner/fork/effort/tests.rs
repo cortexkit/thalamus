@@ -94,17 +94,27 @@ fn fork_effort_confirmation_needs_a_hint_and_never_exceeds_it() {
 }
 
 #[test]
-fn fork_effort_shipping_lists_are_empty_and_host_seams_are_isolated() {
-    for (host, describe) in [
-        (crate::opencode2::HARNESS, describe_opencode2()),
-        (crate::pi_head::HARNESS, describe_pi()),
-        (crate::claude_code::HARNESS, describe_claude_code()),
+fn fork_effort_lists_four_anthropic_models_on_every_host_and_test_seams_are_isolated() {
+    for host in [
+        crate::opencode2::HARNESS,
+        crate::pi_head::HARNESS,
+        crate::claude_code::HARNESS,
     ] {
-        assert!(!declared(host));
-        assert!(!describe["capabilities"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(groups::FORK_EFFORT)));
+        assert!(declared(host));
+        let listed: Vec<_> = RECORDED_MODELS
+            .iter()
+            .filter(|entry| entry.host == host)
+            .map(|entry| (entry.provider, entry.model, entry.requires_adaptive))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("anthropic", "claude-fable-5-1", false),
+                ("anthropic", "claude-fable-5-2", false),
+                ("anthropic", "claude-opus-5-5", true),
+                ("anthropic", "claude-sonnet-5-5", true),
+            ]
+        );
     }
     let first = Forks::default();
     let second = Forks::default();
@@ -116,5 +126,5 @@ fn fork_effort_shipping_lists_are_empty_and_host_seams_are_isolated() {
     }]);
     assert_eq!(first.effort_models(crate::pi_head::HARNESS).len(), 1);
     assert!(first.effort_models(crate::opencode2::HARNESS).is_empty());
-    assert!(second.effort_models(crate::pi_head::HARNESS).is_empty());
+    assert_eq!(second.effort_models(crate::pi_head::HARNESS).len(), 4);
 }

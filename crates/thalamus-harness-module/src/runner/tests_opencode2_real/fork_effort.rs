@@ -90,13 +90,12 @@ async fn real_opencode2_fork_effort_handoff_lowers_the_question_variant() {
     );
     let params = json!({"fork_id":fork_id, "ask_id":"question", "question":"FORK_EFFORT_QUESTION", "effort":"low"});
     let call = json!({"method":"session.fork_ask", "params":params}).to_string();
-    let reply: Value = serde_json::from_str(
-        &rig.runner
-            .dispatch(&binding, call.as_bytes())
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let lowered_body = rig
+        .runner
+        .dispatch(&binding, call.as_bytes())
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(&lowered_body).unwrap();
     assert_eq!(reply["finish"], "end_turn", "{reply}");
     assert_eq!(reply["effort_applied"], "low", "{reply}");
     let handoffs = forks.take_effort_handoffs();
@@ -180,9 +179,15 @@ async fn real_opencode2_fork_effort_handoff_lowers_the_question_variant() {
     .unwrap();
     assert_eq!(replay, reply);
     assert!(forks.take_effort_handoffs().is_empty());
-    let unchanged = fork_ask(&rig, &binding, fork_id, "unchanged", "NEXT_QUESTION")
+    let unchanged_call = json!({"method":"session.fork_ask",
+        "params":{"fork_id":fork_id, "ask_id":"unchanged", "question":"NEXT_QUESTION"}})
+    .to_string();
+    let unchanged_body = rig
+        .runner
+        .dispatch(&binding, unchanged_call.as_bytes())
         .await
         .unwrap();
+    let unchanged: Value = serde_json::from_str(&unchanged_body).unwrap();
     assert!(unchanged.get("effort_applied").is_none(), "{unchanged}");
     assert_eq!(
         unchanged["usage"]["by_model"][0]["variant"], "high",
@@ -206,5 +211,25 @@ async fn real_opencode2_fork_effort_handoff_lowers_the_question_variant() {
         head["output_config"]["effort"]
     );
     assert!(forks.take_effort_handoffs().is_empty());
+    // Reader samples: the describe a fork caller reads, and both answers, as dispatch
+    // returned them. Written only when a folder is named.
+    if let Ok(folder) = std::env::var("THALAMUS_FORK_EFFORT_SAMPLES") {
+        let describe = rig
+            .runner
+            .dispatch(&binding, br#"{"method":"role.describe","params":{}}"#)
+            .await
+            .unwrap();
+        let folder = std::path::Path::new(&folder);
+        std::fs::create_dir_all(folder).unwrap();
+        for (name, body) in [
+            ("role-describe.json", describe.as_str()),
+            ("fork-ask-lowered-request.json", call.as_str()),
+            ("fork-ask-lowered-answer.json", lowered_body.as_str()),
+            ("fork-ask-unlowered-request.json", unchanged_call.as_str()),
+            ("fork-ask-unlowered-answer.json", unchanged_body.as_str()),
+        ] {
+            std::fs::write(folder.join(name), body).unwrap();
+        }
+    }
     rig.running.shutdown().await;
 }

@@ -357,14 +357,18 @@ fn user(text: &str) -> Value {
     json!({"role": "user", "content": [{"type": "text", "text": text}]})
 }
 
-/// The beta under which the provider takes an effort change between messages. Claude Code
-/// sends it with every request; the fork's request keeps the head's headers.
-const PER_TURN_BETA: &str = "per-turn-control-2026-07-01";
+/// The betas under which the provider takes an effort change between messages: Claude Code
+/// sends the first with every request, OpenCode the second. The fork's request keeps the
+/// head's headers.
+const PER_MESSAGE_EFFORT_BETAS: [&str; 2] = [
+    "per-turn-control-2026-07-01",
+    "mid-conversation-output-config-2026-07-01",
+];
 
 /// The effort a fork's question on `base` runs at: `hint`'s when it is below the effort the
-/// head's request had (its top-level `output_config.effort`), the request went with the
-/// per-turn beta, and, when the model lowers only under adaptive thinking, the request's
-/// thinking was adaptive. `None` keeps the head's effort.
+/// head's request had (its top-level `output_config.effort`), the request went with a
+/// per-message effort beta, and, when the model lowers only under adaptive thinking, the
+/// request's thinking was adaptive. `None` keeps the head's effort.
 fn lowered(base: &KeptRequest, hint: Hint) -> Option<ForkEffort> {
     const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
     let beta = base
@@ -373,7 +377,7 @@ fn lowered(base: &KeptRequest, hint: Hint) -> Option<ForkEffort> {
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .any(|beta| beta.trim() == PER_TURN_BETA);
+        .any(|beta| PER_MESSAGE_EFFORT_BETAS.contains(&beta.trim()));
     let member = |name: &str| -> Option<Value> {
         let root = scan::root(&base.body).ok()?;
         let members = scan::object(&base.body, &root).ok()?;

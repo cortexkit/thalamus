@@ -97,6 +97,8 @@ fn pi_describe_lists_exactly_the_head_groups() {
         serde_json::from_value(value["capabilities"].clone()).unwrap();
     capabilities.sort();
     let mut expected: Vec<String> = declared.iter().map(|g| (*g).to_owned()).collect();
+    // Declared at run time, while the fork-effort list names a model on Pi.
+    expected.push("fork_effort".to_owned());
     expected.sort();
     assert_eq!(capabilities, expected);
     // Every op a declared group requires is served, and nothing else beyond the

@@ -26,7 +26,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `plan_view`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `attachments`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `plan_view`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `fork_effort` | `plans`, `adopt`, `queue`, `attachments`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `fork_effort` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
@@ -772,7 +772,7 @@ session are refused `expired`.
 
 ## Forks (`fork_answer`)
 
-On OpenCode 2 and Claude Code a fork answers side questions against a head's newest
+On OpenCode 2, Pi and Claude Code a fork answers side questions against a head's newest
 model request, without touching the head. Its request reaches the head's prompt cache, so the head's
 part of it costs only a cache read.
 
@@ -780,8 +780,7 @@ part of it costs only a cache read.
   in `readers` (never `reserved:<module id>`), that may prepare forks on the session; the owner is admitted only when
   listed, and an absent or empty list admits nobody. Its shape is checked at admission
   and refresh (`invalid_params {field: "plan.fork_callers"}`). A refresh that drops a
-  principal revokes every fork it prepared, permanently. Pi, which serves no forks,
-  keeps `fork_callers` in the frozen plan verbatim and never interprets it. A fork is
+  principal revokes every fork it prepared, permanently. A fork is
   bound to its principal: anyone else's ask or end is `unknown_fork`.
 - **The base.** A fork's base is the newest model request the head had sent when the
   fork was prepared, exactly as it went out, with the head's answer to it when that
@@ -802,9 +801,10 @@ part of it costs only a cache read.
   for the head's next request). The head's last reply is part of the base when it is
   finished and asks for no tool. Nothing of the head changes, and its compaction
   provider is sent nothing.
-- **The fork's session.** Prepare creates an empty child session of the head on the shared
-  server, on the head's model. OpenCode gives a child its parent's prompt-cache identity,
-  so its requests reach the head's cache shard. Nothing of the head is copied.
+- **The fork's session.** Prepare creates an empty session of its own on the shared
+  server, on the head's model, with no parent: OpenCode 2.3.0 wakes a parent with a
+  report of its child's work, which the head must never get. A route whose prompt cache
+  follows content (Anthropic) still reads the head's prefix. Nothing of the head is copied.
 - **An ask.** `session.fork_ask {fork_id, ask_id, question}` posts the question in the
   child session. At the fork's first model request the plugin takes the base, the newest
   request it sent for the head at or before the prepare, and keeps it for the fork's
@@ -829,6 +829,20 @@ part of it costs only a cache read.
   its last answered question; after that a new question is `unknown_fork`, and an ended
   fork's is `fork_ended`. An ask in flight at a module restart is stored as
   `model_error` when the fork is next used.
+- **Effort (`fork_effort`).** An ask may carry `effort` (`low`, `medium` or `high`), a
+  hint that the question may run at a lower effort than the head's request it answers
+  from. Effort is only ever lowered, never raised, and only on a model whose per-message
+  effort change keeps the head's cached prefix: Anthropic's Claude Fable 5.1 and 5.2, and
+  Claude Opus 5.5 and Sonnet 5.5 when the head's request used adaptive thinking.
+  Anthropic documents that a per-message effort change leaves everything before it
+  unchanged, while a top-level change can invalidate the cache, so the question carries
+  one per-message change right before it, and the request keeps the head's top-level
+  effort. On OpenCode 2 the module also switches the fork's session to the lowered
+  variant. On Pi the extension asks the sign-in plugin for it. On Claude Code the gateway
+  places it, when the head's request went with a per-message effort beta. The answer
+  names `effort_applied` only when the request carried the lowered effort; an answer
+  without it ran at the head's effort. `effort` is part of the ask's identity: the same
+  `ask_id` with another effort is `ask_id_reuse`.
 - **On Claude Code.** Every request of a Claude Code head passes through the module's
   gateway, which keeps each session's last eight main-thread requests in memory, as they
   went out and with the time they did, and the reply to each. The gateway sends a fork's
