@@ -305,7 +305,9 @@ async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {
         if mode == Some("media_refs") {
             let text = reply.to_string();
             assert!(
-                text.contains("\"media_ref\"") && !text.contains(PNG) && !text.contains("media not shown"),
+                text.contains("\"media_ref\"")
+                    && !text.contains(PNG)
+                    && !text.contains("media not shown"),
                 "the photo was not served as its media_ref: {reply}"
             );
         }
