@@ -20,6 +20,7 @@ mod fork_effort;
 mod host_unavailable;
 mod length_refusal;
 mod long_session_cost;
+mod marker_unseen;
 mod moved_rows;
 mod moved_script_marker;
 mod not_delivered;

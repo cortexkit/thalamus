@@ -1545,8 +1545,9 @@ impl Runner {
             .map_err(unavailable)?;
         // The window starts after the applied view's cut, so the rows below the marker it
         // keeps start at the window's start, or after a newer cut inside it.
-        let (rows, _, base) = self.compaction_transcript(session_ref, &session).await?;
-        let Some(end) = rows.iter().position(|row| row["id"] == marker) else {
+        let (mut rows, _, base) = self.compaction_transcript(session_ref, &session).await?;
+        let mut position = rows.iter().position(|row| row["id"] == marker);
+        if position.is_none() {
             // A marker older than the window, such as one a moved-in session brought with
             // it from before its first view's cut: every row the window holds comes after
             // it, so none below it needs restoring.
@@ -1555,6 +1556,17 @@ impl Runner {
                     return Ok(Vec::new());
                 }
             }
+            // The host may keep a copy of the window that missed this marker: one written
+            // while no driver followed the host's events, as during a module start. The
+            // plugin names a marker only when the host's history holds it, so read the
+            // window from the host once more before refusing.
+            if let (Some(host), Some(handle)) = (self.host_for(&session).ok(), &session.host) {
+                host.drop_held_window(&session.key, &handle.id).await;
+                (rows, _, _) = self.compaction_transcript(session_ref, &session).await?;
+                position = rows.iter().position(|row| row["id"] == marker);
+            }
+        }
+        let Some(end) = position else {
             return Err(unavailable("the marker isn't in the session's transcript"));
         };
         let start = match cut {

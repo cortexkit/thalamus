@@ -508,6 +508,10 @@ pub trait Host: Send + Sync {
     async fn transcript(&self, _key: &str, _session: &SessionId) -> Result<Vec<Value>, ReadError> {
         Err(ReadError::Unsupported)
     }
+    /// Drop the copy of the session's window the host keeps in memory, so the next
+    /// [`Self::transcript_after`] reads it from the host's store again. A host keeping no
+    /// copy has nothing to drop.
+    async fn drop_held_window(&self, _key: &str, _session: &SessionId) {}
     /// The session's finished messages after message `after` on its active path (all of
     /// them when `after` is `None`), oldest first: what a step maps when the session's
     /// window starts after `after`. `Ok(None)` when `after` isn't on the path any more.

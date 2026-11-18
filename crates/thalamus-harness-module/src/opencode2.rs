@@ -58,6 +58,8 @@ mod ended_runs;
 #[cfg(test)]
 mod ended_tests;
 #[cfg(test)]
+mod missed_rows;
+#[cfg(test)]
 mod models_tests;
 use ended_runs::withdraw_parked;
 pub(crate) mod auth_plugins;
@@ -1594,6 +1596,18 @@ impl Opencode2Host {
         rewritten: Option<&[(String, Option<Value>)]>,
         undone: bool,
     ) {
+        #[cfg(test)]
+        let fresh = &{
+            let missed = missed_rows::MISSED_ROWS.lock().unwrap();
+            fresh
+                .iter()
+                .filter(|row| {
+                    let mid = row["id"].as_str().unwrap_or_default();
+                    !missed.contains(&(native.to_owned(), mid.to_owned()))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        }[..];
         let reading = self.transcripts.lock().await.reading(native);
         let _reading = reading.lock().await;
         let mut transcripts = self.transcripts.lock().await;
@@ -3097,6 +3111,20 @@ impl Host for Opencode2Host {
             .filter(|attached| attached == session)
             .ok_or(ReadError::SessionGone)?;
         self.finished_messages_after(&session.0, after).await
+    }
+
+    /// The kept copy follows the server's event stream, and a row the server wrote while
+    /// no driver followed it (during a module start) never reaches it. Dropping it makes
+    /// the next window read page the server again.
+    async fn drop_held_window(&self, key: &str, session: &SessionId) {
+        if self.session(key).as_ref() != Some(session) {
+            return;
+        }
+        // Under the session's read lock, so a read that has the copy out doesn't keep it
+        // back after it is dropped.
+        let reading = self.transcripts.lock().await.reading(&session.0);
+        let _reading = reading.lock().await;
+        self.transcripts.lock().await.take(&session.0);
     }
 
     /// The window and output limit the server gives the model in the session's folder.
