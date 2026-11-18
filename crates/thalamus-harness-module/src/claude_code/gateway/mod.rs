@@ -1102,7 +1102,8 @@ async fn serve(
             model,
             sent_at_ms,
             chosen.lease.account.clone(),
-        ),
+        )
+        .with_generation(handed),
     );
 
     let status = response.status();

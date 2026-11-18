@@ -36,6 +36,9 @@ pub struct Config {
     /// until it is set ([`Config::plugin_problem`]).
     #[serde(default)]
     pub plugin: Option<PathBuf>,
+    /// Allow quick questions to use the selected read-only tools from their head's request.
+    #[serde(default)]
+    pub fork_tools: bool,
 }
 
 impl Config {
@@ -116,6 +119,7 @@ mod tests {
             executable: "/opt/claude".into(),
             version: version.into(),
             plugin: None,
+            fork_tools: false,
         };
         assert!(config("2.1.327").check().is_ok());
         assert!(config("2.1.318").check().unwrap_err().contains("2.1.327"));
@@ -152,6 +156,7 @@ mod tests {
                 .expect("the section is read")
         };
         let problem = |plugin: Option<&str>| load(plugin).plugin_problem();
+        assert!(!load(None).fork_tools);
         assert!(problem(None)
             .unwrap()
             .contains("claude_code.plugin isn't set"));

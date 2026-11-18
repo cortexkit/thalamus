@@ -16,6 +16,7 @@ fn sent(finish: ReplyFinish, usage: ReplyUsage) -> ForkSent {
         status: Some(200),
         text: "Plainly.".into(),
         finish,
+        blocks: Vec::new(),
         usage,
         model: "claude-haiku-5-5".into(),
         credential_id: "oauth:anthropic:one".into(),

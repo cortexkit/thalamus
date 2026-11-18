@@ -14,7 +14,8 @@
 //!
 //! The request goes out with the headers the head's request went with and the fork's
 //! credential, and its streamed reply is read here: the text before the first tool call,
-//! and how it ended.
+//! and how it ended. When a question supplies a tool allowlist, native assistant blocks
+//! and matching tool results are appended to the same request bytes for each continuation.
 use super::{
     credential,
     forward::{self, Sender},
@@ -22,12 +23,13 @@ use super::{
     payer, scan, State,
 };
 use crate::payer::report::names;
-use crate::runner::fork::{effort::Hint, ReplyFinish};
+use crate::runner::fork::{claude_code::ToolAsk, effort::Hint, ForkReply, ReplyFinish};
+use crate::{native_tools::Outcome, runner::Refusal};
 use bytes::Bytes;
 use cortexkit_role_llm_runner::fork_answer::ForkEffort;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 /// The largest whole (non-streamed) reply read. Claude Code asks for a stream, which a
 /// fork's request keeps, so a whole one is only a provider's fallback.
@@ -95,6 +97,7 @@ pub(crate) struct ForkSent {
     /// The answer's text before its first tool call.
     pub text: String,
     pub finish: ReplyFinish,
+    pub blocks: Vec<Value>,
     pub usage: ReplyUsage,
     pub model: String,
     /// The login the request went out with, and how it is paid for.
@@ -157,7 +160,103 @@ impl ForkLane {
             ask.max_tokens,
             effort,
         )?;
-        let account = match ask.account {
+        self.send(base, &ask, body, effort).await
+    }
+
+    pub(crate) async fn ask_with_tools(
+        &self,
+        base: &ForkBase,
+        mut ask: ForkAsk<'_>,
+        run: ToolAsk<'_>,
+    ) -> Result<ForkReply, Refusal> {
+        let failed = || ForkReply::failed(cortexkit_role_llm_runner::usage::RunUsage::new());
+        let effort = ask.effort.and_then(|hint| lowered(&base.request, hint));
+        let question = run
+            .policy
+            .framing
+            .as_ref()
+            .map(|framing| format!("{framing}\n\n{}", ask.question));
+        let ask_body = match fork_body(
+            &base.request.body,
+            base.answer.as_deref(),
+            ask.branch,
+            question.as_deref().unwrap_or(ask.question),
+            ask.max_tokens,
+            effort,
+        ) {
+            Ok(body) => body,
+            Err(why) => {
+                tracing::warn!(target: "claude_code", %why, "the fork's request couldn't be built");
+                return Ok(failed());
+            }
+        };
+        run.base(base.request.generation);
+        let mut suffix: Vec<Value> = Vec::new();
+        loop {
+            let grant = run.step().await?;
+            let Some(step) = grant["step"].as_u64() else {
+                return Ok(failed());
+            };
+            let last = grant["append"].as_str();
+            if let Some(instruction) = last {
+                let Some(results) = suffix
+                    .last_mut()
+                    .and_then(|user| user["content"].as_array_mut())
+                else {
+                    return Ok(failed());
+                };
+                results.push(json!({"type": "text", "text": instruction}));
+            }
+            let body = if suffix.is_empty() {
+                ask_body.clone()
+            } else {
+                match append_messages(&ask_body, &suffix, None) {
+                    Ok(body) => body,
+                    Err(why) => {
+                        tracing::warn!(target: "claude_code", %why, "the fork's continuation couldn't be built");
+                        return Ok(failed());
+                    }
+                }
+            };
+            ask.account = run.account();
+            let sent = match self.send(base, &ask, body, effort).await {
+                Ok(sent) => sent,
+                Err(why) => {
+                    tracing::warn!(target: "claude_code", %why, "the fork's request couldn't be sent");
+                    return Ok(failed());
+                }
+            };
+            if !run.report(step, &sent)? {
+                return Ok(failed());
+            }
+            if sent.finish != ReplyFinish::ToolCall || run.policy.allowed_tools.is_none() {
+                return Ok(run.reply(&sent));
+            }
+            let Some(calls) = tool_calls(&sent.blocks) else {
+                return Ok(failed());
+            };
+            let mut results = Vec::with_capacity(calls.len());
+            for (id, name, input) in calls {
+                let outcome = run.execute(step, name, id, input).await;
+                results.push(tool_result(id, outcome));
+            }
+            if last.is_some() {
+                // The runner decides the finish from its own step count and this tool reply.
+                return Ok(run.reply(&sent));
+            }
+            suffix.push(json!({"role": "assistant", "content": sent.blocks}));
+            suffix.push(json!({"role": "user", "content": results}));
+        }
+    }
+
+    async fn send(
+        &self,
+        base: &ForkBase,
+        ask: &ForkAsk<'_>,
+        body: Vec<u8>,
+        effort: Option<ForkEffort>,
+    ) -> Result<ForkSent, String> {
+        let account = match ask.account.clone() {
             Some(choice) => credential::routed_account(&self.vault, choice)
                 .await
                 .map_err(|refusal| refusal.message)?,
@@ -176,6 +275,7 @@ impl ForkLane {
             status: None,
             text: String::new(),
             finish: ReplyFinish::ModelError,
+            blocks: Vec::new(),
             usage: ReplyUsage::default(),
             model: base.request.model.clone(),
             credential_id: account.credential_id.clone(),
@@ -271,7 +371,9 @@ impl ForkLane {
             names::CUT
         };
         if complete && !assembler.errored {
-            (sent.text, sent.finish) = answer(&assembler);
+            sent.blocks = assembler.blocks();
+            (sent.text, sent.finish) =
+                answer_blocks(&sent.blocks, assembler.stop_reason.as_deref());
         }
         Ok(sent)
     }
@@ -327,11 +429,10 @@ impl ForkLane {
     }
 }
 
-/// The text of `assembler`'s whole reply before its first tool call, and how it finished:
+/// The whole reply's text before its first tool call, and how it finished:
 /// `end_turn` and `stop_sequence` end the turn, `max_tokens` is cut at the output limit, a
 /// tool call (or `tool_use`) asks for a tool, and any other stop failed.
-fn answer(assembler: &Assembler) -> (String, ReplyFinish) {
-    let blocks = assembler.blocks();
+fn answer_blocks(blocks: &[Value], stop: Option<&str>) -> (String, ReplyFinish) {
     let tool = blocks.iter().position(|block| block["type"] == "tool_use");
     let text: String = blocks
         .iter()
@@ -339,7 +440,7 @@ fn answer(assembler: &Assembler) -> (String, ReplyFinish) {
         .filter(|block| block["type"] == "text")
         .filter_map(|block| block["text"].as_str())
         .collect();
-    let stop = assembler.stop_reason.as_deref().unwrap_or_default();
+    let stop = stop.unwrap_or_default();
     let finish = if tool.is_some() || stop == "tool_use" {
         ReplyFinish::ToolCall
     } else {
@@ -350,6 +451,56 @@ fn answer(assembler: &Assembler) -> (String, ReplyFinish) {
         }
     };
     (text, finish)
+}
+
+#[cfg(test)]
+fn answer(assembler: &Assembler) -> (String, ReplyFinish) {
+    answer_blocks(&assembler.blocks(), assembler.stop_reason.as_deref())
+}
+
+/// Reject a malformed reply before dispatching any call: it cannot be followed by a
+/// valid Anthropic user message with one result per id.
+fn tool_calls(blocks: &[Value]) -> Option<Vec<(&str, &str, Value)>> {
+    let mut ids = HashSet::new();
+    let calls = blocks
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| {
+            let id = block["id"].as_str().filter(|id| !id.is_empty())?;
+            let name = block["name"].as_str()?;
+            ids.insert(id).then(|| (id, name, block["input"].clone()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!calls.is_empty()).then_some(calls)
+}
+
+/// Build an Anthropic result block. The fork tool gate returns a disallowed call's
+/// fixed refusal text as a completed result, not a provider error.
+fn tool_result(id: &str, outcome: Outcome) -> Value {
+    let mut block = json!({"type": "tool_result", "tool_use_id": id});
+    let Outcome::Completed { result } = outcome else {
+        block["is_error"] = json!(true);
+        block["content"] = json!(json!(outcome).to_string());
+        return block;
+    };
+    block["content"] = if let Some(text) = result.as_str().or_else(|| result["output"].as_str()) {
+        json!(text)
+    } else if let Some(parts) = result["content"].as_array() {
+        Value::Array(
+            parts
+                .iter()
+                .filter_map(|part| match part["type"].as_str() {
+                    Some("text") => Some(json!({"type": "text", "text": part["text"].as_str()?})),
+                    Some("image") => Some(json!({"type": "image", "source": {"type": "base64",
+                        "media_type": part["mimeType"].as_str()?, "data": part["data"].as_str()?}})),
+                    _ => None,
+                })
+                .collect(),
+        )
+    } else {
+        json!(result.to_string())
+    };
+    block
 }
 
 /// A user message holding `text` as one text block.
@@ -413,13 +564,6 @@ pub(super) fn fork_body(
     max_tokens: Option<u64>,
     effort: Option<ForkEffort>,
 ) -> Result<Vec<u8>, String> {
-    let malformed = |_| "the kept request can't be read".to_owned();
-    let root = scan::root(base).map_err(malformed)?;
-    let members = scan::object(base, &root).map_err(malformed)?;
-    let messages = scan::member(&members, "messages")
-        .filter(|member| scan::is_array(base, &member.value))
-        .ok_or("the kept request has no messages")?;
-    let items = scan::array(base, &messages.value).map_err(malformed)?;
     let mut appended = Vec::new();
     if let Some(blocks) = answer {
         appended.push(json!({"role": "assistant", "content": blocks}));
@@ -434,6 +578,22 @@ pub(super) fn fork_body(
             .push(json!({"role": "system", "content": [], "output_config": {"effort": effort}}));
     }
     appended.push(user(question));
+    append_messages(base, &appended, max_tokens)
+}
+
+/// Insert messages without reserializing the base or the existing ask messages.
+fn append_messages(
+    base: &[u8],
+    appended: &[Value],
+    max_tokens: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let malformed = |_| "the kept request can't be read".to_owned();
+    let root = scan::root(base).map_err(malformed)?;
+    let members = scan::object(base, &root).map_err(malformed)?;
+    let messages = scan::member(&members, "messages")
+        .filter(|member| scan::is_array(base, &member.value))
+        .ok_or("the kept request has no messages")?;
+    let items = scan::array(base, &messages.value).map_err(malformed)?;
     let mut text = Vec::new();
     for (at, message) in appended.iter().enumerate() {
         if at > 0 || !items.is_empty() {

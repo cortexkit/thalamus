@@ -503,7 +503,11 @@ pub(crate) fn open_runner(
     // one Claude Code version the host accepts. Each session's process starts with its
     // first delivery, once the gateway and the MCP server are wired in
     // (`ClaudeCodeHost::set_gateway`, `set_tools`, in `start_claude_code`).
-    let claude_code = crate::claude_code::configured(root)?
+    let claude_code_config = crate::claude_code::configured(root)?;
+    let claude_code_fork_tools = claude_code_config
+        .as_ref()
+        .is_some_and(|config| config.fork_tools);
+    let claude_code = claude_code_config
         .map(|config| crate::claude_code::host::ClaudeCodeHost::new(ledger.clone(), config, root));
     if let Some(host) = &claude_code {
         hosts.insert(crate::claude_code::HARNESS.into(), host.clone());
@@ -533,6 +537,7 @@ pub(crate) fn open_runner(
             connection_file_path.to_path_buf(),
         )),
     )?;
+    runner.set_fork_tools_on(crate::claude_code::HARNESS, claude_code_fork_tools);
     if let Some((host, _)) = &pi {
         let rows = runner.seed_pi_session_files(host)?;
         tracing::debug!(target: "pi_head", rows, "seeded held Pi session-file associations from stored session rows");

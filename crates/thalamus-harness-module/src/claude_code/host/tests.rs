@@ -90,6 +90,7 @@ fn host() -> (tempfile::TempDir, Arc<ClaudeCodeHost>) {
             executable: "/nonexistent/claude".into(),
             version: process::PINNED_VERSION.into(),
             plugin: None,
+            fork_tools: false,
         },
         dir.path(),
     );
@@ -516,6 +517,7 @@ fn host_with(dir: &std::path::Path, plugin: Option<std::path::PathBuf>) -> Arc<C
             executable: "/nonexistent/claude".into(),
             version: process::PINNED_VERSION.into(),
             plugin,
+            fork_tools: false,
         },
         dir,
     )
@@ -2013,6 +2015,7 @@ async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
             executable,
             version: process::PINNED_VERSION.into(),
             plugin: Some(repo_plugin()),
+            fork_tools: false,
         },
         dir.path(),
     );

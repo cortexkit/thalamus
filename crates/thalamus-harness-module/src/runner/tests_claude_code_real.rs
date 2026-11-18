@@ -183,6 +183,16 @@ impl Rig {
         plans: &Value,
         executable: PathBuf,
     ) -> Self {
+        Self::start_configured(root, hook, plans, executable, false).await
+    }
+
+    async fn start_configured(
+        root: PathBuf,
+        hook: Option<&str>,
+        plans: &Value,
+        executable: PathBuf,
+        fork_tools: bool,
+    ) -> Self {
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
             .ok()
             .and_then(|level| level.parse().ok())
@@ -221,6 +231,7 @@ impl Rig {
             repo().join("claude-code-plugin/thalamus")
         };
         let config = crate::claude_code::Config {
+            fork_tools,
             executable,
             version: crate::claude_code::process::PINNED_VERSION.into(),
             plugin: Some(plugin),
@@ -271,6 +282,13 @@ impl Rig {
         Arc<mcp::Server>,
     ) {
         let host = ClaudeCodeHost::new(ledger.clone(), config.clone(), root);
+        let plans: Arc<dyn crate::native_tools::Provider> = if config.fork_tools {
+            Arc::new(forks::tools_tests::ReadOnlyEcho(ProviderHandle(
+                provider.clone(),
+            )))
+        } else {
+            Arc::new(ProviderHandle(provider.clone()))
+        };
         let runner = Runner::with_hosts(
             store.clone(),
             crate::high_water::test_handle(store),
@@ -279,9 +297,10 @@ impl Rig {
                 crate::claude_code::HARNESS.to_owned(),
                 host.clone() as Arc<dyn super::host::Host>,
             )]),
-            Some(Arc::new(ProviderHandle(provider.clone()))),
+            Some(plans),
         )
         .unwrap();
+        runner.set_fork_tools_on(crate::claude_code::HARNESS, config.fork_tools);
         host.attach_runner(&runner);
         // The stand-in in the gateway's place: Claude Code sends it its requests as they
         // are, plan tools under Claude Code's names.

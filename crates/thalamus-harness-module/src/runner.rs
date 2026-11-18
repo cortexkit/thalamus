@@ -1118,6 +1118,8 @@ pub fn describe_claude_code() -> Value {
     serde_json::to_value(describe_claude_code_contract()).expect("role.describe is JSON")
 }
 
+const CLAUDE_CODE_FORK_PROVIDERS: &[&str] = &[fork::claude_code::PROVIDER];
+
 fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
@@ -2978,7 +2980,18 @@ impl Runner {
                 if binding.harness() == crate::claude_code::HARNESS
                     && self.hosts.contains_key(crate::claude_code::HARNESS)
                 {
-                    return text(self.describe_restart_survival(binding, describe_claude_code()));
+                    let mut description = describe_claude_code();
+                    if let Some(framing) = self.fork_tools_description(
+                        crate::claude_code::HARNESS,
+                        CLAUDE_CODE_FORK_PROVIDERS,
+                    ) {
+                        description["capabilities"]
+                            .as_array_mut()
+                            .expect("describe capabilities")
+                            .push(json!(groups::FORK_TOOLS));
+                        description["fork_tools"] = framing;
+                    }
+                    return text(self.describe_restart_survival(binding, description));
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {

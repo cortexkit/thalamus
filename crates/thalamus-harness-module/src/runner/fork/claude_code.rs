@@ -17,11 +17,10 @@
 //!   Claude Code builds its requests from that file in ways the module can't reproduce.
 //! - Routing must admit the head's account, frozen at the preparation, for each attempt
 //!   ([`fork_account`]); any refusal or hold refuses the ask before anything is sent.
-//! - The request goes out on the admitted account (the base's own when routing admitted
-//!   none). A tool call in its answer ends the fork with the text before the call; an
-//!   answer past the ask limit is dropped and answered `model_error`, as OpenCode 2's is.
-//! - The module bills each request the provider answered with one `fork_answer` payer row,
-//!   written with the answer.
+//! - Requests go out on the admitted account (the base's own when routing admitted none).
+//!   Without an allowlist a tool call still ends the fork. With one, the shared runner
+//!   authorizes each send and each call, and records each answered request before any tool
+//!   wait. Only the legacy single-request path bills at the end of the ask.
 use super::*;
 use crate::claude_code::gateway::{ForkAsk, ForkSent};
 use crate::claude_code::host::ClaudeCodeHost;
@@ -39,7 +38,7 @@ pub(crate) fn is_fork_session(session: &str) -> bool {
 }
 
 /// The provider a Claude Code head's requests go to.
-const PROVIDER: &str = "anthropic";
+pub(crate) const PROVIDER: &str = "anthropic";
 
 /// The fork attempt's account: routing must admit the head's account frozen at the fork's
 /// preparation, or the attempt is refused before any request.
@@ -134,10 +133,13 @@ impl ForkHost for ClaudeCodeHost {
             .ok_or_else(|| {
                 base_unavailable("none of the head's requests as of the fork's preparation is kept")
             })?;
-        if !runner.fork_base_stands(flight) {
-            return Err(base_unavailable("the head no longer holds the fork's base"));
+        let tool_run = flight.tool_run.get();
+        if tool_run.is_none() {
+            if !runner.fork_base_stands(flight) {
+                return Err(base_unavailable("the head no longer holds the fork's base"));
+            }
+            fork_account(runner, flight).await?;
         }
-        fork_account(runner, flight).await?;
         let branch = runner.fork_branch(fork);
         // The head's own output cap, as OpenCode 2's plugin and Pi's extension take it for
         // a fork's request.
@@ -149,28 +151,39 @@ impl ForkHost for ClaudeCodeHost {
                 crate::runner::run_params::of_session(&session.frozen).max_output_tokens
             });
         let stop = Arc::new(tokio::sync::Notify::new());
+        let ask = ForkAsk {
+            effort: runner.fork_effort_hint(
+                crate::claude_code::HARNESS,
+                &json!({"providerID": PROVIDER, "id": base.model()}),
+                effort::level(&flight.step["effort"]),
+            ),
+            branch: &branch,
+            question,
+            max_tokens,
+            account: flight.admitted().map(|admitted| admitted.account),
+            limit: self.forks().ask_limit(),
+            stop: &stop,
+        };
+        if let Some(run) = tool_run {
+            // The runner owns the deadline for the whole loop and drops it on cancellation.
+            return lane
+                .ask_with_tools(
+                    &base,
+                    ask,
+                    ToolAsk {
+                        runner,
+                        fork,
+                        flight,
+                        policy: &run.policy,
+                    },
+                )
+                .await;
+        }
         self.fork_stops()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(fork.fork_id.clone(), stop.clone());
-        let sent = lane
-            .ask(
-                &base,
-                ForkAsk {
-                    effort: runner.fork_effort_hint(
-                        crate::claude_code::HARNESS,
-                        &json!({"providerID": PROVIDER, "id": base.model()}),
-                        effort::level(&flight.step["effort"]),
-                    ),
-                    branch: &branch,
-                    question,
-                    max_tokens,
-                    account: flight.admitted().map(|admitted| admitted.account),
-                    limit: self.forks().ask_limit(),
-                    stop: &stop,
-                },
-            )
-            .await;
+        let sent = lane.ask(&base, ask).await;
         self.fork_stops()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -229,17 +242,102 @@ impl ForkHost for ClaudeCodeHost {
     }
 }
 
+/// The gateway's link to the shared runner for this question, not the head's tool lane.
+pub(crate) struct ToolAsk<'a> {
+    runner: &'a Runner,
+    fork: &'a ForkRecord,
+    flight: &'a Flight,
+    pub(crate) policy: &'a tools::AskPolicy,
+}
+
+impl ToolAsk<'_> {
+    pub(crate) fn base(&self, generation: Option<u64>) {
+        self.runner.fork_tool_base(
+            crate::claude_code::HARNESS,
+            &self.flight.fork_id,
+            &self.flight.run_id,
+            generation,
+        );
+    }
+
+    pub(crate) async fn step(&self) -> Result<Value, Refusal> {
+        let answer = self
+            .runner
+            .fork_step_for(
+                crate::claude_code::HARNESS,
+                &self.flight.fork_id,
+                &self.flight.run_id,
+            )
+            .await;
+        if let Some(refusal) = self.flight.refusal() {
+            return Err(refusal);
+        }
+        Ok(answer)
+    }
+
+    pub(crate) fn account(&self) -> Option<crate::routing::Choice> {
+        self.flight.admitted().map(|admitted| admitted.account)
+    }
+
+    pub(crate) fn report(&self, step: u64, sent: &ForkSent) -> Result<bool, Refusal> {
+        self.runner.fork_step_report(
+            crate::claude_code::HARNESS,
+            &self.flight.fork_id,
+            &self.flight.run_id,
+            step,
+            PROVIDER,
+            &sent.model,
+            step_usage(sent),
+            self.runner
+                .claude_code_fork_payer(self.fork, self.flight, sent),
+        )
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        step: u64,
+        name: &str,
+        id: &str,
+        input: Value,
+    ) -> crate::native_tools::Outcome {
+        self.runner
+            .fork_tool_execute(
+                crate::claude_code::HARNESS,
+                &self.flight.fork_id,
+                &self.flight.run_id,
+                step,
+                name,
+                id,
+                input,
+            )
+            .await
+    }
+
+    pub(crate) fn reply(&self, sent: &ForkSent) -> ForkReply {
+        let mut reply = sent_reply(sent);
+        reply.effort_applied = effort::confirmed(
+            effort::level(&self.flight.step["effort"]),
+            sent.effort_applied,
+        );
+        reply
+    }
+}
+
+fn step_usage(sent: &ForkSent) -> StepUsage {
+    let mut step = StepUsage::unreported();
+    step.input_tokens = sent.usage.input;
+    step.cached_input_tokens = sent.usage.cache_read;
+    step.cache_write_tokens = sent.usage.cache_write;
+    step.output_tokens = sent.usage.output;
+    step
+}
+
 /// What a fork's request came to, as a [`ForkReply`]: its usage under the model it went
 /// to, and its answer unless it failed.
 fn sent_reply(sent: &ForkSent) -> ForkReply {
     let mut usage = RunUsage::new();
     if sent.usage.reported() || sent.finish != ReplyFinish::ModelError {
-        let mut step = StepUsage::unreported();
-        step.input_tokens = sent.usage.input;
-        step.cached_input_tokens = sent.usage.cache_read;
-        step.cache_write_tokens = sent.usage.cache_write;
-        step.output_tokens = sent.usage.output;
-        usage.record_step(PROVIDER, &sent.model, None, step);
+        usage.record_step(PROVIDER, &sent.model, None, step_usage(sent));
     }
     if sent.finish == ReplyFinish::ModelError {
         return ForkReply::failed(usage);

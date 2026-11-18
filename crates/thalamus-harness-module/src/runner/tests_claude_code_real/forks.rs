@@ -7,6 +7,9 @@ use cortexkit_role_llm_runner::{errors, ops};
 /// The module the plan lists as a fork caller: the phone's voice front.
 const CALLER: &str = "colliculus";
 
+#[path = "../fork/claude_code/tools_tests.rs"]
+pub(super) mod tools_tests;
+
 impl Rig {
     /// [`Rig::route_through_gateway`], with the gateway also serving the host's forks.
     async fn forks_through_gateway(&self) -> Routed {
@@ -175,6 +178,25 @@ async fn real_claude_code_fork_extends_the_heads_request_as_of_its_preparation()
     let at_prepare = bodies(&routed);
     let fork_id = rig.fork_prepare(&caller).await;
     let base = at_prepare.last().unwrap().clone();
+    let description = rig.call(&binding, ops::ROLE_DESCRIBE, json!({})).await;
+    assert!(description.get("fork_tools").is_none());
+    assert!(!description["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("fork_tools")));
+    let tools_off = rig
+        .runner
+        .fork_call_for_test(
+            &caller,
+            ops::SESSION_FORK_ASK,
+            json!({"fork_id": fork_id, "ask_id": "off", "question": "Can you check?",
+            "allowed_tools": ["echo"]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(tools_off.code, errors::INVALID_PARAMS);
+    assert_eq!(tools_off.detail, Some(json!({"field":"allowed_tools"})));
+    assert_eq!(bodies(&routed), at_prepare);
 
     routed.answer([named_reply("msg_fork_later", "Later answer.")]);
     let status = rig

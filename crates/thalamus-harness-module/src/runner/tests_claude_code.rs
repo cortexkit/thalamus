@@ -57,6 +57,7 @@ struct Rig {
 /// session files.
 fn config() -> crate::claude_code::Config {
     crate::claude_code::Config {
+        fork_tools: false,
         executable: "/nonexistent/claude".into(),
         version: crate::claude_code::process::PINNED_VERSION.into(),
         plugin: Some(

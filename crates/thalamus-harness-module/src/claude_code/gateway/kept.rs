@@ -44,6 +44,9 @@ pub(crate) struct KeptRequest {
     pub(super) sent_at_ms: u64,
     /// The account the request was sent on.
     pub(super) account: Account,
+    /// The version of the head's session plan whose system text and tools rendered this request.
+    /// Without it, the fork cannot recover an authoritative tool catalog.
+    pub(super) generation: Option<u64>,
     /// What came back for it, once the response ended.
     reply: Mutex<Option<KeptReply>>,
 }
@@ -80,8 +83,14 @@ impl KeptRequest {
             model: model.to_owned(),
             sent_at_ms,
             account,
+            generation: None,
             reply: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_generation(mut self, generation: Option<u64>) -> Self {
+        self.generation = generation;
+        self
     }
 
     /// The response to this request ended with `reply`. Only the first end counts.
