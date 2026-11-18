@@ -954,9 +954,14 @@ where
             incarnation,
         ));
     }
-    let custodian = "reserved:thalamus-harness";
-    if let Some(entry) = page.iter().find(|entry| entry["custodian"] != custodian) {
-        return Err(health.invalid_page(provider, "custodian", custodian, &entry["custodian"]));
+    // Providers name the module this process runs as the custodian of the calls it sends.
+    let custodian = format!("reserved:{}", crate::MODULE_ID);
+    if let Some(entry) = page.iter().find(|entry| {
+        !entry["custodian"]
+            .as_str()
+            .is_some_and(|named| crate::module_identity::same_principal_text(named, &custodian))
+    }) {
+        return Err(health.invalid_page(provider, "custodian", &custodian, &entry["custodian"]));
     }
     // Entries are stored as the provider wrote them; whoever takes one decodes it. One
     // that names no event or call can't be taken by anyone and is passed over.
