@@ -1155,17 +1155,29 @@ impl Runner {
             }
             let message: Value =
                 serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
+            // A Pi photo message shows its sender's words without the image notes Pi added
+            // for the model. Blocks and descriptors reads identify parts by the digests
+            // taken at intake, so they serve the message as stored.
+            let shown = match media {
+                MediaMode::Inline | MediaMode::MediaRefs
+                    if session.harness == crate::pi_head::HARNESS =>
+                {
+                    crate::pi_head::attachments::without_image_notes(&message)
+                }
+                _ => None,
+            };
+            let message = shown.clone().unwrap_or(message);
             // Entries are served as the host stored them; inline reads put attachments
-            // in place. Display rows project an OpenCode 2 row's media from the stored
-            // message, so the read feeding them keeps it. (An OpenCode 1 session's display
-            // rows are projected from the rendered message, as they always were.)
-            let keep_media = options.display_rows && session.harness == crate::opencode2::HARNESS;
+            // in place. Display rows project a row's media from the stored message as
+            // references the reader fetches, so the read feeding them keeps it.
+            let keep_media = options.display_rows;
             let rendered = match media {
                 MediaMode::Inline if !keep_media => self
                     .host_for(session)
                     .ok()
                     .and_then(|host| host.inline_media(&message))
-                    .or_else(|| super::attachments::inline(&message, &session.harness)),
+                    .or_else(|| super::attachments::inline(&message, &session.harness))
+                    .or(shown),
                 // Each media payload's reference comes from the entry's descriptor record,
                 // the one a descriptors read serves it from, so the two reads agree byte
                 // for byte and no payload is decoded or hashed here.
@@ -1180,6 +1192,7 @@ impl Runner {
                         .map_err(|_| unreadable(index, "media_refs_unplaced"))?,
                     )
                 }
+                MediaMode::Inline => shown,
                 _ => None,
             };
             let exposed = rendered

@@ -334,6 +334,23 @@ async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {
     );
     replies.insert("media-read".into(), media);
 
+    // The chat's display row shows the photo as a file whose media the reader fetches,
+    // never the text marker a default read puts in its place.
+    let history = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.history",
+        json!({"limit": 50, "form": "display"}),
+    )
+    .await
+    .unwrap();
+    let text = history.to_string();
+    assert!(
+        !text.contains("media not shown") && text.contains(&digest[..12]),
+        "the photo's display row doesn't carry its media: {history}"
+    );
+    replies.insert("history-display".into(), history);
+
     // Pi accepts empty text over RPC, but journals an empty text block. That does
     // not meet media_only_send's requirement to store only the media parts.
     let before = captures(pi.port).len();

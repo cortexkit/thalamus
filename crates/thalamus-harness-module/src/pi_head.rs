@@ -96,7 +96,7 @@ impl OpenRequest {
     }
 }
 
-mod attachments;
+pub(crate) mod attachments;
 pub mod core_plan;
 mod export;
 pub mod open;
