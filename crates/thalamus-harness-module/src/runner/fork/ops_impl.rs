@@ -157,7 +157,11 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        let request = effort::decode(params, self.fork_effort_declared(binding.harness()))?;
+        let (request, policy) = tools::decode(
+            params,
+            self.fork_effort_declared(binding.harness()),
+            self.fork_tools_on(binding.harness()),
+        )?;
         request.check().map_err(Refusal::invalid)?;
         let host = self.fork_host(binding.harness()).ok_or_else(unknown_fork)?;
         let forks = host.forks();
@@ -234,8 +238,39 @@ impl Runner {
             &request.question,
             &flight_record,
         );
+        if policy.allowed_tools.is_some() || policy.framing.is_some() {
+            let run = tools::ToolRun::new(
+                &flight,
+                policy,
+                tokio::time::Instant::now() + forks.ask_limit(),
+            );
+            let _ = flight.tool_run.set(Arc::new(run));
+        }
         claim.fly(flight.clone());
-        let outcome = host.turn(self, &fork, &flight, &request.question).await;
+        let outcome = if let Some(run) = flight.tool_run.get() {
+            // End or revocation may have won before the claim started flying.
+            let current = self.fork_of_caller(binding, &fork.fork_id);
+            if !matches!(current, Ok(current) if current.ended_at_ms.is_none()) {
+                run.close(tools::RunClose::Stopped);
+            }
+            let outcome = tokio::select! {
+                biased;
+                _ = run.stopped() => {
+                    host.interrupt(self, &fork).await;
+                    Ok(ForkReply::failed(RunUsage::new()))
+                }
+                outcome = host.turn(self, &fork, &flight, &request.question) => outcome,
+            };
+            if run.close(tools::RunClose::Finished) == tools::RunClose::Stopped {
+                Ok(ForkReply::failed(
+                    outcome.ok().map_or_else(RunUsage::new, |reply| reply.usage),
+                ))
+            } else {
+                outcome.map(|reply| run.finish_reply(&flight, reply))
+            }
+        } else {
+            host.turn(self, &fork, &flight, &request.question).await
+        };
         if let Some(admitted) = flight.take_admission() {
             self.fork_release(&admitted.module, &admitted.admission_id, &run_id);
         }
@@ -344,7 +379,15 @@ impl Runner {
             }
             Ok(())
         })?;
-        host.interrupt(self, &fork).await;
+        let run = host
+            .forks()
+            .flying(&fork.fork_id)
+            .and_then(|flight| flight.tool_run.get().cloned());
+        if let Some(run) = run {
+            run.close(tools::RunClose::Stopped);
+        } else {
+            host.interrupt(self, &fork).await;
+        }
         Ok(serde_json::to_value(ForkEndReply::new(request.fork_id)).expect("a reply is JSON"))
     }
 
@@ -477,6 +520,7 @@ impl Runner {
                 {
                     continue;
                 }
+                forks.forget_tool_catalog(&fork.fork_id);
             }
             if !fork.child_deleted {
                 if !host.end(self, &fork).await {
@@ -570,10 +614,15 @@ impl Runner {
         )
     }
 
-    /// Answer the plugin's model-request step for a fork's child session: the fork's own
-    /// routing admission for the head's account first, then the name of the fork's base. A second request in one ask is refused: it is OpenCode
-    /// carrying on after a tool call, which a fork never runs.
+    /// Legacy OpenCode callback: the tool-free protocol has no run identity on this path.
     pub(crate) async fn fork_step(&self, flight: &Flight) -> Value {
+        if flight.tool_run.get().is_some() {
+            return json!({"managed": true, "refused": NOT_ASKING});
+        }
+        self.fork_step_legacy(flight).await
+    }
+
+    async fn fork_step_legacy(&self, flight: &Flight) -> Value {
         if flight.step() > 1 {
             return json!({"managed": true, "refused": STEP_LIMIT});
         }
@@ -592,6 +641,62 @@ impl Runner {
             flight.refuse(refusal);
             return json!({"managed": true, "refused": code});
         }
+        self.fork_step_answer(flight)
+    }
+
+    /// Grant a send only to the run that is still flying on this fork. Base and
+    /// routing admission belong to the first send, not to the continuations.
+    #[allow(dead_code)] // Host adapters adopt the run-bound entry as they add fork tools.
+    pub(crate) async fn fork_step_for(&self, harness: &str, fork_id: &str, run_id: &str) -> Value {
+        let not_asking = || json!({"managed": true, "refused": NOT_ASKING});
+        let Some(flight) = self.fork_run_flight(harness, fork_id, run_id) else {
+            return not_asking();
+        };
+        let Some(run) = flight.tool_run.get() else {
+            return self.fork_step_legacy(&flight).await;
+        };
+        let _gate = run.step_gate.lock().await;
+        if !run.is_live(fork_id, run_id) {
+            return not_asking();
+        }
+        let limit = if run.policy.allowed_tools.is_some() {
+            tools::LAST_STEP
+        } else {
+            1
+        };
+        if flight.steps() >= limit {
+            return json!({"managed": true, "refused": STEP_LIMIT});
+        }
+        if flight.steps() == 0 {
+            let admission = flight
+                .gate
+                .get_or_init(|| async {
+                    if !self.fork_base_stands(&flight) {
+                        return Err(base_unavailable("the head no longer holds the fork's base"));
+                    }
+                    self.fork_admit(&flight).await
+                })
+                .await;
+            if let Err(refusal) = admission {
+                flight.refuse(refusal.clone());
+                return json!({"managed": true, "refused": refusal.code});
+            }
+        }
+        let Some(step) = run.grant_step(&flight) else {
+            return not_asking();
+        };
+        let mut answer = self.fork_step_answer(&flight);
+        answer["managed"] = json!(true);
+        answer["fork_id"] = json!(fork_id);
+        answer["run_id"] = json!(run_id);
+        answer["step"] = json!(step);
+        if step == tools::LAST_STEP {
+            answer["append"] = json!(tools::FINAL_INSTRUCTION);
+        }
+        answer
+    }
+
+    fn fork_step_answer(&self, flight: &Flight) -> Value {
         let mut answer = flight.tools.clone();
         answer["fork"] = flight.step.clone();
         if let Some(change) = &flight.effort_change {
@@ -758,7 +863,11 @@ impl Runner {
                     if let Some(mut ask) =
                         tx.fork_ask::<AskRecord>(&flight.fork_id, &flight.ask_id)?
                     {
-                        if let Some(record) = ask.flight.as_mut() {
+                        if let Some(record) = ask
+                            .flight
+                            .as_mut()
+                            .filter(|record| record.run_id == flight.run_id)
+                        {
                             record.admission = Some(noted.clone());
                         }
                         tx.put_fork_ask(&flight.fork_id, &flight.ask_id, &ask)?;
@@ -769,7 +878,14 @@ impl Runner {
                     relay.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
                     return Err(held(None, None));
                 }
-                flight.admit(admitted);
+                if let Some(run) = flight.tool_run.get() {
+                    if run.while_live(|| flight.admit(admitted)).is_none() {
+                        relay.fork_release(&noted.1, &noted.0, &flight.run_id);
+                        return Err(Refusal::new(NOT_ASKING, "the fork's run has stopped", None));
+                    }
+                } else {
+                    flight.admit(admitted);
+                }
                 Ok(())
             }
             crate::routing::ForkAdmission::Refused(code) if HELD_CODES.contains(&code.as_str()) => {
@@ -861,6 +977,7 @@ impl Runner {
         };
         let written = self.store.write(&session_ref, |tx| {
             tx.put_fork_callers(&callers)?;
+            let mut revoked = Vec::new();
             for mut fork in tx.session_forks::<ForkRecord>()? {
                 if !fork.revoked
                     && !callers
@@ -869,13 +986,27 @@ impl Runner {
                 {
                     fork.revoked = true;
                     tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
+                    revoked.push(fork.fork_id);
                 }
             }
-            Ok(())
+            Ok(revoked)
         });
-        if let Err(error) = written {
-            tracing::warn!(target: "runner", session = %session_ref, %error,
-                "a refresh's fork callers couldn't be recorded");
+        match written {
+            Ok(revoked) => {
+                if let Some(host) = self.fork_host(binding.harness()) {
+                    for fork_id in revoked {
+                        if let Some(flight) = host.forks().flying(&fork_id) {
+                            if let Some(run) = flight.tool_run.get() {
+                                run.close(tools::RunClose::Stopped);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(target: "runner", session = %session_ref, %error,
+                    "a refresh's fork callers couldn't be recorded");
+            }
         }
     }
 

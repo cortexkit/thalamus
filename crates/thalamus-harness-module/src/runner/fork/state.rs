@@ -54,6 +54,8 @@ pub(crate) struct Flight {
     /// question or asks for its account: its base still stands and routing admitted the
     /// head's account. Every later call reads the same outcome.
     pub(crate) gate: tokio::sync::OnceCell<Result<(), crate::runner::Refusal>>,
+    /// Only opted-in runs have a tool gate or a shared request budget.
+    pub(crate) tool_run: std::sync::OnceLock<Arc<super::tools::ToolRun>>,
 }
 
 impl Flight {
@@ -87,6 +89,7 @@ impl Flight {
             admission: Mutex::new(None),
             reply: Mutex::new(None),
             gate: tokio::sync::OnceCell::new(),
+            tool_run: std::sync::OnceLock::new(),
         }
     }
 
@@ -191,6 +194,8 @@ impl Flight {
 /// The module's fork state for one OpenCode 2 server.
 #[derive(Default)]
 pub(crate) struct Forks {
+    pub(super) tools_on: std::sync::atomic::AtomicBool,
+    pub(super) tool_catalogs: Mutex<HashMap<String, super::tools::BaseCatalog>>,
     #[cfg(test)]
     test_effort_models: Mutex<Option<Vec<super::effort::RecordedModel>>>,
     #[cfg(test)]
@@ -502,6 +507,11 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
+        if let Some(flight) = self.forks.flying(&self.fork_id) {
+            if let Some(run) = flight.tool_run.get() {
+                run.close(super::tools::RunClose::Stopped);
+            }
+        }
         if let Some(child) = &self.child {
             self.forks
                 .children

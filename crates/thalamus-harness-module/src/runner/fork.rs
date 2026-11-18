@@ -40,6 +40,7 @@ use cortexkit_role_llm_runner::usage::RunUsage;
 pub(crate) mod effort;
 pub(crate) mod keys;
 pub(crate) mod state;
+pub(crate) mod tools;
 
 pub(crate) use state::{Flight, Forks, FormerBase};
 
@@ -317,6 +318,8 @@ pub(crate) enum ReplyFinish {
     MaxTokens,
     /// The model asked for a tool, which a fork never runs.
     ToolCall,
+    /// The eighth reply asked for a tool instead of finishing its answer.
+    StepLimit,
     /// The request failed, or never got an answer.
     ModelError,
 }
@@ -373,6 +376,7 @@ pub(crate) fn decide_reply(question: &str, reply: ForkReply) -> Decided {
         ),
         ReplyFinish::EndTurn => (reply.text.clone(), ForkFinish::EndTurn, kept(), false),
         ReplyFinish::MaxTokens => (reply.text.clone(), ForkFinish::MaxTokens, kept(), false),
+        ReplyFinish::StepLimit => (reply.text.clone(), ForkFinish::StepLimit, kept(), false),
         ReplyFinish::ModelError => (String::new(), ForkFinish::ModelError, Vec::new(), false),
     };
     let mut answer = ForkAskReply::new(answer, finish, reply.usage);
@@ -397,9 +401,22 @@ pub(crate) fn decide(question_mid: &str, rows: &[Value]) -> Decided {
 /// tool call is the answer, up to the call; otherwise the last reply is, when it
 /// completed without an error; anything else failed.
 pub(crate) fn rows_reply(rows: &[Value]) -> ForkReply {
+    rows_reply_inner(rows, None)
+}
+
+/// Interpret a tool-enabled OpenCode turn using the runner's granted request count.
+/// Its loop can store an error for the refused continuation; that row made no request
+/// and cannot replace reply eight as the answer, or contribute spend to the ask.
+#[allow(dead_code)] // The OpenCode adapter calls this when it adopts fork tools.
+pub(crate) fn rows_reply_for_steps(rows: &[Value], steps: u64) -> ForkReply {
+    rows_reply_inner(rows, Some(steps))
+}
+
+fn rows_reply_inner(rows: &[Value], granted: Option<u64>) -> ForkReply {
     let assistants: Vec<&Value> = rows
         .iter()
         .filter(|row| row["type"] == "assistant")
+        .take(granted.map_or(usize::MAX, |steps| steps as usize))
         .collect();
     let mut usage = RunUsage::new();
     for row in &assistants {
@@ -415,20 +432,42 @@ pub(crate) fn rows_reply(rows: &[Value]) -> ForkReply {
             );
         }
     }
-    let tool = assistants.iter().find_map(|row| {
+    let tool_in = |row: &&Value| {
         let at = row["content"]
             .as_array()?
             .iter()
             .position(|item| item["type"] == "tool")?;
-        Some((*row, at))
-    });
-    if let Some((row, at)) = tool {
+        Some(at)
+    };
+    let terminal_tool = match granted {
+        None => assistants
+            .iter()
+            .find_map(|row| Some((*row, tool_in(row)?))),
+        Some(_) => assistants
+            .last()
+            .and_then(|row| Some((*row, tool_in(row)?))),
+    };
+    if let Some((row, at)) = terminal_tool {
+        let finish = match granted {
+            None => ReplyFinish::ToolCall,
+            Some(steps) if steps == tools::LAST_STEP && assistants.len() == steps as usize => {
+                ReplyFinish::StepLimit
+            }
+            Some(_) => return ForkReply::failed(usage),
+        };
         return ForkReply {
             text: row_text(row, Some(at)),
             effort_applied: None,
-            finish: ReplyFinish::ToolCall,
+            finish,
             usage,
-            messages: row["id"].as_str().map(str::to_owned).into_iter().collect(),
+            messages: if granted.is_some() {
+                assistants
+                    .iter()
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                    .collect()
+            } else {
+                row["id"].as_str().map(str::to_owned).into_iter().collect()
+            },
             payer: None,
         };
     }
