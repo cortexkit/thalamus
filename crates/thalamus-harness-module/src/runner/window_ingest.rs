@@ -698,11 +698,23 @@ impl Runner {
                                     .find(|facts| facts.mid == message.mid),
                             };
                             super::subscribe::record_anthropic(tx, &message.message, &entry)?;
+                        } else if session.harness == crate::pi_head::HARNESS {
+                            super::subscribe::call_times::pi_result(
+                                tx,
+                                &message.mid,
+                                &message.message,
+                            )?;
                         }
                     }
                 }
                 // A user message whose start waited for it to be stored can start now.
                 super::subscribe::release_held_starts(tx)?;
+                if matches!(
+                    session.harness.as_str(),
+                    crate::pi_head::HARNESS | crate::claude_code::HARNESS
+                ) {
+                    super::subscribe::call_times::observed(tx)?;
+                }
                 if batch
                     .steps
                     .iter()

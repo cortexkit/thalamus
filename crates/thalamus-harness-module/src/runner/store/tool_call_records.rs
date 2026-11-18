@@ -295,6 +295,13 @@ impl Tx<'_> {
             params![self.session_ref, key, incarnation, dispatches as i64, outcome.to_string(), now as i64],
         )? == 1;
         if changed {
+            // A timeout, cancellation or transport failure is not a provider answer.
+            if matches!(
+                outcome["outcome"].as_str(),
+                Some("completed" | "provider_error")
+            ) {
+                self.record_call_answered_at(key, now)?;
+            }
             let provider: String = self.tx.query_row(
                 "SELECT provider FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
                 params![self.session_ref, key],

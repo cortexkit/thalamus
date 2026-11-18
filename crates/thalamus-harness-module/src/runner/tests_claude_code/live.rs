@@ -188,17 +188,21 @@ async fn a_turn_reaches_a_subscriber_in_order_whatever_order_its_parts_come_in()
         dispatches: 1,
         withdrawal: None,
     };
-    assert!(rig.runner.record_tool_call(&reference, &record).unwrap());
-    assert!(rig
-        .runner
-        .settle_tool_call(
-            &reference,
-            key,
-            "this",
-            1,
-            &json!({"outcome": "completed", "result": "echo: hi"}),
-        )
-        .unwrap());
+    rig.runner
+        .store
+        .write(&reference, |tx| {
+            assert!(tx.record_tool_call(&record, 1_767_225_500_000)?);
+            tx.record_timed_call_dispatch(key, "prefrontal-core", "pin-order", 1_767_225_500_010)?;
+            assert!(tx.settle_tool_call(
+                key,
+                "this",
+                1,
+                &json!({"outcome": "completed", "result": "echo: hi"}),
+                1_767_225_500_020
+            )?);
+            Ok(())
+        })
+        .unwrap();
     rig.streamed(LiveFrame::Ended {
         message: "msg_order_call".into(),
         complete: true,
@@ -351,7 +355,7 @@ async fn a_turn_reaches_a_subscriber_in_order_whatever_order_its_parts_come_in()
         "{tool_started}"
     );
     assert_eq!(
-        tool_started["started_at"], 1_767_225_602_000u64,
+        tool_started["started_at"], 1_767_225_500_010u64,
         "{tool_started}"
     );
     let tool_finished = &seen[order[3]];
@@ -359,7 +363,7 @@ async fn a_turn_reaches_a_subscriber_in_order_whatever_order_its_parts_come_in()
     assert_eq!(tool_finished["schema_pin"], "pin-order", "{tool_finished}");
     assert_eq!(tool_finished["outcome"], "ok", "{tool_finished}");
     assert_eq!(
-        tool_finished["finished_at"], 1_767_225_603_000u64,
+        tool_finished["finished_at"], 1_767_225_500_020u64,
         "{tool_finished}"
     );
     assert_eq!(seen[order[9]]["run_id"], run);
@@ -903,7 +907,7 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
     assert_eq!(started["call_key"], key, "{started}");
     assert_eq!(started["name"], "echo", "{started}");
     assert_eq!(started["arguments"], r#"{"text":"hi"}"#, "{started}");
-    assert_eq!(started["started_at"], 1_767_225_602_000u64, "{started}");
+    assert!(started.get("started_at").is_none(), "{started}");
     assert!(
         at(&seen, "message_started", Some("msg_running"), None)
             < at(&seen, "tool_started", Some("msg_running"), None),

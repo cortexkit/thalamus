@@ -1113,6 +1113,7 @@ async fn real_claude_code_a_running_calls_start_reaches_subscribers_while_it_run
         answer("msg_start_done", "Echo said hi.", None),
     ]);
     let echoes = rig.echo_keys().len();
+    let before_dispatch = crate::now().0;
     let run = rig
         .start_run(
             &binding,
@@ -1120,6 +1121,7 @@ async fn real_claude_code_a_running_calls_start_reaches_subscribers_while_it_run
         )
         .await;
     rig.wait_for_echoes(echoes + 1).await;
+    let running_at = crate::now().0;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     while !watch
         .events()
@@ -1164,7 +1166,13 @@ async fn real_claude_code_a_running_calls_start_reaches_subscribers_while_it_run
     assert_eq!(live_start["schema_pin"], pin, "{live_start}");
     assert_eq!(live_start["name"], "echo", "{live_start}");
     assert_eq!(live_start["arguments"], r#"{"text":"hi"}"#, "{live_start}");
-    assert!(live_start["started_at"].is_u64(), "{live_start}");
+    let started_at = live_start["started_at"]
+        .as_u64()
+        .expect("recorded Claude Code dispatch time");
+    assert!(
+        (before_dispatch..=running_at).contains(&started_at),
+        "{live_start}"
+    );
 
     // Opened while the call runs: `live` is replayed the step's controls, the answer's
     // start first, then the step as it stands; `start` reads the call from the stored
@@ -1221,6 +1229,7 @@ async fn real_claude_code_a_running_calls_start_reaches_subscribers_while_it_run
 
     // The call returns: it finishes once, under the key it started with, and the stored
     // answer's display facts carry the same call.
+    let before_answer = crate::now().0;
     gate.add_permits(1);
     *rig.provider.tool_gate.lock().unwrap() = None;
     for watch in [&mut watch, &mut attached, &mut from_start] {
@@ -1240,8 +1249,17 @@ async fn real_claude_code_a_running_calls_start_reaches_subscribers_while_it_run
         assert_eq!(finished["call_key"], key, "{finished}");
         assert_eq!(finished["mid"], "msg_start_held", "{finished}");
         assert_eq!(finished["outcome"], "ok", "{finished}");
+        let finished_at = finished["finished_at"]
+            .as_u64()
+            .expect("recorded Claude Code answer time");
+        assert!(
+            (before_answer..=crate::now().0).contains(&finished_at),
+            "{finished}"
+        );
         watch.each_once_and_ended_last(&run);
     }
+    let live_finish = &watch.events()[watch.at("tool_finished", Some("msg_start_held"))];
+    crate::runner::subscribe::print_call_times_sample("claude-code", &live_start, live_finish);
     let read = entries(
         &rig.call(
             &binding,
@@ -1262,6 +1280,10 @@ async fn real_claude_code_a_running_calls_start_reaches_subscribers_while_it_run
     assert_eq!(stored["call_key"], live_start["call_key"], "{stored}");
     assert_eq!(stored["schema_pin"], live_start["schema_pin"], "{stored}");
     assert_eq!(stored["started_at"], live_start["started_at"], "{stored}");
+    assert_eq!(
+        stored["finished_at"], live_finish["finished_at"],
+        "{stored}"
+    );
     let block = read
         .iter()
         .find(|entry| entry["mid"] == "msg_start_held")

@@ -305,6 +305,12 @@ async fn a_store_from_the_schema_baseline_starts_into_the_fresh_schema() {
         .execute_batch(&std::fs::read_to_string(&baseline).unwrap())
         .unwrap();
     let started = started_schema(&old_path);
+    assert!(
+        started
+            .iter()
+            .any(|(_, name, _)| name == "harness_runner_call_times"),
+        "the independent timing table must be installed on a pre-timing store"
+    );
     let missing: Vec<_> = fresh.iter().filter(|o| !started.contains(o)).collect();
     let extra: Vec<_> = started.iter().filter(|o| !fresh.contains(o)).collect();
     assert!(

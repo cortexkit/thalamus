@@ -528,23 +528,19 @@ impl Runner {
                 super::output_refs::display(tx, &entry.mid, Some(&entry.message), &mut row)
             })?;
         }
-        // A Pi reply's calls: their keys, the tool definitions they ran under, and their
-        // times, which are the times Pi stored the reply and each call's result entry.
+        // The lane records the times of Pi's plan calls apart from the journal rows.
         if profile == crate::compaction::PI_SERIALIZER_PROFILE && role == "assistant" {
             self.store.snapshot(reference, |tx| {
-                super::call_identity::display(tx, &keys, &entry.message, &mut row)
+                super::call_identity::display(tx, &keys, &entry.message, &mut row)?;
+                for call in row.tool_calls_mut() {
+                    if let Some(key) = call.call_key.as_deref() {
+                        let times = tx.call_times(key)?;
+                        call.started_at = times.dispatched_at;
+                        call.finished_at = times.answered_at;
+                    }
+                }
+                Ok(())
             })?;
-            let made = super::read::pi_entry_time(&entry.message);
-            let answers = self.pi_answer_times(
-                reference,
-                &session.lineage,
-                entry.ordinal,
-                row.tool_calls_mut().count(),
-            )?;
-            for call in row.tool_calls_mut() {
-                call.started_at = made;
-                call.finished_at = answers.get(&call.tool_call_id).copied();
-            }
         }
         if profile == crate::compaction::ANTHROPIC_SERIALIZER_PROFILE && role == "assistant" {
             let facts = self.claude_display_facts(reference, &entry.mid)?;
@@ -574,15 +570,12 @@ impl Runner {
                     pin => pin,
                 };
                 call.call_carrier = keyed.carrier;
+                let times = self
+                    .store
+                    .snapshot(reference, |tx| tx.call_times(&keyed.key))?;
                 call.call_key = Some(keyed.key);
-                if let Some(facts) = facts
-                    .tool_calls
-                    .iter()
-                    .find(|facts| facts.call_id == call.tool_call_id)
-                {
-                    call.started_at = call.started_at.or(facts.started_at_ms);
-                    call.finished_at = call.finished_at.or(facts.finished_at_ms);
-                }
+                call.started_at = times.dispatched_at;
+                call.finished_at = times.answered_at;
                 if call.unanswered.is_none() {
                     call.unanswered = unanswered
                         .get(&call.tool_call_id)

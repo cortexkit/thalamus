@@ -6809,6 +6809,7 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
     .await
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
     let mark = pi.events.len();
+    let before_dispatch = crate::now().0;
     call_as(
         &runner,
         &core,
@@ -6832,6 +6833,7 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let running_at = crate::now().0;
     // The session's history so far, once it holds the running call's start.
     let mut from_start = runner
         .subscribe(&core, &json!({"from": "start"}))
@@ -6911,6 +6913,13 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
         .1
         .clone();
     assert_eq!(replayed_start["name"], "bash", "{replayed_start}");
+    let started_at = replayed_start["started_at"]
+        .as_u64()
+        .expect("recorded Pi dispatch time");
+    assert!(
+        (before_dispatch..=running_at).contains(&started_at),
+        "{replayed_start}"
+    );
     assert_eq!(
         replayed_start["call_key"],
         json!(format!("{session}/{holder}/{call}")),
@@ -6927,6 +6936,7 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
     );
 
     // The call returns: the live events follow the replay, the call's finish among them.
+    let before_answer = crate::now().0;
     gate.add_permits(1);
     wait(
         &mut pi.events,
@@ -6974,6 +6984,14 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
         .find(|e| e["type"] == "tool_finished" && e["tool_call_id"] == call.as_str())
         .unwrap();
     assert_eq!(finished["outcome"], "ok", "{finished}");
+    let finished_at = finished["finished_at"]
+        .as_u64()
+        .expect("recorded Pi answer time");
+    assert!(
+        (before_answer..=crate::now().0).contains(&finished_at),
+        "{finished}"
+    );
+    crate::runner::subscribe::print_call_times_sample("pi", &replayed_start, finished);
     assert_eq!(
         finished["call_key"], replayed_start["call_key"],
         "{finished}"

@@ -514,6 +514,7 @@ pub(super) fn pi_entry_time(entry: &Value) -> Option<u64> {
 /// Finds the schema pin a call ran under (the digest of the tool definition the plan
 /// froze for it), by its served key and its call id.
 type PinOf<'a> = &'a dyn Fn(&super::call_identity::Keyed, &str) -> Result<Option<String>, Refusal>;
+type TimesOf<'a> = &'a dyn Fn(&str) -> Result<store::call_times::CallTimes, Refusal>;
 
 /// Each tool call's times in `message`, with its key, carrier and schema pin. `served` is
 /// each call's served key, in the order the message holds its calls
@@ -524,7 +525,7 @@ fn tool_times(
     message: &Value,
     served: &[(String, Option<super::call_identity::Keyed>)],
     pin: PinOf<'_>,
-    answers: &BTreeMap<String, u64>,
+    times_of: TimesOf<'_>,
 ) -> Result<Vec<cortexkit_role_llm_runner::read::ToolTime>, Refusal> {
     use cortexkit_role_llm_runner::read::ToolTime;
     let keyed = |mut call: ToolTime,
@@ -567,17 +568,19 @@ fn tool_times(
             .collect();
     }
     if harness == crate::pi_head::HARNESS {
-        let made = pi_entry_time(message);
         return served
             .iter()
             .filter(|(id, _)| !id.is_empty())
             .map(|(id, served)| {
                 let mut call = ToolTime::new(id);
-                if let Some(at) = made {
-                    call = call.with_started_at(at);
-                }
-                if let Some(at) = answers.get(id) {
-                    call = call.with_finished_at(*at);
+                if let Some(key) = served {
+                    let times = times_of(&key.key)?;
+                    if let Some(at) = times.dispatched_at {
+                        call = call.with_started_at(at);
+                    }
+                    if let Some(at) = times.answered_at {
+                        call = call.with_finished_at(at);
+                    }
                 }
                 keyed(call, served, id)
             })
@@ -1641,8 +1644,7 @@ impl Runner {
     /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`,
     /// written by run `run_id`), never inside it, as `options` asks. Each is read from what
     /// the runner keeps apart from the stored message: the send that wrote it, the call
-    /// dispatch records, the ride records naming it and, for a Pi reply, the result
-    /// entries Pi stored after it.
+    /// dispatch and timing records, and records of sends carried in a tool result.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn beside(
         &self,
@@ -1723,11 +1725,14 @@ impl Runner {
                     if let Some(carrier) = &keyed.carrier {
                         time = time.with_call_carrier(carrier);
                     }
+                    let times = self
+                        .store
+                        .snapshot(session_ref, |tx| tx.call_times(&keyed.key))?;
                     time = time.with_call_key(keyed.key);
-                    if let Some(at) = call.started_at_ms {
+                    if let Some(at) = times.dispatched_at {
                         time = time.with_started_at(at);
                     }
-                    if let Some(at) = call.finished_at_ms {
+                    if let Some(at) = times.answered_at {
                         time = time.with_finished_at(at);
                     }
                     if let Some(why) = unanswered.get(&call.call_id) {
@@ -1742,16 +1747,6 @@ impl Runner {
             }
             return Ok(beside);
         }
-        let answers = if session.harness == "pi" && role == "assistant" {
-            self.pi_answer_times(
-                session_ref,
-                &session.lineage,
-                ordinal,
-                super::call_identity::pi_calls(message).count(),
-            )?
-        } else {
-            BTreeMap::new()
-        };
         let keys = super::call_identity::CallKeys::of(session);
         let served = self.store.snapshot(session_ref, |tx| {
             keys.of_message(&super::call_identity::index_of(tx), message)
@@ -1769,7 +1764,7 @@ impl Runner {
                     })?
                     .map(|(_, pin)| pin))
             },
-            &answers,
+            &|key| Ok(self.store.snapshot(session_ref, |tx| tx.call_times(key))?),
         )?;
         if session.harness == crate::opencode2::HARNESS {
             self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;
@@ -2540,17 +2535,25 @@ mod loop_tests {
             .unwrap()
     }
 
-    /// A Pi call's times are the times Pi stored the reply making it and the call's own
-    /// result entry, and its key names the session and the reply. A schema pin recorded
-    /// under the call id alone, by an extension that didn't send the key, is still found.
+    /// Pi's tool times come from the module's dispatch and answer records. The call key
+    /// names the session and reply, but older extensions pinned the schema by call ID alone.
     #[test]
-    fn pi_tool_times_come_from_the_reply_and_its_result_entries() {
+    fn pi_tool_times_come_from_the_tool_lane() {
         let message = json!({"type":"message","id":"e7","parentId":"e6",
             "timestamp":"2026-11-04T10:35:41.765Z","message":{"role":"assistant","stopReason":"toolUse",
             "content":[{"type":"text","text":"reading"},
                 {"type":"toolCall","id":"call_0","name":"read","arguments":{}},
                 {"type":"toolCall","id":"call_1","name":"read","arguments":{}}]}});
-        let answers = BTreeMap::from([("call_0".to_owned(), 1_793_788_542_000)]);
+        let recorded = |key: &str| {
+            Ok(if key == "ses/e7/call_0" {
+                store::call_times::CallTimes {
+                    dispatched_at: Some(100),
+                    answered_at: Some(200),
+                }
+            } else {
+                Default::default()
+            })
+        };
         let pin = |keyed: &super::super::call_identity::Keyed, id: &str| {
             Ok(match (keyed.key.as_str(), id) {
                 ("ses/e7/call_0", _) => Some("pin-keyed".to_owned()),
@@ -2558,22 +2561,23 @@ mod loop_tests {
                 _ => None,
             })
         };
-        let times = tool_times("pi", &message, &served_in(&message), &pin, &answers).unwrap();
+        let times = tool_times("pi", &message, &served_in(&message), &pin, &recorded).unwrap();
         assert_eq!(
             serde_json::to_value(&times).unwrap(),
             json!([
-                {"tool_call_id":"call_0","started_at":1_793_788_541_765_u64,
-                    "finished_at":1_793_788_542_000_u64,"call_key":"ses/e7/call_0","schema_pin":"pin-keyed"},
-                {"tool_call_id":"call_1","started_at":1_793_788_541_765_u64,
+                {"tool_call_id":"call_0","started_at":100,
+                    "finished_at":200,"call_key":"ses/e7/call_0","schema_pin":"pin-keyed"},
+                {"tool_call_id":"call_1",
                     "call_key":"ses/e7/call_1","schema_pin":"pin-by-id"}
             ])
         );
         // A reply cut off before Pi ran its calls: no keys, and no answers.
         let mut cut = message.clone();
         cut["message"]["stopReason"] = json!("aborted");
-        let times = tool_times("pi", &cut, &served_in(&cut), &pin, &BTreeMap::new()).unwrap();
+        let times = tool_times("pi", &cut, &served_in(&cut), &pin, &recorded).unwrap();
         assert!(times.iter().all(|time| time.call_key.is_none()
             && time.schema_pin.is_none()
+            && time.started_at.is_none()
             && time.finished_at.is_none()));
     }
 
@@ -2592,7 +2596,7 @@ mod loop_tests {
             &message,
             &served_in(&message),
             &pin,
-            &BTreeMap::new(),
+            &|_| unreachable!("OpenCode's times come from its tool item"),
         )
         .unwrap();
         assert_eq!(
@@ -2622,7 +2626,7 @@ mod loop_tests {
             &message,
             &served_in(&message),
             &|_, _| Ok(None),
-            &BTreeMap::new(),
+            &|_| unreachable!("OpenCode's times come from its tool item"),
         )
         .unwrap();
         let unanswered: Vec<Value> = serde_json::to_value(&times)

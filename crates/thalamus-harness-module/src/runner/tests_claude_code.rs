@@ -2436,8 +2436,8 @@ async fn claude_row_facts_survive_cold_reads_without_storing_row_data() {
         0
     );
     assert_eq!(call["completed_at"], 1_767_225_602_000u64);
-    assert_eq!(call["tool_times"][0]["started_at"], 1_767_225_602_000u64);
-    assert_eq!(call["tool_times"][0]["finished_at"], 1_767_225_603_000u64);
+    assert!(call["tool_times"][0].get("started_at").is_none());
+    assert!(call["tool_times"][0].get("finished_at").is_none());
     assert_eq!(
         call["tool_times"][0]["call_key"],
         "msg_facts_call/toolu_facts"
@@ -2918,8 +2918,8 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
         both.sort();
         assert_eq!(marks, both, "{}", entry.mid);
     }
-    // Each call reads as its stored result gives, on the page's display facts and on
-    // the display history alike: the answered one finished, the refused one denied.
+    // Read facts and history preserve the refusal, but neither substitutes journal
+    // timestamps for tool lane times that were never recorded for these old calls.
     let tool = |form: &str, mid: &str| {
         let entry = after[form]["messages"]
             .as_array()
@@ -2942,12 +2942,13 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     for form in ["facts", "display"] {
         let answered = tool(form, "msg_ok");
         assert_eq!(answered["call_key"], "msg_ok/toolu_ok", "{form}");
-        assert_eq!(answered["started_at"], 1_767_225_602_000u64, "{form}");
-        assert_eq!(answered["finished_at"], 1_767_225_603_000u64, "{form}");
+        assert!(answered.get("started_at").is_none(), "{form}: {answered}");
+        assert!(answered.get("finished_at").is_none(), "{form}: {answered}");
         assert!(answered["unanswered"].is_null(), "{form}: {answered}");
         let refused = tool(form, "msg_deny");
         assert_eq!(refused["call_key"], "msg_deny/toolu_deny", "{form}");
-        assert_eq!(refused["finished_at"], 1_767_225_608_000u64, "{form}");
+        assert!(refused.get("started_at").is_none(), "{form}: {refused}");
+        assert!(refused.get("finished_at").is_none(), "{form}: {refused}");
         assert_eq!(refused["unanswered"], "denied", "{form}");
     }
     // On each run's call list, a call from before calls were recorded reads as its

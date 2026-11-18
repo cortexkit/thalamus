@@ -193,6 +193,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::call_identity::VERSION,
         ),
         (
+            crate::runner::store::call_times::NAMESPACE,
+            crate::runner::store::call_times::VERSION,
+        ),
+        (
             crate::runner::store::display_rules::NAMESPACE,
             crate::runner::store::display_rules::VERSION,
         ),
@@ -495,6 +499,7 @@ mod tests {
                     ("high_water", 1_u32),
                     ("runner_agent_streams", 1_u32),
                     ("runner_call_identity", 1_u32),
+                    ("runner_call_times", 1_u32),
                     ("runner_compaction_progress", 1_u32),
                     ("runner_compaction_session", 1_u32),
                     ("runner_deferred_interrupts", 1_u32),

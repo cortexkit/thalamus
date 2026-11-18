@@ -425,7 +425,9 @@ impl WindowIngest for Runner {
         pin: &str,
     ) -> Result<(), &'static str> {
         self.store
-            .write(session, |tx| tx.record_call_dispatch(key, module, pin))
+            .write(session, |tx| {
+                tx.record_timed_call_dispatch(key, module, pin, crate::now().0)
+            })
             .map_err(unreadable!())
     }
     async fn events(

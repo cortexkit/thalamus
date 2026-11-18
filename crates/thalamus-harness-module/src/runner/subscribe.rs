@@ -5,6 +5,36 @@ use cortexkit_role_llm_runner::display::Limits;
 use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
 use std::collections::HashMap;
 
+pub(super) mod call_times;
+
+/// Emit the two measured controls from a real-host test, without run-specific IDs or arguments.
+#[cfg(test)]
+pub(crate) fn print_call_times_sample(host: &str, started: &Value, finished: &Value) {
+    if std::env::var_os("THALAMUS_RECORD_CALL_TIMES").is_none() {
+        return;
+    }
+    let key = if host == "pi" {
+        "sample-session/sample-reply/sample-call"
+    } else {
+        "sample-reply/sample-call"
+    };
+    let mut started = started.clone();
+    let mut finished = finished.clone();
+    for event in [&mut started, &mut finished] {
+        event["mid"] = json!("sample-reply");
+        event["tool_call_id"] = json!("sample-call");
+        event["call_key"] = json!(key);
+    }
+    started["arguments"] = json!("{}");
+    println!(
+        "CALL_TIMES_SAMPLE {host} {}",
+        json!([
+            {"kind": "control", "event": started},
+            {"kind": "control", "event": finished}
+        ])
+    );
+}
+
 const SUBSCRIBE_BATCH: usize = 256;
 
 /// The refusal of a well-formed resume cursor the runner no longer holds. A subscriber
@@ -1394,6 +1424,8 @@ fn record_canonical(
                 None
             };
             let position = recorded["tools"].as_object().map_or(0, |tools| tools.len()) as u32;
+            let mut pi_start = None;
+            let mut pi_finish = None;
             let tool = &mut recorded["tools"][call];
             if !tool.is_object() {
                 *tool = json!({});
@@ -1452,11 +1484,15 @@ fn record_canonical(
                 if let Some(key) = &call_key {
                     started["call_key"] = json!(key);
                 }
-                // OpenCode 2's driver sends the time OpenCode recorded the call as run.
-                if let Some(at) = event["started_at"].as_u64() {
-                    started["started_at"] = json!(at);
+                if harness == crate::pi_head::HARNESS && call_key.is_some() {
+                    pi_start = Some((started, tool["run_id"].as_str().map(str::to_owned)));
+                } else {
+                    // OpenCode 2's driver sends the time OpenCode recorded the call as run.
+                    if let Some(at) = event["started_at"].as_u64() {
+                        started["started_at"] = json!(at);
+                    }
+                    control(tx, started);
                 }
-                control(tx, started);
                 tool["started"] = json!(true);
             }
             let tool = &mut recorded["tools"][call];
@@ -1475,8 +1511,22 @@ fn record_canonical(
                 if let Some(key) = &call_key {
                     finished["call_key"] = json!(key);
                 }
-                control(tx, finished);
+                if harness == crate::pi_head::HARNESS && call_key.is_some() {
+                    pi_finish = Some(finished);
+                } else {
+                    control(tx, finished);
+                }
                 tool["finished"] = json!(true);
+            }
+            if let Some((started, run)) = pi_start {
+                call_times::start(tx, &mut state, started, Some(order), run.as_deref())?;
+            }
+            if let (Some(key), Some(mut finished)) = (call_key.as_deref(), pi_finish) {
+                call_times::release(tx, &mut state, key)?;
+                if let Some(at) = tx.call_times(key)?.answered_at {
+                    finished["finished_at"] = json!(at);
+                }
+                control(tx, finished);
             }
         }
         _ => {}
@@ -1581,11 +1631,9 @@ const ANTHROPIC_CALLS: &str = "anthropic_calls";
 
 /// Record the lifecycle of a Claude Code entry the runner just stored, keyed by the
 /// entry's id, since its body names none. Claude Code runs an answer's calls before it
-/// writes the answer, and the host stores the answer as soon as it is written whole, while
-/// the calls run (`claude_code::host`): so the answer and its calls start together, and
-/// each call finishes once the message holding its result is stored, which comes after.
-/// Everything about an entry is known when it is stored, so it goes out at once, after the
-/// words its answer streamed live:
+/// writes the answer, and the host can store the answer while the calls run
+/// (`claude_code::host`). The tool lane, not the journal, records the dispatch and answer
+/// times. If the assistant row arrives before a plan tool dispatches, its start waits:
 ///
 /// - a user message holding call results first finishes the calls it answers
 ///   (`tool_finished`): what became of each call, from its record while one is kept,
@@ -1645,6 +1693,7 @@ pub(super) fn record_anthropic(
                 continue;
             }
             let key = call["key"].as_str().unwrap_or_default();
+            call_times::release(tx, &mut state, key)?;
             let record = tx.tool_call_record(key)?;
             let facts = facts(id);
             let (outcome, output_bytes) = anthropic_live_outcome(
@@ -1656,7 +1705,7 @@ pub(super) fn record_anthropic(
             let mut finished = json!({"type": "tool_finished", "mid": call["mid"],
                 "tool_call_id": id, "outcome": outcome, "output_bytes": output_bytes,
                 "call_key": key});
-            if let Some(at) = facts.and_then(|facts| facts.finished_at_ms) {
+            if let Some(at) = tx.call_times(key)?.answered_at {
                 finished["finished_at"] = json!(at);
             }
             control(tx, finished);
@@ -1665,17 +1714,33 @@ pub(super) fn record_anthropic(
     if !ended {
         control(tx, json!({"type": "message_started", "mid": mid}));
         if message["role"] == "assistant" {
+            let plan = if entry.owner.is_some() && blocks.iter().any(|b| b["type"] == "tool_use") {
+                tx.session::<SessionRecord>()?.map(|session| session.frozen)
+            } else {
+                None
+            };
             for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
                 let Some(id) = block["id"].as_str() else {
                     continue;
                 };
                 let key = format!("{mid}/{id}");
-                let mut started = json!({"type": "tool_started", "mid": mid,
+                let started = json!({"type": "tool_started", "mid": mid,
                     "tool_call_id": id, "call_key": key});
-                if let Some(at) = facts(id).and_then(|facts| facts.started_at_ms) {
-                    started["started_at"] = json!(at);
-                }
-                control(tx, started);
+                let lane_tool = plan.as_ref().is_some_and(|frozen| {
+                    frozen
+                        .get(super::session_change::HOST_TOOLS)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .any(|tool| tool["name"] == block["name"])
+                });
+                call_times::start(
+                    tx,
+                    &mut state,
+                    started,
+                    entry.order,
+                    entry.owner.filter(|_| lane_tool),
+                )?;
                 if !state[ANTHROPIC_CALLS].is_object() {
                     state[ANTHROPIC_CALLS] = json!({});
                 }
@@ -1960,7 +2025,7 @@ pub(super) fn finish_calls_cut_at_step_limit(
     refusals: &HashMap<String, super::host::StepLimitRefusal>,
 ) -> rusqlite::Result<()> {
     let (_, mut state) = tx.transport()?;
-    if finish_cut_calls(tx, &mut state, run, refusals) {
+    if finish_cut_calls(tx, &mut state, run, refusals)? {
         tx.put_transport(&state)?;
     }
     Ok(())
@@ -1978,21 +2043,25 @@ fn finish_cut_calls(
     state: &mut Value,
     run: &str,
     refusals: &HashMap<String, super::host::StepLimitRefusal>,
-) -> bool {
+) -> rusqlite::Result<bool> {
     let Some(calls) = state
         .get_mut(ANTHROPIC_CALLS)
         .and_then(Value::as_object_mut)
     else {
-        return false;
+        return Ok(false);
     };
     let open: Vec<String> = calls
         .iter()
         .filter(|(_, call)| call["run"] == run)
         .map(|(id, _)| id.clone())
         .collect();
-    for id in &open {
-        let call = calls.remove(id).unwrap_or_default();
+    let open_calls = open
+        .iter()
+        .filter_map(|id| calls.remove(id).map(|call| (id, call)))
+        .collect::<Vec<_>>();
+    for (id, call) in open_calls {
         let key = call["key"].as_str().unwrap_or_default();
+        call_times::release(tx, state, key)?;
         let refusal = refusals.get(key);
         tracing::warn!(target: "runner", run, call = key, gate_recorded = refusal.is_some(),
             "a call refused at its run's step limit had no result stored when the run ended; it finishes denied with the run");
@@ -2006,7 +2075,7 @@ fn finish_cut_calls(
         }
         message_control(tx, finished);
     }
-    !open.is_empty()
+    Ok(!open.is_empty())
 }
 
 /// A terminal run cannot leave a live tool looking as though it is still running.
@@ -2021,6 +2090,7 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
         let Some(run) = ending["run_id"].as_str() else {
             continue;
         };
+        changed |= call_times::run_ended(tx, &mut state, run)?;
         let outcome = match ending["state"].as_str().unwrap_or("") {
             "cancelled" => Some("cancelled"),
             "interrupted" => Some("interrupted"),
@@ -2032,7 +2102,7 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
         // those first, with what the gate recorded (`finish_calls_cut_at_step_limit`);
         // one left here gets neither a time nor a size.
         if ending["state"] == cortexkit_role_llm_runner::run::states::MAX_STEPS {
-            changed |= finish_cut_calls(tx, &mut state, run, &HashMap::new());
+            changed |= finish_cut_calls(tx, &mut state, run, &HashMap::new())?;
         }
         // A Claude Code call of the run whose result was never stored (the process exited
         // while it ran, say) finishes with the run: no event of the run follows its end.

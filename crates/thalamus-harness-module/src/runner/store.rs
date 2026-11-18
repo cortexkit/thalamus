@@ -138,6 +138,7 @@ mod retention;
 pub(crate) mod retention_fence;
 // Entry storage is installed but does not replace the legacy session record yet.
 pub(crate) mod call_identity;
+pub(crate) mod call_times;
 pub(crate) mod dead_lines;
 pub(crate) mod display_rules;
 #[allow(dead_code)]
@@ -1451,6 +1452,7 @@ impl Store {
         session_usage::enable(&store)?;
         model_digest::enable(&store)?;
         call_identity::enable(&store)?;
+        call_times::enable(&store)?;
         output_refs::enable(&store)?;
         display_rules::enable(&store)?;
         media_backfill::enable(&store)?;

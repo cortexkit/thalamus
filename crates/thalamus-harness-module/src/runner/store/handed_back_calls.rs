@@ -81,6 +81,7 @@ impl Tx<'_> {
             params![self.session_ref, key, incarnation, dispatches as i64, outcome.to_string(), now as i64],
         )? == 1;
         if changed {
+            self.record_call_answered_at(key, now)?;
             self.tx.execute(
                 "INSERT OR REPLACE INTO harness_runner_yielded_call(session_ref,call_key,provider,provider_key,carrier,tool,scope,yielded_at,noticed_at) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL)",

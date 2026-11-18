@@ -224,6 +224,7 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_session_usage", SessionRef),
         ("harness_runner_model_digest", SessionRef),
         ("harness_runner_call_dispatch", SessionRef),
+        ("harness_runner_call_times", SessionRef),
         ("harness_runner_tool_call", SessionRef),
         ("harness_runner_yielded_call", SessionRef),
         ("harness_runner_signed_floor", SessionRef),

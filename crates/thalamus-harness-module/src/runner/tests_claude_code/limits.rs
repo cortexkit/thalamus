@@ -207,7 +207,7 @@ fn finished_before_the_end(seen: &[Value], mid: &str, tool_use: &str) -> Value {
 /// A pass of the session file can take in the answer of a run's last allowed step before
 /// Claude Code writes the row holding the gate's refusal of the call the answer made. The
 /// run's end at its step limit waits for that row: once it is stored, the call finishes
-/// `denied` from it, with its time and the size of the refusal the model read, and then
+/// `denied` from it, with the size of the refusal the model read but no answer time, and then
 /// the run ends `max_steps`, last. The call starts once and finishes once, and reads
 /// `not_executed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -245,7 +245,7 @@ async fn a_run_at_its_step_limit_ends_after_its_refused_calls_row_comes() {
         serde_json::to_vec(&content).unwrap().len(),
         "{finished}"
     );
-    assert_eq!(finished["finished_at"], 1_767_225_602_000u64, "{finished}");
+    assert!(finished.get("finished_at").is_none(), "{finished}");
     assert!(waited, "the run ended before its refused call's row came");
     let page = rig.call("run.tool_calls", json!({"run_id": run})).await;
     assert_eq!(page["calls"][0]["outcome"], "not_executed", "{page}");

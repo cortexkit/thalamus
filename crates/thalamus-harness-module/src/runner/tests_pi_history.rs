@@ -348,14 +348,20 @@ fn by_mid<'a>(page: &'a Value, mid: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {mid}: {page}"))
 }
 
-/// Each Pi call is served with its key, `<Pi session id>/<reply entry id>/<call id>`, and
-/// its two times: when Pi stored the reply making it, and when it stored the call's
-/// result. Both come from Pi's own journal, so history Pi kept before the runner hosted it
-/// has them too.
+/// Pi's journal rows are written after the tool lane ran. Read and history display the
+/// lane times when present, and omit them for a call known only from the journal.
 #[tokio::test]
-async fn pi_calls_carry_their_key_and_the_times_pi_stored_them() {
+async fn pi_call_times_come_from_the_lane_even_when_journal_rows_are_late() {
     let rig = tool_step().await;
     let before = rig.call("session.head", json!({})).await.unwrap();
+    let key = "s1/e1/call_0";
+    rig.runner
+        .store
+        .write(&rig.binding.session_ref().unwrap(), |tx| {
+            tx.record_call_dispatched_at(key, 1_793_440_700_000)?;
+            tx.record_call_answered_at(key, 1_793_440_701_000)
+        })
+        .unwrap();
     let facts = rig
         .call(
             "session.read",
@@ -367,10 +373,9 @@ async fn pi_calls_carry_their_key_and_the_times_pi_stored_them() {
     assert_eq!(
         reply["tool_times"],
         json!([
-            {"tool_call_id": "call_0", "started_at": 1_793_440_801_250_u64,
-                "finished_at": 1_793_440_803_500_u64, "call_key": "s1/e1/call_0"},
-            {"tool_call_id": "call_1", "started_at": 1_793_440_801_250_u64,
-                "finished_at": 1_793_440_807_000_u64, "call_key": "s1/e1/call_1"},
+            {"tool_call_id": "call_0", "started_at": 1_793_440_700_000_u64,
+                "finished_at": 1_793_440_701_000_u64, "call_key": "s1/e1/call_0"},
+            {"tool_call_id": "call_1", "call_key": "s1/e1/call_1"},
         ])
     );
     let keys: Vec<&Value> = reply["tool_calls"]
@@ -394,8 +399,8 @@ async fn pi_calls_carry_their_key_and_the_times_pi_stored_them() {
     assert_eq!(
         calls,
         [
-            json!(["s1/e1/call_0", 1_793_440_801_250_u64, 1_793_440_803_500_u64]),
-            json!(["s1/e1/call_1", 1_793_440_801_250_u64, 1_793_440_807_000_u64]),
+            json!(["s1/e1/call_0", 1_793_440_700_000_u64, 1_793_440_701_000_u64]),
+            json!(["s1/e1/call_1", null, null]),
         ]
     );
     let after = rig.call("session.head", json!({})).await.unwrap();

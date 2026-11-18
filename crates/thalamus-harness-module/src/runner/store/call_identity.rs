@@ -17,6 +17,24 @@ pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
 }
 
 impl Tx<'_> {
+    pub(crate) fn record_timed_call_dispatch(
+        &mut self,
+        key: &str,
+        module: &str,
+        pin: &str,
+        at: u64,
+    ) -> rusqlite::Result<()> {
+        self.record_call_dispatch(key, module, pin)?;
+        if matches!(
+            self.entry_harness()?.as_deref(),
+            Some(crate::pi_head::HARNESS | crate::claude_code::HARNESS)
+        ) {
+            self.record_call_dispatched_at(key, at)?;
+            super::super::subscribe::call_times::dispatched(self, key)?;
+        }
+        Ok(())
+    }
+
     /// Freeze the provider definition before sending the dispatch intent. A retry
     /// must name the same definition; it cannot overwrite an earlier call's pin.
     pub(crate) fn record_call_dispatch(

@@ -252,42 +252,6 @@ impl Runner {
         Ok(found.unwrap_or_default())
     }
 
-    /// When Pi stored the answer to each tool call of the assistant entry at `ordinal`,
-    /// by call id, in Unix milliseconds: the `timestamp` of the call's `toolResult` entry.
-    /// Pi stores a reply's results right after the reply, so only the `calls` entries
-    /// after it are read; a call with no stored result has no time.
-    pub(super) fn pi_answer_times(
-        &self,
-        session_ref: &str,
-        lineage: &str,
-        ordinal: u64,
-        calls: usize,
-    ) -> Result<BTreeMap<String, u64>, Refusal> {
-        let mut times = BTreeMap::new();
-        if calls == 0 {
-            return Ok(times);
-        }
-        let page = self.store.entry_page_unlocked(
-            session_ref,
-            lineage,
-            super::store::entries::PageFrom::Range(ordinal + 1),
-            calls,
-            super::store::entries::MAX_ENTRY_BYTES,
-        )?;
-        for entry in page.entries.iter().filter(|e| e.role == "toolResult") {
-            let Ok(value) = serde_json::from_str::<Value>(&entry.raw) else {
-                continue;
-            };
-            if let (Some(call), Some(at)) = (
-                value["message"]["toolCallId"].as_str(),
-                super::read::pi_entry_time(&value),
-            ) {
-                times.entry(call.to_owned()).or_insert(at);
-            }
-        }
-        Ok(times)
-    }
-
     /// The id of the Pi `toolResult` entry answering call `call` of the assistant entry
     /// `assistant`, among the entries stored right after it.
     pub(super) fn pi_result_entry(

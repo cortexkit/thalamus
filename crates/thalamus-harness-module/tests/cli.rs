@@ -129,6 +129,7 @@ fn version_and_migration_chains_are_offline() {
                 ("high_water", 1_u32),
                 ("runner_agent_streams", 1_u32),
                 ("runner_call_identity", 1_u32),
+                ("runner_call_times", 1_u32),
                 ("runner_compaction_progress", 1_u32),
                 ("runner_compaction_session", 1_u32),
                 ("runner_deferred_interrupts", 1_u32),
