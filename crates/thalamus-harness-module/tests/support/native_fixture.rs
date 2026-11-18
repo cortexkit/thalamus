@@ -56,6 +56,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             ],"config_schema":{"type":"object"},"observability":[],
             "identity_scope":[],"concurrency":"module_managed"}]);
     }
+    let vault_state = (id == "claustrum")
+        .then(|| std::env::var_os("FIXTURE_VAULT_STATE").map(PathBuf::from))
+        .flatten();
+    let mut secrets = match vault_state.as_deref() {
+        Some(path) => module_secrets_fixture::Vault::load(path)?,
+        None => module_secrets_fixture::Vault::default(),
+    };
     let hello = json!({"manifest":manifest,"protocol_ver":2,"launch_nonce":nonce.value()});
     write_frame(
         &mut stream,
@@ -92,7 +99,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         )
         .await?;
     }
-    let mut secrets = module_secrets_fixture::Vault::default();
     while let Some(request) = read_frame(&mut stream).await? {
         if request.header.ty == FrameType::Ping {
             write_frame(
@@ -158,7 +164,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     json!({"code":"unknown_method","message":"stand-in vault not ready"}),
                 )
             } else {
-                let response = secrets.answer(request.header.channel, request.header.epoch, &body);
+                let response = secrets.answer_with_state(
+                    request.header.channel,
+                    request.header.epoch,
+                    &body,
+                    vault_state.as_deref(),
+                )?;
                 std::fs::write(&evidence, secrets.metadata().to_string())?;
                 (FrameType::Response, response)
             };

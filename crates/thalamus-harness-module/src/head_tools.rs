@@ -326,11 +326,9 @@ impl HeadTools {
         value: &Value,
     ) -> Result<Value, &'static str> {
         let target = self.notice_target(reference);
-        let well_formed =
-            |id: &&str| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control);
         let call = value["call_id"]
             .as_str()
-            .filter(well_formed)
+            .filter(Self::well_formed_id)
             .ok_or("invalid_request")?;
         if op == ToolOp::Execute {
             if let Some(reply) = self.runner.structured_tool_call(reference, value).await? {
@@ -343,7 +341,10 @@ impl HeadTools {
         match value.get("call_key") {
             None | Some(Value::Null) => {}
             Some(key) => {
-                let key = key.as_str().filter(well_formed).ok_or("invalid_request")?;
+                let key = key
+                    .as_str()
+                    .filter(Self::well_formed_id)
+                    .ok_or("invalid_request")?;
                 return self
                     .keyed_call(target, reference, session, op, call, key, value)
                     .await;
@@ -450,6 +451,25 @@ impl HeadTools {
             }
         });
         Ok(self.settle(running_key, answer).await)
+    }
+
+    fn well_formed_id(id: &&str) -> bool {
+        !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+    }
+
+    pub(crate) async fn structured_at_step_limit(
+        &self,
+        reference: &str,
+        value: &Value,
+    ) -> Result<Option<Value>, &'static str> {
+        if value["call_id"]
+            .as_str()
+            .filter(Self::well_formed_id)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        self.runner.structured_tool_call(reference, value).await
     }
 
     /// Wait up to one slice for a running call's answer: the answer, collected and

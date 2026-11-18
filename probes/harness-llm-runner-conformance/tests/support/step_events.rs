@@ -1,12 +1,99 @@
 //! Live bus capture and an independent read of the runner's durable step index.
 use super::*;
-use cortexkit_bus_testkit::{trust, BusOptions, BusServer};
+use cortexkit_bus_testkit::{signer::HarnessSigner, trust, BusOptions, BusServer};
 use cortexkit_role_llm_runner::step_events::StepRef;
 use cortexkit_role_llm_runner_conformance::step_events::{
     PublishedStep, RecordedStep, StepEventObservation,
 };
 use futures_util::StreamExt;
 use rusqlite::{Connection, OpenFlags};
+use subc_client_rs::{BindDecision, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest};
+use subc_protocol::manifest::{
+    CapabilityDeclarations, ManagementOperation, ManagementOperationKind, ModuleManifest,
+    ProviderRole,
+};
+
+#[path = "../../../../crates/thalamus-harness-module/tests/support/module_secrets_fixture.rs"]
+mod module_secrets_fixture;
+
+// ckbus asks Claustrum to sign, and the runner asks Claustrum for module
+// secrets. One registration serves both because those routes name the same module.
+struct StepVault {
+    signer: HarnessSigner,
+    secrets: Mutex<module_secrets_fixture::Vault>,
+    state: PathBuf,
+    evidence: PathBuf,
+}
+
+impl StepVault {
+    fn manifest(&self) -> ModuleManifest {
+        use ManagementOperationKind::{Mutate, Query};
+        let mut manifest = self.signer.manifest();
+        let [ProviderRole::ManagementSurface { operations, .. }] = manifest.provides.as_mut_slice()
+        else {
+            panic!("the bus test signer must declare one management surface");
+        };
+        operations.extend(
+            [
+                ("module_secret.list", Query),
+                ("module_secret.get", Query),
+                ("module_secret.put", Mutate),
+                ("module_secret.delete", Mutate),
+            ]
+            .map(|(name, kind)| ManagementOperation {
+                name: name.into(),
+                kind,
+                description: None,
+            }),
+        );
+        manifest.capabilities = Some(CapabilityDeclarations {
+            provides: vec![subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY.into()],
+            requires: vec![],
+            must_never_reach: vec![],
+        });
+        manifest
+    }
+
+    fn secret_reply(&self, ctx: &RequestCtx, body: &Value) -> std::io::Result<Vec<u8>> {
+        let route = ctx.route_handle();
+        let mut vault = self.secrets.lock().unwrap();
+        let reply = vault.answer_with_state(route.channel, route.epoch, body, Some(&self.state))?;
+        std::fs::write(&self.evidence, vault.metadata().to_string())?;
+        Ok(reply.to_string().into_bytes())
+    }
+}
+
+#[async_trait::async_trait]
+impl ModuleHandler for StepVault {
+    async fn on_bind(&self, bind: &RouteBindRequest) -> BindDecision {
+        self.secrets.lock().unwrap().bind(
+            bind.handle.channel,
+            bind.handle.epoch,
+            &bind.target,
+            bind.principal.as_ref(),
+            &bind.peer,
+        );
+        BindDecision::accept()
+    }
+
+    async fn handle(&self, ctx: RequestCtx, bytes: Vec<u8>) -> HandlerOutcome {
+        if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+            if body["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("module_secret."))
+            {
+                return match self.secret_reply(&ctx, &body) {
+                    Ok(bytes) => HandlerOutcome::Response(bytes),
+                    Err(error) => HandlerOutcome::Error {
+                        code: "store_error".into(),
+                        message: format!("test vault state write failed: {error}"),
+                    },
+                };
+            }
+        }
+        self.signer.answer(&bytes)
+    }
+}
 
 pub struct Bus {
     server: BusServer,
@@ -54,16 +141,26 @@ impl Bus {
         let file = root.join("config/cortexkit/subc.jsonc");
         let mut config: Value =
             serde_json::from_slice(&std::fs::read(&file).map_err(error)?).map_err(error)?;
+        config["modules"]
+            .as_object_mut()
+            .unwrap()
+            .remove("claustrum");
         config["modules"]["ckbus"] = json!({"program":cortexkit_bus_testkit::ck_bus_binary().map_err(error)?,"reserved":true,"args":[],"env":self.server.ckbus_env().into_iter().collect::<std::collections::BTreeMap<_,_>>()});
         json_file(&file, &config)
     }
 
     pub async fn subscribe(&mut self, root: &Path) -> Result<(), HarnessError> {
-        let signer = self.server.trust.signer.clone();
+        let state = root.join("state/vault.json");
+        let vault = StepVault {
+            signer: self.server.trust.signer.clone(),
+            secrets: Mutex::new(module_secrets_fixture::Vault::load(&state).map_err(error)?),
+            state,
+            evidence: root.join("vault-metadata.json"),
+        };
         let connection = root.join("runtime/subc-connection.json");
         let path = connection.clone();
         self.signer = Some(tokio::spawn(async move {
-            if let Err(error) = subc_client_rs::serve_with(&path, signer.manifest(), signer).await {
+            if let Err(error) = subc_client_rs::serve_with(&path, vault.manifest(), vault).await {
                 eprintln!("KIT_STEP_SIGNER_FAILED {error}");
             }
         }));

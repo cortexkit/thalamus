@@ -8,6 +8,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use subc_protocol::{
     peer::{CallerClaim, RouteBindPeer},
     session::ModuleControlRequest,
@@ -28,6 +31,11 @@ struct Entry {
     corrupt: bool,
 }
 
+// Persist only the secret items. After restart, the daemon must bind fresh
+// routes with the caller's identity, and reads by the old process do not count
+// as evidence that a replacement read a secret.
+type SavedItem = ((String, String), (Vec<u8>, u64, bool, bool));
+
 pub fn refusal(code: &str) -> Value {
     let class = if matches!(code, "store_error" | "vault_locked") {
         "transient"
@@ -38,6 +46,78 @@ pub fn refusal(code: &str) -> Value {
 }
 
 impl Vault {
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        let items: Vec<SavedItem> = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid test vault state"))?;
+        let values = items
+            .into_iter()
+            .map(|(key, (value, version, protected, corrupt))| {
+                (
+                    key,
+                    Entry {
+                        value,
+                        version,
+                        protected,
+                        corrupt,
+                    },
+                )
+            })
+            .collect();
+        Ok(Self {
+            values,
+            ..Self::default()
+        })
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        let items: Vec<_> = self
+            .values
+            .iter()
+            .map(|(key, entry)| {
+                (
+                    key,
+                    (&entry.value, entry.version, entry.protected, entry.corrupt),
+                )
+            })
+            .collect();
+        // Write a private temporary file so a crash before rename leaves the
+        // last acknowledged set of secrets readable.
+        let pending = path.with_extension(format!("{}.pending", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&pending)?;
+        file.write_all(&serde_json::to_vec(&items)?)?;
+        drop(file);
+        std::fs::rename(pending, path)
+    }
+
+    pub fn answer_with_state(
+        &mut self,
+        channel: u16,
+        epoch: u32,
+        body: &Value,
+        state: Option<&Path>,
+    ) -> io::Result<Value> {
+        let response = self.answer(channel, epoch, body);
+        if let Some(path) = state.filter(|_| {
+            matches!(
+                body["method"].as_str(),
+                Some("module_secret.put" | "module_secret.delete")
+            ) && response["result"]["error"].is_null()
+        }) {
+            self.save(path)?;
+        }
+        Ok(response)
+    }
+
     pub fn control(&mut self, channel: u16, epoch: u32, body: &Value) -> Option<Value> {
         if channel != 0 || epoch != 0 {
             return None;
@@ -51,23 +131,35 @@ impl Vault {
                 ..
             } => {
                 let peer = serde_json::from_value::<RouteBindPeer>(body.clone()).ok()?;
-                let own = peer
-                    .caller
-                    .is_some_and(|caller| caller.claim == CallerClaim::Own);
-                let owner = match (target, principal) {
-                    (
-                        RouteTarget::ManagementSurface { module_id },
-                        Some(Principal::Reserved { module_id: owner }),
-                    ) if module_id == "claustrum" && own => Some(owner),
-                    _ => None,
-                };
-                self.routes.insert((route_channel, epoch), owner);
+                self.bind(route_channel, epoch, &target, principal.as_ref(), &peer);
                 Some(json!({"op":"route.bind"}))
             }
             ModuleControlRequest::HealthCheck {} => {
                 Some(json!({"status":"ok","reason":null,"metrics":{}}))
             }
         }
+    }
+
+    pub fn bind(
+        &mut self,
+        channel: u16,
+        epoch: u32,
+        target: &RouteTarget,
+        principal: Option<&Principal>,
+        peer: &RouteBindPeer,
+    ) {
+        let own = peer
+            .caller
+            .as_ref()
+            .is_some_and(|caller| caller.claim == CallerClaim::Own);
+        let owner = match (target, principal) {
+            (
+                RouteTarget::ManagementSurface { module_id },
+                Some(Principal::Reserved { module_id: owner }),
+            ) if module_id == "claustrum" && own => Some(owner.clone()),
+            _ => None,
+        };
+        self.routes.insert((channel, epoch), owner);
     }
 
     pub fn answer(&mut self, channel: u16, epoch: u32, body: &Value) -> Value {
@@ -234,6 +326,42 @@ mod tests {
         let body = serde_json::from_slice(&encode_route_bind(&bind, &peer).unwrap()).unwrap();
         assert!(vault.control(0, 0, &body).is_some());
         body
+    }
+
+    #[test]
+    fn vault_items_survive_replacement_but_old_routes_do_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.json");
+        let mut first = Vault::load(&path).unwrap();
+        bind(&mut first, 1, Some("thalamus-harness"));
+        let value = STANDARD.encode([61, 42, 23]);
+        let put = json!({"method":"module_secret.put","params":{"name":"holder","value":value}});
+        assert_eq!(
+            first.answer_with_state(1, 1, &put, Some(&path)).unwrap()["result"]["version"],
+            1
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(first);
+
+        let mut second = Vault::load(&path).unwrap();
+        let get = json!({"method":"module_secret.get","params":{"name":"holder"}});
+        assert_eq!(second.answer(1, 1, &get), refusal("not_found"));
+        bind(&mut second, 2, Some("thalamus-harness"));
+        assert_eq!(second.answer(2, 1, &get)["result"]["value"], value);
+        let delete = json!({"method":"module_secret.delete","params":{"name":"holder","expected_version":1}});
+        assert_eq!(
+            second
+                .answer_with_state(2, 1, &delete, Some(&path))
+                .unwrap()["result"]["deleted"],
+            true
+        );
+        let mut third = Vault::load(&path).unwrap();
+        bind(&mut third, 3, Some("thalamus-harness"));
+        assert_eq!(third.answer(3, 1, &get), refusal("not_found"));
     }
 
     #[test]

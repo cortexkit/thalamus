@@ -861,7 +861,12 @@ impl Subject {
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
                 "conformance-stop-outsider":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
-                "claustrum":{"program":self.vault,"reserved":true,"args":[],"env":{"FIXTURE_EVIDENCE":root.join("vault-metadata.json")}},
+                "claustrum":{"program":self.vault,"reserved":true,"args":[],"env":{
+                    "FIXTURE_EVIDENCE":root.join("vault-metadata.json"),
+                    // A crash cut replaces the daemon as well as the runner. The replacement
+                    // vault must still hold the secrets of any hosts that survived the cut.
+                    "FIXTURE_VAULT_STATE":root.join("state/vault.json")
+                }},
                 "thalamus-harness":{"program":self.harness,"reserved":true,"registration_channel":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
             }}),
         )?;
@@ -1184,14 +1189,7 @@ impl LlmRunnerSubject for Subject {
             .user_commands(session, calls, requests, host_commands)
     }
     fn capabilities(&self) -> BTreeSet<Capability> {
-        // The groups the module's `role.describe` declares, not its full lists: a group
-        // built but not declared yet is left out of both.
-        let mut declared = advertised(&thalamus_harness_module::runner::declared(
-            match self.host {
-                Host::OpenCode2 => thalamus_harness_module::runner::GROUPS_OPENCODE2,
-                Host::ClaudeCode => thalamus_harness_module::runner::GROUPS_CLAUDE_CODE,
-            },
-        ));
+        let mut declared = advertised_host(self.host);
         // The one fixture capability the rig implements: the provider holds a call
         // with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
@@ -2262,14 +2260,7 @@ impl LlmRunnerSubject for Subject {
                 ToolResultObservation::new(true, "")
             });
         }
-        let (status, text) = tool_error(message, tool_call_id)?;
-        match status {
-            "error" if text == Some("not_executed_at_step_limit") => {
-                Some(ToolResultObservation::new(false, "max_steps"))
-            }
-            "completed" | "error" => Some(ToolResultObservation::new(true, "")),
-            _ => None,
-        }
+        opencode2_tool_result(message, tool_call_id)
     }
     fn oversized_tool_result(
         &self,
@@ -2684,6 +2675,27 @@ fn only_attachment_case_sessions_take_the_media_model() {
     assert!(!attachment_case("cf-tags-attachments_-4"));
 }
 
+fn host_description(host: Host) -> Value {
+    use thalamus_harness_module::runner;
+    match host {
+        Host::OpenCode2 => runner::describe_opencode2(),
+        Host::ClaudeCode => runner::describe_claude_code(),
+    }
+}
+
+fn advertised_host(host: Host) -> BTreeSet<Capability> {
+    // The description applies the build's filters and adds groups whose support
+    // depends on the host, so a static group list may omit a live capability.
+    let description = host_description(host);
+    let groups: Vec<_> = description["capabilities"]
+        .as_array()
+        .expect("role.describe capabilities are an array")
+        .iter()
+        .map(|group| group.as_str().expect("capability group is a string"))
+        .collect();
+    advertised(&groups)
+}
+
 /// The kit's capabilities for the groups the runner advertises in `role.describe`.
 /// A group the kit has no capability for (`plans`) declares nothing.
 fn advertised(groups: &[&str]) -> BTreeSet<Capability> {
@@ -2692,6 +2704,29 @@ fn advertised(groups: &[&str]) -> BTreeSet<Capability> {
         .copied()
         .filter(|capability| capability.group().is_some_and(|g| groups.contains(&g)))
         .collect()
+}
+
+#[test]
+fn advertised_host_includes_fork_effort_and_only_opencode_structured_output() {
+    use cortexkit_role_llm_runner::capabilities as groups;
+    for host in [Host::OpenCode2, Host::ClaudeCode] {
+        let declared = advertised_host(host);
+        let contains = |group| {
+            declared
+                .iter()
+                .any(|capability| capability.group() == Some(group))
+        };
+        assert!(contains(groups::FORK_EFFORT));
+        assert_eq!(contains(groups::STRUCTURED_OUTPUT), host == Host::OpenCode2);
+        // The kit reads this modifier from the live description; it is not a
+        // separate Capability in the adapter API.
+        let description =
+            cortexkit_role_llm_runner::describe::check_describe(&host_description(host)).unwrap();
+        assert_eq!(
+            description.declares(groups::SUBMIT_STREAMED_SIBLINGS),
+            host == Host::OpenCode2
+        );
+    }
 }
 
 #[test]
@@ -3041,6 +3076,29 @@ fn tool_error<'a>(message: &'a Value, tool_call_id: &str) -> Option<(&'a str, Op
         state["status"].as_str()?,
         state["error"]["message"].as_str(),
     ))
+}
+
+fn opencode2_tool_result(message: &Value, tool_call_id: &str) -> Option<ToolResultObservation> {
+    match tool_error(message, tool_call_id)? {
+        ("error", Some("not_executed_at_step_limit")) => {
+            Some(ToolResultObservation::new(false, "max_steps"))
+        }
+        ("error", Some("skipped_after_submit")) => {
+            Some(ToolResultObservation::new(false, "skipped_after_submit"))
+        }
+        ("completed" | "error", _) => Some(ToolResultObservation::new(true, "")),
+        _ => None,
+    }
+}
+
+#[test]
+fn structured_submit_skip_is_observed_as_a_never_executed_result() {
+    let row = json!({"content":[{"type":"tool","id":"sibling","state":{
+        "status":"error","error":{"message":"skipped_after_submit"}
+    }}]});
+    let result = opencode2_tool_result(&row, "sibling").unwrap();
+    assert!(!result.executed);
+    assert_eq!(result.code, "skipped_after_submit");
 }
 
 /// The top-level parts of an Anthropic Messages message, which a Claude Code session's

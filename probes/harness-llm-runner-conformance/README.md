@@ -183,8 +183,8 @@ KIT_HOST=claude-code KIT_CASES=run_result_completed_final_text,notices_stored_ou
 
 ## Capabilities and crash cuts
 
-The kit's capabilities are derived from `GROUPS_OPENCODE2` (or, for Claude Code,
-`GROUPS_CLAUDE_CODE`), the groups the module's `role.describe` declares for the host,
+The kit's capabilities are derived from the groups in the module's `role.describe`
+for the selected host,
 so the rig never declares a group the runner does not serve. The rig adds the fixture capabilities it implements (`HoldToolCalls`,
 `RenderedModelInput`) and the run-limit groups, which each case also checks in the
 live `role.describe` before it sends a limit.

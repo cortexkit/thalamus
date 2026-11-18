@@ -1071,9 +1071,11 @@ impl Endpoint {
                 Ok(answer)
             }
             TOOLS_EXECUTE | TOOLS_WAIT | TOOLS_CANCEL => {
-                // A call the run's last allowed step asked for is never run: the run ends
-                // `max_steps` once the step is stored, with this call failed unrun. A call
-                // already sent is answered from its record instead.
+                // The last allowed step does not dispatch new calls. `submit_result`
+                // is a runner answer, not dispatch: it can complete the run on this
+                // step, and calls after it get the submit refusal, not the limit refusal.
+                // A tool already sent is still answered from its record.
+                let mut structured = None;
                 if path == TOOLS_EXECUTE && !self.tools.recorded(reference, &value) {
                     self.restore_request_guards(reference)?;
                     let last = self
@@ -1083,26 +1085,35 @@ impl Endpoint {
                         .get(reference)
                         .cloned();
                     if last.is_some() && last == self.runner.active_run_id(reference) {
-                        return Ok(
-                            json!({"accepted": false, "reason": NOT_EXECUTED_AT_STEP_LIMIT}),
-                        );
+                        structured = self
+                            .tools
+                            .structured_at_step_limit(reference, &value)
+                            .await?;
+                        if structured.is_none() {
+                            return Ok(
+                                json!({"accepted": false, "reason": NOT_EXECUTED_AT_STEP_LIMIT}),
+                            );
+                        }
                     }
                 }
-                let host: Arc<dyn crate::runner::host::Host> = self.host.clone();
-                let mut answer = self
-                    .tools
-                    .call(
-                        crate::native_tools::NoticeTarget::Host(host, key.to_owned()),
-                        reference,
-                        session,
-                        match path {
-                            TOOLS_EXECUTE => crate::head_tools::ToolOp::Execute,
-                            TOOLS_WAIT => crate::head_tools::ToolOp::Wait,
-                            _ => crate::head_tools::ToolOp::Cancel,
-                        },
-                        &value,
-                    )
-                    .await?;
+                let mut answer = if let Some(reply) = structured {
+                    reply
+                } else {
+                    let host: Arc<dyn crate::runner::host::Host> = self.host.clone();
+                    self.tools
+                        .call(
+                            crate::native_tools::NoticeTarget::Host(host, key.to_owned()),
+                            reference,
+                            session,
+                            match path {
+                                TOOLS_EXECUTE => crate::head_tools::ToolOp::Execute,
+                                TOOLS_WAIT => crate::head_tools::ToolOp::Wait,
+                                _ => crate::head_tools::ToolOp::Cancel,
+                            },
+                            &value,
+                        )
+                        .await?
+                };
                 // A call that has settled is followed by a model request: its answer says
                 // when that request has something to ask the module for
                 // (`runner::step_asks`). Read now, not kept with the call's record.
@@ -2087,6 +2098,42 @@ mod tests {
         );
         assert_eq!(status, StatusCode::OK);
         assert_eq!(answer["reason"], NOT_EXECUTED_AT_STEP_LIMIT, "{answer}");
+    }
+
+    #[tokio::test]
+    async fn structured_submit_takes_precedence_over_the_step_limit_for_later_calls() {
+        let f = request_fixture(json!({
+            "stop_when":{"max_steps":1},
+            "structured_output":{"mode":"submit_tool","schema":{"type":"object"}}
+        }))
+        .await;
+        let endpoint = endpoint_for(&f);
+        assert_eq!(step(&endpoint, &f).await["limits"]["final_step"], true);
+        let execute = |id: &str, tool: &str| {
+            endpoint.exchange(
+                endpoint.token(),
+                TOOLS_EXECUTE,
+                json!({"session_id":f.host.only(),"call_id":id,"call_key":format!("m0900/{id}"),
+                    "tool":tool,"args":{}}),
+            )
+        };
+        let (_, early) = execute("early", "bash").await;
+        assert_eq!(early["reason"], NOT_EXECUTED_AT_STEP_LIMIT, "{early}");
+        let (_, submit) = execute("submit", "submit_result").await;
+        assert_eq!(submit["run_over"], true, "{submit}");
+        assert_eq!(
+            submit["result"]["result"]["validation"], "passed",
+            "{submit}"
+        );
+        let (_, later) = execute("later", "bash").await;
+        assert_eq!(later["reason"], "skipped_after_submit", "{later}");
+        assert!(f
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, body)| body["name"] != "bash"));
     }
 
     async fn ended_at_output_cap() -> Fixture {
