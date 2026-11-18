@@ -91,6 +91,8 @@ mod structured;
 pub(crate) mod subscribe;
 mod sweep;
 #[cfg(test)]
+pub(crate) mod test_datetime;
+#[cfg(test)]
 pub(crate) mod test_providers;
 #[cfg(test)]
 mod tests;
@@ -379,6 +381,7 @@ pub const GROUPS_PI: &[&str] = &[
     // a turn note, which the session's Anthropic auth plugin places after that result,
     // once it has reported that the request's model takes notes (`runner::turn_notes`).
     groups::DELIVERY_ORDER,
+    groups::TEMPLATE_DATETIME,
     // Mid-session plan changes. Pi is the person's own process and can't be restarted,
     // but its extension can register tools, choose the offered set and replace the
     // system text at any point: at the start of the first run after a change is due (its
@@ -607,6 +610,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // while `TURN_SYSTEM_CLEARED` is off) goes out with it as a turn note
     // (`runner::turn_notes`).
     groups::DELIVERY_ORDER,
+    groups::TEMPLATE_DATETIME,
     groups::HEAD_SENDER,
     groups::SENDER_SUCCESSION,
     groups::APP_READERS,
@@ -804,6 +808,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
     groups::DELIVERY_ORDER,
+    groups::TEMPLATE_DATETIME,
     groups::HEAD_SENDER,
     groups::APP_READERS,
     groups::TRANSCRIPT_READS,

@@ -2730,6 +2730,16 @@ fn advertised_host_includes_fork_effort_and_only_opencode_structured_output() {
 }
 
 #[test]
+fn datetime_template_capability_follows_the_runner_group() {
+    use thalamus_harness_module::runner::{declared, GROUPS_CLAUDE_CODE, GROUPS_OPENCODE2};
+
+    for groups in [GROUPS_OPENCODE2, GROUPS_CLAUDE_CODE] {
+        assert!(advertised(&declared(groups)).contains(&Capability::TemplateDatetime));
+    }
+    assert!(!advertised(&[]).contains(&Capability::TemplateDatetime));
+}
+
+#[test]
 fn case_end_planned_shutdown_stops_retained_main_and_case_instances() {
     let directory = tempfile::tempdir().unwrap();
     let failures = Arc::new(Mutex::new(Vec::new()));

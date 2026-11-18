@@ -474,6 +474,39 @@ async fn snapshot(rig: &Rig, binding: &super::super::Binding) -> (Value, Value, 
     )
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_sends_a_datetime_notice() {
+    use crate::runner::test_datetime as datetime;
+
+    let rig = Rig::start("real-claude-code-datetime").await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-datetime");
+    let describe = rig.call(&binding, "role.describe", json!({})).await;
+    let plan = datetime::plan_with_sender(plan(), "prefrontal-core");
+    routed.answer([reply_as("msg_datetime_open", "Session open.")]);
+    let (_, opening) = run_to_end(
+        &rig,
+        &binding,
+        json!({"prompt": "Open the session.", "send_id": "open", "model": model(), "plan": plan}),
+        "opening",
+    )
+    .await;
+    assert_eq!(opening["state"], "completed", "{opening}");
+    routed.answer([reply_as("msg_datetime_notice", "Clock received.")]);
+    let (_, status) = run_to_end(&rig, &binding, datetime::notice(), "datetime notice").await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let page = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 30, "include_display_facts": true}),
+        )
+        .await;
+    datetime::assert_notice(&page);
+    datetime::check_and_record_describe("claude-code", &describe);
+}
+
 /// The conformance kit's `message_marks` cases (`message_marks_served`,
 /// `message_marks_speaks_for_owner_only`), relayed and kept notices, and
 /// `client_message_id` cases (`client_message_id_on_display_rows_never_in_read`,

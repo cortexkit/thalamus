@@ -5244,6 +5244,46 @@ async fn real_opencode2_a_ride_is_a_notice_on_its_carrying_message() {
     rig.running.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_sends_a_datetime_notice() {
+    use super::test_datetime as datetime;
+
+    let rig = Rig::start("real-opencode2-datetime").await;
+    let binding = rig.binding("ses_datetimeopencode2");
+    let describe = rig.call(&binding, "role.describe", json!({})).await;
+    let plan = datetime::plan_with_sender(plan(&["prefrontal-core"]), "prefrontal-core");
+    let opening = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Open the session.", "send_id": "open", "model": model(), "plan": plan}),
+        )
+        .await;
+    assert_eq!(opening["state"], "completed", "{opening}");
+    let status = rig.turn(&binding, datetime::notice()).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let page = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 10, "include_display_facts": true}),
+        )
+        .await;
+    let entry = datetime::assert_notice(&page);
+    let notice = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": entry["ordinal"], "limit": 1, "include_display_facts": true}),
+        )
+        .await;
+    assert_eq!(datetime::assert_notice(&notice)["mid"], entry["mid"]);
+    datetime::record("session-read-opencode2.json", &notice);
+    datetime::check_and_record_describe("opencode2", &describe);
+    rig.running.shutdown().await;
+}
+
 /// A send's display marks (llm-runner `message_marks`) are kept with the send and
 /// served beside its sender on opted-in reads, raw history and display rows, never in
 /// the stored message or a default read. An agent name the contract's grammar refuses,

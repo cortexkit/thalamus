@@ -561,6 +561,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::ADOPT,
         groups::HEAD_SENDER,
         groups::DELIVERY_ORDER,
+        groups::TEMPLATE_DATETIME,
         groups::APP_READERS,
         groups::STEER,
         groups::QUEUE,

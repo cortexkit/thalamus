@@ -241,6 +241,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_streams_live_after_a_template_send",
     # Real Pi and its loopback model: record tool input while it streams and on mid-call attach.
     "thalamus-harness-module pi_hosted::tests::real::tool_input_delta::real_pi_records_tool_input_delta",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_sends_a_datetime_notice",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
     # Held turn-end steers start their own run, including after a restart between the
@@ -522,6 +523,7 @@ LOCAL_HOST_BINARY = {
     # until a module instance has adopted the server again.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_request_waits_for_its_module_across_its_absence",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_marks_are_served_and_refused_before_any_write",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_a_datetime_notice",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
     # The same server with the stand-in compaction provider: the session owner's sends
     # marked notice (core's inbox bundles), steered in, started on an idle session or
@@ -757,6 +759,7 @@ LOCAL_HOST_BINARY = {
     # the rich UI stamp, user commands, sender succession, a granted interrupt, the
     # shutdown reason, and retract before and after the hand-over to Claude Code.
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_landed_as",
+    "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_sends_a_datetime_notice",
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_reports_the_wake_directive_its_final_reply_ends_with",
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_serves_the_plans_rich_ui_stamp_on_its_runs_replies",
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_relays_user_commands_to_their_provider_and_never_to_claude_code",

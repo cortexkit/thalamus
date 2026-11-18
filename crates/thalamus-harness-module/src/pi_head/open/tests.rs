@@ -29,6 +29,7 @@ struct Source {
     person: AtomicBool,
     /// Whether the plan carries [`PLAN_CACHE`] as its `plan.cache`.
     cache: AtomicBool,
+    plan_override: std::sync::OnceLock<Value>,
 }
 
 /// `plan` with `occipital` named as the person's own sender (llm-runner `call_yield`'s
@@ -96,11 +97,13 @@ impl HeadPlanSource for Source {
         _request: &crate::pi_head::OpenRequest,
     ) -> Result<HeadPlan, crate::runner::Refusal> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let mut plan = head_plan(
-            self.compaction.load(Ordering::SeqCst),
-            self.render_tags.load(Ordering::SeqCst),
-            self.senders.load(Ordering::SeqCst),
-        );
+        let mut plan = self.plan_override.get().cloned().unwrap_or_else(|| {
+            head_plan(
+                self.compaction.load(Ordering::SeqCst),
+                self.render_tags.load(Ordering::SeqCst),
+                self.senders.load(Ordering::SeqCst),
+            )
+        });
         if self.pre_user.load(Ordering::SeqCst) {
             plan = with_pre_user(plan);
         }
@@ -468,6 +471,7 @@ fn fixture_in(
         pre_user: AtomicBool::new(false),
         person: AtomicBool::new(false),
         cache: AtomicBool::new(false),
+        plan_override: std::sync::OnceLock::new(),
     });
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(
@@ -523,6 +527,12 @@ pub(crate) fn refuse_plans(f: &Fixture) {
 pub(crate) fn name_senders(f: &Fixture) {
     f.source.senders.store(true, Ordering::SeqCst);
 }
+
+/// Supplies the same custom plan at attach that the owner will send at adoption.
+pub(crate) fn set_attach_plan(f: &Fixture, plan: Value) {
+    f.source.plan_override.set(plan).unwrap();
+}
+
 /// The module as a new process opens it after `f`'s instance went: everything `f` holds is
 /// dropped, including the store and its lease, and the store is opened again from its file,
 /// at a higher lease epoch, under a new Pi host, runner and endpoint. Nothing of the old

@@ -518,7 +518,11 @@ impl Rig {
     /// Core adopts the head with its plan; `senders` names the plan's senders, among
     /// them `stopper`, which may stop a turn.
     async fn adopt(&self, runner: &crate::runner::Runner, senders: bool) {
-        let plan = open_tests::head_plan(false, false, senders);
+        self.adopt_plan(runner, open_tests::head_plan(false, false, senders))
+            .await;
+    }
+
+    async fn adopt_plan(&self, runner: &crate::runner::Runner, plan: Value) {
         let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
         open_tests::call_as(
             runner,
@@ -1898,6 +1902,40 @@ async fn real_hosted_pi_head_runs_a_kept_steer_once_after_a_restart() {
     assert_eq!(running_pid(&rig.data), Some(pi), "the restart replaced Pi");
     let (runner, host) = (open_tests::runner(&rig.f), open_tests::host(&rig.f));
     next_run_takes_the_steer_in(&rig, &runner, &host, &core).await;
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_sends_a_datetime_notice() {
+    use crate::runner::test_datetime as datetime;
+
+    let rig = rig().await;
+    let plan = datetime::plan_with_sender(
+        open_tests::head_plan(false, false, false),
+        "prefrontal-core",
+    );
+    open_tests::set_attach_plan(&rig.f, plan.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    let describe = open_tests::call_as(&runner, &core, "role.describe", json!({}))
+        .await
+        .unwrap();
+    rig.adopt_plan(&runner, plan).await;
+    let sent = open_tests::went_out(&runner, &core, &datetime::notice()).await;
+    let status = open_tests::run_end(&runner, &core, &sent["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let page = open_tests::call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 30, "include_display_facts": true}),
+    )
+    .await
+    .unwrap();
+    datetime::assert_notice(&page);
+    datetime::check_and_record_describe("pi", &describe);
     hosted.shutdown().await;
 }
 

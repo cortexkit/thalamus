@@ -76,6 +76,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "run_cancel",
         "run_cancel_by_interrupt",
         "delivery_order",
+        "template_datetime",
         "session_change",
         "refresh_relaunch",
         "call_identity",

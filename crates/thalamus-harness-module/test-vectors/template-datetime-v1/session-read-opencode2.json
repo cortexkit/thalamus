@@ -1,0 +1,48 @@
+{
+  "head": {
+    "session": "ed75317a8df1fae7",
+    "sub_index": 0,
+    "wal_seq": 12
+  },
+  "history_version": 0,
+  "incarnation": "inc_77ed857ae7164798aff32cdde786900c",
+  "messages": [
+    {
+      "created_at": 1795002009229,
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "msg_1ee75066d001325oP1WvFZaAdN",
+        "metadata": {
+          "cortexkit_delivery": {
+            "delivery_id": "llmr:99d2b10d2e555a165427913fc2bb27c2:1:3f36fe783613ce8fbdb25819:start",
+            "mode": "idle_start"
+          }
+        },
+        "text": "Now: Wed 18 Nov 22:52Z",
+        "time": {
+          "created": 1795002009229
+        },
+        "type": "user"
+      },
+      "mid": "msg_1ee75066d001325oP1WvFZaAdN",
+      "notice": true,
+      "ordinal": 3,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_3ea8e376f259df4d175f6d1d"
+      },
+      "send_id": "clock-notice",
+      "sender": "prefrontal-core",
+      "time": {
+        "created": 1795002009229
+      },
+      "tool_calls": [],
+      "written_at": 1795002009229
+    }
+  ],
+  "next_from_ordinal": 4
+}
