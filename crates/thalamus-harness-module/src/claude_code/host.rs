@@ -392,13 +392,11 @@ struct State {
 /// What a whole pass over a session's file took in of its newest answer.
 #[derive(Clone, Copy, Debug)]
 struct Pass {
-    /// A turn ran as the pass began, so the newest request's answer, which may still be
-    /// being written, was left out.
+    /// A turn ran as the pass began.
     busy: bool,
-    /// The runner now holds the newest answer the file holds: with the session idle, the
-    /// newest request's answer, once written; while a turn runs, every answer, once the
-    /// running turn's own request (which carries every earlier answer) is the newest, or
-    /// once all the rows of that request's answer are written.
+    /// The runner now holds the newest answer the file holds, once all its blocks seen by
+    /// the gateway are written. An answer the gateway never saw waits for the next request
+    /// to carry it, or for the session to become idle.
     /// (One case reads wrong: a turn started at once after a turn whose answer Claude Code
     /// had not yet written. Its answer is then stored with the next request, after the
     /// turn's end, and its message publishes nothing.)
@@ -745,11 +743,11 @@ impl RunSteps {
     /// Whether the rows of answer `message` that the session file holds, `rows` content
     /// blocks of it, are the whole response the gateway saw come. Claude Code writes an
     /// answer's rows, one per content block, only once its response has ended, so the
-    /// file can hold some of them and not yet the rest.
-    fn whole(&self, message: &str, rows: usize) -> bool {
-        self.blocks
-            .get(message)
-            .is_some_and(|blocks| *blocks == rows)
+    /// file can hold some of them and not yet the rest, even after stdout's `result` has
+    /// made the session idle. `None` means the gateway never counted this response, as
+    /// for an answer from before a module restart.
+    fn whole(&self, message: &str, rows: usize) -> Option<bool> {
+        self.blocks.get(message).map(|blocks| *blocks == rows)
     }
 
     /// Response `message` made a tool call: the step it is, numbered once. A response still
@@ -1329,17 +1327,17 @@ impl ClaudeCodeHost {
             ReadError::TransportUnavailable
         };
         journal.refresh().map_err(unreadable)?;
-        let reply_whole = busy
-            && journal.latest_reply().is_some_and(|(mid, rows)| {
+        let with_reply = journal
+            .latest_reply()
+            .and_then(|(mid, rows)| {
                 found
                     .steps
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .whole(mid, rows)
-            });
-        journal
-            .transcript(!busy || reply_whole, after)
-            .map_err(unreadable)
+            })
+            .unwrap_or(!busy);
+        journal.transcript(with_reply, after).map_err(unreadable)
     }
 
     /// Whether `session_ref`'s model requests render from its compaction view: its plan
@@ -1377,16 +1375,18 @@ impl ClaudeCodeHost {
             return Ok(vec![None; hashes.len()]);
         };
         journal.refresh().map_err(|error| error.to_string())?;
-        let reply_whole = busy
-            && journal.latest_reply().is_some_and(|(mid, rows)| {
+        let with_reply = journal
+            .latest_reply()
+            .and_then(|(mid, rows)| {
                 session
                     .steps
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .whole(mid, rows)
-            });
+            })
+            .unwrap_or(!busy);
         Ok(journal
-            .known(!busy || reply_whole, hashes)
+            .known(with_reply, hashes)
             .map_err(|error| error.to_string())?
             .into_iter()
             .map(|known| {
@@ -2085,24 +2085,27 @@ impl ClaudeCodeHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .last_pass = None;
-        // While a turn runs, the newest request's answer is taken in once all of its rows are
-        // written: the gateway saw its response come whole, and the rows hold every content
-        // block of it. Claude Code runs an answer's calls before it writes the answer, and
+        // The newest request's answer is taken in once all of its rows are written: the
+        // gateway saw its response come whole, and the rows hold every content block of it.
+        // Stdout's result can arrive before those rows, so an idle session must still wait
+        // for the gateway's count. Claude Code runs an answer's calls before it writes it, and
         // sends the request that carries it only once they have returned; taken in now, the
         // answer and its calls' starts reach readers while the calls run. An answer whose
         // response the gateway didn't see (one of a run before a module restart) waits for
-        // that request, as before.
-        let reply_whole = busy
-            && journal.latest_reply().is_some_and(|(mid, rows)| {
+        // that request or for the session to become idle.
+        let with_reply = journal
+            .latest_reply()
+            .and_then(|(mid, rows)| {
                 session
                     .steps
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .whole(mid, rows)
-            });
+            })
+            .unwrap_or(!busy);
         // The pass reads only the entries the runner doesn't hold yet, through a view of the
         // history that makes an entry only when it is read.
-        let history = match journal.history(!busy || reply_whole) {
+        let history = match journal.history(with_reply) {
             Ok(history) => history,
             Err(JournalError::Unresolved(detail)) if busy => {
                 // A request whose messages aren't all in the file yet: Claude Code writes
@@ -2239,13 +2242,11 @@ impl ClaudeCodeHost {
             .filter(|block| block["type"] == "tool_result")
             .filter_map(|block| block["tool_use_id"].as_str().map(str::to_owned))
             .collect();
-        // With the session idle, or with its running turn's newest answer whole, that answer
-        // was taken in when written; while a turn runs, it was otherwise left out, so every
-        // answer is held only once the running turn's own request, which carries them, is
-        // the newest.
+        // A present answer is held only when the pass included it; no pending answer is
+        // expected while a running turn's next request already carries all earlier ones.
         let pass = Pass {
             busy,
-            taken: journal.latest_answered() != (busy && !reply_whole),
+            taken: journal.latest_answered() == with_reply,
         };
         drop(journal);
         if rewritten {
@@ -2266,9 +2267,9 @@ impl ClaudeCodeHost {
             }
             self.results_stored(&runner, session, &results).await;
         }
-        // Every row read so far is handed over, unless the running turn's newest answer was
-        // left out until it is whole.
-        if !busy || reply_whole {
+        // Every row read so far is handed over, unless the newest answer was left out
+        // until it is whole.
+        if with_reply {
             session.journal.lock().await.handed_through(read_through);
         }
         // What the runner holds now, which the next pass starts from.
@@ -4238,16 +4239,18 @@ impl Host for ClaudeCodeHost {
             ReadError::TransportUnavailable
         };
         journal.refresh().map_err(unreadable)?;
-        let reply_whole = busy
-            && journal.latest_reply().is_some_and(|(mid, rows)| {
+        let with_reply = journal
+            .latest_reply()
+            .and_then(|(mid, rows)| {
                 found
                     .steps
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .whole(mid, rows)
-            });
+            })
+            .unwrap_or(!busy);
         journal
-            .transcript_rows(!busy || reply_whole, mids)
+            .transcript_rows(with_reply, mids)
             .map_err(unreadable)
     }
 

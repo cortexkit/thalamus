@@ -54,6 +54,7 @@ CORPUS_REPLAYS: set[str] = set()
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    "thalamus-harness-module runner::tests_claude_code_real::whole_reply::real_claude_code_thinking_updates_indexes_the_whole_reply_once",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_no_surface_refresh_changes_no_request_bytes",
     "thalamus-harness-module pi_head::open::tests::real_pi_no_surface_refresh_changes_no_request_bytes",
     "thalamus-harness-module runner::tests_claude_code_real::attest::real_claude_code_attest_resolves_view_tags_and_keeps_send_marks",

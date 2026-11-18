@@ -47,6 +47,7 @@ mod send_answers_early;
 mod stop_all;
 mod tools;
 mod turn_end_steers;
+mod whole_reply;
 
 struct Kill(std::process::Child);
 impl Drop for Kill {

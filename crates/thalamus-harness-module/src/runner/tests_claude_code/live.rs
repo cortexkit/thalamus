@@ -729,6 +729,115 @@ async fn a_sealed_runs_later_rows_are_served_and_publish_nothing() {
     }
 }
 
+/// Stdout can finish a turn before its session-file rows arrive. Empty thinking is still
+/// one of the reply's two blocks, not a complete reply just because the session is idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thinking_updates_waits_for_the_tool_use_row_before_indexing() {
+    let rig = played("cc-thinking-updates").await;
+    let reference = rig.reference();
+    let mut subscription = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let prompt = says("user", "think then call echo");
+    let uuid = rig.send("think then call echo", "updates-1").await;
+    rig.took(&uuid, &prompt, "updates-1");
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_updates", "toolu_updates");
+    gateway.response_complete(&reference, "msg_updates", 2);
+    let thinking = json!({"type":"thinking","thinking":"","signature":"signed-reasoning"});
+    let call = json!({"type":"tool_use","id":"toolu_updates","name":"echo","input":{"text":"hi"}});
+    let row = |block: Value, second: u8| {
+        let mut row: Value = serde_json::from_str(&facts_row(
+            "msg_updates",
+            json!([block]),
+            second,
+            "tool_use",
+            10,
+            2,
+        ))
+        .unwrap();
+        row["requestRef"] = json!("updates-1");
+        row.to_string()
+    };
+    rig.stdout(json!({"type": "result", "subtype": "success", "is_error": false}));
+    rig.append(&[row(thinking.clone(), 1)]);
+    rig.catch_up().await;
+    assert!(
+        !rig.runner.holds_message(&reference, "msg_updates").unwrap(),
+        "the thinking row is not the whole thinking/tool_use response"
+    );
+    let version = rig.history_version().await;
+    rig.append(&[row(call.clone(), 2)]);
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the whole reply",
+        has("message_finished", "msg_updates"),
+    )
+    .await;
+    rig.catch_up().await;
+    let read = facts_page(&rig.runner, &rig.binding).await;
+    let replies: Vec<_> = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["mid"] == "msg_updates")
+        .collect();
+    assert_eq!(replies.len(), 1, "{read}");
+    assert_eq!(
+        replies[0]["message"],
+        json!({"role":"assistant","content":[thinking,call]}),
+        "{read}"
+    );
+    assert_eq!(rig.history_version().await, version);
+    follow(&rig, &mut subscription, &mut seen).await;
+    for kind in ["message_started", "message_finished"] {
+        assert_eq!(all(&seen, kind, "msg_updates").len(), 1, "{seen:#?}");
+    }
+}
+
+/// A reply from before a module restart has no in-memory gateway count. The idle
+/// session must remain readable rather than waiting for a count that can never arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_reply_without_a_gateway_count_is_still_indexed() {
+    let rig = played("cc-idle-uncounted").await;
+    let prompt = says("user", "a reply without a gateway count");
+    let uuid = rig
+        .send("a reply without a gateway count", "uncounted-1")
+        .await;
+    rig.took(&uuid, &prompt, "uncounted-1");
+    let mut row: Value = serde_json::from_str(&facts_row(
+        "msg_uncounted",
+        json!([{"type":"text","text":"Already written."}]),
+        1,
+        "end_turn",
+        10,
+        2,
+    ))
+    .unwrap();
+    row["requestRef"] = json!("uncounted-1");
+    rig.append(&[row.to_string()]);
+    rig.stdout(json!({"type": "result", "subtype": "success", "is_error": false}));
+    rig.catch_up().await;
+    let read = facts_page(&rig.runner, &rig.binding).await;
+    let replies: Vec<_> = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["mid"] == "msg_uncounted")
+        .collect();
+    assert_eq!(replies.len(), 1, "{read}");
+    assert_eq!(
+        replies[0]["message"],
+        says("assistant", "Already written."),
+        "{read}"
+    );
+}
+
 /// An answer whose call runs is stored as soon as Claude Code has written all of its rows,
 /// not when the request carrying the call's result is sent: the answer's start and its
 /// call's start reach a subscriber while the call runs, before any finish, and a `live`

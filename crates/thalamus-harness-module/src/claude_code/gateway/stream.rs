@@ -775,6 +775,40 @@ mod tests {
         (told, String::from_utf8(out).unwrap())
     }
 
+    #[tokio::test]
+    async fn thinking_updates_counts_empty_reasoning_and_tool_use_as_two_blocks() {
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+        use std::convert::Infallible;
+
+        let stream = super::super::tests::thinking_updates_reply("msg_updates").body;
+        for size in [1, 17, stream.len()] {
+            let chunks: Vec<_> = stream
+                .chunks(size)
+                .map(|part| Ok::<_, Infallible>(Frame::data(Bytes::copy_from_slice(part))))
+                .collect();
+            let told = Arc::new(Mutex::new(Vec::new()));
+            let record = told.clone();
+            let tee = Tee::new(
+                StreamBody::new(futures_util::stream::iter(chunks)),
+                200,
+                "text/event-stream",
+                Arc::new(BTreeSet::new()),
+                Box::new(|_| {}),
+            )
+            .with_completed(Box::new(move |message, blocks, _| {
+                record.lock().unwrap().push((message.to_owned(), blocks));
+            }));
+            let out = tee.collect().await.unwrap().to_bytes();
+            assert_eq!(out.as_ref(), stream, "chunks of {size}");
+            assert_eq!(
+                *told.lock().unwrap(),
+                [("msg_updates".into(), 2)],
+                "chunks of {size}"
+            );
+        }
+    }
+
     /// A streamed answer's reasoning and text are told as they pass, under the response's
     /// message id and each block's index, between the response's start and its end, and
     /// every byte still goes on as it came. Input deltas and empty deltas tell nothing.
