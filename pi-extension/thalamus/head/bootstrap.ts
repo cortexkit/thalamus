@@ -229,7 +229,7 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
           : ["TypeError", "RangeError", "ReferenceError", "SyntaxError"].includes(thrown?.name as string) ? thrown!.name as string : "";
         const code = named ? ` (${named})` : "";
         if (!asked) {
-          warn(ctx, `Could not verify Pi safety or connect to the Pi heads module${code}; check its private discovery file and module availability.`);
+          warn(ctx, `Could not verify Pi safety or connect to the Pi heads module${code}; check its holder link and module availability.`);
           return;
         }
         // A session Pi already shut down has nothing left to stop.
