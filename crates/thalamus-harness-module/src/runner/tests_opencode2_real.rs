@@ -12795,6 +12795,10 @@ async fn store_contention_never_ends_a_running_turn() {
         .await
         .unwrap();
     let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    // An idle session's send is answered before its hand-over runs, and the hand-over
+    // holds the session's lock. A batch taken while it runs is refused `session_busy`, not
+    // the store's `store_busy` this test is about, so the hand-over finishes first.
+    f.handover_finished(&key).await;
     let status = || async {
         f.call(&owner(), "run.status", json!({"run_id": run_id}))
             .await
