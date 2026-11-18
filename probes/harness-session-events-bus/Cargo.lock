@@ -952,6 +952,7 @@ name = "harness-session-events-bus-smoke"
 version = "0.1.0"
 dependencies = [
  "async-nats",
+ "base64",
  "cortexkit-bus-testkit",
  "futures-util",
  "nkeys",
