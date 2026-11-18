@@ -55,8 +55,9 @@ async fn real_claude_code_records_tool_input_delta() {
     let runner = &rig.runner;
     let options = json!({});
     let mut live = runner.subscribe(&binding, &options).await.unwrap();
-    // Hold the model after the message start, block start and first two input chunks.
-    let release = routed.upstream.hold_next_stream(4);
+    // The message and block starts precede the input. Hold after each of the first two
+    // chunks so Claude Code's host cannot coalesce them before the subscriber sees them.
+    let [send_second, send_third] = routed.upstream.hold_next_stream([3, 4]);
     routed.answer([tool_input_reply(), text_reply("Echo completed.")]);
     let run = rig
         .start_run(
@@ -68,8 +69,13 @@ async fn real_claude_code_records_tool_input_delta() {
     let is_input = |frame: &Value| frame["event"]["type"] == "tool_input_delta";
     let mut seen = Vec::new();
     tokio::time::timeout(Duration::from_secs(20), async {
-        while seen.iter().filter(|frame| is_input(frame)).count() < 2 {
-            seen.extend(runner.next_events(&mut live).await.unwrap());
+        for expected in 1..=2 {
+            while seen.iter().filter(|frame| is_input(frame)).count() < expected {
+                seen.extend(runner.next_events(&mut live).await.unwrap());
+            }
+            if expected == 1 {
+                send_second.notify_one();
+            }
         }
     })
     .await
@@ -93,7 +99,7 @@ async fn real_claude_code_records_tool_input_delta() {
     let mut whole = first.clone();
     whole["delta"] = json!(CHUNKS[..2].concat());
     assert_eq!(attach[1]["event"], whole);
-    release.notify_one();
+    send_third.notify_one();
 
     tokio::time::timeout(Duration::from_secs(20), async {
         while !seen

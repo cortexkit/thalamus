@@ -512,14 +512,14 @@ pub(crate) fn thinking_updates_reply(id: &str) -> Reply {
 }
 
 /// A stand-in for Anthropic's API: records each request and answers from a queue. With
-/// `pace` set, an answer streams one server-sent event at a time, that long apart, as a
-/// model writing its answer does; otherwise it is sent whole at once.
+/// `pace` set, an answer streams one server-sent event at a time, that long apart. Test
+/// holds can instead pause the next answer after specific events.
 pub(crate) struct Provider {
     pub(crate) authority: String,
     pub(crate) received: Arc<Mutex<Vec<Received>>>,
     pub(crate) replies: Arc<Mutex<VecDeque<Reply>>>,
     pub(crate) pace: Arc<Mutex<Option<std::time::Duration>>>,
-    hold: Arc<Mutex<Option<StreamHold>>>,
+    holds: Arc<Mutex<Vec<StreamHold>>>,
 }
 
 struct StreamHold {
@@ -528,14 +528,21 @@ struct StreamHold {
 }
 
 impl Provider {
-    /// Hold the next response after `after_events` SSE events, until `notify_one`.
-    pub(crate) fn hold_next_stream(&self, after_events: usize) -> Arc<tokio::sync::Notify> {
-        let release = Arc::new(tokio::sync::Notify::new());
-        *self.hold.lock().unwrap() = Some(StreamHold {
-            after_events,
-            release: release.clone(),
-        });
-        release
+    /// Pause the next response at each given SSE event count until its notifier is signaled.
+    pub(crate) fn hold_next_stream<const N: usize>(
+        &self,
+        after_events: [usize; N],
+    ) -> [Arc<tokio::sync::Notify>; N] {
+        let releases = after_events.map(|_| Arc::new(tokio::sync::Notify::new()));
+        *self.holds.lock().unwrap() = after_events
+            .into_iter()
+            .zip(releases.iter().cloned())
+            .map(|(after_events, release)| StreamHold {
+                after_events,
+                release,
+            })
+            .collect();
+        releases
     }
 }
 
@@ -559,12 +566,12 @@ pub(crate) async fn provider() -> Provider {
     let received: Arc<Mutex<Vec<Received>>> = Arc::default();
     let replies: Arc<Mutex<VecDeque<Reply>>> = Arc::default();
     let pace: Arc<Mutex<Option<std::time::Duration>>> = Arc::default();
-    let hold: Arc<Mutex<Option<StreamHold>>> = Arc::default();
+    let holds: Arc<Mutex<Vec<StreamHold>>> = Arc::default();
     let (record, queue, paced, held) = (
         received.clone(),
         replies.clone(),
         pace.clone(),
-        hold.clone(),
+        holds.clone(),
     );
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
@@ -588,30 +595,29 @@ pub(crate) async fn provider() -> Provider {
                             .pop_front()
                             .unwrap_or_else(default_reply);
                         let pause = *paced.lock().unwrap();
-                        let hold = held.lock().unwrap().take();
-                        let body = match (pause, hold) {
-                            (None, None) => Full::new(Bytes::from(reply.body)).boxed_unsync(),
-                            (pause, hold) => {
-                                use futures_util::StreamExt;
-                                let frames = futures_util::stream::iter(events_of(reply.body))
-                                    .enumerate()
-                                    .then(move |(index, event)| {
-                                        let release = hold
-                                            .as_ref()
-                                            .filter(|hold| index == hold.after_events)
-                                            .map(|hold| hold.release.clone());
-                                        async move {
-                                            if let Some(release) = release {
-                                                release.notified().await;
-                                            }
-                                            if let Some(pause) = pause {
-                                                tokio::time::sleep(pause).await;
-                                            }
-                                            Ok::<_, Infallible>(hyper::body::Frame::data(event))
+                        let holds = std::mem::take(&mut *held.lock().unwrap());
+                        let body = if pause.is_none() && holds.is_empty() {
+                            Full::new(Bytes::from(reply.body)).boxed_unsync()
+                        } else {
+                            use futures_util::StreamExt;
+                            let frames = futures_util::stream::iter(events_of(reply.body))
+                                .enumerate()
+                                .then(move |(index, event)| {
+                                    let release = holds
+                                        .iter()
+                                        .find(|hold| index == hold.after_events)
+                                        .map(|hold| hold.release.clone());
+                                    async move {
+                                        if let Some(release) = release {
+                                            release.notified().await;
                                         }
-                                    });
-                                http_body_util::StreamBody::new(frames).boxed_unsync()
-                            }
+                                        if let Some(pause) = pause {
+                                            tokio::time::sleep(pause).await;
+                                        }
+                                        Ok::<_, Infallible>(hyper::body::Frame::data(event))
+                                    }
+                                });
+                            http_body_util::StreamBody::new(frames).boxed_unsync()
                         };
                         let mut response = Response::new(body);
                         *response.status_mut() = StatusCode::from_u16(reply.status).unwrap();
@@ -634,7 +640,7 @@ pub(crate) async fn provider() -> Provider {
         received,
         replies,
         pace,
-        hold,
+        holds,
     }
 }
 
