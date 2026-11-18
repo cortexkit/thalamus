@@ -327,6 +327,50 @@ fn live_opencode2_holder(
     (dir, record)
 }
 
+#[test]
+fn a_same_build_restart_predicts_a_sign_in_only_update_will_keep_the_server() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    let plugin = configured_opencode2(root);
+    let config_path = root.join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    let a = root.join("auth-a.ts");
+    let b = root.join("auth-b.ts");
+    std::fs::write(&a, "sign-in plugin A").unwrap();
+    std::fs::write(&b, "sign-in plugin B").unwrap();
+    config["opencode2"]["loader"] = json!(root.join("plugin"));
+    config["opencode2"]["hosts"] = json!({"plugins": [a]});
+    config["vault_relay"] = json!({"enabled": true});
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let (_, facts) = crate::opencode2::auth_plugins::expectation(root).unwrap();
+    let original_digest = launch_digest(&facts);
+    let (dir, record) = live_opencode2_holder(root, &original_digest, &plugin);
+    // The previous start adopted this server and recorded its launch facts.
+    crate::holder::record::write_private_atomically(
+        &dir.join("opencode2.launch-facts"),
+        &serde_json::to_vec(&json!({
+            "holder": record.holder.identity,
+            "digest": original_digest,
+            "facts": facts,
+            "state": "applied",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    config["opencode2"]["hosts"]["plugins"] = json!([b]);
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    assert_ne!(expected(root)["opencode2"].launch, record.launch_digest);
+    assert_eq!(
+        crate::wire::start_compat(root).verdict(&record),
+        Verdict::Adopt
+    );
+    let plan = restart_plan(root, &Ok(()), None);
+    assert_eq!(plan.len(), 1, "{plan:?}");
+    assert_eq!(plan[0].fate, "kept", "{plan:?}");
+}
+
 /// A configured host whose own plugin digest this build can't compute (its plugin folder is
 /// missing) never refuses the start: it is left unadopted and named. A restart into this
 /// build keeps the hosts: the next start leaves that host unadopted by the same

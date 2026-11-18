@@ -468,11 +468,7 @@ pub fn restart_plan(
         }
     }
     held.sort_by(|a, b| a.host_id.cmp(&b.host_id));
-    let compat = decision.is_none().then(|| {
-        let mut compat = super::compat::Compat::this_build();
-        compat.digests = expectations(root);
-        compat
-    });
+    let compat = decision.is_none().then(|| crate::wire::start_compat(root));
     // The next build's reasons that name `host`, from its decision's list `member`.
     let named = |host: &str, member: &str| -> Option<String> {
         decision?[member]

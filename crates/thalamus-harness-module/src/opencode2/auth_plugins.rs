@@ -5,6 +5,7 @@
 use super::*;
 use crate::holder::record::{write_private_atomically, HolderRecord};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 use thalamus_harness::process_identity::ProcessIdentity;
 
@@ -50,20 +51,56 @@ fn path(root: &Path) -> PathBuf {
     crate::holder::holders_dir(root).join("opencode2.launch-facts")
 }
 
+// Preflight, adoption and retries can read the same facts. Log each reason once per data
+// folder in this process, without logging configuration values or sidecar contents.
+fn unavailable<T>(root: &Path, reason: &'static str) -> Option<T> {
+    static LOGGED: Mutex<BTreeSet<(PathBuf, &'static str)>> = Mutex::new(BTreeSet::new());
+    let first = LOGGED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((root.to_owned(), reason));
+    if first {
+        tracing::info!(target: "opencode2", data_root = %root.display(), reason, "OpenCode 2 launch facts unavailable");
+    }
+    None
+}
+
 pub(crate) fn read(root: &Path, record: &HolderRecord) -> Option<Facts> {
     if record.host_id != held::HOST_ID {
-        return None;
+        return unavailable(root, "not_opencode2_holder");
     }
-    let facts: Facts = serde_json::from_slice(&std::fs::read(path(root)).ok()?).ok()?;
-    (facts.holder == record.holder.identity
-        && facts.digest == crate::holder::digest::launch_digest(&facts.facts))
-    .then_some(facts)
+    let bytes = match std::fs::read(path(root)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return unavailable(root, "sidecar_not_found");
+        }
+        Err(_) => return unavailable(root, "sidecar_unreadable"),
+    };
+    let Ok(facts) = serde_json::from_slice::<Facts>(&bytes) else {
+        return unavailable(root, "sidecar_invalid");
+    };
+    if facts.holder != record.holder.identity {
+        return unavailable(root, "sidecar_holder_identity_mismatch");
+    }
+    if facts.digest != crate::holder::digest::launch_digest(&facts.facts) {
+        return unavailable(root, "sidecar_digest_mismatch");
+    }
+    Some(facts)
 }
 
 pub(crate) fn expectation(root: &Path) -> Option<(PathBuf, Value)> {
-    let config = configured(root).ok()??;
-    let relay = crate::config::VaultRelayConfig::read(root).ok()?.enabled;
-    Some((root.to_owned(), launch_facts(&config, relay).ok()?))
+    let config = match configured(root) {
+        Ok(Some(config)) => config,
+        Ok(None) => return unavailable(root, "opencode2_not_configured"),
+        Err(_) => return unavailable(root, "opencode2_config_unreadable"),
+    };
+    let Ok(relay) = crate::config::VaultRelayConfig::read(root) else {
+        return unavailable(root, "vault_relay_config_unreadable");
+    };
+    let Ok(facts) = launch_facts(&config, relay.enabled) else {
+        return unavailable(root, "launch_facts_unmeasurable");
+    };
+    Some((root.to_owned(), facts))
 }
 
 /// Additions and removals still replace the server. An update keeps the plugin count
