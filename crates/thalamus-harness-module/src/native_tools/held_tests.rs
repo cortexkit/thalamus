@@ -1,5 +1,6 @@
 use super::*;
 use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry, LateResultsReply};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Settled {
     kind: String,
@@ -307,6 +308,7 @@ fn a_provider_answer_over_64_kib_is_discarded_whole() {
 #[derive(Default)]
 struct Feed {
     entries: std::sync::Mutex<Vec<LateEntry>>,
+    incarnation: std::sync::Mutex<Option<&'static str>>,
     reads: std::sync::Mutex<Vec<(tokio::time::Instant, usize)>>,
     acks: std::sync::Mutex<Vec<u64>>,
 }
@@ -351,7 +353,7 @@ impl Feed {
         json!(LateResultsReply {
             entries: page,
             cursor: Cursor {
-                provider_incarnation: "first".into(),
+                provider_incarnation: self.incarnation.lock().unwrap().unwrap_or("first").into(),
                 seq: entries.len() as u64
             },
             more: false
@@ -367,8 +369,8 @@ impl Route for Feed {
 }
 #[async_trait]
 impl LateSource for Feed {
-    async fn request(&self, body: Value) -> Result<Value, Outcome> {
-        Ok(self.answer(&body))
+    async fn open(self: Arc<Self>) -> Result<LateRoute, LateReadError> {
+        Ok(LateRoute::Borrowed(self))
     }
 }
 
@@ -378,13 +380,14 @@ struct RefusingSource {
 }
 #[async_trait]
 impl LateSource for RefusingSource {
-    async fn request(&self, _: Value) -> Result<Value, Outcome> {
+    async fn open(self: Arc<Self>) -> Result<LateRoute, LateReadError> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(Outcome::ProviderError {
             code: self.code.into(),
             message: "scope refusal".into(),
             detail: Value::Null,
-        })
+        }
+        .into())
     }
 }
 fn refusing(code: &'static str) -> Arc<RefusingSource> {
@@ -399,6 +402,52 @@ struct ScopedProvider {
     feed: Arc<Feed>,
     refusals: std::sync::Mutex<std::collections::BTreeMap<u64, &'static str>>,
     opens: std::sync::Mutex<Vec<u64>>,
+    routes: std::sync::Mutex<Vec<Arc<ScopedRoute>>>,
+    ack_error: Arc<std::sync::Mutex<Option<&'static str>>>,
+    page_gate: PageGate,
+}
+
+type PageGate = Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
+struct ScopedRoute {
+    feed: Arc<Feed>,
+    ack_error: Arc<std::sync::Mutex<Option<&'static str>>>,
+    page_gate: PageGate,
+    requests: std::sync::Mutex<Vec<String>>,
+    closes: AtomicUsize,
+    pushes: std::sync::Mutex<Option<mpsc::Sender<Value>>>,
+}
+
+#[async_trait]
+impl Route for ScopedRoute {
+    async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
+        let name = body["name"].as_str().unwrap();
+        self.requests.lock().unwrap().push(name.into());
+        let answer = self.feed.answer(&body);
+        if name == "late_results" {
+            let gate = self.page_gate.lock().unwrap().take();
+            if let Some((entered, resume)) = gate {
+                let _ = entered.send(());
+                let _ = resume.await;
+            }
+        } else if let Some(code) = *self.ack_error.lock().unwrap() {
+            return Err(Outcome::ProviderError {
+                code: code.into(),
+                message: "the provider refused the cursor".into(),
+                detail: json!({"retry": false}),
+            });
+        }
+        Ok(answer)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.pushes.lock().unwrap().is_none()
+    }
+
+    async fn close(&self) {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+        self.pushes.lock().unwrap().take();
+    }
 }
 #[async_trait]
 impl Provider for ScopedProvider {
@@ -435,23 +484,27 @@ impl Provider for ScopedProvider {
                 })),
             });
         }
-        Ok(OpenedRoute {
-            route: self.feed.clone(),
-            pushes: mpsc::channel(1).1,
-        })
+        let (tx, pushes) = mpsc::channel(1);
+        let route = Arc::new(ScopedRoute {
+            feed: self.feed.clone(),
+            ack_error: self.ack_error.clone(),
+            page_gate: self.page_gate.clone(),
+            requests: Default::default(),
+            closes: Default::default(),
+            pushes: std::sync::Mutex::new(Some(tx)),
+        });
+        self.routes.lock().unwrap().push(route.clone());
+        Ok(OpenedRoute { route, pushes })
     }
 }
 impl ScopedProvider {
     fn source(self: &Arc<Self>, epoch: u64) -> Arc<dyn LateSource> {
+        self.source_bound(epoch, &format!("head-{epoch}"))
+    }
+    fn source_bound(self: &Arc<Self>, epoch: u64, bind: &str) -> Arc<dyn LateSource> {
         let mut scope = tests::scope();
         scope.epoch = epoch;
-        Arc::new(RouteSource::opening(
-            self.clone(),
-            "aft",
-            &format!("head-{epoch}"),
-            None,
-            scope,
-        ))
+        Arc::new(RouteSource::opening(self.clone(), "aft", bind, None, scope))
     }
     fn opens(&self, epoch: u64) -> usize {
         self.opens
@@ -461,6 +514,318 @@ impl ScopedProvider {
             .filter(|opened| **opened == epoch)
             .count()
     }
+    fn route(&self, index: usize) -> Arc<ScopedRoute> {
+        self.routes.lock().unwrap()[index].clone()
+    }
+}
+
+async fn assert_route_closed(route: &ScopedRoute) {
+    for _ in 0..100 {
+        if route.closes.load(Ordering::SeqCst) == 1 {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(route.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_feed_reuses_one_route_for_pull_ack_and_the_next_wake_then_closes_it() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.feed.add("unclaimed", "event-1", "the answer");
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.opens(1), 1);
+    let route = provider.route(0);
+    assert_eq!(
+        *route.requests.lock().unwrap(),
+        ["late_results", "late_results.ack"]
+    );
+
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    // Reoffering a newly built source with the same identity keeps the lease.
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.opens(1), 1);
+    assert_eq!(
+        *route.requests.lock().unwrap(),
+        ["late_results", "late_results.ack", "late_results"]
+    );
+    tokio::time::sleep(LATE_ROUTE_IDLE - Duration::from_secs(1)).await;
+    assert_eq!(route.closes.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_route_closed(&route).await;
+    assert_eq!(
+        provider.opens(1),
+        1,
+        "no backstop read was needed to close the lease"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn replaced_bind_and_epoch_close_owned_routes_without_another_wake() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    keep_late_source(&ledger, "aft", "head", || {
+        provider.source_bound(1, "original")
+    });
+    assert!(read_late_event(&ledger, "aft").await);
+    let original = provider.route(0);
+
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    keep_late_source(&ledger, "aft", "head", || {
+        provider.source_bound(1, "new-bind")
+    });
+    assert_route_closed(&original).await;
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.opens(1), 2);
+    let replacement = provider.route(1);
+
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(
+        replacement.closes.load(Ordering::SeqCst),
+        0,
+        "the old idle timer did not close the replacement"
+    );
+    keep_late_source(&ledger, "aft", "head", || {
+        provider.source_bound(2, "new-bind")
+    });
+    assert_route_closed(&replacement).await;
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.opens(2), 1);
+    assert_eq!(original.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_feed_wakes_do_not_reopen_an_ended_session_scope() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.refusals.lock().unwrap().insert(1, "scope_ended");
+    keep_late_source(&ledger, "aft", "a-ended", || provider.source(1));
+    keep_late_source(&ledger, "aft", "z-live", || provider.source(2));
+    assert!(!read_late_event(&ledger, "aft").await);
+    keep_late_source(&ledger, "aft", "a-ended", || provider.source(1));
+    assert!(read_late_event(&ledger, "aft").await);
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.opens(1), 1);
+    assert_eq!(provider.opens(2), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retiring_an_epoch_in_another_feed_closes_a_leased_route() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    assert!(read_late_event(&ledger, "aft").await);
+    let route = provider.route(0);
+    let other = late_feed(&ledger, "other");
+    other.retire_source("session:head", &provider.source(1));
+    assert_route_closed(&route).await;
+    assert!(!read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.opens(1), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_expiry_closes_its_lease_before_the_route_idle_deadline() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    let feed = late_feed(&ledger, "aft");
+    feed.state().sources.get_mut("session:head").unwrap().1 =
+        Some(tokio::time::Instant::now() + Duration::from_secs(10));
+    assert!(read_late_event(&ledger, "aft").await);
+    let route = provider.route(0);
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(route.closes.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_route_closed(&route).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_closed_by_the_provider_is_evicted_without_another_read() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    assert!(read_late_event(&ledger, "aft").await);
+    let route = provider.route(0);
+    route.pushes.lock().unwrap().take();
+    assert_route_closed(&route).await;
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.opens(1), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_the_scope_during_a_pull_does_not_ack_under_either_lease() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.feed.add("unclaimed", "event-1", "the answer");
+    let (entered, pulling) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    *provider.page_gate.lock().unwrap() = Some((entered, paused));
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    let wake = tokio::spawn({
+        let ledger = ledger.clone();
+        async move { read_late_event(&ledger, "aft").await }
+    });
+    pulling.await.unwrap();
+    keep_late_source(&ledger, "aft", "head", || provider.source(2));
+    assert_route_closed(&provider.route(0)).await;
+    resume.send(()).unwrap();
+    assert!(wake.await.unwrap(), "a stored page still commits locally");
+    assert!(read_late_event(&ledger, "aft").await);
+    assert!(provider.feed.acks().is_empty());
+    assert_eq!(provider.opens(2), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_borrowed_lane_route_is_never_closed_by_the_feed() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    let scope = tests::scope();
+    let bind = tool_bind("head", None);
+    let OpenedRoute {
+        route,
+        pushes: _pushes,
+    } = provider
+        .open("aft", Some(&bind), Some(&scope))
+        .await
+        .unwrap();
+    let feed = late_feed(&ledger, "aft");
+    let lender = feed.enlist(
+        &mut feed.state(),
+        Arc::new(RouteSource {
+            route: Some(route),
+            provider: provider.clone(),
+            module_id: "aft".into(),
+            bind,
+            scope,
+        }),
+    );
+    provider.feed.add("unclaimed", "event-1", "the answer");
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.feed.acks(), [1]);
+    tokio::time::sleep(LATE_ROUTE_IDLE * 2).await;
+    drop(lender);
+    tokio::time::sleep(LATE_BACKSTOP).await;
+    assert_eq!(provider.routes.lock().unwrap().len(), 1);
+    assert_eq!(provider.route(0).closes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_feed_wakes_do_not_reopen_the_ack_route_after_a_lost_ack() {
+    let log = test_log::Log::default();
+    let _guard = log.enter();
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    *provider.ack_error.lock().unwrap() = Some("ack_rejected");
+    provider.feed.add("unclaimed", "event-1", "the answer");
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.opens(1), 1);
+    assert_eq!(provider.feed.acks(), [1]);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .late_entries("aft", "unclaimed")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.opens(1), 1);
+    assert_eq!(
+        provider.feed.acks(),
+        [1],
+        "the committed cursor did not replay the first page"
+    );
+    provider.feed.add("unclaimed", "event-2", "another answer");
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.feed.acks(), [1, 2]);
+
+    let failures = log.events("a provider's late-results acknowledgement failed");
+    assert_eq!(failures.len(), 1, "consecutive failures are rate-limited");
+    assert_eq!(failures[0]["provider"], "aft");
+    assert_eq!(failures[0]["code"], "ack_rejected");
+    assert!(failures[0]["error"]
+        .as_str()
+        .unwrap()
+        .contains("the provider refused the cursor"));
+
+    tokio::time::sleep(LATE_ACK_WARN_INTERVAL).await;
+    provider.feed.add("unclaimed", "event-3", "one more answer");
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(
+        log.events("a provider's late-results acknowledgement failed")
+            .len(),
+        2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incarnation_mismatch_is_neither_stored_nor_acknowledged() {
+    let log = test_log::Log::default();
+    let _guard = log.enter();
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    assert!(
+        read_late_event(&ledger, "aft").await,
+        "a null since accepts the first incarnation"
+    );
+    let before = ledger.lock().unwrap().late_cursor("aft").unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Cursor>(&before)
+            .unwrap()
+            .provider_incarnation,
+        "first"
+    );
+
+    *provider.feed.incarnation.lock().unwrap() = Some("unexpected");
+    provider.feed.add("unclaimed", "event-1", "the answer");
+    for _ in 0..2 {
+        assert!(!read_late_event(&ledger, "aft").await);
+        let ledger = ledger.lock().unwrap();
+        assert_eq!(
+            ledger.late_cursor("aft").unwrap().as_deref(),
+            Some(before.as_str())
+        );
+        assert!(ledger.late_entries("aft", "unclaimed").unwrap().is_empty());
+        assert!(provider.feed.acks().is_empty());
+    }
+    let rejected = log.events("a provider's late-results page was rejected");
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0]["provider"], "aft");
+    assert_eq!(rejected[0]["field"], "provider_incarnation");
+    assert_eq!(rejected[0]["expected"], "first");
+    assert_eq!(rejected[0]["received"], "\"unexpected\"");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_with_a_foreign_custodian_is_neither_stored_nor_acknowledged() {
+    let log = test_log::Log::default();
+    let _guard = log.enter();
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.feed.add("ours", "event-ours", "the answer");
+    provider
+        .feed
+        .add("foreign", "event-foreign", "someone else's answer");
+    provider.feed.entries.lock().unwrap()[1].custodian = "reserved:prefrontal-core".into();
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    assert!(!read_late_event(&ledger, "aft").await);
+    let ledger = ledger.lock().unwrap();
+    assert!(ledger.late_cursor("aft").unwrap().is_none());
+    assert!(ledger.late_entries("aft", "ours").unwrap().is_empty());
+    assert!(ledger.late_entries("aft", "foreign").unwrap().is_empty());
+    assert!(provider.feed.acks().is_empty());
+    let rejected = log.events("a provider's late-results page was rejected");
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0]["field"], "custodian");
+    assert_eq!(rejected[0]["expected"], "reserved:thalamus-harness");
+    assert_eq!(rejected[0]["received"], "\"reserved:prefrontal-core\"");
 }
 
 #[tokio::test(start_paused = true)]
@@ -771,10 +1136,14 @@ async fn a_feed_is_drained_and_acknowledged_while_no_call_waits() {
 
     // A session offering its route again keeps it; one that stops offering it loses it,
     // and with no route left the reading stops.
-    keep_late_source(&ledger, "aft", "s1", || {
-        panic!("an offered route was built again")
-    });
-    tokio::time::sleep(LATE_SOURCE_KEPT + LATE_IDLE).await;
+    keep_late_source(&ledger, "aft", "s1", || feed.clone());
+    tokio::time::sleep(LATE_SOURCE_KEPT - Duration::from_millis(500)).await;
+    assert_eq!(
+        feed.reads().len(),
+        7,
+        "the renewed offer serves past its original expiry"
+    );
+    tokio::time::sleep(LATE_IDLE).await;
     let done = feed.reads().len();
     tokio::time::sleep(Duration::from_secs(600)).await;
     assert_eq!(
@@ -878,54 +1247,39 @@ async fn a_cancel_while_the_route_opens_stops_the_call() {
     );
 }
 
-/// A feed holding one late result for `held-call` from each of two custodians, the
-/// harness module and the Pi module, each saying whose custody it was in.
-struct TwoCustodians;
-#[async_trait]
-impl Route for TwoCustodians {
-    async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
-        if body["name"] == "late_results.ack" {
-            return Ok(json!({}));
-        }
-        let entry = |custodian: &str, event: &str| {
-            LateEntry::new(
-                "result",
-                "reserved:prefrontal-core",
-                "agent-scope",
-                9,
-                format!("reserved:{custodian}"),
-                "held-call",
-                event,
-                100,
-            )
-            .with_result(json!({"content":[{"type":"text","text":custodian}]}))
-        };
-        Ok(json!(LateResultsReply {
-            entries: vec![
-                entry(crate::MODULE_ID, "event-1"),
-                entry(OTHER_RUNNER, "event-2"),
-            ],
-            cursor: Cursor {
-                provider_incarnation: "first".into(),
-                seq: 2
-            },
-            more: false
-        }))
-    }
-    async fn close(&self) {}
-}
-
 /// Another runner module, which carries calls of its own on the same provider.
 const OTHER_RUNNER: &str = "other-runner";
 
-/// A provider names the module that sent a call, as its route attested it, the
-/// custodian of the call's late result: `thalamus-harness` for this module's calls, and
-/// another runner's id for that runner's. A held call takes only the result in its own
-/// module's custody, under either module id.
+/// When the store already contains entries for different modules, a held call
+/// takes only the result in the custody of the module that sent it.
 #[tokio::test]
 async fn a_held_call_takes_the_late_result_in_its_own_modules_custody() {
     for carrier in [crate::MODULE_ID, OTHER_RUNNER] {
         let (_root, ledger) = tests::freeze_ledger();
+        let entries =
+            [(crate::MODULE_ID, "event-1"), (OTHER_RUNNER, "event-2")].map(|(custodian, event)| {
+                let entry = LateEntry::new(
+                    "result",
+                    "reserved:prefrontal-core",
+                    "agent-scope",
+                    9,
+                    format!("reserved:{custodian}"),
+                    "held-call",
+                    event,
+                    100,
+                )
+                .with_result(json!({"content":[{"type":"text","text":custodian}]}));
+                (
+                    event.to_owned(),
+                    "held-call".to_owned(),
+                    serde_json::to_string(&entry).unwrap(),
+                )
+            });
+        ledger
+            .lock()
+            .unwrap()
+            .store_late_page("aft", &entries, "null", crate::now().0)
+            .unwrap();
         let lane = Lane::freeze_carried_by(
             carrier,
             tests::FakeAft::new(1000),
@@ -944,7 +1298,7 @@ async fn a_held_call_takes_the_late_result_in_its_own_modules_custody() {
                 harness: HarnessIdentity::Opencode2,
             },
         };
-        let route: Arc<dyn Route> = Arc::new(TwoCustodians);
+        let route: Arc<dyn Route> = Arc::new(Feed::default());
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             lane.entries[0].await_held(&route, &session, "held-call"),

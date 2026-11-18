@@ -899,6 +899,7 @@ struct LatePage {
 async fn pull_late<F, Fut>(
     ledger: &SharedLedger,
     provider: &str,
+    health: &StreamHealth,
     request: F,
 ) -> Result<LatePage, LateReadError>
 where
@@ -933,6 +934,30 @@ where
     };
     let wire = wire.get("result").unwrap_or(&wire);
     let page = wire["entries"].as_array().ok_or(Outcome::Cancelled)?;
+    let next = wire
+        .get("cursor")
+        .filter(|c| !c.is_null())
+        .ok_or(Outcome::Cancelled)?;
+    let incarnation = &next["provider_incarnation"];
+    let expected = ask
+        .since
+        .as_ref()
+        .map(|since| since.provider_incarnation.as_str());
+    if incarnation
+        .as_str()
+        .is_none_or(|received| expected.is_some_and(|expected| received != expected))
+    {
+        return Err(health.invalid_page(
+            provider,
+            "provider_incarnation",
+            expected.unwrap_or("a provider incarnation"),
+            incarnation,
+        ));
+    }
+    let custodian = "reserved:thalamus-harness";
+    if let Some(entry) = page.iter().find(|entry| entry["custodian"] != custodian) {
+        return Err(health.invalid_page(provider, "custodian", custodian, &entry["custodian"]));
+    }
     // Entries are stored as the provider wrote them; whoever takes one decodes it. One
     // that names no event or call can't be taken by anyone and is passed over.
     let entries: Vec<(String, String, String)> = page
@@ -945,10 +970,6 @@ where
             ))
         })
         .collect();
-    let next = wire
-        .get("cursor")
-        .filter(|c| !c.is_null())
-        .ok_or(Outcome::Cancelled)?;
     let cursor = next.to_string();
     let more = wire["more"].as_bool().unwrap_or(false);
     if page.is_empty() && stored.as_deref() == Some(cursor.as_str()) {
@@ -962,14 +983,18 @@ where
         .map_err(|_| Outcome::Cancelled)?
         .store_late_page(provider, &entries, &cursor, crate::now().0)
         .map_err(|_| Outcome::Cancelled)?;
+    // The stored cursor advances independently of the provider's acknowledgement.
     if !page.is_empty() {
-        // Stored, so the provider may erase them. A lost acknowledgement only means they
-        // are read once more, and stored entries are kept as they were.
-        let _ = request(json!({
+        if let Err(error) = request(json!({
             "name": "late_results.ack",
             "arguments": {"through": next},
         }))
-        .await;
+        .await
+        {
+            if error.code != "lease_invalidated" {
+                health.ack_failed(provider, &error);
+            }
+        }
     }
     Ok(LatePage {
         keys: entries.into_iter().map(|(_, key, _)| key).collect(),
@@ -993,6 +1018,9 @@ const LATE_BACKSTOP: Duration = Duration::from_secs(180);
 /// How long a hosted session's route keeps serving a feed's reads after the session was
 /// last seen live ([`keep_late_source`]).
 const LATE_SOURCE_KEPT: Duration = Duration::from_secs(300);
+/// Release an idle owned route even if the feed has no read scheduled.
+const LATE_ROUTE_IDLE: Duration = Duration::from_secs(30);
+const LATE_ACK_WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// How long one request to a feed may take to answer, and to open its route.
 const LATE_BUDGET: Duration = Duration::from_secs(5);
 /// The total time for one feed read, including attempts through other sources after a
@@ -1007,22 +1035,34 @@ pub(crate) mod test_log;
 /// reads all of it.
 #[async_trait]
 pub(crate) trait LateSource: Send + Sync {
-    /// Send one tool call to the provider.
-    async fn request(&self, body: Value) -> Result<Value, Outcome>;
+    /// Acquire a route for a page, keeping any daemon refusal code from the open.
+    async fn open(self: Arc<Self>) -> Result<LateRoute, LateReadError>;
 
-    /// [`Self::request`], keeping what a failure's plain outcome drops: whether the
-    /// route's open or the request itself failed, and the daemon's own refusal code.
-    /// The feed needs the code to tell a scope that has ended for good from a route
-    /// worth trying again.
-    async fn request_detailed(&self, body: Value) -> Result<Value, LateReadError> {
-        self.request(body).await.map_err(Into::into)
+    fn bind_scope(
+        &self,
+    ) -> Option<(
+        &subc_protocol::BindIdentity,
+        &crate::management::SessionScope,
+    )> {
+        None
     }
 
     /// The scope owner, reference and epoch, so a terminal refusal retires every
     /// offer for that scope epoch rather than just one session's connection.
     fn scope_key(&self) -> Option<String> {
-        None
+        self.bind_scope().map(|(_, scope)| scope.ledger_id().0)
     }
+}
+
+pub(crate) enum LateRoute {
+    Borrowed(Arc<dyn Route>),
+    Owned(OpenedRoute),
+}
+
+fn same_late_source(a: &Arc<dyn LateSource>, b: &Arc<dyn LateSource>) -> bool {
+    Arc::ptr_eq(a, b)
+        || matches!((a.bind_scope(), b.bind_scope()), (Some((a_bind, a)), Some((b_bind, b)))
+            if a_bind == b_bind && a.owner == b.owner && a.scope_ref == b.scope_ref && a.epoch == b.epoch)
 }
 
 /// Why one read of a late-results feed through one source failed.
@@ -1055,6 +1095,13 @@ impl From<Outcome> for LateReadError {
     }
 }
 impl LateReadError {
+    fn cancelled(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            ..Outcome::Cancelled.into()
+        }
+    }
+
     fn opening(error: RouteOpenError) -> Self {
         let code = error.refusal.and_then(|refusal| refusal.code);
         let mut error = Self::from(error.outcome);
@@ -1066,8 +1113,7 @@ impl LateReadError {
     }
 }
 
-/// A session's route to one provider: the route a held call already holds, or, when
-/// there is none or the provider closed it, one opened for the request.
+/// A session's offer to lend a held call's route or open one for the feed.
 pub(crate) struct RouteSource {
     route: Option<Arc<dyn Route>>,
     provider: Arc<dyn Provider>,
@@ -1076,8 +1122,7 @@ pub(crate) struct RouteSource {
     scope: crate::management::SessionScope,
 }
 impl RouteSource {
-    /// Requests to `module_id` through a route opened for each, bound as session
-    /// `host_session` ([`tool_bind`]) under `scope`.
+    /// Offer a route to `module_id` bound as `host_session` ([`tool_bind`]) under `scope`.
     pub(crate) fn opening(
         provider: Arc<dyn Provider>,
         module_id: &str,
@@ -1096,34 +1141,31 @@ impl RouteSource {
 }
 #[async_trait]
 impl LateSource for RouteSource {
-    async fn request(&self, body: Value) -> Result<Value, Outcome> {
-        self.request_detailed(body)
-            .await
-            .map_err(|error| error.outcome)
+    fn bind_scope(
+        &self,
+    ) -> Option<(
+        &subc_protocol::BindIdentity,
+        &crate::management::SessionScope,
+    )> {
+        Some((&self.bind, &self.scope))
     }
 
-    fn scope_key(&self) -> Option<String> {
-        Some(self.scope.ledger_id().0)
-    }
-
-    async fn request_detailed(&self, body: Value) -> Result<Value, LateReadError> {
+    async fn open(self: Arc<Self>) -> Result<LateRoute, LateReadError> {
         if let Some(route) = self.route.as_ref().filter(|route| !route.is_closed()) {
-            return route.request(body, LATE_BUDGET).await.map_err(Into::into);
+            return Ok(LateRoute::Borrowed(route.clone()));
         }
         // Provider restarts close their old routes. The late-result log belongs
         // to this module's authenticated identity and the same session scope,
         // not to a connection, so reopening never dispatches the tool again.
-        let opened = tokio::time::timeout(
+        tokio::time::timeout(
             LATE_BUDGET,
             self.provider
                 .open_detailed(&self.module_id, Some(&self.bind), Some(&self.scope)),
         )
         .await
         .unwrap_or_else(|_| Err(Outcome::DeadlineExceeded.into()))
-        .map_err(LateReadError::opening)?;
-        let result = opened.route.request(body, LATE_BUDGET).await;
-        let _ = tokio::time::timeout(Duration::from_millis(250), opened.route.close()).await;
-        result.map_err(Into::into)
+        .map(LateRoute::Owned)
+        .map_err(LateReadError::opening)
     }
 }
 
@@ -1136,6 +1178,9 @@ struct LateFeed {
     provider: String,
     state: std::sync::Mutex<FeedState>,
     ended_scopes: Arc<std::sync::Mutex<HashSet<String>>>,
+    scope_retired: Arc<tokio::sync::Notify>,
+    /// The old lease releases this only after its route has been closed.
+    owned_route: Arc<Mutex<()>>,
     /// Wakes the poller from its pause when a read is asked for.
     kick: tokio::sync::Notify,
     /// How many reads have finished.
@@ -1149,6 +1194,53 @@ struct LateFeed {
 struct StreamHealth {
     events: std::sync::atomic::AtomicU64,
     reads: std::sync::atomic::AtomicU64,
+    invalid_page: std::sync::Once,
+    last_ack_warning: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl StreamHealth {
+    fn invalid_page(
+        &self,
+        provider: &str,
+        field: &str,
+        expected: &str,
+        received: &Value,
+    ) -> LateReadError {
+        self.invalid_page.call_once(|| {
+            tracing::warn!(target: "native_tools", provider, field, expected, received = %received,
+                "a provider's late-results page was rejected");
+        });
+        LateReadError::cancelled(format!("mismatched_{field}"))
+    }
+
+    fn ack_failed(&self, provider: &str, error: &LateReadError) {
+        let now = tokio::time::Instant::now();
+        let mut last = self
+            .last_ack_warning
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if last.is_none_or(|last| now - last >= LATE_ACK_WARN_INTERVAL) {
+            *last = Some(now);
+            tracing::warn!(target: "native_tools", provider, code = %error.code, error = ?error.outcome,
+                "a provider's late-results acknowledgement failed");
+        }
+    }
+}
+
+/// Both requests of a page use this route. An owned route also has to match the
+/// feed's current lease; a borrowed route remains owned by its session's tool lane.
+struct PageRoute {
+    route: Arc<dyn Route>,
+    owned: bool,
+}
+
+struct LateLease {
+    key: String,
+    source: Arc<dyn LateSource>,
+    page: Arc<PageRoute>,
+    idle_at: tokio::time::Instant,
+    // Dropping the slot tells the route watcher to close its route now.
+    _stop: oneshot::Sender<()>,
 }
 
 struct FeedState {
@@ -1160,6 +1252,7 @@ struct FeedState {
     /// is no longer seen live.
     sources:
         std::collections::BTreeMap<String, (Arc<dyn LateSource>, Option<tokio::time::Instant>)>,
+    lease: Option<LateLease>,
     next_waiter: u64,
     /// How many reads have started.
     started: u64,
@@ -1216,6 +1309,7 @@ struct LedgerFeeds {
     /// left, and a session still recorded would otherwise offer its ended scope to the
     /// next feed again.
     ended_scopes: Arc<std::sync::Mutex<HashSet<String>>>,
+    scope_retired: Arc<tokio::sync::Notify>,
     streams: HashMap<String, Arc<StreamHealth>>,
     bus_failures: u64,
     bus_reason: Option<&'static str>,
@@ -1226,6 +1320,7 @@ impl LedgerFeeds {
             ledger: Arc::downgrade(ledger),
             providers: Default::default(),
             ended_scopes: Default::default(),
+            scope_retired: Default::default(),
             streams: Default::default(),
             bus_failures: 0,
             bus_reason: None,
@@ -1253,6 +1348,7 @@ pub(crate) fn end_late_feeds(ledger: &SharedLedger) {
     for feed in feeds {
         let mut state = feed.state();
         state.sources.clear();
+        state.lease = None;
         state.asked = true;
         drop(state);
         feed.kick.notify_waiters();
@@ -1276,6 +1372,8 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
         ledger: ledger.clone(),
         provider: provider.to_owned(),
         ended_scopes: feeds.ended_scopes.clone(),
+        scope_retired: feeds.scope_retired.clone(),
+        owned_route: Default::default(),
         stream: feeds
             .streams
             .entry(provider.to_owned())
@@ -1284,6 +1382,7 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
         state: std::sync::Mutex::new(FeedState {
             waiters: HashMap::new(),
             sources: Default::default(),
+            lease: None,
             next_waiter: 0,
             started: 0,
             asked: false,
@@ -1301,8 +1400,8 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
     feed
 }
 
-/// Read `provider`'s late-results feed through session `key`'s route, which `source`
-/// builds the first time, until `key` hasn't offered it again for [`LATE_SOURCE_KEPT`].
+/// Offer session `key`'s route to `provider` until `key` hasn't offered it again for
+/// [`LATE_SOURCE_KEPT`]. A different bind or scope replaces the old offer.
 /// A hosted session offers its route this way for every provider its plan names, so
 /// each feed is read while none of the module's calls or commands waits on it too.
 pub(crate) fn keep_late_source(
@@ -1311,28 +1410,25 @@ pub(crate) fn keep_late_source(
     key: &str,
     source: impl FnOnce() -> Arc<dyn LateSource>,
 ) {
+    let source = source();
     let feed = late_feed(ledger, provider);
     let mut state = feed.state();
-    let until = tokio::time::Instant::now() + LATE_SOURCE_KEPT;
+    let now = tokio::time::Instant::now();
+    let until = now + LATE_SOURCE_KEPT;
     let key = format!("session:{key}");
-    if state
-        .sources
-        .get(&key)
-        .is_some_and(|(source, _)| feed.source_ended(source.as_ref()))
-    {
+    if feed.source_ended(source.as_ref()) {
         state.sources.remove(&key);
-        return;
+    } else if let Some((_, lapses)) = state.sources.get_mut(&key).filter(|(old, lapses)| {
+        lapses.is_none_or(|lapses| lapses > now) && same_late_source(old, &source)
+    }) {
+        *lapses = Some(until);
+    } else {
+        state.sources.insert(key, (source, Some(until)));
     }
-    match state.sources.get_mut(&key) {
-        Some((_, lapses)) => *lapses = Some(until),
-        None => {
-            let source = source();
-            if !feed.source_ended(source.as_ref()) {
-                state.sources.insert(key, (source, Some(until)));
-            }
-        }
+    feed.discard_stale_lease(&mut state);
+    if !state.sources.is_empty() {
+        feed.start(&mut state);
     }
-    feed.start(&mut state);
 }
 
 /// Have `provider`'s late-results feed read in a read that starts after this call, through
@@ -1440,6 +1536,7 @@ impl Drop for LateWaiter {
             self.feed.log_pace(&state);
         }
         state.sources.remove(&format!("waiter:{}", self.id));
+        self.feed.discard_stale_lease(&mut state);
     }
 }
 
@@ -1463,40 +1560,226 @@ impl LateFeed {
         })
     }
 
+    fn source_offered(state: &FeedState, key: &str, source: &Arc<dyn LateSource>) -> bool {
+        state.sources.get(key).is_some_and(|(offered, lapses)| {
+            Arc::ptr_eq(offered, source) && lapses.is_none_or(|at| at > tokio::time::Instant::now())
+        })
+    }
+
+    fn source_live(&self, state: &FeedState, key: &str, source: &Arc<dyn LateSource>) -> bool {
+        Self::source_offered(state, key, source) && !self.source_ended(source.as_ref())
+    }
+
+    fn lease_due(&self, state: &FeedState) -> Option<tokio::time::Instant> {
+        let lease = state.lease.as_ref()?;
+        if lease.page.route.is_closed()
+            || lease.idle_at <= tokio::time::Instant::now()
+            || !self.source_live(state, &lease.key, &lease.source)
+        {
+            return None;
+        }
+        let (_, lapses) = &state.sources[&lease.key];
+        Some(lapses.map_or(lease.idle_at, |lapses| lapses.min(lease.idle_at)))
+    }
+
+    fn discard_stale_lease(&self, state: &mut FeedState) {
+        if self.lease_due(state).is_none() {
+            state.lease = None;
+        }
+    }
+
+    async fn route_for(
+        self: &Arc<Self>,
+        key: &str,
+        source: &Arc<dyn LateSource>,
+    ) -> Result<Arc<PageRoute>, LateReadError> {
+        {
+            let mut state = self.state();
+            self.discard_stale_lease(&mut state);
+            if !self.source_live(&state, key, source) {
+                return Err(LateReadError::cancelled("lease_invalidated"));
+            }
+            if let Some(lease) = state
+                .lease
+                .as_mut()
+                .filter(|lease| lease.key == key && Arc::ptr_eq(&lease.source, source))
+            {
+                lease.idle_at = tokio::time::Instant::now() + LATE_ROUTE_IDLE;
+                return Ok(lease.page.clone());
+            }
+            state.lease = None;
+        }
+
+        let guard = self.owned_route.clone().lock_owned().await;
+        if !self.source_live(&self.state(), key, source) {
+            return Err(LateReadError::cancelled("lease_invalidated"));
+        }
+        let OpenedRoute { route, pushes } = match source.clone().open().await? {
+            LateRoute::Owned(opened) => opened,
+            LateRoute::Borrowed(route) => {
+                return Ok(Arc::new(PageRoute {
+                    route,
+                    owned: false,
+                }))
+            }
+        };
+        let page = Arc::new(PageRoute { route, owned: true });
+        let (stop, stopped) = oneshot::channel();
+        {
+            let mut state = self.state();
+            if !page.route.is_closed() && self.source_live(&state, key, source) {
+                state.lease = Some(LateLease {
+                    key: key.to_owned(),
+                    source: source.clone(),
+                    page: page.clone(),
+                    idle_at: tokio::time::Instant::now() + LATE_ROUTE_IDLE,
+                    _stop: stop,
+                });
+            }
+        }
+        tokio::spawn(Self::watch_lease(
+            Arc::downgrade(self),
+            self.scope_retired.clone(),
+            page.clone(),
+            pushes,
+            stopped,
+            guard,
+        ));
+        Ok(page)
+    }
+
+    /// Watch the owned route even when the feed has no reads scheduled. Every exit
+    /// closes only this watcher's route; the next open waits for that close.
+    async fn watch_lease(
+        feed: Weak<Self>,
+        scope_retired: Arc<tokio::sync::Notify>,
+        page: Arc<PageRoute>,
+        mut pushes: mpsc::Receiver<Value>,
+        mut stopped: oneshot::Receiver<()>,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
+    ) {
+        let mut drain = true;
+        loop {
+            let retired = scope_retired.notified();
+            tokio::pin!(retired);
+            retired.as_mut().enable();
+            let due = feed.upgrade().and_then(|feed| {
+                let mut state = feed.state();
+                if !state
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| Arc::ptr_eq(&lease.page, &page))
+                {
+                    return None;
+                }
+                let due = feed.lease_due(&state);
+                if due.is_none() {
+                    state.lease = None;
+                }
+                due
+            });
+            let Some(due) = due else { break };
+            tokio::select! {
+                _ = &mut stopped => break,
+                _ = retired => {},
+                _ = tokio::time::sleep_until(due) => {},
+                push = pushes.recv(), if drain => drain = push.is_some(),
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(250), page.route.close()).await;
+    }
+
+    async fn page_request(
+        &self,
+        key: &str,
+        source: &Arc<dyn LateSource>,
+        page: &Arc<PageRoute>,
+        body: Value,
+    ) -> Result<Value, LateReadError> {
+        let ack = body["name"] == "late_results.ack";
+        let mut request = page.route.request(body, LATE_BUDGET);
+        let mut started = false;
+        let result = std::future::poll_fn(|cx| {
+            if !started {
+                // Admit the request under the same lock as replacement/removal. In
+                // particular, a stored page must not start an ACK on a stale lease.
+                let mut state = self.state();
+                self.discard_stale_lease(&mut state);
+                let scope = source.scope_key();
+                let ended = self.ended_scopes.lock().unwrap_or_else(|p| p.into_inner());
+                if page.route.is_closed()
+                    || !Self::source_offered(&state, key, source)
+                    || scope.is_some_and(|scope| ended.contains(&scope))
+                    || page.owned
+                        && !state
+                            .lease
+                            .as_ref()
+                            .is_some_and(|lease| Arc::ptr_eq(&lease.page, page))
+                {
+                    return std::task::Poll::Ready(Err(LateReadError::cancelled(
+                        "lease_invalidated",
+                    )));
+                }
+                started = true;
+                return request.as_mut().poll(cx).map_err(Into::into);
+            }
+            request.as_mut().poll(cx).map_err(Into::into)
+        })
+        .await;
+        if ack && matches!(&result, Err(error) if error.code == "scope_ended") {
+            self.retire_source(key, source);
+        }
+        result
+    }
+
     /// A daemon refusal ends delivery authority for the whole scope epoch, not just
     /// one connection. Keep that fact while the ledger lives, even if its feed stops
     /// and a still-recorded head offers the same scope again later.
-    fn retire_source(&self, key: &str, source: &dyn LateSource) -> usize {
+    fn retire_source(&self, key: &str, source: &Arc<dyn LateSource>) -> usize {
         let scope = source.scope_key();
         if let Some(scope) = &scope {
             self.ended_scopes
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(scope.clone());
+            self.scope_retired.notify_waiters();
         }
         let mut state = self.state();
         let before = state.sources.len();
         state.sources.retain(|offered, (other, _)| {
-            offered != key && (scope.is_none() || other.scope_key() != scope)
+            !(offered == key && Arc::ptr_eq(other, source)
+                || scope.is_some() && other.scope_key() == scope)
         });
+        self.discard_stale_lease(&mut state);
         before - state.sources.len()
     }
 
     async fn read_sources(
-        &self,
+        self: &Arc<Self>,
         sources: Vec<(String, Arc<dyn LateSource>)>,
         health: &mut ReadHealth,
     ) -> Result<LatePage, LateReadError> {
         let mut last = Outcome::Cancelled.into();
         for (key, source) in sources {
-            if self.source_ended(source.as_ref()) {
-                self.state().sources.remove(&key);
+            if !self.source_live(&self.state(), &key, &source) {
                 continue;
             }
-            let read = pull_late(&self.ledger, &self.provider, |body| {
-                source.request_detailed(body)
-            })
-            .await;
+            let read = match self.route_for(&key, &source).await {
+                Ok(route) => {
+                    pull_late(&self.ledger, &self.provider, &self.stream, |body| {
+                        self.page_request(&key, &source, &route, body)
+                    })
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            {
+                let mut state = self.state();
+                self.discard_stale_lease(&mut state);
+                if let Some(lease) = &mut state.lease {
+                    lease.idle_at = tokio::time::Instant::now() + LATE_ROUTE_IDLE;
+                }
+            }
             match read {
                 Ok(page) => {
                     health.succeeded(&self.provider, self.state().waiters.len());
@@ -1504,7 +1787,7 @@ impl LateFeed {
                 }
                 Err(error) => {
                     let dropped = if error.code == "scope_ended" {
-                        self.retire_source(&key, source.as_ref())
+                        self.retire_source(&key, &source)
                     } else {
                         0
                     };
@@ -1591,6 +1874,7 @@ impl LateFeed {
                 state.sources.retain(|_, (source, lapses)| {
                     lapses.is_none_or(|lapses| lapses > now) && !self.source_ended(source.as_ref())
                 });
+                self.discard_stale_lease(&mut state);
                 if state.sources.is_empty() {
                     state.polling = false;
                     return;
