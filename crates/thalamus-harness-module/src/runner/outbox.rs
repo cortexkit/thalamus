@@ -415,18 +415,7 @@ impl Runner {
     /// Placement's idle status includes prompts already accepted but not yet running.
     /// An unreadable session yields no count, never a false report of idle.
     pub(crate) fn placement_live_runs(&self) -> Option<usize> {
-        self.store
-            .session_refs()
-            .ok()?
-            .into_iter()
-            .try_fold(0, |count, session| {
-                self.store
-                    .read(
-                        &session,
-                        |tx| Ok(count + tx.live_runs::<RunRecord>()?.len()),
-                    )
-                    .ok()
-            })
+        self.store.placement_live_runs().ok()
     }
 
     /// A step refusal the plugin queued (`entry`), recorded against the run it names and

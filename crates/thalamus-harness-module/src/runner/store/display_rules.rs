@@ -189,9 +189,10 @@ impl Tx<'_> {
                 .admit(self.tx, thalamus_high_water::LINEAGES.name, 1)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         }
-        self.tx.execute(
+        self.change_session_record(
+            self.session_ref,
             "UPDATE harness_runner_session SET record=?2, updated_at=?3 WHERE session_ref=?1",
-            params![self.session_ref, encode(&record)?, now as i64],
+            &[&encode(&record)?, &(now as i64)],
         )?;
         Ok(true)
     }

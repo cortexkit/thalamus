@@ -198,6 +198,34 @@ fn runs_changed(session_ref: &str) -> Error {
 /// `run_started` are logged before the previous run's `run_ended`. A subscriber that
 /// tracks one busy flag would then end up idle while the new run works. The moved events
 /// keep their order, and so does everything else.
+pub(super) fn observation_record_changed(
+    before: &SessionRecord,
+    after: &SessionRecord,
+    relaunched: bool,
+) -> bool {
+    let whole_record_changed = || {
+        #[cfg(test)]
+        super::tests_sweep_cost::count("observe whole-record comparison", 1);
+        store::session_parts::row_bytes(after) != store::session_parts::row_bytes(before)
+    };
+    if relaunched {
+        return whole_record_changed();
+    }
+    let changed = after.last_activity != before.last_activity
+        || after.parked != before.parked
+        || after.change.relaunch_abort != before.change.relaunch_abort
+        || after.change.relaunch_abort_run != before.change.relaunch_abort_run;
+    #[cfg(any(test, feature = "test-support"))]
+    if store::session_facts::shadow_enabled() {
+        assert_eq!(
+            changed,
+            whole_record_changed(),
+            "observation changed a session field outside its narrow comparison"
+        );
+    }
+    changed
+}
+
 fn ends_before_starts(events: &mut Vec<Value>) {
     let started: BTreeSet<String> = events
         .iter()
@@ -1195,11 +1223,23 @@ impl Runner {
         recovering: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<host::HostState, Error> {
-        self.host_waiting(session_ref, None)?;
-        let Some(mut session) = self
+        #[cfg(test)]
+        let load = super::tests_sweep_cost::work("observe initial full record load");
+        let session = self
             .store
-            .read(session_ref, |tx| tx.session::<SessionRecord>())?
-        else {
+            .read(session_ref, |tx| tx.session::<SessionRecord>());
+        #[cfg(test)]
+        drop(load);
+        self.host_waiting_on(
+            session_ref,
+            None,
+            session
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|s| s.lineage.as_str()),
+        )?;
+        let Some(mut session) = session? else {
             return Ok(host::HostState::Unknown);
         };
         if session.expired_at.is_some() {
@@ -1225,7 +1265,11 @@ impl Runner {
         // The record as this pass read it, before it releases the session lock for host
         // I/O; see `carry_concurrent_writes`. Boxed: the pass's future is held across
         // every host call, and a second inline record overflows a test thread's stack.
+        #[cfg(test)]
+        let clone = super::tests_sweep_cost::work("observe full record clone");
         let original = Box::new(session.clone());
+        #[cfg(test)]
+        drop(clone);
         if !recovering {
             self.drain_deferred_interrupts(session_ref, guard).await?;
         }
@@ -1251,6 +1295,7 @@ impl Runner {
                 self.host_for(&session)?.state(&session.key, &host.id),
             )
             .await?;
+        let mut relaunched = false;
         if matches!(
             state,
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted)
@@ -1268,6 +1313,7 @@ impl Runner {
                 .await?
             {
                 Ok(()) => {
+                    relaunched = true;
                     let host = session.host.clone().expect("relaunch sets the host");
                     read_at = self.dispatch_mark();
                     state = self
@@ -1335,7 +1381,9 @@ impl Runner {
         self.settle_deferred_turns(session_ref, &session).await?;
         // A steer the host took in with a later run than its own belongs to that run.
         self.join_late_steers(session_ref, &session)?;
-        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        let mut sends: Vec<SendRecord> = self
+            .store
+            .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.
         sends.sort_by_key(|send| send.delivery.is_empty());
@@ -1345,9 +1393,13 @@ impl Runner {
         // pass ends it by a refused step, its owner cancels it, a tool call is handed
         // back. So the runs are also kept as stored (`stored_runs`), and each write of
         // this pass's runs below first requires the store to hold them unchanged.
-        let (mut runs, mut stored_runs): (Vec<RunRecord>, _) = self
-            .store
-            .read(session_ref, |tx| Ok((tx.live_runs()?, tx.live_run_rows()?)))?;
+        let (mut runs, mut stored_runs): (Vec<RunRecord>, _) =
+            self.store.read(session_ref, |tx| {
+                Ok((
+                    tx.live_runs_on(&session.lineage)?,
+                    tx.live_run_rows_on(&session.lineage)?,
+                ))
+            })?;
         // Before any landing below is read: a steer that becomes a run of its own must
         // land on that run, not on the stopped one it was handed into.
         self.start_runs_for_untaken_steers(
@@ -1853,8 +1905,9 @@ impl Runner {
             if starting.as_ref().is_some_and(|(id, _)| id == &send.send_id)
                 && self.host_for(&session)?.steer_handoff() == host::SteerHandoff::Staged
             {
-                let pending: Vec<SendRecord> =
-                    self.store.read(session_ref, |tx| tx.live_sends())?;
+                let pending: Vec<SendRecord> = self
+                    .store
+                    .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
                 let ledger = &self.receipts;
                 let waiting = pending
                     .iter()
@@ -3227,15 +3280,18 @@ impl Runner {
         ends_before_starts(&mut events);
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
-        // Most observations change nothing (every read of a session observes it first), and
-        // a head's record holds its whole plan, hundreds of kilobytes: write only what
-        // changed, and nothing when nothing did.
+        // Outside relaunch, observation changes only activity, parking, and the two
+        // relaunch-abort fields before the write. Don't serialize the rest of the
+        // record twice just to decide whether an otherwise quiet pass needs to write.
+        #[cfg(test)]
+        let compare = super::tests_sweep_cost::work("observe session change comparison");
         let changed = !changed_sends.is_empty()
             || !changed_runs.is_empty()
             || !events.is_empty()
             || refusal_stale
-            || store::session_parts::row_bytes(&session)
-                != store::session_parts::row_bytes(&*original);
+            || observation_record_changed(&original, &session, relaunched);
+        #[cfg(test)]
+        drop(compare);
         // The runs ending at their step limit with a Claude Code call still waiting for its
         // result, and what the host's gate recorded when it refused those calls.
         let cut_at_limit: Vec<String> = runs
@@ -3288,6 +3344,8 @@ impl Runner {
                 Some(self.ledger.lock().map_err(|_| "ledger mutex poisoned")?)
             };
             let mut retired = Vec::new();
+            #[cfg(test)]
+            let write = super::tests_sweep_cost::work("observe write transaction");
             let written = self.store.write(session_ref, |tx| {
                 // A run changed under this pass: everything it concluded, the endings and
                 // events below included, comes from runs that are no longer the stored
@@ -3366,6 +3424,8 @@ impl Runner {
                 }
                 Ok(true)
             })?;
+            #[cfg(test)]
+            drop(write);
             drop(ledger);
             if !written {
                 return Err(runs_changed(session_ref));
@@ -3729,12 +3789,24 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .remove(session_ref);
         let mut _guard = Some(guard);
-        if self.host_waiting(session_ref, None).is_err() {
+        let session = self.sweep_session(session_ref);
+        if self
+            .host_waiting_on(
+                session_ref,
+                None,
+                session
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|s| s.lineage.as_str()),
+            )
+            .is_err()
+        {
             #[cfg(test)]
             super::tests_sweep_cost::count("now/held", 1);
             return (Next::Now, false);
         }
-        let mut session = match self.sweep_session(session_ref) {
+        let mut session = match session {
             Ok(Some(session)) => session,
             Ok(None) => return (Next::Gone, false),
             Err(_) => return (Next::At(Some(self.now().saturating_add(UNTIMED_MS))), false),
@@ -4297,9 +4369,13 @@ impl Runner {
         if !self.host_for(session)?.runs_late_steers_with_its_next_run() {
             return Ok(());
         }
-        let (sends, runs): (Vec<SendRecord>, Vec<RunRecord>) = self
-            .store
-            .read(session_ref, |tx| Ok((tx.live_sends()?, tx.live_runs()?)))?;
+        let (sends, runs): (Vec<SendRecord>, Vec<RunRecord>) =
+            self.store.read(session_ref, |tx| {
+                Ok((
+                    tx.live_sends_on(&session.lineage)?,
+                    tx.live_runs_on(&session.lineage)?,
+                ))
+            })?;
         let live = |run_id: &str| {
             runs.iter().any(|run| {
                 run.run_id == run_id && run.lineage == session.lineage && !run.terminal()

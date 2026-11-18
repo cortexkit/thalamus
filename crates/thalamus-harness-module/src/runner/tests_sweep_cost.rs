@@ -10,6 +10,7 @@ struct Profile {
     counts: BTreeMap<&'static str, usize>,
     reads: BTreeMap<String, (usize, u64)>,
     decodes: BTreeMap<&'static str, (usize, usize)>,
+    work: BTreeMap<&'static str, (usize, u64)>,
 }
 
 thread_local! {
@@ -37,6 +38,23 @@ pub(super) fn decoded(name: &'static str, bytes: usize) {
 fn cpu_us() -> u64 {
     let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
     at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
+}
+
+pub(super) struct WorkCost(&'static str, u64);
+
+pub(super) fn work(name: &'static str) -> Option<WorkCost> {
+    PROFILE.with_borrow(|slot| slot.as_ref().map(|_| WorkCost(name, cpu_us())))
+}
+
+impl Drop for WorkCost {
+    fn drop(&mut self) {
+        let elapsed = cpu_us() - self.1;
+        PROFILE.with_borrow_mut(|slot| {
+            let entry = slot.as_mut().unwrap().work.entry(self.0).or_default();
+            entry.0 += 1;
+            entry.1 += elapsed;
+        });
+    }
 }
 
 pub(super) struct ReadCost {
@@ -153,6 +171,20 @@ pub(super) fn decoded_bytes<T>(read: impl FnOnce() -> T) -> (T, usize) {
     )
 }
 
+pub(super) fn count_work<T>(name: &str, read: impl FnOnce() -> T) -> (T, usize) {
+    PROFILE.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Profile::default());
+    });
+    let value = read();
+    let profile = PROFILE.with_borrow_mut(|slot| slot.take().unwrap());
+    (value, profile.counts.get(name).copied().unwrap_or(0))
+}
+
+pub(super) fn cache_hits<T>(read: impl FnOnce() -> T) -> (T, usize) {
+    count_work("session projection cache hit", read)
+}
+
 pub(super) async fn decoded_bytes_async<F: std::future::Future>(read: F) -> (F::Output, usize) {
     PROFILE.with_borrow_mut(|slot| {
         assert!(slot.is_none());
@@ -180,6 +212,11 @@ fn print_profile(profile: Profile, ticks: usize) {
     reads.sort_by_key(|(_, (_, cpu))| std::cmp::Reverse(*cpu));
     for (caller, (n, cpu)) in reads {
         println!("read {caller}: {n} calls, {cpu} us CPU");
+    }
+    let mut work: Vec<_> = profile.work.into_iter().collect();
+    work.sort_by_key(|(_, (_, cpu))| std::cmp::Reverse(*cpu));
+    for (name, (n, cpu)) in work {
+        println!("work {name}: {n} calls over {ticks} samples, {cpu} us CPU");
     }
 }
 
@@ -229,7 +266,7 @@ async fn sweep_cost_with_frozen_plans_and_intake() {
                 .unwrap();
             session.head = true;
             if n < 25 {
-                large_change(&mut session, n);
+                large_change(&mut session, 24);
             }
             rig.runner
                 .store
@@ -256,7 +293,7 @@ async fn sweep_cost_with_frozen_plans_and_intake() {
         serde_json::to_vec(&sample).unwrap().len());
     let mut history_sends = 0;
     for (n, (reference, _)) in busy.iter().enumerate() {
-        let count = 1_500 + n * 275;
+        let count = 1_500 + n * (3_821 - 1_500) / 9;
         let mut seed: SendRecord = rig
             .runner
             .store
@@ -285,7 +322,7 @@ async fn sweep_cost_with_frozen_plans_and_intake() {
             .unwrap();
         history_sends += count;
     }
-    println!("historical accepted/delivered sends={history_sends}, per busy session=1500..3975");
+    println!("historical accepted/delivered sends={history_sends}, per busy session=1500..3821");
     let large_rows: (usize, usize, usize) = rig.store.with_conn(|c| c.query_row(
         "SELECT count(*), min(length(record)), max(length(record)) FROM harness_runner_session WHERE length(record)>100000", [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -314,6 +351,8 @@ async fn sweep_cost_with_frozen_plans_and_intake() {
     }
     // Skip the initial full sweep; measure a whole subsequent backstop pass.
     tokio::time::advance(Duration::from_secs(60)).await;
+    // Measure the production path; functional tests still compare hits with SQLite.
+    let _no_shadow = store::session_facts::without_shadow();
     let mut ticks = Vec::new();
     let mut profile = Profile::default();
     for tick in 0..60 {
@@ -347,4 +386,19 @@ async fn sweep_cost_with_frozen_plans_and_intake() {
         ticks[59]
     );
     print_profile(profile, ticks.len());
+
+    let health = crate::health::Health::default();
+    health.runner(&rig.runner);
+    let checks = 2_000;
+    PROFILE.with_borrow_mut(|slot| *slot = Some(Profile::default()));
+    let cpu = cpu_us();
+    for _ in 0..checks {
+        std::hint::black_box(health.report());
+    }
+    let total = cpu_us() - cpu;
+    println!(
+        "health CPU: {checks} checks, mean {:.2} us",
+        total as f64 / checks as f64
+    );
+    print_profile(PROFILE.with_borrow_mut(|slot| slot.take().unwrap()), checks);
 }

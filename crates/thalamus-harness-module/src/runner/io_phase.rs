@@ -3,9 +3,9 @@ use serde_json::{json, Value};
 
 /// The members of a session record the check below compares. Selecting only these
 /// avoids copying and scanning the large plan-change payload around every host call.
-#[derive(serde::Deserialize, Default, Debug, PartialEq)]
+#[derive(Clone, serde::Deserialize, Default, Debug, PartialEq)]
 #[serde(default)]
-struct IoMembers {
+pub(super) struct IoMembers {
     lineage: Value,
     lineage_no: Value,
     host: Value,
@@ -13,6 +13,18 @@ struct IoMembers {
     expired_at: Value,
     ended_reason: Value,
     render_tags: Value,
+}
+
+impl IoMembers {
+    pub(super) const PATHS: &'static [&'static str] = &[
+        "$.lineage",
+        "$.lineage_no",
+        "$.host",
+        "$.parked",
+        "$.expired_at",
+        "$.ended_reason",
+        "$.render_tags",
+    ];
 }
 
 #[cfg(test)]
@@ -77,15 +89,7 @@ mod tests {
             rig.runner
                 .store
                 .snapshot(&reference, |tx| {
-                    tx.session_projection::<IoMembers>(&[
-                        "$.lineage",
-                        "$.lineage_no",
-                        "$.host",
-                        "$.parked",
-                        "$.expired_at",
-                        "$.ended_reason",
-                        "$.render_tags",
-                    ])
+                    tx.session_projection::<IoMembers>(IoMembers::PATHS)
                 })
                 .unwrap()
                 .unwrap()
@@ -114,6 +118,77 @@ mod tests {
             json!(session),
             "a projection must not replace the stored change state"
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_sweep_and_io_reads_reuse_projections_until_the_record_commits() {
+        let rig = stand_in::fixture();
+        let owner = stand_in::owner();
+        rig.call(
+            &owner,
+            "session.send",
+            crate::runner::tests::send("hello", "first"),
+        )
+        .await
+        .unwrap();
+        let reference = owner.session_ref().unwrap();
+        rig.handover_finished(&reference).await;
+        let mut session = rig.runner.session(&reference).unwrap().unwrap();
+        tests_sweep_cost::large_change(&mut session, 24);
+        rig.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&session, rig.runner.now()))
+            .unwrap();
+
+        let (_, hits) = tests_sweep_cost::cache_hits(|| {
+            for _ in 0..3 {
+                assert!(!rig
+                    .runner
+                    .sweep_session(&reference)
+                    .unwrap()
+                    .unwrap()
+                    .parked());
+                assert_eq!(
+                    rig.runner.io_version(&reference).unwrap().session["parked"],
+                    false
+                );
+            }
+        });
+        assert_eq!(
+            hits, 4,
+            "two cold reads should fill the typed projections; later reads should hit"
+        );
+
+        let rejected = rig.runner.store.write(&reference, |tx| {
+            tx.set_parking_flags(true, false)?;
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(rejected.is_err());
+        let (version, hits) =
+            tests_sweep_cost::cache_hits(|| rig.runner.io_version(&reference).unwrap());
+        assert_eq!(version.session["parked"], false);
+        assert_eq!(
+            hits, 1,
+            "a rollback must leave the cached generation current"
+        );
+
+        rig.runner
+            .store
+            .write(&reference, |tx| tx.set_parking_flags(true, false))
+            .unwrap();
+        let (_, hits) = tests_sweep_cost::cache_hits(|| {
+            assert!(rig
+                .runner
+                .sweep_session(&reference)
+                .unwrap()
+                .unwrap()
+                .parked());
+            assert_eq!(
+                rig.runner.io_version(&reference).unwrap().session["parked"],
+                true
+            );
+        });
+        assert_eq!(hits, 0, "both projections must miss after a record change");
     }
 }
 
@@ -169,18 +244,8 @@ pub(super) fn io_waits(reference: &str) -> u64 {
 
 impl Runner {
     fn io_version(&self, reference: &str) -> Result<Version, crate::Error> {
-        let (session, transport, entries, _) = self.store.snapshot(reference, |tx| {
-            let row = tx
-                .session_projection::<IoMembers>(&[
-                    "$.lineage",
-                    "$.lineage_no",
-                    "$.host",
-                    "$.parked",
-                    "$.expired_at",
-                    "$.ended_reason",
-                    "$.render_tags",
-                ])?
-                .unwrap_or_default();
+        let (session, transport, entries, _) = self.store.io_facts(reference, |tx, row| {
+            let row = row.unwrap_or_default();
             let retired = !row.expired_at.is_null();
             // A retained tombstone names the erased lineage until fresh admission.
             // Its content catalog and compaction state no longer belong to a window.

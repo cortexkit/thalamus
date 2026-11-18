@@ -96,11 +96,26 @@ impl Runner {
     /// Callers hold the session lock, including before any relaunch or hand-over. The
     /// ledger lock fences retirement against an adapter claiming the same delivery.
     pub(super) fn host_waiting(&self, reference: &str, cause: Option<&str>) -> Result<(), Error> {
+        self.host_waiting_on(reference, cause, None)
+    }
+
+    /// A caller that has already read the current lineage under the session lock
+    /// can use it directly instead of extracting it again from the session record.
+    pub(super) fn host_waiting_on(
+        &self,
+        reference: &str,
+        cause: Option<&str>,
+        lineage: Option<&str>,
+    ) -> Result<(), Error> {
         if self.intake_running(reference) {
             return Ok(());
         }
         let waiting = self.store.snapshot(reference, |tx| {
-            Ok(tx.live_sends::<SendRecord>()?.iter().any(|send| {
+            let sends: Vec<SendRecord> = match lineage {
+                Some(lineage) => tx.live_sends_on(lineage)?,
+                None => tx.live_sends()?,
+            };
+            Ok(sends.iter().any(|send| {
                 send.state == SendState::Accepted
                     && send.delivered.is_none()
                     && (cause.is_some() || send.host_wait.is_some())
@@ -125,7 +140,7 @@ impl Runner {
             if !transport["refusal"].is_null() {
                 return Ok(Vec::new());
             }
-            let mut sends: Vec<SendRecord> = tx.live_sends()?;
+            let mut sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
             let mut runs: Vec<RunRecord> = tx.runs()?;
             let busy = runs.iter().any(|run| {
                 run.lineage == session.lineage && matches!(run.state.as_str(), "active" | "paused")

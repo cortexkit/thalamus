@@ -176,6 +176,7 @@ pub(crate) mod report_acks;
 pub(crate) mod request_answers;
 pub(crate) mod restore_calls;
 pub(crate) mod run_request_facts;
+pub(super) mod session_facts;
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod signed_floor;
@@ -407,6 +408,7 @@ pub(crate) struct Store {
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
     native_sessions: Arc<Mutex<native_sessions::Index>>,
     refusal_health: Arc<Mutex<refusal_health::Index>>,
+    session_facts: Arc<Mutex<session_facts::Cache>>,
     /// How many times the event log was read, so tests can prove an idle subscription
     /// costs nothing.
     event_reads: Arc<AtomicU64>,
@@ -453,6 +455,7 @@ pub(crate) struct Tx<'a> {
     /// raises the session in [`Store::lines_changed`] after the commit.
     line_changed: std::cell::Cell<bool>,
     native_session: std::cell::RefCell<Option<Option<native_sessions::Association>>>,
+    session_record_changes: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// The payer store, on a write the store opened while it is open: a session record
     /// written declares its session there, and a stored step is matched to its payer row.
     payer: Option<&'a crate::payer::Payer>,
@@ -524,6 +527,7 @@ impl<'a> Tx<'a> {
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
             native_session: Default::default(),
+            session_record_changes: Default::default(),
             content: None,
             fresh: Default::default(),
             payer: None,
@@ -622,6 +626,13 @@ impl Tx<'_> {
         &self,
         paths: &[&str],
     ) -> rusqlite::Result<Option<T>> {
+        self.session_projection_size(paths).map(|(value, _)| value)
+    }
+
+    fn session_projection_size<T: DeserializeOwned>(
+        &self,
+        paths: &[&str],
+    ) -> rusqlite::Result<(Option<T>, bool)> {
         assert!(
             paths.len() > 1,
             "a session projection is an array of members"
@@ -631,6 +642,8 @@ impl Tx<'_> {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!("SELECT json_extract(record,{parameters}) FROM harness_runner_session WHERE session_ref=?1");
+        #[cfg(test)]
+        let sql_cost = super::tests_sweep_cost::work(std::any::type_name::<T>());
         let raw = self
             .tx
             .query_row(
@@ -641,12 +654,38 @@ impl Tx<'_> {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        raw.map(|raw| {
-            #[cfg(test)]
-            super::tests_sweep_cost::decoded(std::any::type_name::<T>(), raw.len());
-            self.decode_row(&raw)
-        })
-        .transpose()
+        #[cfg(test)]
+        drop(sql_cost);
+        let small = raw
+            .as_ref()
+            .is_some_and(|raw| raw.len() <= session_facts::MAX_PROJECTION_BYTES);
+        let value = raw
+            .map(|raw| {
+                #[cfg(test)]
+                super::tests_sweep_cost::decoded(std::any::type_name::<T>(), raw.len());
+                self.decode_row(&raw)
+            })
+            .transpose()?;
+        Ok((value, small))
+    }
+
+    /// Session-row changes must name the actual affected session, which need not be
+    /// the transaction's session. The commit path retires those sessions' facts.
+    fn change_session_record(
+        &self,
+        reference: &str,
+        sql: &str,
+        fields: &[&dyn rusqlite::ToSql],
+    ) -> rusqlite::Result<()> {
+        let mut statement = self.tx.prepare_cached(sql)?;
+        let parameters =
+            std::iter::once(&reference as &dyn rusqlite::ToSql).chain(fields.iter().copied());
+        if statement.execute(rusqlite::params_from_iter(parameters))? != 0 {
+            self.session_record_changes
+                .borrow_mut()
+                .insert(reference.to_owned());
+        }
+        Ok(())
     }
     pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
         self.put_session_kind(record, now, false)
@@ -750,10 +789,11 @@ impl Tx<'_> {
             self.put_content_locator(&locator)?;
         }
         self.store_parts(parts)?;
-        self.tx.execute(
+        self.change_session_record(
+            self.session_ref,
             "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,?3)
              ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record, updated_at=excluded.updated_at",
-            params![self.session_ref, encode(&next)?, now as i64],
+            &[&encode(&next)?, &(now as i64)],
         )?;
         let native = native_sessions::Association::of(&next);
         if native != native_sessions::Association::of(&old) {
@@ -1382,6 +1422,7 @@ impl Store {
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
                     native_session: Default::default(),
+                    session_record_changes: Default::default(),
                     content: Some(&content),
                     fresh: Default::default(),
                     payer: None,
@@ -1445,6 +1486,7 @@ impl Store {
             signals: Arc::default(),
             native_sessions,
             refusal_health,
+            session_facts: Default::default(),
             routing: Arc::default(),
             payer: Arc::default(),
             step_publisher: Arc::default(),
@@ -1608,6 +1650,7 @@ impl Store {
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
                     native_session: Default::default(),
+                    session_record_changes: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
                     payer: payer.as_deref(),
@@ -1639,7 +1682,9 @@ impl Store {
                     } else {
                         None
                     };
+                let touched = handle.session_record_changes.take();
                 let appended = handle.flush()?;
+                let session_records = self.session_record_commit(touched);
                 // Hold publication until the commit returns, in writer order. Readers
                 // see neither an uncommitted host move nor an older move published late.
                 let native = native.map(|next| {
@@ -1659,11 +1704,16 @@ impl Store {
                     turns,
                     native,
                     refusal,
+                    session_records,
                 ))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error));
         drop(timing);
-        let (value, appended, (answered, finished), hints, turns, native, refusal) = result?;
+        let (value, appended, (answered, finished), hints, turns, native, refusal, session_records) =
+            result?;
+        if let Some(committed) = session_records {
+            committed.publish();
+        }
         if let Some((mut index, next)) = native {
             index.update(session_ref, next);
         }
@@ -1748,6 +1798,7 @@ impl Store {
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
                     native_session: Default::default(),
+                    session_record_changes: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
                     payer: payer.as_deref(),
@@ -1768,7 +1819,9 @@ impl Store {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 let refusal = refusal_index.next_or_none(tx, session_ref, &endings);
+                let touched = handle.session_record_changes.take();
                 let appended = handle.flush()? || lifetime;
+                let session_records = self.session_record_commit(touched);
                 let native = native.map(|next| {
                     (
                         self.native_sessions
@@ -1778,7 +1831,14 @@ impl Store {
                     )
                 });
                 let refusal = (refusal_index, refusal);
-                out = Some((value, appended, (answered, finished), native, refusal));
+                out = Some((
+                    value,
+                    appended,
+                    (answered, finished),
+                    native,
+                    refusal,
+                    session_records,
+                ));
                 Ok(())
             })
             .map_err(|error| crate::removals::describe(&error));
@@ -1788,8 +1848,17 @@ impl Store {
             self.lines_changed.raise(session_ref);
         }
         self.written.mark(session_ref);
-        let (value, appended, (answered, finished), native, (mut refusal_index, refusal)) =
-            out.expect("a removal that committed ran its erase");
+        let (
+            value,
+            appended,
+            (answered, finished),
+            native,
+            (mut refusal_index, refusal),
+            session_records,
+        ) = out.expect("a removal that committed ran its erase");
+        if let Some(committed) = session_records {
+            committed.publish();
+        }
         if let Some((mut index, next)) = native {
             index.update(session_ref, next);
         }
@@ -2060,6 +2129,7 @@ impl Store {
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
             native_session: Default::default(),
+            session_record_changes: Default::default(),
             content: Some(&self.content),
             fresh: Default::default(),
             payer: None,
@@ -2193,6 +2263,8 @@ impl Store {
     }
 
     pub fn session_refs(&self) -> Result<Vec<String>, Error> {
+        #[cfg(test)]
+        let _cost = super::tests_sweep_cost::work("session_refs backstop SQL");
         Ok(self.db.with_read(|c| {
             // Leave malformed records to per-session recovery: decoding one bad
             // record here would prevent every other session from recovering.

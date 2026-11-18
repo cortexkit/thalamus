@@ -4,6 +4,33 @@ use super::{decode, encode, params, OptionalExtension, Tx};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
+impl super::Store {
+    pub(in crate::runner) fn placement_live_runs(&self) -> Result<usize, crate::Error> {
+        #[cfg(test)]
+        let _cost = super::super::tests_sweep_cost::work("placement live runs SQL and decode");
+        Ok(self.db.with_read(|conn| {
+            // Start with the partial live-run index: an idle session cannot add to the
+            // count, so there's no reason to parse its record or open its own snapshot.
+            let mut query = conn.prepare_cached(
+                "SELECT r.summary FROM harness_runner_run r INDEXED BY harness_runner_live_run
+                 CROSS JOIN harness_runner_session s ON s.session_ref=r.session_ref
+                 WHERE json_extract(r.summary,'$.state') IN ('active','pending')
+                   AND json_extract(r.summary,'$.lineage')=json_extract(s.record,'$.lineage')
+                   AND (json_extract(s.record,'$.expired_at') IS NOT NULL OR EXISTS(
+                       SELECT 1 FROM harness_runner_window w
+                       WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(r.summary,'$.lineage')
+                   ))",
+            )?;
+            let mut summaries = query.query_map([], |row| row.get::<_, String>(0))?;
+            summaries.try_fold(0, |count, summary| {
+                // An unreadable live run must not produce a false idle report.
+                let _: super::super::RunRecord = parse(&summary?, Kind::Run)?;
+                Ok(count + 1)
+            })
+        })?)
+    }
+}
+
 /// How many of a session's newest events [`Tx::controls_start`] looks through. The
 /// message it looks for is the one a run is writing now, whose controls are a few per
 /// call, so they lie far nearer the head than this. The bound keeps a live attach from
@@ -842,13 +869,12 @@ impl Tx<'_> {
     pub(crate) fn clear_parked_recovery(
         &self,
     ) -> rusqlite::Result<Option<crate::runner::SessionRecord>> {
-        self.tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.parked_recovery',json('false')) WHERE session_ref=?1", [self.session_ref])?;
+        self.change_session_record(self.session_ref, "UPDATE harness_runner_session SET record=json_set(record,'$.parked_recovery',json('false')) WHERE session_ref=?1", &[])?;
         self.session()
     }
     /// Startup recovery published the restored session's new history line.
     pub(crate) fn clear_restore_recovery(&self) -> rusqlite::Result<()> {
-        self.tx.execute("UPDATE harness_runner_session SET record=json_remove(record,'$.restore_recovery') WHERE session_ref=?1", [self.session_ref])?;
-        Ok(())
+        self.change_session_record(self.session_ref, "UPDATE harness_runner_session SET record=json_remove(record,'$.restore_recovery') WHERE session_ref=?1", &[])
     }
     /// The session's compaction provider must be sent Setup again before anything else
     /// ([`crate::neutral::store::forget_setup`]).
@@ -866,7 +892,7 @@ impl Tx<'_> {
         if was_parked.is_some_and(|was| was != parked) {
             self.lifetime_changed.set(true);
         }
-        self.tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.parked',json(?2),'$.parked_recovery',json(CASE WHEN json_extract(record,'$.parked_recovery')=1 OR ?3 THEN 'true' ELSE 'false' END)) WHERE session_ref=?1", params![self.session_ref,if parked {"true"} else {"false"},recovery])?;
+        self.change_session_record(self.session_ref, "UPDATE harness_runner_session SET record=json_set(record,'$.parked',json(?2),'$.parked_recovery',json(CASE WHEN json_extract(record,'$.parked_recovery')=1 OR ?3 THEN 'true' ELSE 'false' END)) WHERE session_ref=?1", &[&if parked {"true"} else {"false"}, &recovery])?;
         self.session()
     }
     pub(crate) fn send_by_proof<T: DeserializeOwned>(
@@ -890,6 +916,16 @@ impl Tx<'_> {
     pub(crate) fn live_run_rows(&self) -> rusqlite::Result<Vec<(String, String)>> {
         let mut query = self.tx.prepare_cached("SELECT run_id,summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq")?;
         let rows = query.query_map([self.session_ref], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+    pub(crate) fn live_run_rows_on(
+        &self,
+        lineage: &str,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut query = self.tx.prepare_cached("SELECT run_id,summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2 AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq")?;
+        let rows = query.query_map(params![self.session_ref, lineage], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
         rows.collect()
     }
     pub(crate) fn run_state<T: DeserializeOwned>(&self, id: &str) -> rusqlite::Result<Option<T>> {

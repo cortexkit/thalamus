@@ -21,6 +21,39 @@ async fn idle_session() -> (Fixture, String) {
     (f, reference)
 }
 
+#[tokio::test]
+async fn ordinary_observation_compares_only_fields_it_can_change() {
+    let (f, reference) = idle_session().await;
+    let mut before = f.runner.session(&reference).unwrap().unwrap();
+    super::tests_sweep_cost::large_change(&mut before, 24);
+    let mut after = before.clone();
+    let _no_shadow = super::store::session_facts::without_shadow();
+    let (same, comparisons) =
+        super::tests_sweep_cost::count_work("observe whole-record comparison", || {
+            super::events::observation_record_changed(&before, &after, false)
+        });
+    assert!(!same);
+    assert_eq!(
+        comparisons, 0,
+        "a no-op must not serialize the stored plan-change state"
+    );
+
+    after.last_activity += 1;
+    assert!(super::events::observation_record_changed(
+        &before, &after, false
+    ));
+    after.last_activity = before.last_activity;
+    after.change.relaunch_abort_run = Some("run-that-aborted".into());
+    assert!(super::events::observation_record_changed(
+        &before, &after, false
+    ));
+    after.change.relaunch_abort_run = before.change.relaunch_abort_run.clone();
+    after.launches += 1;
+    assert!(super::events::observation_record_changed(
+        &before, &after, true
+    ));
+}
+
 /// The session's model selection. A plan change that selected a new model while the
 /// pass waited keeps that model, and the pass keeps its own change.
 #[tokio::test]

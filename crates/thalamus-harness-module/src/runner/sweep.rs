@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub(super) struct SweepSession {
     #[serde(skip)]
     pub eligible: bool,
@@ -34,7 +34,7 @@ pub(super) struct SweepSession {
     pub restore_recovery: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 struct CommandProvider {
     provider: String,
 }
@@ -66,34 +66,38 @@ impl<'a> From<&'a SessionRecord> for Maintenance<'a> {
 }
 
 impl SweepSession {
-    pub(super) fn read(tx: &store::Tx<'_>) -> rusqlite::Result<Option<Self>> {
-        let mut session: Option<Self> = tx.session_projection(&[
-            "$.harness",
-            "$.project_root",
-            "$.session",
-            "$.lineage",
-            "$.host",
-            "$.retention",
-            "$.last_activity",
-            "$.expired_at",
-            "$.parked",
-            "$.head",
-            "$.ended_reason",
-            "$.content",
-            "$.render_tags",
-            "$.compaction.provider",
-            "$.frozen",
-            "$.launch.scope",
-            "$.launch.selections",
-            "$.baseline.user_commands",
-            "$.change.pending.policy",
-            "$.change.pending.tools_changed",
-            "$.change.pending.system_changed",
-            "$.change.flush_requested",
-            "$.change.reconcile",
-            "$.change.pending_since_ms",
-            "$.restore_recovery",
-        ])?;
+    pub(super) const PATHS: &'static [&'static str] = &[
+        "$.harness",
+        "$.project_root",
+        "$.session",
+        "$.lineage",
+        "$.host",
+        "$.retention",
+        "$.last_activity",
+        "$.expired_at",
+        "$.parked",
+        "$.head",
+        "$.ended_reason",
+        "$.content",
+        "$.render_tags",
+        "$.compaction.provider",
+        "$.frozen",
+        "$.launch.scope",
+        "$.launch.selections",
+        "$.baseline.user_commands",
+        "$.change.pending.policy",
+        "$.change.pending.tools_changed",
+        "$.change.pending.system_changed",
+        "$.change.flush_requested",
+        "$.change.reconcile",
+        "$.change.pending_since_ms",
+        "$.restore_recovery",
+    ];
+
+    fn check_window(
+        tx: &store::Tx<'_>,
+        mut session: Option<Self>,
+    ) -> rusqlite::Result<Option<Self>> {
         if let Some(session) = &mut session {
             session.eligible =
                 session.expired_at.is_some() || tx.has_window_on(&session.lineage)?;
@@ -217,7 +221,9 @@ impl From<&SessionRecord> for SweepSession {
 
 impl Runner {
     pub(super) fn sweep_session(&self, reference: &str) -> Result<Option<SweepSession>, Refusal> {
-        let mut session = self.store.snapshot(reference, SweepSession::read)?;
+        let mut session = self
+            .store
+            .sweep_facts(reference, SweepSession::check_window)?;
         if let Some(session) = &mut session {
             if let Some(host) = &session.host {
                 let reference = thalamus_harness::frozen_ref::frozen_ref(

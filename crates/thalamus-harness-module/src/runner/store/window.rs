@@ -448,7 +448,7 @@ impl Tx<'_> {
                 .admit(self.tx, crate::high_water::RENDERS.name, count)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         }
-        self.tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", rusqlite::params![self.session_ref,next])?;
+        self.change_session_record(self.session_ref, "UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", &[&next])?;
         Ok(next)
     }
 
