@@ -166,25 +166,28 @@ impl Runner {
         let host = self.fork_host(binding.harness()).ok_or_else(unknown_fork)?;
         let forks = host.forks();
         let fork = self.fork_of_caller(binding, &request.fork_id)?;
+        let read_ask = || {
+            self.store.read(&fork.session_ref, |tx| {
+                tx.fork_ask(&fork.fork_id, &request.ask_id)
+            })
+        };
+        // A stored tool-aware answer never needs the host, even if another ask on
+        // the same fork was interrupted by a restart.
+        if let Some(stored) =
+            read_ask()?.filter(|ask: &AskRecord| ask.policy.enabled() || policy.enabled())
+        {
+            if let Some(answer) = AskRecord::replay(&stored, &request, &policy)? {
+                return Ok(answer);
+            }
+        }
         self.fork_recover(host, &fork).await?;
         if let Some(payer) = self.payer() {
             payer.observe_fork(&fork);
         }
-        let stored: Option<AskRecord> = self.store.read(&fork.session_ref, |tx| {
-            tx.fork_ask(&fork.fork_id, &request.ask_id)
-        })?;
-        if let Some(answer) = stored.as_ref().and_then(|ask| ask.answer.as_ref()) {
-            if stored
-                .as_ref()
-                .is_some_and(|ask| ask.question != request.question || ask.effort != request.effort)
-            {
-                return Err(Refusal::new(
-                    errors::ASK_ID_REUSE,
-                    "this ask id was used for another question or effort",
-                    None,
-                ));
+        if let Some(stored) = read_ask()? {
+            if let Some(answer) = AskRecord::replay(&stored, &request, &policy)? {
+                return Ok(answer);
             }
-            return Ok(serde_json::to_value(answer).expect("an answer is JSON"));
         }
         let Some(mut claim) = forks.claim(&fork.fork_id) else {
             return Err(Refusal::new(
@@ -196,6 +199,12 @@ impl Runner {
         // Read again under the claim: an ask that finished meanwhile moved the fork's
         // idle clock and branch, or ended it.
         let fork = self.fork_of_caller(binding, &request.fork_id)?;
+        let stored = read_ask()?;
+        if let Some(stored) = &stored {
+            if let Some(answer) = stored.replay(&request, &policy)? {
+                return Ok(answer);
+            }
+        }
         let now = forks.now_ms();
         if now >= fork.expires_at() {
             return Err(unknown_fork());
@@ -219,10 +228,14 @@ impl Runner {
             admission: None,
             effort_hint,
             effort_change,
+            steps: 0,
+            reports: BTreeMap::new(),
+            calls: BTreeMap::new(),
         };
         let in_flight = AskRecord {
             question: request.question.clone(),
             effort: request.effort,
+            policy: policy.clone(),
             attempts: attempt,
             answer: None,
             run_id: None,
@@ -238,7 +251,7 @@ impl Runner {
             &request.question,
             &flight_record,
         );
-        if policy.allowed_tools.is_some() || policy.framing.is_some() {
+        if policy.enabled() {
             let run = tools::ToolRun::new(
                 &flight,
                 policy,
@@ -261,10 +274,10 @@ impl Runner {
                 }
                 outcome = host.turn(self, &fork, &flight, &request.question) => outcome,
             };
-            if run.close(tools::RunClose::Finished) == tools::RunClose::Stopped {
-                Ok(ForkReply::failed(
-                    outcome.ok().map_or_else(RunUsage::new, |reply| reply.usage),
-                ))
+            if run.close(tools::RunClose::Finished) == tools::RunClose::Stopped
+                || (outcome.is_err() && flight.steps() != 0)
+            {
+                Ok(ForkReply::failed(RunUsage::new()))
             } else {
                 outcome.map(|reply| run.finish_reply(&flight, reply))
             }
@@ -274,7 +287,7 @@ impl Runner {
         if let Some(admitted) = flight.take_admission() {
             self.fork_release(&admitted.module, &admitted.admission_id, &run_id);
         }
-        let decided = match outcome {
+        let mut decided = match outcome {
             // A refusal is never stored; only the attempt it took is counted.
             Err(refusal) => {
                 let refused = AskRecord {
@@ -290,16 +303,7 @@ impl Runner {
             }
             Ok(reply) => decide_reply(&question_mid, reply),
         };
-        let revoked = self.fork_answered(
-            host,
-            &fork,
-            &request.ask_id,
-            &request.question,
-            request.effort,
-            attempt,
-            &run_id,
-            &decided,
-        )?;
+        let revoked = self.fork_answered(host, &fork, &request.ask_id, &run_id, &mut decided)?;
         drop(claim);
         // The fork was revoked (its caller dropped from the head's plan) while its question
         // was in flight: the answer is stored, but this call is told the fork is gone.
@@ -309,36 +313,33 @@ impl Runner {
         Ok(serde_json::to_value(&decided.reply).expect("an answer is JSON"))
     }
 
-    /// Store `decided` as the answer to attempt `attempt` (`run_id`) of ask `ask_id` of
-    /// `fork`: the fork's branch takes the messages it keeps, its idle clock moves on, an
-    /// answer that ends the fork ends it, and the payer row of a request its host bills
-    /// itself is queued in the same write. Answers whether the fork was revoked.
-    #[allow(clippy::too_many_arguments)]
-    fn fork_answered(
+    /// Store the answer and advance the fork's branch and idle clock in one write.
+    /// For a tool-aware run, the stored reports supply usage and have already queued
+    /// any payer rows. A legacy host-billed answer queues its single row here.
+    pub(super) fn fork_answered(
         &self,
         host: &dyn ForkHost,
         fork: &ForkRecord,
         ask_id: &str,
-        question: &str,
-        effort: Option<ForkEffort>,
-        attempt: u64,
         run_id: &str,
-        decided: &Decided,
+        decided: &mut Decided,
     ) -> Result<bool, Refusal> {
         let now = host.forks().now_ms();
-        let answered = AskRecord {
-            question: question.to_owned(),
-            effort,
-            attempts: attempt,
-            answer: Some(decided.reply.clone()),
-            run_id: Some(run_id.to_owned()),
-            flight: None,
-        };
         let revoked = self.store.write(&fork.session_ref, |tx| {
-            tx.put_fork_ask(&fork.fork_id, ask_id, &answered)?;
-            if let Some(row) = &decided.payer {
+            let Some(mut ask) = tx.fork_ask::<AskRecord>(&fork.fork_id, ask_id)? else {
+                return Ok(true);
+            };
+            let Some(record) = ask.flight.take().filter(|record| record.run_id == run_id) else {
+                return Ok(true);
+            };
+            if ask.policy.enabled() {
+                decided.reply.usage = record.usage();
+            } else if let Some(row) = &decided.payer {
                 tx.payer_fork_answer(row)?;
             }
+            ask.answer = Some(decided.reply.clone());
+            ask.run_id = Some(run_id.to_owned());
+            tx.put_fork_ask(&fork.fork_id, ask_id, &ask)?;
             let Some(mut current) = tx.fork::<ForkRecord>(&fork.fork_id)? else {
                 return Ok(true);
             };
@@ -350,7 +351,7 @@ impl Runner {
             tx.put_fork(&current.fork_id, &current.child, &current)?;
             Ok(current.revoked)
         })?;
-        tracing::info!(target: "runner", fork = %fork.fork_id, ask = %ask_id, attempt,
+        tracing::info!(target: "runner", fork = %fork.fork_id, ask = %ask_id,
             run = %run_id, finish = %decided.reply.finish.as_str(),
             input_tokens = ?decided.reply.usage.input_tokens,
             cached_input_tokens = ?decided.reply.usage.cached_input_tokens,
@@ -391,10 +392,8 @@ impl Runner {
         Ok(serde_json::to_value(ForkEndReply::new(request.fork_id)).expect("a reply is JSON"))
     }
 
-    /// Carry on an ask of `fork` that was in flight when the last module instance stopped,
-    /// as its host can ([`ForkHost::resume`]), and store its answer as a live ask's is.
-    /// While the host can't be reached, the ask stays in flight and the call is refused
-    /// as transient.
+    /// Close an interrupted tool-aware ask without resuming its model or tool sends.
+    /// Otherwise let the legacy host recover the attempt on its own.
     async fn fork_recover(&self, host: &dyn ForkHost, fork: &ForkRecord) -> Result<(), Refusal> {
         let forks = host.forks();
         if forks.busy(&fork.fork_id) {
@@ -403,14 +402,30 @@ impl Runner {
         let asks: Vec<(String, AskRecord)> = self
             .store
             .read(&fork.session_ref, |tx| tx.fork_asks(&fork.fork_id))?;
-        for (ask_id, ask) in asks {
-            let Some(record) = ask.flight.clone() else {
-                continue;
-            };
+        for (ask_id, _) in asks.into_iter().filter(|(_, ask)| ask.flight.is_some()) {
             // Another call carries this attempt on already.
             let Some(mut claim) = forks.claim(&fork.fork_id) else {
                 return Ok(());
             };
+            let Some(ask) = self.store.read(&fork.session_ref, |tx| {
+                tx.fork_ask::<AskRecord>(&fork.fork_id, &ask_id)
+            })?
+            else {
+                continue;
+            };
+            let Some(record) = ask.flight.clone() else {
+                continue;
+            };
+            if ask.policy.enabled() {
+                if let Some((admission, module)) = &record.admission {
+                    self.fork_release(module, admission, &record.run_id);
+                }
+                self.fork_withdraw_recovered(record.calls);
+                let mut failed =
+                    decide_reply(&record.question_mid, ForkReply::failed(RunUsage::new()));
+                self.fork_answered(host, fork, &ask_id, &record.run_id, &mut failed)?;
+                continue;
+            }
             let (flight, outcome) = host
                 .resume(self, fork, &ask_id, &ask, &record, &mut claim)
                 .await?;
@@ -432,11 +447,8 @@ impl Runner {
                         host,
                         fork,
                         &ask_id,
-                        &ask.question,
-                        ask.effort,
-                        record.attempt,
                         &record.run_id,
-                        &decide_reply(&record.question_mid, reply),
+                        &mut decide_reply(&record.question_mid, reply),
                     )?;
                 }
                 // As for a live ask: a refusal is never stored, only the attempt counted.
@@ -682,8 +694,14 @@ impl Runner {
                 return json!({"managed": true, "refused": refusal.code});
             }
         }
-        let Some(step) = run.grant_step(&flight) else {
-            return not_asking();
+        let step = match run.grant_step(self, &flight) {
+            Ok(Some(step)) => step,
+            Ok(None) => return not_asking(),
+            Err(refusal) => {
+                let code = refusal.code.clone();
+                flight.refuse(refusal);
+                return json!({"managed": true, "refused": code});
+            }
         };
         let mut answer = self.fork_step_answer(&flight);
         answer["managed"] = json!(true);

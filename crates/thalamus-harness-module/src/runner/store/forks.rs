@@ -6,6 +6,7 @@
 //! records, so a fork never writes the head's transcript. A build that doesn't know the
 //! namespace ignores it and still opens the store, so a rollback stays a plain swap.
 use super::*;
+use crate::runner::fork::{AskRecord, Flight, FlightRecord};
 
 pub(crate) const NAMESPACE: &str = "runner_forks";
 pub(crate) const VERSION: u32 = 1;
@@ -186,6 +187,26 @@ impl Tx<'_> {
             params![fork_id, ask_id, encode(record)?],
         )?;
         Ok(())
+    }
+
+    /// Change only the named attempt while it is still in flight. A delayed callback
+    /// cannot change a stored answer or a later attempt under the same ask id.
+    pub(crate) fn update_fork_flight(
+        &self,
+        flight: &Flight,
+        update: impl FnOnce(&Self, &mut FlightRecord) -> rusqlite::Result<bool>,
+    ) -> rusqlite::Result<bool> {
+        let Some(mut ask) = self.fork_ask::<AskRecord>(&flight.fork_id, &flight.ask_id)? else {
+            return Ok(false);
+        };
+        let Some(record) = ask.flight.as_mut().filter(|r| r.run_id == flight.run_id) else {
+            return Ok(false);
+        };
+        if !update(self, record)? {
+            return Ok(false);
+        }
+        self.put_fork_ask(&flight.fork_id, &flight.ask_id, &ask)?;
+        Ok(true)
     }
 
     /// Every question asked on fork `fork_id`, as `(ask_id, record)`.

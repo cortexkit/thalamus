@@ -190,6 +190,27 @@ pub(crate) struct FlightRecord {
     pub effort_hint: Option<effort::Hint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_change: Option<effort::Change>,
+    /// Grants are saved before the host is allowed to send a request.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    steps: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reports: BTreeMap<u64, tools::StepReport>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    calls: BTreeMap<String, tools::CallRoute>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl FlightRecord {
+    fn usage(&self) -> RunUsage {
+        let mut usage = RunUsage::new();
+        for report in self.reports.values() {
+            usage.record_step(&report.provider, &report.model, None, report.usage.into());
+        }
+        usage
+    }
 }
 
 /// One ask on a fork, as stored: its question, how many attempts it took, its answer once
@@ -200,6 +221,8 @@ pub(crate) struct AskRecord {
     pub question: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<ForkEffort>,
+    #[serde(flatten)]
+    pub policy: tools::AskPolicy,
     pub attempts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<ForkAskReply>,
@@ -208,6 +231,31 @@ pub(crate) struct AskRecord {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flight: Option<FlightRecord>,
+}
+
+impl AskRecord {
+    fn replay(
+        &self,
+        request: &ForkAskRequest,
+        policy: &tools::AskPolicy,
+    ) -> Result<Option<Value>, Refusal> {
+        let reason = if &self.policy != policy {
+            Some("this ask id was used with different allowed_tools or framing")
+        } else if (self.answer.is_some() || policy.enabled())
+            && (self.question != request.question || self.effort != request.effort)
+        {
+            Some("this ask id was used for another question or effort")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(Refusal::new(errors::ASK_ID_REUSE, reason, None));
+        }
+        Ok(self
+            .answer
+            .as_ref()
+            .map(|answer| serde_json::to_value(answer).expect("an answer is JSON")))
+    }
 }
 
 fn unknown_fork() -> Refusal {

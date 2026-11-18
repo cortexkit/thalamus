@@ -148,6 +148,7 @@ async fn fork_effort_rollback_reader_opens_store_and_serves_additive_ask_json() 
     let ask = AskRecord {
         question: "Question?".into(),
         effort: Some(ForkEffort::Low),
+        policy: Default::default(),
         attempts: 1,
         answer: Some(reply),
         run_id: Some("fork-run".into()),

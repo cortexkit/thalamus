@@ -121,6 +121,7 @@ impl Rig {
             fixture._dir.path(),
         ));
         let forks = host.forks().clone();
+        let pi = Arc::new(crate::pi_head::PiHeadHost::new(fixture.ledger.clone()).unwrap());
         let probe = Arc::new(Probe {
             pending,
             ..Probe::default()
@@ -129,7 +130,10 @@ impl Rig {
             fixture.store.clone(),
             crate::high_water::test_handle(&fixture.store),
             fixture.ledger.clone(),
-            BTreeMap::from([(HARNESS.into(), host as Arc<dyn host::Host>)]),
+            BTreeMap::from([
+                (HARNESS.into(), host as Arc<dyn host::Host>),
+                (crate::pi_head::HARNESS.into(), pi as Arc<dyn host::Host>),
+            ]),
             Some(Arc::new(probe.clone())),
             Arc::new(|| 1_000_000),
         )
@@ -150,6 +154,35 @@ impl Rig {
         };
         rig.set_generation(GENERATION, "read-provider", true);
         rig
+    }
+
+    fn restart(&self, probe: Arc<Probe>) -> (Arc<Runner>, std::path::PathBuf) {
+        // Open a snapshot through a new store and host. The first instance stays alive
+        // solely to keep its provider request outstanding at the snapshot boundary.
+        let dir = self._fixture._dir.path().join("restarted");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.db");
+        rusqlite::Connection::open(self._fixture._dir.path().join("store.db"))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let (store, ledger) = crate::tests::open(&path);
+        let host = Arc::new(Opencode2Host::new(
+            ledger.clone(),
+            serde_json::from_value(json!({"executable":"unused", "plugin":"unused"})).unwrap(),
+            &dir,
+        ));
+        let runner = Runner::with_hosts_and_clock(
+            store.clone(),
+            crate::high_water::test_handle(&store),
+            ledger,
+            BTreeMap::from([(HARNESS.into(), host as Arc<dyn host::Host>)]),
+            Some(Arc::new(probe)),
+            Arc::new(|| 1_000_000),
+        )
+        .unwrap();
+        runner.set_fork_tools_on(HARNESS, true);
+        (runner, path)
     }
 
     fn head(&self) -> SessionRecord {
@@ -195,7 +228,23 @@ impl Rig {
         allowed_tools: Option<Vec<String>>,
         limit: Duration,
     ) -> (super::state::Claim, Arc<Flight>) {
-        let mut claim = self.forks.claim(&self.fork.fork_id).unwrap();
+        self.flight_on(HARNESS, run_id, allowed_tools, limit)
+    }
+
+    fn flight_on(
+        &self,
+        harness: &str,
+        run_id: &str,
+        allowed_tools: Option<Vec<String>>,
+        limit: Duration,
+    ) -> (super::state::Claim, Arc<Flight>) {
+        let mut claim = self
+            .runner
+            .fork_host(harness)
+            .unwrap()
+            .forks()
+            .claim(&self.fork.fork_id)
+            .unwrap();
         let flight = Arc::new(Flight::new(
             self.fork.fork_id.clone(),
             format!("ask-{run_id}"),
@@ -208,14 +257,36 @@ impl Rig {
             json!({"managed":true, "tools":[]}),
         ));
         if allowed_tools.is_some() {
-            let run = ToolRun::new(
-                &flight,
-                AskPolicy {
-                    allowed_tools,
-                    framing: None,
-                },
-                Instant::now() + limit,
-            );
+            let policy = AskPolicy {
+                allowed_tools,
+                framing: None,
+            };
+            let ask = AskRecord {
+                question: "Question?".into(),
+                effort: None,
+                policy: policy.clone(),
+                attempts: 1,
+                answer: None,
+                run_id: None,
+                flight: Some(FlightRecord {
+                    attempt: 1,
+                    run_id: run_id.into(),
+                    question_mid: "question".into(),
+                    admission: None,
+                    effort_hint: None,
+                    effort_change: None,
+                    steps: 0,
+                    reports: BTreeMap::new(),
+                    calls: BTreeMap::new(),
+                }),
+            };
+            self.runner
+                .store
+                .write(&flight.session_ref, |tx| {
+                    tx.put_fork_ask(&flight.fork_id, &flight.ask_id, &ask)
+                })
+                .unwrap();
+            let run = ToolRun::new(&flight, policy, Instant::now() + limit);
             assert!(flight.tool_run.set(Arc::new(run)).is_ok());
         }
         claim.fly(flight.clone());
@@ -254,6 +325,31 @@ impl Rig {
             )
             .await
     }
+
+    fn ask_record(&self, flight: &Flight) -> AskRecord {
+        self.runner
+            .store
+            .read(&flight.session_ref, |tx| {
+                tx.fork_ask(&flight.fork_id, &flight.ask_id)
+            })
+            .unwrap()
+            .unwrap()
+    }
+
+    fn payer_rows(&self) -> Vec<Row> {
+        payer_rows(&self._fixture._dir.path().join("store.db"))
+    }
+}
+
+fn payer_rows(path: &std::path::Path) -> Vec<Row> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .prepare("SELECT row FROM harness_runner_payer_outbox ORDER BY seq")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+        .collect()
 }
 
 fn completed(text: &str) -> Outcome {
@@ -631,4 +727,386 @@ async fn revocation_between_send_and_callback_never_opens_a_route() {
     );
     assert!(rig.probe.opens.lock().unwrap().is_empty());
     assert!(rig.probe.requests.lock().unwrap().is_empty());
+}
+
+fn payer_row(fork: &ForkRecord, run_id: &str, input: u64) -> Row {
+    fork_answer_row(
+        fork,
+        ForkBill {
+            harness: "pi",
+            run_id,
+            provider: "anthropic",
+            model: "model",
+            credential_id: "login".into(),
+            account_id: Some("account".into()),
+            charge_basis: None,
+            outcome: "completed",
+            provider_request_id: None,
+            provider_response_id: None,
+            usage: Some(crate::payer::report::Usage {
+                input: Some(input),
+                ..Default::default()
+            }),
+        },
+    )
+}
+
+fn input_usage(input: u64) -> StepUsage {
+    let mut usage = StepUsage::unreported();
+    usage.input_tokens = Some(input);
+    usage
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_reports_queue_each_payer_row_once_and_keep_prior_usage_on_timeout() {
+    let rig = Rig::new(false).await;
+    let harness = crate::pi_head::HARNESS;
+    let (_claim, flight) = rig.flight_on(harness, "run", Some(vec![]), Duration::from_millis(250));
+    let grant = || {
+        rig.runner
+            .fork_step_for(harness, &flight.fork_id, &flight.run_id)
+    };
+    let report = |step, input| {
+        rig.runner.fork_step_report(
+            harness,
+            &flight.fork_id,
+            &flight.run_id,
+            step,
+            "anthropic",
+            "model",
+            input_usage(input),
+            Some(payer_row(&rig.fork, &flight.run_id, input)),
+        )
+    };
+    assert!(!report(1, 999).unwrap(), "step one is not granted yet");
+    assert_eq!(grant().await["step"], 1);
+    assert!(report(1, 11).unwrap());
+    assert!(!report(1, 999).unwrap());
+    assert_eq!(grant().await["step"], 2);
+    assert!(report(2, 23).unwrap());
+    assert_eq!(grant().await["step"], 3);
+    let stored = rig.ask_record(&flight).flight.unwrap();
+    assert_eq!(stored.steps, 3);
+    let rows = rig.payer_rows();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.attempt_id.as_str())
+            .collect::<Vec<_>>(),
+        ["run/1", "run/2"]
+    );
+    for ((step, report), row) in stored.reports.iter().zip(&rows) {
+        assert_eq!(row.account_ref.as_deref(), Some("account"));
+        assert_eq!(row.session, rig.fork.child);
+        assert_eq!(report.payer.as_ref(), Some(row));
+        let billed: Value = serde_json::from_str(row.usage_json.as_deref().unwrap()).unwrap();
+        let expected = if *step == 1 { 11 } else { 23 };
+        assert_eq!(
+            billed["usage_by_model"][0]["usage"]["input_tokens"],
+            expected
+        );
+    }
+
+    flight.tool_run.get().unwrap().stopped().await;
+    assert!(
+        !report(3, 999).unwrap(),
+        "timed-out run cannot record a late reply"
+    );
+    let mut failed = decide_reply("question", ForkReply::failed(RunUsage::new()));
+    rig.runner
+        .fork_answered(
+            rig.runner.fork_host(harness).unwrap(),
+            &rig.fork,
+            &flight.ask_id,
+            &flight.run_id,
+            &mut failed,
+        )
+        .unwrap();
+    assert_eq!(failed.reply.finish, ForkFinish::ModelError);
+    assert_eq!(failed.reply.usage.steps, 2);
+    assert_eq!(failed.reply.usage.input_tokens, Some(34));
+    assert_eq!(rig.payer_rows(), rows);
+}
+
+#[tokio::test]
+async fn restart_withdraws_only_the_dispatched_key_and_replays_recorded_usage() {
+    let rig = Rig::new(true).await;
+    let (_claim, flight) = rig.with_tools("interrupted");
+    rig.freeze(&flight, Some(GENERATION));
+    assert_eq!(rig.step(&flight).await["step"], 1);
+    assert!(rig
+        .runner
+        .fork_step_report(
+            HARNESS,
+            &flight.fork_id,
+            &flight.run_id,
+            1,
+            "anthropic",
+            "model",
+            input_usage(19),
+            None,
+        )
+        .unwrap());
+    tokio::select! {
+        _ = rig.probe.sent.notified() => {}
+        outcome = rig.call(&flight, 1, "read", json!({})) => panic!("call settled early: {outcome:?}"),
+    }
+    let dispatched = rig.probe.requests.lock().unwrap()[0].clone();
+    let original_route = rig.probe.opens.lock().unwrap()[0].clone();
+    let key = dispatched["call_key"].as_str().unwrap();
+    let stored = rig.ask_record(&flight).flight.unwrap();
+    assert_eq!(stored.calls.keys().collect::<Vec<_>>(), [key]);
+    let probe = Arc::new(Probe::default());
+    let (restarted, path) = rig.restart(probe.clone());
+    let params = json!({"fork_id":flight.fork_id, "ask_id":flight.ask_id,
+        "question":"Question?", "allowed_tools":["read", "write"]});
+    let answer = restarted.fork_ask(&rig.owner, &params).await.unwrap();
+    assert_eq!(answer["finish"], "model_error");
+    assert_eq!(answer["answer"], "");
+    assert_eq!(answer["usage"]["steps"], 1);
+    assert_eq!(answer["usage"]["input_tokens"], 19);
+    let recovered: AskRecord = restarted
+        .store
+        .read(&flight.session_ref, |tx| {
+            tx.fork_ask(&flight.fork_id, &flight.ask_id)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(recovered.flight.is_none());
+    assert_eq!(
+        restarted
+            .fork_step_for(HARNESS, &flight.fork_id, &flight.run_id)
+            .await["refused"],
+        NOT_ASKING
+    );
+    assert_eq!(
+        restarted
+            .fork_tool_execute(
+                HARNESS,
+                &flight.fork_id,
+                &flight.run_id,
+                1,
+                "read",
+                "model-call",
+                json!({})
+            )
+            .await,
+        Outcome::Cancelled
+    );
+    assert_eq!(
+        restarted.fork_ask(&rig.owner, &params).await.unwrap(),
+        answer
+    );
+    assert!(payer_rows(&path).is_empty());
+    tokio::time::timeout(Duration::from_secs(1), probe.withdrawn.notified())
+        .await
+        .unwrap();
+    assert_eq!(*probe.opens.lock().unwrap(), [original_route]);
+    assert_eq!(
+        *probe.requests.lock().unwrap(),
+        [json!({"name":"tool.withdraw","arguments":{"call_key":key}})]
+    );
+}
+
+#[tokio::test]
+async fn completed_tool_ask_replays_after_restart_and_rejects_changed_identity() {
+    let rig = Rig::new(false).await;
+    let (claim, flight) = rig.flight("completed", Some(vec![]), Duration::from_secs(10));
+    let mut record = rig.ask_record(&flight);
+    record.policy.framing = Some("Keep it short.".into());
+    rig.runner
+        .store
+        .write(&flight.session_ref, |tx| {
+            tx.put_fork_ask(&flight.fork_id, &flight.ask_id, &record)
+        })
+        .unwrap();
+    assert_eq!(rig.step(&flight).await["step"], 1);
+    assert!(rig
+        .runner
+        .fork_step_report(
+            HARNESS,
+            &flight.fork_id,
+            &flight.run_id,
+            1,
+            "anthropic",
+            "model",
+            input_usage(7),
+            None,
+        )
+        .unwrap());
+    flight.tool_run.get().unwrap().close(RunClose::Finished);
+    let mut reply = ForkReply::failed(RunUsage::new());
+    reply.text = "Answer.".into();
+    reply.finish = ReplyFinish::EndTurn;
+    let mut decided = decide_reply("question", reply);
+    rig.runner
+        .fork_answered(
+            rig.runner.fork_host(HARNESS).unwrap(),
+            &rig.fork,
+            &flight.ask_id,
+            &flight.run_id,
+            &mut decided,
+        )
+        .unwrap();
+    drop(claim);
+
+    let probe = Arc::new(Probe::default());
+    let (restarted, path) = rig.restart(probe.clone());
+    let params = json!({"fork_id":flight.fork_id, "ask_id":flight.ask_id,
+        "question":"Question?", "allowed_tools":[], "framing":"Keep it short."});
+    let answer = restarted.fork_ask(&rig.owner, &params).await.unwrap();
+    assert_eq!(answer["answer"], "Answer.");
+    assert_eq!(answer["finish"], "end_turn");
+    assert_eq!(answer["usage"]["input_tokens"], 7);
+    for (field, value) in [
+        ("allowed_tools", None),
+        ("allowed_tools", Some(json!(["read"]))),
+        ("framing", None),
+        ("framing", Some(json!("Changed."))),
+        ("question", Some(json!("Changed?"))),
+    ] {
+        let mut changed = params.clone();
+        let object = changed.as_object_mut().unwrap();
+        if let Some(value) = value {
+            object.insert(field.into(), value);
+        } else {
+            object.remove(field);
+        }
+        assert_eq!(
+            restarted
+                .fork_ask(&rig.owner, &changed)
+                .await
+                .unwrap_err()
+                .code,
+            errors::ASK_ID_REUSE
+        );
+    }
+    assert!(payer_rows(&path).is_empty());
+    assert!(probe.opens.lock().unwrap().is_empty());
+    assert!(probe.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_tool_members_are_refused_before_fork_lookup() {
+    let rig = Rig::new(false).await;
+    rig.runner.set_fork_tools_on(HARNESS, true);
+    for (field, value) in [
+        ("allowed_tools", Value::Null),
+        ("allowed_tools", json!("read")),
+        ("allowed_tools", json!([1])),
+        ("allowed_tools", json!([""])),
+        ("allowed_tools", json!(["read", "read"])),
+        (
+            "allowed_tools",
+            json!((0..33).map(|i| format!("read{i}")).collect::<Vec<_>>()),
+        ),
+        ("framing", Value::Null),
+        ("framing", json!(["prefix"])),
+        ("framing", json!("")),
+        ("framing", json!("é".repeat(2049))),
+    ] {
+        let mut params = json!({"fork_id":"nonexistent", "ask_id":"quick", "question":"hello"});
+        params[field] = value;
+        let refusal = rig.runner.fork_ask(&rig.owner, &params).await.unwrap_err();
+        assert_eq!(refusal.code, errors::INVALID_PARAMS);
+        assert_eq!(refusal.detail, Some(json!({"field":field})));
+    }
+}
+
+#[tokio::test]
+async fn fork_tools_description_lists_prefix_for_each_host_provider_only_when_enabled() {
+    let rig = Rig::new(false).await;
+    let providers = &["anthropic", "openai"];
+    assert_eq!(rig.runner.fork_tools_description(HARNESS, providers), None);
+    rig.runner.set_fork_tools_on(HARNESS, true);
+    assert_eq!(
+        rig.runner.fork_tools_description(HARNESS, providers),
+        Some(json!({"anthropic":"prefix", "openai":"prefix"}))
+    );
+    assert_eq!(
+        rig.runner
+            .fork_tools_description(crate::pi_head::HARNESS, providers),
+        None
+    );
+}
+
+#[tokio::test]
+async fn fork_records_are_additive_in_both_directions() {
+    // The rollback reader sees the same shape it used before tool-aware asks.
+    #[derive(Deserialize)]
+    struct OldAsk {
+        question: String,
+        attempts: u64,
+        flight: Option<OldFlight>,
+    }
+    #[derive(Deserialize)]
+    struct OldFlight {
+        attempt: u64,
+        run_id: String,
+        question_mid: String,
+    }
+
+    let rig = Rig::new(false).await;
+    let (_claim, flight) = rig.with_tools("format");
+    assert_eq!(rig.step(&flight).await["step"], 1);
+    assert!(rig
+        .runner
+        .fork_step_report(
+            HARNESS,
+            &flight.fork_id,
+            &flight.run_id,
+            1,
+            "anthropic",
+            "model",
+            input_usage(5),
+            None,
+        )
+        .unwrap());
+    let old: OldAsk = rig
+        .runner
+        .store
+        .read(&flight.session_ref, |tx| {
+            tx.fork_ask(&flight.fork_id, &flight.ask_id)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.question, "Question?");
+    assert_eq!(old.attempts, 1);
+    let old = old.flight.unwrap();
+    assert_eq!(old.attempt, 1);
+    assert_eq!(old.run_id, "format");
+    assert_eq!(old.question_mid, "question");
+
+    let legacy = json!({"question":"Old?", "attempts":1, "flight": {
+        "attempt":1, "run_id":"old", "question_mid":"old-question",
+    }});
+    let ask: AskRecord = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(ask.policy, AskPolicy::default());
+    assert_eq!(ask.flight.as_ref().unwrap().steps, 0);
+    assert_eq!(serde_json::to_value(ask).unwrap(), legacy);
+}
+
+#[tokio::test]
+async fn opencode_step_usage_does_not_queue_a_second_payer_row() {
+    let rig = Rig::new(false).await;
+    let (_claim, flight) = rig.with_tools("native-billing");
+    assert_eq!(rig.step(&flight).await["step"], 1);
+    let report = |payer| {
+        rig.runner.fork_step_report(
+            HARNESS,
+            &flight.fork_id,
+            &flight.run_id,
+            1,
+            "anthropic",
+            "model",
+            input_usage(7),
+            payer,
+        )
+    };
+    let error = report(Some(payer_row(&rig.fork, &flight.run_id, 7))).unwrap_err();
+    assert_eq!(error.detail, Some(json!({"field":"payer"})));
+    assert!(report(None).unwrap());
+    let stored = rig.ask_record(&flight).flight.unwrap();
+    assert_eq!(stored.usage().input_tokens, Some(7));
+    assert!(stored.reports[&1].payer.is_none());
+    assert!(rig.payer_rows().is_empty());
 }

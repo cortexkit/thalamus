@@ -2,6 +2,8 @@
 //!
 //! `Runner::set_fork_tools_on` enables decoding for one host. `Flight::tool_run`
 //! supplies that ask's policy to the host when it builds the fork's messages.
+//! `Runner::fork_tools_description` supplies the gated `role.describe` member from
+//! the provider ids the host supports for forks.
 //!
 //! `Runner::fork_tool_base` takes the generation of the head request the host actually
 //! selected, before sending the fork's first request. On an idle-head rebuild use the
@@ -14,6 +16,9 @@
 //! Return the granted step with any calls the model makes in that reply. OpenCode
 //! passes the granted count to `rows_reply_for_steps` to read the actual eighth
 //! reply rather than any error row from its refused continuation.
+//! `Runner::fork_step_report` records per-request usage and billing before the host
+//! executes that reply's calls. Pi and Claude Code supply their payer row; OpenCode
+//! supplies `None` because its assistant rows already bill each request.
 //!
 //! `Runner::fork_tool_execute` takes one native model call and waits for its result.
 //! Pass the tool result back to the model even when the gate refuses the call. This
@@ -21,14 +26,20 @@
 //!
 //! `Runner::fork_tool_cancel` closes a run stopped by its host. It never waits for
 //! provider withdrawal; an outstanding execute wait wakes and drops any late result.
+//! While the ask is in flight, its store record lets a restarted module withdraw the
+//! original calls without redispatching them. Once the answer commits, withdrawal can
+//! still be pending in memory. A second crash can lose that wait, but the gate only
+//! dispatches read-only calls, which can run no longer than their delivery deadline.
 use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::{self, OpenedRoute, Outcome, Provider, Route};
+use crate::payer::report::Row;
+use cortexkit_role_llm_runner::run::StepUsage;
 use cortexkit_role_tool_provider::withdraw::WithdrawArguments;
 use cortexkit_role_tool_provider::{call::SchemaPin, catalog::CatalogTool};
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
-use std::sync::{MutexGuard, OnceLock};
+use std::sync::{MutexGuard, OnceLock, Weak};
 use std::task::Poll;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -37,10 +48,71 @@ pub(crate) const LAST_STEP: u64 = fork_answer::MAX_MODEL_REQUESTS as u64;
 pub(crate) const FINAL_INSTRUCTION: &str = fork_answer::ANSWER_NOW;
 pub(crate) const TOOL_REFUSAL: &str = fork_answer::TOOL_UNAVAILABLE;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AskPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framing: Option<String>,
+}
+
+impl AskPolicy {
+    pub(super) fn enabled(&self) -> bool {
+        self.allowed_tools.is_some() || self.framing.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct StepReport {
+    pub(super) provider: String,
+    pub(super) model: String,
+    pub(super) usage: StepCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payer: Option<Row>,
+}
+
+/// The contract's step accumulator input is not a wire type. Keep its counts, including
+/// the distinction between a reported zero and an unknown count, in the flight JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct StepCounts {
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+}
+
+impl From<StepUsage> for StepCounts {
+    fn from(usage: StepUsage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            output_tokens: usage.output_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
+        }
+    }
+}
+
+impl From<StepCounts> for StepUsage {
+    fn from(counts: StepCounts) -> Self {
+        let mut usage = Self::unreported();
+        usage.input_tokens = counts.input_tokens;
+        usage.cached_input_tokens = counts.cached_input_tokens;
+        usage.cache_write_tokens = counts.cache_write_tokens;
+        usage.output_tokens = counts.output_tokens;
+        usage.reasoning_tokens = counts.reasoning_tokens;
+        usage
+    }
+}
+
+/// The route of a dispatched call. Its key in the flight record is the key the provider
+/// received, not a key a later module instance needs to generate again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CallRoute {
+    provider: String,
+    bind: subc_protocol::BindIdentity,
+    scope: SessionScope,
 }
 
 pub(super) fn decode(
@@ -175,9 +247,11 @@ struct CallState {
 
 struct Call {
     provider: Arc<dyn Provider>,
-    catalog: Arc<FrozenCatalog>,
-    tool: FrozenTool,
+    route: CallRoute,
+    preset: Option<String>,
     key: String,
+    runner: Weak<Runner>,
+    flight: Weak<Flight>,
     withdrawal: Mutex<Option<Value>>,
 }
 
@@ -249,8 +323,22 @@ impl ToolRun {
         }
     }
 
-    pub(super) fn grant_step(&self, flight: &Flight) -> Option<u64> {
-        self.while_live(|| flight.step())
+    pub(super) fn grant_step(
+        &self,
+        runner: &Runner,
+        flight: &Flight,
+    ) -> Result<Option<u64>, Refusal> {
+        self.while_live(|| {
+            let step = flight.steps() + 1;
+            let saved = runner.store.write(&flight.session_ref, |tx| {
+                tx.update_fork_flight(flight, |_, record| {
+                    record.steps = step;
+                    Ok(true)
+                })
+            })?;
+            Ok(saved.then(|| flight.step()))
+        })
+        .unwrap_or(Ok(None))
     }
 
     pub(super) fn while_live<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
@@ -357,6 +445,7 @@ impl ToolRun {
             ) {
                 state.call.withdraw(route);
             } else {
+                state.call.forget_route();
                 tokio::spawn(close_route(route));
             }
         }
@@ -369,23 +458,68 @@ async fn close_route(route: Arc<dyn Route>) {
     let _ = tokio::time::timeout(std::time::Duration::from_millis(250), route.close()).await;
 }
 
-impl Call {
-    async fn open(&self) -> Result<OpenedRoute, Outcome> {
-        self.provider
-            .open_detailed(
-                &self.tool.provider,
-                Some(&self.catalog.bind),
-                Some(&self.catalog.scope),
-            )
+impl CallRoute {
+    async fn open(&self, provider: &dyn Provider) -> Result<OpenedRoute, Outcome> {
+        provider
+            .open_detailed(&self.provider, Some(&self.bind), Some(&self.scope))
             .await
             .map_err(native_tools::RouteOpenError::withdraw_outcome)
+    }
+
+    async fn withdraw(
+        &self,
+        provider: &dyn Provider,
+        route: Option<&Arc<dyn Route>>,
+        key: &str,
+    ) -> Value {
+        let answer = native_tools::request_withdraw(
+            route,
+            || self.open(provider),
+            WithdrawArguments::new(key),
+            &mut false,
+            None,
+        )
+        .await;
+        let recorded = match &answer {
+            Ok(reply) => native_tools::withdraw_answer_body(reply).clone(),
+            Err(why) => json!({"unanswered": why}),
+        };
+        let result = native_tools::finish_withdrawal(answer, None, |outcome| outcome).await;
+        tracing::debug!(target: "runner", call_key = %key, outcome = ?result,
+            "a stopped fork tool call's withdrawal settled");
+        recorded
+    }
+}
+
+impl Call {
+    fn update_route(&self, pending: bool) -> Result<bool, Refusal> {
+        let (Some(runner), Some(flight)) = (self.runner.upgrade(), self.flight.upgrade()) else {
+            return Ok(false);
+        };
+        Ok(runner.store.write(&flight.session_ref, |tx| {
+            tx.update_fork_flight(&flight, |_, record| {
+                if pending {
+                    record.calls.insert(self.key.clone(), self.route.clone());
+                    Ok(true)
+                } else {
+                    Ok(record.calls.remove(&self.key).is_some())
+                }
+            })
+        })?)
+    }
+
+    fn forget_route(&self) {
+        if let Err(error) = self.update_route(false) {
+            tracing::warn!(target: "runner", call_key = %self.key, code = %error.code,
+                "a settled fork tool call could not be cleared from its flight record");
+        }
     }
 
     async fn dispatch(self: Arc<Self>, run: Arc<ToolRun>, mut body: Value) {
         let opened = tokio::select! {
             biased;
             _ = run.stopped() => return,
-            opened = self.open() => opened,
+            opened = self.route.open(self.provider.as_ref()) => opened,
         };
         let opened = match opened {
             Ok(opened) => opened,
@@ -398,7 +532,7 @@ impl Call {
         let mut pushes = opened.pushes;
         // Forks neither subscribe to head events nor opt in to provider Push results.
         let drain = tokio::spawn(async move { while pushes.recv().await.is_some() {} });
-        if let Some(preset) = &self.tool.preset {
+        if let Some(preset) = &self.preset {
             body["preset"] = json!(preset);
         }
         let mut request = std::pin::pin!(
@@ -414,6 +548,17 @@ impl Call {
             let mut calls = run.calls();
             if calls.closed.is_some() || Instant::now() >= run.deadline {
                 return Poll::Ready(None);
+            }
+            // Journal before the first send poll. Recovery may withdraw a key that never
+            // made it to the provider, but must never lose a key that did make it there.
+            match self.update_route(true) {
+                Ok(true) => {}
+                Ok(false) => return Poll::Ready(Some(Err(Outcome::Cancelled))),
+                Err(error) => {
+                    tracing::warn!(target: "runner", call_key = %self.key, code = %error.code,
+                        "a fork tool call could not be recorded before dispatch");
+                    return Poll::Ready(Some(Err(Outcome::Cancelled)));
+                }
             }
             calls
                 .by_key
@@ -442,7 +587,8 @@ impl Call {
                 &self.key,
                 native_tools::bounded_late(result),
             );
-        } else if !sent {
+        }
+        if !sent {
             close_route(route.clone()).await;
         }
     }
@@ -450,22 +596,12 @@ impl Call {
     fn withdraw(self: &Arc<Self>, route: Arc<dyn Route>) {
         let call = self.clone();
         tokio::spawn(async move {
-            let answer = native_tools::request_withdraw(
-                Some(&route),
-                || call.open(),
-                WithdrawArguments::new(&call.key),
-                &mut false,
-                None,
-            )
-            .await;
-            let recorded = match &answer {
-                Ok(reply) => native_tools::withdraw_answer_body(reply).clone(),
-                Err(why) => json!({"unanswered": why}),
-            };
-            let result = native_tools::finish_withdrawal(answer, None, |outcome| outcome).await;
-            tracing::debug!(target: "runner", call_key = %call.key, outcome = ?result,
-                "a stopped fork tool call's withdrawal settled");
+            let recorded = call
+                .route
+                .withdraw(call.provider.as_ref(), Some(&route), &call.key)
+                .await;
             *call.withdrawal.lock().unwrap_or_else(|p| p.into_inner()) = Some(recorded);
+            call.forget_route();
             close_route(route).await;
         });
     }
@@ -494,6 +630,87 @@ impl Runner {
                 .tools_on
                 .load(std::sync::atomic::Ordering::Relaxed)
         })
+    }
+
+    #[allow(dead_code)] // Host adapters supply their own supported provider ids.
+    pub(crate) fn fork_tools_description(
+        &self,
+        harness: &str,
+        provider_ids: &[&str],
+    ) -> Option<Value> {
+        self.fork_tools_on(harness).then(|| {
+            Value::Object(
+                provider_ids
+                    .iter()
+                    .map(|&id| (id.to_owned(), json!(fork_answer::FramingPlacement::Prefix)))
+                    .collect(),
+            )
+        })
+    }
+
+    /// Remember the first report for a granted step while its run is live. Queue any
+    /// host-billed row in the same write, so replay or restart never bills it again.
+    #[allow(dead_code, clippy::too_many_arguments)] // Host adapters adopt the report entry as they add fork tools.
+    pub(crate) fn fork_step_report(
+        &self,
+        harness: &str,
+        fork_id: &str,
+        run_id: &str,
+        step: u64,
+        provider: &str,
+        model: &str,
+        usage: StepUsage,
+        mut payer: Option<Row>,
+    ) -> Result<bool, Refusal> {
+        if harness == crate::opencode2::HARNESS && payer.is_some() {
+            return Err(Refusal::invalid("payer"));
+        }
+        let Some(flight) = self.fork_run_flight(harness, fork_id, run_id) else {
+            return Ok(false);
+        };
+        let Some(run) = flight.tool_run.get() else {
+            return Ok(false);
+        };
+        if let Some(row) = &mut payer {
+            // The payer outbox deduplicates on attempt_id, not a separate step column.
+            row.attempt_id = format!("{run_id}/{step}");
+        }
+        Ok(run
+            .while_live(|| {
+                self.store.write(&flight.session_ref, |tx| {
+                    tx.update_fork_flight(&flight, |tx, record| {
+                        if step == 0 || step > record.steps || record.reports.contains_key(&step) {
+                            return Ok(false);
+                        }
+                        if let Some(row) = &payer {
+                            tx.payer_fork_answer(row)?;
+                        }
+                        record.reports.insert(
+                            step,
+                            StepReport {
+                                provider: provider.to_owned(),
+                                model: model.to_owned(),
+                                usage: usage.into(),
+                                payer,
+                            },
+                        );
+                        Ok(true)
+                    })
+                })
+            })
+            .unwrap_or(Ok(false))?)
+    }
+
+    pub(super) fn fork_withdraw_recovered(&self, calls: BTreeMap<String, CallRoute>) {
+        let Some(provider) = &self.plans else {
+            return;
+        };
+        for (key, route) in calls {
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                route.withdraw(provider.as_ref(), None, &key).await;
+            });
+        }
     }
 
     pub(crate) fn fork_run_flight(
@@ -568,9 +785,15 @@ impl Runner {
         });
         let call = Arc::new(Call {
             provider,
-            catalog,
-            tool,
+            route: CallRoute {
+                provider: tool.provider,
+                bind: catalog.bind.clone(),
+                scope: catalog.scope.clone(),
+            },
+            preset: tool.preset,
             key: key.clone(),
+            runner: self.self_ref.clone(),
+            flight: Arc::downgrade(&flight),
             withdrawal: Mutex::new(None),
         });
         if !run.register(&flight, step, call.clone()) {
