@@ -54,6 +54,29 @@ test("a_missing_holder_link_never_reads_a_file_or_sends_a_request", async () => 
   assert.equal(requests, 0);
 });
 
+test("installed_tool_order_rides_the_watch_and_reopen_without_an_extra_request", async (t) => {
+  const requests: { path: string | undefined; order: unknown }[] = [];
+  const module = await httpServer((request, response, body) => {
+    requests.push({ path: request.url, order: body.tool_order });
+    json(response, state(body));
+  });
+  t.after(() => module.close());
+  const connector = createHeadConnector({ link: { origin: module.url, token: TOKEN } });
+  await connector.open(payload());
+  const initial = { generation: 0, names: ["read", "bash"] };
+  connector.setToolOrder(initial);
+  await connector.watch({ after_seq: 0 });
+  const refreshed = { generation: 1, names: ["read", "bash", "ask"] };
+  connector.setToolOrder(refreshed);
+  await connector.reopen();
+  assert.deepEqual(requests, [
+    { path: "/pi/open", order: undefined },
+    { path: "/bridge/v4/shim/watch", order: initial },
+    { path: "/pi/open", order: refreshed },
+  ]);
+  connector.close();
+});
+
 test("head_connector_snapshots_the_session_before_transport", async () => {
   let sent: Observed;
   const connector = createHeadConnector({

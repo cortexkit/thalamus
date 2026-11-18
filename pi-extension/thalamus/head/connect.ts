@@ -6,7 +6,7 @@ import type { CodedError } from "../transport.ts";
 import { fileQueue } from "./outbox.ts";
 import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
-  ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, ForkAnswerBody, ForkTakeAnswer, ForkTakeBody, MarkerAnswer, OpenAnswer, OpenBody,
+  ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, ForkAnswerBody, ForkTakeAnswer, ForkTakeBody, MarkerAnswer, OpenAnswer, OpenBody, PiToolOrder,
   OpenState, PreUserAnswer, PreUserBody, RenderFailedAnswer, RenderFailedBody, Reply, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
 } from "../wire.ts";
@@ -241,6 +241,7 @@ export type ConnectorOptions = {
 // One session's connection to the module, as the connector answers it.
 export type HeadConnection = {
   open(payload: OpenBody): Promise<OpenState>;
+  setToolOrder(order: PiToolOrder): void;
   watch(payload: WatchBody): Promise<WindowState>;
   ride(payload: Record<string, unknown>): Promise<unknown>;
   hold(payload: Record<string, unknown>): Promise<unknown>;
@@ -298,6 +299,7 @@ export function createHeadConnector({
   let session: string | undefined;
   let opening: Promise<OpenState> | undefined;
   let metadata: Record<string, unknown> | undefined;
+  let toolOrder: PiToolOrder | undefined;
   let credentials: Credentials | undefined;
   // How many times the session was opened again after a refused credential.
   let attaches = 0;
@@ -387,7 +389,8 @@ export function createHeadConnector({
     credentials = link;
     let reply: OpenAnswer;
     try {
-      reply = await send("/pi/open", prepare(queue ? { ...metadata!, outbox: 1 } : metadata!), attachDeadline);
+      reply = await send("/pi/open", prepare({ ...metadata!,
+        ...(queue ? { outbox: 1 } : {}), ...(toolOrder ? { tool_order: toolOrder } : {}) }), attachDeadline);
     } catch (error) {
       credentials = previous;
       throw error;
@@ -493,8 +496,11 @@ export function createHeadConnector({
       opening ??= attach();
       return opening;
     },
+    setToolOrder(order) { toolOrder = order; },
     // The module holds an unchanged watch for up to 25 s before answering.
-    watch: (payload) => route("watch", payload, WATCH_DEADLINE_MS),
+    // The first poll after a cold attach carries the order of the tools installed from
+    // the open answer. Later polls can also report the order after restoring a surface.
+    watch: (payload) => route("watch", toolOrder ? { ...payload, tool_order: toolOrder } : payload, WATCH_DEADLINE_MS),
     ride: (payload) => route("ride", payload),
     hold: (payload) => route("hold", payload),
     events: (payload) => route("events", payload),

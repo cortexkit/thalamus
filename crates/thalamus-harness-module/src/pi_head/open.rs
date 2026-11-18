@@ -275,7 +275,13 @@ impl Endpoint {
             .unwrap_or("install_not_verified");
         let answer = self
             .runner
-            .confirm_surface(reference, generation, verified, reason)
+            .confirm_surface_with_order(
+                reference,
+                generation,
+                verified,
+                reason,
+                serde_json::from_value(value["tool_names"].clone()).ok(),
+            )
             .await
             .map_err(|_| "shim_unavailable")?;
         if verified {
@@ -519,7 +525,7 @@ impl Endpoint {
         reference: &str,
         session: &str,
         path: &str,
-        value: Value,
+        mut value: Value,
     ) -> Result<Value, &'static str> {
         match path {
             // The same relay the OpenCode bridge serves: the account routing chose for
@@ -769,7 +775,17 @@ impl Endpoint {
                     .map_err(|_| "shim_unavailable")?
                     .unwrap_or_else(|| json!({})));
             }
-            shim_v4::WATCH => {}
+            shim_v4::WATCH => {
+                if let Some(report) = value
+                    .as_object_mut()
+                    .and_then(|body| body.remove("tool_order"))
+                {
+                    self.runner
+                        .report_pi_tool_order(reference, &report, None)
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
+                }
+            }
             // A turn ended: Pi wrote its entries to the journal, and the module reads them
             // there ([`intake`]). Pi's run state comes from Pi's own RPC events, but a
             // stored entry can start or end a run too: a prompt's entry starts its run, a
@@ -1111,7 +1127,7 @@ impl Endpoint {
         opened
     }
 
-    async fn open_launched(&self, launch: &str, value: Value) -> Result<Value, &'static str> {
+    async fn open_launched(&self, launch: &str, mut value: Value) -> Result<Value, &'static str> {
         known_limits(&value["model"])?;
         // An extension that keeps a report queue says so in its open
         // ([`crate::runner::outbox`]); one that doesn't is served as before.
@@ -1119,6 +1135,7 @@ impl Endpoint {
         // An extension that answers a fork's question says so too; only its Pi is sent
         // the fork command ([`crate::runner::fork::pi`]).
         let forks = value["forks"] == 1;
+        let tool_order = value["tool_order"].take();
         let request: OpenRequest = serde_json::from_value(value).map_err(|_| "invalid_request")?;
         if !SUPPORTED_PI_VERSIONS.contains(&request.pi_version.as_str())
             || request.cwd.is_empty()
@@ -1173,6 +1190,10 @@ impl Endpoint {
         reply["system_text"] = surface["system_text"].clone();
         reply["tools"] = surface["tools"].clone();
         reply["surface_generation"] = surface["generation"].clone();
+        self.runner
+            .report_pi_tool_order(&reference, &tool_order, surface["generation"].as_u64())
+            .await
+            .map_err(|_| "shim_unavailable")?;
         // The module controls this Pi's turns over RPC; an extension that doesn't find
         // this would report and stop turns itself, so it refuses to attach instead.
         reply["run_control"] = json!(RUN_CONTROL);

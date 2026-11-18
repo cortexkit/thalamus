@@ -75,9 +75,8 @@ function parameters(tool: PlanTool) {
 
 // Whether Pi now offers exactly `surface`'s tools, as registered, and will send its
 // system text. Read back from Pi itself, so another extension's change is caught.
-function installed(pi: ExtensionAPI, ctx: ExtensionContext, surface: Surface) {
+function installed(pi: ExtensionAPI, ctx: ExtensionContext, surface: Surface, active: readonly string[]) {
   const names = surface.tools.map((tool) => tool.name);
-  const active = pi.getActiveTools();
   if (active.length !== names.length || !names.every((name) => active.includes(name))) return false;
   const all = new Map(pi.getAllTools().map((info) => [info.name, info]));
   for (const tool of surface.tools) {
@@ -285,6 +284,7 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
       tools: Array.isArray(current.initial?.tools) ? current.initial.tools : [],
       system_text: current.initial?.system_text });
     install(surface!.tools);
+    current.connection.setToolOrder({ generation: surface!.generation, names: pi.getActiveTools() });
     surfaces.set(id, surface!);
   }
 
@@ -307,7 +307,10 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
       onRunCache(id!, raw?.cache);
       const answered = readSurface(raw);
       if (answered) {
-        if (answered.install || answered.generation !== surface.generation) install(answered.tools);
+        if (answered.install || answered.generation !== surface.generation) {
+          install(answered.tools);
+          if (!answered.install) attached.connection.setToolOrder({ generation: answered.generation, names: pi.getActiveTools() });
+        }
         surface = answered;
         surfaces.set(id, surface);
       }
@@ -375,8 +378,12 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
     const attached = session(id);
     const surface = surfaces.get(id);
     if (!attached || !surface?.install) return;
-    const verified = installed(pi, ctx, surface);
-    const report = { generation: surface.generation, verified, ...(verified ? {} : { reason: "install_not_verified" }) };
+    // Pi keeps surviving tools in their slots and appends newly active ones. The
+    // plan's input order can't stand in for Pi's active loadout.
+    const names = pi.getActiveTools();
+    const verified = installed(pi, ctx, surface, names);
+    const report = { generation: surface.generation, verified,
+      ...(verified ? { tool_names: names } : { reason: "install_not_verified" }) };
     let answer: ConfirmAnswer | undefined;
     for (let attempt = 1; ; attempt += 1) {
       try {
@@ -403,7 +410,10 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
     const effective = readSurface(answer);
     if (effective && (!verified || effective.generation !== surface.generation)) {
       install(effective.tools);
+      attached.connection.setToolOrder({ generation: effective.generation, names: pi.getActiveTools() });
       surfaces.set(id, effective);
+    } else if (verified) {
+      attached.connection.setToolOrder({ generation: surface.generation, names });
     }
   });
   // The system text the session's current run went out with (`before_agent_start`

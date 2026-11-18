@@ -130,8 +130,9 @@ LOCAL_HOST_BINARY = {
     # showed under that number, with the app's client_message_id.
     "thalamus-harness-module pi_head::open::tests::real_pi_tag_read_answers_a_person_message",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
-    # session.plan_view isn't served on real Pi: the read is refused as an undeclared op.
-    "thalamus-harness-module pi_head::open::tests::real_pi_head_refuses_plan_view",
+    # PI_BIN, Node and python3: the hosted Pi reader's order against two model requests,
+    # before and after a change that adds a tool.
+    "thalamus-harness-module pi_hosted::tests::real::plan_view::real_hosted_pi_plan_view_follows_request_tool_order",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_a_tool_change_strips_earlier_signed_reasoning",
     # The same Pi: a deferred plan change keeps the old surface on the same model and
     # applies at the run after the person switches Pi to another model.

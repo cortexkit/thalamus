@@ -11,6 +11,7 @@ use std::time::Instant;
 use thalamus_harness::process_identity::read_identity;
 
 mod host_unavailable;
+mod plan_view;
 mod send_answers_early;
 mod turn_end;
 

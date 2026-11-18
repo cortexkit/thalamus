@@ -14,7 +14,39 @@ use cortexkit_role_llm_runner::plan_view::{
     NewestStep, Pending, PlanView, PlanViewRequest, System, Tool,
 };
 
+#[derive(serde::Deserialize)]
+pub(super) struct PiToolOrder {
+    pub(super) generation: u64,
+    pub(super) names: Vec<String>,
+}
+
 impl Runner {
+    /// Pi reports the order it read back after installing its plan. A fresh open
+    /// without a report invalidates the previous process's order for that generation.
+    pub(crate) async fn report_pi_tool_order(
+        &self,
+        session_ref: &str,
+        report: &Value,
+        opening_generation: Option<u64>,
+    ) -> Result<(), Refusal> {
+        let report = serde_json::from_value::<PiToolOrder>(report.clone()).ok();
+        if report.is_none() && opening_generation.is_none() {
+            return Ok(());
+        }
+        let _guard = self.lock(session_ref).await;
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        let generation = session.baseline.applied_generation;
+        let mut orders = self.pi_tool_orders.lock().unwrap();
+        if let Some(report) = report.filter(|report| report.generation == generation) {
+            orders.insert(session_ref.to_owned(), report);
+        } else if opening_generation == Some(generation) {
+            orders.remove(session_ref);
+        }
+        Ok(())
+    }
+
     pub(super) async fn plan_view(
         &self,
         binding: &Binding,
@@ -23,15 +55,32 @@ impl Runner {
         serde_json::from_value::<PlanViewRequest>(params.clone())
             .map_err(|_| Refusal::invalid(first_member(params)))?;
         let session_ref = binding.session_ref()?;
+        // Read Pi's installed order and the plan generation together with respect to
+        // its install confirmation, including for readers woken by `plan_applied`.
+        let guard = if binding.harness() == crate::pi_head::HARNESS {
+            Some(self.lock(&session_ref).await)
+        } else {
+            None
+        };
         // A session the runner has no record of has no applied plan either: the read
         // answers that rather than an empty plan, as reads of an unknown session serve
         // nothing of it.
         let session = self.readable_snapshot(&session_ref)?.ok_or_else(no_plan)?;
         let model = self.request_model(&session_ref, &session)?;
+        let pi_order = guard.as_ref().and_then(|_| {
+            self.pi_tool_orders
+                .lock()
+                .unwrap()
+                .get(&session_ref)
+                .filter(|order| order.generation == session.baseline.applied_generation)
+                .map(|order| order.names.clone())
+        });
+        drop(guard);
         within_frame(&plan_view_of(
             &session,
             self.handed_request(&session_ref),
             model.as_ref(),
+            pi_order.as_deref(),
         )?)
     }
 }
@@ -85,12 +134,21 @@ fn providers_unrecorded() -> Refusal {
     )
 }
 
+fn pi_order_unrecorded() -> Refusal {
+    Refusal::new(
+        errors::TRANSIENT,
+        "Pi has not reported the tool order for the plan in force",
+        Some(serde_json::json!({ "cause": AWAITING_PLAN_APPLIED })),
+    )
+}
+
 /// `session`'s plan view. `handed` is the newest model request this process handed over
 /// for it.
 pub(super) fn plan_view_of(
     session: &SessionRecord,
     handed: Option<super::compaction::Handed>,
     model: Option<&ModelRef>,
+    pi_order: Option<&[String]>,
 ) -> Result<PlanView, Refusal> {
     if session.plan_identity.is_none() {
         return Err(no_plan());
@@ -106,7 +164,11 @@ pub(super) fn plan_view_of(
             .as_deref()
             .unwrap_or_default(),
     );
-    let mut view = PlanView::new(generation, system, plan_tools(session, generation, model)?);
+    let mut view = PlanView::new(
+        generation,
+        system,
+        plan_tools(session, generation, model, pi_order)?,
+    );
     if let Some(handed) = handed.filter(|handed| handed.generation == generation) {
         view = view.with_newest_step(NewestStep::new(handed.at_ms));
     }
@@ -128,26 +190,29 @@ pub(super) fn plan_view_of(
     Ok(view)
 }
 
-/// The plan's tools in the order the plan offers them, with the names it offers them
-/// under: what a login plugin or gateway renames afterwards is not the plan's. Each
+/// The plan's tools in the order the host offers them, before any login plugin or gateway. Each
 /// tool counts only its offered definition, using the same model and counter as notices.
 /// Counts remain estimates because the provider's tool-definition framing is not measured.
 fn plan_tools(
     session: &SessionRecord,
     generation: u64,
     model: Option<&ModelRef>,
+    pi_order: Option<&[String]>,
 ) -> Result<Vec<Tool>, Refusal> {
-    if session.launch.no_tools {
+    let definitions = (!session.launch.no_tools)
+        .then(|| session.frozen.get(super::session_change::HOST_TOOLS))
+        .flatten()
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let definitions: Vec<_> = if session.harness == crate::pi_head::HARNESS {
+        pi_definitions(definitions, pi_order.ok_or_else(pi_order_unrecorded)?)?
+    } else {
+        definitions.iter().collect()
+    };
+    if definitions.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(definitions) = session
-        .frozen
-        .get(super::session_change::HOST_TOOLS)
-        .and_then(Value::as_array)
-        .filter(|definitions| !definitions.is_empty())
-    else {
-        return Ok(Vec::new());
-    };
     let providers = tool_providers(session, generation).ok_or_else(providers_unrecorded)?;
     definitions
         .iter()
@@ -166,6 +231,27 @@ fn plan_tools(
                 provider,
             )
             .with_tokens(crate::neutral::session::tool_tokens(model, definition)))
+        })
+        .collect()
+}
+
+fn pi_definitions<'a>(
+    definitions: &'a [Value],
+    names: &[String],
+) -> Result<Vec<&'a Value>, Refusal> {
+    let mut by_name = definitions
+        .iter()
+        .filter_map(|tool| Some((tool["name"].as_str()?, tool)))
+        .collect::<BTreeMap<_, _>>();
+    if by_name.len() != definitions.len() || names.len() != definitions.len() {
+        return Err(pi_order_unrecorded());
+    }
+    names
+        .iter()
+        .map(|name| {
+            by_name
+                .remove(name.as_str())
+                .ok_or_else(pi_order_unrecorded)
         })
         .collect()
 }

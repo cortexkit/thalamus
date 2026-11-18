@@ -449,6 +449,7 @@ pub const GROUPS_PI: &[&str] = &[
     // is kept across a restart ([`Runner::describe_restart_survival`]).
     groups::INTERRUPT_REASON,
     groups::FORK_ANSWER,
+    groups::PLAN_VIEW,
 ];
 /// `description` (a host's `role.describe`) with `restart_survival` declared. The
 /// contract accepts that capability only beside `interrupt_reason` and `live_events`,
@@ -538,10 +539,6 @@ fn note_taking_delivery_modes(cleared: bool) -> Vec<String> {
     .map(str::to_owned)
     .to_vec()
 }
-/// Pi's runner doesn't serve `session.plan_view`: Pi offers each of the plan's tools that
-/// shares a name with one of its built-ins at that built-in's place, and the others in
-/// the order they entered its registry over the life of the process, so the module can't
-/// state the order the model is offered them.
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
@@ -552,6 +549,7 @@ pub const OPS_PI: &[&str] = &[
     ops::RUN_STATUS,
     ops::RUN_RESULT,
     ops::SESSION_READ,
+    ops::SESSION_PLAN_VIEW,
     ops::SESSION_HEAD,
     ops::SESSION_HISTORY,
     ops::SESSION_SUBSCRIBE,
@@ -1859,6 +1857,8 @@ pub struct Runner {
     cache: cache_policy::State,
     submitted: Mutex<BTreeMap<(String, String), structured::Submission>>,
     lifecycle: lifecycle::Lifecycle,
+    /// The tool order each Pi head reported for its installed plan, repopulated on attach.
+    pi_tool_orders: Mutex<BTreeMap<String, plan_view::PiToolOrder>>,
     late_landing_proofs: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
     history_changing_refusals: std::sync::atomic::AtomicU64,
@@ -2249,6 +2249,7 @@ impl Runner {
             dispatched_calls: Default::default(),
             cache: Default::default(),
             lifecycle,
+            pi_tool_orders: Mutex::default(),
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),

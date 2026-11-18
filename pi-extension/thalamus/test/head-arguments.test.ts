@@ -45,8 +45,10 @@ async function attached({ loadSchema = piSchema }: { loadSchema?: () => Promise<
   const definitions = new Map<string, Observed>();
   pi.registerTool = ((definition: Observed) => { definitions.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
   pi.setActiveTools = () => {};
+  pi.getActiveTools = () => [NOTE.name];
   const forwarded: unknown[] = [];
   const connection = fake<HeadSession["connection"]>({
+    setToolOrder: () => {},
     tool: async (request: { args: unknown }) => {
       forwarded.push(request.args);
       return { result: { outcome: "completed", result: { content: [{ type: "text", text: "stored" }] } } };

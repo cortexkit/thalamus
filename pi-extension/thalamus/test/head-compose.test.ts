@@ -83,6 +83,7 @@ function connector({ opened = {}, toolReply, eventsDelayMs = 0, surface }: {
         }
         return { accepted: true };
       },
+      setToolOrder() {},
       close() { closed = true; },
     }),
   };
@@ -116,7 +117,7 @@ async function managedPi(t: TestContext, { module = connector(), loadHelpers = a
   let activations = 0;
   let shutdowns = 0;
   Object.assign(host.pi, { getSettings: () => ({ compaction: { enabled: false }, cacheWarming: "off" }),
-    getAllTools: () => [], getCommands: () => [],
+    getAllTools: () => [], getCommands: () => [], getActiveTools: () => active ?? [],
     registerTool: (tool: Observed) => registered.push(tool), setActiveTools: (names: string[]) => { active = names; activations++; } });
   Object.assign(host.ctx, { cwd: "/project", model: { provider: "test", id: "model", api: "test", contextWindow: 100_000, maxTokens: 8_000 },
     ui: { notify: (message: string, level: unknown) => notices.push({ message, level }) }, shutdown: () => { shutdowns++; } });

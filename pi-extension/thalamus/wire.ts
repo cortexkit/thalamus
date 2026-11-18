@@ -97,6 +97,9 @@ export type ReportedModel = {
   max_output_tokens?: number;
 };
 
+// Pi's active tools, in declaration order, after installing a plan generation.
+export type PiToolOrder = { generation: number; names: string[] };
+
 // POST /pi/open (`pi_head::open`): attach a session.
 export type OpenBody = {
   session_id: string;
@@ -111,6 +114,7 @@ export type OpenBody = {
   // a Pi the `/thalamus-fork` command only then, since in a Pi without the command the
   // line would reach the model as a message.
   forks?: 1;
+  tool_order?: PiToolOrder;
 };
 
 // The window state the module answers an open with and on each watch: the window's
@@ -140,7 +144,7 @@ export type OpenState = WindowState & {
 export type OpenAnswer = OpenState & { session_token: string };
 
 // POST /bridge/v4/shim/watch: the window state, held until it changes.
-export type WatchBody = { after_seq: number };
+export type WatchBody = { after_seq: number; tool_order?: PiToolOrder };
 
 // POST /pi/step (`pi_head::step`): the session's compaction runs and the module answers
 // the request's render plan, a refusal, or nothing for a session that doesn't compact.
@@ -238,7 +242,7 @@ export type SurfaceAnswer = {
   // The cache policy of the run, or null for the auth plugin's own settings.
   cache?: CachePolicy | null;
 };
-export type ConfirmBody = { generation: number; verified: boolean; reason?: string };
+export type ConfirmBody = { generation: number; verified: boolean; reason?: string; tool_names?: string[] };
 // The surface in effect after the confirmation. `abort` names why the run must stop
 // before any model request, such as `host_relaunch_failed`.
 export type ConfirmAnswer = SurfaceAnswer & { abort?: string };

@@ -92,6 +92,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "admission_reports",
         "interrupt_reason",
         "fork_answer",
+        "plan_view",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =

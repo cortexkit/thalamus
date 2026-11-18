@@ -1381,6 +1381,18 @@ impl Runner {
         verified: bool,
         reason: &str,
     ) -> Result<Value, Refusal> {
+        self.confirm_surface_with_order(session_ref, generation, verified, reason, None)
+            .await
+    }
+
+    pub(crate) async fn confirm_surface_with_order(
+        &self,
+        session_ref: &str,
+        generation: u64,
+        verified: bool,
+        reason: &str,
+        pi_names: Option<Vec<String>>,
+    ) -> Result<Value, Refusal> {
         let _guard = self.lock(session_ref).await;
         let mut session = self
             .session(session_ref)?
@@ -1390,6 +1402,15 @@ impl Runner {
             pending.generation == generation && ready(&session, pending, self.now())
         }) else {
             // A newer change replaced it, or it already applied: install what is current.
+            if verified && session.baseline.applied_generation == generation {
+                // A retried Pi confirmation can be the first report after a module restart.
+                if let Some(names) = pi_names {
+                    self.pi_tool_orders.lock().unwrap().insert(
+                        session_ref.to_owned(),
+                        super::plan_view::PiToolOrder { generation, names },
+                    );
+                }
+            }
             tracing::info!(target: "runner", session = %session_ref, generation,
                 "an install report named no pending change; answered the surface in effect");
             return Ok(surface(&session));
@@ -1442,7 +1463,17 @@ impl Runner {
                 declared_before,
             )
             .map_err(|error| Refusal::transient(&error.to_string()))?;
+            if let Some(names) = pi_names {
+                self.pi_tool_orders.lock().unwrap().insert(
+                    session_ref.to_owned(),
+                    super::plan_view::PiToolOrder { generation, names },
+                );
+            }
             return Ok(applied);
+        }
+        if session.harness == crate::pi_head::HARNESS {
+            // Putting the old tool set back can change its order: Pi appends re-added names.
+            self.pi_tool_orders.lock().unwrap().remove(session_ref);
         }
         if pending.required {
             session.change.relaunch_abort = Some(reason.to_owned());

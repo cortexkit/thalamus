@@ -3,7 +3,7 @@ import test from "node:test";
 import { callKey, registerPlanTools } from "../head/tools.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
 import type { ExtensionAPI, SessionEntry, ToolInfo } from "../host.ts";
-import type { ConfirmBody, DivergedBody, StepRefusedBody, SurfaceBody, ToolCallKey, ToolExecuteBody } from "../wire.ts";
+import type { ConfirmBody, DivergedBody, PiToolOrder, StepRefusedBody, SurfaceBody, ToolCallKey, ToolExecuteBody } from "../wire.ts";
 import { fakePi } from "./fake-pi.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
@@ -29,6 +29,7 @@ function rig({ surface, confirm, override, model }: {
   pi.getActiveTools = () => [...active];
   pi.getAllTools = () => fake<ToolInfo[]>([...definitions.values()].map(({ name, description, parameters }) => ({ name, description, parameters })));
   const confirmed: ConfirmBody[] = [];
+  const orders: PiToolOrder[] = [];
   const diverged: DivergedBody[] = [];
   const refused: StepRefusedBody[] = [];
   const notices: string[] = [];
@@ -46,6 +47,7 @@ function rig({ surface, confirm, override, model }: {
     surface: async (request: SurfaceBody) => surface!(request),
     surfaceDiverged: async (request: DivergedBody) => { diverged.push(request); return { accepted: true }; },
     confirmSurface: async (request: ConfirmBody) => { confirmed.push(request); return confirm!(request); },
+    setToolOrder: (order: PiToolOrder) => { orders.push(order); },
     stepRefused: async (request: StepRefusedBody) => { refused.push(request); return {}; },
     outageMs: () => 0,
   };
@@ -62,7 +64,7 @@ function rig({ surface, confirm, override, model }: {
   return {
     connection, definitions, ctx,
     active: () => active,
-    confirmed, diverged, refused, notices, aborted: () => aborted,
+    confirmed, orders, diverged, refused, notices, aborted: () => aborted,
     // One model request's `context_with_system`, its system messages declaring `tools`.
     async request(tools: { name: string; description: string; input_schema: unknown }[]) {
       const messages = [{ role: "system", content: "x", toolsAdded: tools.map((t) => ({ name: t.name, description: t.description, parameters: t.input_schema })) },
@@ -91,7 +93,8 @@ test("a_due_change_is_installed_read_back_and_confirmed_at_the_runs_start", asyn
   assert.deepEqual(r.active(), ["read", "knowhow"]);
   assert.equal(await r.run(), "NEW SYSTEM");
   assert.deepEqual(r.active(), ["read"], "the dropped tool is no longer offered");
-  assert.deepEqual(r.confirmed, [{ generation: 1, verified: true }]);
+  assert.deepEqual(r.confirmed, [{ generation: 1, verified: true, tool_names: ["read"] }]);
+  assert.deepEqual(r.orders, [{ generation: 0, names: ["read", "knowhow"] }, { generation: 1, names: ["read"] }]);
   assert.equal(r.aborted(), 0);
 });
 
@@ -139,7 +142,7 @@ test("a_confirmation_whose_answer_was_lost_is_asked_again", async () => {
   } });
   await r.start();
   assert.equal(await r.run(), "NEW SYSTEM");
-  assert.deepEqual(r.confirmed, [{ generation: 1, verified: true }, { generation: 1, verified: true }],
+  assert.deepEqual(r.confirmed, Array(2).fill({ generation: 1, verified: true, tool_names: ["read"] }),
     "the same report is sent again");
   assert.equal(r.aborted(), 0);
   await r.request(changed.tools);
@@ -170,7 +173,7 @@ test("a_run_whose_install_is_never_confirmed_stops_and_the_install_stays_pending
   reachable = true;
   assert.equal(await r.run(), "NEW SYSTEM");
   assert.equal(r.confirmed.length, 4);
-  assert.deepEqual(r.confirmed.at(-1), { generation: 1, verified: true });
+  assert.deepEqual(r.confirmed.at(-1), { generation: 1, verified: true, tool_names: ["read"] });
   assert.equal(r.aborted(), 2);
   await r.request(changed.tools);
   assert.equal(r.aborted(), 2, "the confirmed run's request goes on");
@@ -269,9 +272,11 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
   const pi = fakePi();
   pi.registerTool = ((definition: Observed) => { definitions.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
   pi.setActiveTools = () => {};
+  pi.getActiveTools = () => ["read"];
   const definitions = new Map<string, Observed>();
   const limited = { ...tool("read"), reply: { max_ms: 1_000 } };
   const connection = fake<HeadSession["connection"]>({
+    setToolOrder: () => {},
     tool: async () => ({ pending: true }),
     // Each wait spans 20 s of the clock, all of it while the module was away, until the
     // fourth answers.
@@ -295,6 +300,7 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
   waits = 0;
   clock = 0;
   const reachable = fake<HeadSession["connection"]>({
+    setToolOrder: () => {},
     tool: async () => ({ pending: true }),
     waitTool: async () => { waits += 1; clock += 20_000; return { pending: true }; },
     cancelTool: async (request: unknown) => { cancels.push(request); return { accepted: true }; },
@@ -304,6 +310,7 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
   const registered = new Map<string, Observed>();
   other.registerTool = ((definition: Observed) => { registered.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
   other.setActiveTools = () => {};
+  other.getActiveTools = () => ["read"];
   registerPlanTools(other, { session: () => fake<HeadSession>({ connection: reachable, initial: { surface_generation: 0, tools: [limited] } }),
     loadSchema: async () => fake({}), now: () => clock }).attached("s");
   await assert.rejects(registered.get("read").execute("c1", {}, undefined, undefined, ctx), /deadline/);

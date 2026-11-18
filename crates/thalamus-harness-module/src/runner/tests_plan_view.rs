@@ -106,6 +106,49 @@ fn providers(view: &Value) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn pi_view_uses_the_reported_order_and_requires_the_exact_tool_set() {
+    let f = in_place();
+    started(&f, worker_plan()).await;
+    let mut session = f.runner.session(&key()).unwrap().unwrap();
+    session.harness = crate::pi_head::HARNESS.into();
+    let view = |order: Option<&[String]>| {
+        super::super::plan_view::plan_view_of(&session, None, None, order)
+    };
+    let mut names = [
+        "read",
+        "bash",
+        "edit",
+        "ask",
+        "browser_use",
+        "computer_use",
+        "knowhow",
+        "sidekick",
+    ]
+    .map(str::to_owned);
+    let shown = serde_json::to_value(view(Some(&names)).unwrap()).unwrap();
+    assert_eq!(
+        providers(&shown)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        names
+    );
+    let assert_not_ready = |error: Refusal| {
+        assert_eq!(error.code, errors::TRANSIENT);
+        assert_eq!(
+            error.detail,
+            Some(json!({"cause": "awaiting_plan_applied"}))
+        );
+    };
+    assert_not_ready(view(None).unwrap_err());
+    assert_not_ready(view(Some(&names[..7])).unwrap_err());
+    names[7] = "not_in_the_plan".into();
+    assert_not_ready(view(Some(&names)).unwrap_err());
+    names[7] = names[0].clone();
+    assert_not_ready(view(Some(&names)).unwrap_err());
+}
+
+#[tokio::test]
 async fn a_session_without_an_applied_plan_is_refused_no_plan() {
     let f = in_place();
     // No session at all.
@@ -625,9 +668,10 @@ async fn a_note_of_several_texts_is_served_in_the_order_the_model_got_them() {
             at_ms: 1,
             lost_at_ms: None,
         });
-    let view =
-        serde_json::to_value(super::super::plan_view::plan_view_of(&session, None, None).unwrap())
-            .unwrap();
+    let view = serde_json::to_value(
+        super::super::plan_view::plan_view_of(&session, None, None, None).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         view["pending"],
         json!({"generation": generation + 1, "notes": [texts[0], texts[1]]}),
@@ -636,9 +680,10 @@ async fn a_note_of_several_texts_is_served_in_the_order_the_model_got_them() {
     // A note whose message a later request no longer carried (`lost_at_ms`) isn't
     // listed on requests any more, so the model isn't told.
     session.change.notes[0].lost_at_ms = Some(2);
-    let view =
-        serde_json::to_value(super::super::plan_view::plan_view_of(&session, None, None).unwrap())
-            .unwrap();
+    let view = serde_json::to_value(
+        super::super::plan_view::plan_view_of(&session, None, None, None).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         view["pending"],
         json!({"generation": generation + 1}),
