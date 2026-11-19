@@ -128,8 +128,10 @@ impl ForkHost for ClaudeCodeHost {
         let lane = self
             .fork_lane()
             .ok_or_else(|| Refusal::transient("the Claude Code gateway isn't running"))?;
+        let deadline = tokio::time::Instant::now() + self.forks().ask_limit();
         let base = lane
-            .base(&fork.session_ref, fork.based_at_ms)
+            .wait_base(&fork.session_ref, fork.based_at_ms, deadline)
+            .await
             .ok_or_else(|| {
                 base_unavailable("none of the head's requests as of the fork's preparation is kept")
             })?;
@@ -161,7 +163,7 @@ impl ForkHost for ClaudeCodeHost {
             question,
             max_tokens,
             account: flight.admitted().map(|admitted| admitted.account),
-            limit: self.forks().ask_limit(),
+            limit: deadline.saturating_duration_since(tokio::time::Instant::now()),
             stop: &stop,
         };
         if let Some(run) = tool_run {

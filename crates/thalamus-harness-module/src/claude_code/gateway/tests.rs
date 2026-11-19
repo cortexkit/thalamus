@@ -520,6 +520,7 @@ pub(crate) struct Provider {
     pub(crate) replies: Arc<Mutex<VecDeque<Reply>>>,
     pub(crate) pace: Arc<Mutex<Option<std::time::Duration>>>,
     holds: Arc<Mutex<Vec<StreamHold>>>,
+    pub(crate) headers_held: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 struct StreamHold {
@@ -567,6 +568,8 @@ pub(crate) async fn provider() -> Provider {
     let replies: Arc<Mutex<VecDeque<Reply>>> = Arc::default();
     let pace: Arc<Mutex<Option<std::time::Duration>>> = Arc::default();
     let holds: Arc<Mutex<Vec<StreamHold>>> = Arc::default();
+    let headers_held: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>> = Arc::default();
+    let header_hold = headers_held.clone();
     let (record, queue, paced, held) = (
         received.clone(),
         replies.clone(),
@@ -575,15 +578,18 @@ pub(crate) async fn provider() -> Provider {
     );
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let header_hold = header_hold.clone();
             let (record, queue, paced, held) =
                 (record.clone(), queue.clone(), paced.clone(), held.clone());
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                    let header_hold = header_hold.clone();
                     let (record, queue, paced, held) =
                         (record.clone(), queue.clone(), paced.clone(), held.clone());
                     async move {
                         let (parts, body) = request.into_parts();
                         let body = body.collect().await.unwrap().to_bytes().to_vec();
+                        let headers = header_hold.lock().unwrap().take();
                         record.lock().unwrap().push(Received {
                             path: parts.uri.to_string(),
                             headers: parts.headers,
@@ -594,6 +600,9 @@ pub(crate) async fn provider() -> Provider {
                             .unwrap()
                             .pop_front()
                             .unwrap_or_else(default_reply);
+                        if let Some(held) = headers {
+                            held.notified().await;
+                        }
                         let pause = *paced.lock().unwrap();
                         let holds = std::mem::take(&mut *held.lock().unwrap());
                         let body = if pause.is_none() && holds.is_empty() {
@@ -641,6 +650,7 @@ pub(crate) async fn provider() -> Provider {
         replies,
         pace,
         holds,
+        headers_held,
     }
 }
 

@@ -126,8 +126,23 @@ impl ForkLane {
     /// the session sent at or before then, still kept, with the head's answer to it when
     /// that answer was whole by then, finished its turn and asks for no tool. `None` when
     /// none of that moment is kept.
+    #[cfg(test)]
     pub(crate) fn base(&self, session_ref: &str, at_ms: u64) -> Option<ForkBase> {
         let request = self.kept.base(session_ref, at_ms)?;
+        let answer = request.answer_by(at_ms);
+        Some(ForkBase { request, answer })
+    }
+
+    pub(crate) async fn wait_base(
+        &self,
+        session_ref: &str,
+        at_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> Option<ForkBase> {
+        let sent = self.kept.sent(session_ref, at_ms)?;
+        let request = tokio::time::timeout_at(deadline, sent.wait())
+            .await
+            .ok()??;
         let answer = request.answer_by(at_ms);
         Some(ForkBase { request, answer })
     }

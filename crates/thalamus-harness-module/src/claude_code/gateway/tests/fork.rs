@@ -64,6 +64,51 @@ async fn main_thread_requests_are_kept_as_sent_eight_per_session() {
 /// call in the reply ends the answer with the text before it, and the reply's usage and the
 /// login it went out on come back with it.
 #[tokio::test]
+async fn a_fork_does_not_base_on_an_older_request_while_headers_are_pending() {
+    let rig = rig().await;
+    let main = main_requests();
+    assert_eq!(
+        rig.send_captured(&main[0], |_| {}).await.status,
+        StatusCode::OK
+    );
+    let lane = rig.gateway.forks();
+    let released = Arc::new(tokio::sync::Notify::new());
+    *rig.provider.headers_held.lock().unwrap() = Some(released.clone());
+    let pending = rig.send_captured(&main[1], |_| {});
+    tokio::pin!(pending);
+    tokio::select! {
+        _ = &mut pending => panic!("the provider did not hold the response headers"),
+        _ = eventually(|| (rig.provider.received.lock().unwrap().len() == 2).then_some(())) => {}
+    }
+    let prepared = now_ms();
+    let picked_early = lane.base(SESSION_REF, prepared).is_some();
+    assert!(lane
+        .wait_base(SESSION_REF, prepared, tokio::time::Instant::now())
+        .await
+        .is_none());
+    let base = lane.wait_base(
+        SESSION_REF,
+        prepared,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    );
+    tokio::pin!(base);
+    assert!(futures_util::poll!(base.as_mut()).is_pending());
+    released.notify_one();
+    assert_eq!(pending.await.status, StatusCode::OK);
+    assert!(
+        !picked_early,
+        "a newer eligible head request is still waiting for headers"
+    );
+    let base = base.await.unwrap();
+    let received = rig.provider.received.lock().unwrap();
+    assert_eq!(base.body(), received[1].body);
+    assert!(
+        !base.answer_joins(),
+        "the reply was not complete at preparation"
+    );
+}
+
+#[tokio::test]
 async fn a_forks_request_extends_the_heads_and_its_tool_call_ends_the_answer() {
     let rig = rig().await;
     let main = main_requests();

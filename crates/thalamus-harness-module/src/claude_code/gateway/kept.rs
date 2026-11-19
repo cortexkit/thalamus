@@ -123,41 +123,117 @@ impl KeptRequest {
 /// Every hosted session's kept requests, oldest first.
 #[derive(Default)]
 pub(super) struct Kept {
-    sessions: Mutex<HashMap<String, VecDeque<Arc<KeptRequest>>>>,
+    sessions: Mutex<HashMap<String, VecDeque<Arc<Sent>>>>,
+}
+
+pub(super) struct Sent {
+    at_ms: u64,
+    headers: tokio::sync::watch::Sender<Headers>,
+}
+
+#[derive(Clone)]
+enum Headers {
+    Pending,
+    Kept(Arc<KeptRequest>),
+    Unavailable,
+}
+
+impl Sent {
+    pub(super) fn request(&self) -> Option<Arc<KeptRequest>> {
+        match &*self.headers.borrow() {
+            Headers::Kept(request) => Some(request.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn wait(&self) -> Option<Arc<KeptRequest>> {
+        let mut headers = self.headers.subscribe();
+        let ready = headers
+            .wait_for(|state| !matches!(state, Headers::Pending))
+            .await
+            .ok()?;
+        match &*ready {
+            Headers::Kept(request) => Some(request.clone()),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct Sending(Arc<Sent>);
+
+impl Sending {
+    pub(super) fn keep(self, request: KeptRequest) -> Arc<KeptRequest> {
+        debug_assert_eq!(self.0.at_ms, request.sent_at_ms);
+        let request = Arc::new(request);
+        self.0.headers.send_replace(Headers::Kept(request.clone()));
+        request
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.0.headers.send_if_modified(|state| {
+            if matches!(state, Headers::Pending) {
+                *state = Headers::Unavailable;
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 impl Kept {
-    /// Keep `request`, which session `session_ref` sent, dropping its oldest kept request
-    /// past [`KEPT`] and every session the module no longer hosts.
+    /// Make the send visible before waiting for headers. A fork must wait for this send
+    /// rather than use an older request, even if this send eventually fails.
+    pub(super) fn sending(
+        &self,
+        sessions: &dyn GatewaySessions,
+        session_ref: &str,
+        at_ms: u64,
+    ) -> Sending {
+        let sent = Arc::new(Sent {
+            at_ms,
+            headers: tokio::sync::watch::Sender::new(Headers::Pending),
+        });
+        let mut kept = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        kept.retain(|kept, _| kept == session_ref || sessions.hosts(kept));
+        let ring = kept.entry(session_ref.to_owned()).or_default();
+        ring.push_back(sent.clone());
+        while ring.len() > KEPT {
+            ring.pop_front();
+        }
+        Sending(sent)
+    }
+
+    #[cfg(test)]
     pub(super) fn keep(
         &self,
         sessions: &dyn GatewaySessions,
         session_ref: &str,
         request: KeptRequest,
     ) -> Arc<KeptRequest> {
-        let request = Arc::new(request);
-        let mut kept = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        kept.retain(|kept, _| kept == session_ref || sessions.hosts(kept));
-        let ring = kept.entry(session_ref.to_owned()).or_default();
-        ring.push_back(request.clone());
-        while ring.len() > KEPT {
-            ring.pop_front();
-        }
-        request
+        self.sending(sessions, session_ref, request.sent_at_ms)
+            .keep(request)
     }
 
     /// The newest request session `session_ref` sent at or before `at_ms`, if it is still
     /// kept. A session that has sent more than [`KEPT`] requests since then keeps none of
     /// that moment, and never answers a newer one in its place.
-    pub(super) fn base(&self, session_ref: &str, at_ms: u64) -> Option<Arc<KeptRequest>> {
+    pub(super) fn sent(&self, session_ref: &str, at_ms: u64) -> Option<Arc<Sent>> {
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)?
             .iter()
             .rev()
-            .find(|request| request.sent_at_ms <= at_ms)
+            .find(|request| request.at_ms <= at_ms)
             .cloned()
+    }
+
+    #[cfg(test)]
+    pub(super) fn base(&self, session_ref: &str, at_ms: u64) -> Option<Arc<KeptRequest>> {
+        self.sent(session_ref, at_ms)?.request()
     }
 
     /// The model the newest kept request of session `session_ref` named.
@@ -166,7 +242,9 @@ impl Kept {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)?
-            .back()
+            .iter()
+            .rev()
+            .find_map(|sent| sent.request())
             .map(|request| request.model.clone())
     }
 
@@ -185,7 +263,11 @@ impl Kept {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
-            .map(|ring| ring.iter().map(|request| request.sent_at_ms).collect())
+            .map(|ring| {
+                ring.iter()
+                    .filter_map(|sent| sent.request().map(|request| request.sent_at_ms))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }

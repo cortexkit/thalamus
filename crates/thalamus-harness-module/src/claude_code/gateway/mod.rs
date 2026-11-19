@@ -1054,10 +1054,16 @@ async fn serve(
         Some(account),
     );
     let sent_at_ms = step_now_ms();
+    let mut sending = None;
     let mut renewed = false;
     let response = loop {
         let headers =
             forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
+        let _sending = sending.get_or_insert_with(|| {
+            state
+                .kept
+                .sending(&*state.sessions, &hosted.session_ref, sent_at_ms)
+        });
         let response = state
             .sender
             .send(&chosen.lease.upstream, path, headers, outbound.clone())
@@ -1092,19 +1098,19 @@ async fn serve(
     };
     // Kept once the provider has answered it, as sent: a fork of the session may be based
     // on it, with the reply that comes back for it.
-    let kept = state.kept.keep(
-        &*state.sessions,
-        &hosted.session_ref,
-        kept::KeptRequest::new(
-            outbound.clone(),
-            &parts.headers,
-            path,
-            model,
-            sent_at_ms,
-            chosen.lease.account.clone(),
-        )
-        .with_generation(handed),
-    );
+    let kept = sending
+        .expect("the provider answered a registered send")
+        .keep(
+            kept::KeptRequest::new(
+                outbound.clone(),
+                &parts.headers,
+                path,
+                model,
+                sent_at_ms,
+                chosen.lease.account.clone(),
+            )
+            .with_generation(handed),
+        );
 
     let status = response.status();
     let attempt = payer::answered(
