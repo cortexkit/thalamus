@@ -673,6 +673,49 @@ async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_st
 /// A plan with no tools, for a launch whose tools a test never calls.
 struct NoTools;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_closes_all_claude_inputs_before_waiting_for_exit() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let server = crate::claude_code::mcp::Server::new();
+    let mut children = Vec::new();
+    for key in ["first", "second", "third"] {
+        let root = dir.path().join(key);
+        std::fs::create_dir_all(&root).unwrap();
+        let session = session(&host, &root);
+        std::fs::create_dir_all(&session.folder).unwrap();
+        host.sessions
+            .lock()
+            .unwrap()
+            .insert(key.into(), session.clone());
+        let executable = script(&session.folder, "waiting", "exec sleep 600");
+        let started = start_script(&script_spec(&session.folder, executable)).await;
+        let registration = registered(&session, &server);
+        install(&session, started, server.clone(), registration, Weak::new());
+        children.push((session.clone(), session.running().unwrap()));
+    }
+    let stop = host.shutdown();
+    tokio::pin!(stop);
+    assert!(futures_util::poll!(stop.as_mut()).is_pending());
+    let states = children
+        .iter()
+        .map(|(session, live)| {
+            (
+                session.closed.load(Ordering::SeqCst),
+                live.stdin.try_lock().unwrap().is_none(),
+            )
+        })
+        .collect::<Vec<_>>();
+    // Wait for every child to stop even on a regression so no fake child outlives the test.
+    stop.await;
+    assert_eq!(
+        states,
+        [(true, true); 3],
+        "every child must see EOF before shutdown waits for any one child"
+    );
+}
+
 #[async_trait::async_trait]
 impl crate::claude_code::mcp::PlanTools for NoTools {
     async fn list(&self) -> Result<Vec<Value>, &'static str> {

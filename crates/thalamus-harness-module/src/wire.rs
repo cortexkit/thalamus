@@ -1562,8 +1562,7 @@ pub(crate) async fn stop_for(
                     tracing::warn!(%error, "runner shutdown did not close every Claude Code run");
                 }
             }
-            stop_claude_code.await;
-            release_held.await;
+            tokio::join!(biased; stop_claude_code, release_held);
         }
         // The Pi heads are closed to new runs and dispatch first, so a head that sends
         // while the runner seals starts nothing. Then every active run is sealed, and only
@@ -1571,8 +1570,7 @@ pub(crate) async fn stop_for(
         crate::drain::Row::StopHosts => {
             close_pi();
             shutdown_with_hosts(runner, async {
-                stop_held.await;
-                stop_claude_code.await;
+                tokio::join!(biased; stop_held, stop_claude_code);
             })
             .await;
         }

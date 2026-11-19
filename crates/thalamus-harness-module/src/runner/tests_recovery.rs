@@ -468,6 +468,25 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
 }
 
 #[tokio::test]
+async fn a_pending_claude_stop_does_not_delay_releasing_held_hosts() {
+    let (released, mut observed) = tokio::sync::oneshot::channel();
+    let stop = crate::wire::stop_for(
+        crate::drain::Row::KeepHosts,
+        None,
+        || panic!("a carry restart closed Pi"),
+        async { panic!("a carry restart stopped its held hosts") },
+        async { released.send(()).unwrap() },
+        std::future::pending(),
+    );
+    tokio::pin!(stop);
+    assert!(futures_util::poll!(stop.as_mut()).is_pending());
+    assert!(
+        matches!(observed.try_recv(), Ok(())),
+        "held hosts must be released while the Claude stop is still pending"
+    );
+}
+
+#[tokio::test]
 async fn a_pending_pi_stop_does_not_keep_the_server_from_stopping_after_sealing() {
     let f = fixture();
     let sent = f

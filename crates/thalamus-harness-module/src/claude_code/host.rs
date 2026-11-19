@@ -980,6 +980,7 @@ pub struct ClaudeCodeHost {
     runner: OnceLock<Weak<Runner>>,
     version_checked: tokio::sync::Mutex<bool>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    closing: AtomicBool,
     /// [`CLAUDE_CODE_BARRIER`], which tests shorten.
     barrier_bound: Mutex<Duration>,
     /// The questions this host's forks are asking now (`runner::fork::claude_code`).
@@ -1012,6 +1013,7 @@ impl ClaudeCodeHost {
             runner: OnceLock::new(),
             version_checked: tokio::sync::Mutex::new(false),
             sessions: Mutex::new(HashMap::new()),
+            closing: AtomicBool::new(false),
             barrier_bound: Mutex::new(CLAUDE_CODE_BARRIER),
             forks: Arc::default(),
             fork_lane: RwLock::new(None),
@@ -1239,6 +1241,7 @@ impl ClaudeCodeHost {
     /// Stop every session's process and forget the sessions, as the module does when it
     /// stops: each session resumes from its file when the next module relaunches it.
     pub async fn shutdown(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         let sessions: Vec<Arc<Session>> = self
             .sessions
             .lock()
@@ -1246,11 +1249,17 @@ impl ClaudeCodeHost {
             .drain()
             .map(|(_, session)| session)
             .collect();
-        for session in sessions {
+        for session in &sessions {
             session.closed.store(true, Ordering::SeqCst);
             session.wake.notify_one();
-            Self::stop_process(&session).await;
         }
+        // The caller bounds the whole shutdown, so a child waiting for a signal must
+        // not prevent the other children from starting to stop.
+        futures_util::future::join_all(sessions.iter().map(|session| async move {
+            let _start = session.starting.lock().await;
+            Self::stop_process(session).await;
+        }))
+        .await;
     }
 
     fn runner(&self) -> Option<Arc<Runner>> {
@@ -4578,11 +4587,16 @@ impl Host for ClaudeCodeHost {
             image_notes: super::journal::image_note::Notes::for_session(&file, rules),
             continuations_out: super::journal::held_continuation::applies(rules),
         });
-        let replaced = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key.to_owned(), session.clone());
+        let replaced = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if self.closing.load(Ordering::SeqCst) {
+                return Err(refusal(
+                    "host_unavailable",
+                    "the Claude Code host is shutting down",
+                ));
+            }
+            sessions.insert(key.to_owned(), session.clone())
+        };
         if let Some(replaced) = replaced {
             replaced.closed.store(true, Ordering::SeqCst);
             replaced.wake.notify_one();

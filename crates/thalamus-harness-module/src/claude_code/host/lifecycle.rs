@@ -102,6 +102,9 @@ impl ClaudeCodeHost {
     /// [`StartError::Held`].
     pub(super) async fn ensure_running(&self, session: &Arc<Session>) -> Result<u64, StartError> {
         let _start = session.starting.lock().await;
+        if self.closing.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
+            return Err("the Claude Code session is closing".into());
+        }
         #[cfg(test)]
         if PLAYED_PROCESSES
             .lock()
@@ -182,6 +185,10 @@ impl ClaudeCodeHost {
             .map_err(|refusal| refusal.message)?
             .ok_or("the runner holds no record of the session")?;
         let owner = super::billing::owner_principal(&record.owner.principal)?;
+        // The earlier-process and version checks above can outlast the start of shutdown.
+        if self.closing.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
+            return Err("the Claude Code session is closing".into());
+        }
         // The launch's MCP token and secret are registered before Claude Code starts, so its
         // first tool listing and model request find them. Its calls run in a lane of the
         // tools this process is started with. Requests carrying an earlier launch's secret
@@ -390,6 +397,9 @@ impl ClaudeCodeHost {
     /// would garble the next one, and its exit ends the turn it ran and every prompt it
     /// held.
     pub(super) async fn write(&self, session: &Arc<Session>, line: &str) -> Result<(), WriteError> {
+        if self.closing.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
+            return Err(WriteError::NotRunning);
+        }
         #[cfg(test)]
         if PLAYED_PROCESSES
             .lock()
@@ -403,6 +413,9 @@ impl ClaudeCodeHost {
         let live = session.running().ok_or(WriteError::NotRunning)?;
         let written = tokio::time::timeout(WRITE_GRACE, async {
             let mut stdin = live.stdin.lock().await;
+            if self.closing.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
+                return Err(WriteError::NotRunning);
+            }
             let pipe = stdin.as_mut().ok_or(WriteError::NotRunning)?;
             write_line(pipe, line).await.map_err(|error| {
                 // A pipe that failed once may have taken part of the line.
