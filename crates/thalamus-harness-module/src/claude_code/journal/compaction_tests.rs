@@ -472,6 +472,36 @@ fn the_messages_a_marker_cut_off_are_served_in_claude_codes_bytes() {
     assert_eq!(journal.marker_messages(other, None).unwrap(), None);
 }
 
+/// A request after a marker asks for the messages the marker cut off at every step. A
+/// read that names the same messages answers them without reading their lines again; a
+/// read from another cut reads the lines it hasn't read.
+#[test]
+fn a_repeated_marker_read_reads_no_line_again() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let (file, _) = compacted();
+    let journal = file.journal(&dir);
+    let first = journal.marker_messages(MARKER, Some("msg_1")).unwrap();
+    let read = journal.wire_reads.load(Relaxed);
+    assert_eq!(read, 4, "the first read reads each message's line");
+    assert_eq!(
+        journal.marker_messages(MARKER, Some("msg_1")).unwrap(),
+        first
+    );
+    assert_eq!(
+        journal.wire_reads.load(Relaxed),
+        read,
+        "the same messages are read once"
+    );
+    let all = journal.marker_messages(MARKER, None).unwrap().unwrap();
+    assert_eq!(all.len(), 7);
+    assert_eq!(
+        journal.wire_reads.load(Relaxed),
+        read + 7,
+        "another cut reads its messages"
+    );
+}
+
 /// A boundary with no request since the one before it keeps nothing twice; a boundary
 /// whose first message isn't the runner's marker form leaves that message as Claude Code
 /// sent it, and names no marker.

@@ -402,6 +402,26 @@ pub struct Journal {
     /// The part id of each block of a message as served, by the message's hash, kept once
     /// read ([`Self::known`]).
     part_ids: HashMap<Hash, Vec<Option<String>>>,
+    /// The messages [`Self::marker_messages`] last answered, with what they were read
+    /// from. Every request after a compaction marker asks for the same messages (those
+    /// after the message where the applied view's summary ends, up to the marker) until
+    /// the view ends its summary elsewhere or Claude Code writes another marker, and
+    /// reading them means reading and parsing each one's line from the file again.
+    marker_read: std::sync::Mutex<Option<MarkerRead>>,
+    /// How many message lines [`Self::wire_bytes`] read, for the tests that check a
+    /// repeated marker read reads none.
+    #[cfg(test)]
+    wire_reads: std::sync::atomic::AtomicUsize,
+}
+
+/// Messages read for a compaction marker ([`Journal::marker_messages`]): the marker's
+/// text, the messages' hashes with the offset of the line each was read from, and their
+/// bytes. A later read for the same marker naming the same messages read from the same
+/// lines answers the same bytes, since the file is only ever appended to.
+struct MarkerRead {
+    marker: String,
+    from: Vec<(Hash, u64)>,
+    messages: Vec<Vec<u8>>,
 }
 
 /// The `attachment` row type Claude Code records the system prompt it sends under, as
@@ -737,6 +757,9 @@ impl Journal {
             unmerged: HashMap::new(),
             carried_at: HashMap::new(),
             part_ids: HashMap::new(),
+            marker_read: Default::default(),
+            #[cfg(test)]
+            wire_reads: Default::default(),
             path,
             read_to: 0,
             lines: 0,
@@ -2079,12 +2102,40 @@ impl Journal {
         if start >= end {
             return Ok(Some(Vec::new()));
         }
+        let from = settled[start..end]
+            .iter()
+            .map(|kept| {
+                let offset = self
+                    .messages
+                    .get(&kept.hash)
+                    .map(|indexed| match &indexed.source {
+                        Source::Blob(span) | Source::Trimmed { span, .. } => span.offset,
+                        Source::Rows(spans) => spans.first().map_or(u64::MAX, |span| span.offset),
+                    });
+                (kept.hash, offset.unwrap_or(u64::MAX))
+            })
+            .collect::<Vec<_>>();
+        let mut kept = self
+            .marker_read
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(read) = kept
+            .as_ref()
+            .filter(|read| read.marker == marker && read.from == from)
+        {
+            return Ok(Some(read.messages.clone()));
+        }
         let mut file = self.open()?;
-        settled[start..end]
+        let messages = settled[start..end]
             .iter()
             .map(|kept| self.wire_bytes(&mut file, &kept.hash))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Some)
+            .collect::<Result<Vec<_>, _>>()?;
+        *kept = Some(MarkerRead {
+            marker: marker.to_owned(),
+            from,
+            messages: messages.clone(),
+        });
+        Ok(Some(messages))
     }
 
     /// Message `hash` in the bytes Claude Code 2.1.318 sends it in when it isn't a
@@ -2093,6 +2144,9 @@ impl Journal {
     /// front of a person's text starting with `/` kept, and no cache marker. A user or system message holding one plain
     /// text block goes as that text, as Claude Code sends it ([`served_form`]).
     fn wire_bytes(&self, file: &mut File, hash: &Hash) -> Result<Vec<u8>, JournalError> {
+        #[cfg(test)]
+        self.wire_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let indexed = self.messages.get(hash).ok_or_else(|| {
             JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
         })?;
