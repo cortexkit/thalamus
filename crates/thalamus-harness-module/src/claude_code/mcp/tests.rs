@@ -741,6 +741,96 @@ async fn claude_codes_cancel_stops_the_call_in_the_lane() {
     );
 }
 
+struct WaitingForKey {
+    lane: Arc<Fake>,
+    finding_key: tokio::sync::Notify,
+    key_ready: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl PlanTools for WaitingForKey {
+    async fn key(&self, _tool_use: &str) -> Result<CallKey, &'static str> {
+        self.finding_key.notify_one();
+        self.key_ready.notified().await;
+        Ok(CallKey {
+            key: None,
+            recorded: false,
+        })
+    }
+
+    async fn list(&self) -> Result<Vec<Value>, &'static str> {
+        self.lane.list().await
+    }
+
+    async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str> {
+        self.lane.step(step, call).await
+    }
+}
+
+async fn stop_during_attribution(release: bool) {
+    let served = serve().await;
+    let tools = Arc::new(WaitingForKey {
+        lane: Fake::new(vec![echo_tool()], Some(0), completed("ran")),
+        finding_key: tokio::sync::Notify::new(),
+        key_ready: tokio::sync::Notify::new(),
+    });
+    let token = served.server.admit("s1", tools.clone());
+    let url = served.listener.url.clone();
+    let call = request(
+        Method::POST,
+        Some(&token),
+        &message(
+            "tools/call",
+            json!(4),
+            call_params("echo", Some("toolu_wait"), None),
+        ),
+    );
+    let pending = tokio::spawn({
+        let url = url.clone();
+        async move { exchange(&url, call).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), tools.finding_key.notified())
+        .await
+        .expect("the call reached attribution");
+    if release {
+        served.server.release("s1");
+    } else {
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 4}});
+        assert_eq!(
+            exchange(&url, request(Method::POST, Some(&token), &cancel))
+                .await
+                .0,
+            StatusCode::ACCEPTED
+        );
+    }
+    tools.key_ready.notify_one();
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("the cancelled call ended")
+        .unwrap();
+    assert_eq!(
+        tools.lane.kinds(),
+        [],
+        "a stopped call must not reach the lane"
+    );
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(
+        body.is_empty(),
+        "a cancelled request has no JSON-RPC answer: {body}"
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_attribution_does_not_start_a_tool_call() {
+    stop_during_attribution(false).await;
+}
+
+#[tokio::test]
+async fn release_during_attribution_does_not_start_a_tool_call() {
+    stop_during_attribution(true).await;
+}
+
 /// A call runs apart from the stream that asked for it: a connection that drops under it
 /// (Claude Code's process gone, say) stops nothing, and the call is asked after until it
 /// settles, so its outcome is recorded for a repeat of its key to be answered.

@@ -179,7 +179,7 @@ struct Admitted {
     tools: Arc<dyn PlanTools>,
     /// The calls running for the session, by their JSON-RPC request id (as JSON text),
     /// each with the way to stop it.
-    calls: Mutex<HashMap<String, (u64, tokio::sync::oneshot::Sender<()>)>>,
+    calls: Mutex<Calls>,
     /// The event stream Claude Code opened with a `GET` for the server's own messages,
     /// while it is open: the newest one, if it opened more than one.
     events: Mutex<Option<tokio::sync::mpsc::Sender<Bytes>>>,
@@ -191,13 +191,70 @@ struct Admitted {
     runs: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
+#[derive(Default)]
+struct Calls {
+    closed: bool,
+    pending: HashMap<String, (u64, tokio::sync::oneshot::Sender<()>)>,
+}
+
+/// A request can be cancelled while its tool and key are still being resolved. Dropping
+/// the registration removes it even if the HTTP task is dropped during that lookup.
+struct Registration {
+    admission: Arc<Admitted>,
+    key: String,
+    number: u64,
+}
+
+impl Registration {
+    /// Dispatch and cancellation take the same lock, so a stop that wins the lock first
+    /// prevents this request from executing its tool.
+    fn begin(&self) -> bool {
+        self.admission
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending
+            .get(&self.key)
+            .is_some_and(|(number, _)| *number == self.number)
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.admission.forget(&self.key, self.number);
+    }
+}
+
 impl Admitted {
+    fn register(
+        self: &Arc<Self>,
+        id: &Value,
+    ) -> Option<(Registration, tokio::sync::oneshot::Receiver<()>)> {
+        let mut calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+        if calls.closed {
+            return None;
+        }
+        let key = id.to_string();
+        let number = CALLS.fetch_add(1, Ordering::Relaxed);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        calls.pending.insert(key.clone(), (number, stop));
+        Some((
+            Registration {
+                admission: self.clone(),
+                key,
+                number,
+            },
+            stopped,
+        ))
+    }
+
     /// Stop the call request `id` started, if it runs.
     fn stop(&self, id: &str) {
         let stop = self
             .calls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .pending
             .remove(id);
         if let Some((_, stop)) = stop {
             let _ = stop.send(());
@@ -262,7 +319,7 @@ impl Server {
             #[cfg(test)]
             runs: self.runs.clone(),
         });
-        let replaced = {
+        {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             let replaced: Vec<_> = sessions
                 .iter()
@@ -271,9 +328,8 @@ impl Server {
                 .collect();
             sessions.retain(|other| other.session != session);
             sessions.push(admitted);
-            replaced
-        };
-        self.retire(replaced);
+            self.retire(replaced);
+        }
         token
     }
 
@@ -282,7 +338,7 @@ impl Server {
     /// asks for them again by their keys. A newer token the session was admitted with
     /// stays served: that process may already run.
     pub fn revoke(&self, session: &str, token: &str) {
-        let revoked = {
+        {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             let revoked: Vec<_> = sessions
                 .iter()
@@ -290,30 +346,32 @@ impl Server {
                 .cloned()
                 .collect();
             sessions.retain(|other| !(other.session == session && secret_eq(&other.token, token)));
-            revoked
-        };
-        self.retire(revoked);
+            self.retire(revoked);
+        }
     }
 
     /// Stop serving `session`, which is no longer hosted: its token is refused from now
     /// on, and every call its admissions started is stopped, since no answer can reach a
     /// process that is gone.
     pub fn release(&self, session: &str) {
-        let mut released = self.take(session);
-        {
-            let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
-            retired.retain(|old| match old.upgrade() {
-                Some(old) if old.session == session => {
-                    released.push(old);
-                    false
-                }
-                Some(_) => true,
-                None => false,
-            });
-        }
-        for old in released {
-            old.stop_all();
-        }
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.retain(|active| {
+            if active.session == session {
+                active.stop_all();
+                false
+            } else {
+                true
+            }
+        });
+        let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
+        retired.retain(|old| match old.upgrade() {
+            Some(old) if old.session == session => {
+                old.stop_all();
+                false
+            }
+            Some(_) => true,
+            None => false,
+        });
     }
 
     /// Tell the process `session` (Claude Code's session id) runs that its tools changed,
@@ -353,20 +411,9 @@ impl Server {
         .unwrap_or(false)
     }
 
-    /// Take `session`'s admissions out of those served.
-    fn take(&self, session: &str) -> Vec<Arc<Admitted>> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let taken = sessions
-            .iter()
-            .filter(|other| other.session == session)
-            .cloned()
-            .collect();
-        sessions.retain(|other| other.session != session);
-        taken
-    }
-
     /// Keep `old` admissions reachable for [`Self::release`] while their calls run;
-    /// admissions whose calls all ended are forgotten here.
+    /// admissions whose calls all ended are forgotten here. The sessions lock stays held
+    /// during the move so release can't miss an admission between the two lists.
     fn retire(&self, old: Vec<Arc<Admitted>>) {
         let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
         retired.retain(|old| old.strong_count() > 0);
@@ -397,14 +444,9 @@ impl Server {
 impl Admitted {
     /// Stop every call running for the session.
     fn stop_all(&self) {
-        let stops: Vec<_> = self
-            .calls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
-            .map(|(_, (_, stop))| stop)
-            .collect();
-        for stop in stops {
+        let mut calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+        calls.closed = true;
+        for (_, (_, stop)) in calls.pending.drain() {
             let _ = stop.send(());
         }
     }
@@ -713,48 +755,39 @@ impl Admitted {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push((call_id.to_owned(), std::time::SystemTime::now()));
-        // The call's key comes first: a call that already has a record is answered from
-        // it whatever the plan says now, and one whose key can't be told runs nowhere.
-        let keyed = match self.tools.key(call_id).await {
-            Ok(keyed) => keyed,
-            Err(reason) => return json_response(&rpc_result(&id, reply::refusal(reason))),
+        let Some((registration, mut stopped)) = self.register(&id) else {
+            return status(StatusCode::FORBIDDEN);
         };
-        // No new call runs unless the session's plan names its tool, whatever asked for
-        // it; the plan's definition also says how long the call may run.
-        let tool = match self.tools.list().await {
-            Ok(tools) => tools.into_iter().find(|tool| tool["name"] == name),
-            Err(_) if keyed.recorded => None,
-            Err(reason) => return json_response(&rpc_result(&id, reply::refusal(reason))),
+        let prepared = tokio::select! {
+            biased;
+            _ = &mut stopped => return status(StatusCode::ACCEPTED),
+            prepared = self.prepare_call(call_id, name) => prepared,
         };
-        let tool = match tool {
-            Some(tool) => tool,
-            // A recorded call of a tool the plan no longer offers is still answered from
-            // its record, within the bound of a tool that declares none.
-            None if keyed.recorded => json!({"name": name}),
-            None => return json_response(&rpc_result(&id, reply::refusal(TOOL_NOT_SELECTED))),
+        let (keyed, tool) = match prepared {
+            Ok(prepared) => prepared,
+            Err(reason) => return json_response(&rpc_result(&id, reply::refusal(reason))),
         };
         let bound = reply::bound(&tool, &args);
         let mut call = json!({"call_id": call_id, "tool": name, "args": args});
-        if let Some(key) = keyed.key {
-            if !keyed.recorded {
-                self.tools.dispatched(&key);
-            }
+        let new_key = if let Some(key) = keyed.key {
             call["call_key"] = json!(key);
-        }
-        let key = id.to_string();
-        let number = CALLS.fetch_add(1, Ordering::Relaxed);
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        // A request id used again names a new request; the call the earlier one started
-        // runs on to its end, and Claude Code's cancel for the id reaches the newer one.
-        self.calls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key.clone(), (number, stop));
+            (!keyed.recorded).then_some(key)
+        } else {
+            None
+        };
         let (frames, stream) = tokio::sync::mpsc::channel::<Bytes>(8);
         #[cfg(test)]
         let runs = self.runs.clone();
         let _running = tokio::spawn(self.run(
-            key, number, id, call, tool, bound, progress, frames, stopped,
+            registration,
+            id,
+            call,
+            tool,
+            bound,
+            progress,
+            frames,
+            stopped,
+            new_key,
         ));
         #[cfg(test)]
         runs.lock()
@@ -777,6 +810,31 @@ impl Admitted {
             .expect("an event stream response")
     }
 
+    async fn prepare_call(
+        &self,
+        call_id: &str,
+        name: &str,
+    ) -> Result<(CallKey, Value), &'static str> {
+        // The call's key comes first: a call that already has a record is answered from
+        // it whatever the plan says now, and one whose key can't be told runs nowhere.
+        let keyed = self.tools.key(call_id).await?;
+        // No new call runs unless the session's tool list includes its tool. The tool
+        // definition also says how long the call may run.
+        let tool = match self.tools.list().await {
+            Ok(tools) => tools.into_iter().find(|tool| tool["name"] == name),
+            Err(_) if keyed.recorded => None,
+            Err(reason) => return Err(reason),
+        };
+        let tool = match tool {
+            Some(tool) => tool,
+            // A recorded call of a tool the plan no longer offers is still answered from
+            // its record, within the default timeout.
+            None if keyed.recorded => json!({"name": name}),
+            None => return Err(TOOL_NOT_SELECTED),
+        };
+        Ok((keyed, tool))
+    }
+
     fn step(&self, step: CallStep, call: &Value) -> Step {
         let tools = self.tools.clone();
         let call = call.clone();
@@ -789,8 +847,7 @@ impl Admitted {
     #[allow(clippy::too_many_arguments)]
     async fn run(
         self: Arc<Self>,
-        key: String,
-        number: u64,
+        registration: Registration,
         id: Value,
         call: Value,
         tool: Value,
@@ -798,7 +855,14 @@ impl Admitted {
         progress: Option<Value>,
         frames: tokio::sync::mpsc::Sender<Bytes>,
         mut stopped: tokio::sync::oneshot::Receiver<()>,
+        new_key: Option<String>,
     ) {
+        if !registration.begin() {
+            return;
+        }
+        if let Some(key) = &new_key {
+            self.tools.dispatched(key);
+        }
         // The stream's first bytes go out at once: Claude Code gives a request a minute to
         // its first byte.
         let _ = frames.send(Bytes::from_static(b": running\n\n")).await;
@@ -832,7 +896,7 @@ impl Admitted {
             }
         };
         drop(step);
-        self.forget(&key, number);
+        drop(registration);
         match end {
             End::Stopped => {
                 let _ = self.tools.step(CallStep::Stop, &call).await;
@@ -855,10 +919,11 @@ impl Admitted {
     fn forget(&self, key: &str, number: u64) {
         let mut calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
         if calls
+            .pending
             .get(key)
             .is_some_and(|(current, _)| *current == number)
         {
-            calls.remove(key);
+            calls.pending.remove(key);
         }
     }
 }
