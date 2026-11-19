@@ -19,7 +19,7 @@
 //! - `THALAMUS_SUBCONSCIOUS_ROOT`: a subconscious checkout at the daemon pin in
 //!   `Cargo.toml`, and optionally `THALAMUS_SUBCONSCIOUS_BIN`, its `ck-subc` build;
 //! - `THALAMUS_OPENCODE2_BIN`: OpenCode 2.3.2;
-//! - `THALAMUS_CLAUDE_CODE_BIN`: Claude Code 2.1.327, as `probes/claude-code-linux/fetch.sh`
+//! - `THALAMUS_CLAUDE_CODE_BIN`: Claude Code 2.1.328, as `probes/claude-code-linux/fetch.sh`
 //!   stages it;
 //! - `PI_BIN`: Pi 1.5.2.
 //!
@@ -104,7 +104,7 @@ impl Hosts {
         );
         let claude_code = staged(
             "THALAMUS_CLAUDE_CODE_BIN",
-            "Claude Code 2.1.327, as probes/claude-code-linux/fetch.sh stages it",
+            "Claude Code 2.1.328, as probes/claude-code-linux/fetch.sh stages it",
         );
         // The check the module's Claude Code host makes before its first session, under
         // the same private environment.

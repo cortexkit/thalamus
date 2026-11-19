@@ -217,7 +217,7 @@ stand-in model. Each needs its pinned version:
   and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`.
 - **Pi 1.5.2:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`.
-- **Claude Code 2.1.326:** `probes/claude-code-linux/fetch.sh <folder>`; set
+- **Claude Code 2.1.328:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`.
 
 Run the ones covering a change to a host, its plugin or its extension, for example:
