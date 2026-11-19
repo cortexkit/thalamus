@@ -132,6 +132,11 @@ struct HostedPi {
 /// and tries again.
 pub(crate) const RECOVERING: &str = "recovering";
 
+/// How many of the newest entries on Pi's active path the first look for an entry the
+/// line also holds goes through, when the path left the line's newest entry; each further
+/// look goes four times as far.
+const SHARED_LOOK: usize = 64;
+
 /// The hash a launch token is known by: lowercase hex SHA-256 of its text. A held Pi's
 /// holder record keeps only this, so a module instance that adopts the Pi can check its
 /// attach without the token itself ever being written down.
@@ -1325,6 +1330,9 @@ impl PiHeadHost {
     /// An idle Pi that holds queued messages instead holds the steers left unmatched when
     /// it holds at least as many, and their outcome is unknown when it holds fewer; an
     /// unmatched run-starting message waits while Pi holds anything queued.
+    /// `after` is the line's newest entry; when Pi's active path no longer holds it,
+    /// `shared` names the newest of the path's ids (given newest first) the line holds,
+    /// and the tail after that one is read instead.
     /// No session lock or store connection is held while either host read waits.
     pub(crate) async fn recover_handed(
         &self,
@@ -1332,6 +1340,7 @@ impl PiHeadHost {
         session: &SessionId,
         file: PathBuf,
         after: Option<String>,
+        shared: impl Fn(&[String]) -> Result<Option<String>, String>,
         unchanged: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         let Some((rpc, handing)) = self.attached.lock().unwrap().get(key).and_then(|current| {
@@ -1366,14 +1375,51 @@ impl PiHeadHost {
         let idle = state["isStreaming"] == false;
         let queued = state["pendingMessageCount"].as_u64().unwrap_or(0);
         let native = session.0.clone();
-        let rows = tokio::task::spawn_blocking(move || {
-            thalamus_harness_pi::content::Journal::new(&file, &native)
-                .path_after(Some(&after))
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "the stored Pi entry is no longer on its journal path".to_owned())
+        let mut journal = thalamus_harness_pi::content::Journal::new(&file, &native);
+        let (back, read) = tokio::task::spawn_blocking(move || {
+            let read = journal.path_after(Some(&after));
+            (journal, read)
         })
         .await
-        .map_err(|error| error.to_string())??;
+        .map_err(|error| error.to_string())?;
+        journal = back;
+        let rows = match read.map_err(|error| error.to_string())? {
+            Some(rows) => rows,
+            // The stored entry is no longer on Pi's active path: the path moved to another
+            // branch, which is no fault of the journal. A delivery Pi took since then is
+            // after the newest entry both the path and the line hold. Pi's path holding
+            // none of the line's entries is not this session's history, and is refused.
+            None => {
+                let mut look = SHARED_LOOK;
+                loop {
+                    let (back, newest) = tokio::task::spawn_blocking(move || {
+                        let newest = journal.newest_ids(look);
+                        (journal, newest)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    journal = back;
+                    let (ids, whole) = newest.map_err(|error| error.to_string())?;
+                    if let Some(fork) = shared(&ids)? {
+                        let (_, read) = tokio::task::spawn_blocking(move || {
+                            let read = journal.path_after(Some(&fork));
+                            (journal, read)
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                        break read.map_err(|error| error.to_string())?.ok_or_else(|| {
+                            "the Pi journal changed while its branch was read".to_owned()
+                        })?;
+                    }
+                    if whole {
+                        return Err(
+                            "Pi's journal path holds none of the session's stored entries".into(),
+                        );
+                    }
+                    look = look.saturating_mul(4);
+                }
+            }
+        };
         unchanged()?;
         let reference = self
             .attached

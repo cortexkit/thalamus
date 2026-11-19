@@ -249,6 +249,32 @@ async fn an_unreadable_adopted_tail_keeps_the_receipt_handed_and_refuses_adoptio
     assert_eq!(given_to_pi(&f, 2).await.len(), 2);
 }
 
+/// Pi's active path moved to another branch while the module was away: the handed prompt
+/// is a new child of an entry both branches share, and the line's newest entry is on the
+/// branch left behind. The prompt lands from the entries after the shared one, and intake
+/// then moves the line onto the new branch.
+#[tokio::test]
+async fn an_adopted_handoff_lands_on_a_branch_that_left_the_stored_entry() {
+    let mut f = fixture();
+    let text = "handed on another branch";
+    let handed = handed_after_history(&f, text).await;
+    let entry = append(&f, "branch-user", "old-user", &crate::pi_head::to_pi(text));
+    let (status, opened) = adopt(&mut f, &handed.key).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let landed = receipt(&f, &handed);
+    assert!(
+        matches!(landed.state, ReceiptState::Landed { .. }),
+        "{landed:?}"
+    );
+    assert_eq!(landed.host_metadata.unwrap().message_id.0, "branch-user");
+    intake(&f, &opened, &[entry]).await;
+    assert_eq!(
+        runs_of(&f, &handed.key, &["branch-user"]),
+        [Some(handed.run)]
+    );
+    assert_eq!(given_to_pi(&f, 2).await.len(), 2);
+}
+
 #[tokio::test]
 async fn adoption_reads_only_the_journal_tail_after_the_stored_entry() {
     let mut f = fixture();

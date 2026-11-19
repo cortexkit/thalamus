@@ -82,6 +82,11 @@ impl Runner {
             &thalamus_harness::contract::SessionId(session),
             file,
             after.clone(),
+            |ids| {
+                self.first_on_line(reference, ids)
+                    .map(|shared| shared.map(|(mid, _)| mid))
+                    .map_err(str::to_owned)
+            },
             || {
                 let unchanged = snapshot()?.is_some_and(|(current, now)| {
                     current.incarnation == record.incarnation
