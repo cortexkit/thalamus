@@ -7,9 +7,17 @@
 // rendered once, and the request is the two joined. What was sent goes out again as the
 // same objects, so its bytes can't change.
 //
-// The kept messages are rendered under one compaction view, one plan generation and one
-// compaction marker. When any of those changes, or the request no longer starts with the
-// kept messages (an undo), nothing kept can be used and the request is rendered in full.
+// The kept messages are rendered under one compaction view, one plan generation, one
+// compaction marker and one provider and model. When any of those changes, or the request
+// no longer starts with the kept messages (an undo), nothing kept can be used and the
+// request is rendered in full.
+//
+// Checking the first and the last kept message is enough because OpenCode 2.3.2 never
+// rewrites a completed message in place once a later one exists: its updates touch only
+// the reply being streamed and tool parts still running, and an undo deletes from the end.
+// What does change earlier messages is a switch of provider or model, which lowers every
+// earlier reply differently (signatures, reasoning); that is why the route is part of what
+// the kept messages were rendered under.
 //
 // A new message needs three things to be rendered: the numbers its parts show, which
 // `numberMessage` counts on from the last number given; the messages the module delivered
@@ -29,6 +37,11 @@ export type RenderedUnder = {
   generation: number | null;
   marker: string | null;
   epoch: number;
+  // The provider and model the request went to, as `provider/model`. What a request may
+  // carry differs by provider: Anthropic is never sent reasoning it didn't sign, which a
+  // request to another provider keeps. So kept messages are reused only for the same
+  // provider and model.
+  route: string;
 };
 
 // A session's last request: the messages OpenCode handed over (`handed`) and the messages
@@ -91,7 +104,7 @@ export type Appended = {
 // Why a request can't be joined from what was kept: one of these, or the module's reason
 // for answering a request in full (`Surface.held`).
 export type NotJoined =
-  | "nothing_kept" | "view_changed" | "plan_changed" | "marker_changed" | "epoch_changed" | "numbering_changed"
+  | "nothing_kept" | "route_changed" | "view_changed" | "plan_changed" | "marker_changed" | "epoch_changed" | "numbering_changed"
   | "earlier_messages_changed" | "numbers_unknown" | "result_without_call" | (string & {});
 
 // What a plugin that holds a session's last request tells the module about the next one
@@ -126,7 +139,8 @@ export type Prepared = {
 };
 
 const same = (a: RenderedUnder, b: RenderedUnder): NotJoined | undefined =>
-  a.numbered !== b.numbered ? "numbering_changed"
+  a.route !== b.route ? "route_changed"
+    : a.numbered !== b.numbered ? "numbering_changed"
     : a.view !== b.view ? "view_changed"
     : a.generation !== b.generation ? "plan_changed"
     : a.marker !== b.marker ? "marker_changed"
@@ -197,10 +211,12 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
     // so everything joining it needs. `under` is what this request renders under, or
     // undefined when that isn't known yet (the module hasn't been asked): the request is
     // then prepared under what the kept one was rendered under, which the module confirms
-    // or not (`Held`).
-    prepare(session: string, under: RenderedUnder | undefined, handed: readonly Message[]): Prepared | { not: NotJoined } {
+    // or not (`Held`). `route` is the provider and model this request goes to, which the
+    // request itself always tells.
+    prepare(session: string, under: RenderedUnder | undefined, handed: readonly Message[], route: string): Prepared | { not: NotJoined } {
       const last = kept.get(session);
       if (!last) return { not: "nothing_kept" };
+      if (last.under.route !== route) return { not: "route_changed" };
       const rendersUnder = under ?? last.under;
       const changed = same(last.under, rendersUnder);
       if (changed) return { not: changed };

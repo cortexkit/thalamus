@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Message } from "../render.ts";
+import { withoutUnsignedReasoning } from "../render.ts";
 import { createStitcher } from "../stitch.ts";
 import type { RenderedUnder } from "../stitch.ts";
 import { fake } from "./fakes.ts";
@@ -14,14 +15,14 @@ const reply = (id: string, text: string, call?: string) => message({
 });
 const result = (call: string, text: string) => message({ role: "tool", content: [{ type: "tool-result", id: call, name: "read", result: { type: "text", value: text } }] });
 
-const under: RenderedUnder = { numbered: true, view: 4, generation: 2, marker: null, epoch: 3 };
+const under: RenderedUnder = { numbered: true, view: 4, generation: 2, marker: null, epoch: 3, route: "anthropic/claude-opus-5-5" };
 const clean = (text: string) => text.replace(/^§\d+§ /, "");
 const asIs = { finish: (messages: readonly Message[]) => messages };
 // Join `handed` from what `stitcher` keeps for the session, as the hook does: prepare,
 // then render.
 function join(stitcher: ReturnType<typeof createStitcher>, session: string, renders: RenderedUnder | undefined, handed: readonly Message[],
   appended: { finish(messages: readonly Message[], calls: ReadonlyMap<string, number>): readonly Message[] } = asIs) {
-  const prepared = stitcher.prepare(session, renders, handed);
+  const prepared = stitcher.prepare(session, renders, handed, (renders ?? under).route);
   return "not" in prepared ? prepared : { messages: prepared.render(clean, appended), tail: prepared.tail, prepared };
 }
 const texts = (messages: readonly Message[]) => JSON.stringify(messages);
@@ -146,7 +147,7 @@ test("a kept request says what it holds and the numbers it counts for the new me
   stitcher.keep("ses", under, first, first, 8, head);
   const handed = [...first, reply("msg_2", "reading", "call_1"), result("call_1", "contents"), user("msg_3", "thanks")];
   // Prepared without knowing what the request renders under: under what the kept one was.
-  const prepared = stitcher.prepare("ses", undefined, handed);
+  const prepared = stitcher.prepare("ses", undefined, handed, under.route);
   assert.ok(!("not" in prepared));
   assert.deepEqual(prepared.held, {
     generation: 2, view: 4, epoch: 3, through: "msg_1",
@@ -162,11 +163,11 @@ test("a kept request says what it holds and the numbers it counts for the new me
   // Nothing is told for a kept request whose system text and tools aren't held, whose
   // next number isn't known, or that shows no numbers.
   stitcher.keep("ses", under, first, first, 8);
-  assert.equal((stitcher.prepare("ses", undefined, handed) as { held?: unknown }).held, undefined);
+  assert.equal((stitcher.prepare("ses", undefined, handed, under.route) as { held?: unknown }).held, undefined);
   stitcher.keep("ses", under, first, first, undefined, head);
-  assert.equal((stitcher.prepare("ses", undefined, first) as { held?: unknown }).held, undefined);
+  assert.equal((stitcher.prepare("ses", undefined, first, under.route) as { held?: unknown }).held, undefined);
   stitcher.keep("ses", { ...under, numbered: false }, first, first, undefined, head);
-  assert.equal((stitcher.prepare("ses", undefined, handed) as { held?: unknown }).held, undefined);
+  assert.equal((stitcher.prepare("ses", undefined, handed, under.route) as { held?: unknown }).held, undefined);
 });
 
 test("a kept request holds the messages it rendered from rows below OpenCode's compaction marker", () => {
@@ -178,8 +179,29 @@ test("a kept request holds the messages it rendered from rows below OpenCode's c
   const note = message({ role: "system", content: [{ type: "text", text: "a plan note" }] });
   const handed = [user("msg_mk", "summary"), user("msg_new", "after the marker")];
   stitcher.keep("ses", marked, handed, [below, note, ...handed], 8);
-  const prepared = stitcher.prepare("ses", marked, [...handed, user("msg_next", "more")]);
+  const prepared = stitcher.prepare("ses", marked, [...handed, user("msg_next", "more")], under.route);
   assert.ok(!("not" in prepared));
   assert.ok(prepared.holds("msg_old"), "the note's message is in what went out");
   assert.ok(prepared.holds("msg_new") && !prepared.holds("msg_next"));
+});
+
+test("a request to another provider or model is never joined from the kept one", () => {
+  // Unsigned reasoning goes out to OpenAI but never to Anthropic (render.ts). A request
+  // kept for OpenAI keeps it, so an Anthropic request joined from it would send it.
+  const stitcher = createStitcher();
+  const thought = message({
+    id: "msg_2", role: "assistant",
+    content: [{ type: "reasoning", text: "unsigned" }, { type: "text", text: "answer" }],
+  });
+  const handed = [user("msg_1", "hi"), thought, user("msg_3", "more")];
+  const openai = { ...under, route: "openai/gpt-6.2-sol" };
+  stitcher.keep("ses", openai, handed, withoutUnsignedReasoning(handed, "openai"), 8);
+  const next = [...handed, user("msg_4", "again")];
+  assert.deepEqual(stitcher.prepare("ses", undefined, next, under.route), { not: "route_changed" });
+  // The other way round as well: what went out to Anthropic left the reasoning out,
+  // which a request to OpenAI would keep.
+  stitcher.keep("ses", under, handed, withoutUnsignedReasoning(handed, "anthropic"), 8);
+  assert.deepEqual(stitcher.prepare("ses", undefined, next, openai.route), { not: "route_changed" });
+  // The same provider and model still join.
+  assert.ok(!("not" in stitcher.prepare("ses", undefined, next, under.route)));
 });

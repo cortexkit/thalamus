@@ -1004,15 +1004,15 @@ export function createThalamus({
     }
     const asked = now();
     const newest = newestId(event.messages);
+    const route = routeOf(event);
     // What this request appends to the session's last one, and the numbers counting gives
     // it, worked out from the request alone before the module is asked.
-    const prepared = stitcher.prepare(event.sessionID, undefined, handed);
+    const prepared = stitcher.prepare(event.sessionID, undefined, handed, route);
     // A recorded request is rendered in full (record.ts): it tells the module nothing it
     // holds, so the answer is never short, and it always asks.
     const recorded = timing.record !== undefined;
     // Whether this request has anything to ask the module for.
     const joinable = !recorded && !("not" in prepared) && prepared.held !== undefined;
-    const route = `${event.model?.providerID ?? ""}/${event.model?.id ?? ""}`;
     const appended = joinable ? handed.slice(handed.length - (prepared as Prepared).tail) : [];
     const decided = asks.decide(event.sessionID, appended, joinable, route);
     const reported: NonNullable<StepRenderedBody["asked"]> = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
@@ -1165,7 +1165,7 @@ export function createThalamus({
     // Why the request went out in full rather than joined: nothing kept to join to, or
     // the module's answer saying what changed since the kept request.
     timing.joined = { not: recorded ? "recorded" : "not" in prepared ? prepared.not : surface.held?.same === false ? surface.held.why : "unanswered" };
-    timing.keep = () => keepRendered(event.sessionID, handed, sent, head, surface, marker, epoch);
+    timing.keep = () => keepRendered(event.sessionID, handed, sent, head, surface, marker, epoch, routeOf(event));
   }
 
   // The request built from a short answer: the system text, the tools and the messages
@@ -1252,6 +1252,8 @@ export function createThalamus({
   // The requests sent for each session, kept so the next one can be joined to them
   // (stitch.ts).
   const stitcher = createStitcher();
+  // The provider and model a request goes to, as the stitcher keys kept requests by it.
+  const routeOf = (event: SessionContext) => `${event.model?.providerID ?? ""}/${event.model?.id ?? ""}`;
 
   // Keep the request a full render sent, under what it was rendered from, so the
   // session's next request can be joined to it. The plan gave numbers through its newest
@@ -1259,7 +1261,7 @@ export function createThalamus({
   // known. Never throws: a request it can't keep leaves the session with nothing kept,
   // and the next request is rendered in full.
   function keepRendered(sessionID: string, handed: readonly Message[], sent: readonly Message[],
-    head: { system: unknown; tools: unknown }, surface: Surface, marker: string | null, epoch: number) {
+    head: { system: unknown; tools: unknown }, surface: Surface, marker: string | null, epoch: number, route: string) {
     try {
       const plan = surface.plan;
       const under: RenderedUnder = {
@@ -1268,6 +1270,7 @@ export function createThalamus({
         generation: Number.isSafeInteger(surface.generation) ? surface.generation! : null,
         marker,
         epoch,
+        route,
       };
       const newest = handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
       const next = plan && plan.through === newest ? plan.last_tag + 1 : undefined;
