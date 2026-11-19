@@ -354,8 +354,10 @@ export function createHeadConnector({
   }
   // One request, attempted as `retry` says on an outage. During an outage an attempt
   // waits at most what is left of it; past its deadline every request still makes one
-  // attempt, which is how the module's return is found.
-  async function send(path: string, request: Prepared, deadline: number, retry: Retry = "wait"): Promise<any> {
+  // attempt, which is how the module's return is found. With `budget` (a time on this
+  // connector's clock) nothing waits past it, the outage's retries included, and no
+  // attempt starts after it: the caller has stopped waiting for the answer by then.
+  async function send(path: string, request: Prepared, deadline: number, retry: Retry = "wait", budget?: number): Promise<any> {
     // A healthy outbox or another answered route does not renew this logical
     // request's budget. Link outage accounting still serves availability and tools.
     let failedAt: number | undefined;
@@ -368,9 +370,10 @@ export function createHeadConnector({
       if (closed) throw failure("closed");
       // After an attach or an outage, the session's report queue reaches the module
       // before any other request, a request sent again included.
-      if (queue && needsDrain && path !== "/pi/outbox" && path !== "/pi/open") await drain().catch(() => {});
+      if (queue && needsDrain && path !== "/pi/outbox" && path !== "/pi/open") await before(drain().catch(() => {}), budget);
       const since = report ? outage?.since : failedAt;
-      const left = since === undefined ? Infinity : requestDeadline() - now();
+      const left = Math.min(since === undefined ? Infinity : requestDeadline() - now(), budget === undefined ? Infinity : budget - now());
+      if (budget !== undefined && left <= 0) throw failure("deadline");
       try {
         return await post(credentials!, request, { fetchImpl, deadlineMs: left > 0 ? Math.min(deadline, left) : deadline, answered, headers, observe }, path);
       } catch (error) {
@@ -383,8 +386,29 @@ export function createHeadConnector({
         }
         if (retry === "once") throw error;
         if (now() >= requestDeadline()) throw failure("thalamus_unavailable");
-        await sleep(Math.min(pause, Math.max(0, requestDeadline() - now())));
+        if (budget !== undefined && now() >= budget) throw failure("deadline");
+        await sleep(Math.min(pause, Math.max(0, requestDeadline() - now()), budget === undefined ? Infinity : budget - now()));
       }
+    }
+  }
+  // Waits for `pending` (which must not reject), but with `budget` no longer than that:
+  // a request bounded by its caller's deadline doesn't wait out an open or a queue send
+  // that the outage holds. The bound is a real timer, so a send that is quick to answer
+  // is never cut short by a test's stand-in clock.
+  async function before(pending: Promise<unknown>, budget: number | undefined): Promise<void> {
+    if (budget === undefined) {
+      await pending;
+      return;
+    }
+    const left = budget - now();
+    if (left <= 0) throw failure("deadline");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const done = await Promise.race([pending.then(() => true),
+        new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), left); })]);
+      if (!done) throw failure("deadline");
+    } finally {
+      clearTimeout(timer);
     }
   }
   async function attach(): Promise<OpenState> {
@@ -411,7 +435,7 @@ export function createHeadConnector({
   async function route(name: string, payload: object, deadline = deadlineMs, retry: Retry = "wait") {
     return routePath(`/bridge/v4/shim/${name}`, payload, deadline, retry);
   }
-  async function routePath(path: string, payload: object, deadline = deadlineMs, retry: Retry = "wait") {
+  async function routePath(path: string, payload: object, deadline = deadlineMs, retry: Retry = "wait", budget?: number) {
     if (closed) throw failure("closed");
     if (!opening) throw failure("head_not_open");
     const snapshot = JSON.parse(encode(payload));
@@ -420,10 +444,10 @@ export function createHeadConnector({
     const request = prepare(snapshot);
     // Through a holder the credential never changes, so a failed reopen doesn't stop a
     // route: it is sent, and a module that doesn't know the session asks for an open.
-    await opening.catch(() => {});
+    await before(opening.catch(() => {}), budget);
     const seen = attaches;
     try {
-      return await send(path, request, deadline, retry);
+      return await send(path, request, deadline, retry, budget);
     } catch (error) {
       if ((error as { code?: string } | null | undefined)?.code !== "head_reopen_required") throw error;
       // A new module instance behind a holder knows the session only once it is opened
@@ -432,9 +456,12 @@ export function createHeadConnector({
         attaches += 1;
         opening = attach();
       }
-      await opening;
+      const reopened = opening;
+      let refused: unknown;
+      await before(reopened.then(() => {}, (error) => { refused = error ?? failure("head_open_refused"); }), budget);
+      if (refused !== undefined) throw refused;
       if (closed) throw failure("closed");
-      return send(path, request, deadline, retry);
+      return send(path, request, deadline, retry, budget);
     }
   }
   // Sends the session's whole report queue and drops what the module acknowledged. One
@@ -528,8 +555,12 @@ export function createHeadConnector({
     // A cancel the module can't be told now is kept and sent once it answers again.
     cancelTool: (payload) => routePath("/pi/tools/cancel", payload, deadlineMs, "queue"),
     // An auth plugin's account request or outcome report, relayed to routing under the
-    // head's session scope. The caller passes its own deadline.
-    routing: (payload, deadline) => routePath("/pi/routing", payload, deadline),
+    // head's session scope. An account request passes its caller's deadline, which then
+    // bounds the whole request, an outage's retries and a reopen included: the provider
+    // request waits behind it. A report passes none and waits out an outage as most
+    // routes do.
+    routing: (payload, deadline) => routePath("/pi/routing", payload, deadline, "wait",
+      deadline === undefined ? undefined : now() + deadline),
     // A fork's question, taken when the module asks for it through Pi (head/forks.ts),
     // and its answer. Neither is sent again after an outage: the module stops waiting for
     // an attempt whose answer doesn't come, and a new attempt is a new question.

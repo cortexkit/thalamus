@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHeadConnector } from "../head/connect.ts";
 import { installRouting, MAX_DEADLINE_MS, validTurnNotes } from "../head/routing.ts";
 import type { RoutingAccessor } from "../head/routing.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
@@ -207,4 +208,68 @@ test("cache_answers_the_runs_policy_as_a_fresh_copy_and_null_otherwise", () => {
   policy = { keep_warm: "auto" };
   r.detach();
   assert.equal(handle.cache(), null, "a detached head answers none");
+});
+
+// Through the real connector: a holder that answers every account request `503
+// recovering` (no module instance attached) makes the connector wait out an outage for
+// most routes. An account choice sits in front of the provider request, so its deadline
+// bounds the whole choice, retries included, and it answers `null` within it.
+test("an_account_choice_during_an_outage_ends_within_its_deadline", async (t) => {
+  let clock = 0;
+  let attempts = 0;
+  const connection = createHeadConnector({
+    link: { origin: "http://127.0.0.1:1", token: "b".repeat(64) },
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (String(url).endsWith("/pi/open")) {
+        return Response.json({ protocol_version: 4, request_id: body.request_id, lineage: "head-lineage", first_ordinal: 0,
+          session_token: "a".repeat(64) });
+      }
+      attempts += 1;
+      return Response.json({ error: "recovering" }, { status: 503 });
+    },
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+  });
+  t.after(() => connection.close());
+  await connection.open(fake({ session_id: "attached", session_file: "/p/s.jsonl", cwd: "/p", pi_version: "1.5.2", model: null }));
+  installRouting({ session: (id) => (id === "attached" ? { connection } : undefined) });
+  const started = clock;
+  const choice = await routing("attached")!.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 2_000 });
+  assert.equal(choice, null);
+  assert(clock - started <= 2_000, `the account choice waited ${clock - started} ms on a 2000 ms deadline over ${attempts} attempts`);
+  assert(attempts >= 1);
+});
+
+// A module instance that doesn't know the session answers the account request 401, and
+// the reopen it asks for hangs in an outage: the choice still ends within its deadline,
+// and the reopen goes on for the routes that wait it out.
+test("an_account_choice_that_needs_a_reopen_ends_within_its_deadline", async (t) => {
+  let opens = 0;
+  const connection = createHeadConnector({
+    link: { origin: "http://127.0.0.1:1", token: "b".repeat(64) },
+    attachDeadlineMs: 3_000,
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (String(url).endsWith("/pi/open")) {
+        opens += 1;
+        if (opens === 1) {
+          return Response.json({ protocol_version: 4, request_id: body.request_id, lineage: "head-lineage", first_ordinal: 0,
+            session_token: "a".repeat(64) });
+        }
+        // The reopen gets no answer until its own deadline aborts it.
+        return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+      }
+      return Response.json({}, { status: 401 });
+    },
+  });
+  t.after(() => connection.close());
+  await connection.open(fake({ session_id: "attached", session_file: "/p/s.jsonl", cwd: "/p", pi_version: "1.5.2", model: null }));
+  installRouting({ session: (id) => (id === "attached" ? { connection } : undefined) });
+  const started = performance.now();
+  const choice = await routing("attached")!.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 500 });
+  const waited = performance.now() - started;
+  assert.equal(choice, null);
+  assert.equal(opens, 2, "the account request asked for a reopen");
+  assert(waited < 1_500, `the account choice waited ${Math.round(waited)} ms on a 500 ms deadline`);
 });
