@@ -68,6 +68,26 @@ pub(crate) mod ending;
 pub(crate) mod held;
 #[cfg(test)]
 mod replace_tests;
+
+/// Data folders whose OpenCode 2 hosts start as a shipped build's do, with no vault until
+/// one is set ([`Opencode2Host::set_secrets`]). Other test hosts share an in-memory one.
+#[cfg(test)]
+static WITHOUT_A_VAULT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Make hosts created under `root`, a test's data folder, start with no vault.
+#[cfg(test)]
+pub(crate) fn start_without_a_vault(root: &std::path::Path) {
+    WITHOUT_A_VAULT.lock().unwrap().push(root.to_path_buf());
+}
+
+#[cfg(test)]
+fn starts_without_a_vault(root: &std::path::Path) -> bool {
+    WITHOUT_A_VAULT
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|registered| root.starts_with(registered))
+}
 pub(crate) mod short_answer;
 pub(crate) mod stored_media;
 #[cfg(feature = "test-support")]
@@ -1283,9 +1303,11 @@ impl Opencode2Host {
             generation: std::sync::atomic::AtomicU64::new(1),
             compat: std::sync::Mutex::new(Arc::new(crate::holder::compat::Compat::this_build())),
             secrets: std::sync::Mutex::new({
+                // A test host gets a shared in-memory vault, unless its test asked for a
+                // shipped build's start ([`starts_without_a_vault`]): no vault until one is set.
                 #[cfg(test)]
                 {
-                    Some(crate::module_secrets::Secrets::stand_in())
+                    (!starts_without_a_vault(root)).then(crate::module_secrets::Secrets::stand_in)
                 }
                 #[cfg(not(test))]
                 {

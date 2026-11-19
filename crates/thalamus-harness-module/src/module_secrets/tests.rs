@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 #[tokio::test]
 async fn a_lost_put_reply_is_read_back_before_any_retry() {
-    let vault = Arc::new(stand_in::StandIn::default());
+    let vault = Arc::new(memory::Memory::default());
     vault.lose_next_put_reply.store(true, Ordering::SeqCst);
     let secrets = Secrets::new(vault.clone());
     let value = crate::holder::secret::random_hex(32);
@@ -206,7 +206,7 @@ async fn a_missing_vault_secret_is_unknown_until_every_recorded_process_is_gone(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_away_vault_degrades_startup_until_it_can_adopt_the_existing_holder() {
     let root = tempfile::tempdir().unwrap();
-    let vault = Arc::new(stand_in::StandIn::default());
+    let vault = Arc::new(memory::Memory::default());
     let secrets = Secrets::new(vault.clone());
     let mut launched = secrets
         .launch(root.path(), &crate::holder::image().unwrap(), &spec())

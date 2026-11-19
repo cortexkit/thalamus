@@ -1,4 +1,5 @@
-//! An in-memory vault shared across test module instances, never used by shipped builds.
+//! An in-memory vault: the secrets of a host the module launches and discards
+//! ([`super::Secrets::in_memory`]), and the vault every test module instance shares.
 
 use super::*;
 use cortexkit_claustrum_client::{CredentialResolverError, ModuleSecretState};
@@ -10,7 +11,7 @@ use std::sync::{
 type Values = BTreeMap<String, (u64, Secret<Vec<u8>>)>;
 
 #[derive(Default)]
-pub(crate) struct StandIn {
+pub(crate) struct Memory {
     values: Mutex<Values>,
     pub(crate) away: AtomicBool,
     pub(crate) lose_next_put_reply: AtomicBool,
@@ -23,7 +24,8 @@ fn absent_error() -> ModuleSecretError {
     ))
 }
 
-impl StandIn {
+impl Memory {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn from_launches(launches: &[&crate::holder::HolderLaunch]) -> Self {
         Self {
             values: Mutex::new(
@@ -46,7 +48,7 @@ impl StandIn {
 }
 
 #[async_trait::async_trait]
-impl Vault for StandIn {
+impl Vault for Memory {
     async fn list(&self) -> Result<Vec<ModuleSecretSummary>, ModuleSecretError> {
         self.available()?;
         Ok(self

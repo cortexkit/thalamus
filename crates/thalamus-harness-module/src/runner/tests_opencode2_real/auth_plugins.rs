@@ -139,6 +139,9 @@ async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
     let b = auth(&folder, "b", false);
     let versions = Versions::new("opencode2-plugin");
     let mut rig = rig("auth-swap", a.clone(), &report, &versions).await;
+    // A shipped build's host has no vault until the module sets one. The throwaway test
+    // server is built inside the update, so it must bring its own.
+    crate::opencode2::start_without_a_vault(&rig.root);
     let binding = rig.binding("ses_auth_swap");
     turn(&rig, &binding, "one").await;
     let pid = server_api(&rig, "GET", "/api/info", None)["pid"].clone();

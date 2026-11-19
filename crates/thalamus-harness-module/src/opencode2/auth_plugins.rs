@@ -223,6 +223,9 @@ impl Opencode2Host {
         if let Some(vault) = self.vault_relay.get() {
             test.set_vault_relay(vault.clone());
         }
+        // The test server's holder is discarded with it, so its secret stays in this
+        // process ([`crate::module_secrets::Secrets::in_memory`]), never in Claustrum.
+        test.set_secrets(crate::module_secrets::Secrets::in_memory());
         let mut server = None;
         let started = test.launch(&mut server, 1).await;
         let result = match started {

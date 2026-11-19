@@ -9,8 +9,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 pub(crate) const RELAY_TOKEN: &str = "vault-relay.token";
 const BACKOFF: Duration = Duration::from_millis(250);
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) mod stand_in;
+pub(crate) mod memory;
 #[cfg(test)]
 pub(crate) mod test_daemon;
 #[cfg(test)]
@@ -67,15 +66,23 @@ pub type Snapshot = BTreeMap<String, ModuleSecret>;
 impl Secrets {
     #[cfg(any(test, feature = "test-support"))]
     pub fn stand_in() -> Self {
-        Self::new(Arc::new(stand_in::StandIn::default()))
+        Self::new(Arc::new(memory::Memory::default()))
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn stand_in_for(launches: &[&crate::holder::HolderLaunch]) -> Self {
-        Self::new(Arc::new(stand_in::StandIn::from_launches(launches)))
+        Self::new(Arc::new(memory::Memory::from_launches(launches)))
     }
     pub(crate) fn new(vault: Arc<dyn Vault>) -> Self {
         Self(vault)
+    }
+
+    /// Secrets kept only in this process. A host the module launches to check something
+    /// and then discards (a sign-in plugin update's test server) takes these: its holder
+    /// secret has the live host's name, and written to Claustrum it would replace the live
+    /// holder's, which the next module start could then no longer adopt.
+    pub(crate) fn in_memory() -> Self {
+        Self::new(Arc::new(memory::Memory::default()))
     }
 
     /// Create and persist the control secret before the synchronous holder launch.
