@@ -27,6 +27,8 @@
 //   `code: "vault_unavailable"`. A report (`reportAuthFailureScoped`, `reportUsageScoped`)
 //   is sent again only when it was never written: one lost after it was written may have
 //   been applied, and fails `connection_closed`, or `timeout` when it went unanswered;
+// - a condition write (`reportCondition`, `clearCondition`) makes one attempt, including
+//   when the relay isn't reachable yet;
 // - a code the relay passed from the vault's error lane, or `unavailable` when the module
 //   couldn't reach the vault, carries only that `code`.
 //
@@ -77,6 +79,7 @@ export type ScopedInventoryRow = {
   readonly providerIds: readonly string[];
   readonly planTier?: string;
   readonly planTierSource?: "operator" | "detected";
+  readonly condition?: { readonly reason: string; readonly sinceMs: number };
   readonly authMethod?: "apikey" | "chatgpt" | "antigravity" | "oauth";
   readonly refreshAdapter?: string;
   readonly state: string;
@@ -120,6 +123,15 @@ export type VaultClient = {
     recordVersion: number;
     reporterSource: ReporterSource;
   }): Promise<void>;
+  reportCondition(input: {
+    credentialId: string;
+    recordVersion: number;
+    reason: string;
+    providerStatus: number;
+    actionUrl?: string;
+    enrollmentToken?: string;
+  }): Promise<void>;
+  clearCondition(input: { credentialId: string; recordVersion: number; enrollmentToken?: string }): Promise<boolean>;
   watchScoped(onNotice: (notice: ScopedWatchNotice) => void, options?: { enrollmentToken?: string }): ScopedWatch;
   reportUsageScoped(input: { credentialId: string; reading: Record<string, unknown>; enrollmentToken?: string }): Promise<void>;
   insula: {
@@ -288,6 +300,14 @@ export function decodeScopedInventory(response: unknown): ScopedInventory {
       throw refusal(response);
     }
     const authMethod = row.auth_method;
+    const rawCondition = row.condition;
+    let condition: ScopedInventoryRow["condition"];
+    if (rawCondition !== undefined) {
+      if (!isRecord(rawCondition) || typeof rawCondition.reason !== "string"
+        || typeof rawCondition.since_ms !== "number" || !Number.isSafeInteger(rawCondition.since_ms)
+        || rawCondition.since_ms < 0) throw refusal(response);
+      condition = { reason: rawCondition.reason, sinceMs: rawCondition.since_ms };
+    }
     const planTierSource = row.plan_tier_source;
     if (planTierSource !== undefined && planTierSource !== "operator" && planTierSource !== "detected") throw refusal(response);
     if (authMethod !== undefined && authMethod !== "apikey" && authMethod !== "chatgpt"
@@ -305,6 +325,7 @@ export function decodeScopedInventory(response: unknown): ScopedInventory {
       authMethod,
       planTier,
       planTierSource,
+      ...(condition === undefined ? {} : { condition }),
       state: row.state,
       refreshAdapter: row.refresh_adapter,
       recordVersion: version,
@@ -340,6 +361,13 @@ function decodeAccepted(response: unknown) {
   if (hasRefusal(response)) throw refusal(response);
   const result = isRecord(response) && isRecord(response.result) ? response.result : undefined;
   if (result?.accepted !== true) throw refusal(response);
+}
+
+function decodeCleared(response: unknown): boolean {
+  if (hasRefusal(response)) throw refusal(response);
+  const result = isRecord(response) && isRecord(response.result) ? response.result : undefined;
+  if (typeof result?.cleared !== "boolean") throw refusal(response);
+  return result.cleared;
 }
 
 // A watch notice, exactly the vault's five fields.
@@ -520,6 +548,10 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
     }
   }
 
+  function callOnce(op: string, params: Record<string, unknown>): Promise<unknown> {
+    return attempt(op, params, { written: false }, deadlineMs);
+  }
+
   // Run watch `op` on the relay. `stream` hears its notices and each end `final` accepts;
   // any other end, or the connection's loss, opens it again on the same socket and token,
   // until the outage deadline from the first failure, when `stream` hears it lost with
@@ -678,6 +710,21 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
         record_version: input.recordVersion,
         reporter_source: input.reporterSource,
       }, true));
+    },
+    async reportCondition(input) {
+      decodeAccepted(await callOnce("credential.report_condition", {
+        credential_id: input.credentialId,
+        record_version: input.recordVersion,
+        reason: input.reason,
+        provider_status: input.providerStatus,
+        action_url: input.actionUrl,
+      }));
+    },
+    async clearCondition(input) {
+      return decodeCleared(await callOnce("credential.clear_condition", {
+        credential_id: input.credentialId,
+        record_version: input.recordVersion,
+      }));
     },
     watchScoped,
     async reportUsageScoped(input) {

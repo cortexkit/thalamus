@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { VaultAccessor, VaultError } from "../vault.ts";
 import { createVaultClient, installVault, RELAY_ENV, RELAY_TOKEN_ENV } from "../vault.ts";
+import { conditionCases } from "./vault-conditions.ts";
 import { failure, FakeRelay, NOT_FOUND, NOTICE, outageCases, replying, TOKEN, watches } from "./vault-outage.ts";
 
 const ACCESSOR = Symbol.for("cortexkit.vault");
@@ -17,7 +18,7 @@ test("installVault reads the relay's address and token once, removes both, and i
   assert.equal(typeof accessor, "function");
   const client = accessor!("anthropic-auth");
   assert.deepEqual(Object.keys(client).sort(),
-    ["close", "getScoped", "insula", "listScoped", "reportAuthFailureScoped", "reportUsageScoped", "watchScoped"]);
+    ["clearCondition", "close", "getScoped", "insula", "listScoped", "reportAuthFailureScoped", "reportCondition", "reportUsageScoped", "watchScoped"]);
   assert.equal(client.insula.connectionFile, "/data/vault-relay/relay.sock");
   // A later call without the variables keeps the accessor it found.
   assert.equal(installVault({}), false);
@@ -29,6 +30,8 @@ test("installVault reads the relay's address and token once, removes both, and i
   assert.deepEqual(half, {});
   assert.equal(shared[ACCESSOR], undefined);
 });
+
+conditionCases(createVaultClient);
 
 test("a receipt is the vault's, field for field, and only the relay's fields are sent", async () => {
   const relay = await new FakeRelay(replying).start();
