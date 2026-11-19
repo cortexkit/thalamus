@@ -62,10 +62,10 @@ pub(super) fn serve(path: &str, body: &Value, state: &mut State) -> Result<Value
                     .enumerate()
                 {
                     state.late.push(json!({"kind":"progress","call_key":key,"event_id":format!("{key}-progress-{index}"),"text":text,
-                        "owner":"conformance-owner","ref":"conformance","scope_epoch":1,"custodian":"thalamus-harness","settled_at":now,"reduced":false}));
+                        "owner":"conformance-owner","ref":"conformance","scope_epoch":1,"custodian":"reserved:thalamus-harness","settled_at":now,"reduced":false}));
                 }
                 state.late.push(json!({"kind":"result","call_key":key,"event_id":format!("{key}-result"),
-                    "result":{"state":"done","text":"command-private-result"},"owner":"conformance-owner","ref":"conformance","scope_epoch":1,"custodian":"thalamus-harness","settled_at":now,"reduced":false}));
+                    "result":{"state":"done","text":"command-private-result"},"owner":"conformance-owner","ref":"conformance","scope_epoch":1,"custodian":"reserved:thalamus-harness","settled_at":now,"reduced":false}));
                 Ok(
                     json!({"state":"accepted","text":"command-private-reply","job":format!("job-{key}")}),
                 )
