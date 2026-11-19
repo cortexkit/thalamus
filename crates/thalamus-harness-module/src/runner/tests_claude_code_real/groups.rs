@@ -1126,16 +1126,21 @@ async fn real_claude_code_relays_user_commands_to_their_provider_and_never_to_cl
     assert_eq!(accepted["reply"]["state"], "accepted", "{accepted}");
     let wrapup = accepted["call_key"].as_str().unwrap().to_owned();
     {
+        // A provider names the module that carried the call as each entry's custodian.
+        let custodian = format!("reserved:{}", crate::MODULE_ID);
         let mut late = rig.provider.late.lock().unwrap();
         for (at, text) in ["command-progress-1", "command-progress-2"]
             .iter()
             .enumerate()
         {
-            late.push(json!({"kind": "progress", "call_key": wrapup,
-                "event_id": format!("{wrapup}-progress-{at}"), "text": text}));
+            late.push(
+                json!({"kind": "progress", "call_key": wrapup, "custodian": custodian,
+                "event_id": format!("{wrapup}-progress-{at}"), "text": text}),
+            );
         }
         late.push(
-            json!({"kind": "result", "call_key": wrapup, "event_id": format!("{wrapup}-result"),
+            json!({"kind": "result", "call_key": wrapup, "custodian": custodian,
+            "event_id": format!("{wrapup}-result"),
             "result": {"state": "done", "text": "command-private-result"}}),
         );
     }
