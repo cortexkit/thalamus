@@ -1231,7 +1231,7 @@ struct LateFeed {
 struct StreamHealth {
     events: std::sync::atomic::AtomicU64,
     reads: std::sync::atomic::AtomicU64,
-    invalid_page: std::sync::Once,
+    invalid_page: std::sync::atomic::AtomicBool,
     last_ack_warning: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
@@ -1243,10 +1243,15 @@ impl StreamHealth {
         expected: &str,
         received: &Value,
     ) -> LateReadError {
-        self.invalid_page.call_once(|| {
+        // Warn once per provider poller: a provider that keeps sending a bad page would
+        // otherwise log at every pull.
+        if !self
+            .invalid_page
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             tracing::warn!(target: "native_tools", provider, field, expected, received = %received,
                 "a provider's late-results page was rejected");
-        });
+        }
         LateReadError::cancelled(format!("mismatched_{field}"))
     }
 
