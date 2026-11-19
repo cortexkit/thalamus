@@ -342,6 +342,42 @@ async fn a_call_asked_for_twice_at_once_runs_once() {
     assert_eq!(hosted.tools.runner.plan_calls_out(&hosted.reference), 1);
 }
 
+async fn cancel_during_admission(keyed: bool) {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let mut call = bash("cancel_admission", json!({"command": "true"}));
+    if !keyed {
+        call.as_object_mut().unwrap().remove("call_key");
+    }
+    let execution = hosted.call_on(&hosted.tools, ToolOp::Execute, &call);
+    tokio::pin!(execution);
+    // The slow provider has not opened the first tool route yet, but execute has
+    // already claimed the key. Stop it before it finishes getting ready to send.
+    assert!(futures_util::poll!(&mut execution).is_pending());
+    assert!(hosted.tools.calling.lock().unwrap().is_empty());
+    assert_eq!(
+        hosted.call_on(&hosted.tools, ToolOp::Cancel, &call).await,
+        Ok(json!({"accepted": true}))
+    );
+    let answer = execution.await.unwrap();
+    assert_eq!(
+        hosted.runs("bash"),
+        0,
+        "an accepted cancel still sent the call: {answer}"
+    );
+    assert_eq!(answer["result"]["outcome"], "cancelled", "{answer}");
+}
+
+#[tokio::test]
+async fn a_keyed_call_cancelled_in_admission_never_reaches_the_provider() {
+    cancel_during_admission(true).await;
+}
+
+#[tokio::test]
+async fn an_unkeyed_call_cancelled_in_admission_never_reaches_the_provider() {
+    cancel_during_admission(false).await;
+}
+
 /// A call cancelled while its tool runs leaves no call counted as out for its session,
 /// before and after the call's own task sees the cancel: no result of it follows.
 #[tokio::test]

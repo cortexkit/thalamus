@@ -545,6 +545,8 @@ pub(crate) struct CallIdentity<'a> {
     pub record: Option<&'a DispatchRecorder<'a>>,
     /// The call's durable record, when the caller keeps one (`head_tools`).
     pub log: Option<&'a dyn CallLog>,
+    /// A stop accepted since the host first claimed this key, even before the lane existed.
+    pub cancelled: Option<&'a std::sync::Mutex<bool>>,
 }
 
 /// A call's durable record, as the lane running the call updates it.
@@ -2324,6 +2326,7 @@ impl Lane {
                 call_key: call_id,
                 record: None,
                 log: None,
+                cancelled: None,
             },
             args,
         )
@@ -2678,7 +2681,25 @@ impl OwnerLane {
                     route.clone(),
                 )
             });
-            let request = tokio::time::timeout(budget, route.request(body, budget));
+            let mut outbound = route.request(body, budget);
+            let mut started = false;
+            let send = std::future::poll_fn(|cx| {
+                if !started {
+                    // Order the first poll, which hands the request to the route, against
+                    // a stop that reached the host before the route had a cancel sender.
+                    let stop = identity.cancelled.map(|stop| stop.lock().unwrap());
+                    if stop.as_deref() == Some(&true) {
+                        return std::task::Poll::Ready(Err(Outcome::Cancelled));
+                    }
+                    started = true;
+                    let dispatched = outbound.as_mut().poll(cx);
+                    drop(stop);
+                    dispatched
+                } else {
+                    outbound.as_mut().poll(cx)
+                }
+            });
+            let request = tokio::time::timeout(budget, send);
             tokio::pin!(request);
             let reply = tokio::select! {
                 biased;

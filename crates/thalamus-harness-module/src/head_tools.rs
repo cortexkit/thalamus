@@ -42,7 +42,12 @@ pub(crate) enum ToolOp {
 
 /// Calls running in the module, by native session id and call key, each with the
 /// answer it settles to.
-type Running = Arc<Mutex<BTreeMap<(String, String), tokio::sync::watch::Receiver<Option<Value>>>>>;
+type Running = Arc<Mutex<BTreeMap<(String, String), RunningCall>>>;
+
+struct RunningCall {
+    answer: tokio::sync::watch::Receiver<Option<Value>>,
+    cancelled: Arc<Mutex<bool>>,
+}
 
 /// The lane each call sent to its provider runs in, by native session id and the key the
 /// provider was sent, while the call runs. A stop reaches the call through the lane that
@@ -359,6 +364,9 @@ impl HeadTools {
         let running_key = (session.to_owned(), key.to_owned());
         match op {
             ToolOp::Cancel => {
+                if let Some(call) = self.running.lock().unwrap().get(&running_key) {
+                    *call.cancelled.lock().unwrap() = true;
+                }
                 // The host stopped waiting for the call, so no result of it follows.
                 self.runner.plan_call_cancelled(reference, key);
                 // The lane the call runs in knows it by its key; after a plan change that
@@ -367,7 +375,12 @@ impl HeadTools {
                 return Ok(json!({"accepted": true}));
             }
             ToolOp::Wait => {
-                let answer = self.running.lock().unwrap().get(&running_key).cloned();
+                let answer = self
+                    .running
+                    .lock()
+                    .unwrap()
+                    .get(&running_key)
+                    .map(|call| call.answer.clone());
                 return match answer {
                     Some(answer) => Ok(self.settle(running_key, answer).await),
                     None => Ok(json!({"accepted": false, "reason": "unknown_call"})),
@@ -380,12 +393,19 @@ impl HeadTools {
         // while this one still freezes the lane or reads the session then finds the key and
         // waits on this call's answer, instead of running the call a second time.
         let (settled, answer) = tokio::sync::watch::channel(None);
+        let cancelled = Arc::new(Mutex::new(false));
         let already = {
             let mut running = self.running.lock().unwrap();
             match running.get(&running_key) {
-                Some(already) => Some(already.clone()),
+                Some(already) => Some(already.answer.clone()),
                 None => {
-                    running.insert(running_key.clone(), answer.clone());
+                    running.insert(
+                        running_key.clone(),
+                        RunningCall {
+                            answer: answer.clone(),
+                            cancelled: cancelled.clone(),
+                        },
+                    );
                     None
                 }
             }
@@ -435,6 +455,7 @@ impl HeadTools {
                         call_key: &key,
                         record: Some(&dispatch),
                         log: None,
+                        cancelled: Some(&cancelled),
                     },
                     args,
                 )
@@ -450,7 +471,7 @@ impl HeadTools {
             let mut running = running.lock().unwrap();
             if running
                 .get(&forget)
-                .is_some_and(|current| current.same_channel(&settled.subscribe()))
+                .is_some_and(|current| current.answer.same_channel(&settled.subscribe()))
             {
                 running.remove(&forget);
             }
@@ -494,7 +515,7 @@ impl HeadTools {
         let mut running = self.running.lock().unwrap();
         if running
             .get(&running_key)
-            .is_some_and(|current| current.same_channel(&answer))
+            .is_some_and(|current| current.answer.same_channel(&answer))
         {
             running.remove(&running_key);
         }
@@ -572,7 +593,7 @@ impl HeadTools {
         let mut running = self.running.lock().unwrap();
         if running
             .get(running_key)
-            .is_some_and(|current| current.same_channel(answer))
+            .is_some_and(|current| current.answer.same_channel(answer))
         {
             running.remove(running_key);
         }

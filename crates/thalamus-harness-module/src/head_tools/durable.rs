@@ -55,6 +55,7 @@ pub(super) struct KeyedEntry {
     answer: watch::Receiver<Option<Value>>,
     /// The call it is, so a request naming its key for another call is refused.
     fingerprint: Fingerprint,
+    cancelled: Arc<Mutex<bool>>,
 }
 
 /// What a request for a recorded key must match to be the same call: its tool and the
@@ -315,6 +316,7 @@ struct Sending {
     /// under. A result the provider stored for that sending before this one goes out is
     /// used instead.
     prior: Option<(String, SessionScope)>,
+    cancelled: Arc<Mutex<bool>>,
 }
 
 /// How sending a lost call again went.
@@ -404,7 +406,7 @@ impl HeadTools {
         let map_key = (reference.to_owned(), key.to_owned());
         // The key is claimed before anything below waits, so a repeated `execute` that
         // comes while this one is still being checked waits on this call's answer.
-        let (settled, answer) = match self.claim(&map_key, asked.clone()) {
+        let (settled, answer, cancelled) = match self.claim(&map_key, asked.clone()) {
             Ok(claimed) => claimed,
             Err((_, claimed)) if claimed != *asked => return Err(KEY_CONFLICT),
             Err((already, _)) => return Ok(self.answer_of_wait(&map_key, already, until).await),
@@ -493,6 +495,7 @@ impl HeadTools {
                 incarnation: self.incarnation.clone(),
                 dispatches: 1,
                 prior: None,
+                cancelled,
             },
             lane,
             tool,
@@ -617,7 +620,11 @@ impl HeadTools {
         map_key: &(String, String),
         fingerprint: Fingerprint,
     ) -> Result<
-        (watch::Sender<Option<Value>>, watch::Receiver<Option<Value>>),
+        (
+            watch::Sender<Option<Value>>,
+            watch::Receiver<Option<Value>>,
+            Arc<Mutex<bool>>,
+        ),
         (watch::Receiver<Option<Value>>, Fingerprint),
     > {
         let mut keyed = self.keyed.lock().unwrap();
@@ -625,14 +632,16 @@ impl HeadTools {
             return Err((entry.answer.clone(), entry.fingerprint.clone()));
         }
         let (settled, answer) = watch::channel(None);
+        let cancelled = Arc::new(Mutex::new(false));
         keyed.insert(
             map_key.clone(),
             KeyedEntry {
                 answer: answer.clone(),
                 fingerprint,
+                cancelled: cancelled.clone(),
             },
         );
-        Ok((settled, answer))
+        Ok((settled, answer, cancelled))
     }
 
     /// Stop waiting on `answer` for the call `map_key` names.
@@ -726,6 +735,7 @@ impl HeadTools {
                         call_key: &sent.provider_key,
                         record: Some(&dispatch),
                         log: Some(&log),
+                        cancelled: Some(&sent.cancelled),
                     },
                     args,
                 )
@@ -777,7 +787,7 @@ impl HeadTools {
     /// module sent ([`await_late`]). A request already waiting for it here is joined.
     fn attach(&self, reference: &str, record: &ToolCallRecord) -> watch::Receiver<Option<Value>> {
         let map_key = (reference.to_owned(), record.call_key.clone());
-        let (settled, answer) = match self.claim(&map_key, Fingerprint::of_record(record)) {
+        let (settled, answer, _) = match self.claim(&map_key, Fingerprint::of_record(record)) {
             Ok(claimed) => claimed,
             Err((already, _)) => return already,
         };
@@ -929,12 +939,13 @@ impl HeadTools {
         until: Instant,
     ) -> Option<Value> {
         let map_key = (reference.to_owned(), record.call_key.clone());
-        let (settled, answer) = match self.claim(&map_key, Fingerprint::of_record(record)) {
-            Ok(claimed) => claimed,
-            Err((already, _)) => return self.answer_of_wait(&map_key, already, until).await,
-        };
+        let (settled, answer, cancelled) =
+            match self.claim(&map_key, Fingerprint::of_record(record)) {
+                Ok(claimed) => claimed,
+                Err((already, _)) => return self.answer_of_wait(&map_key, already, until).await,
+            };
         let taken_up = self
-            .resend_or_lose(target, reference, record, settled)
+            .resend_or_lose(target, reference, record, settled, cancelled)
             .await;
         if taken_up != Some(true) {
             self.release(&map_key, &answer);
@@ -962,9 +973,13 @@ impl HeadTools {
         reference: &str,
         record: &ToolCallRecord,
         settled: watch::Sender<Option<Value>>,
+        cancelled: Arc<Mutex<bool>>,
     ) -> Option<bool> {
         let settled = if pure(record) {
-            match self.resend(target, reference, record, settled).await {
+            match self
+                .resend(target, reference, record, settled, cancelled)
+                .await
+            {
                 Resend::Sent => return Some(true),
                 Resend::MovedOn => return Some(false),
                 Resend::Later => return None,
@@ -999,6 +1014,7 @@ impl HeadTools {
         reference: &str,
         record: &ToolCallRecord,
         settled: watch::Sender<Option<Value>>,
+        cancelled: Arc<Mutex<bool>>,
     ) -> Resend {
         let (Some(args), Ok(scope)) = (
             record.args.clone(),
@@ -1079,6 +1095,7 @@ impl HeadTools {
                 incarnation: self.incarnation.clone(),
                 dispatches: record.dispatches + 1,
                 prior: Some((record.provider_key.clone(), scope)),
+                cancelled,
             },
             lane,
             record.tool.clone(),
@@ -1105,7 +1122,11 @@ impl HeadTools {
             .keyed
             .lock()
             .unwrap()
-            .contains_key(&(reference.to_owned(), key.to_owned()));
+            .get(&(reference.to_owned(), key.to_owned()))
+            .map(|entry| {
+                *entry.cancelled.lock().unwrap() = true;
+            })
+            .is_some();
         if record.is_none() && !claimed {
             return Ok(json!({"accepted": false, "reason": "unknown_call"}));
         }
@@ -1211,7 +1232,8 @@ impl HeadTools {
             let pending = record.withdrawal_retry_at().is_some();
             if record.state == CallState::Dispatched || pending {
                 let map_key = (reference.clone(), record.call_key.clone());
-                let Ok((settled, answer)) = self.claim(&map_key, Fingerprint::of_record(&record))
+                let Ok((settled, answer, cancelled)) =
+                    self.claim(&map_key, Fingerprint::of_record(&record))
                 else {
                     continue;
                 };
@@ -1220,7 +1242,7 @@ impl HeadTools {
                 tokio::spawn(async move {
                     if !pending && pure(&record) {
                         let taken_up = tools
-                            .resend_or_lose(None, &reference, &record, settled)
+                            .resend_or_lose(None, &reference, &record, settled, cancelled)
                             .await;
                         if taken_up != Some(true) {
                             tools.release(&map_key, &answer);
