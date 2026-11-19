@@ -1865,6 +1865,9 @@ pub struct Runner {
     restart_display_gaps: BTreeMap<String, Cursor>,
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
+    /// Sessions whose recorded scope moved since their tool lane was frozen
+    /// ([`Runner::rescoped`]).
+    rescoped: Mutex<std::collections::BTreeSet<String>>,
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     cache: cache_policy::State,
@@ -2262,6 +2265,7 @@ impl Runner {
             live_events: Mutex::new(BTreeMap::new()),
             restart_display_gaps,
             dispatched_calls: Default::default(),
+            rescoped: Default::default(),
             cache: Default::default(),
             opencode2_fork_providers: Default::default(),
             lifecycle,
@@ -2446,6 +2450,25 @@ impl Runner {
     /// has one.
     pub(crate) fn plan_provider(&self) -> Option<Arc<dyn Provider>> {
         self.plans.clone()
+    }
+
+    /// Note that `session_ref`'s recorded scope moved (a newer epoch, or its owner's new
+    /// name), so its tool lane is frozen again before its next call: a lane opens its
+    /// provider routes under the scope it was frozen with.
+    pub(crate) fn rescope_lane(&self, session_ref: &str) {
+        self.rescoped
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_ref.to_owned());
+    }
+
+    /// Whether `session_ref`'s tool lane must be frozen again ([`Self::rescope_lane`]).
+    /// Answers each mark once.
+    pub(crate) fn rescoped(&self, session_ref: &str) -> bool {
+        self.rescoped
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref)
     }
 
     /// The stored refusal whose named run must end with its reason once the host stops.

@@ -265,8 +265,13 @@ impl HeadTools {
             .is_some_and(|key| matches!(self.runner.tool_call_record(reference, key), Ok(Some(_))))
     }
 
-    /// The session's tool lane, frozen on first use from the plan its record holds.
+    /// The session's tool lane, frozen on first use from the plan its record holds, and
+    /// again when the runner moved the session's scope since ([`Runner::rescope_lane`]).
     async fn lane(&self, reference: &str, session: &str) -> Result<Arc<Lane>, &'static str> {
+        if self.runner.rescoped(reference) {
+            // A call still running in the old lane keeps it until the call ends.
+            self.lanes.lock().unwrap().remove(session);
+        }
         if let Some(frozen) = self.lanes.lock().unwrap().get(session) {
             return Ok(frozen.lane.clone());
         }

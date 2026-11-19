@@ -252,3 +252,60 @@ async fn provider_notice_keys_are_scoped_and_erased_with_runner_content_at_reten
         }
     }
 }
+
+/// A send that moves the session's scope (here a newer epoch; a change of the owner's name
+/// moves it the same way) makes the next tool call open its route under the new scope,
+/// not the scope the session's lane was first frozen with.
+#[tokio::test]
+async fn a_send_that_moves_the_scope_reopens_tool_routes_under_it() {
+    let (f, provider) = notifying_fixture();
+    let (reference, _) = idle_session(&f).await;
+    let native = f
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    let tools = module_tools(&f);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "RAN"}]}),
+    );
+    for (call, moved) in [("before", false), ("after", true)] {
+        if moved {
+            let mut binding = owner();
+            binding.stamp.as_mut().unwrap().scope_epoch += 1;
+            f.call(
+                &binding,
+                "session.send",
+                json!({"prompt": "again", "send_id": "b"}),
+            )
+            .await
+            .unwrap();
+        }
+        let answer = tools
+            .call(
+                tools.notice_target(&reference),
+                &reference,
+                &native,
+                ToolOp::Execute,
+                &json!({"call_id": call, "tool": "bash", "args": {"command": "true"}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    }
+    let opened = provider.opened.lock().unwrap();
+    let epochs: Vec<u64> = opened
+        .iter()
+        .filter(|route| route.module == "aft")
+        .map(|route| route.scope.epoch)
+        .collect();
+    let recorded = f.runner.session(&reference).unwrap().unwrap().launch.scope;
+    assert_eq!(epochs.len(), 2, "{epochs:?}");
+    assert_eq!(epochs[1], epochs[0] + 1, "{epochs:?}");
+    assert_eq!(Some(&opened.last().unwrap().scope), recorded.as_ref());
+}

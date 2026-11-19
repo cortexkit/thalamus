@@ -2194,6 +2194,7 @@ impl Runner {
             tracing::info!(target: "runner", session_ref, epoch = scope.epoch,
                 project_id = scope.project_id.as_deref().unwrap_or(""), "session follows its scope's new epoch");
             session.launch.scope = Some(scope.clone());
+            self.rescope_lane(session_ref);
             if let Some(host) = session.host.clone() {
                 if let Ok(selected) = self.host_for(&session) {
                     let key = session.key.clone();
@@ -3379,15 +3380,19 @@ pub(super) fn delivered_for(
     }
 }
 
-/// `stamp`'s scope when it is a newer epoch of `recorded`: the same owner and ref.
+/// `stamp`'s scope when it is a newer epoch of `recorded`: the same owner and ref. The
+/// same epoch counts too when the owner's name changed to another name of the same module
+/// ([`crate::module_identity::same_principal`]): a provider matches a route's owner exactly
+/// against the runs it sees, so routes must open under the name the owner uses now.
 fn newer_scope(
     recorded: Option<&crate::management::SessionScope>,
     stamp: Option<&subc_protocol::scope::ScopeStamp>,
 ) -> Option<crate::management::SessionScope> {
     let (recorded, stamp) = (recorded?, stamp?);
+    let renamed = stamp.scope_epoch == recorded.epoch && recorded.owner != stamp.owner;
     (crate::module_identity::same_principal(&recorded.owner, &stamp.owner)
         && recorded.scope_ref == stamp.scope_ref
-        && stamp.scope_epoch > recorded.epoch)
+        && (stamp.scope_epoch > recorded.epoch || renamed))
         .then(|| crate::management::SessionScope {
             owner: stamp.owner.clone(),
             scope_ref: stamp.scope_ref.clone(),
@@ -3954,7 +3959,17 @@ mod prefrontal_alias_tests {
                 project_id: None,
             };
             assert_eq!(newer_scope(Some(&scope), Some(stamp)).unwrap().epoch, 2);
+            // The same epoch under the other spelling is the rename: the scope follows the
+            // owner's new name; under the recorded spelling it is unchanged.
             stamp.scope_epoch = 1;
+            let renamed = newer_scope(Some(&scope), Some(stamp)).unwrap();
+            assert_eq!((renamed.epoch, renamed.owner), (1, stamp.owner.clone()));
+            stamp.owner = scope.owner.clone();
+            assert!(newer_scope(Some(&scope), Some(stamp)).is_none());
+            stamp.scope_epoch = 0;
+            stamp.owner = Principal::Reserved {
+                module_id: caller.into(),
+            };
             assert!(newer_scope(Some(&scope), Some(stamp)).is_none());
             stamp.scope_epoch = 2;
             stamp.owner = Principal::Reserved {
