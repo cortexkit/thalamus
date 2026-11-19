@@ -305,6 +305,89 @@ async fn a_branch_move_cuts_the_line_at_the_fork_and_stores_the_new_branch() {
     );
 }
 
+/// Pi's active path moves away from an edit but keeps the entry the edit changed: a reply
+/// is hidden for a retry, then a new user entry takes that same reply as its parent, which
+/// leaves the edit and the retry behind. Pi serves the reply unedited again, and so does
+/// the line; moving back onto the retry hides it again.
+#[tokio::test]
+async fn leaving_an_edit_behind_serves_the_entry_it_changed_unedited_again() {
+    let f = fixture();
+    let (key, core) = head(&f, "edit-left").await;
+    pi_writes(
+        &f,
+        &key,
+        &[user("u1", None, "first"), reply("a1", "u1", "SHARED-REPLY")],
+    );
+    f.endpoint.take_in(&key, false).await.unwrap();
+    pi_writes(
+        &f,
+        &key,
+        &[hides("e1", "a1", "a1"), reply("a1r", "e1", "RETRIED")],
+    );
+    f.endpoint.take_in(&key, false).await.unwrap();
+    let text = served(&f, &key, &core).await;
+    assert!(
+        !text.contains("SHARED-REPLY") && text.contains("RETRIED"),
+        "{text}"
+    );
+
+    pi_writes(&f, &key, &[user("u2", Some("a1"), "AFTER-SHARED")]);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert_eq!(line(&f, &key).2, ["u1", "a1", "u2"]);
+    let text = served(&f, &key, &core).await;
+    assert!(
+        text.contains("SHARED-REPLY") && text.contains("AFTER-SHARED") && !text.contains("RETRIED"),
+        "the reply is still served as the edit left behind made it: {text}"
+    );
+
+    pi_writes(&f, &key, &[user("u3", Some("a1r"), "BACK-ON-RETRY")]);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert_eq!(line(&f, &key).2, ["u1", "a1", "a1r", "u3"]);
+    let text = served(&f, &key, &core).await;
+    assert!(
+        !text.contains("SHARED-REPLY")
+            && text.contains("RETRIED")
+            && !text.contains("AFTER-SHARED"),
+        "{text}"
+    );
+}
+
+/// An edit left behind by a branch move can change an entry older than the entry the
+/// branches share: that older entry is served unedited again, and the entries between it
+/// and the fork are kept.
+#[tokio::test]
+async fn an_edit_left_behind_restores_an_entry_older_than_the_fork() {
+    let f = fixture();
+    let (key, core) = head(&f, "edit-left-older").await;
+    pi_writes(
+        &f,
+        &key,
+        &[
+            user("u1", None, "first"),
+            reply("a1", "u1", "OLDER-REPLY"),
+            user("u2", Some("a1"), "second"),
+            reply("a2", "u2", "FORK-REPLY"),
+            hides("e1", "a2", "a1"),
+            reply("a3", "e1", "ABANDONED"),
+        ],
+    );
+    f.endpoint.take_in(&key, false).await.unwrap();
+    let text = served(&f, &key, &core).await;
+    assert!(!text.contains("OLDER-REPLY"), "{text}");
+
+    pi_writes(&f, &key, &[user("u3", Some("a2"), "OTHER-WAY")]);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert_eq!(line(&f, &key).2, ["u1", "a1", "u2", "a2", "u3"]);
+    let text = served(&f, &key, &core).await;
+    assert!(
+        text.contains("OLDER-REPLY")
+            && text.contains("FORK-REPLY")
+            && text.contains("OTHER-WAY")
+            && !text.contains("ABANDONED"),
+        "{text}"
+    );
+}
+
 /// A module that was down while Pi wrote catches up from the journal at the next attach:
 /// the new entries are stored after the ones the line holds, and nothing it held changes.
 #[tokio::test]

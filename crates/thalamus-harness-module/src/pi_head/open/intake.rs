@@ -246,8 +246,21 @@ impl Endpoint {
         }
         let mut found = found.ok_or("journal_moved")?;
         let checked = recheck || agreed_end.is_some();
+        // An edit the active path no longer holds (one on a branch it moved away from, or
+        // on one it left while the module was down) may have changed an entry it still
+        // holds from before the branches parted. Pi serves that entry unedited again, so
+        // it is looked at as an edit's target is. Such an edit was written after the
+        // entry both branches share, so only the lines after `after` are read for it.
+        let left_behind = match after.clone().filter(|_| checked) {
+            Some(after) => read(&reader.journal, move |journal| {
+                journal.edit_targets_off_path_after(&after)
+            })
+            .await?
+            .unwrap_or_default(),
+            None => Vec::new(),
+        };
         // The entries the read brought that count, and the entries an edit among them
-        // changes that it didn't bring.
+        // (or one left behind) changes that it didn't bring.
         let listed: BTreeSet<String> = found
             .iter()
             .filter_map(|found| id_of(&found.entry).map(str::to_owned))
@@ -256,6 +269,7 @@ impl Endpoint {
             .iter()
             .filter(|found| found.entry["type"] == "context_edit")
             .filter_map(|found| found.entry["targetId"].as_str())
+            .chain(left_behind.iter().map(String::as_str))
             .filter(|target| !listed.contains(*target))
             .map(str::to_owned)
             .collect::<BTreeSet<_>>()

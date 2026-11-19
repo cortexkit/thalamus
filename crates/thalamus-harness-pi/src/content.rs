@@ -257,6 +257,49 @@ impl Journal {
         Ok((ids, self.index.frontier.is_none()))
     }
 
+    /// The targets of the `context_edit` entries written after entry `after` that the
+    /// active path doesn't hold, such as the edits of a branch the path moved away from;
+    /// `None` when `after` isn't on the active path. An entry such an edit changed may be
+    /// one the active path still holds, from before the branches parted: Pi serves it
+    /// unedited again, so a reader that stored it edited has to look at it again. Only
+    /// the lines after `after`'s are read.
+    pub fn edit_targets_off_path_after(
+        &mut self,
+        after: &str,
+    ) -> Result<Option<Vec<String>>, Error> {
+        let mut file = File::open(&self.path)?;
+        self.cache.clear();
+        self.refresh(&mut file)?;
+        self.walk_until(&mut file, Some(after))?;
+        let Some(&start) = self.index.on_path.get(after) else {
+            return Ok(None);
+        };
+        let mut targets = std::collections::BTreeSet::new();
+        let mut at = start;
+        while at < self.index.end {
+            let Some((line, next)) = self.line_from(&mut file, at)? else {
+                break;
+            };
+            at = next;
+            let Some(fields) = parse(&line)? else {
+                continue;
+            };
+            if fields.kind != "context_edit" {
+                continue;
+            }
+            // Every entry on the active path after `after` is indexed by the walk above,
+            // so an edit the index doesn't hold is off the path.
+            let on_path = fields
+                .id
+                .as_deref()
+                .is_some_and(|id| self.index.on_path.contains_key(id));
+            if let Some(target) = fields.target_id.filter(|_| !on_path) {
+                targets.insert(target);
+            }
+        }
+        Ok(Some(targets.into_iter().collect()))
+    }
+
     fn read_after(
         &mut self,
         after: Option<&str>,
