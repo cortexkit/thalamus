@@ -861,7 +861,8 @@ fn result_call(block: &[u8]) -> Option<String> {
 /// Place the plan notes and the turn notes (the `sends` that go out as a note) on the
 /// rendered request `out`, as the gateway places them on a request it renders from the
 /// plan alone (`render.rs`): each plan note right after the user message it names, by
-/// entry id; each turn note right after the message holding its call's result, or
+/// entry id, or at the end of that message's content where a system message can't stand
+/// after it; each turn note right after the message holding its call's result, or
 /// appended to that result where a system message can't stand. A system message already
 /// standing there takes the texts into its content. The sends that rode a result without
 /// being a note come from the plan's parts instead ([`rendered_result`]). Answers the
@@ -917,6 +918,18 @@ pub(super) fn place_notes(
             continue;
         }
         let blocks: Vec<Vec<u8>> = texts.iter().map(|text| text_block(text)).collect();
+        // A system message may stand only before an answer or at the end. A view can keep
+        // two prompts and leave out the answer between them, so the message a plan note
+        // follows may be followed by another user message: the note's texts then end that
+        // message's own content, and the request still meets the provider's rules.
+        if !may_precede(out, at) {
+            let bytes = out[at].bytes.clone();
+            let root = scan::root(&bytes).map_err(walk)?;
+            let mut edits = Edits::default();
+            join(&bytes, &root, &blocks, &mut edits).map_err(walk)?;
+            out[at].bytes = edits.apply(&bytes).map_err(walk)?;
+            continue;
+        }
         match out.get(at + 1).filter(|next| next.role == "system") {
             Some(control) => {
                 let bytes = control.bytes.clone();

@@ -17,7 +17,10 @@
 //!   already put a `role: system` message right after that message (its per-turn control
 //!   message, `{"role":"system","content":[],"output_config":{..}}`), the note's texts
 //!   are added to that message's content, its other members kept, so the request still
-//!   holds one system message there. Elsewhere the note is a system message of its own;
+//!   holds one system message there. Elsewhere the note is a system message of its own,
+//!   except where another user message follows (the provider takes a system message only
+//!   before an assistant message or at the end): there its texts end the content of the
+//!   message it follows;
 //! - each send delivered with a tool result (llm-runner `delivery_order`) is rendered on
 //!   the result of the call it rode, found by the answer holding the call and the call's
 //!   `tool_use` id: a `tool_result` send's text is appended to that result as the
@@ -277,6 +280,13 @@ pub(super) fn render(
                 continue;
             }
             let blocks: Vec<Vec<u8>> = texts.iter().map(|text| text_block(text)).collect();
+            // A system message may stand only before an answer or at the end. Where the
+            // message a plan note follows is followed by another user message, the note's
+            // texts end that message's own content instead.
+            if !may_precede(listed, at) {
+                join(body, &messages[at], &blocks, &mut edits).map_err(walk)?;
+                continue;
+            }
             match messages
                 .get(at + 1)
                 .filter(|next| role_of(body, next).as_deref() == Some("system"))
@@ -749,9 +759,10 @@ pub(super) fn text_block(text: &str) -> Vec<u8> {
     block
 }
 
-/// Add `blocks` to the content of the system message at `message`, keeping its other
-/// members and its own content first. A string content becomes the one text block it
-/// stands for, followed by the blocks.
+/// Add `blocks` to the content of the message at `message` (a system message the texts
+/// join, or the user message a note ends), keeping its other members and its own content
+/// first. A string content becomes the one text block it stands for, followed by the
+/// blocks.
 pub(super) fn join(
     body: &[u8],
     message: &Span,
@@ -1142,6 +1153,31 @@ mod tests {
             let (out, _) = rendered(&body, &rendering(LAUNCH, vec![note])).unwrap();
             assert_eq!(out, body.replace(content, expected), "{content}");
         }
+    }
+
+    /// A note on a user message that another user message follows can't be a system
+    /// message of its own, which the provider refuses before a user message: its texts end
+    /// the message it follows, and the request passes the outbound check.
+    #[test]
+    fn a_note_before_another_user_message_ends_its_message() {
+        let first = json!({"role":"user","content":"first"});
+        let second = json!({"role":"user","content":"second"});
+        let answer = json!({"role":"assistant","content":[{"type":"text","text":"done"}]});
+        let launch = serde_json::to_string(LAUNCH).unwrap();
+        let body = format!(r#"{{"system":{launch},"messages":[{first},{second},{answer}]}}"#);
+        let note = Note {
+            after: id(&first),
+            texts: vec!["n".into()],
+        };
+        let (out, _) = rendered(&body, &rendering(LAUNCH, vec![note])).unwrap();
+        // The message keeps its members as it was sent; the texts it ends with are written
+        // as the renderer writes a text block.
+        let ended = r#"{"content":[{"type":"text","text":"first"},{"type":"text","text":"n"}],"role":"user"}"#;
+        assert_eq!(
+            out,
+            format!(r#"{{"system":{launch},"messages":[{ended},{second},{answer}]}}"#)
+        );
+        super::super::outbound::check(out.as_bytes()).unwrap();
     }
 
     /// With no system message after its message, a note is a system message of its own,

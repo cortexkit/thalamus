@@ -397,6 +397,36 @@ fn notes_are_placed_as_the_gateway_places_them_on_any_request() {
     );
 }
 
+/// A view can keep two prompts and leave out the answer between them. A plan note on the
+/// first then can't be a system message of its own, which the provider refuses before a
+/// user message: its texts end that prompt's content, and the request passes the outbound
+/// check.
+#[test]
+fn a_plan_note_before_another_prompt_ends_its_own_message() {
+    let raw = [
+        r#"{"role":"user","content":"first"}"#,
+        r#"{"role":"user","content":[{"type":"text","text":"second"}]}"#,
+        r#"{"role":"assistant","content":[{"type":"text","text":"done"}]}"#,
+    ];
+    let mut out = outs(&raw, &[Some("u0"), Some("u1"), Some("msg_a")]);
+    let notes = [Note {
+        after: "u0".into(),
+        texts: vec!["plan changed".into()],
+    }];
+    let (missing, unplaced) = place_notes(&mut out, &notes, &[]).unwrap();
+    assert!(missing.is_empty() && unplaced.is_empty());
+    assert_eq!(
+        texts(&out),
+        [
+            r#"{"role":"user","content":[{"type":"text","text":"first"},{"type":"text","text":"plan changed"}]}"#,
+            raw[1],
+            raw[2],
+        ]
+    );
+    let body = format!(r#"{{"messages":[{}]}}"#, texts(&out).join(","));
+    super::super::outbound::check(body.as_bytes()).unwrap();
+}
+
 /// Every cache marker on the rendered messages is the gateway's: one on the last block of
 /// the settled part (before the newest run's prompt), one on the newest message's last
 /// block, each skipping what the provider takes no marker on (reasoning, an empty text,
