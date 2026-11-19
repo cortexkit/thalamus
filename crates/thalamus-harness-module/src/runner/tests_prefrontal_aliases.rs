@@ -190,3 +190,57 @@ fn prefrontal_plan_yields_accepts_either_scope_owner_without_rewriting() {
         }
     }
 }
+
+/// A send caught across the rename was recorded under the old spelling; the new one
+/// reads its status and replays it as the same send, never a second one.
+#[tokio::test]
+async fn prefrontal_send_records_are_found_under_either_spelling() {
+    for (stored, caller) in [
+        ("prefrontal-core", "prefrontal"),
+        ("prefrontal", "prefrontal-core"),
+    ] {
+        let f = fixture();
+        let mut creator = binding_as(stored);
+        creator.stamp.as_mut().unwrap().owner = reserved(stored);
+        let first = send("hello", "caught-across-the-rename");
+        let sent = f
+            .call(&creator, "session.send", first.clone())
+            .await
+            .unwrap();
+        let alias = binding_as(caller);
+        let status = f
+            .call(
+                &alias,
+                "session.send_status",
+                json!({"send_id": "caught-across-the-rename"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status["run_id"], sent["run_id"], "{status}");
+        let replay = f.call(&alias, "session.send", first.clone()).await.unwrap();
+        assert_eq!(replay["run_id"], sent["run_id"], "{replay}");
+        let reference = creator.session_ref().unwrap();
+        let keys: Vec<String> = f
+            .runner
+            .store
+            .snapshot(&reference, |tx| tx.sends::<SendRecord>())
+            .unwrap()
+            .into_iter()
+            .map(|record| record.send_id)
+            .filter(|key| key.contains("caught-across-the-rename"))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![json!([stored, "caught-across-the-rename"]).to_string()],
+            "the replay wrote a second record"
+        );
+        assert!(f
+            .call(
+                &binding_as("other"),
+                "session.send_status",
+                json!({"send_id": "caught-across-the-rename"}),
+            )
+            .await
+            .is_err());
+    }
+}

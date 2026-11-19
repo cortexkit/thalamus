@@ -656,9 +656,20 @@ impl Runner {
     ) -> Result<Option<SendRecord>, Refusal> {
         let session_ref = binding.session_ref()?;
         let caller = delivery::sender(binding)?;
-        // Send ids keep the attested spelling: a retry across the prefrontal rename
-        // is a new send. Prefrontal drains its wake outbox before the rename cutover.
         let send_id = json!([caller, wire_send_id]).to_string();
+        // A send recorded under prefrontal's other spelling is the same sender's: a send
+        // caught across the prefrontal-core -> prefrontal rename stays readable, retractable
+        // and deduplicated under the new name. Checked after the caller's own key, so a
+        // send each spelling recorded keeps its own.
+        let alias = crate::module_identity::PREFRONTAL_IDS
+            .contains(&caller.as_str())
+            .then(|| {
+                crate::module_identity::PREFRONTAL_IDS
+                    .iter()
+                    .find(|id| **id != caller)
+                    .map(|other| json!([other, wire_send_id]).to_string())
+            })
+            .flatten();
         // A sender the plan names as succeeding another checks that predecessor's record
         // for the same key first, one hop only (llm-runner `sender_succession`). A found
         // record decides: the caller compares payloads with it as with its own.
@@ -677,8 +688,17 @@ impl Runner {
                 }
             }
             let send: Option<SendRecord> = tx.send(&send_id)?;
-            if send.is_some() || !session.is_some_and(|s| s.owner.admits(binding)) {
+            if send.is_some() {
                 return Ok(send);
+            }
+            if let Some(alias) = &alias {
+                let send: Option<SendRecord> = tx.send(alias)?;
+                if send.is_some() {
+                    return Ok(send);
+                }
+            }
+            if !session.is_some_and(|s| s.owner.admits(binding)) {
+                return Ok(None);
             }
             // Records written before sender namespaces belong only to the owner.
             let legacy: Option<SendRecord> = tx.send(wire_send_id)?;
