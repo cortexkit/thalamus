@@ -1146,3 +1146,46 @@ async fn a_note_landed_before_the_switch_keeps_its_name_and_listing() {
         "turn_system"
     );
 }
+
+/// A request its plugin joins to what it holds is answered only the plan items of the
+/// messages it appends, yet lists every note the whole plan renders: a note whose ride is
+/// on an earlier message is listed as in an answer in full, and the appended items lose
+/// only notes' rides.
+#[tokio::test]
+async fn a_short_answer_lists_the_notes_of_the_whole_plan() {
+    let mut rig = Rig::new().await;
+    rig.supported(MODEL, true).await;
+    rig.wait(
+        "note-1",
+        &["turn_system_cleared", "tool_result"],
+        true,
+        "First note.",
+    );
+    rig.request(Some(MODEL)).await;
+    rig.tool_step("e3", "toolu_2", "e4");
+    rig.wait("ride-1", &["tool_result"], false, "A ride.");
+    let whole = rig.request(Some(MODEL)).await;
+    let plan = rig
+        .runner
+        .request_ride_plan(&rig.reference)
+        .unwrap()
+        .unwrap();
+    let last = plan.items.len() - 1;
+    let mut sent = serde_json::to_value(&plan.items[last..]).unwrap();
+    let mut short = json!({});
+    rig.runner
+        .answer_planned_turn_notes(
+            &rig.reference,
+            &mut short,
+            &plan.items,
+            &mut sent,
+            Some(MODEL),
+        )
+        .unwrap();
+    assert_eq!(
+        short["turn_notes"],
+        json!([{"after_tool_use_id": "toolu_1", "text": "First note."}])
+    );
+    assert_eq!(short["turn_notes"], whole["turn_notes"]);
+    assert_eq!(rides(&json!({"ride_plan": {"items": sent}})), ["ride-1"]);
+}

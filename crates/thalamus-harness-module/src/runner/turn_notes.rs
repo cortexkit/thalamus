@@ -45,6 +45,7 @@
 //! counts as unsupported. Note text is never logged.
 use super::tool_result::{Landing, SEPARATOR};
 use super::*;
+use cortexkit_compaction_view::render::PlanItem;
 use cortexkit_role_llm_runner::delivery_order::Mode;
 
 /// The most bytes of UTF-8 text a note may carry: the auth plugin renders nothing
@@ -224,6 +225,20 @@ fn ride_send_ids(items: &Value) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// [`ride_send_ids`] of a plan the caller holds as the view library's items.
+fn planned_ride_send_ids(items: &[PlanItem]) -> std::collections::BTreeSet<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            PlanItem::Entry { parts, .. } => Some(parts),
+            PlanItem::Insert { .. } => None,
+        })
+        .flatten()
+        .flat_map(|part| &part.rides)
+        .filter_map(|ride| ride.delivered.send_id.clone())
+        .collect()
+}
+
 /// The notes a request lists, in landing order: those of `sends` (the session's note
 /// sends) that the request's plan rendered, that no skip ended, and that the request's
 /// route renders ([`lists_note`], `route_clears`).
@@ -275,6 +290,20 @@ impl Runner {
             return Ok(Vec::new());
         };
         let rides = ride_send_ids(items);
+        self.turn_notes_among(session_ref, &rides, items, model)
+    }
+
+    /// The notes a request lists when its plan's rides name the sends `rides`, with the
+    /// notes' own rides taken out of `sent`, the plan items its answer carries. A note is
+    /// listed whichever of the plan's items its ride is on, so `sent` can be only some of
+    /// them: those of the messages a request appends to what its plugin holds.
+    fn turn_notes_among(
+        &self,
+        session_ref: &str,
+        rides: &std::collections::BTreeSet<String>,
+        sent: &mut Value,
+        model: Option<&str>,
+    ) -> Result<Vec<TurnNote>, Error> {
         if rides.is_empty() {
             return Ok(Vec::new());
         }
@@ -287,7 +316,9 @@ impl Runner {
         }
         let ids: std::collections::BTreeSet<&str> =
             sends.iter().map(|send| send.send_id.as_str()).collect();
-        let rendered = take_note_rides(items, &ids);
+        take_note_rides(sent, &ids);
+        // Every send read is one a ride of the plan names, so the plan renders each.
+        let rendered = ids.iter().map(|id| (*id).to_owned()).collect();
         let cleared = sends
             .iter()
             .any(|send| note_mode(send) == Some(Mode::TurnSystemCleared));
@@ -297,6 +328,25 @@ impl Runner {
                 .map_err(|refusal| refusal.message)?
                 .is_some_and(|session| session.turn_notes.takes_none(model));
         Ok(listed(&sends, &rendered, route_clears))
+    }
+
+    /// [`Self::answer_turn_notes`] for an answer the caller builds from a plan it holds as
+    /// the view library's items, `plan`: every note a ride of `plan` names is listed, and
+    /// the notes' rides are taken out of `sent`, the plan items the answer carries (all of
+    /// them, or only the appended messages' for a request its plugin joins to what it
+    /// holds).
+    pub(crate) fn answer_planned_turn_notes(
+        &self,
+        session_ref: &str,
+        answer: &mut Value,
+        plan: &[PlanItem],
+        sent: &mut Value,
+        model: Option<&str>,
+    ) -> Result<(), Error> {
+        let rides = planned_ride_send_ids(plan);
+        let notes = self.turn_notes_among(session_ref, &rides, sent, model)?;
+        answer["turn_notes"] = serde_json::to_value(notes)?;
+        Ok(())
     }
 
     /// Puts the live notes a model request to `model` lists in its answer, `turn_notes`,

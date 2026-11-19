@@ -884,7 +884,7 @@ impl Endpoint {
             Err(refused) => return Ok(refused),
         };
         phases.mark("compaction");
-        if answer.get("plan").is_none() {
+        if plan.is_none() {
             let rides = match self.runner.request_ride_plan(reference) {
                 Ok(rides) => rides,
                 Err(error) => {
@@ -911,42 +911,55 @@ impl Endpoint {
                     serde_json::to_value(&plan).map_err(|_| "shim_unavailable")?;
             }
         }
-        // The session's live turn notes, which the extension hands to the auth plugin;
-        // their rides leave the plan, so none is appended to its result.
-        if let Err(error) = self.runner.answer_turn_notes(reference, &mut answer, model) {
-            tracing::warn!(target: "pi_head", session = %reference, %error,
-                "a model step was refused: its turn notes could not be read");
-            return Ok(json!({"refused": "tool_result_unrecorded"}));
-        }
-        // The cache policy the request's run renders under, which the extension hands to
-        // the auth plugin through the routing handle's `cache()`.
-        self.runner
-            .answer_run_cache(reference, crate::pi_head::HARNESS, &mut answer)
-            .map_err(|_| "shim_unavailable")?;
         let session_record = self
             .runner
             .session(reference)
             .map_err(|_| "shim_unavailable")?;
-        let senders = session_record
-            .as_ref()
-            .is_some_and(|session| !session.senders.is_empty());
-        answer["per_request"] =
-            json!(answer.get("plan").is_some() || answer.get("ride_plan").is_some() || senders);
         // The plan generation the request goes out under, which the extension names back
         // when it keeps this request (`held`).
         if let Some(session) = &session_record {
             answer["generation"] = json!(session.baseline.applied_generation);
         }
-        // An extension that still holds the session's last request names it (`held`). When
-        // that request still stands, the answer says so with the plan items of the entries
-        // appended since, and leaves the plan out: the extension sends what it holds and
-        // renders only those entries. The rule is OpenCode 2's
+        let senders = session_record
+            .as_ref()
+            .is_some_and(|session| !session.senders.is_empty());
+        answer["per_request"] =
+            json!(plan.is_some() || answer.get("ride_plan").is_some() || senders);
+        // The session's live turn notes, which the extension hands to the auth plugin
+        // (their rides leave the plan, so none is appended to its result), and as much of
+        // the plan as the extension lacks. An extension that still holds the session's last
+        // request names it (`held`); when that request still stands, the answer carries
+        // only the plan items of the entries appended since, and the extension sends what
+        // it holds and renders only those entries. The rule is OpenCode 2's
         // (`opencode2::short_answer`): the same view, render epoch and generation; the last
         // entry the held request's plan listed is still listed, and the plan reaches the
         // newest entry the extension read; the entries appended since are not edited by
         // the plan; and their numbers are the ones the extension counted.
-        if value["held"].is_object() {
-            crate::opencode2::short_answer::answer(&value["held"], &mut answer, plan.as_ref());
+        let held_answer = match crate::opencode2::short_answer::plan_and_notes(
+            &self.runner,
+            reference,
+            &mut answer,
+            value["held"].is_object().then_some(&value["held"]),
+            plan.as_ref(),
+            model,
+        ) {
+            Ok(held) => held,
+            Err(crate::opencode2::short_answer::Unanswered::Convert) => {
+                return Err("shim_unavailable")
+            }
+            Err(crate::opencode2::short_answer::Unanswered::TurnNotes(error)) => {
+                tracing::warn!(target: "pi_head", session = %reference, %error,
+                    "a model step was refused: its turn notes could not be read");
+                return Ok(json!({"refused": "tool_result_unrecorded"}));
+            }
+        };
+        // The cache policy the request's run renders under, which the extension hands to
+        // the auth plugin through the routing handle's `cache()`.
+        self.runner
+            .answer_run_cache(reference, crate::pi_head::HARNESS, &mut answer)
+            .map_err(|_| "shim_unavailable")?;
+        if let Some(held) = held_answer {
+            crate::opencode2::short_answer::answer(&mut answer, held);
         }
         // What the extension keys a report about this request with, should it have to
         // queue one: the run the request belongs to and the store it was answered from.
@@ -1029,8 +1042,10 @@ impl Endpoint {
                         "a request's first history item could not be kept");
                 }
                 Ok(Ok((
+                    // The plan stays typed: the step converts all of it for an answer in
+                    // full, and only the appended entries' items for a request its extension
+                    // joins to what it holds (`opencode2::short_answer::plan_and_notes`).
                     json!({
-                        "plan": serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?,
                         "view_version": step.view_version,
                         "render_epoch": step.render_epoch,
                     }),

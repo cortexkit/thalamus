@@ -324,9 +324,10 @@ impl Endpoint {
         Ok(())
     }
 
-    /// The session's compaction for one model request on `surface`: the plan the request
-    /// renders from goes in `surface` (`plan`, `view_version`) and is answered, `None` for
-    /// a session whose plan names no compaction provider; `Err(answer)` refuses the step.
+    /// The session's compaction for one model request on `surface`: the view the request
+    /// renders under goes in `surface` (`view_version`, `render_epoch`) and the plan it
+    /// renders from is answered, `None` for a session whose plan names no compaction
+    /// provider; `Err(answer)` refuses the step.
     async fn step_plan(
         &self,
         reference: &str,
@@ -358,8 +359,9 @@ impl Endpoint {
             .await
         {
             Ok(Some(step)) => {
-                surface["plan"] =
-                    serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?;
+                // The plan stays typed here: the endpoint converts all of it for an
+                // answer in full, and only the appended messages' items for a request
+                // its plugin joins to what it holds (`short_answer`).
                 surface["view_version"] = json!(step.view_version);
                 // The lowering rules the plugin renders this view's requests by.
                 surface["render_epoch"] = json!(step.render_epoch);
@@ -963,7 +965,7 @@ impl Endpoint {
                     phases.mark("limits");
                     // A session with no plan still carries every send its history put on
                     // a tool result: the plugin renders them from a rides-only plan.
-                    if surface.get("plan").is_none() {
+                    if planned.is_none() {
                         let rides = match self.runner.request_ride_plan(reference) {
                             Ok(rides) => rides,
                             Err(error) => {
@@ -995,15 +997,29 @@ impl Endpoint {
                         }
                     }
                     // The session's live turn notes, which the plugin hands to the auth
-                    // plugin; their rides leave the plan, so none is appended to its result.
-                    if let Err(error) =
-                        self.runner
-                            .answer_turn_notes(reference, &mut surface, model)
-                    {
-                        tracing::warn!(target: "opencode2", %session, %error,
-                            "a model step was refused: its turn notes could not be read");
-                        return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
-                    }
+                    // plugin (their rides leave the plan, so none is appended to its
+                    // result), and as much of the plan as the plugin lacks: a plugin that
+                    // still holds what is in force gets only the appended messages' items.
+                    let held_answer = match super::short_answer::plan_and_notes(
+                        &self.runner,
+                        reference,
+                        &mut surface,
+                        value["held"].is_object().then_some(&value["held"]),
+                        plan_of(&planned),
+                        model,
+                    ) {
+                        Ok(held) => held,
+                        Err(super::short_answer::Unanswered::Convert) => {
+                            return Err("shim_unavailable")
+                        }
+                        Err(super::short_answer::Unanswered::TurnNotes(error)) => {
+                            tracing::warn!(target: "opencode2", %session, %error,
+                                "a model step was refused: its turn notes could not be read");
+                            return Ok(
+                                json!({"managed": true, "refused": "tool_result_unrecorded"}),
+                            );
+                        }
+                    };
                     // The plan notes the plugin places after their runs' starting messages.
                     if let Err(error) = self.runner.answer_plan_notes(reference, &mut surface) {
                         tracing::warn!(target: "opencode2", %session, %error,
@@ -1027,15 +1043,10 @@ impl Endpoint {
                     if let Some(generation) = surface["generation"].as_u64() {
                         self.runner.request_handed(reference, generation);
                     }
-                    // A plugin that still holds the session's last request says so, and
-                    // is told the plan's items for the messages this one appends. Last,
-                    // so everything above works on the whole surface.
-                    if value["held"].is_object() {
-                        super::short_answer::answer(
-                            &value["held"],
-                            &mut surface,
-                            plan_of(&planned),
-                        );
+                    // What the plugin is told of the request it holds. Last, so everything
+                    // above works on the whole surface.
+                    if let Some(held) = held_answer {
+                        super::short_answer::answer(&mut surface, held);
                     }
                     // What the plugin can check by itself until the next answered step.
                     let asks = crate::runner::step_asks::Asks::of(

@@ -13,7 +13,9 @@
 //!
 //! The answer is `held: {same: true, tail: [...]}`, the plan items of the appended
 //! messages, or `held: {same: false, why}`. An answer that is the same leaves out the
-//! system text, the tools and the plan, which the plugin holds.
+//! system text, the tools and the plan, which the plugin holds. The endpoint decides
+//! with [`tail`] before it converts the plan, so a request answered short converts only
+//! its appended items.
 use cortexkit_compaction_view::render::PlanItem;
 use serde_json::{json, Value};
 
@@ -44,8 +46,6 @@ pub(crate) enum Differs {
     /// OpenCode sends the reasoning of a reply that failed as plain text, which the
     /// plugin then counts and the plan doesn't.
     NumbersDiffer,
-    /// The answer doesn't carry the plan the step built, item for item.
-    PlanNotAnswered,
 }
 
 impl Differs {
@@ -60,7 +60,6 @@ impl Differs {
             Differs::LeafUnread => "leaf_unread",
             Differs::TailEdited => "tail_edited",
             Differs::NumbersDiffer => "numbers_differ",
-            Differs::PlanNotAnswered => "plan_not_answered",
         }
     }
 }
@@ -143,29 +142,14 @@ pub(crate) fn tail<'a>(
     Ok(tail)
 }
 
-/// The last `count` items of the plan `surface` carries (`plan.items`), which holds
-/// `planned` items when it is the plan the step built.
-///
-/// The appended messages' items are taken from the answer, never from the plan the step
-/// built: by now the answer's plan has lost the rides of the session's turn notes
-/// (`Runner::answer_turn_notes`). The auth plugin places a turn note itself, and a ride
-/// left on a tool part would have the plugin append the note's text to that tool result
-/// as well, where it would stay in every later request.
-fn answered_tail(surface: &Value, planned: usize, count: usize) -> Result<Vec<Value>, Differs> {
-    let items = surface["plan"]["items"]
-        .as_array()
-        .filter(|items| items.len() == planned)
-        .ok_or(Differs::PlanNotAnswered)?;
-    Ok(items[planned - count..].to_vec())
-}
-
-/// Put the answer to the request's `held` member in `surface`. An answer that is the same
-/// also drops what the plugin holds: the system text, the tools and the plan.
-pub(crate) fn answer(held: &Value, surface: &mut Value, plan: Option<&HostPlan>) {
-    let planned = plan.map_or(0, |plan| plan.items.len());
-    let items =
-        tail(held, surface, plan).and_then(|items| answered_tail(surface, planned, items.len()));
-    match items {
+/// Put the answer to the request's `held` member in `surface`: the appended messages'
+/// plan items as the answer carries them (their turn notes' rides already taken out:
+/// the auth plugin places a note itself, and the plugin appends every ride it is given
+/// to its tool result, where it would stay in every later request), or why the request
+/// is answered in full. An answer that is the same also drops the system text and the
+/// tools, which the plugin holds; [`plan_and_notes`] never put the plan in it.
+pub(crate) fn answer(surface: &mut Value, held: Result<Value, Differs>) {
+    match held {
         Ok(items) => {
             surface["held"] = json!({"same": true, "tail": items});
             if let Some(members) = surface.as_object_mut() {
@@ -175,6 +159,67 @@ pub(crate) fn answer(held: &Value, surface: &mut Value, plan: Option<&HostPlan>)
             }
         }
         Err(differs) => surface["held"] = json!({"same": false, "why": differs.code()}),
+    }
+}
+
+/// Why [`plan_and_notes`] could not build its part of an answer.
+pub(crate) enum Unanswered {
+    /// The plan could not be converted to JSON.
+    Convert,
+    /// The session's turn notes could not be read.
+    TurnNotes(crate::Error),
+}
+
+/// Puts in `answer`, a step's answer as built so far, the session's turn notes and as
+/// much of `plan` (the plan the request renders from) as the plugin lacks. `held` is the
+/// request's `held` member, for a plugin that still holds the session's last request.
+///
+/// When what it holds still stands ([`tail`]), the answer gets no plan: the result is the
+/// plan items of the messages the request appends, for [`answer`]. Otherwise the answer
+/// gets the whole plan, and the result is why it can't be short, or `None` when the
+/// request names nothing held. The choice comes first, so a request answered short
+/// never pays for converting the whole plan. Either way every note a ride of the whole
+/// plan names is listed, and the notes' rides are taken out of the items sent. A
+/// session with no plan lists the notes of the rides-only plan the answer carries.
+pub(crate) fn plan_and_notes(
+    runner: &crate::runner::Runner,
+    reference: &str,
+    answer: &mut Value,
+    held: Option<&Value>,
+    plan: Option<&HostPlan>,
+    model: Option<&str>,
+) -> Result<Option<Result<Value, Differs>>, Unanswered> {
+    let tail = held.map(|held| tail(held, answer, plan));
+    let Some(plan) = plan else {
+        runner
+            .answer_turn_notes(reference, answer, model)
+            .map_err(Unanswered::TurnNotes)?;
+        return Ok(tail.map(|tail| tail.map(|_| Value::Null)));
+    };
+    let mut answered = match tail {
+        Some(Ok(items)) => serde_json::to_value(items).map(|items| json!({ "items": items })),
+        _ => serde_json::to_value(plan),
+    }
+    .map_err(|_| Unanswered::Convert)?;
+    runner
+        .answer_planned_turn_notes(
+            reference,
+            answer,
+            &plan.items,
+            &mut answered["items"],
+            model,
+        )
+        .map_err(Unanswered::TurnNotes)?;
+    match tail {
+        Some(Ok(_)) => Ok(Some(Ok(answered["items"].take()))),
+        Some(Err(differs)) => {
+            answer["plan"] = answered;
+            Ok(Some(Err(differs)))
+        }
+        None => {
+            answer["plan"] = answered;
+            Ok(None)
+        }
     }
 }
 
@@ -207,11 +252,18 @@ mod tests {
             "system_text": "text", "tools": [{"name": "board"}], "plan": {"items": []}})
     }
 
-    /// [`surface`] carrying `plan`, as a step's answer carries the plan it built.
+    /// [`surface`] carrying `plan`, as a step's answer in full carries the plan it built.
     fn answering(plan: &HostPlan) -> Value {
         let mut surface = surface();
         surface["plan"] = serde_json::to_value(plan).unwrap();
         surface
+    }
+
+    /// Answers `held` in `surface` as the endpoint does: the appended items converted
+    /// from the plan when [`tail`] finds them, and why not otherwise.
+    fn answered(held: &Value, surface: &mut Value, plan: Option<&HostPlan>) {
+        let items = tail(held, surface, plan).map(|items| serde_json::to_value(items).unwrap());
+        answer(surface, items);
     }
 
     fn held() -> Value {
@@ -233,8 +285,9 @@ mod tests {
     fn a_plugin_that_holds_the_request_is_answered_its_appended_items() {
         let plan = three();
         assert_eq!(tail(&held(), &surface(), Some(&plan)), Ok(&plan.items[1..]));
-        let mut short = answering(&plan);
-        answer(&held(), &mut short, Some(&plan));
+        let mut short = surface();
+        short.as_object_mut().unwrap().remove("plan");
+        answered(&held(), &mut short, Some(&plan));
         assert_eq!(
             short["held"],
             json!({"same": true, "tail": &plan.items[1..]})
@@ -256,48 +309,6 @@ mod tests {
         );
     }
 
-    /// A turn note lands on a tool result as a ride, and the auth plugin places it. By
-    /// the time the request's `held` member is answered, the note's ride has been taken
-    /// out of the answer's plan, and the appended items must not bring it back: the
-    /// plugin appends every ride it is given to its tool result.
-    #[test]
-    fn a_turn_notes_ride_taken_out_of_the_answers_plan_is_not_among_the_appended_items() {
-        let mut plan = three();
-        let noted: PlanItem = serde_json::from_value(json!({"item": "entry", "ordinal": 3,
-            "mid": "msg_c", "parts": [
-                {"id": "0", "tag": 8, "prefix": true},
-                {"id": "1", "tag": 9, "prefix": true, "rides": [
-                    {"index": 0, "sender": "magic-context", "send_id": "note-1",
-                        "text_bytes": 11},
-                    {"index": 1, "sender": "prefrontal-core", "send_id": "send-1",
-                        "text_bytes": 19}]}]}))
-        .unwrap();
-        plan.items[2] = noted;
-        let mut answered = answering(&plan);
-        // What `Runner::answer_turn_notes` leaves of the part's rides.
-        let rides = answered["plan"]["items"][2]["parts"][1]["rides"]
-            .as_array_mut()
-            .unwrap();
-        assert_eq!(rides.remove(0)["send_id"], "note-1");
-        answer(&held(), &mut answered, Some(&plan));
-        assert_eq!(answered["held"]["same"], true, "{answered}");
-        let rides = &answered["held"]["tail"][1]["parts"][1]["rides"];
-        assert_eq!(
-            rides.as_array().map(Vec::len),
-            Some(1),
-            "the appended items carry {rides}"
-        );
-        assert_eq!(rides[0]["send_id"], "send-1");
-        // An answer that doesn't carry the step's plan item for item is answered in full.
-        let mut other = surface();
-        answer(&held(), &mut other, Some(&plan));
-        assert_eq!(
-            other["held"],
-            json!({"same": false, "why": "plan_not_answered"})
-        );
-        assert!(other["plan"].is_object() && other["system_text"].is_string());
-    }
-
     /// Anything the plugin's kept request wasn't rendered under is answered in full, and
     /// says why. Short answers leave such an answer whole.
     #[test]
@@ -305,11 +316,14 @@ mod tests {
         let plan = three();
         let differs = |held: Value, surface: Value, plan: Option<&HostPlan>| {
             let why = tail(&held, &surface, plan).unwrap_err();
-            let mut answered = surface.clone();
-            answer(&held, &mut answered, plan);
-            assert_eq!(answered["held"], json!({"same": false, "why": why.code()}));
-            assert_eq!(answered["system_text"], surface["system_text"]);
-            assert_eq!(answered["plan"], surface["plan"]);
+            let mut answered_in_full = surface.clone();
+            answered(&held, &mut answered_in_full, plan);
+            assert_eq!(
+                answered_in_full["held"],
+                json!({"same": false, "why": why.code()})
+            );
+            assert_eq!(answered_in_full["system_text"], surface["system_text"]);
+            assert_eq!(answered_in_full["plan"], surface["plan"]);
             why
         };
         let with = |member: &str, value: Value| {
@@ -420,12 +434,12 @@ mod tests {
         let mut held = held();
         held["leaf"] = json!("msg_c");
         let mut surface = answering(&plan);
-        answer(&held, &mut surface, Some(&plan));
+        answered(&held, &mut surface, Some(&plan));
         assert_eq!(surface["held"]["same"], true, "{}", surface["held"]);
         // An entry with no numbered part the host stored after the module read.
         held["leaf"] = json!("msg_d");
         let mut surface = answering(&plan);
-        answer(&held, &mut surface, Some(&plan));
+        answered(&held, &mut surface, Some(&plan));
         assert_eq!(
             surface["held"],
             json!({"same": false, "why": "leaf_unread"})
