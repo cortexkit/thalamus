@@ -1716,7 +1716,13 @@ impl Runner {
                 // delivery, so the uploads it named under `:start` go with it; without
                 // them the host would post the send without its files.
                 let written = self.store.write(session_ref, |tx| {
-                    if tx.live_run_rows()? != stored_runs {
+                    if tx.live_run_rows()? != stored_runs
+                        || !tx.send::<SendRecord>(&send.send_id)?.is_some_and(|stored| {
+                            stored.state == SendState::Accepted
+                                && stored.delivery.is_empty()
+                                && stored.delivery_id == chosen_from
+                        })
+                    {
                         return Ok(None);
                     }
                     tx.put_send(&send.send_id, send)?;
@@ -3368,6 +3374,15 @@ impl Runner {
                 // next pass reads the runs as they are.
                 if tx.live_run_rows()? != stored_runs {
                     return Ok(false);
+                }
+                // Retraction of a runner-held send need not change a run or the window.
+                // A pass that released the session lock must not write that send back.
+                for index in &changed_sends {
+                    if tx.send::<SendRecord>(&sends[*index].send_id)?
+                        .is_some_and(|stored| stored.state == SendState::Retracted)
+                    {
+                        return Ok(false);
+                    }
                 }
                 // A send ends as never delivered only in the write that makes its delivery
                 // unable to reach a host. One the ledger meanwhile shows handed to a host

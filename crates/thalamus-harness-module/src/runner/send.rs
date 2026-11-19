@@ -15,10 +15,7 @@ use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin};
 use thalamus_harness::{
     contract::{DeliveryClass, DeliveryId, DeliveryOrigin, NativeSessionId},
-    ledger::{
-        DeliveryCaller, DeliveryRequest, HoldLimit, LedgerError, LedgerRefusal, NotSentReason,
-        ReceiptState, RunModel,
-    },
+    ledger::{DeliveryCaller, DeliveryRequest, HoldLimit, ReceiptState, RunModel},
 };
 
 /// Per-send members this runner cannot honour yet. Each is refused
@@ -3226,42 +3223,35 @@ impl Runner {
         if send.delivered.as_ref().is_some_and(|d| d.r#as != "pending") {
             return Ok(json!("not_pending"));
         }
-        // The ledger decides between the retraction and the host handoff: whichever moves
-        // the receipt out of `accepted` first wins, so a send is never both.
-        let withdrawn = {
-            let mut ledger = self
-                .ledger
-                .lock()
-                .map_err(|_| Refusal::transient("ledger unavailable"))?;
-            let id = DeliveryId(send.delivery_id.clone());
-            match ledger.record(&id) {
-                Ok(None) => Ok(()),
-                // Only a prompt still waiting in the ledger can be withdrawn; once the
-                // host has it, the host may already be running it.
-                Ok(Some(receipt)) if receipt.state != ReceiptState::Accepted => {
-                    return Ok(json!("already_started"));
+        let ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| Refusal::transient("ledger unavailable"))?;
+        let now = self.now();
+        let withdrawn = self.store.write(&session_ref, |tx| {
+            // Fence even an adapter that has started preparing the handoff but has
+            // not reached ledger admission. The fence and send must commit together.
+            let retired = match tx.delivery_receipt(&send.delivery_id)? {
+                Some(receipt) if receipt.state != ReceiptState::Accepted => {
+                    return Ok(None);
                 }
-                Ok(Some(_)) => ledger
-                    .transition(
-                        &id,
-                        ReceiptState::NotSent {
-                            reason: NotSentReason::NoLongerCurrent,
-                        },
-                        crate::now(),
-                    )
-                    .map(|_| ()),
-                Err(error) => Err(error),
+                Some(_) => tx.retire_unhanded(&ledger, &send.delivery_id, now)?,
+                None if !send.delivery.is_empty() => match send
+                    .prompt
+                    .as_deref()
+                    .and_then(|prompt| Self::delivery_request(&session, &send, prompt))
+                {
+                    Some(request) => tx.retire_unadmitted(&ledger, request, now)?,
+                    None => store::Retired::Nothing,
+                },
+                // A send still waiting for a delivery-list boundary has not been offered.
+                None => store::Retired::Nothing,
+            };
+            if matches!(retired, store::Retired::Handed) {
+                return Ok(None);
             }
-        };
-        match withdrawn {
-            Ok(()) => {}
-            Err(LedgerError::Refused(LedgerRefusal::InvalidTransition { .. })) => {
-                return Ok(json!("already_started"));
-            }
-            Err(error) => return Err(Refusal::transient(&error.to_string())),
-        }
-        send.state = SendState::Retracted;
-        self.store.write(&session_ref, |tx| {
+            send.state = SendState::Retracted;
+            send.prompt = None;
             tx.put_send(&send.send_id, &send)?;
             if let Some(mut run) = run {
                 if starts_run {
@@ -3272,8 +3262,14 @@ impl Runner {
                 tx.put_run(&run.run_id.clone(), &run)?;
             }
             tx.event(json!({"event": "retracted", "submission_id": send.send_id}));
-            Ok(())
+            Ok(Some(retired))
         })?;
+        let Some(retired) = withdrawn else {
+            return Ok(json!("already_started"));
+        };
+        if let store::Retired::Now(notice) = retired {
+            notice.publish();
+        }
         Ok(json!("retracted"))
     }
 

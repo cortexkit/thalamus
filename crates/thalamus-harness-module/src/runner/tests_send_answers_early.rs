@@ -67,6 +67,32 @@ async fn reply_returns_while_host_deliver_is_blocked_then_the_run_starts() {
 }
 
 #[tokio::test]
+async fn retract_before_ledger_accept_prevents_handoff() {
+    let f = fixture();
+    let binding = owner();
+    let (entered, release) = pause_delivery(&f);
+    let reply = f
+        .runner
+        .send(&binding, send("withdraw these words", "withdraw"))
+        .await
+        .unwrap();
+    entered.await.unwrap();
+    let retracted = f
+        .runner
+        .retract(&binding, &json!({"submission_id": reply["submission_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(retracted, json!("retracted"));
+    release.send(()).unwrap();
+    handover_finished(&f).await;
+    assert_eq!(
+        prompts(&f, "withdraw these words"),
+        0,
+        "a retracted prompt reached the host"
+    );
+}
+
+#[tokio::test]
 async fn the_next_send_waits_through_handover_and_observation() {
     let f = fixture();
     let (entered, release) = pause_delivery(&f);
