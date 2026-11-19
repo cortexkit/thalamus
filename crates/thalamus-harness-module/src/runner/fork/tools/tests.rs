@@ -17,6 +17,7 @@ struct Probe {
     withdrawn: Notify,
     let_withdraw_finish: Notify,
     pending: bool,
+    reply: Mutex<Option<Value>>,
 }
 
 #[async_trait::async_trait]
@@ -74,7 +75,12 @@ impl Route for Probe {
         if self.pending {
             std::future::pending().await
         } else {
-            Ok(json!({"content": [{"type": "text", "text": "snapshot read"}]}))
+            Ok(self
+                .reply
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| json!({"content": [{"type": "text", "text": "snapshot read"}]})))
         }
     }
 
@@ -356,6 +362,56 @@ fn completed(text: &str) -> Outcome {
     Outcome::Completed {
         result: json!({"content":[{"type":"text","text":text}]}),
     }
+}
+
+#[tokio::test]
+async fn fork_call_route_advertises_only_tool_result_v1() {
+    let route = CallRoute {
+        provider: "read-provider".into(),
+        bind: BindIdentity::new(HARNESS, "ses_host"),
+        scope: native_tools::tests::scope(),
+    };
+    let (opened, _peer, body, _connection) =
+        native_tools::tests::sdk::opened_with(|provider| async move {
+            route.open(provider.as_ref()).await.unwrap()
+        })
+        .await;
+    assert_eq!(body["consumer_capabilities"], json!(["tool-result/v1"]));
+    opened.route.close().await;
+}
+
+#[tokio::test]
+async fn fork_call_refuses_unsolicited_held_and_yielded_replies() {
+    let rig = Rig::new(false).await;
+    let mut head = rig.head();
+    head.frozen
+        .make_mut()
+        .get_mut(super::session_change::HOST_TOOLS)
+        .unwrap()[0]["result_format"] = json!("tool-result/v1");
+    rig.write_head(&head);
+    let (_claim, flight) = rig.with_tools("run-a");
+    rig.freeze(&flight, Some(GENERATION));
+    assert_eq!(rig.step(&flight).await["step"], 1);
+
+    for held in [
+        json!({"reason": "running"}),
+        json!({"reason": "running", "yielded": true}),
+    ] {
+        *rig.probe.reply.lock().unwrap() = Some(json!({"result": {
+            "content": [{"type": "text", "text": "interim result"}], "held": held,
+        }}));
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                rig.call(&flight, 1, "read", json!({}))
+            )
+            .await
+            .expect("fork waited after an unsolicited held or yielded reply"),
+            completed(UNAVAILABLE),
+            "held marker: {held}",
+        );
+    }
+    assert_eq!(rig.probe.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

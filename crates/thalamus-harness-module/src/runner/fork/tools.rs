@@ -37,8 +37,9 @@ use crate::management::SessionScope;
 use crate::native_tools::{self, OpenedRoute, Outcome, Provider, Route};
 use crate::payer::report::Row;
 use cortexkit_role_llm_runner::run::StepUsage;
-use cortexkit_role_tool_provider::withdraw::WithdrawArguments;
-use cortexkit_role_tool_provider::{call::SchemaPin, catalog::CatalogTool};
+use cortexkit_role_tool_provider::{
+    call::SchemaPin, catalog::CatalogTool, result::ResultFormat, withdraw::WithdrawArguments,
+};
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::sync::{MutexGuard, OnceLock, Weak};
@@ -165,6 +166,7 @@ pub(super) struct FrozenTool {
     pub(super) read_only: bool,
     pub(super) routing_arg: Option<String>,
     pub(super) schema_pin: String,
+    tool_result_v1: bool,
 }
 
 #[derive(Debug)]
@@ -216,6 +218,7 @@ impl FrozenCatalog {
                 // in the provider's input schema is not evidence of a routing argument.
                 routing_arg: None,
                 schema_pin,
+                tool_result_v1: tool.result_format == Some(ResultFormat::ToolResultV1),
             };
             if tools.insert(tool.name, tool_facts).is_some() {
                 return None;
@@ -251,6 +254,7 @@ struct Call {
     provider: Arc<dyn Provider>,
     route: CallRoute,
     preset: Option<String>,
+    tool_result_v1: bool,
     key: String,
     runner: Weak<Runner>,
     flight: Weak<Flight>,
@@ -463,7 +467,7 @@ async fn close_route(route: Arc<dyn Route>) {
 impl CallRoute {
     async fn open(&self, provider: &dyn Provider) -> Result<OpenedRoute, Outcome> {
         provider
-            .open_detailed(&self.provider, Some(&self.bind), Some(&self.scope))
+            .open_fork(&self.provider, Some(&self.bind), Some(&self.scope))
             .await
             .map_err(native_tools::RouteOpenError::withdraw_outcome)
     }
@@ -578,9 +582,16 @@ impl Call {
         drain.abort();
         if let Some(reply) = reply {
             let result = match reply {
-                Ok(value) => Outcome::Completed {
-                    result: value.get("result").cloned().unwrap_or(value),
-                },
+                Ok(value) => {
+                    let result = value.get("result").cloned().unwrap_or(value);
+                    // A held (including yielded) reply is not a final tool result.
+                    // Forks cannot read the late-results feed to finish the call.
+                    if self.tool_result_v1 && result["held"]["reason"].is_string() {
+                        refused_tool()
+                    } else {
+                        Outcome::Completed { result }
+                    }
+                }
                 Err(outcome) => outcome,
             };
             run.result(
@@ -832,6 +843,7 @@ impl Runner {
                 scope: catalog.scope.clone(),
             },
             preset: tool.preset,
+            tool_result_v1: tool.tool_result_v1,
             key: key.clone(),
             runner: self.self_ref.clone(),
             flight: Arc::downgrade(&flight),

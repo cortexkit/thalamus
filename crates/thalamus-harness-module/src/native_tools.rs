@@ -256,6 +256,19 @@ pub trait Provider: Send + Sync {
     ) -> Result<OpenedRoute, RouteOpenError> {
         self.open(module_id, bind, scope).await.map_err(Into::into)
     }
+
+    /// Open a fork route, which cannot accept held or yielded replies. The default
+    /// is for stand-ins that advertise no opt-ins. A daemon-backed provider must
+    /// override it so the route-open request does not advertise support for held
+    /// replies or call yields.
+    async fn open_fork(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        self.open_detailed(module_id, bind, scope).await
+    }
 }
 
 /// The harness name a tool route binds with when it is for no hosted session (a plan's
@@ -410,10 +423,29 @@ impl Provider for SubcProvider {
         bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, RouteOpenError> {
-        if scope.is_none() {
-            return Err(Outcome::SessionScopeMissing.into());
-        }
-        subc_route::open(&self.connection_file, module_id, bind, scope).await
+        subc_route::open(
+            &self.connection_file,
+            module_id,
+            bind,
+            scope,
+            subc_route::SESSION_CAPABILITIES,
+        )
+        .await
+    }
+    async fn open_fork(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        subc_route::open(
+            &self.connection_file,
+            module_id,
+            bind,
+            scope,
+            subc_route::FORK_CAPABILITIES,
+        )
+        .await
     }
 }
 

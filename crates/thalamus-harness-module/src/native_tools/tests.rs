@@ -239,13 +239,9 @@ pub(crate) fn selections() -> Vec<Selection> {
 #[tokio::test]
 async fn missing_scope_never_falls_back_to_bare_carrier() {
     let bind = subc_protocol::BindIdentity::new(tool_harness(), "ses_host");
-    let result = subc_route::open(
-        std::path::Path::new("missing-connection"),
-        "aft",
-        Some(&bind),
-        None,
-    )
-    .await;
+    let result = SubcProvider::shared("missing-connection".into())
+        .open_detailed("aft", Some(&bind), None)
+        .await;
     assert!(
         matches!(
             result,
@@ -272,11 +268,10 @@ async fn scoped_route_open_preserves_core_selector_and_host_identity() {
     assert_eq!(body["target"]["module_id"], "different-provider");
     assert!(body["identity"].get("attributes").is_none());
     assert!(body["consumer_identity"].is_null());
-    let capabilities = body["consumer_capabilities"].as_array().unwrap();
-    assert_eq!(capabilities.len(), 3);
-    for capability in ["tool-result/v1", "held-reply/v1", "call-yield/v1"] {
-        assert!(capabilities.contains(&json!(capability)));
-    }
+    assert_eq!(
+        body["consumer_capabilities"],
+        json!(["call-yield/v1", "held-reply/v1", "tool-result/v1"]),
+    );
     opened.route.close().await;
 }
 

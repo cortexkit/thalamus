@@ -3,13 +3,28 @@ use subc_transport::{
     authenticate_server, generate_daemon_id, generate_key, ConnectionInfo, Endpoint, SCHEMA_VERSION,
 };
 
-/// Exercise the public SDK connection and route-open path, with the daemon end
-/// returned to the test so its replies and disconnects remain explicit.
 pub(crate) async fn opened(
     module: &str,
     bind: Option<&subc_protocol::BindIdentity>,
     scope: &crate::management::SessionScope,
 ) -> (OpenedRoute, TcpStream, Value, tempfile::TempDir) {
+    opened_with(|provider| async move {
+        provider
+            .open_detailed(module, bind, Some(scope))
+            .await
+            .unwrap()
+    })
+    .await
+}
+
+/// Capture the route-open request from the real SDK-backed provider and hand
+/// the daemon end back to the test so its replies and disconnects remain explicit.
+pub(crate) async fn opened_with<F>(
+    open: impl FnOnce(Arc<dyn Provider>) -> F,
+) -> (OpenedRoute, TcpStream, Value, tempfile::TempDir)
+where
+    F: std::future::Future<Output = OpenedRoute>,
+{
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let info = ConnectionInfo {
@@ -79,9 +94,8 @@ pub(crate) async fn opened(
         write_frame(&mut peer, &response).await.unwrap();
         (peer, body)
     };
-    let (opened, (peer, body)) =
-        tokio::join!(subc_route::open(&path, module, bind, Some(scope)), daemon);
-    (opened.unwrap(), peer, body, dir)
+    let (opened, (peer, body)) = tokio::join!(open(SubcProvider::shared(path)), daemon);
+    (opened, peer, body, dir)
 }
 
 #[tokio::test]

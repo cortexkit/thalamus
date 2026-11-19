@@ -281,11 +281,16 @@ fn provider_error(body: &ErrorBody) -> Outcome {
     }
 }
 
+pub(super) const SESSION_CAPABILITIES: &[&str] =
+    &[TOOL_RESULT_V1_CAPABILITY, HELD_REPLY_V1, CALL_YIELD_V1];
+pub(super) const FORK_CAPABILITIES: &[&str] = &[TOOL_RESULT_V1_CAPABILITY];
+
 pub(super) async fn open(
     connection: &Path,
     module_id: &str,
     bind: Option<&BindIdentity>,
     scope: Option<&crate::management::SessionScope>,
+    consumer_capabilities: &[&str],
 ) -> Result<OpenedRoute, super::RouteOpenError> {
     let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
     let result = timeout(Duration::from_millis(DISCOVERY_MS), async {
@@ -302,7 +307,7 @@ pub(super) async fn open(
             )])),
             ..Default::default()
         };
-        for capability in [TOOL_RESULT_V1_CAPABILITY, HELD_REPLY_V1, CALL_YIELD_V1] {
+        for &capability in consumer_capabilities {
             options = options
                 .with_consumer_capability(capability)
                 .expect("static tool capability");
