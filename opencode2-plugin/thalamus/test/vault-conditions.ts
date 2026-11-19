@@ -57,17 +57,20 @@ export function conditionCases(createVaultClient: (options: RelayOptions) => Vau
     assert.equal((await failure(client.clearCondition(LOGIN))).code, "unavailable");
   });
 
-  test("condition writes never retry after connection failure or a lost reply", async (t) => {
+  test("condition writes are sent again only while unwritten, never after a lost reply", async (t) => {
     const relay = await new FakeRelay((_request, socket) => { socket.destroy(); }).start();
     const options = { address: relay.address, token: TOKEN, plugin: "antigravity-auth", outageMs: 100, retryMs: 1 };
     const refused = createVaultClient({ ...options, token: "wrong-relay-token" });
     const connected = createVaultClient(options);
     t.after(async () => { refused.close(); connected.close(); await relay.end(); });
 
-    await assert.rejects(refused.reportCondition(REPORT), { code: "connection_closed" });
-    await assert.rejects(refused.clearCondition(LOGIN), { code: "connection_closed" });
-    assert.equal(relay.hellos.length, 2, "one connection attempt per write");
+    // A relay that never lets the request onto the wire is tried again until the outage
+    // deadline, as a module restart would be waited out.
+    await assert.rejects(refused.reportCondition(REPORT), { code: "vault_unavailable" });
+    await assert.rejects(refused.clearCondition(LOGIN), { code: "vault_unavailable" });
+    assert.ok(relay.hellos.length > 2, "each write reconnected while unwritten");
     assert.equal(relay.requests.length, 0);
+    // A write lost after it went out may have been applied: it is never sent twice.
     await assert.rejects(connected.reportCondition(REPORT), { code: "connection_closed" });
     await assert.rejects(connected.clearCondition(LOGIN), { code: "connection_closed" });
     assert.deepEqual(relay.requests.map(({ op }) => op), [REPORT_OP, CLEAR_OP]);

@@ -24,11 +24,10 @@
 // - while the relay is away (a module restart, a lost socket, no answer in time), a read
 //   or a watch reconnects to the same socket with the same token and tries again, until
 //   the outage deadline from the first failure (`OUTAGE_DEADLINE_MS`), past which it fails
-//   `code: "vault_unavailable"`. A report (`reportAuthFailureScoped`, `reportUsageScoped`)
+//   `code: "vault_unavailable"`. A report or a login condition write
+//   (`reportAuthFailureScoped`, `reportUsageScoped`, `reportCondition`, `clearCondition`)
 //   is sent again only when it was never written: one lost after it was written may have
 //   been applied, and fails `connection_closed`, or `timeout` when it went unanswered;
-// - a condition write (`reportCondition`, `clearCondition`) makes one attempt, including
-//   when the relay isn't reachable yet;
 // - a code the relay passed from the vault's error lane, or `unavailable` when the module
 //   couldn't reach the vault, carries only that `code`.
 //
@@ -548,10 +547,6 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
     }
   }
 
-  function callOnce(op: string, params: Record<string, unknown>): Promise<unknown> {
-    return attempt(op, params, { written: false }, deadlineMs);
-  }
-
   // Run watch `op` on the relay. `stream` hears its notices and each end `final` accepts;
   // any other end, or the connection's loss, opens it again on the same socket and token,
   // until the outage deadline from the first failure, when `stream` hears it lost with
@@ -712,19 +707,19 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
       }, true));
     },
     async reportCondition(input) {
-      decodeAccepted(await callOnce("credential.report_condition", {
+      decodeAccepted(await call("credential.report_condition", {
         credential_id: input.credentialId,
         record_version: input.recordVersion,
         reason: input.reason,
         provider_status: input.providerStatus,
         action_url: input.actionUrl,
-      }));
+      }, true));
     },
     async clearCondition(input) {
-      return decodeCleared(await callOnce("credential.clear_condition", {
+      return decodeCleared(await call("credential.clear_condition", {
         credential_id: input.credentialId,
         record_version: input.recordVersion,
-      }));
+      }, true));
     },
     watchScoped,
     async reportUsageScoped(input) {
