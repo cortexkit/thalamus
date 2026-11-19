@@ -49,7 +49,7 @@ test("only_a_nonempty_warm_credential_hint_is_forwarded_without_changing_the_acc
   const handle = routing("attached")!;
   for (const hint of ["x", undefined, "", 42, null, {}]) {
     assert.deepEqual(await handle.accountFor({ provider: "anthropic", modelId: "m", refusals: true,
-      ...(hint === undefined ? {} : { warmCredentialId: hint as string }) }), { account_id: "acct" });
+      ...(hint === undefined ? {} : { warm_credential: hint as string }) }), { account_id: "acct" });
     assert.deepEqual(r.requests.at(-1)!.payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true,
       ...(hint === "x" ? { warm_credential: "x" } : {}) });
   }

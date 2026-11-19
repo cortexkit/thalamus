@@ -437,12 +437,12 @@ the member.
 ## Auth-plugin account questions
 
 OpenCode 2 and Pi auth plugins ask their session's routing accessor with
-`accountFor({provider, modelId, warmCredentialId?, refusals?})`; OpenCode 2 also
+`accountFor({provider, modelId, warm_credential?, candidates?, refusals?})`; OpenCode 2 also
 accepts `hold_wait_max_s`. The accessor relays these to the module's
 `/oc2/routing` or `/pi/routing` endpoint as
 `{op: "account_for", provider, model, warm_credential?, hold_wait_max_s?, refusals?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
-A non-empty string `warmCredentialId` becomes `warm_credential`; other values
+A non-empty string `warm_credential` is relayed as it is; other values
 are silently omitted by the accessor. The module accepts only a non-empty string
 of at most 256 bytes, warning without the value when a supplied hint is malformed.
 

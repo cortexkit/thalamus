@@ -70,7 +70,7 @@ test("only a nonempty warm credential hint is forwarded without changing the acc
   const handle = handleFor("ses_a");
   for (const hint of ["x", undefined, "", 42, null, {}]) {
     assert.deepEqual(await handle.accountFor({ provider: "anthropic", modelId: "m", hold_wait_max_s: 30,
-      refusals: true, ...(hint === undefined ? {} : { warmCredentialId: hint as string }) }), { account_id: "acct" });
+      refusals: true, ...(hint === undefined ? {} : { warm_credential: hint as string }) }), { account_id: "acct" });
     assert.deepEqual(bodies.at(-1), { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m",
       hold_wait_max_s: 30, refusals: true, ...(hint === "x" ? { warm_credential: "x" } : {}) });
   }

@@ -28,7 +28,8 @@ export const MAX_DEADLINE_MS = 2000;
 // What an auth plugin passes when it asks for an account: the provider and model the
 // request goes to.
 // The warm credential avoids an account switch that would rewrite the conversation's prompt cache.
-export type AccountRequest = { provider?: string; modelId?: string; warmCredentialId?: string; candidates?: unknown; refusals?: boolean };
+// It is spelled `warm_credential`, as common-auth's routing helper puts it on the request.
+export type AccountRequest = { provider?: string; modelId?: string; warm_credential?: string; candidates?: unknown; refusals?: boolean };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -149,7 +150,7 @@ export function installRouting({ session, turnNotes = () => [], cache = () => un
           const wait = deadline(options);
           const reply = await connection.routing(
             { op: "account_for", provider: request?.provider, model: request?.modelId, ...(asks ? { refusals: true as const } : {}),
-              ...(typeof request?.warmCredentialId === "string" && request.warmCredentialId ? { warm_credential: request.warmCredentialId } : {}),
+              ...(typeof request?.warm_credential === "string" && request.warm_credential ? { warm_credential: request.warm_credential } : {}),
               ...(request?.candidates === undefined ? {} : { candidates: request.candidates }),
               ...named },
             wait,
