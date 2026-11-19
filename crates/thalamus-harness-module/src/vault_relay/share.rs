@@ -91,8 +91,8 @@ impl Plugin {
     }
 }
 
-/// The fields of a `credential.list_scoped` row that decide the shares, under the
-/// vault's own wire names. Every other field passes through without being read.
+/// The share fields of a `credential.list_scoped` row and its optional login condition,
+/// under the vault's own wire names. The condition does not affect share membership.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Row {
     pub id: String,
@@ -108,4 +108,6 @@ pub struct Row {
     pub provider_ids: Vec<String>,
     #[serde(default)]
     pub account_id: Option<String>,
+    #[serde(default)]
+    pub condition: Option<serde_json::Value>,
 }

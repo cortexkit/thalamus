@@ -7,7 +7,8 @@
 //! (`reserved:thalamus-harness`, which holds read on the `llm-provider` category):
 //!
 //! - [`vault`] calls Claustrum (`credential.list_scoped`, `credential.get_scoped`, scoped
-//!   `credential.status`, `credential.report_auth_failure`, `auth.watch_scoped`,
+//!   `credential.status`, `credential.report_auth_failure`, `credential.report_condition`,
+//!   `credential.clear_condition`, `auth.watch_scoped`,
 //!   `usage.report_scoped`) and insula's quota reads (`usage.get`, `usage.watch`) under
 //!   the module's launch identity, and nothing else.
 //! - [`share`] says which listed rows each plugin sees, by fields of the vault's own rows.

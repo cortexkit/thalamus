@@ -9,6 +9,32 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+const CONDITION_LISTING: &str =
+    include_str!("../../test-vectors/claustrum-login-conditions-v1/surfaces.json");
+
+#[test]
+fn claustrum_login_condition_vectors_match_the_published_checksums() {
+    use sha2::{Digest, Sha256};
+
+    let manifest = include_str!("../../test-vectors/claustrum-login-conditions-v1/SHA256SUMS");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(manifest)),
+        "a6ccbc2d37026abcdb1cdeec1ed7b18db0b753af3c2f6277654810596a9bad11"
+    );
+    let files = [
+        ("consumer-ops.json", stand_in::CONDITION_OPS),
+        (
+            "peer-list.json",
+            include_str!("../../test-vectors/claustrum-login-conditions-v1/peer-list.json"),
+        ),
+        ("surfaces.json", CONDITION_LISTING),
+    ];
+    let actual = files
+        .map(|(name, contents)| format!("{:x}  {name}\n", Sha256::digest(contents)))
+        .concat();
+    assert_eq!(actual, manifest);
+}
+
 #[test]
 fn without_the_relay_hosts_get_the_configured_vault_settings_unchanged() {
     let configured: BTreeMap<String, String> = [
@@ -87,6 +113,8 @@ fn with_the_relay_hosts_get_it_instead_of_any_vault_connection_setting() {
 #[cfg(unix)]
 mod relay {
     use super::*;
+    use crate::logging::tests::{fields, Lines};
+    use serde_json::value::RawValue;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::net::UnixStream;
@@ -695,6 +723,184 @@ mod relay {
                 r#"{{"method":"usage.report_scoped","params":{{"credential_id":"oauth:anthropic","reading":{reading}}}}}"#
             )]
         );
+    }
+
+    const REPORT_CONDITION: &str = "credential.report_condition";
+    const CLEAR_CONDITION: &str = "credential.clear_condition";
+
+    #[tokio::test]
+    async fn condition_updates_forward_raw_params_without_the_enrollment_token() {
+        let (lines, _guard) = Lines::of(&["an auth plugin updated a credential condition"]);
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let mut client = Client::connect(&relay.launch(), "antigravity-auth").await;
+        // The escapes make a JSON decode/re-encode visible even if the values match.
+        let report = r#""credential_id":"antigravity:\u0067oogle","record_version":5,"reason":"provider_verification_\u0072equired","provider_status":403,"action_url":"https:\/\/accounts.google.com/check?q=private""#;
+        let clear = r#""credential_id":"antigravity:\u0067oogle","record_version":5"#;
+        for (op, params, sample) in [
+            (REPORT_CONDITION, report, "report_verification_required"),
+            (CLEAR_CONDITION, clear, "clear_applied"),
+        ] {
+            client
+                .send_raw(&format!(
+                    r#"{{"id":99,"op":"{op}","params":{{{params},"enrollment_token":"plugin-token"}}}}"#
+                ))
+                .await;
+            let expected = stand_in::condition_reply(sample);
+            assert_eq!(
+                client.line().await.unwrap(),
+                format!(r#"{{"id":99,"reply":{expected}}}"#),
+                "{op}"
+            );
+        }
+        let requests = vault.requests.lock().unwrap();
+        assert_eq!(
+            requests[1..],
+            [
+                (
+                    Service::Claustrum,
+                    format!(r#"{{"method":"{REPORT_CONDITION}","params":{{{report}}}}}"#)
+                ),
+                (
+                    Service::Claustrum,
+                    format!(r#"{{"method":"{CLEAR_CONDITION}","params":{{{clear}}}}}"#)
+                ),
+            ]
+        );
+        let logged = lines.taken();
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        for (event, (reason, outcome)) in logged.iter().zip([
+            ("provider_verification_required", "accepted"),
+            ("clear", "cleared"),
+        ]) {
+            assert_eq!(event.target, "vault_relay");
+            assert_eq!(
+                event.fields,
+                fields(&[
+                    ("plugin", "antigravity-auth"),
+                    ("credential", "antigravity:google"),
+                    ("reason", reason),
+                    ("outcome", outcome),
+                ])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn condition_updates_outside_the_plugins_share_do_not_reach_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        for plugin in ["anthropic-auth", "unknown-auth"] {
+            let mut client = Client::connect(&relay.launch(), plugin).await;
+            for (op, sample) in [
+                (REPORT_CONDITION, "report_not_found"),
+                (CLEAR_CONDITION, "clear_not_found"),
+            ] {
+                let params = json!({"credential_id": "antigravity:google", "record_version": 5,
+                    "reason": "provider_verification_required", "provider_status": 403});
+                assert_eq!(
+                    client.call(op, params).await,
+                    Ok(stand_in::condition_reply(sample)),
+                    "{plugin} {op}"
+                );
+            }
+        }
+        let requests = vault.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests
+            .iter()
+            .all(|(service, body)| *service == Service::Claustrum
+                && serde_json::from_str::<Value>(body).unwrap()["method"]
+                    == "credential.list_scoped"));
+    }
+
+    #[tokio::test]
+    async fn condition_updates_keep_the_vaults_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let mut client = Client::connect(&relay.launch(), "antigravity-auth").await;
+        let params = json!({"credential_id": "antigravity:google", "record_version": 5,
+            "reason": "provider_verification_required", "provider_status": 403});
+        for sample in [
+            "report_unknown_reason",
+            "report_status_refused",
+            "report_link_refused",
+            "report_not_found",
+        ] {
+            *vault.condition_report.lock().unwrap() = sample;
+            assert_eq!(
+                client.call(REPORT_CONDITION, params.clone()).await,
+                Ok(stand_in::condition_reply(sample)),
+                "{sample}"
+            );
+        }
+        *vault.condition_clear.lock().unwrap() = "clear_not_found";
+        assert_eq!(
+            client.call(CLEAR_CONDITION, params).await,
+            Ok(stand_in::condition_reply("clear_not_found"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conditioned_list_row_passes_through_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let sample: Value = serde_json::from_str(CONDITION_LISTING).unwrap();
+        let mut row = sample["listing_condition"]["result"]["credentials"][0].clone();
+        // The sample grants this individual credential. Add llm-provider so the row
+        // also belongs to the category the relay shares with its plugins.
+        row["categories"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("llm-provider"));
+        let row = row
+            .to_string()
+            .replace(r#""condition":{"#, r#""condition": { "#);
+        *vault.listing.lock().unwrap() = format!(
+            r#"{{"result":{{"credentials":[{},{row}],"view":"{}","grants":1}}}}"#,
+            ROWS[2],
+            stand_in::VIEW
+        );
+        let mut client = Client::connect(&relay.launch(), "antigravity-auth").await;
+        let reply = client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .unwrap();
+        #[derive(serde::Deserialize)]
+        struct Listing<'a> {
+            #[serde(borrow)]
+            result: ResultRows<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct ResultRows<'a> {
+            #[serde(borrow)]
+            credentials: Vec<&'a RawValue>,
+        }
+        let listed: Listing<'_> = serde_json::from_str(&reply).unwrap();
+        assert_eq!(listed.result.credentials.len(), 1, "{reply}");
+        assert_eq!(listed.result.credentials[0].get(), row);
+    }
+
+    #[tokio::test]
+    async fn a_lost_condition_update_reply_is_unavailable_and_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let mut client = Client::connect(&relay.launch(), "antigravity-auth").await;
+        client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .unwrap();
+        vault.set_unreachable(true);
+        let params = json!({"credential_id": "antigravity:google", "record_version": 5,
+            "reason": "provider_verification_required", "provider_status": 403});
+        for op in [REPORT_CONDITION, CLEAR_CONDITION] {
+            assert_eq!(
+                client.call(op, params.clone()).await,
+                Err("unavailable".into()),
+                "{op}"
+            );
+            assert_eq!(vault.sent(Service::Claustrum, op).len(), 1, "{op}");
+        }
     }
 
     #[tokio::test]

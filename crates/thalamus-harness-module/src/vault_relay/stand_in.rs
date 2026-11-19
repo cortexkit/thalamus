@@ -1,16 +1,18 @@
 //! A stand-in vault behind the relay's [`Vault`] seam: the only fake the relay's tests
 //! use. Its replies are claustrum's own published examples (claustrum
 //! `crates/credentials-module/tests/fixtures/enrollment_wire_contract.json`, and
-//! `docs/wire-contract-v1.md` §5a for `usage.report_scoped`), widened with rows of the
+//! `docs/wire-contract-v1.md` §5a for `usage.report_scoped`, and the login condition
+//! vectors for condition reports and clears), widened with rows of the
 //! same shape so every share has members and non-members. It records every request
 //! body, so a test can check what the module sent.
 
 use super::server::NOT_FOUND;
 use super::vault::{End, Failure, Service, Stream, Vault};
 use async_trait::async_trait;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use tokio::sync::mpsc;
 
 /// The listing's rows. The first five are the fixture's `credential.list_scoped` reply
@@ -49,6 +51,15 @@ pub(crate) fn listing() -> String {
         r#"{{"result":{{"credentials":[{}],"grant_tuples":[{{"operation":"read","selector":"llm-provider","selector_kind":"category"}}],"grants":1,"view":"{VIEW}"}}}}"#,
         ROWS.join(",")
     )
+}
+
+pub(crate) const CONDITION_OPS: &str =
+    include_str!("../../test-vectors/claustrum-login-conditions-v1/consumer-ops.json");
+static CONDITION_REPLIES: LazyLock<Value> =
+    LazyLock::new(|| serde_json::from_str(CONDITION_OPS).unwrap());
+
+pub(crate) fn condition_reply(sample: &str) -> String {
+    CONDITION_REPLIES.get(sample).unwrap().to_string()
 }
 
 /// The fixture's `credential.get` reply with every optional field present, served for
@@ -91,6 +102,9 @@ pub(crate) struct StandIn {
     /// with claustrum's uniform refusal.
     pub receipts: Mutex<HashMap<String, String>>,
     pub usage: Mutex<String>,
+    /// Select a published reply without reproducing the vault's condition policy.
+    pub condition_report: Mutex<&'static str>,
+    pub condition_clear: Mutex<&'static str>,
     watches: Mutex<Vec<OpenWatch>>,
     /// How many watches were opened, by service.
     pub opened: Mutex<Vec<Service>>,
@@ -110,6 +124,8 @@ impl StandIn {
             listing: Mutex::new(listing()),
             receipts: Mutex::new(receipts),
             usage: Mutex::new(USAGE.to_owned()),
+            condition_report: Mutex::new("report_verification_required"),
+            condition_clear: Mutex::new("clear_applied"),
             watches: Mutex::default(),
             opened: Mutex::default(),
             unreachable: AtomicBool::new(false),
@@ -193,6 +209,12 @@ impl Vault for StandIn {
             (Service::Claustrum, "credential.report_auth_failure")
             | (Service::Claustrum, "usage.report_scoped") => {
                 r#"{"result":{"accepted":true}}"#.into()
+            }
+            (Service::Claustrum, "credential.report_condition") => {
+                condition_reply(*self.condition_report.lock().unwrap())
+            }
+            (Service::Claustrum, "credential.clear_condition") => {
+                condition_reply(*self.condition_clear.lock().unwrap())
             }
             (Service::Insula, "usage.get") => self.usage.lock().unwrap().clone(),
             _ => return Err(Failure::Refused("unknown_method".into())),

@@ -19,7 +19,8 @@
 //!
 //! - `{"id", "op", "params"}`: `op` is `credential.list_scoped`,
 //!   `credential.get_scoped`, `credential.status`, `credential.report_auth_failure`,
-//!   `usage.report_scoped` or `usage.get`. The answer is `{"id", "reply"}`, the reply
+//!   `credential.report_condition`, `credential.clear_condition`, `usage.report_scoped`
+//!   or `usage.get`. The answer is `{"id", "reply"}`, the reply
 //!   body exactly as the vault or insula wrote it (a listing or a usage read keeps only
 //!   the plugin's share), or `{"id", "error": {"code"}}` when there was none: the vault
 //!   answered on its error lane with that code, or couldn't be reached (`unavailable`).
@@ -63,10 +64,13 @@ pub(crate) const LIST_REQUEST: &[u8] = br#"{"method":"credential.list_scoped","p
 /// about a credential outside its share, or a client of an unknown plugin, gets exactly
 /// this, so the relay can't be used to find out what the vault holds.
 pub const NOT_FOUND: &str = r#"{"result":{"error":{"class":"permanent","code":"not_found"}}}"#;
-/// The same refusal as `credential.report_auth_failure` answers it: not accepted, with
-/// the error beside it (claustrum `read_surface.rs`, `report_auth_failure`).
+/// The refusal for `credential.report_auth_failure` and `credential.report_condition`:
+/// not accepted, with the error beside it.
 pub const REPORT_NOT_FOUND: &str =
     r#"{"result":{"accepted":false,"error":{"class":"permanent","code":"not_found"}}}"#;
+/// The refusal for `credential.clear_condition`, from Claustrum's login condition vectors.
+pub const CLEAR_CONDITION_NOT_FOUND: &str =
+    r#"{"result":{"cleared":false,"error":{"class":"permanent","code":"not_found"}}}"#;
 /// What `credential.status` answers for a credential id it doesn't resolve for the
 /// caller: an ordinary status, with no id or version (the fixture's unresolved case).
 pub const STATUS_NOT_FOUND: &str =
@@ -241,13 +245,17 @@ struct Request {
 #[derive(Deserialize, Default)]
 struct Params {
     #[serde(default)]
-    credential_id: Option<serde_json::Value>,
+    credential_id: Option<Box<RawValue>>,
     #[serde(default)]
     min_ttl_ms: Option<Box<RawValue>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_raw")]
     provider_status: Option<Box<RawValue>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_raw")]
     record_version: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "present_raw")]
+    reason: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "present_raw")]
+    action_url: Option<Box<RawValue>>,
     #[serde(default)]
     reporter_source: Option<Box<RawValue>>,
     #[serde(default)]
@@ -303,12 +311,21 @@ fn raw(value: &Option<Box<RawValue>>) -> Option<&str> {
     value.as_deref().map(RawValue::get)
 }
 
+/// Keep an explicit `null` distinct from an omitted condition parameter.
+fn present_raw<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<RawValue>>, D::Error> {
+    Box::deserialize(deserializer).map(Some)
+}
+
 /// The scoped credential operations, which name one credential.
 #[derive(Clone, Copy)]
 enum Scoped {
     Get,
     Status,
     Report,
+    ReportCondition,
+    ClearCondition,
     Usage,
 }
 
@@ -318,6 +335,8 @@ impl Scoped {
             Self::Get => "credential.get_scoped",
             Self::Status => "credential.status",
             Self::Report => "credential.report_auth_failure",
+            Self::ReportCondition => "credential.report_condition",
+            Self::ClearCondition => "credential.clear_condition",
             Self::Usage => "usage.report_scoped",
         }
     }
@@ -327,18 +346,22 @@ impl Scoped {
         match self {
             Self::Get | Self::Usage => NOT_FOUND,
             Self::Status => STATUS_NOT_FOUND,
-            Self::Report => REPORT_NOT_FOUND,
+            Self::Report | Self::ReportCondition => REPORT_NOT_FOUND,
+            Self::ClearCondition => CLEAR_CONDITION_NOT_FOUND,
         }
     }
 }
 
-async fn answer(shared: &Arc<Shared>, plugin: Option<Plugin>, op: &str, params: Params) -> Answer {
+async fn answer(shared: &Arc<Shared>, plugin_id: &str, op: &str, params: Params) -> Answer {
+    let plugin = Plugin::from_id(plugin_id);
     let scoped = match op {
         "credential.list_scoped" => return list(shared, plugin).await,
         "usage.get" => return usage(shared, plugin).await,
         "credential.get_scoped" => Scoped::Get,
         "credential.status" => Scoped::Status,
         "credential.report_auth_failure" => Scoped::Report,
+        "credential.report_condition" => Scoped::ReportCondition,
+        "credential.clear_condition" => Scoped::ClearCondition,
         "usage.report_scoped" => Scoped::Usage,
         _ => {
             // A plugin that asks for an operation the relay doesn't serve sees only
@@ -348,7 +371,29 @@ async fn answer(shared: &Arc<Shared>, plugin: Option<Plugin>, op: &str, params: 
             return Answer::Error("unknown_method".into());
         }
     };
-    let Some(serde_json::Value::String(credential_id)) = &params.credential_id else {
+    let credential_id =
+        raw(&params.credential_id).and_then(|id| serde_json::from_str::<String>(id).ok());
+    let answer = answer_scoped(shared, plugin, scoped, &params, credential_id.as_deref()).await;
+    if matches!(scoped, Scoped::ReportCondition | Scoped::ClearCondition) {
+        log_condition_answer(
+            plugin_id,
+            credential_id.as_deref(),
+            scoped,
+            &params,
+            &answer,
+        );
+    }
+    answer
+}
+
+async fn answer_scoped(
+    shared: &Arc<Shared>,
+    plugin: Option<Plugin>,
+    scoped: Scoped,
+    params: &Params,
+    credential_id: Option<&str>,
+) -> Answer {
+    let Some(credential_id) = credential_id else {
         return Answer::Error("invalid_params".into());
     };
     let Some(plugin) = plugin else {
@@ -378,11 +423,13 @@ async fn answer(shared: &Arc<Shared>, plugin: Option<Plugin>, op: &str, params: 
             request(scoped.method(), &[("credential_id", Some(&id))]),
         ),
         Scoped::Report => {
+            let record_version = raw(&params.record_version).filter(|value| *value != "null");
+            let provider_status = raw(&params.provider_status).filter(|value| *value != "null");
             // The vault records the module as the reporter, so this says which plugin
             // reported, for which credential and record version. Never any material.
             tracing::info!(target: "vault_relay", plugin = plugin.id(), credential = %credential_id,
-                record_version = raw(&params.record_version).unwrap_or("-"),
-                provider_status = raw(&params.provider_status).unwrap_or("-"),
+                record_version = record_version.unwrap_or("-"),
+                provider_status = provider_status.unwrap_or("-"),
                 "an auth plugin reported a credential the provider refused");
             (
                 Service::Claustrum,
@@ -390,13 +437,36 @@ async fn answer(shared: &Arc<Shared>, plugin: Option<Plugin>, op: &str, params: 
                     scoped.method(),
                     &[
                         ("credential_id", Some(&id)),
-                        ("provider_status", raw(&params.provider_status)),
-                        ("record_version", raw(&params.record_version)),
+                        ("provider_status", provider_status),
+                        ("record_version", record_version),
                         ("reporter_source", raw(&params.reporter_source)),
                     ],
                 ),
             )
         }
+        Scoped::ReportCondition => (
+            Service::Claustrum,
+            request(
+                scoped.method(),
+                &[
+                    ("credential_id", raw(&params.credential_id)),
+                    ("record_version", raw(&params.record_version)),
+                    ("reason", raw(&params.reason)),
+                    ("provider_status", raw(&params.provider_status)),
+                    ("action_url", raw(&params.action_url)),
+                ],
+            ),
+        ),
+        Scoped::ClearCondition => (
+            Service::Claustrum,
+            request(
+                scoped.method(),
+                &[
+                    ("credential_id", raw(&params.credential_id)),
+                    ("record_version", raw(&params.record_version)),
+                ],
+            ),
+        ),
         // Only a credential in the plugin's share: the vault vouches for the reading as
         // the module's, and insula trusts that whoever sent it may read the credential.
         Scoped::Usage => (
@@ -414,6 +484,42 @@ async fn answer(shared: &Arc<Shared>, plugin: Option<Plugin>, op: &str, params: 
         Ok(reply) => Answer::Reply(reply),
         Err(failure) => from_failure(failure),
     }
+}
+
+/// The vault audits the module as the caller; record which plugin made the change here.
+/// Never log the action URL or the full reply.
+fn log_condition_answer(
+    plugin_id: &str,
+    credential_id: Option<&str>,
+    scoped: Scoped,
+    params: &Params,
+    answer: &Answer,
+) {
+    let (reason, applied, unchanged) = if matches!(scoped, Scoped::ClearCondition) {
+        ("clear".to_owned(), "cleared", "not_cleared")
+    } else {
+        let reason = raw(&params.reason)
+            .and_then(|reason| serde_json::from_str::<String>(reason).ok())
+            .unwrap_or_else(|| "-".into());
+        (reason, "accepted", "not_accepted")
+    };
+    let reply;
+    let outcome = match answer {
+        Answer::Error(code) => code.as_str(),
+        Answer::Reply(body) => {
+            reply = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+            let result = &reply["result"];
+            match (result["error"]["code"].as_str(), result[applied].as_bool()) {
+                (Some(code), _) => code,
+                (_, Some(true)) => applied,
+                (_, Some(false)) => unchanged,
+                _ => "invalid_response",
+            }
+        }
+    };
+    tracing::info!(target: "vault_relay", plugin = %plugin_id.escape_debug(),
+        credential = %credential_id.unwrap_or("-").escape_debug(), reason = %reason.escape_debug(),
+        outcome = %outcome.escape_debug(), "an auth plugin updated a credential condition");
 }
 
 /// The plugin's share of a listing: the vault's reply with only the plugin's rows, every
@@ -793,6 +899,7 @@ where
         tracing::warn!(target: "vault_relay", plugin = %hello.plugin.escape_debug(),
             "a host asked for a vault client for a plugin the relay doesn't know; it answers not_found");
     }
+    let plugin_id: Arc<str> = hello.plugin.into();
     let (out, mut lines) = mpsc::channel::<String>(256);
     let writer = tokio::spawn(async move {
         while let Some(mut line) = lines.recv().await {
@@ -855,9 +962,9 @@ where
             .as_deref()
             .and_then(|params| serde_json::from_str(params.get()).ok())
             .unwrap_or_default();
-        let (shared, out) = (shared.clone(), out.clone());
+        let (shared, out, plugin_id) = (shared.clone(), out.clone(), plugin_id.clone());
         tasks.spawn(async move {
-            let answer = answer(&shared, plugin, &op, params).await;
+            let answer = answer(&shared, &plugin_id, &op, params).await;
             let _ = out.send(line(id, answer)).await;
         });
         // Finished tasks are collected as the connection goes on.
