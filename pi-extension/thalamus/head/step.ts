@@ -187,17 +187,19 @@ export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
 // without meeting that entry names nothing, and the request asks in full.
 const WALK_AFTER_KEPT = 2_000;
 
-// The entries after `end` on Pi's path, in path order, as the renderer reads them, for a
-// request joined from the one before it (head/stitch.ts). The walk from the leaf stops at
-// `end`, so it follows only what Pi appended since. Names none when `end` is off the path
-// or out of reach, or when one of those entries edits an entry the kept request already
-// sent: the kept messages would no longer be what Pi serves.
-export function rowsAfter(manager: EntryReader, end: string): { rows: Row[] } | { not: string } {
+// The entries after `at` on Pi's path, in path order, as the renderer reads them, for a
+// request joined from the one before it (head/stitch.ts), and the leaf the walk started
+// from. The walk from the leaf stops at `at`, so it follows only what Pi appended since.
+// Names none when `at` is off the path or out of reach, or when one of those entries
+// edits an entry the kept request already sent: the kept messages would no longer be
+// what Pi serves.
+export function rowsAfter(manager: EntryReader, at: string): { rows: Row[]; leaf: string } | { not: string } {
   const path: SessionEntry[] = [];
   const edits = new Map<string, EntryOf<"context_edit">>();
   const visited = new Set<string>();
-  let id = manager.getLeafId();
-  while (id !== end) {
+  const leaf = manager.getLeafId();
+  let id = leaf;
+  while (id !== at) {
     if (id === null || id === undefined || visited.has(id) || visited.size >= WALK_AFTER_KEPT) return { not: "not_held" };
     visited.add(id);
     const entry = manager.getEntry(id);
@@ -209,7 +211,8 @@ export function rowsAfter(manager: EntryReader, end: string): { rows: Row[] } | 
   }
   // An edit whose target isn't among the new entries changes one already sent.
   for (const target of edits.keys()) if (!visited.has(target)) return { not: "not_held" };
-  return { rows: path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) })) };
+  // The loop ended on `at`, so the leaf it started from is a string.
+  return { leaf: leaf ?? at, rows: path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) })) };
 }
 
 // How many entries a plan's walk takes from Pi's leaf before it also walks the entries
@@ -476,9 +479,9 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   async function step(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined,
     gathered?: { answer?: unknown }, round = 0): Promise<AgentMessage[] | undefined> {
     try {
-      // What the session holds from its last request: a walk back from Pi's leaf to that
-      // request's last entry, so it follows only the entries Pi appended since. A walk
-      // that fails names nothing, and the request is answered in full.
+      // What the session holds from its last request: a walk back from Pi's leaf to the
+      // leaf that request was read at, so it follows only the entries Pi appended since. A
+      // walk that fails names nothing, and the request is answered in full.
       // A recorded session's requests are always rendered in full: the same-bytes replay
       // joins them itself from the full answers its records hold (head/record.ts).
       let prepared: Prepared | { not: string };
@@ -486,7 +489,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         prepared = { not: "recorded" };
       } else {
         try {
-          prepared = joiner.prepare((end) => rowsAfter(manager, end));
+          prepared = joiner.prepare((at) => rowsAfter(manager, at));
         } catch {
           prepared = { not: "not_held" };
         }
@@ -580,7 +583,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       part("rides");
       joinedReport = joiner.take({
         generation, version: timing.view_version ?? null, epoch, through: lastListed(answer.plan),
-        rows, messages, last: rendered.last,
+        rows, messages, last: rendered.last, leaf: manager.getLeafId() ?? null,
       }, prepared, answer.held);
       return messages;
     } catch (error) {

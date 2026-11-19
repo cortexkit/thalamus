@@ -46,18 +46,26 @@ export type FullRender = {
   rows: readonly Row[];
   messages: readonly AgentMessage[];
   last: number;
+  // The entry Pi's path ended at when the request was read (its leaf), whatever its
+  // type. It can be an entry the request shows nothing of, such as an edit that hid an
+  // earlier reply.
+  leaf: string | null;
 };
 
 // What the joiner keeps of the session's last request: the messages it went out with
-// and what they were rendered under, and `end`, the last entry it read. `unlisted` holds
-// the numbers of the entries after `through` that went out in requests that didn't ask
-// the module, counted on by the extension: the next request that asks names them in its
-// `held`, so the module can still answer it short.
-type Kept = Omit<FullRender, "rows"> & { end: string; unlisted: StepHeld["tail"] };
+// and what they were rendered under, `end`, the last entry it read that shows in a
+// request, and `at`, the leaf the request was read at, where the next request's walk
+// stops. The walk stops at `at`, not at `end`, so a request read past an edit is joined
+// only while that edit is still on Pi's path: a later branch from the edited entry
+// leaves the edit behind, and the entry shows again, so what was sent no longer stands.
+// `unlisted` holds the numbers of the entries after `through` that went out in requests
+// that didn't ask the module, counted on by the extension: the next request that asks
+// names them in its `held`, so the module can still answer it short.
+type Kept = Omit<FullRender, "rows" | "leaf"> & { end: string; at: string; unlisted: StepHeld["tail"] };
 
-// What a request holds before it asks: `held`, for the module, and the new entries
-// (`fresh`) it would render after the kept messages.
-export type Prepared = { held: StepHeld; fresh: readonly Row[]; kept: Kept };
+// What a request holds before it asks: `held`, for the module, the new entries (`fresh`)
+// it would render after the kept messages, and the leaf they were read up to.
+export type Prepared = { held: StepHeld; fresh: readonly Row[]; leaf: string; kept: Kept };
 
 // The last entry a plan lists, the one a later request's `held` names: entries after it
 // are the ones Pi appended since. A plan that lists none (all inserts) has none.
@@ -116,9 +124,9 @@ function joinedFrom(prepared: Prepared, tail: readonly PlanItem[] | undefined, c
 export type WithRides = (messages: readonly AgentMessage[], items: readonly PlanItem[] | undefined,
   owners: readonly (string | undefined)[]) => AgentMessage[];
 
-// The entries after `end` on Pi's path, as the renderer reads them (head/step.ts
-// `rowsAfter`), or why they can't be named.
-export type RowsAfter = (end: string) => { rows: Row[] } | { not: string };
+// The entries after `at` on Pi's path, as the renderer reads them (head/step.ts
+// `rowsAfter`), and the leaf they were read up to; or why they can't be named.
+export type RowsAfter = (at: string) => { rows: Row[]; leaf: string } | { not: string };
 
 // One session's joiner.
 // - `prepare(rowsAfter)` names what the session holds, for the request about to ask, or
@@ -134,7 +142,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
     prepare(rowsAfter: RowsAfter): Prepared | { not: string } {
       if (!kept) return { not: "nothing_kept" };
       if (kept.generation === null || kept.through === null) return { not: "not_held" };
-      const after = rowsAfter(kept.end);
+      const after = rowsAfter(kept.at);
       if ("not" in after) return after;
       if (resultForSentCall(after.rows)) return { not: "not_held" };
       const numbers = numberAfter(kept.last, after.rows.map((row) => row.entry));
@@ -150,6 +158,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
           leaf: after.rows.at(-1)?.id ?? kept.end, tail, next,
         },
         fresh: after.rows,
+        leaf: after.leaf,
         kept,
       };
     },
@@ -157,7 +166,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       answer: { same: true; tail: PlanItem[] } | { same: false; why: string } | undefined): Joined {
       const end = full.rows.at(-1)?.id;
       kept = end === undefined ? undefined
-        : { generation: full.generation, version: full.version, epoch: full.epoch, through: full.through, messages: full.messages, last: full.last, end, unlisted: [] };
+        : { generation: full.generation, version: full.version, epoch: full.epoch, through: full.through, messages: full.messages, last: full.last, end, at: full.leaf ?? end, unlisted: [] };
       if (!prepared) return { not: "nothing_kept" };
       if ("not" in prepared) return { not: prepared.not };
       if (!answer) return { not: "not_answered" };
@@ -175,6 +184,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
         generation: answer.generation, version: answer.version, epoch: answer.epoch,
         through: listed ?? prepared.kept.through,
         messages: joined.messages, last: joined.last, end: prepared.fresh.at(-1)?.id ?? prepared.kept.end,
+        at: prepared.leaf,
         unlisted: listed ? [] : prepared.held.tail,
       };
       return { messages: joined.messages, appended: joined.appended };

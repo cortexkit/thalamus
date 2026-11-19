@@ -187,3 +187,16 @@ test("what can't follow the kept messages is named, and nothing is held", async 
   assert.equal(found.held, undefined);
   assert.deepEqual(found.joined, { not: "not_held" });
 });
+
+test("a branch that leaves an edit behind is answered in full", async () => {
+  // The request was read with an edit hiding the reply `b` as Pi's leaf. Pi then goes on
+  // from `b` itself, leaving the edit behind, so `b` shows again: what was sent without
+  // it no longer stands.
+  const request = session();
+  const hidden = { type: "context_edit", id: "e1", parentId: "b", targetId: "b", replacement: null } as unknown as TestEntry;
+  await request([...first, hidden], answerOf(planOf("a", 1, entry("a", part("0", 1)))));
+  const found = await request([...first, hidden, message("c", "b", "user", "three")],
+    answerOf(planOf("c", 3, ...firstPlan.items, entry("c", part("0", 3)))));
+  assert.equal(found.held, undefined);
+  assert.deepEqual(found.joined, { not: "not_held" });
+});
