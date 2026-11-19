@@ -138,6 +138,32 @@ KIT_HOST_PARTS=1 KIT_CASES=host_parts_agree_with_display_rows,read_display_facts
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 
+## Fork-tools cases
+
+On Linux, with the prerequisites for `filtered-kit.sh` below, run the six
+supported `fork_tools` cases on OpenCode 2 using the pinned kit:
+
+```sh
+KIT_HOST=opencode2 KIT_FORK_TOOLS=1 \
+  KIT_CASES=fork_tools_allowed_call,fork_tools_denied_calls,fork_tools_step_limit,fork_tools_framing,fork_tools_identity,fork_tools_invalid \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
+`KIT_FORK_TOOLS=1` sets `fork_tools: true` in the selected host's generated module
+configuration. Without it, the runner keeps the host default. Run the negative
+control separately:
+
+```sh
+env -u KIT_FORK_TOOLS KIT_HOST=opencode2 KIT_CASES=fork_tools_undeclared \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
+Expect `FILTERED_KIT_RESULT passed` and `FILTERED_KIT_CASES_EXECUTED 6` (enabled)
+or `1` (unset). Check that every `FILTERED_KIT_CASE_RESULT` names a selected case
+and has outcome `PASS`: the executed counter also includes N/A outcomes. The
+separate `fork_tools_routed_call_refused` case is N/A, not a pass, because this
+runner does not declare `tool_routes` or admit routed tool items.
+
 ## Claude Code
 
 `KIT_HOST=claude-code` (unset or `opencode2` keeps OpenCode 2) runs the same cases on

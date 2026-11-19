@@ -470,7 +470,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 if id != "conformance-tools" {
                     catalog["tools"] = json!([]);
                 } else {
-                    match post("/tool-definition", &json!({})).await {
+                    let fork_read_only = body["arguments"]["params"]["fork_read_only"] == true;
+                    match post(
+                        "/tool-definition",
+                        &json!({"fork_read_only": fork_read_only}),
+                    )
+                    .await
+                    {
                         Ok((true, definition)) => {
                             for field in ["input_schema", "schema_digest", "semantics"] {
                                 catalog["tools"][0][field] = definition[field].clone();
@@ -517,6 +523,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     if description.is_string() {
                         catalog["tools"][0]["description"] = description;
                     }
+                    if fork_read_only {
+                        for tool in catalog["tools"].as_array_mut().into_iter().flatten() {
+                            if matches!(
+                                tool["name"].as_str(),
+                                Some("conformance_echo" | "conformance_fork_unlisted")
+                            ) {
+                                tool["read_only"] = json!(true);
+                            }
+                        }
+                    }
                 }
                 if let Some(session) = body["arguments"]["params"].get("user_command_fixture") {
                     match post(
@@ -556,8 +572,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     );
                 }
                 catalog
-            } else if body["name"] == "conformance_echo" {
-                match tool(json!({"native_call":body,"bind":bind})).await {
+            } else if matches!(
+                body["name"].as_str(),
+                Some(
+                    "conformance_echo" | "conformance_fork_unmarked" | "conformance_fork_unlisted"
+                )
+            ) {
+                match tool(json!({"native_call":body,"bind":bind,"provider":id})).await {
                     Ok(result) => scripted_tool_result(result),
                     Err(error) => {
                         json!({"content":[{"type":"text","text":error.to_string()}],"isError":true})

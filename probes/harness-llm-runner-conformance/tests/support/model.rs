@@ -19,6 +19,9 @@ pub mod stop_all;
 
 #[derive(Default)]
 pub struct State {
+    /// Start of each configured case's provider observations. The kit runs one case at a time.
+    pub fork_tools_sessions: BTreeMap<String, usize>,
+    pub fork_tool_calls: Vec<Value>,
     pub stop_all: BTreeMap<String, stop_all::Fixture>,
     pub midstream_models: std::collections::BTreeSet<String>,
     pub dispatch_keys: BTreeMap<String, Vec<String>>,
@@ -797,11 +800,12 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         };
         // The tools provider asks for the definition once per `tool.catalog` request.
         shared.0.lock().unwrap().catalog_requests += 1;
-        let definition = if shared.0.lock().unwrap().changed_tool_definition {
-            CHANGED_DEFINITION
-        } else {
-            DISPATCHED_DEFINITION
-        };
+        let definition =
+            if body["fork_read_only"] != true && shared.0.lock().unwrap().changed_tool_definition {
+                CHANGED_DEFINITION
+            } else {
+                DISPATCHED_DEFINITION
+            };
         let schema = definition.input_schema();
         let digest = cortexkit_role_tool_provider::catalog::schema_digest(&schema).unwrap();
         Ok((
@@ -816,6 +820,9 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             .unwrap_or(&body);
         let key = arguments.to_string();
         let mut state = shared.0.lock().unwrap();
+        if !state.fork_tools_sessions.is_empty() && body["native_call"].is_object() {
+            state.fork_tool_calls.push(body.clone());
+        }
         state.dispatch_pins.insert(
             key.clone(),
             body["native_call"]["schema_pin"]

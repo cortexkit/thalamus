@@ -513,6 +513,35 @@ fn default_plan() -> Value {
     json!({"tool_items":[{"provider":"conformance-tools","preset":"conformance","params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
 }
 
+fn opt_in_fork_tools(configuration: &mut Value, host: Host, setting: Option<&std::ffi::OsStr>) {
+    // The host's normal setting controls both advertisement and admission.
+    if setting.is_some_and(|value| value == "1") {
+        let host_section = match host {
+            Host::OpenCode2 => "opencode2",
+            Host::ClaudeCode => "claude_code",
+        };
+        configuration[host_section]["fork_tools"] = json!(true);
+    }
+}
+
+#[test]
+fn fork_tools_setting_opts_in_only_the_selected_host() {
+    for (host, selected, other) in [
+        (Host::OpenCode2, "opencode2", "claude_code"),
+        (Host::ClaudeCode, "claude_code", "opencode2"),
+    ] {
+        let original = json!({"opencode2": {}, "claude_code": {}});
+        let mut configuration = original.clone();
+        opt_in_fork_tools(&mut configuration, host, None);
+        assert_eq!(configuration, original);
+        opt_in_fork_tools(&mut configuration, host, Some("0".as_ref()));
+        assert_eq!(configuration, original);
+        opt_in_fork_tools(&mut configuration, host, Some("1".as_ref()));
+        assert_eq!(configuration[selected]["fork_tools"], true);
+        assert_eq!(configuration[other], original[other]);
+    }
+}
+
 /// The plan that admits a user-command session.
 ///
 /// The collision plan is what the kit's `user_commands_collision` case needs: two
@@ -709,6 +738,24 @@ impl Subject {
         self.claude_code_system_text(&mut plan);
         plan
     }
+    fn model_provider(&self, session: &str, model: &str) -> &'static str {
+        if self.host == Host::ClaudeCode {
+            CLAUDE_CODE_PROVIDER
+        } else if model.starts_with("claude-")
+            || tag_read_case(session)
+            || self
+                .model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .uses_anthropic_protocol(model)
+        {
+            ANTHROPIC_PROVIDER
+        } else {
+            "conformance"
+        }
+    }
     /// Gives `plan` the Claude Code adapter's fixed system text
     /// ([`claude_code_plain_plan`]) when the run's host is Claude Code and the plan names
     /// no system text of its own.
@@ -807,6 +854,11 @@ impl Subject {
         start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
         let mut configuration = self.harness_config();
+        opt_in_fork_tools(
+            &mut configuration,
+            self.host,
+            std::env::var_os("KIT_FORK_TOOLS").as_deref(),
+        );
         configuration["session_events"] = json!(events);
         configuration["carry_containment"] = json!(self.host_survives_restart());
         json_file(&harness_config, &configuration)?;
@@ -1224,6 +1276,76 @@ impl LlmRunnerSubject for Subject {
             .cloned()
             .ok_or_else(|| error("the provider did not receive this call"))
     }
+    async fn configure_fork_tools(
+        &self,
+        session: &str,
+        routed: bool,
+    ) -> Result<Option<String>, HarnessError> {
+        if self.host != Host::OpenCode2 || routed {
+            // Only OpenCode's native fork branch is observable here. The module does
+            // not declare tool_routes or admit a plan with tool_items[].routes.
+            return Ok(None);
+        }
+        {
+            let mut state = self.model.shared.0.lock().unwrap();
+            let start = state.fork_tool_calls.len();
+            state.fork_tools_sessions.insert(session.into(), start);
+        }
+        Ok(Some(
+            self.model_provider(session, &self.model(session)).into(),
+        ))
+    }
+
+    fn fork_tools_schema_pin(&self) -> Option<String> {
+        use cortexkit_role_llm_runner_conformance::call_identity::DISPATCHED_DEFINITION;
+        Some(DISPATCHED_DEFINITION.schema_pin.into())
+    }
+
+    async fn fork_tools_calls(
+        &self,
+        session: &str,
+    ) -> Result<Vec<cortexkit_role_llm_runner_conformance::ForkToolCallObservation>, HarnessError>
+    {
+        use cortexkit_role_llm_runner_conformance::ForkToolCallObservation;
+        use cortexkit_role_tool_provider::{CALL_YIELD_V1, HELD_REPLY_V1};
+
+        let state = self.model.shared.0.lock().unwrap();
+        let start = *state
+            .fork_tools_sessions
+            .get(session)
+            .ok_or_else(|| error("fork catalog fixture was not configured"))?;
+        let head = native::bound_name(session);
+        // Cases run serially. Keep every call since setup, even if it reached the
+        // wrong route or lost its fork marker.
+        Ok(state.fork_tool_calls[start..]
+            .iter()
+            .map(|received| {
+                let bind = &received["bind"];
+                let head_session_route = received["provider"] == "conformance-tools"
+                    && bind["identity"]["session"] == head
+                    && bind["identity"]["harness"] == self.host.harness();
+                let held_or_yield = bind["consumer_capabilities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|value| matches!(value.as_str(), Some(HELD_REPLY_V1 | CALL_YIELD_V1)));
+                ForkToolCallObservation::new(
+                    received["native_call"].clone(),
+                    head_session_route,
+                    held_or_yield,
+                )
+            })
+            .collect())
+    }
+
+    async fn fork_tools_results(
+        &self,
+        session: &str,
+        fork: &str,
+    ) -> Result<Vec<String>, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        native::fork_tool_results(&root, session, fork, &self.native_read_grants).await
+    }
     async fn change_tool_definition(&self, _session: &str) -> Result<Option<String>, HarnessError> {
         self.model.shared.0.lock().unwrap().changed_tool_definition = true;
         Ok(Some(
@@ -1622,7 +1744,32 @@ impl LlmRunnerSubject for Subject {
     }
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
         if first {
-            let plan = self.plan();
+            let mut plan = self.plan();
+            if self
+                .model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .fork_tools_sessions
+                .contains_key(session)
+            {
+                let tools = [
+                    cortexkit_role_llm_runner_conformance::SCRIPTED_TOOL,
+                    "conformance_fork_unlisted",
+                    "conformance_fork_unmarked",
+                ];
+                plan["tool_items"][0]["params"] =
+                    json!({"tool_names": tools, "fork_read_only": true});
+                plan["composition"]["providers"][0]["tools"] = tools
+                    .iter()
+                    .map(|name| json!({"name":name,"capabilities":[]}))
+                    .collect();
+                plan["composition_digest"] = json!(
+                    cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"])
+                        .unwrap()
+                );
+            }
             // A session whose script reports usage, or writes two text parts in one
             // turn, runs on the Anthropic-protocol provider; see
             // `model::uses_anthropic_protocol`. So does a tag-read session: Anthropic
@@ -1631,24 +1778,7 @@ impl LlmRunnerSubject for Subject {
             // numbers are read ([`shown`]); the OpenAI-compatible route joins them into
             // one string.
             let model = self.model(session);
-            let provider = if self.host == Host::ClaudeCode {
-                // Claude Code reaches the loopback model only through the module's gateway,
-                // which speaks Anthropic Messages for every session.
-                CLAUDE_CODE_PROVIDER
-            } else if model.starts_with("claude-")
-                || tag_read_case(session)
-                || self
-                    .model
-                    .shared
-                    .0
-                    .lock()
-                    .unwrap()
-                    .uses_anthropic_protocol(&model)
-            {
-                ANTHROPIC_PROVIDER
-            } else {
-                "conformance"
-            };
+            let provider = self.model_provider(session, &model);
             let mut fields = json!({"model":{"provider":provider,"model":model},"plan":plan});
             if session.contains("stop_all_") {
                 let plan = &mut fields["plan"];

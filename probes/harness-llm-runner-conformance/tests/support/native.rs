@@ -338,6 +338,41 @@ async fn messages(client: &Client, native: &str) -> Result<Vec<Value>, HarnessEr
     }
 }
 
+/// Read the child's native tool results, including the eighth call's refusal,
+/// which does not appear in any subsequent model request.
+pub async fn fork_tool_results(
+    root: &Path,
+    session: &str,
+    fork: &str,
+    grants: &ReadGrants,
+) -> Result<Vec<String>, HarnessError> {
+    let id = fork
+        .strip_prefix("fork_")
+        .ok_or_else(|| error("expected a public fork id"))?;
+    let child = format!("ses_fork{id}");
+    let (client, _) = host(root, session, grants).await?;
+    Ok(messages(&client, &child)
+        .await?
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "tool")
+        .map(tool_result_text)
+        .collect())
+}
+
+fn tool_result_text(item: &Value) -> String {
+    match &item["state"]["content"] {
+        Value::String(text) => text.clone(),
+        blocks => blocks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .collect(),
+    }
+}
+
 fn api(native: &str, rest: &str) -> String {
     format!("/api/session/{native}/{rest}")
 }
@@ -368,15 +403,7 @@ pub async fn notices_stored_output(
             let call = item["id"]
                 .as_str()
                 .ok_or_else(|| error("a tool item has no id"))?;
-            let output: String = match &item["state"]["content"] {
-                Value::String(text) => text.clone(),
-                blocks => blocks
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|block| block["text"].as_str())
-                    .collect(),
-            };
+            let output = tool_result_text(item);
             return Ok((
                 mid.to_owned(),
                 u32::try_from(index).map_err(error)?,
