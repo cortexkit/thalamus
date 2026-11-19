@@ -924,6 +924,12 @@ impl Attachment {
         message: ToHolder,
     ) -> Result<serde_json::Value, ClientError> {
         protocol::send(&mut self.writer, &message).await?;
+        self.answer(id).await
+    }
+
+    /// Wait for the answer to request `id`. Whatever else arrives meanwhile waits in the
+    /// inbox for [`Self::next`].
+    async fn answer(&mut self, id: u64) -> Result<serde_json::Value, ClientError> {
         loop {
             match protocol::receive(&mut self.reader).await? {
                 Some(FromHolder::Reply {
@@ -987,6 +993,30 @@ impl Attachment {
     /// they arrive through [`Self::next`].
     pub async fn subscribe(&mut self, from: Option<u64>) -> Result<(), ClientError> {
         Ok(protocol::send(&mut self.writer, &ToHolder::Subscribe { from }).await?)
+    }
+
+    /// [`Self::mutate`], with the request's line written in two parts: the first half,
+    /// then `between` runs, then the rest. A test uses it to make the holder do something
+    /// else while it holds part of a line.
+    #[cfg(feature = "test-support")]
+    pub async fn mutate_in_two_parts_for_test(
+        &mut self,
+        mutation: Mutation,
+        between: impl std::future::Future<Output = ()>,
+    ) -> Result<OpRecord, ClientError> {
+        use tokio::io::AsyncWriteExt;
+        let id = self.take_id();
+        let message = mutation.message(id, self.generation, None);
+        let mut line = serde_json::to_vec(&message)
+            .map_err(|error| ClientError::Unexpected(error.to_string()))?;
+        line.push(b'\n');
+        let (first, rest) = line.split_at(line.len() / 2);
+        self.writer.write_all(first).await?;
+        self.writer.flush().await?;
+        between.await;
+        self.writer.write_all(rest).await?;
+        self.writer.flush().await?;
+        op_record(self.answer(id).await?)
     }
 
     /// A mutation, kept as an op record, at this attachment's generation.

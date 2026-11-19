@@ -2350,6 +2350,10 @@ async fn attach(
         // The host has ended, and this instance has now heard it.
         holder.done.notify_one();
     }
+    // The receive below is a `select!` branch that loses whenever a message for the
+    // instance is ready first, often while only part of the instance's next line has
+    // arrived. Its reader keeps that part for the next turn of the loop.
+    let mut lines = protocol::LineReader::default();
     loop {
         tokio::select! {
             message = outbox.recv() => {
@@ -2365,7 +2369,7 @@ async fn attach(
                     break;
                 }
             }
-            request = protocol::receive::<_, ToHolder>(&mut reader) => {
+            request = lines.receive::<_, ToHolder>(&mut reader) => {
                 let request = match request {
                     Ok(Some(request)) => request,
                     Ok(None) | Err(_) => {

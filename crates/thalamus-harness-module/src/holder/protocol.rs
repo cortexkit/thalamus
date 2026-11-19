@@ -461,6 +461,66 @@ pub async fn receive_limited<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::D
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+/// A reader of whole lines that keeps a partly read line between calls, so its
+/// [`Self::receive`] can be a `select!` branch that loses to another one.
+///
+/// [`receive`] keeps the bytes it has read of a line in a buffer of its own. When it is a
+/// `select!` branch and another branch wins after part of a line has arrived, that buffer
+/// is dropped with the future, and the next call reads the rest of the line as if it were
+/// a whole one: the line is lost and its tail doesn't parse. This reader keeps those bytes
+/// until the rest of the line arrives.
+#[derive(Debug)]
+pub struct LineReader {
+    line: Vec<u8>,
+    limit: usize,
+}
+
+impl Default for LineReader {
+    fn default() -> Self {
+        Self::new(MAX_LINE)
+    }
+}
+
+impl LineReader {
+    /// A reader of lines no longer than `limit`.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            line: Vec::new(),
+            limit,
+        }
+    }
+
+    /// As [`receive_limited`], but cancel safe: a call dropped before its line is whole
+    /// leaves what it read here for the next call.
+    pub async fn receive<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::DeserializeOwned>(
+        &mut self,
+        reader: &mut R,
+    ) -> std::io::Result<Option<M>> {
+        // The bound counts the bytes kept from earlier calls, so a line split across calls
+        // is held to the same limit as one read at once.
+        let room = (self.limit + 1).saturating_sub(self.line.len()) as u64;
+        // `read_until` appends each byte it reads to `self.line` before it waits for more,
+        // so a cancelled call loses nothing.
+        let read = (&mut *reader)
+            .take(room)
+            .read_until(b'\n', &mut self.line)
+            .await?;
+        if read == 0 && self.line.is_empty() {
+            return Ok(None);
+        }
+        let line = std::mem::take(&mut self.line);
+        if line.len() > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control line too long",
+            ));
+        }
+        serde_json::from_slice(&line)
+            .map(Some)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(not(feature = "test-support"))]

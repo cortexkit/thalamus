@@ -2396,6 +2396,79 @@ fn a_line_host_takes_each_line_once_and_its_questions_never_block() {
     );
 }
 
+/// A line an instance sends in two parts, with a host record sent to that instance
+/// between them, is taken whole: the holder keeps the first part while it writes the
+/// record, writes the op to the host once, and the attachment stays usable.
+#[cfg(feature = "test-support")]
+#[test]
+fn a_line_split_around_a_host_record_is_taken_whole() {
+    let rig = Rig::new("holder-rpc-split");
+    rig.launch(&rig.rpc_spec()).unwrap();
+    wait_for_host(&rig);
+    wait_until(
+        Duration::from_secs(10),
+        "the detached question's answer",
+        || {
+            rig.received()
+                .iter()
+                .any(|line| line.contains("q-start") && line.contains("\"cancelled\":true"))
+        },
+    );
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        a.subscribe(None).await.unwrap();
+        let split = a
+            .mutate_in_two_parts_for_test(
+                line("note-split", json!({"type": "note", "tag": "split"})),
+                async {
+                    // An op on a connection of its own makes the host write a record, which
+                    // the holder sends to `a` while it holds the first part of `a`'s line.
+                    let emitted = client::mutate_once(
+                        &credentials,
+                        1,
+                        line("emit-between", json!({"type": "emit", "count": 1})),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(emitted.state, OpState::Done);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                },
+            )
+            .await
+            .expect("the holder didn't take the line sent in two parts");
+        assert_eq!(split.state, OpState::Done);
+        assert_eq!(split.result.as_ref().unwrap()["written"], true);
+        // The full catch-up also carries the question the host asked at its start.
+        let events: Vec<Value> = records_of(&mut a, 2)
+            .await
+            .into_iter()
+            .filter(|record| record["type"] == "event")
+            .collect();
+        assert_eq!(events, [json!({"type": "event", "n": 1})]);
+        let after = a
+            .mutate(line("note-after", json!({"type": "note", "tag": "after"})))
+            .await
+            .expect("the attachment ended after the split line");
+        assert_eq!(after.state, OpState::Done);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let received = rig.received();
+        assert_eq!(
+            received
+                .iter()
+                .filter(|line| line.contains("\"split\""))
+                .count(),
+            1,
+            "{received:?}"
+        );
+        assert!(
+            received.iter().any(|line| line.contains("\"after\"")),
+            "{received:?}"
+        );
+        a.stop("test").await.unwrap();
+    });
+}
+
 /// A stop ends a line host that stopped reading its stdin while a line larger than the
 /// pipe holds is being written to it: the stop's grace starts when the stop is taken, and
 /// at its end the keeper's ladder runs whatever the write is doing. The line cut off
