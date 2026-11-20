@@ -940,7 +940,9 @@ where
     F: Fn(Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value, LateReadError>>,
 {
-    use cortexkit_role_tool_provider::late_results::{Cursor, LateResultsRequest};
+    use cortexkit_role_tool_provider::late_results::{
+        Cursor, LateResultsRequest, CURSOR_INCARNATION_CHANGED,
+    };
     let stored = ledger
         .lock()
         .map_err(|_| Outcome::Cancelled)?
@@ -950,15 +952,21 @@ where
     ask.since = stored
         .as_deref()
         .and_then(|cursor| serde_json::from_str::<Cursor>(cursor).ok());
+    // A previous process may have committed its final page but stopped before its ACK.
+    // The saved intake cursor covers only committed entries. The provider checks its
+    // incarnation, while the current route checks this custodian's authority.
+    if health.seed_ack(ask.since.as_ref()) {
+        health.ack_due(provider, &request).await;
+    }
     let wire = match request(json!({"name": "late_results", "arguments": ask})).await {
         Ok(wire) => wire,
         // The provider's feed started over (it lost its state): read it from the start.
-        Err(error) if matches!(&error.outcome, Outcome::ProviderError { code, .. } if code == "cursor_incarnation_changed") =>
-        {
+        Err(error) if error.code == CURSOR_INCARNATION_CHANGED => {
             let mut ledger = ledger.lock().map_err(|_| Outcome::Cancelled)?;
             ledger
                 .store_late_page(provider, &[], "null", crate::now().0)
                 .map_err(|_| Outcome::Cancelled)?;
+            health.set_ack(None);
             return Ok(LatePage {
                 keys: Vec::new(),
                 more: true,
@@ -1012,6 +1020,7 @@ where
     let cursor = next.to_string();
     let more = wire["more"].as_bool().unwrap_or(false);
     if page.is_empty() && stored.as_deref() == Some(cursor.as_str()) {
+        health.ack_due(provider, &request).await;
         return Ok(LatePage {
             keys: Vec::new(),
             more,
@@ -1022,19 +1031,11 @@ where
         .map_err(|_| Outcome::Cancelled)?
         .store_late_page(provider, &entries, &cursor, crate::now().0)
         .map_err(|_| Outcome::Cancelled)?;
-    // The stored cursor advances independently of the provider's acknowledgement.
+    // A new committed page can acknowledge the earlier pending range cumulatively.
     if !page.is_empty() {
-        if let Err(error) = request(json!({
-            "name": "late_results.ack",
-            "arguments": {"through": next},
-        }))
-        .await
-        {
-            if error.code != "lease_invalidated" {
-                health.ack_failed(provider, &error);
-            }
-        }
+        health.set_ack(Some(next.clone()));
     }
+    health.ack_due(provider, &request).await;
     Ok(LatePage {
         keys: entries.into_iter().map(|(_, key, _)| key).collect(),
         more,
@@ -1060,6 +1061,8 @@ const LATE_SOURCE_KEPT: Duration = Duration::from_secs(300);
 /// Release an idle owned route even if the feed has no read scheduled.
 const LATE_ROUTE_IDLE: Duration = Duration::from_secs(30);
 const LATE_ACK_WARN_INTERVAL: Duration = Duration::from_secs(60);
+const LATE_ACK_RETRY_FIRST: Duration = Duration::from_secs(5);
+const LATE_ACK_RETRY_MAX: Duration = Duration::from_secs(60);
 /// How long one request to a feed may take to answer, and to open its route.
 const LATE_BUDGET: Duration = Duration::from_secs(5);
 /// The total time for one feed read, including attempts through other sources after a
@@ -1235,9 +1238,95 @@ struct StreamHealth {
     reads: std::sync::atomic::AtomicU64,
     invalid_page: std::sync::atomic::AtomicBool,
     last_ack_warning: std::sync::Mutex<Option<tokio::time::Instant>>,
+    ack: std::sync::Mutex<AckState>,
+}
+
+#[derive(Default)]
+enum AckState {
+    #[default]
+    FirstRead,
+    Settled,
+    Pending {
+        through: Value,
+        due: tokio::time::Instant,
+        delay: Duration,
+    },
 }
 
 impl StreamHealth {
+    fn seed_ack(
+        &self,
+        cursor: Option<&cortexkit_role_tool_provider::late_results::Cursor>,
+    ) -> bool {
+        let mut ack = self.ack.lock().unwrap();
+        if !matches!(*ack, AckState::FirstRead) {
+            return false;
+        }
+        *ack = Self::ack_state(cursor.map(|cursor| json!(cursor)));
+        cursor.is_some()
+    }
+
+    fn ack_state(through: Option<Value>) -> AckState {
+        through.map_or(AckState::Settled, |through| AckState::Pending {
+            through,
+            due: tokio::time::Instant::now(),
+            delay: LATE_ACK_RETRY_FIRST,
+        })
+    }
+
+    fn set_ack(&self, through: Option<Value>) {
+        *self.ack.lock().unwrap() = Self::ack_state(through);
+    }
+
+    fn ack_time(&self) -> Option<tokio::time::Instant> {
+        match &*self.ack.lock().unwrap() {
+            AckState::Pending { due, .. } => Some(*due),
+            _ => None,
+        }
+    }
+
+    async fn ack_due<F, Fut>(&self, provider: &str, request: &F)
+    where
+        F: Fn(Value) -> Fut,
+        Fut: std::future::Future<Output = Result<Value, LateReadError>>,
+    {
+        let (through, delay) = {
+            let mut ack = self.ack.lock().unwrap();
+            match &mut *ack {
+                AckState::Pending {
+                    through,
+                    due,
+                    delay,
+                } if *due <= tokio::time::Instant::now() => {
+                    // Reserve the retry before awaiting: cancellation of this attempt must
+                    // neither lose the ACK nor turn the next poll into an immediate retry.
+                    *due = tokio::time::Instant::now() + *delay;
+                    let current = *delay;
+                    *delay = (*delay * 2).min(LATE_ACK_RETRY_MAX);
+                    (through.clone(), current)
+                }
+                _ => return,
+            }
+        };
+        match request(json!({"name": "late_results.ack", "arguments": {"through": through}})).await
+        {
+            Ok(_) => self.set_ack(None),
+            Err(error) => {
+                if error.code
+                    == cortexkit_role_tool_provider::late_results::CURSOR_INCARNATION_CHANGED
+                {
+                    self.set_ack(None);
+                }
+                if error.code != "lease_invalidated" {
+                    self.ack_failed(provider, &error);
+                }
+                if let AckState::Pending { due, .. } = &mut *self.ack.lock().unwrap() {
+                    *due = tokio::time::Instant::now() + delay;
+                }
+            }
+        }
+    }
+
     fn invalid_page(
         &self,
         provider: &str,
@@ -1991,7 +2080,7 @@ impl LateFeed {
                     if state.asked {
                         break;
                     }
-                    read_at
+                    let poll_due = read_at
                         + if self
                             .stream
                             .events
@@ -2003,7 +2092,12 @@ impl LateFeed {
                             LATE_IDLE
                         } else {
                             pause
-                        }
+                        };
+                    // A pending ACK gets its own bounded retry cadence even when the
+                    // provider is quiet and the feed otherwise uses the idle backstop.
+                    self.stream.ack_time().map_or(poll_due, |ack_due| {
+                        ack_due.max(read_at + LATE_ACK_RETRY_FIRST).min(poll_due)
+                    })
                 };
                 if tokio::time::Instant::now() >= due {
                     break;

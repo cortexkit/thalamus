@@ -765,6 +765,58 @@ async fn idle_feed_wakes_do_not_reopen_the_ack_route_after_a_lost_ack() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unconfirmed_final_page_is_acknowledged_without_new_results() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    *provider.ack_error.lock().unwrap() = Some("ack_rejected");
+    provider.feed.add("unclaimed", "event-1", "the answer");
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(provider.feed.acks(), [1]);
+    *provider.ack_error.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(
+        provider.feed.acks(),
+        [1, 1],
+        "an empty feed tail did not settle the pending ACK"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_late_feed_acknowledges_the_committed_cursor_before_pulling() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.feed.add("unclaimed", "event-1", "the answer");
+    // The earlier process committed the intake and stopped before sending its ACK.
+    let cursor = json!({"provider_incarnation": "first", "seq": 1});
+    let entry = serde_json::to_string(&provider.feed.entries.lock().unwrap()[0]).unwrap();
+    ledger
+        .lock()
+        .unwrap()
+        .store_late_page(
+            "aft",
+            &[("event-1".into(), "unclaimed".into(), entry)],
+            &cursor.to_string(),
+            crate::now().0,
+        )
+        .unwrap();
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    assert!(read_late_event(&ledger, "aft").await);
+    assert_eq!(
+        provider
+            .route(0)
+            .requests
+            .lock()
+            .unwrap()
+            .first()
+            .map(String::as_str),
+        Some("late_results.ack")
+    );
+    assert_eq!(provider.feed.acks(), [1]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_incarnation_mismatch_is_neither_stored_nor_acknowledged() {
     let log = test_log::Log::default();
     let _guard = log.enter();
