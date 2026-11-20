@@ -62,7 +62,7 @@ mod tests {
     /// reads only their records: not those of ended sessions, nor of other folders.
     #[tokio::test]
     async fn registrations_read_only_the_folders_live_sessions() {
-        let mut f = fixture();
+        let f = fixture();
         let reference = owner().session_ref().unwrap();
         f.call(
             &owner(),

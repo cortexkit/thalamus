@@ -1,3 +1,4 @@
+use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use thalamus_harness::process_identity::read_identity;
@@ -30,7 +31,8 @@ fn files(root: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn command(subcommand: &str, candidate: &Path, holders: Option<&Path>) -> Value {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    let mut command = Command::new(&binary);
     command.arg(subcommand);
     if let Some(holders) = holders {
         command.arg("--holders").arg(holders);

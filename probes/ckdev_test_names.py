@@ -58,6 +58,10 @@ HARNESS_BINARY_CALLERS = {
     # test's data folder, under the same ckdev- name, and the pinned daemon launches that
     # copy as the module.
     Path("crates/thalamus-harness-module/tests/restart_survival_real.rs"),
+    # Runs the offline staging check and holder digest commands of the internal-disk
+    # copy against private configuration folders, to prove they read an old-format
+    # configuration as a start would convert it, without writing to either folder.
+    Path("crates/thalamus-harness-module/tests/managed_settings_commands.rs"),
 }
 HARNESS_BINARY_STAGING = re.compile(
     r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus-harness"\)\);?\s*'
