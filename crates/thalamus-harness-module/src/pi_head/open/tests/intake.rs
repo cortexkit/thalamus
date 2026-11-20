@@ -801,7 +801,7 @@ async fn real_pi_an_aborted_tool_batch_keeps_every_error_result() {
 "#,
     )
     .unwrap();
-    let mut pi = start_real_pi_with(&f, &["--extension".into(), abort.into()]).await;
+    let pi = start_real_pi_with(&f, &["--extension".into(), abort.into()]).await;
     let runner = runner(&f);
     let core = head_binding(&pi.session, "prefrontal-core");
     let plan = head_plan(true, false, false);
@@ -849,10 +849,25 @@ async fn real_pi_an_aborted_tool_batch_keeps_every_error_result() {
         .iter()
         .any(|(_, body)| body["name"] == "bash"));
 
-    core_turn(&runner, &core, &mut pi, "after-batch", "AFTER_BATCH_ABORT").await;
+    let next = went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "after-batch", "prompt": "AFTER_BATCH_ABORT"}),
+    )
+    .await;
+    assert_eq!(
+        run_end(&runner, &core, &next["run_id"]).await["state"],
+        "completed"
+    );
     let captures = captures(pi.port);
-    let messages = captures.last().unwrap()["body"]["messages"]
-        .as_array()
+    let messages = captures
+        .iter()
+        .filter_map(|capture| capture["body"]["messages"].as_array())
+        .find(|messages| {
+            messages
+                .iter()
+                .any(|entry| entry["content"].to_string().contains("AFTER_BATCH_ABORT"))
+        })
         .unwrap();
     let replayed: Vec<_> = messages
         .iter()
