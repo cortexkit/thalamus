@@ -131,6 +131,16 @@ pub(super) struct Outbox {
 }
 
 impl Outbox {
+    /// SQLite operations may block on another store user. The async sender and its
+    /// shutdown deadline must remain pollable while that happens.
+    pub(super) async fn storage<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: impl FnOnce(&Self) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let outbox = self.clone();
+        tokio::task::spawn_blocking(move || op(&outbox)).await?
+    }
+
     /// The outbox in `store`, its migration applied. Every row an earlier run left is
     /// sent before any this run stores, parked rows included: each start gives a parked
     /// row one more try.

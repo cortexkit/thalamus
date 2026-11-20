@@ -2102,6 +2102,41 @@ async fn a_stop_stores_a_pending_start_before_draining_the_outbox() {
     assert_start(&o[0], &json!(admission_id(&fake)), "r");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routing_drain_returns_at_its_deadline_while_the_writer_is_held() {
+    let fake = Fake::new();
+    let store = scratch_store("drain-writer");
+    let relay = Relay::open(fake, store.clone(), None).unwrap();
+    relay.start_flusher_pending.store(true, Ordering::Relaxed);
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    assert_eq!(relay.outbox.held(), 0);
+    let (entered, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        store
+            .with_conn(|_| {
+                entered.send(()).unwrap();
+                let _ = released.recv();
+                Ok(())
+            })
+            .unwrap();
+    });
+    held.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (done, drained) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Handle::current();
+    let draining = std::thread::spawn(move || {
+        runtime.block_on(relay.drain(tokio::time::Instant::now() + Duration::from_millis(20)));
+        done.send(()).unwrap();
+    });
+    let returned = drained.recv_timeout(Duration::from_secs(1));
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    draining.join().unwrap();
+    returned.expect("the drain deadline could not interrupt a blocked start flush");
+}
+
 /// A selection can publish an admission while a report already owns `order`.
 /// Draining only when the report takes that lock would miss the newly queued
 /// start, so the report must drain after it reads the admission it will use.

@@ -1578,11 +1578,11 @@ impl Relay {
     /// short included, stays in the outbox for the next start: nothing is lost. A
     /// deadline already past sends nothing more. An observation made after this is
     /// stored like any other.
-    pub(crate) async fn drain(&self, deadline: tokio::time::Instant) {
-        self.flush_starts();
-        let Some(worker) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+    pub(crate) async fn drain(self: &Arc<Self>, deadline: tokio::time::Instant) {
+        let Some(mut worker) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() else {
             return;
         };
+        self.stopping.send_replace(Some(deadline));
         let held = self.outbox.held();
         let counters = &self.counters.observations;
         let (sent, refused, parked) = (
@@ -1590,10 +1590,22 @@ impl Relay {
             counters.refused.load(Ordering::Relaxed),
             counters.parked.load(Ordering::Relaxed),
         );
-        self.outbox.close();
-        self.stopping.send_replace(Some(deadline));
-        if let Err(error) = worker.await {
-            tracing::warn!(target: "routing", %error, "the account observation task failed while draining; what it hadn't sent stays in the outbox for the next start");
+        let relay = self.clone();
+        let closing = tokio::task::spawn_blocking(move || {
+            relay.flush_starts();
+            relay.outbox.close();
+        });
+        match tokio::time::timeout_at(deadline, async {
+            closing.await?;
+            (&mut worker).await
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "routing", %error, "the account observation task failed while draining; what it hadn't sent stays in the outbox for the next start");
+            }
+            Err(_) => worker.abort(),
         }
         tracing::info!(
             target: "routing",
@@ -2207,7 +2219,13 @@ async fn send_observations(
     // then on; until one, each row goes to the module that admitted it.
     let mut target: Option<String> = None;
     loop {
-        let row = match outbox.next() {
+        if stopping
+            .borrow()
+            .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+        {
+            return;
+        }
+        let row = match outbox.storage(|outbox| outbox.next()).await {
             Ok(Next::Send(row)) => row,
             Ok(Next::Done) => return,
             Ok(Next::Wait) => {
@@ -2236,21 +2254,38 @@ async fn send_observations(
             // kept as stored instead.
             counters.parked.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(target: "routing", seq = row.seq, event_id = %observation.event_id, reason = parked_for::UNREADABLE_ROW, "an account observation in the outbox could not be read back; parked until the next start, not sent");
-            if let Err(error) = outbox.park(&row, parked_for::UNREADABLE_ROW) {
-                tracing::warn!(target: "routing", seq = row.seq, %error, "could not park an unreadable account observation; the next start reads it again");
+            let seq = row.seq;
+            if let Err(error) = outbox
+                .storage(move |outbox| outbox.park(&row, parked_for::UNREADABLE_ROW))
+                .await
+            {
+                tracing::warn!(target: "routing", seq, %error, "could not park an unreadable account observation; the next start reads it again");
             }
             continue;
         }
-        if let Some(until) = outbox.stream_deadline(&row) {
+        let stream_row = row.clone();
+        let stream = outbox
+            .storage(move |outbox| {
+                Ok(outbox.stream_deadline(&stream_row).map(|until| {
+                    (
+                        until,
+                        outbox.delivery_changes(),
+                        outbox.delivery(&stream_row),
+                    )
+                }))
+            })
+            .await
+            .unwrap_or_default();
+        if let Some((until, mut changed, delivery)) = stream {
             // Routing reads the stream itself and treats a direct twin as a duplicate.
             // Keep the durable row until the bus acknowledges it; an unavailable bus
             // or a bounded wait must still fall back to the existing direct sender.
             // Subscribe before reading the persisted result so an acknowledgement
             // between the read and the wait cannot be missed.
-            let mut changed = outbox.delivery_changes();
-            match outbox.delivery(&row) {
+            match delivery {
                 Ok(crate::fact_events::Delivery::Acknowledged) => {
-                    if let Err(error) = outbox.remove(&row) {
+                    let acked = row.clone();
+                    if let Err(error) = outbox.storage(move |outbox| outbox.remove(&acked)).await {
                         tracing::warn!(target: "routing", event_id = %observation.event_id, %error, "could not remove a bus-acknowledged observation; the next start sends it directly");
                     }
                     continue;
@@ -2294,6 +2329,12 @@ async fn send_observations(
             }
         }
         let module = target.as_deref().unwrap_or(&observation.module);
+        if stopping
+            .borrow()
+            .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+        {
+            return;
+        }
         let result = tokio::select! {
             // A send that finished is taken as answered even when the deadline has just
             // passed. One the deadline cut short stays in the outbox: routing may have it,
@@ -2313,6 +2354,7 @@ async fn send_observations(
             away = false;
             tracing::info!(target: "routing", %module, held = outbox.held(), "routing answers again; sending the account observations that waited");
         }
+        let settle_row = row.clone();
         let settled = match sent {
             Sent::Away(reason) => {
                 counters.away.fetch_add(1, Ordering::Relaxed);
@@ -2334,17 +2376,23 @@ async fn send_observations(
                 // One line per observation routing took, so what routing was told about
                 // a request, and when, can be read here without asking routing's owner.
                 tracing::info!(target: "routing", event_id = %observation.event_id, kind = %observation.kind, duplicate, "account observation delivered");
-                outbox.remove(&row)
+                outbox
+                    .storage(move |outbox| outbox.remove(&settle_row))
+                    .await
             }
             Sent::Refused { code, field } => {
                 counters.refused.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "routing", %module, event_id = %observation.event_id, kind = %observation.kind, reason = %code, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
-                outbox.remove(&row)
+                outbox
+                    .storage(move |outbox| outbox.remove(&settle_row))
+                    .await
             }
             Sent::Park(reason) => {
                 counters.parked.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "routing", %module, event_id = %observation.event_id, kind = %observation.kind, %reason, "account observation would meet the same answer again; parked until the next start");
-                outbox.park(&row, &reason)
+                outbox
+                    .storage(move |outbox| outbox.park(&settle_row, &reason))
+                    .await
             }
         };
         if let Err(error) = settled {
