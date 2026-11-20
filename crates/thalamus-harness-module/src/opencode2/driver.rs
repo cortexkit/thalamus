@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use thalamus_harness_opencode::v2::Client;
 
+mod gaps;
 mod late;
 pub(crate) mod moved;
 pub(crate) mod provisional;
@@ -83,6 +84,7 @@ pub struct Driver {
     named_rows: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     /// The durable log cursor and any gap after it, by session.
     seqs: Mutex<HashMap<String, Sequence>>,
+    gaps: Mutex<gaps::Work>,
     /// Per session, the moved rows file a pass refused ([`moved`]), until a later check
     /// passes or the file is gone.
     refused: Mutex<HashMap<String, moved::Refused>>,
@@ -99,6 +101,8 @@ pub struct Driver {
     stream_down: tokio::sync::watch::Sender<bool>,
     #[cfg(test)]
     connections: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    event_client: std::sync::OnceLock<Arc<Client>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -135,6 +139,7 @@ impl Driver {
             rewritten: Mutex::new(HashMap::new()),
             named_rows: Mutex::new(HashMap::new()),
             seqs: Mutex::new(HashMap::new()),
+            gaps: Mutex::new(gaps::Work::default()),
             refused: Mutex::new(HashMap::new()),
             newest_replies: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -144,6 +149,8 @@ impl Driver {
             stream_down: tokio::sync::watch::channel(false).0,
             #[cfg(test)]
             connections: Default::default(),
+            #[cfg(test)]
+            event_client: Default::default(),
         });
         tokio::spawn(follow(Arc::downgrade(&driver)));
         driver
@@ -246,10 +253,14 @@ impl Driver {
             .as_u64()
             .filter(|_| durable["aggregateID"].as_str() == Some(native))
         {
+            let recovering = self.gap_pending(native);
             let mut seqs = self.seqs.lock().unwrap();
+            if recovering && !seqs.contains_key(native) {
+                return;
+            }
             let seen = seqs.entry(native.to_owned()).or_insert_with(|| seq.into());
             if seq > seen.through {
-                if seen.dirty_through.is_none() && seq == seen.through + 1 {
+                if !recovering && seen.dirty_through.is_none() && seq == seen.through + 1 {
                     seen.through = seq;
                 } else {
                     seen.dirty_through =
@@ -293,7 +304,7 @@ impl Driver {
     /// transcript whose session's sequence isn't known, whose log can't be read through
     /// to its end, or whose log leaves an event out, is dropped, and its next read reads
     /// the server again.
-    async fn connected(self: &Arc<Self>, client: &Client) {
+    async fn recover_all(self: &Arc<Self>, client: &Client) {
         let mut followed = Vec::new();
         for native in self.host.kept_transcripts().await {
             if self.reconcile(client, &native).await {
@@ -301,10 +312,6 @@ impl Driver {
             }
         }
         self.host.events_connected(&followed).await;
-        let queues: Vec<Arc<live::Queue>> = self.live.lock().unwrap().values().cloned().collect();
-        for queue in queues {
-            queue.reconnected();
-        }
         for native in self.host.catch_up_sessions() {
             self.wake(&native);
         }
@@ -380,9 +387,9 @@ impl Driver {
         false
     }
 
-    async fn catch_up(self: &Arc<Self>, client: &Client, session_id: Option<&str>) {
+    async fn recover_gap(self: &Arc<Self>, client: &Client, session_id: Option<&str>) {
         let Some(native) = session_id else {
-            self.connected(client).await;
+            self.recover_all(client).await;
             return;
         };
         if self.host.hosted(native).is_none() {
@@ -391,11 +398,32 @@ impl Driver {
         if !self.reconcile(client, native).await {
             self.host.events_missed(native).await;
         }
-        let queue = self.live.lock().unwrap().get(native).cloned();
-        if let Some(queue) = queue {
-            queue.reconnected();
-        }
         self.wake(native);
+    }
+
+    /// Tell live readers that events were missed before handling later events, without
+    /// waiting for the host log to recover the durable history.
+    fn mark_live_gap(&self, session: Option<&str>) {
+        let queues = self.live.lock().unwrap();
+        if let Some(native) = session {
+            if let Some(queue) = queues.get(native) {
+                queue.reconnected();
+            }
+        } else {
+            for queue in queues.values() {
+                queue.reconnected();
+            }
+        }
+    }
+
+    pub(super) fn gap_pending(&self, native: &str) -> bool {
+        self.gaps.lock().unwrap().contains(native)
+    }
+
+    #[cfg(test)]
+    async fn catch_up(self: &Arc<Self>, client: &Client, session_id: Option<&str>) {
+        self.mark_live_gap(session_id);
+        self.recover_gap(client, session_id).await;
     }
 
     /// For tests: keep the event stream down (`true`), as a dropped connection does, or
@@ -436,7 +464,7 @@ impl Driver {
     /// known final ([`provisional`]), so a pass would hand the runner nothing the step
     /// reads. Anything it can't tell answers `true`.
     pub(crate) fn bring_in_needed(&self, native: &str, newest: &str) -> bool {
-        if self.named_rows.lock().unwrap().contains_key(native) {
+        if self.gap_pending(native) || self.named_rows.lock().unwrap().contains_key(native) {
             return true;
         }
         if self
@@ -1336,8 +1364,8 @@ fn rewritten_message(data: &Value) -> Option<&str> {
 }
 
 /// Take the server's events, which its holder follows, for as long as the driver lives,
-/// handing each event to the session it names. Unknown gaps give every hosted session a
-/// pass ([`Driver::connected`]); a discarded event with a known session recovers only it.
+/// handing each event to the session it names. Log reads run on a separate task, so
+/// neither a slow session nor a server call can hold up another session's events.
 async fn follow(driver: Weak<Driver>) {
     let Some(mut events) = driver
         .upgrade()
@@ -1350,11 +1378,23 @@ async fn follow(driver: Weak<Driver>) {
         Some(current) => current.stream_down.subscribe(),
         None => return,
     };
+    let mut recovery = tokio::task::JoinSet::new();
     loop {
-        #[cfg(test)]
-        let event = next_event(&mut events, &mut down).await;
-        #[cfg(not(test))]
-        let event = events.recv().await;
+        let incoming = async {
+            #[cfg(test)]
+            return next_event(&mut events, &mut down).await;
+            #[cfg(not(test))]
+            events.recv().await
+        };
+        let event = tokio::select! {
+            event = incoming => event,
+            _ = recovery.join_next(), if !recovery.is_empty() => {
+                let Some(current) = driver.upgrade() else { return };
+                current.gaps.lock().unwrap().done();
+                recover_queued(&current, &mut recovery);
+                continue;
+            }
+        };
         let Some(event) = event else {
             return;
         };
@@ -1363,9 +1403,9 @@ async fn follow(driver: Weak<Driver>) {
         };
         match event {
             super::held::HeldEvent::CatchUp { session_id } => {
-                if let Some(client) = current.host.running_client().await {
-                    current.catch_up(&client, session_id.as_deref()).await;
-                }
+                current.gaps.lock().unwrap().note(session_id.as_deref());
+                current.mark_live_gap(session_id.as_deref());
+                recover_queued(&current, &mut recovery);
             }
             super::held::HeldEvent::Event(data) => {
                 let Ok(event) = serde_json::from_str::<Value>(&data) else {
@@ -1382,12 +1422,37 @@ async fn follow(driver: Weak<Driver>) {
     }
 }
 
+fn recover_queued(driver: &Arc<Driver>, task: &mut tokio::task::JoinSet<()>) {
+    if !task.is_empty() {
+        return;
+    }
+    let scope = driver.gaps.lock().unwrap().take();
+    if !matches!(scope, gaps::Gaps::None) {
+        let driver = driver.clone();
+        task.spawn(async move {
+            let client = driver.host.running_client().await;
+            #[cfg(test)]
+            let client = client.or_else(|| driver.event_client.get().cloned());
+            let Some(client) = client else { return };
+            match scope {
+                gaps::Gaps::All => driver.recover_gap(&client, None).await,
+                gaps::Gaps::Scoped(sessions) => {
+                    for native in sessions {
+                        driver.recover_gap(&client, Some(&native)).await;
+                    }
+                }
+                gaps::Gaps::None => {}
+            }
+        });
+    }
+}
+
 /// The next of `events`, for a test that can keep the stream down
 /// ([`Driver::keep_stream_down`]): while it is down, events are lost, as a dropped stream
 /// loses them, and once it is up again the driver catches up.
 #[cfg(test)]
 async fn next_event(
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<super::held::HeldEvent>,
+    events: &mut crate::holder::events::Receiver<super::held::HeldEvent>,
     down: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Option<super::held::HeldEvent> {
     loop {
@@ -2488,7 +2553,7 @@ mod tests {
             password: "unused".into(),
         })
         .unwrap();
-        driver.connected(&client).await;
+        driver.catch_up(&client, None).await;
         for queue in queues {
             let (events, _) = tokio::time::timeout(std::time::Duration::from_secs(5), queue.take())
                 .await
@@ -2541,7 +2606,7 @@ mod tests {
         )
     }
 
-    fn catch_up_driver(label: &str) -> Arc<Driver> {
+    fn catch_up_host(label: &str) -> Arc<Opencode2Host> {
         let root = crate::tests::scratch::scratch(label);
         let (_store, ledger) = crate::tests::open(&root.join("store.db"));
         let host = Arc::new(Opencode2Host::new(
@@ -2567,7 +2632,82 @@ mod tests {
                 },
             );
         }
-        Driver::start(host, Weak::new())
+        host
+    }
+
+    fn catch_up_driver(label: &str) -> Arc<Driver> {
+        Driver::start(catch_up_host(label), Weak::new())
+    }
+
+    #[tokio::test]
+    async fn an_attachment_gap_does_not_hold_back_another_sessions_live_events() {
+        use super::super::held::HeldEvent;
+        let driver = catch_up_driver("opencode2-slow-catch-up");
+        driver.seqs.lock().unwrap().insert("ses_a".into(), 5.into());
+        keep_test_transcripts(&driver).await;
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        driver
+            .event_client
+            .set(Arc::new(
+                Client::new(thalamus_harness_opencode::http::ServerEndpoint {
+                    base_url: format!("http://{}/", slow.local_addr().unwrap()),
+                    password: "unused".into(),
+                })
+                .unwrap(),
+            ))
+            .unwrap_or_else(|_| panic!("event client already set"));
+        let live = Arc::new(live::Queue::default());
+        driver
+            .live
+            .lock()
+            .unwrap()
+            .insert("ses_b".into(), live.clone());
+        let events = &driver.host.events.0;
+        events.send(HeldEvent::CatchUp {
+            session_id: Some("ses_a".into()),
+        });
+        // Keep the server socket open without answering the log request.
+        let (_blocked, _) = tokio::time::timeout(std::time::Duration::from_secs(5), slow.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        events.send(HeldEvent::Event(
+            json!({"type": "session.step.started",
+            "data": {"sessionID": "ses_b", "assistantMessageID": "msg_live"}})
+            .to_string(),
+        ));
+        let got = tokio::time::timeout(std::time::Duration::from_secs(1), live.take()).await;
+        let (batch, _) = got
+            .expect("another session's live event waited for the blocked log")
+            .unwrap();
+        assert_eq!(batch[0]["data"]["assistantMessageID"], "msg_live");
+    }
+
+    #[tokio::test]
+    async fn an_attachment_event_queue_bounds_bytes_and_reports_a_gap() {
+        use super::super::held::HeldEvent;
+        let host = catch_up_host("opencode2-event-queue-bytes");
+        let mut events = host.take_events().unwrap();
+        let bytes = 3 * 1024 * 1024;
+        for _ in 0..4 {
+            host.events.0.send(HeldEvent::Event("x".repeat(bytes)));
+        }
+        let mut queued = 0;
+        let mut gap = false;
+        for _ in 0..4 {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), events.recv()).await {
+                Ok(Some(HeldEvent::Event(data))) => queued += data.len(),
+                Ok(Some(HeldEvent::CatchUp { session_id: None })) => gap = true,
+                _ => break,
+            }
+        }
+        assert!(
+            queued <= 8 * 1024 * 1024,
+            "attachment queued {queued} bytes past its budget"
+        );
+        assert!(gap, "discarded events did not produce a recoverable gap");
+        host.events.0.send(HeldEvent::Event("after".into()));
+        assert!(matches!(events.recv().await, Some(HeldEvent::Event(data)) if data == "after"));
     }
 
     async fn keep_test_transcripts(driver: &Driver) {
@@ -2794,7 +2934,7 @@ mod tests {
             // The stream delivered `ses_a`'s events through sequence 5, none of `ses_b`'s.
             driver.seqs.lock().unwrap().insert("ses_a".into(), 5.into());
             driver.rewritten.lock().unwrap().clear();
-            driver.connected(&answering(reply).await).await;
+            driver.catch_up(&answering(reply).await, None).await;
             let transcripts = host.transcripts.lock().await;
             assert_eq!(transcripts.held.contains_key("ses_a"), kept, "{label}");
             assert!(!transcripts.held.contains_key("ses_b"), "{label}");

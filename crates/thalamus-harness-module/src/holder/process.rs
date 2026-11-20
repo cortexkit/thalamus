@@ -789,8 +789,35 @@ struct Attached {
     connection: u64,
     generation: u64,
     sender: mpsc::UnboundedSender<FromHolder>,
+    events: Option<super::events::Sender<FromHolder>>,
     /// It asked for the host's events; each new one goes to it.
     subscribed: bool,
+}
+
+impl Attached {
+    fn send_event(&self, message: FromHolder) {
+        if let Some(events) = &self.events {
+            let (next, bytes) = match &message {
+                FromHolder::Event { position, data } => (*position, data.capacity()),
+                FromHolder::CatchUp {
+                    next,
+                    reason,
+                    session_id,
+                } => (
+                    *next,
+                    reason.capacity() + session_id.as_ref().map_or(0, String::capacity),
+                ),
+                _ => unreachable!("only event messages use the event queue"),
+            };
+            events.offer(message, bytes, || FromHolder::CatchUp {
+                next,
+                reason: "attachment_overflow".into(),
+                session_id: None,
+            });
+        } else {
+            let _ = self.sender.send(message);
+        }
+    }
 }
 
 /// A plugin request waiting for the attached instance's answer.
@@ -1101,7 +1128,7 @@ impl Holder {
         let mut state = self.state();
         let position = state.buffer_event(data.clone(), overrides::get());
         if let Some(attached) = state.attached.as_ref().filter(|a| a.subscribed) {
-            let _ = attached.sender.send(event_message(position, data));
+            attached.send_event(event_message(position, data));
         }
     }
 
@@ -1119,7 +1146,7 @@ impl Holder {
             return;
         };
         for message in messages {
-            let _ = attached.sender.send(message);
+            attached.send_event(message);
         }
         attached.subscribed = true;
     }
@@ -2265,6 +2292,7 @@ async fn attach(
     mut write: tokio::net::tcp::OwnedWriteHalf,
 ) {
     let (sender, mut outbox) = mpsc::unbounded_channel();
+    let (event_sender, mut event_outbox) = super::events::channel();
     let (connection, welcome) = {
         let mut state = holder.state();
         let record = holder.writer.snapshot();
@@ -2323,6 +2351,7 @@ async fn attach(
             connection,
             generation,
             sender: sender.clone(),
+            events: holder.control.is_some().then(|| event_sender.clone()),
             subscribed: false,
         });
         state.detached_since = None;
@@ -2356,6 +2385,12 @@ async fn attach(
     let mut lines = protocol::LineReader::default();
     loop {
         tokio::select! {
+            message = event_outbox.recv(), if holder.control.is_some() => {
+                let Some(message) = message else { break };
+                if protocol::send(&mut write, &message).await.is_err() {
+                    break;
+                }
+            }
             message = outbox.recv() => {
                 let Some(message) = message else { break };
                 let revoked = matches!(message, FromHolder::Revoked { .. });

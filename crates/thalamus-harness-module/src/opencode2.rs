@@ -820,8 +820,8 @@ pub struct Opencode2Host {
     /// The server's events, from the attachment of whichever holder is attached now, for the
     /// driver ([`Self::take_events`]).
     events: (
-        tokio::sync::mpsc::UnboundedSender<held::HeldEvent>,
-        Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<held::HeldEvent>>>,
+        crate::holder::attached::EventSink,
+        Mutex<Option<crate::holder::events::Receiver<held::HeldEvent>>>,
     ),
     /// This instance's cached classification, changed under the server lock at
     /// the same attachment, release and bounded-refusal points as the transport.
@@ -1305,8 +1305,11 @@ impl Opencode2Host {
             #[cfg(test)]
             stopped_serving: std::sync::atomic::AtomicBool::new(false),
             events: {
-                let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-                (sender, Mutex::new(Some(receiver)))
+                let (sender, receiver) = crate::holder::events::channel();
+                (
+                    crate::holder::attached::EventSink::OpenCode(sender),
+                    Mutex::new(Some(receiver)),
+                )
             },
             adoption: Mutex::new(Adoption::NotClassified),
             lost_holder: Mutex::new(None),
@@ -1477,7 +1480,7 @@ impl Opencode2Host {
             .driver
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .is_some();
+            .is_some_and(|driver| !driver.gap_pending(native));
         if let Some(mut held) = kept.filter(|held| fed && held.epoch == epoch) {
             let start = match after {
                 None => held.whole.then_some(0),
@@ -1853,9 +1856,7 @@ impl Opencode2Host {
     }
 
     /// The server's events, for the driver; `None` once taken.
-    pub(crate) fn take_events(
-        &self,
-    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<held::HeldEvent>> {
+    pub(crate) fn take_events(&self) -> Option<crate::holder::events::Receiver<held::HeldEvent>> {
         self.events.1.lock().unwrap().take()
     }
 
@@ -2313,7 +2314,10 @@ impl Opencode2Host {
         // Inputs earlier instances sent whose outcome the holder couldn't confirm: until
         // each is resolved, the holder refuses its session's next inputs.
         let handed = held.attachment().handed_ops.clone();
-        *server = Some(Server { held, ready: !ending });
+        *server = Some(Server {
+            held,
+            ready: !ending,
+        });
         self.note_handed(&handed);
         // The sign-ins of the server's last launch, which its holder kept; a launch that
         // follows sets its own. Health reads them without waiting on the server's lock.

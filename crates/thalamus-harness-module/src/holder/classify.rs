@@ -15,7 +15,7 @@
 //! A holder that answers and reports its host's end, kept while no instance was attached,
 //! is [`Classification::Ended`]: the runs end through that `exit` notice.
 use super::{
-    attached::{Attached, End, HeldEvent, PluginAnswerer},
+    attached::{Attached, End, PluginAnswerer},
     protocol::ExitNotice,
     record::{self, Absence, HolderRecord},
 };
@@ -68,7 +68,7 @@ pub(crate) async fn classify(
     path: &Path,
     generation: u64,
     wait: Duration,
-    events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
+    events: impl Into<super::attached::EventSink>,
     plugin: Option<PluginAnswerer>,
     compat: &super::compat::Compat,
 ) -> Classification {
@@ -87,7 +87,7 @@ pub(crate) async fn classify_found(
     found: HolderRecord,
     generation: u64,
     wait: Duration,
-    events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
+    events: impl Into<super::attached::EventSink>,
     plugin: Option<PluginAnswerer>,
     compat: &super::compat::Compat,
 ) -> Classification {

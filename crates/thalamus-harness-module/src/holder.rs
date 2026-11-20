@@ -58,6 +58,7 @@ pub(crate) mod classify;
 pub mod client;
 pub mod compat;
 pub mod digest;
+pub(crate) mod events;
 #[cfg(all(feature = "test-support", debug_assertions))]
 mod grant_witness;
 pub mod host_calls;

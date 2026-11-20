@@ -15,13 +15,44 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// What the host's subscriber takes from the holder's buffer of the host's events.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum HeldEvent {
     /// One event's `data`.
     Event(String),
     /// Read the named session's state, or the host's state in full when no scope is
     /// known (a fresh attachment, evicted events, or a break in the holder's stream).
     CatchUp { session_id: Option<String> },
+}
+
+#[derive(Clone)]
+pub(crate) enum EventSink {
+    OpenCode(super::events::Sender<HeldEvent>),
+    Lines(tokio::sync::mpsc::UnboundedSender<HeldEvent>),
+}
+
+impl From<tokio::sync::mpsc::UnboundedSender<HeldEvent>> for EventSink {
+    fn from(sender: tokio::sync::mpsc::UnboundedSender<HeldEvent>) -> Self {
+        Self::Lines(sender)
+    }
+}
+
+impl EventSink {
+    pub(crate) fn send(&self, event: HeldEvent) {
+        match self {
+            Self::Lines(sender) => {
+                let _ = sender.send(event);
+            }
+            Self::OpenCode(sender) => {
+                let bytes = match &event {
+                    HeldEvent::Event(data) => data.capacity(),
+                    HeldEvent::CatchUp { session_id } => {
+                        session_id.as_ref().map_or(0, String::capacity)
+                    }
+                };
+                sender.offer(event, bytes, || HeldEvent::CatchUp { session_id: None });
+            }
+        }
+    }
 }
 
 /// Why an attachment ended.
@@ -150,12 +181,19 @@ impl Attached {
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
-        events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
+        events: impl Into<EventSink>,
         plugin: Option<PluginAnswerer>,
         compat: &super::compat::Compat,
     ) -> Result<Self, String> {
         Self::attach_for(
-            secrets, record, generation, wait, events, plugin, compat, false,
+            secrets,
+            record,
+            generation,
+            wait,
+            events.into(),
+            plugin,
+            compat,
+            false,
         )
         .await
     }
@@ -172,7 +210,14 @@ impl Attached {
     ) -> Result<Self, String> {
         let (events, _dropped) = tokio::sync::mpsc::unbounded_channel();
         Self::attach_for(
-            secrets, record, generation, wait, events, None, compat, true,
+            secrets,
+            record,
+            generation,
+            wait,
+            events.into(),
+            None,
+            compat,
+            true,
         )
         .await
     }
@@ -183,7 +228,7 @@ impl Attached {
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
-        events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
+        events: EventSink,
         plugin: Option<PluginAnswerer>,
         compat: &super::compat::Compat,
         to_replace: bool,
@@ -439,7 +484,7 @@ async fn read(
     writer: Arc<tokio::sync::Mutex<AttachmentWriter>>,
     replies: Arc<Mutex<Replies>>,
     ended: tokio::sync::watch::Sender<Option<End>>,
-    events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
+    events: EventSink,
     plugin: Option<PluginAnswerer>,
 ) {
     let lost = |why: String| {
@@ -466,10 +511,10 @@ async fn read(
     loop {
         match reader.next().await {
             Ok(Some(FromHolder::Event { data, .. })) => {
-                let _ = events.send(HeldEvent::Event(data));
+                events.send(HeldEvent::Event(data));
             }
             Ok(Some(FromHolder::CatchUp { session_id, .. })) => {
-                let _ = events.send(HeldEvent::CatchUp { session_id });
+                events.send(HeldEvent::CatchUp { session_id });
             }
             Ok(Some(FromHolder::PluginRequest {
                 id,

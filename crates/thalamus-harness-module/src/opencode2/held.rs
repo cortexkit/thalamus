@@ -37,7 +37,7 @@ impl Held {
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
-        events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
+        events: impl Into<crate::holder::attached::EventSink>,
         plugin: Option<PluginAnswerer>,
         compat: &crate::holder::compat::Compat,
     ) -> Result<Self, String> {
