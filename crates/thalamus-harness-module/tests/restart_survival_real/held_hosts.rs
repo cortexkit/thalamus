@@ -19,7 +19,15 @@ pub(super) async fn active(
     let sent = rig
         .session_call_for(harness, session, "session.send", params)
         .await;
-    let run = sent["run_id"].as_str().expect("a run started").to_owned();
+    let run = sent["run_id"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "{harness} send {send_id} did not start a run: {sent}\n{}",
+                logs(&rig.root)
+            )
+        })
+        .to_owned();
     let deadline = Instant::now() + MODULE_START;
     loop {
         let capture = Command::new("/usr/bin/curl")
