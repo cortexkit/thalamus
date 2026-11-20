@@ -42,7 +42,8 @@ pub fn choose_paths(data: &Path, key: &str) -> io::Result<SessionPaths> {
     }
     let dir = fs::canonicalize(dir)?;
     Ok(SessionPaths {
-        host_id: format!("pi-session.{hash}"),
+        // The vault secret also includes `holder.` and must fit in 64 bytes.
+        host_id: format!("pi-session.{}", &hash[..40]),
         session_file: dir.join("session.jsonl"),
         launch_dir: launch_tree.join(hash),
     })

@@ -248,6 +248,12 @@ pub struct PiHeadHost {
     attached: Arc<Mutex<BTreeMap<String, Attached>>>,
     /// The Pis the module started, by launch token, until each is stopped or gone.
     hosted: Mutex<BTreeMap<String, HostedPi>>,
+    #[cfg(unix)]
+    session_supervisor: Mutex<std::sync::Weak<crate::pi_hosted::on_demand::Supervisor>>,
+    /// Token routing is independent of the supervisor's room lock.
+    #[cfg(unix)]
+    session_generations:
+        Mutex<BTreeMap<String, std::sync::Weak<crate::pi_hosted::on_demand::Generation>>>,
     /// Each held Pi's process identity, by its session file, kept until that process is
     /// proven gone: a lost link doesn't end the process, and an accepted Stop for it is
     /// recorded against this identity. A module start fills it again from the identities
@@ -440,6 +446,10 @@ impl PiHeadHost {
             ledger,
             attached: Arc::default(),
             hosted: Mutex::new(BTreeMap::new()),
+            #[cfg(unix)]
+            session_supervisor: Mutex::default(),
+            #[cfg(unix)]
+            session_generations: Mutex::default(),
             held_identities: Mutex::new(BTreeMap::new()),
             held_keys: Mutex::new(BTreeMap::new()),
             session_files: Mutex::new(BTreeMap::new()),
@@ -454,6 +464,49 @@ impl PiHeadHost {
             #[cfg(test)]
             replay_hold: Mutex::new(None),
         })
+    }
+
+    #[cfg(unix)]
+    pub fn session_supervisor(&self) -> Option<Arc<crate::pi_hosted::on_demand::Supervisor>> {
+        self.session_supervisor.lock().unwrap().upgrade()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn set_session_supervisor(
+        &self,
+        supervisor: &Arc<crate::pi_hosted::on_demand::Supervisor>,
+    ) {
+        *self.session_supervisor.lock().unwrap() = Arc::downgrade(supervisor);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn register_session_generation(
+        &self,
+        generation: &Arc<crate::pi_hosted::on_demand::Generation>,
+    ) {
+        self.session_generations
+            .lock()
+            .unwrap()
+            .insert(generation.id().to_owned(), Arc::downgrade(generation));
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn forget_session_generation(&self, hash: &str) {
+        self.session_generations.lock().unwrap().remove(hash);
+    }
+
+    /// Look up the hash of the token carried by the open, not its session key
+    /// or file. The room lock is not part of token acceptance.
+    #[cfg(unix)]
+    pub(crate) fn session_generation(
+        &self,
+        hash: &str,
+    ) -> Option<Arc<crate::pi_hosted::on_demand::Generation>> {
+        self.session_generations
+            .lock()
+            .unwrap()
+            .get(hash)?
+            .upgrade()
     }
 
     /// Hold every delivery's message from now on before it goes to Pi, until the returned
@@ -2756,6 +2809,35 @@ impl Host for PiHeadHost {
                     .filter(|window| *window > 0)?;
                 Some((window, found["maxTokens"].as_u64().filter(|cap| *cap > 0)))
             }))
+    }
+
+    #[cfg(unix)]
+    fn serves_generation(&self, key: &str, session: &SessionId, id: &str) -> bool {
+        self.session_generation(id)
+            .is_some_and(|generation| generation.serves(key, &session.0))
+    }
+
+    #[cfg(unix)]
+    fn may_park_generation(&self, key: &str, session: &SessionId, id: &str) -> bool {
+        // Pi's held calls and deliveries are in the runner record. There is
+        // no separate host call queue that requires an unlocked probe.
+        self.serves_generation(key, session, id)
+    }
+
+    #[cfg(unix)]
+    async fn stop_generation(
+        &self,
+        key: &str,
+        session: &SessionId,
+        id: &str,
+    ) -> Result<bool, crate::Error> {
+        let Some(generation) = self
+            .session_generation(id)
+            .filter(|generation| generation.serves(key, &session.0))
+        else {
+            return Ok(false);
+        };
+        generation.stop().await
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

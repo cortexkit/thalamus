@@ -123,7 +123,7 @@ async fn pi_on_demand_paths_prepare_two_launches_without_touching_the_journals()
     let b = choose_paths(&alias, "runner:two:lineage").unwrap();
     assert_eq!(
         a.host_id,
-        "pi-session.ca47992e180f02c60f92322bd90bb7ca75076834e80be19b627788ec5208b0c4"
+        "pi-session.ca47992e180f02c60f92322bd90bb7ca75076834"
     );
     let agent = prepare_agent(&alias, None).unwrap();
     fs::write(data.join("stand-in-pi"), "not executed").unwrap();
@@ -161,8 +161,16 @@ async fn pi_on_demand_paths_prepare_two_launches_without_touching_the_journals()
         (one.unwrap(), a, a_cwd, "first old log"),
         (two.unwrap(), b, b_cwd, "second old log"),
     ] {
-        let hash = paths.host_id.strip_prefix("pi-session.").unwrap();
+        let hash = paths
+            .session_file
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert_eq!(hash.len(), 64);
+        assert_eq!(paths.host_id, format!("pi-session.{}", &hash[..40]));
         assert_eq!(
             paths.session_file,
             data.join("pi-sessions").join(hash).join("session.jsonl")

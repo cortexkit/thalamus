@@ -27,16 +27,16 @@ fn kill_hard(pid: u32) {
 
 /// A module data folder with one head's agent folder as a head needs it, and a
 /// session file whose header names `work` as its folder.
-struct Layout {
+pub(super) struct Layout {
     _dir: tempfile::TempDir,
-    root: PathBuf,
-    data: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) data: PathBuf,
     session_file: PathBuf,
     secrets: crate::module_secrets::Secrets,
 }
 
 impl Layout {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let data = root.join("thalamus-harness");
@@ -425,7 +425,7 @@ fn the_extension_folder_is_named_by_a_clean_builds_commit() {
 
 /// A person's home whose shared Pi settings list `packages`, with each relative entry's
 /// folder made.
-fn home_with(packages: Value) -> (tempfile::TempDir, PathBuf) {
+pub(super) fn home_with(packages: Value) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let home = std::fs::canonicalize(dir.path()).unwrap();
     let agent = home.join(".pi/agent");
@@ -486,7 +486,7 @@ fn anthropic_auth_is_the_single_package_the_shared_settings_name() {
         .contains("settings.json"));
 }
 
-fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
+pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
     let store = layout
         .root
         .join(format!("store-{}.db", uuid::Uuid::new_v4()));

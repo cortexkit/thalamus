@@ -44,6 +44,15 @@ pub(crate) struct StandInSession {
 }
 
 pub(crate) struct StandInHost {
+    #[cfg(unix)]
+    pub room_host: Mutex<Option<Arc<crate::pi_head::PiHeadHost>>>,
+    #[cfg(unix)]
+    pub pause_room_stop: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<bool>,
+        )>,
+    >,
     pub ledger: SharedLedger,
     pub provider: Option<Arc<FakeProvider>>,
     pub sessions: Mutex<BTreeMap<String, StandInSession>>,
@@ -185,6 +194,10 @@ pub(crate) struct StandInHost {
 impl StandInHost {
     pub fn new(ledger: SharedLedger, provider: Option<Arc<FakeProvider>>) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(unix)]
+            room_host: Mutex::default(),
+            #[cfg(unix)]
+            pause_room_stop: Mutex::default(),
             ledger,
             provider,
             sessions: Mutex::default(),
@@ -872,6 +885,45 @@ impl host::Host for StandInHost {
             None => Ok(()),
         }
     }
+    #[cfg(unix)]
+    fn serves_generation(&self, key: &str, session: &SessionId, id: &str) -> bool {
+        self.room_host
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|host| host.serves_generation(key, session, id))
+    }
+
+    #[cfg(unix)]
+    fn may_park_generation(&self, key: &str, session: &SessionId, id: &str) -> bool {
+        self.serves_generation(key, session, id)
+    }
+
+    #[cfg(unix)]
+    async fn stop_generation(
+        &self,
+        key: &str,
+        session: &SessionId,
+        id: &str,
+    ) -> Result<bool, crate::Error> {
+        let pause = self.pause_room_stop.lock().unwrap().take();
+        if let Some((entered, allow)) = pause {
+            let _ = entered.send(());
+            if !allow.await? {
+                return Err("stand-in park refused the stop".into());
+            }
+        }
+        let Some(host) = self.room_host.lock().unwrap().clone() else {
+            return Ok(false);
+        };
+        if host.stop_generation(key, session, id).await? {
+            self.stop(key, session).await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
         if let Some(host) = self.sessions.lock().unwrap().get_mut(&session.0) {
             host.ended = true;

@@ -199,6 +199,7 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
         submit: None,
         agent: None,
         host_text_rules: None,
+        private_host_paths: None,
     };
     let refused = runner.hosts["pi"]
         .launch("key", &launch, None)

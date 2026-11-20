@@ -40,7 +40,7 @@ macro_rules! session_members {
                 ended_reason, relaunch_failure, tool_result_step, turn_notes, head,
                 hosted_since, step_items, imported_calls],
             launch: [session_ref, project_root, model, variant, bootstrap, selections, scope,
-                native_id, open_id, no_tools, submit, agent, host_text_rules],
+                native_id, open_id, no_tools, submit, agent, host_text_rules, private_host_paths],
             head_selection: [plan, current, asked],
             change: [pending, refreshes, policy_sends, flush_sends, flush_requested, ride_due,
                 tools_digest, relaunch_abort, relaunch_abort_run, pending_since_ms, reconcile,

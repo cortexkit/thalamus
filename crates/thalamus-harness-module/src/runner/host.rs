@@ -99,6 +99,17 @@ pub struct Launch {
     /// read a stored launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_text_rules: Option<u32>,
+    /// Binding selected when a private host first opens a journal outside its
+    /// default session root. A relaunch uses these values rather than deriving
+    /// new names for the same process and journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_host_paths: Option<PrivateHostPaths>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateHostPaths {
+    pub holder_id: String,
+    pub session_dir: std::path::PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -794,6 +805,28 @@ pub trait Host: Send + Sync {
     }
     /// Stop the private process and remove its inventory, retaining native history.
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error>;
+
+    /// Whether a process launch is still the one serving this binding. A host
+    /// that does not offer generation-fenced parking has no matching generation.
+    fn serves_generation(&self, _key: &str, _session: &SessionId, _generation: &str) -> bool {
+        false
+    }
+
+    /// Local check under a SessionGuard, without host I/O. A host must opt in
+    /// before room-making can stop it, even if the durable session is idle.
+    fn may_park_generation(&self, _key: &str, _session: &SessionId, _generation: &str) -> bool {
+        false
+    }
+
+    /// As `stop`, but only for the named launch. `false` means it was superseded.
+    async fn stop_generation(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _generation: &str,
+    ) -> Result<bool, crate::Error> {
+        Ok(false)
+    }
     /// Store host messages verbatim in the host's own history: OpenCode's native
     /// compaction marker. A host without one refuses.
     async fn write_marker(

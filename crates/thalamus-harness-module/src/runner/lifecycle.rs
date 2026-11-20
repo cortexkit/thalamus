@@ -253,6 +253,7 @@ impl Runner {
                         submit: None,
                         agent: None,
                         host_text_rules: None,
+                        private_host_paths: None,
                     },
                     host: Some(thalamus_harness::contract::SessionHandle {
                         id: thalamus_harness::contract::SessionId(request.session_id.clone()),
@@ -712,11 +713,87 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         recovering: bool,
     ) -> Result<bool, Error> {
+        self.park_quiescent_bound(reference, session, guard, recovering, None)
+            .await
+    }
+
+    /// A scheduling hint only. The claim can lose to a send; the guarded park
+    /// checks quiescence again before it stops anything.
+    pub(crate) fn room_idle_since(
+        &self,
+        reference: &str,
+        key: &str,
+        generation: &str,
+    ) -> Option<u64> {
+        let session = self.session(reference).ok()??;
+        if session.key != key
+            || session.head
+            || session.parked
+            || !self.serves_generation(&session, generation)
+            || !self.quiescent(reference)
+        {
+            return None;
+        }
+        let activity = self.lifecycle.sessions.lock().unwrap();
+        Some(
+            session
+                .last_activity
+                .max(activity.get(reference).map_or(0, |a| a.event_at)),
+        )
+    }
+
+    fn serves_generation(&self, session: &SessionRecord, generation: &str) -> bool {
+        session.host.as_ref().is_some_and(|handle| {
+            self.host_for(session)
+                .is_ok_and(|host| host.serves_generation(&session.key, &handle.id, generation))
+        })
+    }
+
+    /// Order a room claim against a send on the same session. No caller-supplied
+    /// snapshot can authorize stopping a replacement process.
+    pub(crate) async fn park_host_generation(
+        &self,
+        reference: &str,
+        key: &str,
+        generation: &str,
+    ) -> Result<bool, Error> {
+        let mut guard = Some(self.lock(reference).await);
+        let Some(mut session) = self.session(reference).map_err(|error| error.message)? else {
+            return Ok(false);
+        };
+        if session.key != key || !self.serves_generation(&session, generation) {
+            return Ok(false);
+        }
+        self.park_quiescent_bound(reference, &mut session, &mut guard, false, Some(generation))
+            .await
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn hold_session_for_room_test(&self, reference: &str) -> impl Send + 'static {
+        self.lock(reference).await
+    }
+
+    async fn park_quiescent_bound(
+        &self,
+        reference: &str,
+        session: &mut SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        recovering: bool,
+        generation: Option<&str>,
+    ) -> Result<bool, Error> {
         // A head's host is the one a person attaches to; it is never stopped for idling.
         if session.parked || session.head || session.host.is_none() || !self.quiescent(reference) {
             return Ok(false);
         }
-        if !self
+        if let Some(generation) = generation {
+            let host = session.host.as_ref().expect("host checked above");
+            if !self
+                .host_for(session)?
+                .may_park_generation(&session.key, &host.id, generation)
+            {
+                return Ok(false);
+            }
+        } else if !self
             .session_io(
                 reference,
                 guard,
@@ -733,17 +810,30 @@ impl Runner {
         let owned_guard = guard.take().ok_or("parking needs a guarded session")?;
         let stopping = session.clone();
         let stopping_host = self.host_for(&stopping)?.clone();
+        let generation = generation.map(str::to_owned);
         // Stop is the destructive transition: keep this session's guard through
         // its outcome write. An owned task keeps that fence if its waiter is cancelled.
         let operation = tokio::spawn(async move {
             use futures_util::FutureExt;
             let host = stopping.host.as_ref().expect("host checked above");
-            let stopped = std::panic::AssertUnwindSafe(stopping_host.stop(&stopping.key, &host.id))
-                .catch_unwind()
-                .await;
+            let stop = async {
+                match generation {
+                    Some(generation) => {
+                        stopping_host
+                            .stop_generation(&stopping.key, &host.id, &generation)
+                            .await
+                    }
+                    None => stopping_host
+                        .stop(&stopping.key, &host.id)
+                        .await
+                        .map(|()| true),
+                }
+            };
+            let stopped = std::panic::AssertUnwindSafe(stop).catch_unwind().await;
             let result: Result<bool, Error> = async {
                 match stopped {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => return Ok(false),
                     Ok(Err(error)) => return Err(error),
                     Err(_) => return Err("private host stop panicked".into()),
                 }

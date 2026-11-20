@@ -58,7 +58,7 @@ fn secret() -> String {
 
 // Lengths are public. Black-box each accumulated difference so the compiler cannot
 // replace this fixed-length comparison with a short-circuiting string comparison.
-fn secret_eq(expected: &str, supplied: &str) -> bool {
+pub(crate) fn secret_eq(expected: &str, supplied: &str) -> bool {
     if expected.len() != supplied.len() {
         return false;
     }
@@ -415,6 +415,32 @@ impl Endpoint {
 
     /// A request already admitted by its credential.
     async fn admitted(&self, path: &str, value: Value) -> (StatusCode, Value) {
+        #[cfg(unix)]
+        let generation = if path == shim_v4::PI_OPEN {
+            value["launch"].as_str().and_then(|token| {
+                self.host
+                    .session_generation(&crate::pi_head::launch_hash(token))
+            })
+        } else {
+            None
+        };
+        let reply = self.admitted_request(path, value).await;
+        #[cfg(unix)]
+        if let Some(generation) = generation {
+            let (status, body) = &reply;
+            if !status.is_success() || body["accepted"] == false {
+                generation.refuse(
+                    body["reason"]
+                        .as_str()
+                        .or_else(|| body["error"].as_str())
+                        .unwrap_or("refused"),
+                );
+            }
+        }
+        reply
+    }
+
+    async fn admitted_request(&self, path: &str, value: Value) -> (StatusCode, Value) {
         let arrived = std::time::Instant::now();
         let session = value["session_id"].as_str().unwrap_or_default();
         // Refused before any handler runs, as "module unavailable" rather than as a route's
@@ -1112,10 +1138,9 @@ impl Endpoint {
 
     /// An attach is taken only from a Pi the module started and controls over RPC: it
     /// names the launch token that Pi was given, on the session file it was started on,
-    /// compared by the token's hash. Every refusal of such an attach is passed to the Pi's
-    /// supervisor, which logs it and never stops a held Pi for it: only the attach deadline
-    /// of a Pi this instance launched does. An attach of a held Pi this instance hasn't
-    /// adopted yet is answered `503 recovering`.
+    /// compared by the token's hash. The listed-head supervisor logs its attach
+    /// refusals. On-demand attaches never ask core for a head's plan; `admitted`
+    /// routes their open and reopen refusals back to the matching generation.
     async fn open(&self, value: Value) -> Result<Value, &'static str> {
         let session_file = value["session_file"]
             .as_str()
@@ -1127,6 +1152,13 @@ impl Endpoint {
                 .refuse_unnamed_launch(&session_file, "pi_head_not_hosted");
             return Err("pi_head_not_hosted");
         };
+        #[cfg(unix)]
+        if let Some(generation) = self
+            .host
+            .session_generation(&crate::pi_head::launch_hash(&launch))
+        {
+            return generation.check_open(&value);
+        }
         if let Err(reason) = self.host.check_launch(&launch, &session_file) {
             if reason != crate::pi_head::RECOVERING {
                 self.host.refuse_launch(&launch, reason);

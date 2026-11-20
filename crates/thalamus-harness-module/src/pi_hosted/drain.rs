@@ -18,7 +18,7 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 
 pub(in crate::pi_hosted) struct Settings {
-    runner: Weak<Runner>,
+    pub(super) runner: Weak<Runner>,
     max: Duration,
 }
 

@@ -1817,6 +1817,7 @@ impl Runner {
             submit: None,
             agent,
             host_text_rules: selected_host.host_text_rules(),
+            private_host_paths: None,
         };
         let offered = admitted
             .as_ref()
@@ -4023,6 +4024,7 @@ mod launch_refusal_tests {
             "host_unavailable",
             "transport_unavailable",
             "startup_timeout",
+            "pi_sessions_full",
             "host_supervisor_version_skew",
             "resume_unsupported",
             "host_lost",

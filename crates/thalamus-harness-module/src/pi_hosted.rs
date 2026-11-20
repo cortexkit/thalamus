@@ -42,7 +42,7 @@ pub(crate) use supervise::head_digests;
 pub(crate) use supervise::held_rpc;
 pub(crate) use supervise::{build_commit, launch_digests};
 #[cfg(unix)]
-pub use supervise::{recovering, start, Hosted};
+pub use supervise::{on_demand, recovering, start, Hosted};
 
 pub const SUBCOMMAND: &str = "pi-head";
 

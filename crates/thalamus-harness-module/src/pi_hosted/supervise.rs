@@ -119,6 +119,8 @@ pub(crate) struct Settings {
 
 #[path = "drain.rs"]
 pub(super) mod drain;
+#[path = "on_demand.rs"]
+pub mod on_demand;
 
 /// Where a head's task is, for [`Settings::test_hook`].
 #[cfg(test)]
@@ -318,7 +320,14 @@ pub fn start(
 pub(crate) fn start_with(settings: Settings) -> Hosted {
     drain::begin_listed(&settings);
     let (stop, stopped) = watch::channel(Halt::Run);
-    let task = tokio::spawn(supervise(Arc::new(settings), stopped));
+    let settings = Arc::new(settings);
+    let sessions = Arc::new(on_demand::Supervisor::new(
+        settings.clone(),
+        settings.update.runner.clone(),
+        stopped.clone(),
+    ));
+    settings.host.set_session_supervisor(&sessions);
+    let task = tokio::spawn(supervise(settings, stopped, sessions));
     Hosted {
         stop: Some(stop),
         task: Some(task),
@@ -451,6 +460,29 @@ pub(crate) fn launch_for(
     settings: &Settings,
     token: &str,
 ) -> Result<HeadLaunch, String> {
+    let launch = session_launch_for(&record.session_file, settings, token)?;
+    let head_dir = record
+        .agent_dir
+        .parent()
+        .ok_or("the head's agent folder has no parent")?
+        .to_path_buf();
+    Ok(HeadLaunch {
+        executable: launch.executable,
+        node_dir: launch.node_dir,
+        home: launch.home,
+        head_dir,
+        session_file: launch.session_file,
+        extensions: launch.extensions,
+        env: launch.env,
+        inventory_dir: inventory(&settings.data),
+    })
+}
+
+fn session_launch_for(
+    session_file: &Path,
+    settings: &Settings,
+    token: &str,
+) -> Result<host::SessionLaunch, String> {
     let commit = settings.commit.as_deref().ok_or(
         "this build names no commit (it isn't a clean build), so no extension folder belongs to it",
     )?;
@@ -468,11 +500,6 @@ pub(crate) fn launch_for(
         ));
     }
     let auth = anthropic_auth_package(&settings.home)?;
-    let head_dir = record
-        .agent_dir
-        .parent()
-        .ok_or("the head's agent folder has no parent")?
-        .to_path_buf();
     // No discovery file: a held head reaches the module only through its holder.
     let mut env: Vec<(String, OsString)> = vec![
         (LAUNCH_ENV.into(), token.into()),
@@ -486,15 +513,13 @@ pub(crate) fn launch_for(
             .into_iter()
             .map(|(name, value)| (name, OsString::from(value))),
     );
-    Ok(HeadLaunch {
+    Ok(host::SessionLaunch {
         executable: settings.hosted.pi.clone(),
         node_dir: settings.hosted.node.clone(),
         home: settings.home.clone(),
-        head_dir,
-        session_file: record.session_file.clone(),
+        session_file: session_file.to_path_buf(),
         extensions: vec![extension, auth],
         env,
-        inventory_dir: inventory(&settings.data),
     })
 }
 
@@ -735,7 +760,11 @@ impl Running {
     }
 }
 
-async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) {
+async fn supervise(
+    settings: Arc<Settings>,
+    mut stopped: watch::Receiver<Halt>,
+    sessions: Arc<on_demand::Supervisor>,
+) {
     let records = folder(&settings.data);
     let mut running: BTreeMap<String, Running> = BTreeMap::new();
     let mut reported = BTreeSet::new();
@@ -771,6 +800,19 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) 
             retiring.push(tokio::spawn(retire(found, settings.clone())));
         }
     }
+    // Listed heads can start while retirement runs, but an on-demand launch
+    // cannot race a startup decision about a path or an earlier holder.
+    let startup = tokio::spawn({
+        let sessions = sessions.clone();
+        async move {
+            for task in retiring {
+                if task.await.is_err() {
+                    return;
+                }
+            }
+            sessions.startup_complete();
+        }
+    });
     loop {
         let (mut listed, mut problems) = read_records(&records);
         exclude_reserved(&settings, &mut listed);
@@ -817,9 +859,8 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) 
         _ => Halt::Stop,
     };
     futures_util::future::join_all(running.into_values().map(|head| head.halt(how))).await;
-    for task in retiring {
-        let _ = task.await;
-    }
+    let _ = startup.await;
+    sessions.settled().await;
 }
 
 fn exclude_reserved(
@@ -1249,12 +1290,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         }),
         // The extension reaches the module only through the holder's plugin listener, with
         // the token the holder hands it on an inherited pipe, which it reads once and closes.
-        plugin_link: Some(crate::holder::plugin::PluginLink {
-            url_variable: HOLDER_ENDPOINT_ENV.into(),
-            token_variable: String::new(),
-            token_fd_variable: Some(HOLDER_TOKEN_FD_ENV.into()),
-            withhold_token: false,
-        }),
+        plugin_link: Some(plugin_link()),
         control: None,
         inventory: Some(crate::holder::process::InventorySpec {
             path: held.inventory_path,
@@ -1267,10 +1303,30 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
             limit: held.stderr_limit,
         }),
     };
+    let found = spawn_holder(settings, &spec).await?;
+    settings
+        .host
+        .recovering_pi(&hash, held.session_file.clone());
+    adopt(&found, settings).await
+}
+
+fn plugin_link() -> crate::holder::plugin::PluginLink {
+    crate::holder::plugin::PluginLink {
+        url_variable: HOLDER_ENDPOINT_ENV.into(),
+        token_variable: String::new(),
+        token_fd_variable: Some(HOLDER_TOKEN_FD_ENV.into()),
+        withhold_token: false,
+    }
+}
+
+async fn spawn_holder(
+    settings: &Settings,
+    spec: &crate::holder::LaunchSpec,
+) -> Result<HolderRecord, String> {
     let image = crate::holder::image().map_err(|error| error.to_string())?;
     let launched = settings
         .secrets
-        .launch(&settings.data, &image, &spec)
+        .launch(&settings.data, &image, spec)
         .await
         .map_err(|error| error.to_string())?;
     // The holder is this process's child: reap it whenever it exits.
@@ -1280,10 +1336,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         .spawn(move || {
             let _ = child.wait();
         });
-    settings
-        .host
-        .recovering_pi(&hash, held.session_file.clone());
-    adopt(&launched.record, settings).await
+    Ok(launched.record)
 }
 
 /// Stop the held head `attached` speaks for, fenced at its generation, and wait until its

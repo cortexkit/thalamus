@@ -1,0 +1,934 @@
+//! The one-shot launches of send-started Pis. A slot counts until the holder is
+//! proven gone, not just until the extension stops answering.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use super::{record, Attached, Halt, HolderRecord, Settings};
+use crate::pi_hosted::rpc::PiRpc;
+use crate::pi_hosted::sessions::SessionPaths;
+use crate::runner::{host::Launch, Runner};
+
+#[cfg(test)]
+#[path = "on_demand/tests.rs"]
+mod tests;
+
+/// Pi alone has reached session_start within 340 ms; allow time for the holder,
+/// open and tool installation, but less than Pi's own process startup budget.
+pub const SESSION_ATTACH_WITHIN: Duration = Duration::from_secs(10);
+const SECRET_CLEANUP_WITHIN: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug)]
+pub struct OpenSurface {
+    pub generation: u64,
+    pub system_text: String,
+    pub tools: Vec<Value>,
+}
+
+pub struct SessionLaunch {
+    pub key: String,
+    pub paths: SessionPaths,
+    pub launch: Launch,
+    pub surface: OpenSurface,
+}
+
+#[derive(Clone)]
+struct Opened {
+    id: String,
+    credential: String,
+    generation: u64,
+    names: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Reserved,
+    Committing,
+    Active,
+    Retired,
+}
+
+#[derive(Clone)]
+struct State {
+    phase: Phase,
+    opened: Option<Opened>,
+    order: Option<Value>,
+    failure: Option<String>,
+    refusal: bool,
+}
+
+/// One process launch, named by the launch token's hash. Credential and readiness
+/// evidence are local to this object, never looked up by the session key.
+pub struct Generation {
+    pub request: SessionLaunch,
+    pub working_dir: PathBuf,
+    pub agent_dir: PathBuf,
+    hash: String,
+    state: watch::Sender<State>,
+    holder: OnceLock<HolderRecord>,
+    rpc: OnceLock<Arc<PiRpc>>,
+    stopped: watch::Sender<Option<bool>>,
+    cleaned: watch::Sender<bool>,
+}
+
+impl Generation {
+    fn new(request: SessionLaunch, working_dir: PathBuf, agent_dir: PathBuf, hash: String) -> Self {
+        Self {
+            request,
+            working_dir,
+            agent_dir,
+            hash,
+            state: watch::Sender::new(State {
+                phase: Phase::Reserved,
+                opened: None,
+                order: None,
+                failure: None,
+                refusal: false,
+            }),
+            holder: OnceLock::new(),
+            rpc: OnceLock::new(),
+            stopped: watch::Sender::new(None),
+            cleaned: watch::Sender::new(false),
+        }
+    }
+
+    /// Stable name for this launch, including while the runner parks its session.
+    pub fn id(&self) -> &str {
+        &self.hash
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.state.borrow().phase == Phase::Active
+    }
+
+    pub(crate) fn serves(&self, key: &str, session: &str) -> bool {
+        let state = self.state.borrow();
+        self.request.key == key
+            && state.phase == Phase::Active
+            && state
+                .opened
+                .as_ref()
+                .is_some_and(|opened| opened.id == session)
+    }
+
+    pub fn rpc(&self) -> Option<Arc<PiRpc>> {
+        self.rpc.get().cloned()
+    }
+
+    // Until the send-started open path is installed, a valid session open
+    // waits. Never use an on-demand token to open a listed head's session.
+    pub(crate) fn check_open(&self, value: &Value) -> Result<Value, &'static str> {
+        if self.state.borrow().phase == Phase::Retired {
+            return Err("pi_head_not_hosted");
+        }
+        if value["cwd"].as_str().map(Path::new) != Some(self.working_dir.as_path())
+            || value["session_file"].as_str().map(Path::new)
+                != Some(self.request.paths.session_file.as_path())
+        {
+            return Err("pi_session_mismatch");
+        }
+        Err(crate::pi_head::RECOVERING)
+    }
+
+    /// On first open, identify this generation by its launch token, validate
+    /// the reported working directory and exact journal path, and validate any
+    /// durable native-id binding before calling this. Pass the credential and
+    /// surface actually being answered; a retry before commit must pass the
+    /// same values. This records no runner session. The first open answers
+    /// `request.surface`; a relaunch may answer a surface read from the record.
+    pub fn opened(
+        &self,
+        cwd: &Path,
+        file: &Path,
+        id: &str,
+        credential: &str,
+        surface: &OpenSurface,
+    ) -> Result<(), &'static str> {
+        if self.rpc.get().is_none() {
+            return Err(crate::pi_head::RECOVERING);
+        }
+        if cwd != self.working_dir || file != self.request.paths.session_file || id.is_empty() {
+            return Err("pi_session_mismatch");
+        }
+        let names = surface
+            .tools
+            .iter()
+            .map(|tool| {
+                tool["name"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("invalid_surface")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut result = Ok(());
+        self.state.send_if_modified(|state| {
+            if state.phase == Phase::Retired {
+                result = Err("pi_head_not_hosted");
+                return false;
+            }
+            if let Some(opened) = &state.opened {
+                let surface_changed = matches!(state.phase, Phase::Reserved | Phase::Committing)
+                    && (opened.generation != surface.generation || opened.names != names);
+                if opened.id != id || opened.credential != credential || surface_changed {
+                    result = Err("pi_session_mismatch");
+                }
+                return false;
+            }
+            state.opened = Some(Opened {
+                id: id.to_owned(),
+                credential: credential.to_owned(),
+                generation: surface.generation,
+                names,
+            });
+            true
+        });
+        result
+    }
+
+    /// A watch routed by this holder's generation wakes only its own waiter.
+    /// Pi may read back a different order; the installed names must be the same
+    /// with no omissions or duplicates. Save Pi's order for the activation task.
+    pub fn report_order(&self, credential: &str, report: &Value) -> bool {
+        self.state.send_if_modified(|state| {
+            let Some(opened) = &state.opened else {
+                return false;
+            };
+            if state.phase != Phase::Reserved
+                || state.order.is_some()
+                || !crate::pi_head::open::secret_eq(&opened.credential, credential)
+                || report["generation"].as_u64() != Some(opened.generation)
+            {
+                return false;
+            }
+            let Some(actual) = report["names"].as_array() else {
+                return false;
+            };
+            let expected: BTreeSet<_> = opened.names.iter().map(String::as_str).collect();
+            let actual_names: Option<BTreeSet<_>> = actual.iter().map(Value::as_str).collect();
+            if actual.len() != expected.len() || actual_names.as_ref() != Some(&expected) {
+                return false;
+            }
+            state.order = Some(report.clone());
+            true
+        })
+    }
+
+    /// A refusal is authority to stop only while the recorded holder is the
+    /// process still there. The task checks again before requesting the stop.
+    pub(crate) fn refuse(&self, reason: &str) {
+        if reason != crate::pi_head::RECOVERING && self.holder.get().is_some_and(holder_live) {
+            self.retire(reason, true);
+        }
+    }
+
+    fn retire(&self, reason: &str, refusal: bool) -> bool {
+        self.state.send_if_modified(|state| {
+            if state.phase == Phase::Retired {
+                return false;
+            }
+            state.phase = Phase::Retired;
+            state.failure = Some(reason.to_owned());
+            state.refusal = refusal;
+            true
+        })
+    }
+
+    pub(crate) async fn stop(&self) -> Result<bool, crate::Error> {
+        if !self.retire("parked", false) {
+            return Ok(false);
+        }
+        if self.wait_stopped().await {
+            Ok(true)
+        } else {
+            Err("the holder and its Pi are not proven gone".into())
+        }
+    }
+
+    async fn wait_stopped(&self) -> bool {
+        let mut done = self.stopped.subscribe();
+        let gone = *done
+            .wait_for(Option::is_some)
+            .await
+            .expect("generation owns the sender");
+        gone == Some(true)
+    }
+}
+
+fn holder_live(record: &HolderRecord) -> bool {
+    let recorded = &record.holder.identity;
+    thalamus_harness::process_identity::read_identity(recorded.pid)
+        .is_ok_and(|current| current.as_ref() == Some(recorded))
+}
+
+pub struct Ready {
+    pub native_id: String,
+    pub tool_order: Value,
+    pub rpc: Arc<PiRpc>,
+}
+
+pub enum Started {
+    Existing(Arc<Generation>),
+    Pending(PendingLaunch),
+}
+
+/// Owns an uncommitted generation. Dropping during spawn, tool installation,
+/// model/thinking RPCs or the record write retires it; the holder task, not
+/// this future, waits for and stops the process.
+pub struct PendingLaunch {
+    generation: Arc<Generation>,
+    committed: bool,
+}
+
+impl PendingLaunch {
+    pub fn generation(&self) -> &Arc<Generation> {
+        &self.generation
+    }
+
+    /// Wait for this spawn's open and watch; the caller then sets the model
+    /// and thinking level over this generation's RPC before returning Launched.
+    pub async fn ready(&self) -> Result<Ready, Value> {
+        let mut state = self.generation.state.subscribe();
+        let state = state
+            .wait_for(|state| state.phase == Phase::Retired || state.order.is_some())
+            .await
+            .expect("generation owns the sender")
+            .clone();
+        if state.phase == Phase::Retired {
+            let reason = state
+                .failure
+                .clone()
+                .unwrap_or_else(|| "startup_timeout".into());
+            self.generation.wait_stopped().await;
+            return Err(error(&reason));
+        }
+        Ok(Ready {
+            native_id: state
+                .opened
+                .as_ref()
+                .expect("order requires open")
+                .id
+                .clone(),
+            tool_order: state.order.clone().expect("ready order"),
+            rpc: self.generation.rpc().expect("open requires the RPC pipe"),
+        })
+    }
+
+    /// On an RPC refusal or an explicit abandon, retire this generation and
+    /// wait for the stop. Preserve the host's named error in the send reply.
+    pub async fn fail(self, reason: &str) -> Value {
+        self.generation.retire(reason, false);
+        self.generation.wait_stopped().await;
+        error(reason)
+    }
+
+    /// Transfer ownership immediately after the record commits, without an
+    /// intervening await. The detached task flushes the staged order outside
+    /// the sender's SessionGuard, then releases the reservation. The future
+    /// supplied here must not enable record-dependent routes independently:
+    /// they may enter, and intake may start, only after `is_active` is true.
+    pub fn commit(mut self, flush_order: impl Future<Output = ()> + Send + 'static) -> bool {
+        if !self.generation.state.send_if_modified(|state| {
+            if state.phase != Phase::Reserved || state.order.is_none() {
+                return false;
+            }
+            state.phase = Phase::Committing;
+            true
+        }) {
+            return false;
+        }
+        self.committed = true;
+        let generation = self.generation.clone();
+        tokio::spawn(async move {
+            flush_order.await;
+            generation.state.send_if_modified(|state| {
+                if state.phase != Phase::Committing {
+                    return false;
+                }
+                state.phase = Phase::Active;
+                true
+            });
+        });
+        true
+    }
+}
+
+impl Drop for PendingLaunch {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.generation.retire("launch_abandoned", false);
+        }
+    }
+}
+
+fn error(code: &str) -> Value {
+    match code {
+        "pi_sessions_full" => {
+            json!({"ok": false, "error": code, "message": "no idle Pi could make room under the current session limit"})
+        }
+        "startup_timeout" => {
+            json!({"ok": false, "error": code, "message": "the started Pi did not attach and report its tools in time"})
+        }
+        _ => json!({"ok": false, "error": code}),
+    }
+}
+
+struct Slot {
+    generation: Arc<Generation>,
+    claimed: bool,
+}
+
+#[derive(Default)]
+struct Room {
+    slots: BTreeMap<String, Slot>,
+    /// Dead holders no longer occupy room. Until their credential cleanup
+    /// finishes they still fence their key and take a vault slot.
+    cleaning: BTreeMap<String, Arc<Generation>>,
+    revision: u64,
+}
+
+enum Decision<'a> {
+    SameKey(Arc<Generation>),
+    CleanUp(Arc<Generation>),
+    Park(Claim<'a>),
+}
+
+/// A room claim is for one exact generation. Cancellation of the admission
+/// releases it, including cancellation while the runner is checking the victim.
+struct Claim<'a> {
+    room: &'a Mutex<Room>,
+    generation: Arc<Generation>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut room = self.room.lock().unwrap();
+        if let Some(slot) = room.slots.get_mut(&self.generation.request.key) {
+            if Arc::ptr_eq(&slot.generation, &self.generation) {
+                slot.claimed = false;
+                room.revision += 1;
+            }
+        }
+    }
+}
+
+pub struct Supervisor {
+    settings: Arc<Settings>,
+    runner: Weak<Runner>,
+    startup: watch::Sender<bool>,
+    halt: watch::Receiver<Halt>,
+    room: Mutex<Room>,
+    attach_within: Duration,
+}
+
+impl Supervisor {
+    pub(super) fn new(
+        settings: Arc<Settings>,
+        runner: Weak<Runner>,
+        halt: watch::Receiver<Halt>,
+    ) -> Self {
+        Self {
+            settings,
+            runner,
+            startup: watch::Sender::new(false),
+            halt,
+            room: Mutex::default(),
+            attach_within: SESSION_ATTACH_WITHIN,
+        }
+    }
+
+    /// Open the admission gate only after all startup decisions and sweeps
+    /// finish, including the decisions about holders carried across a restart.
+    pub(super) fn startup_complete(&self) {
+        self.startup.send_replace(true);
+    }
+
+    async fn await_startup(&self) -> Result<(), Value> {
+        let mut startup = self.startup.subscribe();
+        let mut halt = self.halt.clone();
+        tokio::select! {
+            _ = halt.wait_for(|halt| *halt != Halt::Run) => Err(error("module_stopping")),
+            _ = startup.wait_for(|ready| *ready) => Ok(()),
+        }
+    }
+
+    /// Request a one-shot launch. The caller passes the current settings reader
+    /// so a limit change while this request waits for startup, a same-key
+    /// launch, or a victim's stop applies to its next room decision.
+    pub async fn start(
+        self: &Arc<Self>,
+        mut request: SessionLaunch,
+        sessions_max: impl Fn() -> u32 + Send,
+    ) -> Result<Started, Value> {
+        self.await_startup().await?;
+        let Some(session_dir) = request.paths.session_file.parent() else {
+            return Err(error("pi_session_path_taken"));
+        };
+        let paths = crate::runner::host::PrivateHostPaths {
+            holder_id: request.paths.host_id.clone(),
+            session_dir: session_dir.to_path_buf(),
+        };
+        if !paths.holder_id.starts_with("pi-session.")
+            || request
+                .launch
+                .private_host_paths
+                .as_ref()
+                .is_some_and(|stored| stored != &paths)
+        {
+            return Err(error("pi_session_path_taken"));
+        }
+        request.launch.private_host_paths = Some(paths);
+        let working_dir = std::fs::canonicalize(&request.launch.project_root)
+            .ok()
+            .filter(|cwd| cwd.is_dir())
+            .ok_or_else(|| error("invalid_working_directory"))?;
+        let agent_dir = crate::pi_hosted::sessions::prepare_agent(
+            &self.settings.data,
+            self.settings.health.as_deref(),
+        )?;
+        let token = super::launch_token();
+        let generation = Arc::new(Generation::new(
+            request,
+            working_dir,
+            agent_dir,
+            crate::pi_head::launch_hash(&token),
+        ));
+        let key = &generation.request.key;
+        let mut excluded = BTreeSet::new();
+        loop {
+            if *self.halt.borrow() != Halt::Run {
+                return Err(error("module_stopping"));
+            }
+            let max = sessions_max() as usize;
+            let (revision, candidates) = {
+                let room = self.room.lock().unwrap();
+                let candidates = if !room.slots.contains_key(key) && room.slots.len() >= max {
+                    room.slots
+                        .values()
+                        .filter(|slot| !slot.claimed && !excluded.contains(slot.generation.id()))
+                        .map(|slot| slot.generation.clone())
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                (room.revision, candidates)
+            };
+            // Store reads and the session guard must never be under the room lock.
+            let runner = self.runner.upgrade();
+            let mut idle = candidates
+                .into_iter()
+                .filter_map(|candidate| {
+                    if !candidate.is_active() {
+                        return None;
+                    }
+                    let victim = &candidate.request;
+                    let since = runner.as_ref()?.room_idle_since(
+                        &victim.launch.session_ref,
+                        &victim.key,
+                        candidate.id(),
+                    )?;
+                    Some((since, candidate))
+                })
+                .collect::<Vec<_>>();
+            idle.sort_by(|(a_time, a), (b_time, b)| (a_time, a.id()).cmp(&(b_time, b.id())));
+            let victim = {
+                let mut room = self.room.lock().unwrap();
+                if *self.halt.borrow() != Halt::Run {
+                    return Err(error("module_stopping"));
+                }
+                if room.revision != revision {
+                    continue;
+                }
+                if let Some(slot) = room.slots.get(key) {
+                    Decision::SameKey(slot.generation.clone())
+                } else if let Some(cleaning) = room.cleaning.get(key) {
+                    Decision::CleanUp(cleaning.clone())
+                } else if room.slots.len() < max {
+                    if room.slots.len() + room.cleaning.len() < max {
+                        room.slots.insert(
+                            key.clone(),
+                            Slot {
+                                generation: generation.clone(),
+                                claimed: false,
+                            },
+                        );
+                        room.revision += 1;
+                        break;
+                    }
+                    Decision::CleanUp(
+                        room.cleaning
+                            .values()
+                            .next()
+                            .expect("cleanup keeps its vault slot")
+                            .clone(),
+                    )
+                } else {
+                    let Some((_, victim)) = idle
+                        .into_iter()
+                        .find(|(_, candidate)| candidate.is_active())
+                    else {
+                        return Err(error("pi_sessions_full"));
+                    };
+                    room.slots
+                        .get_mut(&victim.request.key)
+                        .expect("unchanged room")
+                        .claimed = true;
+                    room.revision += 1;
+                    Decision::Park(Claim {
+                        room: &self.room,
+                        generation: victim,
+                    })
+                }
+            };
+            match victim {
+                Decision::SameKey(other) => {
+                    let mut state = other.state.subscribe();
+                    let mut halt = self.halt.clone();
+                    let active = tokio::select! {
+                        _ = halt.wait_for(|halt| *halt != Halt::Run) => return Err(error("module_stopping")),
+                        result = state.wait_for(|state| matches!(state.phase, Phase::Active | Phase::Retired)) =>
+                            result.expect("generation owns the sender").phase == Phase::Active,
+                    };
+                    if active {
+                        return Ok(Started::Existing(other));
+                    }
+                    if !other.wait_stopped().await {
+                        return Err(error("pi_sessions_full"));
+                    }
+                }
+                Decision::CleanUp(old) => {
+                    let mut clean = old.cleaned.subscribe();
+                    let mut halt = self.halt.clone();
+                    tokio::select! {
+                        _ = halt.wait_for(|halt| *halt != Halt::Run) => return Err(error("module_stopping")),
+                        _ = clean.wait_for(|done| *done) => {},
+                    }
+                }
+                Decision::Park(claim) => {
+                    let victim = &claim.generation;
+                    let request = &victim.request;
+                    let parked = runner
+                        .as_ref()
+                        .expect("idle candidate needs a runner")
+                        .park_host_generation(
+                            &request.launch.session_ref,
+                            &request.key,
+                            victim.id(),
+                        )
+                        .await;
+                    if !matches!(parked, Ok(true)) {
+                        excluded.insert(victim.id().to_owned());
+                    }
+                }
+            }
+        }
+        self.settings.host.register_session_generation(&generation);
+        let supervisor = self.clone();
+        let owned = generation.clone();
+        tokio::spawn(async move { supervisor.run(owned, token).await });
+        Ok(Started::Pending(PendingLaunch {
+            generation,
+            committed: false,
+        }))
+    }
+
+    pub(super) async fn settled(&self) {
+        let outstanding: Vec<_> = {
+            let room = self.room.lock().unwrap();
+            room.slots
+                .values()
+                .map(|slot| &slot.generation)
+                .chain(room.cleaning.values())
+                .cloned()
+                .collect()
+        };
+        for generation in outstanding {
+            if generation.wait_stopped().await {
+                let _ = generation.cleaned.subscribe().wait_for(|done| *done).await;
+            }
+        }
+    }
+
+    fn forget(&self, generation: &Arc<Generation>, clean_secret: bool) {
+        self.settings
+            .host
+            .forget_session_generation(generation.id());
+        let mut room = self.room.lock().unwrap();
+        if room
+            .slots
+            .get(&generation.request.key)
+            .is_some_and(|slot| slot.generation.id() == generation.id())
+        {
+            room.slots.remove(&generation.request.key);
+            if clean_secret {
+                room.cleaning
+                    .insert(generation.request.key.clone(), generation.clone());
+            }
+            room.revision += 1;
+        }
+    }
+
+    async fn clean_secret(&self, generation: &Generation) {
+        let name = crate::module_secrets::holder_name(&generation.request.paths.host_id);
+        if !matches!(
+            tokio::time::timeout(SECRET_CLEANUP_WITHIN, self.settings.secrets.delete(&name)).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(target: "pi_hosted", key = %generation.request.key, "a stopped Pi's vault secret could not be removed; leaving it for startup cleanup");
+        }
+        let mut room = self.room.lock().unwrap();
+        room.cleaning.remove(&generation.request.key);
+        room.revision += 1;
+        generation.cleaned.send_replace(true);
+    }
+
+    async fn run(&self, generation: Arc<Generation>, token: String) {
+        let mut halt = self.halt.clone();
+        let mut state = generation.state.subscribe();
+        let deadline = tokio::time::Instant::now() + self.attach_within;
+        // Don't cancel the spawn future: the holder may already have been
+        // started even though its record hasn't been returned to us yet.
+        let launched = if state.borrow().phase != Phase::Retired {
+            self.spawn(&generation, &token).await
+        } else {
+            Err("launch abandoned before starting its holder".to_owned())
+        };
+        let attached = match launched {
+            Ok(attached) => Some(attached),
+            Err(why) => {
+                tracing::warn!(target: "pi_hosted", key = %generation.request.key, %why,
+                    "the on-demand Pi could not start");
+                let code = if tokio::time::Instant::now() >= deadline {
+                    "startup_timeout"
+                } else {
+                    "pi_start_failed"
+                };
+                generation.retire(code, false);
+                None
+            }
+        };
+        if let Some(attached) = &attached {
+            if tokio::select! {
+                _ = halt.wait_for(|halt| *halt != Halt::Run) => false,
+                _ = attached.wait_end() => { generation.retire("pi_holder_ended", false); false },
+                waited = tokio::time::timeout_at(deadline, state.wait_for(|s| s.order.is_some() || s.phase == Phase::Retired)) => {
+                    if waited.is_err() { generation.retire("startup_timeout", false); }
+                    waited.is_ok_and(|state| state.is_ok_and(|s| s.phase != Phase::Retired))
+                },
+            } {
+                tokio::select! {
+                    _ = halt.wait_for(|halt| *halt != Halt::Run) => {},
+                    _ = attached.wait_end() => { generation.retire("pi_holder_ended", false); },
+                    _ = state.wait_for(|s| s.phase == Phase::Retired) => {},
+                }
+            }
+        }
+        if *halt.borrow() == Halt::Release && generation.is_active() {
+            generation.retire("module_stopping", false);
+            self.forget(&generation, false);
+            generation.stopped.send_replace(Some(true));
+            generation.cleaned.send_replace(true);
+            return;
+        }
+        generation.retire("module_stopping", false);
+        let (reason, refusal) = {
+            let state = state.borrow();
+            (
+                state
+                    .failure
+                    .clone()
+                    .expect("retired generation has a reason"),
+                state.refusal,
+            )
+        };
+        let found = generation.holder.get();
+        let attached = match (attached, found) {
+            (None, Some(found)) => self.reattach_to_stop(found).await,
+            (attached, _) => attached,
+        };
+        if let Some(attached) = &attached {
+            if attached.ended().is_none() && (!refusal || holder_live(&attached.record)) {
+                if let Err(why) = attached.stop(&reason).await {
+                    tracing::warn!(target: "pi_hosted", key = %generation.request.key, %why,
+                        "the on-demand Pi holder did not take the stop");
+                }
+            }
+        }
+        let gone = match found {
+            None => true,
+            Some(found) => self.wait_gone(found, super::STOP_BOUND).await,
+        };
+        if gone {
+            self.forget(&generation, found.is_some());
+        }
+        generation.stopped.send_replace(Some(gone));
+        if gone {
+            if found.is_some() {
+                // Stop has already answered; no session guard awaits this call.
+                self.clean_secret(&generation).await;
+            } else {
+                generation.cleaned.send_replace(true);
+            }
+        }
+        // A failed stop keeps counting, but an eventual exit frees the slot.
+        // There's no restart loop, even when a holder unexpectedly exits.
+        if !gone {
+            let found = found.expect("only a spawned holder can remain");
+            loop {
+                if *halt.borrow() != Halt::Run {
+                    break;
+                }
+                if self.wait_gone(found, Duration::from_secs(1)).await {
+                    self.forget(&generation, true);
+                    self.clean_secret(&generation).await;
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn wait_gone(&self, found: &HolderRecord, within: Duration) -> bool {
+        let path = record::record_path(
+            &crate::holder::holders_dir(&self.settings.data),
+            &found.host_id,
+        );
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            // The first record can predate the keeper and Pi. A current record
+            // from the same holder is required before freeing the key.
+            if record::read_record(&path).is_ok_and(|current| {
+                current.is_some_and(|current| {
+                    current.holder.identity == found.holder.identity
+                        && record::absence(&current) == record::Absence::Gone
+                })
+            }) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl Supervisor {
+    async fn spawn(&self, generation: &Generation, token: &str) -> Result<Arc<Attached>, String> {
+        let settings = &self.settings;
+        let request = &generation.request;
+        let input = super::session_launch_for(&request.paths.session_file, settings, token)?;
+        let held = thalamus_harness_pi::host::prepare_held_session(
+            input,
+            generation.working_dir.clone(),
+            generation.agent_dir.clone(),
+            request.paths.launch_dir.clone(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let record = super::HeadRecord {
+            name: request.key.clone(),
+            session_file: held.session_file.clone(),
+            agent_dir: generation.agent_dir.clone(),
+        };
+        let digests = super::head_digests(
+            &record,
+            &settings.hosted,
+            &settings.home,
+            settings.vault_relay.is_some(),
+            &settings.data,
+            settings.commit.as_deref(),
+        )?;
+        let spec = crate::holder::LaunchSpec {
+            host_id: request.paths.host_id.clone(),
+            kind: "pi".into(),
+            program: held.executable,
+            args: held.arguments,
+            env: held.env.into_iter().collect(),
+            env_clear: true,
+            cwd: Some(held.working_dir),
+            launch_digest: digests.launch,
+            digest_algorithm: Some(digests.algorithm),
+            plugin: crate::holder::record::PluginEntry {
+                digest: digests.plugin,
+                protocols_in_use: [crate::pi_head::open::plugin_protocol()]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            // Unlike a listed head, the name in this namespace is the runner key.
+            pi: Some(crate::holder::record::PiEntry {
+                head: request.key.clone(),
+                session_file: held.session_file,
+                launch_token_hash: generation.hash.clone(),
+            }),
+            plugin_link: Some(super::plugin_link()),
+            control: None,
+            inventory: None,
+            rpc: true,
+            term_grace: None,
+            stderr: Some(crate::holder::process::StderrLog {
+                path: held.stderr_log,
+                limit: held.stderr_limit,
+            }),
+        };
+        if generation.state.borrow().phase == Phase::Retired {
+            return Err("launch abandoned before starting its holder".into());
+        }
+        let found = super::spawn_holder(settings, &spec).await?;
+        let found = generation.holder.get_or_init(|| found);
+        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        let answer = super::plugin_answerer(settings, generation.id(), &request.key);
+        let hash = generation.hash.clone();
+        let plugin: crate::holder::attached::PluginAnswerer =
+            Arc::new(move |path, headers, value| {
+                if path == crate::bridge::shim_v4::PI_OPEN
+                    && !value["launch"]
+                        .as_str()
+                        .is_some_and(|token| crate::pi_head::launch_hash(token) == hash)
+                {
+                    return Box::pin(async { (401, json!({"error":"pi_head_not_hosted"})) });
+                }
+                answer(path, headers, value)
+            });
+        let attached = Attached::attach(
+            &settings.secrets,
+            found,
+            settings.generation,
+            self.attach_within.min(settings.hello_wait),
+            send,
+            Some(plugin),
+            &settings.compat,
+        )
+        .await?;
+        let attached = Arc::new(attached);
+        let (broken, _) = watch::channel(None);
+        let rpc = super::held_rpc(&request.key, attached.clone(), events, Arc::new(broken));
+        let _ = generation.rpc.set(rpc);
+        Ok(attached)
+    }
+
+    async fn reattach_to_stop(&self, found: &HolderRecord) -> Option<Arc<Attached>> {
+        if !holder_live(found) {
+            return None;
+        }
+        let settings = &self.settings;
+        let (events, _discard) = tokio::sync::mpsc::unbounded_channel();
+        Attached::attach(
+            &settings.secrets,
+            found,
+            settings.generation,
+            settings.hello_wait,
+            events,
+            None,
+            &settings.compat,
+        )
+        .await
+        .ok()
+        .map(Arc::new)
+    }
+}
