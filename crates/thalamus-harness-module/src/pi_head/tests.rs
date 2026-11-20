@@ -616,6 +616,7 @@ async fn launch_resumes_an_attached_pi_and_refuses_a_detached_one() {
         agent: None,
         host_text_rules: None,
         private_host_paths: None,
+        open_surface: None,
     };
     let resumed = f.host.launch(KEY, &launch, None).await.unwrap();
     assert_eq!(resumed.session.id, f.session);

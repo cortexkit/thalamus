@@ -171,7 +171,7 @@ impl Runner {
     /// Runner reference may be retained across the idle wait by the bridge adapter.
     /// `force` answers even when no new state was committed: the session's lifetime
     /// changed, and the reply's tool gate record must reach the plugin now.
-    async fn window_update(
+    pub(crate) async fn window_update(
         &self,
         session: &str,
         after_seq: u64,
@@ -269,18 +269,38 @@ impl Runner {
         view_after: Option<Option<u64>>,
         acked_override: Option<Value>,
     ) -> Result<(u64, OpenState), &'static str> {
-        self.store.write(session_ref, |tx| {
+        self.read_or_write_window_state(session_ref, view_after, acked_override, true)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn pi_open_window(&self, session_ref: &str) -> Result<Value, &'static str> {
+        let (_, state) = self.read_or_write_window_state(session_ref, Some(None), None, false)?;
+        serde_json::to_value(state).map_err(|_| "shim_unavailable")
+    }
+
+    fn read_or_write_window_state(
+        &self,
+        session_ref: &str,
+        view_after: Option<Option<u64>>,
+        acked_override: Option<Value>,
+        persist: bool,
+    ) -> Result<(u64, OpenState), &'static str> {
+        let state = |tx: &super::store::Tx<'_>| {
             let session: SessionRecord = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
             let head = tx.window_head(&session.lineage)?;
-            let (_, mut state) = tx.transport()?;
+            let (seq, mut state) = tx.transport()?;
             // A refusal is attached to its lineage; a rewrite is the only way to
             // discard the oversized message that made later model sends unsafe.
             if state["lineage"] != session.lineage {
                 state = json!({"lineage": session.lineage});
             }
-            let acked = if let Some(acked) = &acked_override { acked.clone() } else { json!(tx.newest_host_ack(&session.lineage)?.map(|ack| {
+            let acked = if let Some(acked) = &acked_override {
+                acked.clone()
+            } else {
+                json!(tx.newest_host_ack(&session.lineage)?.map(|ack| {
                 json!({"mid":ack.mid,"ordinal":ack.ordinal,"last_part_id":ack.last_part_id,"last_digest":ack.digest})
-            })) };
+            }))
+            };
             let limits = super::run_params::of_session(&session.frozen);
             state["first_ordinal"] = json!(head.first_ordinal);
             state["cut_ready"] = json!(state["cut_ready"] == true);
@@ -289,11 +309,28 @@ impl Runner {
             // as never cleaned, so every exposure keeps that text as the model wrote it.
             state["acked"] = json!(acked);
             let newest = tx.newest_entry_run(&session.lineage)?.flatten();
-            let mut run: Option<super::read::RunMeta> = match newest.as_deref() { Some(id) => tx.run_state(id)?, None => None };
-            if run.is_none() {run=tx.live_runs::<super::read::RunMeta>()?.into_iter().rev().find(|run|run.state=="active");}
-            state["raw_replies"] = json!(run.as_ref().and_then(|run| run.structured_request.as_ref()).is_some_and(|r| r.mode == cortexkit_role_llm_runner::structured_output::Mode::FinalText));
-            let facts=match &run {Some(run)=>tx.run_facts(&session.lineage,&run.run_id)?,None=>None};
-            let steps=facts.as_ref().map_or(0,|facts|facts.completed_steps);
+            let mut run: Option<super::read::RunMeta> = match newest.as_deref() {
+                Some(id) => tx.run_state(id)?,
+                None => None,
+            };
+            if run.is_none() {
+                run = tx
+                    .live_runs::<super::read::RunMeta>()?
+                    .into_iter()
+                    .rev()
+                    .find(|run| run.state == "active");
+            }
+            state["raw_replies"] = json!(run
+                .as_ref()
+                .and_then(|run| run.structured_request.as_ref())
+                .is_some_and(
+                    |r| r.mode == cortexkit_role_llm_runner::structured_output::Mode::FinalText
+                ));
+            let facts = match &run {
+                Some(run) => tx.run_facts(&session.lineage, &run.run_id)?,
+                None => None,
+            };
+            let steps = facts.as_ref().map_or(0, |facts| facts.completed_steps);
             // Wire limits must be exact JavaScript integers. OpenCode still applies
             // the model's smaller output limit; the frozen contract value is unchanged.
             state["limits"] = json!({"max_output_tokens":limits.max_output_tokens.map(|cap|cap.min((1<<53)-1)),"max_steps":limits.max_steps.map(|max|max.min((1<<53)-1)),"run_id":run.as_ref().map(|r| &r.run_id),"start_mid":run.as_ref().and_then(|run|run.start_message.as_deref()),"completed_steps":steps,"completed_through_ordinal":facts.as_ref().and_then(|facts|facts.final_assistant),"final_step":limits.max_steps.is_some_and(|max| steps + 1 >= max)});
@@ -304,16 +341,42 @@ impl Runner {
             // holds event-learned messages, so none is numbered ahead of that history.
             state["capture_first"] = json!(session.head || state["host_captured"] == false);
             state["surface_changed"] = json!(session.change.ride_due);
-            let seq = tx.put_transport(&state)?;
-            let mut fields = state.as_object().cloned().ok_or(rusqlite::Error::InvalidQuery)?;
+            let seq = if persist {
+                tx.put_transport(&state)?
+            } else {
+                seq
+            };
+            let mut fields = state
+                .as_object()
+                .cloned()
+                .ok_or(rusqlite::Error::InvalidQuery)?;
             #[cfg(feature = "runner-crash-hooks")]
-            fields.insert("capture_steps".into(), json!(std::env::var_os(super::crash_hook::CRASH_DIR_ENV).is_some()));
+            fields.insert(
+                "capture_steps".into(),
+                json!(std::env::var_os(super::crash_hook::CRASH_DIR_ENV).is_some()),
+            );
             fields.remove("last_step");
             fields.remove("render_seq");
-            if view_after==Some(None) {fields.insert("seq".into(),json!(seq));}
-            if let Some(after)=view_after { if let Some(view)=tx.view_for_send(&session.lineage,after)? { fields.insert("view".into(),view); fields.insert("owned_ranges".into(),json!(tx.owned_ranges(&session.lineage)?)); } }
+            if view_after == Some(None) {
+                fields.insert("seq".into(), json!(seq));
+            }
+            if let Some(after) = view_after {
+                if let Some(view) = tx.view_for_send(&session.lineage, after)? {
+                    fields.insert("view".into(), view);
+                    fields.insert(
+                        "owned_ranges".into(),
+                        json!(tx.owned_ranges(&session.lineage)?),
+                    );
+                }
+            }
             Ok((seq, OpenState { fields }))
-        }).map_err(unreadable!())
+        };
+        if persist {
+            self.store.write(session_ref, |tx| state(tx))
+        } else {
+            self.store.snapshot(session_ref, state)
+        }
+        .map_err(unreadable!())
     }
 }
 

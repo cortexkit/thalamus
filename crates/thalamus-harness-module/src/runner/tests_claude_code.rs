@@ -134,6 +134,7 @@ impl Rig {
             agent: None,
             host_text_rules: None,
             private_host_paths: None,
+            open_surface: None,
         };
         let key = "claude-code-key".to_owned();
         let launched = host::Host::launch(host.as_ref(), &key, &launch, None)
@@ -1344,6 +1345,8 @@ impl host::Host for ReportingHost {
             model: launch.model.clone(),
             content: None,
             created: true,
+            private_host_paths: None,
+            commit: Default::default(),
         })
     }
     async fn deliver(

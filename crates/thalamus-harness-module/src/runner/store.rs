@@ -426,7 +426,10 @@ pub(crate) struct Store {
     write_sites: Arc<Mutex<std::collections::BTreeMap<String, u64>>>,
 }
 
+type LaunchCommits = std::cell::RefCell<Vec<Box<dyn super::host::LaunchLease>>>;
+
 pub(crate) struct Tx<'a> {
+    launch_commits: Option<&'a LaunchCommits>,
     pub(super) tx: &'a Transaction<'a>,
     pub(super) session_ref: &'a str,
     events: Vec<Value>,
@@ -515,6 +518,7 @@ impl<'a> Tx<'a> {
     /// nothing to the high-water clocks, which are not open yet.
     pub(crate) fn detached(tx: &'a Transaction<'a>, session_ref: &'a str) -> Self {
         Tx {
+            launch_commits: None,
             tx,
             session_ref,
             events: Vec::new(),
@@ -688,8 +692,22 @@ impl Tx<'_> {
         }
         Ok(())
     }
-    pub fn put_session<T: Serialize>(&self, record: &T, now: u64) -> rusqlite::Result<()> {
-        self.put_session_kind(record, now, false)
+    pub fn put_session<T: Serialize + 'static>(
+        &self,
+        record: &T,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        let lease = (record as &dyn std::any::Any)
+            .downcast_ref::<super::SessionRecord>()
+            .and_then(|record| record.launch_commit.take());
+        self.put_session_kind(record, now, false)?;
+        if let Some(lease) = lease {
+            self.launch_commits
+                .ok_or(rusqlite::Error::InvalidQuery)?
+                .borrow_mut()
+                .push(lease);
+        }
+        Ok(())
     }
 
     fn put_session_kind<T: Serialize>(
@@ -1410,6 +1428,7 @@ impl Store {
         for (session_ref, lineage, count) in stale {
             store.with_conn_fenced(|tx| {
                 Tx {
+                    launch_commits: None,
                     tx,
                     session_ref: &session_ref,
                     events: Vec::new(),
@@ -1623,12 +1642,14 @@ impl Store {
         let changed = std::cell::RefCell::new(None);
         let line_changed = std::cell::Cell::new(false);
         let timing = WriterTiming::new(session_ref);
+        let launch_commits = std::cell::RefCell::new(Vec::new());
         let result = self
             .db
             .with_conn_fenced(|tx| {
                 #[cfg(test)]
                 let _holding = Holding::writer();
                 let mut handle = Tx {
+                    launch_commits: Some(&launch_commits),
                     tx,
                     session_ref,
                     events: Vec::new(),
@@ -1726,6 +1747,9 @@ impl Store {
             self.lines_changed.raise(session_ref);
         }
         self.written.mark(session_ref);
+        for lease in launch_commits.into_inner() {
+            lease.committed();
+        }
         // The transaction has committed. Queueing never waits on the bus.
         if let (Some(publisher), Some(hints)) = (publisher, hints) {
             let (hints, missing): (Vec<_>, Vec<_>) = hints
@@ -1787,6 +1811,7 @@ impl Store {
                 #[cfg(test)]
                 let _holding = Holding::writer();
                 let mut handle = Tx {
+                    launch_commits: None,
                     tx,
                     session_ref,
                     events: Vec::new(),
@@ -2118,6 +2143,7 @@ impl Store {
     /// A handle for reading in `tx`: it queues no events and admits nothing.
     fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {
         Tx {
+            launch_commits: None,
             tx,
             session_ref,
             events: Vec::new(),

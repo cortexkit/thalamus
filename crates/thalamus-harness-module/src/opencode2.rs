@@ -3439,6 +3439,8 @@ impl Host for Opencode2Host {
                 server: self.server_key(),
             }),
             created,
+            private_host_paths: None,
+            commit: Default::default(),
         })
     }
 

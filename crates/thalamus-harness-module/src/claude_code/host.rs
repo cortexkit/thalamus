@@ -4660,6 +4660,8 @@ impl Host for ClaudeCodeHost {
                 session: id.to_string(),
             }),
             created,
+            private_host_paths: None,
+            commit: Default::default(),
         })
     }
 

@@ -618,6 +618,8 @@ impl host::Host for StandInHost {
             },
             registrations,
             created: !self.found.load(Ordering::SeqCst),
+            private_host_paths: None,
+            commit: Default::default(),
         })
     }
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {

@@ -141,7 +141,7 @@ export type OpenState = WindowState & {
   // The store the module answers from, which each queued report is kept with.
   store_epoch?: string;
 };
-export type OpenAnswer = OpenState & { session_token: string };
+export type OpenAnswer = OpenState & { session_token: string; watch_session_token?: boolean };
 
 // POST /bridge/v4/shim/watch: the window state, held until it changes.
 export type WatchBody = { after_seq: number; tool_order?: PiToolOrder };

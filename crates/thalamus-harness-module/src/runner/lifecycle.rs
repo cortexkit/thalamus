@@ -39,6 +39,24 @@ impl Lifecycle {
 }
 
 impl Runner {
+    #[cfg(unix)]
+    pub(crate) fn pi_took_nothing(&self, reference: &str) -> Result<bool, Error> {
+        self.store.snapshot(reference, |tx| {
+            let Some(record) = tx.session::<SessionRecord>()? else {
+                return Ok(false);
+            };
+            if record.launch.private_host_paths.is_none()
+                || tx.line_holds_entries(&record.lineage)?
+            {
+                return Ok(false);
+            }
+            let (_, state) = tx.transport()?;
+            Ok(state["last_step"].is_null()
+                && tx.step_refusal()?.is_none()
+                && !tx.holds_pi_step_answer()?)
+        })
+    }
+
     pub(crate) fn seed_pi_session_files(
         &self,
         host: &crate::pi_head::PiHeadHost,
@@ -234,6 +252,7 @@ impl Runner {
                         scope_owner: Some(selected.scope.owner.clone()),
                     },
                     key,
+                    launch_commit: Default::default(),
                     launch: host::Launch {
                         session_ref: reference.clone(),
                         project_root: request.cwd.clone(),
@@ -254,6 +273,7 @@ impl Runner {
                         agent: None,
                         host_text_rules: None,
                         private_host_paths: None,
+                        open_surface: None,
                     },
                     host: Some(thalamus_harness::contract::SessionHandle {
                         id: thalamus_harness::contract::SessionId(request.session_id.clone()),

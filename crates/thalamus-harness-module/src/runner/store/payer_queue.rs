@@ -598,6 +598,41 @@ impl Tx<'_> {
 }
 
 impl Runner {
+    /// A private Pi can report a new id before the runner records its replacement
+    /// handle. Keep payer attribution current for the same owner before answering open.
+    #[cfg(unix)]
+    pub(crate) fn rebind_pi_payer(
+        &self,
+        reference: &str,
+        key: &str,
+        native: &str,
+    ) -> Result<(), crate::runner::Refusal> {
+        let Some(payer) = self
+            .store
+            .payer
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return Ok(());
+        };
+        let Some(record) = self.session(reference)?.filter(|record| {
+            record.key == key
+                && record.launch.private_host_paths.is_some()
+                && record.expired_at.is_none()
+                && record.ended_reason.is_none()
+        }) else {
+            return Ok(());
+        };
+        // No runner record changes here; the wake transaction sets its new handle.
+        payer.observe(
+            reference,
+            &json!({"harness": record.harness, "owner": record.owner,
+            "host":{"native_id":native}}),
+        );
+        Ok(())
+    }
+
     /// Open the runner's side of the payer store: every session already recorded is
     /// declared before any of its requests goes out, and [`crate::payer::run`] starts
     /// writing the runner's decided rows.

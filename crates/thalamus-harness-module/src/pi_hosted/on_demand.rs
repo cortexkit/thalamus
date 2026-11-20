@@ -24,11 +24,12 @@ mod tests;
 pub const SESSION_ATTACH_WITHIN: Duration = Duration::from_secs(10);
 const SECRET_CLEANUP_WITHIN: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Debug)]
-pub struct OpenSurface {
-    pub generation: u64,
-    pub system_text: String,
-    pub tools: Vec<Value>,
+use crate::runner::host::OpenSurface;
+
+pub(crate) struct OpenMetadata {
+    pub model: crate::pi_head::Model,
+    pub outbox: bool,
+    pub forks: bool,
 }
 
 pub struct SessionLaunch {
@@ -73,6 +74,9 @@ pub struct Generation {
     state: watch::Sender<State>,
     holder: OnceLock<HolderRecord>,
     rpc: OnceLock<Arc<PiRpc>>,
+    pub(crate) open_metadata: OnceLock<OpenMetadata>,
+    pub(crate) opening_credential: OnceLock<String>,
+    first_watch: std::sync::atomic::AtomicBool,
     stopped: watch::Sender<Option<bool>>,
     cleaned: watch::Sender<bool>,
 }
@@ -93,6 +97,9 @@ impl Generation {
             }),
             holder: OnceLock::new(),
             rpc: OnceLock::new(),
+            open_metadata: OnceLock::new(),
+            opening_credential: OnceLock::new(),
+            first_watch: true.into(),
             stopped: watch::Sender::new(None),
             cleaned: watch::Sender::new(false),
         }
@@ -121,19 +128,31 @@ impl Generation {
         self.rpc.get().cloned()
     }
 
-    // Until the send-started open path is installed, a valid session open
-    // waits. Never use an on-demand token to open a listed head's session.
-    pub(crate) fn check_open(&self, value: &Value) -> Result<Value, &'static str> {
+    pub(crate) fn check_open(&self, value: &Value) -> Result<(), &'static str> {
         if self.state.borrow().phase == Phase::Retired {
             return Err("pi_head_not_hosted");
         }
-        if value["cwd"].as_str().map(Path::new) != Some(self.working_dir.as_path())
-            || value["session_file"].as_str().map(Path::new)
-                != Some(self.request.paths.session_file.as_path())
+        if value["cwd"].as_str().map(std::ffi::OsStr::new) != Some(self.working_dir.as_os_str())
+            || value["session_file"].as_str().map(std::ffi::OsStr::new)
+                != Some(self.request.paths.session_file.as_os_str())
         {
             return Err("pi_session_mismatch");
         }
-        Err(crate::pi_head::RECOVERING)
+        if self.rpc.get().is_none() {
+            return Err(crate::pi_head::RECOVERING);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn native_id(&self) -> Option<String> {
+        let state = self.state.borrow();
+        (state.phase != Phase::Retired).then_some(())?;
+        state.opened.as_ref().map(|open| open.id.clone())
+    }
+
+    pub(crate) fn take_first_watch(&self) -> bool {
+        self.first_watch
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// On first open, identify this generation by its launch token, validate
@@ -332,7 +351,16 @@ impl PendingLaunch {
     /// the sender's SessionGuard, then releases the reservation. The future
     /// supplied here must not enable record-dependent routes independently:
     /// they may enter, and intake may start, only after `is_active` is true.
-    pub fn commit(mut self, flush_order: impl Future<Output = ()> + Send + 'static) -> bool {
+    #[cfg(test)]
+    pub fn commit(self, flush_order: impl Future<Output = ()> + Send + 'static) -> bool {
+        self.commit_then(flush_order, || {})
+    }
+
+    pub(crate) fn commit_then(
+        mut self,
+        flush_order: impl Future<Output = ()> + Send + 'static,
+        activated: impl FnOnce() + Send + 'static,
+    ) -> bool {
         if !self.generation.state.send_if_modified(|state| {
             if state.phase != Phase::Reserved || state.order.is_none() {
                 return false;
@@ -346,13 +374,15 @@ impl PendingLaunch {
         let generation = self.generation.clone();
         tokio::spawn(async move {
             flush_order.await;
-            generation.state.send_if_modified(|state| {
+            if generation.state.send_if_modified(|state| {
                 if state.phase != Phase::Committing {
                     return false;
                 }
                 state.phase = Phase::Active;
                 true
-            });
+            }) {
+                activated();
+            }
         });
         true
     }
@@ -427,6 +457,22 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
+    pub(crate) fn data(&self) -> &Path {
+        &self.settings.data
+    }
+
+    pub(crate) fn host(&self) -> &Arc<crate::pi_head::PiHeadHost> {
+        &self.settings.host
+    }
+
+    pub(crate) fn endpoint(&self) -> Option<std::sync::Weak<crate::pi_head::open::Endpoint>> {
+        self.settings.endpoint.clone()
+    }
+
+    pub(crate) fn runner(&self) -> Option<Arc<Runner>> {
+        self.runner.upgrade()
+    }
+
     pub(super) fn new(
         settings: Arc<Settings>,
         runner: Weak<Runner>,
@@ -448,7 +494,7 @@ impl Supervisor {
         self.startup.send_replace(true);
     }
 
-    async fn await_startup(&self) -> Result<(), Value> {
+    pub(crate) async fn await_startup(&self) -> Result<(), Value> {
         let mut startup = self.startup.subscribe();
         let mut halt = self.halt.clone();
         tokio::select! {
@@ -655,6 +701,7 @@ impl Supervisor {
     }
 
     fn forget(&self, generation: &Arc<Generation>, clean_secret: bool) {
+        self.settings.host.forget_on_demand_binding(generation);
         self.settings
             .host
             .forget_session_generation(generation.id());
@@ -908,6 +955,16 @@ impl Supervisor {
         let attached = Arc::new(attached);
         let (broken, _) = watch::channel(None);
         let rpc = super::held_rpc(&request.key, attached.clone(), events, Arc::new(broken));
+        let _ = settings.host.host_pi_hashed_identity(
+            generation.id(),
+            request.paths.session_file.clone(),
+            rpc.clone(),
+            attached
+                .record
+                .host
+                .as_ref()
+                .map(|host| host.identity.clone()),
+        );
         let _ = generation.rpc.set(rpc);
         Ok(attached)
     }

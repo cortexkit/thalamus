@@ -25,6 +25,9 @@ while IFS= read -r line; do
 done
 "#;
 
+#[path = "tests/sessions.rs"]
+mod sessions;
+
 struct NoListedPlan;
 
 #[async_trait::async_trait]
@@ -97,7 +100,7 @@ impl Rig {
             .unwrap(),
             surface: OpenSurface {
                 generation: 7,
-                system_text: "the frozen text".into(),
+                system_text: Some("the frozen text".into()),
                 tools: vec![json!({"name":"one"}), json!({"name":"two"})],
             },
         }
@@ -189,8 +192,9 @@ impl Rig {
     ) -> (u16, Value) {
         let mut open = json!({
             "protocol_version": PROTOCOL_VERSION, "request_id": uuid::Uuid::new_v4(),
-            "session_id": "native", "session_file": generation.request.paths.session_file,
-            "cwd": cwd,
+            "session_id": generation.native_id().unwrap_or_else(|| "native".into()), "session_file": generation.request.paths.session_file,
+            "cwd": cwd, "pi_version":"1.5.2", "outbox":1,
+            "model":{"provider":"test", "id":"test", "context_window":10000, "max_output_tokens":1000},
         });
         if let Some(token) = token {
             open["launch"] = json!(token);
@@ -553,21 +557,18 @@ async fn pi_session_abandon_and_late_open_only_affect_their_generation() {
     let (_, unknown) = rig
         .exchange(&new, Some("not-a-launch-token"), &new.working_dir)
         .await;
-    assert_eq!(unknown["reason"], "pi_head_not_hosted");
+    assert_eq!(unknown["error"], "pi_head_not_hosted");
     let (_, missing) = rig.exchange(&new, None, &new.working_dir).await;
-    assert_eq!(missing["reason"], "pi_head_not_hosted");
-    assert_eq!(
-        rig.exchange(&new, Some(&new_token), &new.working_dir)
-            .await
-            .0,
-        503
-    );
+    assert_eq!(missing["error"], "pi_head_not_hosted");
+    until(|| new.rpc()).await;
+    let (status, opened) = rig.exchange(&new, Some(&new_token), &new.working_dir).await;
+    assert_eq!(status, 200, "{opened}");
+    let credential = opened["session_token"].as_str().unwrap();
     assert!(!old.report_order("old-credential", &order()));
     assert!(futures_util::poll!(Box::pin(retry.ready())).is_pending());
     assert!(alive(new_pid));
-    rig.open(&new, "native", "new-credential").await;
     assert!(!new.report_order("old-credential", &order()));
-    assert!(new.report_order("new-credential", &order()));
+    assert!(new.report_order(credential, &order()));
     assert!(retry.commit(async {}));
     until(|| new.is_active().then_some(())).await;
     let (_, refused) = rig.exchange(&new, Some(&new_token), &rig.layout.data).await;

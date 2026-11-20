@@ -156,7 +156,7 @@ impl Runner {
     pub(in crate::runner) fn structured_surface(
         &self,
         reference: &str,
-        mut surface: Value,
+        surface: Value,
     ) -> Result<Value, Refusal> {
         let Some(run) = self.structured_run(reference)? else {
             return Ok(surface);
@@ -164,24 +164,7 @@ impl Runner {
         let Some(frozen) = run.structured_request else {
             return Ok(surface);
         };
-        let request = frozen.request();
-        if let Some(tool) = submit_tool(&request) {
-            let tools = surface["tools"].as_array_mut().expect("surface has tools");
-            tools.retain(|tool| tool["name"] != SUBMIT_RESULT_TOOL);
-            tools.push(tool);
-        } else {
-            let instructions = format!(
-                "Return only a JSON value matching this JSON Schema: {}",
-                frozen.schema_jcs
-            );
-            let system = surface["system_text"].as_str().unwrap_or_default();
-            surface["system_text"] = json!(if system.is_empty() {
-                instructions
-            } else {
-                format!("{system}\n\n{instructions}")
-            });
-        }
-        Ok(surface)
+        Ok(apply_surface(surface, &frozen))
     }
 
     /// Return provisional submit/skip answers before provider dispatch. Nothing here
@@ -342,6 +325,26 @@ impl Runner {
             })
             .unwrap_or(false)
     }
+}
+
+pub(in crate::runner) fn apply_surface(mut surface: Value, frozen: &Frozen) -> Value {
+    if let Some(tool) = submit_tool(&frozen.request()) {
+        let tools = surface["tools"].as_array_mut().expect("surface has tools");
+        tools.retain(|tool| tool["name"] != SUBMIT_RESULT_TOOL);
+        tools.push(tool);
+    } else {
+        let instructions = format!(
+            "Return only a JSON value matching this JSON Schema: {}",
+            frozen.schema_jcs
+        );
+        let system = surface["system_text"].as_str().unwrap_or_default();
+        surface["system_text"] = json!(if system.is_empty() {
+            instructions
+        } else {
+            format!("{system}\n\n{instructions}")
+        });
+    }
+    surface
 }
 
 pub(super) fn skipped(call: &crate::runner::store::entry_codec::StoredCall) -> bool {

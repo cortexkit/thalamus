@@ -1,0 +1,163 @@
+use super::*;
+use crate::pi_hosted::on_demand::{Generation, OpenMetadata};
+use crate::runner::host::OpenSurface;
+
+impl Endpoint {
+    pub(super) async fn open_session(
+        &self,
+        generation: &Generation,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        generation.check_open(value)?;
+        known_limits(&value["model"])?;
+        let request: OpenRequest =
+            serde_json::from_value(value.clone()).map_err(|_| "invalid_request")?;
+        if !SUPPORTED_PI_VERSIONS.contains(&request.pi_version.as_str())
+            || request.model.model.provider.is_empty()
+            || request.model.model.id.is_empty()
+        {
+            return Err("invalid_request");
+        }
+        generation.check_native_id(&self.runner, &request.session_id)?;
+        let launch = &generation.request.launch;
+        if self
+            .runner
+            .live_native_session(HARNESS, &request.session_id)
+            .map_err(|_| RECOVERING)?
+            .is_some_and(|reference| reference != launch.session_ref)
+        {
+            return Err("pi_session_mismatch");
+        }
+        let active = generation.is_active();
+        let (surface, mut reply) = if active {
+            let record = self
+                .runner
+                .session(&launch.session_ref)
+                .map_err(|_| RECOVERING)?
+                .filter(|record| {
+                    record
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| host.host.id.0 == generation.id())
+                })
+                .ok_or(RECOVERING)?;
+            if record.ended_reason.is_some() || record.expired_at.is_some() {
+                return Err("session_gone");
+            }
+            let surface: OpenSurface = serde_json::from_value(
+                self.runner
+                    .surface_in_effect(&launch.session_ref)
+                    .await
+                    .map_err(|_| RECOVERING)?,
+            )
+            .map_err(|_| "invalid_surface")?;
+            (surface, self.runner.pi_open_window(&launch.session_ref)?)
+        } else {
+            // The extension needs a nonempty lineage and ordinal to open. Until the
+            // runner record exists no history can enter this window; the first watch
+            // after commit replaces this provisional state with the stored window.
+            (
+                generation.request.surface.clone(),
+                json!({
+                    "lineage": launch.open_id.to_string(), "first_ordinal": 1, "seq": 0,
+                    "acked": null, "cut": null, "marker": null, "refusal": null,
+                }),
+            )
+        };
+        let credential = generation.opening_credential.get_or_init(secret);
+        generation.open_metadata.get_or_init(|| OpenMetadata {
+            model: request.model.clone(),
+            outbox: value["outbox"] == 1,
+            forks: value["forks"] == 1,
+        });
+        generation.opened(
+            Path::new(&request.cwd),
+            Path::new(&request.session_file),
+            &request.session_id,
+            credential,
+            &surface,
+        )?;
+        if !active
+            && launch
+                .native_id
+                .as_ref()
+                .is_some_and(|bound| bound.0 != request.session_id)
+        {
+            self.runner
+                .rebind_pi_payer(
+                    &launch.session_ref,
+                    &generation.request.key,
+                    &request.session_id,
+                )
+                .map_err(|_| RECOVERING)?;
+        }
+        shim_v4::open_bounds(&mut reply);
+        reply["run_control"] = json!(RUN_CONTROL);
+        reply["session_token"] = json!(credential);
+        reply["watch_session_token"] = json!(true);
+        reply["store_epoch"] = json!(self.runner.store_epoch_token());
+        reply["system_text"] = json!(surface.system_text);
+        reply["tools"] = json!(surface.tools);
+        reply["surface_generation"] = json!(surface.generation);
+        Ok(reply)
+    }
+
+    pub(super) fn before_session_commit(
+        &self,
+        generation: &Generation,
+        path: &str,
+        value: &Value,
+    ) -> (StatusCode, Value) {
+        if path == shim_v4::PI_OUTBOX && value["entries"].as_array().is_some_and(Vec::is_empty) {
+            return (
+                StatusCode::OK,
+                json!({"protocol_version": PROTOCOL_VERSION,
+                "request_id":value["request_id"], "acks":[], "entries":[],
+                "store_epoch":self.runner.store_epoch_token()}),
+            );
+        }
+        if path == shim_v4::WATCH && value["after_seq"].is_u64() {
+            if let Some(credential) = value["session_token"].as_str() {
+                generation.report_order(credential, &value["tool_order"]);
+            }
+        }
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": RECOVERING}),
+        )
+    }
+
+    pub(crate) async fn flush_session_open(&self, generation: &Generation, order: &Value) {
+        let reference = &generation.request.launch.session_ref;
+        if let Err(error) = self
+            .runner
+            .report_pi_tool_order_bound(reference, order, generation.id())
+            .await
+        {
+            tracing::warn!(target: "pi_head", session = %reference, reason = %error.code, "Pi's installed tool order could not be recorded");
+        }
+        if let Some(metadata) = generation.open_metadata.get() {
+            self.runner.declare_outbox(reference, metadata.outbox);
+        }
+        self.intake.forget(reference);
+    }
+
+    pub(crate) fn session_activated(&self, generation: &Generation) {
+        if let Some(session) = generation.native_id() {
+            self.liveness.attached(&session);
+            self.take_in_later(&generation.request.launch.session_ref);
+            self.host
+                .state_changed(&generation.request.launch.session_ref);
+        }
+    }
+
+    pub(super) async fn committed_session_watch(
+        &self,
+        reference: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        let after = value["after_seq"].as_u64().ok_or("invalid_request")?;
+        let watch = self.runner.window_update(reference, after, true).await?;
+        serde_json::to_value(watch.expect("forced watch answers")).map_err(|_| "shim_unavailable")
+    }
+}

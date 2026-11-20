@@ -45,6 +45,7 @@ impl Failure {
                 | "bootstrap_unsupported"
                 | "unsupported_policy"
                 | "resume_unsupported"
+                | "pi_session_file_lost"
                 | "no_adapter"
                 | "native_preset_invalid"
                 | "native_tool_name_collision"

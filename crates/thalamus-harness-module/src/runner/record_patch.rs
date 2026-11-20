@@ -55,8 +55,8 @@ macro_rules! listed_members {
     (whole: [$($w:ident),*], launch: [$($l:ident),*], head_selection: [$($h:ident),*],
         change: [$($c:ident),*],) => {
         fn listed(record: &SessionRecord) {
-            let SessionRecord { $($w: _,)* launch, head_selection, change, frozen: _ } = record;
-            let Launch { $($l: _,)* } = launch;
+            let SessionRecord { $($w: _,)* launch, launch_commit: _, head_selection, change, frozen: _ } = record;
+            let Launch { $($l: _,)* open_surface: _ } = launch;
             let HeadSelection { $($h: _,)* } = head_selection;
             let ChangeState { $($c: _,)* } = &**change;
         }
@@ -139,15 +139,17 @@ impl RecordPatch {
                 .filter(|key| !edited.frozen.contains_key(*key))
                 .map(|key| (key.clone(), None)),
         );
+        let mut next = Box::new(edited.clone());
+        next.launch_commit = edited.launch_commit.transfer();
         Self {
-            edited: Box::new(edited.clone()),
+            edited: next,
             changed: changed(read, edited),
             frozen,
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.frozen.is_empty()
+        self.changed.is_empty() && self.frozen.is_empty() && !self.edited.launch_commit.pending()
     }
 
     /// The members this patch sets, by name (`frozen.<key>` for a frozen plan member).
@@ -163,6 +165,7 @@ impl RecordPatch {
     /// Set this patch's members on `stored`, leaving every other member as it is.
     pub(super) fn apply(&self, stored: &mut SessionRecord) {
         set(&self.changed, &self.edited, stored);
+        stored.launch_commit = self.edited.launch_commit.transfer();
         if !self.frozen.is_empty() {
             let frozen = stored.frozen.make_mut();
             for (key, value) in &self.frozen {

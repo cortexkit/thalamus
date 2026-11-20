@@ -420,7 +420,7 @@ impl Store {
     /// next write anyway, but an idle session can go days without one, and until then
     /// every read of its record parses its whole plan.
     #[track_caller]
-    pub(crate) fn move_inline_parts<T: DeserializeOwned + Serialize>(
+    pub(crate) fn move_inline_parts<T: DeserializeOwned + Serialize + 'static>(
         &self,
         now: u64,
     ) -> Result<usize, Error> {

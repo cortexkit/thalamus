@@ -6,6 +6,7 @@ mod lane;
 pub(super) use intake::finish_split_step;
 pub(super) use intake::finish_step;
 pub(crate) use intake::SubmitStep;
+pub(super) use lane::apply_surface;
 pub(super) use lane::Submission;
 pub use lane::SubmitOrder;
 pub(crate) use lane::SKIPPED;

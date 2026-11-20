@@ -45,7 +45,8 @@ pub(super) struct Reader {
 }
 
 /// A session's reader, which one read at a time uses, with the file it reads.
-type Shared = (PathBuf, Arc<tokio::sync::Mutex<Reader>>);
+type ReaderRef = Arc<tokio::sync::Mutex<Reader>>;
+type Shared = (PathBuf, String, ReaderRef);
 
 /// Each attached session's reader, by session reference.
 #[derive(Default)]
@@ -109,10 +110,7 @@ async fn read<T: Send + 'static>(
 
 impl Endpoint {
     /// `reference`'s reader, and the session's id in Pi.
-    fn reader(
-        &self,
-        reference: &str,
-    ) -> Result<(Arc<tokio::sync::Mutex<Reader>>, String), &'static str> {
+    fn reader(&self, reference: &str) -> Result<Option<(ReaderRef, String)>, &'static str> {
         let record = self
             .runner
             .session(reference)
@@ -121,18 +119,35 @@ impl Endpoint {
         let Some(ContentLocator::Pi { file, session }) = record.content else {
             return Err("journal_unknown");
         };
+        #[cfg(unix)]
+        if record
+            .launch
+            .private_host_paths
+            .as_ref()
+            .is_some_and(|paths| paths.session_dir.join("session.jsonl") == file)
+            && crate::pi_head::on_demand::session_file_missing(&file)
+            && self
+                .runner
+                .pi_took_nothing(reference)
+                .map_err(|_| "shim_unavailable")?
+        {
+            return Ok(None);
+        }
         let mut readers = self.intake.readers.lock().unwrap();
-        if let Some((known, reader)) = readers.get(reference) {
-            if *known == file {
-                return Ok((reader.clone(), session));
+        if let Some((known, bound, reader)) = readers.get(reference) {
+            if *known == file && *bound == session {
+                return Ok(Some((reader.clone(), session)));
             }
         }
         let reader = Arc::new(tokio::sync::Mutex::new(Reader {
             journal: Arc::new(Mutex::new(Journal::new(&file, &session))),
             cursor: None,
         }));
-        readers.insert(reference.to_owned(), (file, reader.clone()));
-        Ok((reader, session))
+        readers.insert(
+            reference.to_owned(),
+            (file, session.clone(), reader.clone()),
+        );
+        Ok(Some((reader, session)))
     }
 
     /// Take in what Pi wrote to the session's journal since the last read. `step` says a
@@ -169,7 +184,9 @@ impl Endpoint {
                     "the adopted Pi's handoffs could not be reconciled before intake");
                 crate::pi_head::RECOVERING
             })?;
-        let (reader, session) = self.reader(reference)?;
+        let Some((reader, session)) = self.reader(reference)? else {
+            return Ok(());
+        };
         let session = session.as_str();
         let mut reader = reader.lock().await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);

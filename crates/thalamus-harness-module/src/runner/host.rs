@@ -104,12 +104,58 @@ pub struct Launch {
     /// new names for the same process and journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_host_paths: Option<PrivateHostPaths>,
+    /// The admitted system text and ordered tool definitions, available to the
+    /// host before the runner record exists.
+    #[serde(skip)]
+    pub open_surface: Option<OpenSurface>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenSurface {
+    pub generation: u64,
+    pub system_text: Option<String>,
+    pub tools: Vec<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateHostPaths {
     pub holder_id: String,
     pub session_dir: std::path::PathBuf,
+}
+
+/// A host owns an uncommitted launch until the transaction that names it commits.
+/// Dropping an uncommitted lease must retire it, without waiting on the writer.
+pub trait LaunchLease: std::fmt::Debug + Send + Sync {
+    fn committed(self: Box<Self>);
+}
+
+/// Session snapshots never inherit an uncommitted launch. The writer or its patch
+/// takes the lease explicitly from the record prepared by the launching operation.
+#[derive(Debug, Default)]
+pub struct LaunchCommit(std::sync::Mutex<Option<Box<dyn LaunchLease>>>);
+
+impl Clone for LaunchCommit {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl LaunchCommit {
+    pub fn new(lease: impl LaunchLease + 'static) -> Self {
+        Self(std::sync::Mutex::new(Some(Box::new(lease))))
+    }
+
+    pub(super) fn take(&self) -> Option<Box<dyn LaunchLease>> {
+        self.0.lock().unwrap().take()
+    }
+
+    pub(super) fn transfer(&self) -> Self {
+        Self(std::sync::Mutex::new(self.take()))
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +172,9 @@ pub struct Launched {
     /// already held (a relaunch, or a head moved in with its history). A start refused
     /// after the launch removes the session only when the launch created it.
     pub created: bool,
+    /// Paths first selected by the host, to be persisted with its handle.
+    pub private_host_paths: Option<PrivateHostPaths>,
+    pub commit: LaunchCommit,
 }
 
 /// Which per-send run limits the host can enforce for a new run. A limit the host
@@ -247,6 +296,11 @@ pub enum ExportError {
 pub struct ModelsUnknown;
 #[async_trait]
 pub trait Host: Send + Sync {
+    /// A cold private host may need to start before it can validate a named model.
+    fn checks_launch_model(&self, _reference: &str) -> bool {
+        false
+    }
+
     /// The shared OpenCode 2 server's host, which serves fork answers for its sessions
     /// (`runner::fork`); `None` from every other host.
     fn opencode2(&self) -> Option<&crate::opencode2::Opencode2Host> {
@@ -571,6 +625,14 @@ pub trait Host: Send + Sync {
     fn run_limit_support(&self) -> RunLimitSupport {
         RunLimitSupport::default()
     }
+
+    fn session_run_limit_support(
+        &self,
+        _reference: &str,
+        _launch: Option<&Launch>,
+    ) -> RunLimitSupport {
+        self.run_limit_support()
+    }
     /// The newest prompt this host refused before its first model step: the user
     /// message it was given as, and the error the host reported. None by default.
     async fn refused_prompt(&self, _key: &str, _session: &SessionId) -> Option<(String, Value)> {
@@ -867,6 +929,74 @@ pub trait Host: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn pi_session_launch_lease_follows_the_store_commit_exactly_once() {
+        use super::{LaunchCommit, LaunchLease};
+        use crate::runner::stand_in::{fixture, owner};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Arc,
+        };
+
+        #[derive(Debug)]
+        struct Lease(Arc<(AtomicUsize, AtomicUsize)>);
+        impl LaunchLease for Lease {
+            fn committed(self: Box<Self>) {
+                self.0 .0.fetch_add(1, SeqCst);
+            }
+        }
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                self.0 .1.fetch_add(1, SeqCst);
+            }
+        }
+
+        let f = fixture();
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        f.call(
+            &binding,
+            "session.send",
+            serde_json::json!({"prompt":"one", "send_id":"first"}),
+        )
+        .await
+        .unwrap();
+        f.handover_finished(&reference).await;
+        let mut record = f.runner.session(&reference).unwrap().unwrap();
+        let counts = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        record.launch_commit = LaunchCommit::new(Lease(counts.clone()));
+        let cloned = record.clone();
+        let failed = f.runner.store.write(&reference, |tx| {
+            tx.put_session(&record, 1)?;
+            assert_eq!(counts.0.load(SeqCst), 0);
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(failed.is_err());
+        assert_eq!(counts.0.load(SeqCst), 0);
+        assert!(!cloned.launch_commit.pending());
+        assert_eq!(
+            counts.1.load(SeqCst),
+            1,
+            "rollback retires the lease even while another clone lives"
+        );
+        record.launch_commit = LaunchCommit::new(Lease(counts.clone()));
+        let cloned = record.clone();
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&record, 2))
+            .unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&cloned, 3))
+            .unwrap();
+        assert_eq!(counts.0.load(SeqCst), 1);
+        assert_eq!(counts.1.load(SeqCst), 2);
+        assert!(serde_json::to_value(record)
+            .unwrap()
+            .get("launch_commit")
+            .is_none());
+    }
+
     use super::Launch;
     use serde_json::json;
 

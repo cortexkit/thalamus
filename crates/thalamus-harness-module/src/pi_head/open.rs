@@ -7,6 +7,8 @@ use rand::RngCore;
 use std::path::Path;
 
 mod intake;
+#[cfg(unix)]
+mod session;
 
 pub(crate) const PROTOCOL_VERSION: u64 = 4;
 
@@ -320,7 +322,7 @@ impl Endpoint {
         if let Some(loader) = self.loader.get() {
             loader.hear(session, headers);
         }
-        self.loader_answer(path, self.admitted(path, value).await)
+        self.loader_answer(path, self.admitted(path, value, None).await)
     }
 
     /// A request from a held Pi's extension, which reached the module through the Pi's
@@ -370,11 +372,25 @@ impl Endpoint {
             return (StatusCode::NOT_FOUND, json!({"error":"unknown_route"}));
         }
         let session = value["session_id"].as_str().unwrap_or_default();
+        #[cfg(unix)]
+        if self.host.session_generation(hash).is_some() {
+            if path == shim_v4::PI_OPEN
+                && !value["launch"]
+                    .as_str()
+                    .is_some_and(|token| crate::pi_head::launch_hash(token) == hash)
+            {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error":"pi_head_not_hosted"}),
+                );
+            }
+            return self.admitted(&path, value, Some(hash)).await;
+        }
         // A held Pi's report queue for its own session comes before that session is
         // bound again: the session's recovery may be waiting for it, and the extension
         // sends it before anything else, its attach included.
         if path == shim_v4::PI_OUTBOX && self.host.holds_session(hash, session) {
-            return self.admitted(&path, value).await;
+            return self.admitted(&path, value, None).await;
         }
         if path != shim_v4::PI_OPEN && !self.host.bound_to(session, hash) {
             // Between a holder's `hello` and the end of its Pi's adoption, or of the
@@ -395,7 +411,7 @@ impl Endpoint {
             }
             return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
         }
-        self.admitted(&path, value).await
+        self.admitted(&path, value, None).await
     }
 
     /// Whether a request from the held Pi whose launch token hashes to `hash`, for Pi
@@ -414,9 +430,11 @@ impl Endpoint {
     }
 
     /// A request already admitted by its credential.
-    async fn admitted(&self, path: &str, value: Value) -> (StatusCode, Value) {
+    async fn admitted(&self, path: &str, value: Value, hash: Option<&str>) -> (StatusCode, Value) {
         #[cfg(unix)]
-        let generation = if path == shim_v4::PI_OPEN {
+        let generation = if let Some(hash) = hash {
+            self.host.session_generation(hash)
+        } else if path == shim_v4::PI_OPEN {
             value["launch"].as_str().and_then(|token| {
                 self.host
                     .session_generation(&crate::pi_head::launch_hash(token))
@@ -424,9 +442,24 @@ impl Endpoint {
         } else {
             None
         };
-        let reply = self.admitted_request(path, value).await;
+        #[cfg(not(unix))]
+        let _ = hash;
+        // A holder may exit between the first lookup and admission. An old route
+        // must not fall through to a different session once its generation is gone.
         #[cfg(unix)]
-        if let Some(generation) = generation {
+        if hash.is_some() && generation.is_none() {
+            return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
+        }
+        let reply = self
+            .admitted_request(
+                path,
+                value,
+                #[cfg(unix)]
+                generation.as_deref(),
+            )
+            .await;
+        #[cfg(unix)]
+        if let Some(generation) = generation.filter(|_| path == shim_v4::PI_OPEN) {
             let (status, body) = &reply;
             if !status.is_success() || body["accepted"] == false {
                 generation.refuse(
@@ -440,7 +473,12 @@ impl Endpoint {
         reply
     }
 
-    async fn admitted_request(&self, path: &str, value: Value) -> (StatusCode, Value) {
+    async fn admitted_request(
+        &self,
+        path: &str,
+        value: Value,
+        #[cfg(unix)] generation: Option<&crate::pi_hosted::on_demand::Generation>,
+    ) -> (StatusCode, Value) {
         let arrived = std::time::Instant::now();
         let session = value["session_id"].as_str().unwrap_or_default();
         // Refused before any handler runs, as "module unavailable" rather than as a route's
@@ -468,14 +506,40 @@ impl Endpoint {
                 harness: crate::pi_head::HARNESS,
                 session,
             });
-        if self.runner.pending_native_stop(&reference).unwrap_or(true) {
+        #[cfg(unix)]
+        let reference = if let Some(generation) = generation {
+            if path != shim_v4::PI_OPEN {
+                if generation.native_id().as_deref() != Some(session) {
+                    return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
+                }
+                if !generation.is_active() {
+                    return self.before_session_commit(generation, path, &value);
+                }
+            }
+            generation.request.launch.session_ref.clone()
+        } else {
+            reference
+        };
+        #[cfg(unix)]
+        let provisional_open =
+            path == shim_v4::PI_OPEN && generation.is_some_and(|g| !g.is_active());
+        #[cfg(not(unix))]
+        let provisional_open = false;
+        if !provisional_open && self.runner.pending_native_stop(&reference).unwrap_or(true) {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": crate::pi_head::RECOVERING}),
             );
         }
         let result = if path == shim_v4::PI_OPEN {
-            self.open(value.clone()).await
+            #[cfg(unix)]
+            let result = match generation {
+                Some(generation) => self.open_session(generation, &value).await,
+                None => self.open(value.clone()).await,
+            };
+            #[cfg(not(unix))]
+            let result = self.open(value.clone()).await;
+            result
         } else {
             // An extension that keeps a report queue sends it to this instance before
             // anything else of the session: until then it is answered `503 recovering`,
@@ -497,6 +561,12 @@ impl Endpoint {
             let handled = std::sync::atomic::AtomicU64::new(0);
             let handle = || async {
                 let started = std::time::Instant::now();
+                #[cfg(unix)]
+                if let Some(generation) = generation.filter(|_| path == shim_v4::WATCH) {
+                    if value["after_seq"].as_u64().is_some() && generation.take_first_watch() {
+                        return self.committed_session_watch(&reference, &value).await;
+                    }
+                }
                 let answer = self.request(&reference, session, path, value.clone()).await;
                 handled.store(
                     micros(started.elapsed()),
@@ -1152,13 +1222,6 @@ impl Endpoint {
                 .refuse_unnamed_launch(&session_file, "pi_head_not_hosted");
             return Err("pi_head_not_hosted");
         };
-        #[cfg(unix)]
-        if let Some(generation) = self
-            .host
-            .session_generation(&crate::pi_head::launch_hash(&launch))
-        {
-            return generation.check_open(&value);
-        }
         if let Err(reason) = self.host.check_launch(&launch, &session_file) {
             if reason != crate::pi_head::RECOVERING {
                 self.host.refuse_launch(&launch, reason);

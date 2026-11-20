@@ -5,7 +5,7 @@ use super::*;
 
 #[cfg(test)]
 tokio::task_local! {
-    pub(super) static SEND_RECORDED_BARRIER:
+    pub(crate) static SEND_RECORDED_BARRIER:
         std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
 }
 use crate::management::{Bootstrap, OpenModel, SessionScope};
@@ -1132,10 +1132,12 @@ impl Runner {
             &super::run_params::parse(&object)?,
             record.as_ref().map(|s| &*s.frozen),
             match record.as_ref() {
-                Some(session) => self.host_for(session)?.run_limit_support(),
+                Some(session) => self
+                    .host_for(session)?
+                    .session_run_limit_support(&session_ref, Some(&session.launch)),
                 None => self
                     .host_for_harness(binding.harness())?
-                    .run_limit_support(),
+                    .session_run_limit_support(&session_ref, None),
             },
         )?;
         if let Some(session) = record.as_ref().filter(|session| {
@@ -1747,15 +1749,16 @@ impl Runner {
         // else the plan's; either must be one the host can select in this folder.
         if head_selection {
             if let Some(named) = &model {
-                if self
-                    .session_io(
-                        session_ref,
-                        guard,
-                        selected_host.model_route(named, &project_root),
-                    )
-                    .await?
-                    .map_err(super::head_selection::models_unknown)?
-                    .is_none()
+                if !selected_host.checks_launch_model(session_ref)
+                    && self
+                        .session_io(
+                            session_ref,
+                            guard,
+                            selected_host.model_route(named, &project_root),
+                        )
+                        .await?
+                        .map_err(super::head_selection::models_unknown)?
+                        .is_none()
                 {
                     return Err(super::head_selection::send_model_refusal());
                 }
@@ -1799,6 +1802,23 @@ impl Runner {
         }
         let key = format!("runner:{session_ref}:{lineage_no}");
         let agent = crate::session_events::session_agent(scope.as_ref(), binding.stamp.as_ref());
+        let structured = structured
+            .as_ref()
+            .map(super::structured::Frozen::new)
+            .transpose()?;
+        let in_place = selected_host.reinstalls_in_place();
+        let open_surface = in_place.then(|| {
+            let mut surface = json!({
+                "generation": admitted.as_ref().map_or(0, |a| a.baseline.applied_generation),
+                "system_text": bootstrap.system,
+                "tools": admitted.as_ref().filter(|_| !limits.no_tools)
+                    .map(|a| a.tool_definitions.as_slice()).unwrap_or_default(),
+            });
+            if let Some(frozen) = &structured {
+                surface = super::structured::apply_surface(surface, frozen);
+            }
+            serde_json::from_value(surface).expect("admission constructs a launch surface")
+        });
         let launch = host::Launch {
             session_ref: session_ref.to_owned(),
             project_root: project_root.clone(),
@@ -1818,6 +1838,7 @@ impl Runner {
             agent,
             host_text_rules: selected_host.host_text_rules(),
             private_host_paths: None,
+            open_surface,
         };
         let offered = admitted
             .as_ref()
@@ -1856,7 +1877,6 @@ impl Runner {
         };
         // A host that installs the plan's tools itself (`reinstalls_in_place`) is given
         // admission's own tools, which the module runs: there is no second fetch to drift.
-        let in_place = selected_host.reinstalls_in_place();
         let mut launched = launched;
         if in_place {
             launched.registrations = admitted
@@ -1961,6 +1981,8 @@ impl Runner {
         );
         let mut launch = launch;
         launch.native_id = Some(launched.session.native_id.clone());
+        launch.private_host_paths = launched.private_host_paths;
+        launch.open_surface = None;
         let session = SessionRecord {
             harness: binding.harness().to_owned(),
             project_root,
@@ -1975,6 +1997,7 @@ impl Runner {
                 .is_some_and(|stamp| stamp.kind == subc_protocol::scope::ScopeKind::Head),
             key,
             launch,
+            launch_commit: launched.commit,
             host: Some(launched.session),
             content: launched.content,
             registrations: launched.registrations,
@@ -2111,10 +2134,7 @@ impl Runner {
             client_message_id(&object)?,
             route_decision_id(&object)?,
             first_model,
-            structured
-                .as_ref()
-                .map(super::structured::Frozen::new)
-                .transpose()?,
+            structured,
             Some(interactive),
             Some(reference_slots),
             super::attachments::upload_ids(&object)?,

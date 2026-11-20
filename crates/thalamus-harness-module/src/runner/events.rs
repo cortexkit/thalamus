@@ -636,6 +636,11 @@ impl Runner {
                 &json!({"error":"plan_stale"}),
             ));
         }
+        session.launch.native_id = Some(launched.session.native_id.clone());
+        if let Some(paths) = launched.private_host_paths {
+            session.launch.private_host_paths = Some(paths);
+        }
+        session.launch_commit = launched.commit;
         session.host = Some(launched.session);
         session.content = launched.content.or(session.content.take());
         session.host_model = launched.model;
@@ -4699,6 +4704,7 @@ pub(crate) fn carry_concurrent_writes(
         readers: _,
         step_items: _,
         launch: _,
+        launch_commit: _,
         frozen: _,
         registrations: _,
         registrations_generation: _,

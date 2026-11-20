@@ -545,6 +545,7 @@ fn launch(dir: &std::path::Path, native: Option<&str>) -> Launch {
         agent: None,
         host_text_rules: None,
         private_host_paths: None,
+        open_surface: None,
     }
 }
 

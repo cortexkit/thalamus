@@ -41,6 +41,15 @@ fn promote_route(caller: &str) -> String {
 }
 
 impl Tx<'_> {
+    #[cfg(unix)]
+    pub(crate) fn holds_pi_step_answer(&self) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_request_answers WHERE session_ref=?1 AND route=?2)",
+            params![self.session_ref, crate::bridge::shim_v4::PI_STEP],
+            |row| row.get(0),
+        )
+    }
+
     /// The answer kept for the session's request `request_id` on `route`, when it was kept
     /// under restore epoch `epoch` and plan generation `plan`; `None` otherwise, including
     /// for one kept under another epoch or plan.

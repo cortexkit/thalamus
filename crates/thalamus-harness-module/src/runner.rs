@@ -67,6 +67,8 @@ mod run_params;
 mod run_request_facts;
 mod scenario_copy;
 mod send;
+#[cfg(all(test, unix))]
+pub(crate) use send::SEND_RECORDED_BARRIER;
 pub(crate) mod send_events;
 mod session_change;
 mod session_lock;
@@ -1503,6 +1505,8 @@ pub(crate) struct SessionRecord {
     /// The manager caller key the private host is launched under.
     pub key: String,
     pub launch: host::Launch,
+    #[serde(skip)]
+    pub launch_commit: host::LaunchCommit,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<SessionHandle>,
     /// Where the host keeps this session's messages, learned when it launched. Kept
@@ -2708,6 +2712,11 @@ impl Runner {
     #[cfg(test)]
     pub(crate) async fn handover_finished_for_test(&self, reference: &str) {
         drop(self.send_gate(reference).await);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) async fn observe_for_test(&self, reference: &str) {
+        self.observe(reference).await;
     }
 
     /// Serialize session admission and sends, including duplicate send-id checks,

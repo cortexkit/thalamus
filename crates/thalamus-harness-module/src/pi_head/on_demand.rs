@@ -1,0 +1,381 @@
+use super::*;
+use crate::pi_hosted::{
+    self,
+    on_demand::{Generation, PendingLaunch, SessionLaunch, Started},
+    sessions::{choose_paths, SessionPaths},
+};
+use crate::runner::host::{LaunchCommit, LaunchLease};
+use std::sync::Weak;
+
+fn refused(code: &str) -> Value {
+    json!({"ok":false,"error":code})
+}
+
+pub(super) fn session_file_missing(file: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(file), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn check_file(file: &Path, launch: &Launch, taken_nothing: bool) -> Result<bool, &'static str> {
+    let absent = session_file_missing(file);
+    let Some(expected) = launch.native_id.as_ref() else {
+        return absent.then_some(true).ok_or("pi_session_path_taken");
+    };
+    if absent {
+        return taken_nothing.then_some(true).ok_or("pi_session_file_lost");
+    }
+    let same = std::fs::symlink_metadata(file).is_ok_and(|file| file.is_file())
+        && thalamus_harness_pi::session_file::read_header(file)
+            .is_some_and(|header| header["id"] == expected.0);
+    same.then_some(false).ok_or("pi_session_file_lost")
+}
+
+impl Generation {
+    pub(super) fn check_native_id(
+        &self,
+        runner: &crate::runner::Runner,
+        id: &str,
+    ) -> Result<(), &'static str> {
+        if let Some(bound) = self.native_id() {
+            return (bound == id).then_some(()).ok_or("pi_session_mismatch");
+        }
+        let launch = &self.request.launch;
+        let rebind = check_file(
+            &self.request.paths.session_file,
+            launch,
+            launch.native_id.is_some()
+                && runner
+                    .pi_took_nothing(&launch.session_ref)
+                    .map_err(|_| RECOVERING)?,
+        )?;
+        if !rebind && launch.native_id.as_ref().is_some_and(|bound| bound.0 != id) {
+            return Err("pi_session_mismatch");
+        }
+        Ok(())
+    }
+}
+
+struct Activate {
+    pending: PendingLaunch,
+    endpoint: Weak<open::Endpoint>,
+    order: Value,
+}
+
+impl std::fmt::Debug for Activate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Activate")
+            .field(&self.pending.generation().id())
+            .finish()
+    }
+}
+
+impl LaunchLease for Activate {
+    fn committed(self: Box<Self>) {
+        let Self {
+            pending,
+            endpoint,
+            order,
+        } = *self;
+        let generation = pending.generation().clone();
+        let after = endpoint.clone();
+        let active = generation.clone();
+        pending.commit_then(
+            async move {
+                if let Some(endpoint) = endpoint.upgrade() {
+                    endpoint.flush_session_open(&generation, &order).await;
+                }
+            },
+            move || {
+                if let Some(endpoint) = after.upgrade() {
+                    endpoint.session_activated(&active);
+                }
+            },
+        );
+    }
+}
+
+impl PiHeadHost {
+    pub(super) fn on_demand_for(&self, key: &str, session: &SessionId) -> Option<Arc<Generation>> {
+        self.session_generations
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(Weak::upgrade)
+            .find(|g| g.request.key == key && g.native_id().as_deref() == Some(&session.0))
+    }
+
+    pub(crate) fn forget_on_demand_binding(&self, generation: &Generation) {
+        let key = &generation.request.key;
+        let removed = {
+            let mut attached = self.attached.lock().unwrap();
+            if attached
+                .get(key)
+                .and_then(|current| current.rpc.as_ref())
+                .is_some_and(|(hash, _)| hash == generation.id())
+            {
+                attached.remove(key)
+            } else {
+                None
+            }
+        };
+        self.let_go_pi_hashed(generation.id());
+        if let Some(removed) = removed {
+            if let Some(liveness) = self.liveness.read().unwrap().as_ref() {
+                liveness.detached(&removed.session.0);
+            }
+        }
+    }
+
+    pub(super) async fn launch_on_demand(
+        &self,
+        key: &str,
+        launch: &Launch,
+    ) -> Result<Option<Launched>, Value> {
+        let attached = self.attached.lock().unwrap().get(key).map(|current| {
+            (
+                current.rpc.as_ref().map(|(hash, _)| hash.clone()),
+                current.model.model.clone(),
+            )
+        });
+        if let Some((hash, model)) = attached {
+            match hash
+                .as_deref()
+                .and_then(|hash| self.session_generation(hash))
+            {
+                Some(generation) if generation.is_active() => {
+                    return Ok(Some(launched(
+                        &generation,
+                        Some(model),
+                        false,
+                        LaunchCommit::default(),
+                    )?));
+                }
+                None if launch.private_host_paths.is_none() => return Ok(None),
+                _ => {}
+            }
+        }
+        let Some(supervisor) = self.session_supervisor() else {
+            return Ok(None);
+        };
+        let data = supervisor.data();
+        if launch.private_host_paths.is_none()
+            && (launch.native_id.is_some() || listed_reference(data, &launch.session_ref))
+        {
+            return Ok(None);
+        }
+        supervisor.await_startup().await?;
+        if self
+            .held_keys
+            .lock()
+            .unwrap()
+            .get(key)
+            .is_some_and(|identity| !thalamus_harness::process_identity::proven_gone(identity))
+            && !self
+                .attached
+                .lock()
+                .unwrap()
+                .get(key)
+                .is_some_and(|attached| attached.rpc.is_some())
+        {
+            return Err(refused("resume_unsupported"));
+        }
+        let runner = supervisor
+            .runner()
+            .ok_or_else(|| refused("module_stopping"))?;
+        let (paths, taken_nothing) = match &launch.private_host_paths {
+            Some(stored) => {
+                let component = stored
+                    .session_dir
+                    .file_name()
+                    .ok_or_else(|| refused("pi_session_file_lost"))?;
+                let root =
+                    std::fs::canonicalize(data).map_err(|_| refused("pi_session_file_lost"))?;
+                if stored.session_dir.parent() != Some(root.join("pi-sessions").as_path())
+                    || !std::fs::canonicalize(&stored.session_dir)
+                        .is_ok_and(|dir| dir == stored.session_dir)
+                {
+                    return Err(refused("pi_session_file_lost"));
+                }
+                (
+                    SessionPaths {
+                        host_id: stored.holder_id.clone(),
+                        session_file: stored.session_dir.join("session.jsonl"),
+                        launch_dir: data.join("pi-session-launch").join(component),
+                    },
+                    runner
+                        .pi_took_nothing(&launch.session_ref)
+                        .map_err(|_| refused(RECOVERING))?,
+                )
+            }
+            None => (
+                choose_paths(data, key).map_err(|_| refused("pi_session_path_taken"))?,
+                true,
+            ),
+        };
+        check_file(&paths.session_file, launch, taken_nothing).map_err(refused)?;
+        let surface = match &launch.open_surface {
+            Some(surface) => surface.clone(),
+            None => serde_json::from_value(
+                runner
+                    .surface_on_record(&launch.session_ref)
+                    .map_err(|_| refused(RECOVERING))?,
+            )
+            .map_err(|_| refused("invalid_surface"))?,
+        };
+        let endpoint = supervisor
+            .endpoint()
+            .ok_or_else(|| refused("host_unavailable"))?;
+        let request = SessionLaunch {
+            key: key.to_owned(),
+            paths,
+            launch: launch.clone(),
+            surface,
+        };
+        let pending = match supervisor
+            .start(request, || {
+                crate::settings::read(&crate::settings::user_path())
+                    .unwrap_or_default()
+                    .pi
+                    .sessions_max
+            })
+            .await?
+        {
+            Started::Existing(generation) => {
+                return Ok(Some(launched(
+                    &generation,
+                    self.attached_model(key),
+                    false,
+                    LaunchCommit::default(),
+                )?))
+            }
+            Started::Pending(pending) => pending,
+        };
+        let ready = pending.ready().await?;
+        let generation = pending.generation().clone();
+        let Some(metadata) = generation.open_metadata.get() else {
+            return Err(pending.fail("pi_start_failed").await);
+        };
+        let model = launch.model.as_ref().unwrap_or(&metadata.model.model);
+        let switch = *model != metadata.model.model;
+        let configured = async {
+            match launch.variant.as_deref() {
+                None => ready
+                    .rpc
+                    .reset_level(&model.provider, &model.id, switch)
+                    .await
+                    .map_err(|_| ()),
+                Some(level) => {
+                    if !crate::pi_hosted::rpc::THINKING_LEVELS.contains(&level) {
+                        return Err(());
+                    }
+                    if switch {
+                        ready
+                            .rpc
+                            .set_model(&model.provider, &model.id)
+                            .await
+                            .map_err(|_| ())?;
+                    }
+                    match ready.rpc.set_thinking_level(level).await.map_err(|_| ())? {
+                        Some(running) if running != level => Err(()),
+                        _ => Ok(()),
+                    }
+                }
+            }
+        }
+        .await;
+        if configured.is_err() {
+            return Err(pending.fail("pi_model_failed").await);
+        }
+        let session = SessionId(ready.native_id);
+        if self
+            .attach(
+                key,
+                &launch.session_ref,
+                session.clone(),
+                metadata.model.clone(),
+            )
+            .is_err()
+            || supervisor
+                .host()
+                .bind_launch_hash(
+                    generation.id(),
+                    key,
+                    &session,
+                    &generation.working_dir.to_string_lossy(),
+                )
+                .is_err()
+        {
+            self.detach(key, &session);
+            return Err(pending.fail("pi_session_mismatch").await);
+        }
+        self.set_answers_forks(key, metadata.forks);
+        self.associate_session_file(key, generation.request.paths.session_file.clone());
+        let lease = LaunchCommit::new(Activate {
+            pending,
+            endpoint,
+            order: ready.tool_order,
+        });
+        Ok(Some(launched(
+            &generation,
+            Some(model.clone()),
+            launch.native_id.is_none(),
+            lease,
+        )?))
+    }
+
+    fn attached_model(&self, key: &str) -> Option<OpenModel> {
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|attached| attached.model.model.clone())
+    }
+}
+
+fn launched(
+    generation: &Generation,
+    model: Option<OpenModel>,
+    created: bool,
+    commit: LaunchCommit,
+) -> Result<Launched, Value> {
+    let session = generation
+        .native_id()
+        .ok_or_else(|| refused("pi_start_failed"))?;
+    Ok(Launched {
+        session: SessionHandle {
+            native_id: NativeSessionId(session.clone()),
+            id: SessionId(session.clone()),
+            host: HostHandle {
+                id: HostId(generation.id().to_owned()),
+                harness: HarnessIdentity::Pi,
+            },
+        },
+        registrations: vec![],
+        model,
+        content: Some(ContentLocator::Pi {
+            file: generation.request.paths.session_file.clone(),
+            session,
+        }),
+        created,
+        private_host_paths: generation.request.launch.private_host_paths.clone(),
+        commit,
+    })
+}
+
+pub(super) fn listed_reference(data: &Path, reference: &str) -> bool {
+    pi_hosted::read_records(&pi_hosted::folder(data))
+        .0
+        .values()
+        .any(|record| {
+            thalamus_harness_pi::session_file::read_header(&record.session_file)
+                .and_then(|header| {
+                    Some(cortexkit_role_llm_runner::session_ref(
+                        &cortexkit_role_llm_runner::SessionIdentity {
+                            runner: crate::MODULE_ID,
+                            harness: HARNESS,
+                            session: header["id"].as_str()?,
+                        },
+                    ))
+                })
+                .is_some_and(|listed| listed == reference)
+        })
+}

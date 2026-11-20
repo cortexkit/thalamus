@@ -99,6 +99,8 @@ impl OpenRequest {
 pub(crate) mod attachments;
 pub mod core_plan;
 mod export;
+#[cfg(unix)]
+mod on_demand;
 pub mod open;
 pub(crate) mod turn_end;
 
@@ -983,7 +985,16 @@ impl PiHeadHost {
         cwd: &str,
     ) -> Result<(), crate::Error> {
         let token = launch_hash(token);
-        let token = token.as_str();
+        self.bind_launch_hash(&token, key, session, cwd)
+    }
+
+    fn bind_launch_hash(
+        self: &Arc<Self>,
+        token: &str,
+        key: &str,
+        session: &SessionId,
+        cwd: &str,
+    ) -> Result<(), crate::Error> {
         let (rpc, attach, identity) = {
             let hosted = self.hosted.lock().unwrap();
             let pi = hosted.get(token).ok_or("pi_head_not_hosted")?;
@@ -2229,6 +2240,34 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    #[cfg(unix)]
+    fn session_run_limit_support(
+        &self,
+        reference: &str,
+        launch: Option<&Launch>,
+    ) -> crate::runner::host::RunLimitSupport {
+        crate::runner::host::RunLimitSupport {
+            no_tools: match launch {
+                Some(launch) => launch.private_host_paths.is_some(),
+                None => self.checks_launch_model(reference),
+            },
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    fn checks_launch_model(&self, reference: &str) -> bool {
+        self.session_supervisor().is_some_and(|supervisor| {
+            !on_demand::listed_reference(supervisor.data(), reference)
+                && !self
+                    .attached
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|attached| attached.reference == reference)
+        })
+    }
+
     #[allow(private_interfaces)]
     fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
         Some(self)
@@ -2465,9 +2504,15 @@ impl Host for PiHeadHost {
     async fn launch(
         &self,
         key: &str,
-        _launch: &Launch,
+        launch: &Launch,
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
+        #[cfg(unix)]
+        if let Some(launched) = self.launch_on_demand(key, launch).await? {
+            return Ok(launched);
+        }
+        #[cfg(not(unix))]
+        let _ = launch;
         let attached = self
             .attached
             .lock()
@@ -2490,6 +2535,8 @@ impl Host for PiHeadHost {
                 // Pi made the session itself before it attached; this only resumes that
                 // attachment.
                 created: false,
+                private_host_paths: None,
+                commit: Default::default(),
             }),
             None => Err(
                 json!({"ok":false,"error":"resume_unsupported","message":"the Pi head is not attached; it resumes when its Pi attaches"}),
@@ -2594,6 +2641,15 @@ impl Host for PiHeadHost {
             .map_err(delivery_error)?
             .receipt;
         if receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
+        }
+        #[cfg(unix)]
+        if self
+            .on_demand_for(key, &request.session)
+            .is_some_and(|generation| !generation.is_active())
+        {
+            // Keep the prompt queued until the tools Pi reported at open have been
+            // recorded for the committed session and its run-start routes can answer.
             return Ok(receipt);
         }
         if request.class != DeliveryClass::Steer {
@@ -2841,12 +2897,15 @@ impl Host for PiHeadHost {
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        #[cfg(unix)]
+        if let Some(generation) = self.on_demand_for(key, session) {
+            generation.stop().await?;
+        }
         self.detach(key, session);
         Ok(())
     }
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
-        self.detach(key, session);
-        true
+        self.stop(key, session).await.is_ok()
     }
 
     /// A copy of the session's journal, up to its last complete line

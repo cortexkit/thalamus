@@ -93,6 +93,28 @@ test("head_connector_snapshots_the_session_before_transport", async () => {
   assert.equal(sent.session_id, "pi-session");
 });
 
+test("a send-started Pi proves its current open only on tool-order watches", async (t) => {
+  const credentials: unknown[] = [];
+  let opens = 0;
+  const tokens = ["1".repeat(64), "2".repeat(64)];
+  const module = await httpServer((request, response, body) => {
+    credentials.push(body.session_token);
+    json(response, request.url === "/pi/open"
+      ? { ...state(body), watch_session_token: true, session_token: tokens[opens++] }
+      : state(body));
+  });
+  t.after(() => module.close());
+  const connector = createHeadConnector({ link: { origin: module.url, token: TOKEN } });
+  const open = await connector.open(payload());
+  assert(!("session_token" in open));
+  connector.setToolOrder({ generation: 0, names: [] });
+  await connector.watch({ after_seq: 0 });
+  await connector.reopen();
+  await connector.watch({ after_seq: 0 });
+  assert.deepEqual(credentials, [undefined, tokens[0], undefined, tokens[1]]);
+  connector.close();
+});
+
 test("head_open_refuses_bad_responses_redirects_and_unbounded_waits", async (t) => {
   const cases = ["denied", "wrong_protocol", "wrong_request", "missing_state", "malformed", "oversized", "http_error", "redirect", "partial_body"];
   for (const mode of cases) {

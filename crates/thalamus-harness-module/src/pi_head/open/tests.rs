@@ -514,6 +514,16 @@ pub(crate) async fn head_request(
 pub(crate) fn runner(f: &Fixture) -> Arc<Runner> {
     f.endpoint.runner.clone()
 }
+
+#[cfg(unix)]
+pub(crate) fn sqlite(f: &Fixture) -> Arc<cortexkit_store::SqliteStore> {
+    f.store.clone()
+}
+
+#[cfg(unix)]
+pub(crate) fn listed_plan_calls(f: &Fixture) -> usize {
+    f.source.calls.load(Ordering::SeqCst)
+}
 /// The Pi host behind `f`'s endpoint, which the hosted-heads supervisor drives.
 pub(crate) fn host(f: &Fixture) -> Arc<PiHeadHost> {
     f.endpoint.host.clone()

@@ -36,7 +36,9 @@ async fn a_pi_setup_away_replans_the_same_step_and_confirms_it_once() {
         let value = json!({"session_id": session, "protocol_version": 4,
             "request_id": uuid::Uuid::new_v4(), "at_ms": 100, "model": "pi-model"});
         assert_eq!(
-            f.endpoint.admitted(shim_v4::PI_STEP, value.clone()).await,
+            f.endpoint
+                .admitted(shim_v4::PI_STEP, value.clone(), None)
+                .await,
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 json!({"error": "recovering"})
@@ -54,7 +56,10 @@ async fn a_pi_setup_away_replans_the_same_step_and_confirms_it_once() {
             .is_none());
         let renders = f.endpoint.runner.render_seq_for_test(&key);
         mc.failures.lock().unwrap().clear();
-        let (status, answer) = f.endpoint.admitted(shim_v4::PI_STEP, value.clone()).await;
+        let (status, answer) = f
+            .endpoint
+            .admitted(shim_v4::PI_STEP, value.clone(), None)
+            .await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert!(answer.get("plan").is_some(), "{answer}");
         assert_eq!(
@@ -64,7 +69,7 @@ async fn a_pi_setup_away_replans_the_same_step_and_confirms_it_once() {
         );
         let calls = mc.calls.lock().unwrap().len();
         assert_eq!(
-            f.endpoint.admitted(shim_v4::PI_STEP, value).await,
+            f.endpoint.admitted(shim_v4::PI_STEP, value, None).await,
             (status, answer)
         );
         assert_eq!(mc.calls.lock().unwrap().len(), calls);
@@ -97,7 +102,7 @@ async fn a_pi_request_estimated_over_the_window_goes_out_without_a_ride() {
     pi_writes(&f, &key, &[user("u1", None, &"many tokens ".repeat(2000))]);
     let value = json!({"session_id": session, "protocol_version": 4,
         "request_id": uuid::Uuid::new_v4(), "at_ms": 100, "model": "pi-model"});
-    let (status, answer) = f.endpoint.admitted(shim_v4::PI_STEP, value).await;
+    let (status, answer) = f.endpoint.admitted(shim_v4::PI_STEP, value, None).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert!(answer.get("refused").is_none(), "{answer}");
     assert!(answer.get("plan").is_some(), "{answer}");

@@ -329,6 +329,9 @@ export function createHeadConnector({
   // What the module's last answers named: the store they came from, and the run of the
   // last step with how many of its steps were answered. A report is keyed by these.
   let storeEpoch: string | undefined;
+  // For a Pi started by session.send, the tool-order report proves which open
+  // installed the tools. The holder's transport credential stays separate.
+  let watchSessionToken: string | undefined;
   let run = { id: "", steps: 0 };
   // Whether the step asked last was answered, and the renders reported since.
   let stepAnswered = false;
@@ -425,7 +428,8 @@ export function createHeadConnector({
       throw error;
     }
     if (closed) throw failure("closed");
-    const { session_token, ...state } = reply;
+    const { session_token, watch_session_token, ...state } = reply;
+    watchSessionToken = watch_session_token === true ? session_token : undefined;
     if (typeof state.store_epoch === "string") storeEpoch = state.store_epoch;
     needsDrain = true;
     // The holder checks its token; the module never sees it.
@@ -533,7 +537,8 @@ export function createHeadConnector({
     // The module holds an unchanged watch for up to 25 s before answering.
     // The first poll after a cold attach carries the order of the tools installed from
     // the open answer. Later polls can also report the order after restoring a surface.
-    watch: (payload) => route("watch", toolOrder ? { ...payload, tool_order: toolOrder } : payload, WATCH_DEADLINE_MS),
+    watch: (payload) => route("watch", toolOrder ? { ...payload, tool_order: toolOrder,
+      ...(watchSessionToken ? { session_token: watchSessionToken } : {}) } : payload, WATCH_DEADLINE_MS),
     ride: (payload) => route("ride", payload),
     hold: (payload) => route("hold", payload),
     events: (payload) => route("events", payload),

@@ -29,6 +29,28 @@ impl Runner {
         report: &Value,
         opening_generation: Option<u64>,
     ) -> Result<(), Refusal> {
+        self.report_pi_order(session_ref, report, opening_generation, None)
+            .await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn report_pi_tool_order_bound(
+        &self,
+        session_ref: &str,
+        report: &Value,
+        host: &str,
+    ) -> Result<(), Refusal> {
+        self.report_pi_order(session_ref, report, None, Some(host))
+            .await
+    }
+
+    async fn report_pi_order(
+        &self,
+        session_ref: &str,
+        report: &Value,
+        opening_generation: Option<u64>,
+        host: Option<&str>,
+    ) -> Result<(), Refusal> {
         let report = serde_json::from_value::<PiToolOrder>(report.clone()).ok();
         if report.is_none() && opening_generation.is_none() {
             return Ok(());
@@ -37,6 +59,14 @@ impl Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(());
         };
+        if host.is_some_and(|expected| {
+            session
+                .host
+                .as_ref()
+                .is_none_or(|handle| handle.host.id.0 != expected)
+        }) {
+            return Ok(());
+        }
         let generation = session.baseline.applied_generation;
         let mut orders = self.pi_tool_orders.lock().unwrap();
         if let Some(report) = report.filter(|report| report.generation == generation) {
