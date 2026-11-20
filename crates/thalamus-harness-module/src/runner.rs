@@ -800,10 +800,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
 /// grant is served on `session.head` (`head_sender`); its named readers are admitted to
 /// reads (`app_readers`).
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
-    // Expose the group to real-host tests without enabling discovery in shipping builds.
-    #[cfg(any(test, feature = "test-support"))]
     groups::STRUCTURED_OUTPUT,
-    #[cfg(any(test, feature = "test-support"))]
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
     groups::ADOPT,

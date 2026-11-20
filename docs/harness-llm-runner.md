@@ -407,11 +407,10 @@ prompt.
 
 ## Structured results (`structured_output`)
 
-On OpenCode 2 a send may carry `structured_output {mode, schema, name?}` (llm-runner
-§9.4). The first send of a run freezes it; a later send of the same run must carry the same
-member or none, and a different one is refused naming the field. Pi and Claude Code
-sessions declare neither `structured_output` nor `submit_streamed_siblings`, and refuse
-the member.
+On OpenCode 2 and Claude Code a send may carry `structured_output {mode, schema, name?}`
+(llm-runner §9.4). The first send of a run freezes it; a later send of the same run must
+carry the same member or none, and a different one is refused naming the field. Pi sessions
+declare neither `structured_output` nor `submit_streamed_siblings`, and refuse the member.
 
 - **`submit_tool`.** The run's tools gain `submit_result`, whose input schema is the
   frozen schema, in every request of the run. The run's first `submit_result` call is
@@ -433,6 +432,27 @@ the member.
 - **Restarts.** The counted submit, the skipped calls and the run's end are written in one
   commit when the step's stored reply comes in, so a module restart rebuilds the same
   outcome from what OpenCode stored.
+
+On Claude Code the same rules hold, with these host differences:
+
+- **Tools.** `submit_result` is served by the module's MCP server with the run's other
+  tools. Claude Code starts read-only calls while the reply still streams, so which calls
+  come after the counted `submit_result` is decided by the order their blocks streamed
+  through the gateway, not by the order the calls arrive.
+- **Ending the turn.** The gateway holds the request that carries the counted
+  `submit_result`'s result, the module interrupts Claude Code's turn on stdin, and the held
+  request is then refused. No request reaches the provider after the submit step, and the
+  run ends `completed`.
+- **Later requests.** Claude Code records `[Request interrupted by user]` after that tool
+  result and sends it with every later request of the session. The gateway leaves it out
+  of each one, so a follow-up prompt doesn't read as a person stopping the agent.
+- **`final_text`.** The schema instruction is added to the system text the gateway sends
+  for that run's requests.
+- **Restarts.** The commit is rebuilt from Claude Code's session file.
+
+On every host, a run that ends `interrupted` because the host interrupted its own turn
+while its process kept running carries the reason `host_interrupted`. `host_exited` means
+the host process exited.
 
 ## Auth-plugin account questions
 
