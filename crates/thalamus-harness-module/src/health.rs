@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, RwLock, Weak,
+        Arc, Mutex, RwLock, Weak,
     },
     time::Duration,
 };
@@ -16,6 +16,7 @@ const LEASE_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 struct Readiness {
     high_water: Option<Value>,
+    agent_streams: Weak<Mutex<Option<String>>>,
     store: Option<String>,
     /// Why the startup write of the backup catalog failed. Reported beside the other
     /// components but deliberately kept out of the aggregate verdict: a module that
@@ -76,6 +77,7 @@ impl Default for Health {
             observed: AtomicU64::new(0),
             readiness: RwLock::new(Readiness {
                 high_water: None,
+                agent_streams: Weak::new(),
                 store: Some("store not opened".into()),
                 catalog: None,
                 scan_cache: None,
@@ -125,6 +127,12 @@ impl Health {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .high_water = Some(metrics);
+    }
+    pub(crate) fn agent_streams(&self, producer: &crate::agent_streams::Producer) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_streams = Arc::downgrade(&producer.stopped);
     }
     pub fn session_events(&self, publisher: &std::sync::Arc<crate::session_events::Publisher>) {
         self.readiness
@@ -438,6 +446,10 @@ impl Health {
             "opencode_sign_in":component(&sign_in),
             "moved_rows":component(&moved_rows),
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
+        if let Some(stopped) = r.agent_streams.upgrade() {
+            let reason = stopped.lock().unwrap_or_else(|p| p.into_inner());
+            metrics["components"]["agent_streams"] = component(&reason);
+        }
         if r.native_tools_configured {
             metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
         }

@@ -3,7 +3,14 @@
 //! channel or fallback launch nonce, calls answer `caller_forbidden` before sending.
 use super::door::{DoorError, Transport};
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
@@ -29,6 +36,7 @@ pub struct SubcDoor {
     connection_file: PathBuf,
     attested: bool,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
+    unavailable: AtomicBool,
 }
 
 impl SubcDoor {
@@ -37,6 +45,15 @@ impl SubcDoor {
             connection_file,
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
             consumer: tokio::sync::Mutex::new(None),
+            unavailable: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn attested_for_test(connection_file: PathBuf) -> Self {
+        Self {
+            attested: true,
+            ..Self::new(connection_file, None)
         }
     }
 
@@ -57,6 +74,29 @@ impl SubcDoor {
         );
         *slot = Some(consumer.clone());
         Ok(consumer)
+    }
+
+    fn report(
+        &self,
+        method: &str,
+        params: &Value,
+        elapsed: Duration,
+        result: &Result<Value, DoorError>,
+    ) {
+        match result {
+            Err(error) if error.code == "unavailable" => {
+                if !self.unavailable.swap(true, Ordering::Relaxed) {
+                    tracing::info!(target: "agent_streams", reason = %error.message,
+                        "session-door unavailable; retrying in the background");
+                }
+            }
+            result => {
+                self.unavailable.store(false, Ordering::Relaxed);
+                if let Err(error) = result {
+                    log_failure(method, params, elapsed, error);
+                }
+            }
+        }
     }
 }
 
@@ -93,9 +133,7 @@ impl Transport for SubcDoor {
             reply_result(method, &reply)
         }
         .await;
-        if let Err(error) = &result {
-            log_failure(method, &params, started.elapsed(), error);
-        }
+        self.report(method, &params, started.elapsed(), &result);
         result
     }
 }
@@ -104,6 +142,12 @@ impl Transport for SubcDoor {
 /// detail; anything else (the daemon refused the route, the call timed out) is
 /// `unavailable`, which retries.
 fn call_failure(error: &CallError) -> DoorError {
+    if let Some(body) = error.route_open_refusal() {
+        return DoorError::new(
+            "unavailable",
+            truncated(&format!("{}: {}", body.code, body.message)),
+        );
+    }
     match error {
         CallError::Module(body) => DoorError {
             code: body.code.clone(),
@@ -136,7 +180,7 @@ fn truncated(text: &str) -> String {
     text.chars().take(TEXT_LIMIT).collect()
 }
 
-/// One warning per failed call, naming where in the stream it was. The request's
+/// A warning for a door refusal other than `unavailable`. The request's
 /// `bytes` are reduced to a count: payloads never reach the log.
 fn log_failure(method: &str, params: &Value, elapsed: Duration, error: &DoorError) {
     let container = params.get("sessionRef").and_then(|value| value.as_str());

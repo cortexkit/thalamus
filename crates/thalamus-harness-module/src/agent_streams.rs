@@ -9,8 +9,8 @@
 //!
 //! One background task produces every stream ([`producer`]). It never runs on a step or
 //! turn path, never holds a session's lock across an Engram call, and reads harness data
-//! with its own read-only handles. It is off unless the configuration's `agent_streams`
-//! section turns it on.
+//! with its own read-only handles. The module starts it for every agent head; it backs
+//! off when Engram's door is unavailable.
 pub mod command;
 pub(crate) mod cursor;
 pub mod door;
@@ -193,7 +193,7 @@ pub async fn serve_restore(
     let Some(restorer) = restorer else {
         return Err((
             "unavailable",
-            "agent streams are off in this module's configuration".into(),
+            "the agent stream restorer is not running".into(),
         ));
     };
     #[derive(serde::Deserialize)]

@@ -2,7 +2,7 @@
 //! resend after Engram loses bytes, pacing, snapshots with their checkpoint and trim,
 //! Stop codes, a restored store, and rebuilding missing harness data.
 use super::cursor::Position;
-use super::door::Door;
+use super::door::{Door, DoorError, Transport};
 use super::frame::{self, Decoder, Kind};
 use super::producer::{Driver, Head, Heads, Hosts, Parts};
 use super::restore::Replay;
@@ -73,10 +73,14 @@ fn rig(door: StandInDoor) -> Rig {
 
 impl Rig {
     fn driver(&self, pacing: Pacing, restored: bool) -> Driver {
+        self.driver_with(self.door.clone(), pacing, restored)
+    }
+
+    fn driver_with(&self, door: Arc<dyn Transport>, pacing: Pacing, restored: bool) -> Driver {
         let stops = self.stops.clone();
         Driver::new(Parts {
             store: self.store.clone(),
-            door: self.door.clone(),
+            door,
             heads: self.heads.clone(),
             hosts: self.hosts.clone(),
             pacing,
@@ -494,6 +498,91 @@ async fn stop_codes_are_never_retried() {
             "{code}"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_door_backs_off_and_logs_once() {
+    use serde_json::Value;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ObservedDoor(live::SubcDoor, AtomicUsize);
+    #[async_trait::async_trait]
+    impl Transport for ObservedDoor {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.call(method, params).await
+        }
+    }
+
+    const OUTAGE: &str = "session-door unavailable; retrying in the background";
+    let (lines, _capture) = crate::logging::tests::Lines::of(&[
+        OUTAGE,
+        "session-door call failed",
+        "stream paused; retrying later",
+        "stream stopped",
+    ]);
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["{\"a\":1}"]);
+    let door = Arc::new(ObservedDoor(
+        live::SubcDoor::attested_for_test(rig.dir.path().join("missing-connection.json")),
+        AtomicUsize::new(0),
+    ));
+    let mut driver = rig.driver_with(door.clone(), Pacing::default(), false);
+
+    driver.round().await;
+    assert_eq!(door.1.load(Ordering::SeqCst), 1);
+    for (delay, attempts) in [(1, 2), (2, 3), (4, 4)] {
+        tokio::time::advance(Duration::from_millis(delay * 1000 - 1)).await;
+        driver.round().await;
+        assert_eq!(door.1.load(Ordering::SeqCst), attempts - 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        driver.round().await;
+        assert_eq!(door.1.load(Ordering::SeqCst), attempts);
+    }
+    assert_eq!(driver.stopped("s1"), None);
+    let logs = lines.taken();
+    assert_eq!(
+        logs.iter()
+            .map(|line| line.message.as_str())
+            .collect::<Vec<_>>(),
+        [OUTAGE]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_stream_retries_verification_before_admitting() {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["{\"a\":1}"]);
+    rig.driver(pacing(), false).settle().await;
+    append(&path, &["{\"b\":2}"]);
+    let admits = rig.door.calls("session.admit");
+    let checks = rig.door.calls("session.digest");
+    rig.door
+        .refuse_next("session.digest", "unavailable", serde_json::Value::Null);
+    let mut driver = rig.driver(Pacing::default(), true);
+
+    driver.round().await;
+    assert_eq!(rig.door.calls("session.digest"), checks + 1);
+    assert_eq!(
+        rig.door.calls("session.admit"),
+        admits,
+        "admitted in the round that failed verification"
+    );
+    tokio::time::advance(Duration::from_millis(999)).await;
+    driver.round().await;
+    assert_eq!(rig.door.calls("session.digest"), checks + 1);
+    assert_eq!(rig.door.calls("session.admit"), admits);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    driver.settle().await;
+    assert_eq!(
+        rig.door.calls("session.digest"),
+        checks + 2,
+        "never retried verification"
+    );
+    assert_eq!(rig.door.calls("session.admit"), admits + 1);
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
 }
 
 /// Our store restored to an older copy: the cursor is behind Engram. The producer checks

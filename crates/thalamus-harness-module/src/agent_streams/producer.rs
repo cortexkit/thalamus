@@ -14,7 +14,8 @@ use super::{Change, Pacing};
 use cortexkit_store::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// One session the producer streams.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +106,7 @@ impl Stream {
 /// A running producer. Dropping it stops the task.
 pub struct Producer {
     task: tokio::task::JoinHandle<()>,
+    pub(crate) stopped: Arc<Mutex<Option<String>>>,
 }
 
 impl Drop for Producer {
@@ -148,10 +150,20 @@ pub fn start(
     })
 }
 
-pub(crate) fn spawn(parts: Parts) -> Result<Producer, crate::Error> {
+pub(crate) fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
+    let stopped = Arc::new(Mutex::new(None));
+    let report = Arc::downgrade(&stopped);
+    let sink = parts.stops;
+    parts.stops = Arc::new(move |reason| {
+        if let Some(report) = report.upgrade() {
+            *report.lock().unwrap_or_else(|p| p.into_inner()) = reason.clone();
+        }
+        sink(reason);
+    });
     let mut task = task(parts)?;
     Ok(Producer {
         task: tokio::spawn(async move { task.run().await }),
+        stopped,
     })
 }
 
@@ -283,20 +295,18 @@ impl Task {
             self.swept = Some(now);
         }
         self.take_notes();
-        if self.restored {
-            self.restored = false;
-            self.recheck.extend(self.streams.keys().cloned());
-        }
-        if !self.recheck.is_empty() {
-            let keys = std::mem::take(&mut self.recheck);
-            self.check(keys).await;
-        }
+        self.check(now).await;
         let mut worked = false;
         // Steady streams first, most recently active first.
         let mut steady: Vec<(u64, String)> = self
             .streams
             .iter()
-            .filter(|(_, stream)| stream.covered() && stream.ready(now) && self.has_work(stream))
+            .filter(|(key, stream)| {
+                !self.recheck.contains(*key)
+                    && stream.covered()
+                    && stream.ready(now)
+                    && self.has_work(stream)
+            })
             .map(|(key, stream)| (stream.head.last_activity, key.clone()))
             .collect();
         steady.sort_by(|a, b| b.cmp(a));
@@ -323,7 +333,7 @@ impl Task {
                 Some(stream)
                     if !stream.covered() && !stream.covering && stream.stopped.is_none() =>
                 {
-                    return stream.ready(now).then(|| key.clone());
+                    return (!self.recheck.contains(key) && stream.ready(now)).then(|| key.clone());
                 }
                 _ => self.filling = None,
             }
@@ -331,7 +341,9 @@ impl Task {
         let next = self
             .streams
             .iter()
-            .filter(|(_, stream)| !stream.covered() && stream.ready(now))
+            .filter(|(key, stream)| {
+                !self.recheck.contains(*key) && !stream.covered() && stream.ready(now)
+            })
             .max_by_key(|(_, stream)| stream.head.last_activity)
             .map(|(key, _)| key.clone())?;
         self.filling = Some(next.clone());
@@ -378,7 +390,12 @@ impl Task {
                     let key = head.session_ref.clone();
                     let mut stream = Stream::new(head);
                     match self.cursors.load(&key) {
-                        Ok(cursor) => stream.cursor = cursor,
+                        Ok(cursor) => {
+                            if self.restored && cursor.is_some() {
+                                self.recheck.insert(key.clone());
+                            }
+                            stream.cursor = cursor;
+                        }
                         Err(error) => {
                             tracing::warn!(target: "agent_streams", session = %key, %error, "couldn't read a stream's cursor");
                             continue;
@@ -708,13 +725,17 @@ impl Task {
                     (stream.backoff * 2).min(self.pacing.backoff_max)
                 };
                 stream.retry_at = Some(Instant::now() + stream.backoff);
-                tracing::info!(target: "agent_streams", session = %key, code = %error.code, message = %error.message,
-                    backoff_ms = stream.backoff.as_millis() as u64, "stream paused; retrying later");
+                // The shared live door reports unavailable once per outage, not per stream.
+                if error.code != "unavailable" {
+                    tracing::info!(target: "agent_streams", session = %key, code = %error.code, message = %error.message,
+                        backoff_ms = stream.backoff.as_millis() as u64, "stream paused; retrying later");
+                }
                 false
             }
             Outcome::Stop { code, message } => {
                 tracing::error!(target: "agent_streams", session = %key, %code, %message, "stream stopped");
                 stream.stopped = Some((code, message));
+                stream.retry_at = None;
                 self.report_stops();
                 true
             }
@@ -765,17 +786,18 @@ impl Task {
     /// each cursor against Engram's offsets and digest, and where they disagree read the
     /// stream back and stand the cursor at Engram's end, verified. Never admits at a
     /// guessed offset.
-    async fn check(&mut self, keys: BTreeSet<String>) {
+    async fn check(&mut self, now: Instant) {
+        let keys: Vec<_> = self
+            .recheck
+            .iter()
+            .filter(|key| self.streams[*key].ready(now))
+            .cloned()
+            .collect();
         for key in keys {
-            if !self.streams.contains_key(&key) {
-                continue;
-            }
             let Some(mut cursor) = self.streams[&key].cursor.clone() else {
+                self.recheck.remove(&key);
                 continue;
             };
-            if self.streams[&key].stopped.is_some() {
-                continue;
-            }
             let outcome = super::restore::verify(&self.writer, &mut cursor).await;
             let outcome = match outcome {
                 Outcome::Reread => {
@@ -788,6 +810,14 @@ impl Task {
             stream.cursor = Some(cursor);
             stream.full_scan = true;
             stream.removals = true;
+            match &outcome {
+                Outcome::Done | Outcome::Rewound | Outcome::Stop { .. } => {
+                    self.recheck.remove(&key);
+                    stream.retry_at = None;
+                    stream.backoff = Duration::ZERO;
+                }
+                _ => {}
+            }
             self.settle(&key, outcome);
         }
     }

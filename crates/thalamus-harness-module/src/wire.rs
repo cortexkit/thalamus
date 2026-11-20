@@ -935,6 +935,7 @@ pub async fn run(connection_file_path: PathBuf, user_path: PathBuf) -> Result<()
 
 pub(crate) mod disabled_hosts;
 mod registration;
+mod stream_services;
 #[cfg(feature = "test-support")]
 mod test_grants;
 
@@ -1088,15 +1089,14 @@ async fn run_inner(
     let (serving, watched) = tokio::sync::watch::channel(Serving::Starting);
     // The holders the start's preflight found silent, which its adoption doesn't wait on again.
     let silent = crate::holder::compat::SilentHolders::default();
-    let serve = serve_from(
+    let mut serve = Box::pin(serve_from(
         &mut reader,
         &tx,
         health.clone(),
         watched,
         &drain,
         claims.clone(),
-    );
-    tokio::pin!(serve);
+    ));
     let root = module_data_root(&storage_descriptor(&ack)?)?;
     let deployment = crate::config::config_path(&root);
     let config = match crate::config::converter::convert(&root, &deployment, &user_path)
@@ -1166,7 +1166,7 @@ async fn run_inner(
     };
     let started = async {
         let mut carry_containment = false;
-        let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay, routing) =
+        let (database, runner, events, opencode2, claude_code, pi, _vault_relay, routing) =
             match opened {
                 Ok(CompatibleStart {
                     store,
@@ -1181,6 +1181,7 @@ async fn run_inner(
                         .high_water()
                         .ok_or("high-water check missing")?;
                     health.high_water(high_water.report().metrics());
+                    let restored = crate::agent_streams::restore_reported(high_water.report());
                     crate::high_water::start_top_up(&high_water);
                     health.storage(None);
                     health.watch_lease(&store);
@@ -1293,7 +1294,7 @@ async fn run_inner(
                         None => None,
                     };
                     (
-                        Some(ledger),
+                        Some((ledger, store, restored)),
                         Some(runner),
                         Some(events),
                         opencode2,
@@ -1308,12 +1309,19 @@ async fn run_inner(
                     (None, None, None, None, None, None, None, None)
                 }
             };
+        let (ledger, stream_store) = match database {
+            Some((ledger, store, restored)) => (Some(ledger), Some((store, restored))),
+            None => (None, None),
+        };
         if let Some(host) = &opencode2 {
             health.opencode2(host);
         }
-        let opencode2 = match (&runner, opencode2) {
-            (Some(runner), Some(host)) => Some(crate::opencode2::start(runner, host).await?),
-            _ => None,
+        let (opencode2, opencode2_host) = match (&runner, opencode2) {
+            (Some(runner), Some(host)) => {
+                let running = crate::opencode2::start(runner, host.clone()).await?;
+                (Some(running), Some(host))
+            }
+            _ => (None, None),
         };
         // A configured Claude Code host needs the two loopback servers its sessions talk
         // to: the MCP server that serves their plan tools, and the gateway every model
@@ -1353,11 +1361,13 @@ async fn run_inner(
             runner,
             events,
             opencode2,
+            opencode2_host,
             claude_code,
             pi,
             _vault_relay,
             watcher,
             routing,
+            stream_store,
         ))
     };
     tokio::pin!(started);
@@ -1373,29 +1383,43 @@ async fn run_inner(
         runner,
         events,
         opencode2,
+        opencode2_host,
         claude_code,
         pi,
         _vault_relay,
         watcher,
         routing,
+        stream_store,
     ) = started?;
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
-    match &runner {
-        Some(runner) => {
-            health.runner(runner);
-            recovery_jobs.spawn(runner.background_recovery());
-            serving.send_replace(Serving::Ready {
-                runner: runner.clone(),
+    let producer = match (&runner, stream_store) {
+        (Some(runner), Some((store, restored))) if ended.is_none() => {
+            let door = Arc::new(crate::agent_streams::live::SubcDoor::new(
+                connection_file_path.clone(),
+                nonce.as_ref(),
+            ));
+            let (ready, producer) = stream_services::ready(
+                runner,
                 events,
-                #[cfg(feature = "test-support")]
-                opencode2: opencode2.as_ref().map(|running| running.host().clone()),
-                restorer: None,
-            });
+                store,
+                door,
+                opencode2_host,
+                claude_code
+                    .as_ref()
+                    .map(|_| crate::claude_code::process::PINNED_VERSION.to_owned()),
+                restored,
+            )?;
+            health.runner(runner);
+            health.agent_streams(&producer);
+            recovery_jobs.spawn(runner.background_recovery());
+            serving.send_replace(ready);
+            Some(producer)
         }
-        None => {
+        _ => {
             serving.send_replace(Serving::Unavailable);
+            None
         }
-    }
+    };
     let result = match ended {
         Some(result) => result,
         None => tokio::select! {
@@ -1403,9 +1427,14 @@ async fn run_inner(
             result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
         },
     };
+    // A failed writer can end the connection before its reader returns. Drop the frame
+    // loop in that case too, so pending management requests cannot outlive shutdown.
+    drop(serve);
     if let Some(claims) = &claims {
         claims.close();
     }
+    serving.send_replace(Serving::Unavailable);
+    drop(producer);
     drop(recovery_jobs);
     // The drain notice, when the daemon sent one, and the carried-containment setting
     // decide whether this stop keeps the held hosts; either way it ends `STOP_BOUND` from
@@ -1764,8 +1793,7 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
     serve_with_services_and_drain(reader, tx, health, events, runner, None, drain).await
 }
 
-/// [`serve_with_runner`], also serving `agent_streams.restore` with `restorer` when agent
-/// streams are on.
+/// [`serve_with_runner`], also serving `agent_streams.restore` when given a restorer.
 pub async fn serve_with_services<R: AsyncRead + Unpin>(
     reader: &mut R,
     tx: &mpsc::Sender<Frame>,
@@ -2743,6 +2771,10 @@ mod runner_wire_tests {
             let response: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
             if response["metrics"].get("placement_live_runs").is_some() {
                 assert_eq!(response["metrics"]["carry_containment"], json!(enabled));
+                assert_eq!(
+                    response["metrics"]["components"]["agent_streams"]["ready"],
+                    true
+                );
                 break;
             }
         }

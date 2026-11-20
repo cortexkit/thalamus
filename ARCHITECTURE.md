@@ -57,6 +57,9 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   inside a host the vault accounts they may use, through the module's own vault grant,
   over a socket only this user can open. It always runs; if it cannot open, hosts
   start without relay access to the vault, and health reports the relay unavailable.
+- **Agent streams** (`src/agent_streams/`): back up every agent head's harness history to
+  Engram's `session-door` in the background, and serve the operator-only
+  `agent_streams.restore` operation to rebuild missing harness data.
 - **Compaction** (`src/neutral/`, `src/runner/compaction.rs`): the runner's side of the
   compaction contract.
 - **Tool lane** (`src/head_tools.rs`, `src/native_tools.rs`): runs plan tool calls
@@ -346,10 +349,13 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   delivery the next server can't prove it never stored keeps an unknown outcome. An ending recorded for a
   holder not proven gone ends nothing, and leaves the server Unknown. Only then does the
   restart sweep mark every in-flight delivery `outcome_unknown`, except one handed to a
-  host a holder kept, which settles from that host. Then serve; recovery runs in the
-  background, and a session on a held host resumes on it, never launched again. A
-  holder that doesn't answer within 10 s leaves its host Unknown: named degraded on
-  health, never signalled, no second host, and asked again every 30 s. If Claude Code's
+  host a holder kept, which settles from that host. Start the agent streams producer and
+  serve the restore operation. If the `store.high-water` check found an older or replaced
+  store, the producer checks its cursors against Engram before admitting bytes. An
+  unavailable door delays only the producer, not runner requests. Recovery runs in the
+  background, and a session on a held host resumes on it, never launched again. A holder
+  that doesn't answer within 10 s leaves its host Unknown: named degraded on health,
+  never signalled, no second host, and asked again every 30 s. If Claude Code's
   servers can't start, only Claude Code sessions are refused. A store that can't open
   leaves the module answering with `Degraded` health and no runner.
 - **Hosts.** A host disabled since the last start is stopped through its holder if
@@ -378,9 +384,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   session (its rows on the OpenCode 2 server, or its Claude Code folder) is erased only
   once Astrocyte, which reads it for billing, reports that it has read past the
   session's end. Heads are never erased.
-- **Stop.** The daemon's drain notice says why the module stops. On a `restart`, the
-  user setting `carry_containment` tells the module to keep its held hosts for the next
-  instance. The daemon must also be configured to keep the containment. Claude Code's
+- **Stop.** Stop the agent streams producer before closing the store. The daemon's drain
+  notice says why the module stops. On a `restart`, the user setting `carry_containment`
+  tells the module to keep its held hosts for the next instance. The daemon must also be
+  configured to keep the containment. Claude Code's
   active runs end `interrupted`/`runner_shutdown` and each `claude` is stopped; every other
   session's runs stay open, and the OpenCode 2 server and the hosted Pi heads are let go
   to their holders for the next instance to adopt with their turns in flight. Any other
