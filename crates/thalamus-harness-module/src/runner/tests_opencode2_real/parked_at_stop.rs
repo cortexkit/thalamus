@@ -487,14 +487,22 @@ async fn real_opencode2_the_watcher_retries_an_ending_on_the_attached_replacemen
     )
     .await;
     assert!(watcher.is_none(), "only the host watcher should run");
-    let pid = running.server_pid().await.expect("the replacement is attached");
-    assert!(ending_recorded(&rig), "the first ending attempt was not held");
+    let pid = running
+        .server_pid()
+        .await
+        .expect("the replacement is attached");
+    assert!(
+        ending_recorded(&rig),
+        "the first ending attempt was not held"
+    );
     crate::opencode2::Opencode2Host::fail_endings_for_test(&holders, false);
 
     // No send, runner watcher, or explicit host reach retries the failed ending.
     let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while crate::opencode2::server_endpoint(&rig.root.join("opencode2-server").to_string_lossy())
-            .is_none()
+        while crate::opencode2::server_endpoint(
+            &rig.root.join("opencode2-server").to_string_lossy(),
+        )
+        .is_none()
         {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -507,4 +515,99 @@ async fn real_opencode2_the_watcher_retries_an_ending_on_the_attached_replacemen
     assert!(ended.is_ok(), "the host watcher never retried the ending");
     assert_eq!(parked, Some(Vec::new()), "the ending left a parked prompt");
     assert_eq!(after, Some(pid), "the watcher replaced a healthy server");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_lands_a_prompt_listed_behind_an_indexed_row() {
+    use thalamus_harness::{contract::DeliveryId, ledger::ReceiptState};
+    let rig = Rig::start("real-opencode2-late-prompt").await;
+    let binding = rig.binding("ses_late_prompt");
+    let (native, _, pause) = park_prompt(&rig, &binding, "Late row.").await;
+    let reference = binding.session_ref().unwrap();
+    let send: super::super::SendRecord = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            tx.send(&json!(["prefrontal-core", "parked"]).to_string())
+        })
+        .unwrap()
+        .unwrap();
+    let delivery = DeliveryId(send.delivery_id);
+    let receipt = rig
+        .ledger
+        .lock()
+        .unwrap()
+        .record(&delivery)
+        .unwrap()
+        .unwrap();
+    let mid = receipt.host_metadata.unwrap().message_id.0;
+    let newer = rig.runner.newest_stored_mid(&reference).unwrap().unwrap();
+    server_api(
+        &rig,
+        "DELETE",
+        &format!("/api/session/{native}/inbox/{mid}"),
+        None,
+    );
+    {
+        // Publish the delayed row below the already indexed tip, without a model turn.
+        let db = server_store(&rig);
+        let (seq, time, raw): (i64, i64, String) = db.query_row(
+            "SELECT seq, time_created, data FROM session_message WHERE session_id=?1 AND type='user' ORDER BY seq LIMIT 1",
+            [&native], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        let mut row: Value = serde_json::from_str(&raw).unwrap();
+        row["text"] = json!("Late row.");
+        row["metadata"] = json!({crate::runner::store::entry_codec::opencode2::DELIVERY_KEY: {"mode":"idle_start", "delivery_id": delivery.0}});
+        db.execute(
+            "INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES(?1,?2,'user',?3,?4,?4,?5)",
+            rusqlite::params![mid, native, seq - 1, time - 1, row.to_string()],
+        ).unwrap();
+    }
+    let listed = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=desc&limit=20"),
+        None,
+    );
+    let ids: Vec<&str> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert!(
+        ids.iter().position(|id| *id == newer).unwrap()
+            < ids.iter().position(|id| *id == mid).unwrap(),
+        "the delayed row must list behind the indexed tip: {ids:?}"
+    );
+    pause.go.notify_one();
+    rig.running.host().test_rewrote(&native, &mid);
+    rig.running.host().bring_in(&native).await.unwrap();
+    let stored = rig.runner.message_stored(&reference, &mid).unwrap();
+    let history = rig
+        .call(&binding, "session.history", json!({"limit": 50}))
+        .await;
+    let receipt = rig
+        .ledger
+        .lock()
+        .unwrap()
+        .record(&delivery)
+        .unwrap()
+        .unwrap();
+    rig.running.shutdown().await;
+    assert!(stored, "the delayed prompt never reached runner history");
+    assert!(
+        history["messages"]
+            .as_array()
+            .is_some_and(
+                |messages| messages.iter().any(|message| message["mid"] == mid
+                    && message["message"].to_string().contains("Late row."))
+            ),
+        "the delayed prompt's body was not served: {history}"
+    );
+    assert!(
+        matches!(receipt.state, ReceiptState::Landed { .. }),
+        "the delayed prompt's receipt did not land: {receipt:?}"
+    );
 }

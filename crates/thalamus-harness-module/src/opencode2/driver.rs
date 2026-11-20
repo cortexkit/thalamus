@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use thalamus_harness_opencode::v2::Client;
 
+mod late;
 pub(crate) mod moved;
 pub(crate) mod provisional;
 mod schedule;
@@ -79,6 +80,7 @@ pub struct Driver {
     /// since the last pass. A pass reads only messages newer than the newest the runner
     /// stores, so it reads each of these again by id for the host's kept transcript.
     rewritten: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
+    named_rows: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     /// Per session, the newest durable sequence of its events the stream delivered: where
     /// a read of the session's log starts after the stream drops ([`Self::connected`]).
     seqs: Mutex<HashMap<String, u64>>,
@@ -115,6 +117,7 @@ impl Driver {
             passes: Mutex::new(HashMap::new()),
             handed: Mutex::new(HashMap::new()),
             rewritten: Mutex::new(HashMap::new()),
+            named_rows: Mutex::new(HashMap::new()),
             seqs: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
             newest_replies: Mutex::new(HashMap::new()),
@@ -215,6 +218,7 @@ impl Driver {
             _ => {}
         }
         if effect::of(kind) == effect::Effect::Pass {
+            self.note_row(native, event);
             self.wake(native);
         }
         if live::relevant(event) {
@@ -323,6 +327,9 @@ impl Driver {
                             listed = listed.len(), "the session changed while the event stream was down in ways its log doesn't list; its kept transcript is read again");
                     return false;
                 }
+                for event in &log.events {
+                    self.note_row(native, event);
+                }
                 let rewritten: Vec<String> = log
                     .events
                     .iter()
@@ -392,6 +399,7 @@ impl Driver {
         self.passes.lock().unwrap().remove(native);
         self.handed.lock().unwrap().remove(native);
         self.rewritten.lock().unwrap().remove(native);
+        self.named_rows.lock().unwrap().remove(native);
         self.seqs.lock().unwrap().remove(native);
         self.refused.lock().unwrap().remove(native);
         self.newest_replies.lock().unwrap().remove(native);
@@ -403,6 +411,9 @@ impl Driver {
     /// known final ([`provisional`]), so a pass would hand the runner nothing the step
     /// reads. Anything it can't tell answers `true`.
     pub(crate) fn bring_in_needed(&self, native: &str, newest: &str) -> bool {
+        if self.named_rows.lock().unwrap().contains_key(native) {
+            return true;
+        }
         if self
             .rewritten
             .lock()
@@ -520,6 +531,13 @@ impl Driver {
         // Noted before the server's messages are read: a reply this pass hands over drops
         // only the calls handed out before the read ([`crate::runner::DispatchMark`]).
         let read_at = runner.dispatch_mark();
+        let mentions = self
+            .named_rows
+            .lock()
+            .unwrap()
+            .get(native)
+            .cloned()
+            .unwrap_or_default();
         let launched_at_ms = self.host.launched_at_ms(&client).await;
         // A newest reply that changed on the server since it was stored is taken in again
         // first, so the read below and every read after it find the line as the server
@@ -559,7 +577,7 @@ impl Driver {
         let mut survivor = None;
         // What the server lists just older than the survivor: the rest of the page it was
         // met on, and where the list goes on from there. An undo checks its cut on them.
-        let mut older: Vec<String> = Vec::new();
+        let mut older = Vec::new();
         let mut older_next: Option<String> = None;
         let mut cursor: Option<String> = None;
         // Where a pass that hands something over spent its time, logged once at its end. A
@@ -584,20 +602,17 @@ impl Driver {
                     .or_default()
                     .1 += rows.len() as u64;
             }
-            let ids: Vec<Option<String>> = rows
-                .iter()
-                .map(|row| row["id"].as_str().map(str::to_owned))
-                .collect();
-            for (at, row) in rows.into_iter().enumerate() {
-                let id = ids[at]
-                    .as_deref()
+            let mut listing = rows.into_iter();
+            while let Some(row) = listing.next() {
+                let id = row["id"]
+                    .as_str()
                     .ok_or_else(|| stored("message without an id".into()))?;
                 if runner
                     .message_stored(&reference, id)
                     .map_err(|error| stored(error.to_string()))?
                 {
                     survivor = Some(id.to_owned());
-                    older = ids[at + 1..].iter().flatten().cloned().collect();
+                    older = listing.collect();
                     older_next = cursors["next"].as_str().map(str::to_owned);
                     break 'pages;
                 }
@@ -630,20 +645,47 @@ impl Driver {
             }
             _ => false,
         };
+        let older_ids = if removed {
+            older
+                .iter()
+                .filter_map(|row: &Value| row["id"].as_str().map(str::to_owned))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let late = if mentions.is_empty() {
+            Vec::new()
+        } else {
+            Box::pin(self.late_rows(
+                &runner,
+                &client,
+                native,
+                &reference,
+                &mentions,
+                &fresh,
+                older,
+                older_next.clone(),
+            ))
+            .await?
+        };
         // The host's kept transcript takes what the pass read, so a step's read of the
         // window needs nothing from the server. After an undo this also drops the removed
         // messages from it, in the same pass that cuts them from the runner's line.
         // Both are boxed so that the pass's own future, already large in a debug build,
         // doesn't grow by theirs.
         let rewritten = Box::pin(self.read_rewritten(&client, native, &fresh)).await;
-        Box::pin(self.host.passed(
-            native,
-            survivor.as_deref(),
-            &fresh,
-            rewritten.as_deref(),
-            removed,
-        ))
-        .await;
+        if late.is_empty() {
+            Box::pin(self.host.passed(
+                native,
+                survivor.as_deref(),
+                &fresh,
+                rewritten.as_deref(),
+                removed,
+            ))
+            .await;
+        } else {
+            self.host.events_missed(native).await;
+        }
         let hashes: HashMap<String, u64> = fresh
             .iter()
             .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row_hash(row))))
@@ -652,8 +694,9 @@ impl Driver {
             hashes,
             launched_at_ms,
         };
-        let unchanged = self.handed.lock().unwrap().get(native) == Some(&handed);
+        let unchanged = late.is_empty() && self.handed.lock().unwrap().get(native) == Some(&handed);
         if quiet && unchanged && !removed && !took_file && !retaken {
+            self.finish_named_rows(native, &mentions);
             return Ok((Activity::Unknown, false));
         }
         let kept = started.elapsed();
@@ -675,7 +718,7 @@ impl Driver {
             let witness = ServerWitness {
                 client: &client,
                 native,
-                older,
+                older: older_ids,
                 older_next,
             };
             let undo = runner
@@ -714,6 +757,11 @@ impl Driver {
         if !unchanged {
             self.note_turn_ends(&runner, native, &reference, survivor.as_deref(), &fresh);
         }
+        let fresh = if late.is_empty() {
+            fresh
+        } else {
+            late.into_iter().chain(fresh).collect()
+        };
         let host = self.host.clone();
         let stored_now = ingest(
             &runner,
@@ -727,6 +775,7 @@ impl Driver {
         .await
         .map_err(|error| handing_failure(error.to_string(), oldest))?;
         self.note_stored_replies(native, &stored_now);
+        self.finish_named_rows(native, &mentions);
         self.handed
             .lock()
             .unwrap()
