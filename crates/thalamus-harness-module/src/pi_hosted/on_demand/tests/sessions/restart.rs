@@ -96,7 +96,9 @@ async fn pi_session_restart_adopts_a_busy_holder_and_reopens_from_the_record() {
         .await
         .unwrap();
     assert!(alive(pid));
-    let refused = launch.await.err().expect("Pi has not reopened yet");
+    let Err(refused) = launch.await else {
+        panic!("Pi has not reopened yet");
+    };
     assert_eq!(refused["error"], "resume_unsupported");
     let adopted = next
         .host
