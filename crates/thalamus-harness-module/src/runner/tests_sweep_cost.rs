@@ -185,6 +185,22 @@ pub(super) fn cache_hits<T>(read: impl FnOnce() -> T) -> (T, usize) {
     count_work("session projection cache hit", read)
 }
 
+impl Runner {
+    pub(crate) async fn turn_ending_io_for_test(&self, reference: &str) -> usize {
+        PROFILE.with_borrow_mut(|slot| {
+            assert!(slot.is_none());
+            *slot = Some(Profile::default());
+        });
+        self.host_reported(reference).await;
+        let profile = PROFILE.with_borrow_mut(|slot| slot.take().unwrap());
+        profile
+            .counts
+            .get("turn ending host I/O")
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 pub(super) async fn decoded_bytes_async<F: std::future::Future>(read: F) -> (F::Output, usize) {
     PROFILE.with_borrow_mut(|slot| {
         assert!(slot.is_none());

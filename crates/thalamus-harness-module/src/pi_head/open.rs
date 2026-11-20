@@ -6,7 +6,7 @@ use hyper::StatusCode;
 use rand::RngCore;
 use std::path::Path;
 
-mod intake;
+pub(super) mod intake;
 #[cfg(unix)]
 mod session;
 
@@ -109,7 +109,7 @@ pub struct Endpoint {
     /// Set by [`Endpoint::close`] when the module stops: every route is refused from then on.
     closed: std::sync::atomic::AtomicBool,
     /// Each attached session's place in its Pi's journal ([`intake`]).
-    intake: intake::Intake,
+    intake: Arc<intake::Intake>,
     /// The sessions this module instance has answered a model request for. A tool call's
     /// answer says `fresh` for any other: the next request is the first this instance
     /// sees of the session (`runner::step_asks`).
@@ -202,6 +202,7 @@ impl Endpoint {
             Self {
                 loader: std::sync::OnceLock::new(),
                 runner,
+                intake: host.intake.clone(),
                 host,
                 source,
                 transport,
@@ -210,7 +211,6 @@ impl Endpoint {
                 tools,
                 liveness,
                 closed: std::sync::atomic::AtomicBool::new(false),
-                intake: intake::Intake::default(),
                 answered: Mutex::new(std::collections::BTreeSet::new()),
                 this: this.clone(),
             }

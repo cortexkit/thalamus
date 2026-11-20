@@ -2823,13 +2823,28 @@ async fn pi_a_live_turn_abort_is_host_interrupted() {
     f.pi.emit(json!({"type": "agent_start"}));
     f.pi.until_busy(Some(true)).await;
     store_entries(&f, &handed.key, &[pi_user("user", 10, "hello")]).await;
-    store_entries(&f, &handed.key, &[pi_aborted("aborted", 20)]).await;
     f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
     f.pi.until_busy(Some(false)).await;
+    store_entries(&f, &handed.key, &[pi_aborted("aborted", 20)]).await;
     runner.host_reported(&handed.key).await;
     let end = run_end(&runner, &handed.core, &json!(handed.run)).await;
     assert_eq!(end["state"], "interrupted", "{end}");
     assert_eq!(end["reason"], "host_interrupted", "{end}");
+}
+
+#[tokio::test]
+async fn pi_an_active_run_observation_needs_no_turn_ending_io() {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let runner = runner(&f);
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    store_entries(&f, &handed.key, &[pi_user("user", 10, "hello")]).await;
+    assert_eq!(
+        runner.active_run_id(&handed.key).as_deref(),
+        Some(handed.run.as_str())
+    );
+    assert_eq!(runner.turn_ending_io_for_test(&handed.key).await, 0);
 }
 
 /// Pi stores the journal `entries`, each as the child of the journal's newest entry,

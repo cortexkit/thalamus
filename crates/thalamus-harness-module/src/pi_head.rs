@@ -265,6 +265,7 @@ pub struct PiHeadHost {
     held_keys: Mutex<BTreeMap<String, thalamus_harness::process_identity::ProcessIdentity>>,
     /// Runner key to journal file; adoption verdicts remain on the hosted Pi.
     session_files: Mutex<BTreeMap<String, PathBuf>>,
+    intake: Arc<open::intake::Intake>,
     signals: Mutex<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
     liveness: std::sync::RwLock<Option<Arc<dyn open::Liveness>>>,
     /// Told the runner session reference whose Pi changed state, so the runner looks
@@ -456,6 +457,7 @@ impl PiHeadHost {
             held_identities: Mutex::new(BTreeMap::new()),
             held_keys: Mutex::new(BTreeMap::new()),
             session_files: Mutex::new(BTreeMap::new()),
+            intake: Arc::default(),
             signals: Mutex::new(BTreeMap::new()),
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
@@ -2791,38 +2793,27 @@ impl Host for PiHeadHost {
         true
     }
 
-    async fn turn_ending(
+    fn turn_endings_local(&self) -> bool {
+        true
+    }
+
+    fn local_turn_ending(
         &self,
         key: &str,
         session: &SessionId,
         _deliveries: &[DeliveryId],
         latest_user: Option<&str>,
     ) -> Option<TurnEnding> {
-        let latest_user = latest_user?.to_owned();
-        let (_, rpc) = self.bound(key, session)?;
-        let rpc = rpc?;
-        let file = self.session_files.lock().unwrap().get(key)?.clone();
-        // A journal's aborted reply describes a turn, not the end of its Pi.
-        // Only read after the run's prompt, and don't use a later turn's reply.
-        rpc.busy()?;
-        let native = session.0.clone();
-        let aborted = tokio::task::spawn_blocking(move || {
-            thalamus_harness_pi::content::Journal::new(&file, &native)
-                .path_after(Some(&latest_user))
-                .ok()
-                .flatten()?
-                .into_iter()
-                .filter(|row| row.entry["type"] == "message")
-                .take_while(|row| row.entry["message"]["role"] != "user")
-                .filter(|row| row.entry["message"]["role"] == "assistant")
-                .last()
-                .map(|row| row.entry["message"]["stopReason"] == "aborted")
-        })
-        .await
-        .ok()??;
-        let (_, current) = self.bound(key, session)?;
-        (aborted && rpc.busy().is_some() && Arc::ptr_eq(&rpc, &current?))
-            .then_some(TurnEnding::Interrupted)
+        let attached = self.attached.lock().unwrap();
+        let current = attached
+            .get(key)
+            .filter(|bound| &bound.session == session)?;
+        let (generation, rpc) = current.rpc.as_ref()?;
+        (rpc.busy().is_some()
+            && self
+                .intake
+                .aborted(&current.reference, &session.0, generation, latest_user?))
+        .then_some(TurnEnding::Interrupted)
     }
 
     fn accepts_upload(&self, mime: &str) -> bool {

@@ -2893,6 +2893,8 @@ impl Runner {
             let ending = if asked.turn_endings_local() {
                 asked.local_turn_ending(&session.key, &host.id, &deliveries, latest_user)
             } else {
+                #[cfg(test)]
+                super::tests_sweep_cost::count("turn ending host I/O", 1);
                 self.session_io(
                     session_ref,
                     guard,

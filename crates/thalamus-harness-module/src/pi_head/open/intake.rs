@@ -38,6 +38,7 @@ const FORK_LOOK: usize = 64;
 /// One session's journal and the reader's place in it.
 pub(super) struct Reader {
     journal: Arc<Mutex<Journal>>,
+    turn: Arc<Mutex<JournalTurn>>,
     /// The newest journal entry taken in, of any kind. `None` until the first read after
     /// an attach, and again after a read that failed part way: the next read then starts
     /// from the line's own newest entries.
@@ -46,11 +47,45 @@ pub(super) struct Reader {
 
 /// A session's reader, which one read at a time uses, with the file it reads.
 type ReaderRef = Arc<tokio::sync::Mutex<Reader>>;
-type Shared = (PathBuf, String, ReaderRef);
+
+struct Shared {
+    file: PathBuf,
+    session: String,
+    generation: Option<String>,
+    reader: ReaderRef,
+    turn: Arc<Mutex<JournalTurn>>,
+}
+
+#[derive(Clone, Default)]
+struct JournalTurn {
+    user: Option<String>,
+    stop_reason: Option<String>,
+}
+
+impl JournalTurn {
+    fn take(&mut self, entry: &Value, edit: Option<&Value>) {
+        if entry["type"] != "message" {
+            return;
+        }
+        match entry["message"]["role"].as_str() {
+            Some("user") => {
+                self.user = id_of(entry).map(str::to_owned);
+                self.stop_reason = None;
+            }
+            Some("assistant") => {
+                self.stop_reason = (!edit.is_some_and(|edit| edit["replacement"].is_null()))
+                    .then(|| entry["message"]["stopReason"].as_str())
+                    .flatten()
+                    .map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Each attached session's reader, by session reference.
 #[derive(Default)]
-pub(super) struct Intake {
+pub(in crate::pi_head) struct Intake {
     readers: Mutex<BTreeMap<String, Shared>>,
     /// How many store writes took entries in, for the test that a long catch-up is
     /// stored in pieces.
@@ -62,6 +97,23 @@ impl Intake {
     /// Forget `reference`'s place in its journal: its Pi attached again.
     pub(super) fn forget(&self, reference: &str) {
         self.readers.lock().unwrap().remove(reference);
+    }
+
+    pub(in crate::pi_head) fn aborted(
+        &self,
+        reference: &str,
+        session: &str,
+        generation: &str,
+        user: &str,
+    ) -> bool {
+        let readers = self.readers.lock().unwrap();
+        readers.get(reference).is_some_and(|shared| {
+            if shared.session != session || shared.generation.as_deref() != Some(generation) {
+                return false;
+            }
+            let turn = shared.turn.lock().unwrap();
+            turn.user.as_deref() == Some(user) && turn.stop_reason.as_deref() == Some("aborted")
+        })
     }
 }
 
@@ -133,19 +185,35 @@ impl Endpoint {
         {
             return Ok(None);
         }
+        let generation = self
+            .host
+            .attached
+            .lock()
+            .unwrap()
+            .get(&record.key)
+            .filter(|attached| attached.session.0 == session)
+            .and_then(|attached| attached.rpc.as_ref().map(|(hash, _)| hash.clone()));
         let mut readers = self.intake.readers.lock().unwrap();
-        if let Some((known, bound, reader)) = readers.get(reference) {
-            if *known == file && *bound == session {
-                return Ok(Some((reader.clone(), session)));
+        if let Some(shared) = readers.get(reference) {
+            if shared.file == file && shared.session == session && shared.generation == generation {
+                return Ok(Some((shared.reader.clone(), session)));
             }
         }
+        let turn = Arc::new(Mutex::new(JournalTurn::default()));
         let reader = Arc::new(tokio::sync::Mutex::new(Reader {
             journal: Arc::new(Mutex::new(Journal::new(&file, &session))),
+            turn: turn.clone(),
             cursor: None,
         }));
         readers.insert(
             reference.to_owned(),
-            (file, session.clone(), reader.clone()),
+            Shared {
+                file,
+                session: session.clone(),
+                generation,
+                reader: reader.clone(),
+                turn,
+            },
         );
         Ok(Some((reader, session)))
     }
@@ -225,6 +293,9 @@ impl Endpoint {
         let cursor = reader.cursor.take();
         // A first read checks the line's newest entries against the journal again.
         let recheck = cursor.is_none();
+        if recheck {
+            *reader.turn.lock().unwrap() = JournalTurn::default();
+        }
         let mut after = match &cursor {
             Some(cursor) => Some(cursor.clone()),
             None => self.runner.line_entry_back(reference, RECHECK_ENTRIES)?,
@@ -246,7 +317,11 @@ impl Endpoint {
             journal.path_after(wanted.as_deref())
         })
         .await?;
-        if found.is_none() {
+        let branched = found.is_none();
+        let mut prior_user = None;
+        if branched {
+            // Discard a reply from the old branch even if the new branch has no reply.
+            prior_user = std::mem::take(&mut *reader.turn.lock().unwrap()).user;
             // `after` is no longer on Pi's active path: the path moved to another branch.
             // The line is cut after the newest entry both still hold.
             let fork = self.fork(reference, reader).await?;
@@ -362,6 +437,9 @@ impl Endpoint {
         let mut replace: Option<usize> = None;
         let mut cut = false;
         if let Some(keep_end) = keep_end {
+            if !recheck && !branched {
+                prior_user = std::mem::take(&mut *reader.turn.lock().unwrap()).user;
+            }
             match self.runner.cut_line_from(reference, keep_end).await? {
                 LineCutDone::Nothing => {}
                 LineCutDone::Cut(removed) => {
@@ -392,6 +470,18 @@ impl Endpoint {
             .last()
             .and_then(|found| id_of(&found.entry))
             .map(str::to_owned);
+        let mut turn = reader.turn.lock().unwrap().clone();
+        if prior_user.is_some() && prior_user == after {
+            // The new path still starts after the same prompt, but its reply is new.
+            turn.user = prior_user;
+        }
+        for found in found
+            .iter()
+            .filter(|found| counted(&found.entry))
+            .take(prefix)
+        {
+            turn.take(&found.entry, found.last_edit.as_ref());
+        }
         let entries: Vec<Found> = found
             .into_iter()
             .filter(|found| counted(&found.entry))
@@ -399,7 +489,16 @@ impl Endpoint {
             .collect();
         let stored = self
             .store_entries(
-                reference, session, entries, &absent, step, request, replace, read_at,
+                reference,
+                session,
+                entries,
+                &absent,
+                step,
+                request,
+                replace,
+                read_at,
+                &reader.turn,
+                &mut turn,
             )
             .await?;
         if stored || cut || step {
@@ -459,6 +558,8 @@ impl Endpoint {
         request: Option<&str>,
         replace: Option<usize>,
         read_at: crate::runner::DispatchMark,
+        known_turn: &Mutex<JournalTurn>,
+        turn: &mut JournalTurn,
     ) -> Result<bool, &'static str> {
         let mut messages = Vec::with_capacity(entries.len());
         for found in entries {
@@ -504,6 +605,7 @@ impl Endpoint {
         };
         let mut stored = false;
         if messages.is_empty() && replace.is_none() {
+            *known_turn.lock().unwrap() = turn.clone();
             let steps = confirmation();
             if !steps.is_empty() {
                 let batch = Batch {
@@ -536,6 +638,9 @@ impl Endpoint {
                 chunk.push(pending.next().expect("peeked"));
             }
             let last = pending.peek().is_none();
+            for message in &chunk {
+                turn.take(&message.message, message.edit.as_ref());
+            }
             let fresh: Vec<Value> = chunk
                 .iter()
                 .filter(|message| absent.contains(&message.mid))
@@ -552,14 +657,11 @@ impl Endpoint {
                 steps: if last { confirmation() } else { Vec::new() },
                 refusal: None,
             };
-            let ack = match replace {
-                Some(kept) => {
-                    self.runner
-                        .replace_after_prefix(reference, kept, batch, BTreeMap::new(), read_at)
-                        .await?
-                }
-                None => self.runner.batch_read_at(reference, batch, read_at).await?,
-            };
+            let publish = || *known_turn.lock().unwrap() = turn.clone();
+            let ack = self
+                .runner
+                .batch_with_host_facts(reference, batch, replace, read_at, &publish)
+                .await?;
             stored |= !ack.assigned.is_empty();
             #[cfg(test)]
             self.intake

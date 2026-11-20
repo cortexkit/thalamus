@@ -622,7 +622,7 @@ fn copy_after_the_first(
             .batch_locked_attempt(
                 &reference,
                 &mut batch,
-                true,
+                Some(super::Observe::Default),
                 &mut guard,
                 Some((&rewrite, true)),
                 read_at,

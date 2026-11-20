@@ -5,6 +5,12 @@ use super::{store, Runner};
 use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, Step};
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy)]
+enum Observe<'a> {
+    Default,
+    Publish(&'a (dyn Fn() + Send + Sync)),
+}
+
 impl Runner {
     /// Whether every step of `steps` is a confirmation, naming its model request, that
     /// the session's last recorded step already is: the same request id through the same
@@ -40,7 +46,15 @@ impl Runner {
         // Reads can ingest newly finished host messages while installing a shorter
         // context window. Heap-allocate intake's large future so those nested async
         // calls do not overflow the executor thread's stack.
-        Box::pin(self.batch_locked_inner(session_ref, batch, observe, guard, None, read_at)).await
+        Box::pin(self.batch_locked_inner(
+            session_ref,
+            batch,
+            observe.then_some(Observe::Default),
+            guard,
+            None,
+            read_at,
+        ))
+        .await
     }
 
     /// [`crate::bridge::shim_v4::WindowIngest::batch`] for rows the host began reading at
@@ -58,6 +72,32 @@ impl Runner {
             .await
     }
 
+    /// Publish the host's in-memory facts from this batch after the rows commit and
+    /// before observing runs under the same guard. A refused write publishes nothing.
+    pub(crate) async fn batch_with_host_facts(
+        &self,
+        session_ref: &str,
+        batch: Batch,
+        kept: Option<usize>,
+        read_at: DispatchMark,
+        publish: &(dyn Fn() + Send + Sync),
+    ) -> Result<BatchAck, &'static str> {
+        let mut guard = Some(self.bridge_lock(session_ref).await?);
+        let rewrite = kept.map(|count| super::lineage::PrefixRewrite {
+            count,
+            earlier_ids: Default::default(),
+        });
+        Box::pin(self.batch_locked_inner(
+            session_ref,
+            batch,
+            Some(Observe::Publish(publish)),
+            &mut guard,
+            rewrite,
+            read_at,
+        ))
+        .await
+    }
+
     /// [`Self::batch_locked`] for a host that rewrote the session's history after its
     /// first `rewrite.count` entries, `batch` holding every message after those: the cut
     /// (or a copy of the kept entries, see [`super::lineage::PrefixPlan`]) and intake are
@@ -71,15 +111,22 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
-        Box::pin(self.batch_locked_inner(session_ref, batch, true, guard, Some(rewrite), read_at))
-            .await
+        Box::pin(self.batch_locked_inner(
+            session_ref,
+            batch,
+            Some(Observe::Default),
+            guard,
+            Some(rewrite),
+            read_at,
+        ))
+        .await
     }
 
     async fn batch_locked_inner(
         &self,
         session_ref: &str,
         mut batch: Batch,
-        observe: bool,
+        observe: Option<Observe<'_>>,
         guard: &mut Option<super::session_lock::SessionGuard>,
         rewrite: Option<super::lineage::PrefixRewrite>,
         read_at: DispatchMark,
@@ -130,7 +177,7 @@ impl Runner {
         &self,
         session_ref: &str,
         batch: &mut Batch,
-        observe: bool,
+        observe: Option<Observe<'_>>,
         guard: &mut Option<super::session_lock::SessionGuard>,
         rewrite: Option<(&super::lineage::PrefixRewrite, bool)>,
         read_at: DispatchMark,
@@ -632,7 +679,7 @@ impl Runner {
                 // so its first non-empty batch reports the history the host held. From then
                 // on the module may also read its own pending messages from the host
                 // (`host_captured`).
-                if observe && !inputs.is_empty() {
+                if observe.is_some() && !inputs.is_empty() {
                     let (_, mut state) = tx.transport()?;
                     let uncaptured = state["host_captured"] == false
                         || (session.head && state["host_captured"] != true);
@@ -860,6 +907,9 @@ impl Runner {
                 self.store.window_changed(session_ref);
                 "window_ingest_failed"
             })?;
+        if let Some(Observe::Publish(publish)) = observe {
+            publish();
+        }
         self.forget_committed_submissions(session_ref);
         if let Some(run_id) = started_person {
             // A crash after recording the start can leave this metadata-only change
@@ -881,7 +931,7 @@ impl Runner {
             #[cfg(feature = "runner-crash-hooks")]
             super::crash_hook::reached(cortexkit_role_llm_runner::points::TOOL_RESULT_RECORDED);
         }
-        if observe {
+        if observe.is_some() {
             Box::pin(self.observe_locked(session_ref, guard)).await;
         }
         self.store.window_changed(session_ref);
