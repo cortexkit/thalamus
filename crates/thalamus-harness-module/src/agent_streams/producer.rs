@@ -132,10 +132,8 @@ pub fn start(
     runner: &Arc<crate::runner::Runner>,
     opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
     claude_code_version: Option<String>,
-    health: &Arc<crate::health::Health>,
     restored: bool,
 ) -> Result<Producer, crate::Error> {
-    let health = health.clone();
     spawn(Parts {
         heads: Arc::new(RunnerHeads::new(store.clone(), runner)),
         hosts: Arc::new(LiveHosts {
@@ -146,7 +144,7 @@ pub fn start(
         door,
         pacing: Pacing::default(),
         restored,
-        stops: Arc::new(move |reason| health.agent_streams(reason)),
+        stops: Arc::new(|_| {}),
     })
 }
 

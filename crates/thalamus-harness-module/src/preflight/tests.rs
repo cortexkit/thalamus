@@ -148,7 +148,7 @@ fn a_store_this_build_serves_passes_and_a_missing_one_is_left_missing() {
 
 /// A holder whose host sleeps, launched into `data`'s holders folder, recording the plugin
 /// protocols in `protocols`. Waits until it has recorded its host.
-fn held(data: &Path, host_id: &str, protocols: &[&str]) -> crate::holder::HolderLaunch {
+pub(crate) fn held(data: &Path, host_id: &str, protocols: &[&str]) -> crate::holder::HolderLaunch {
     held_with(data, host_id, protocols, None)
 }
 
@@ -389,6 +389,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
                 Duration::from_millis(300),
                 &Default::default(),
                 &secrets,
+                Default::default(),
             )
             .await
             .map(|opened| opened.map(|_| ()).map_err(|error| error.to_string()))
@@ -461,6 +462,7 @@ async fn a_drain_while_refused_ends_the_start_without_opening_the_store() {
                 Duration::from_secs(60),
                 &Default::default(),
                 &secrets,
+                Default::default(),
             )
             .await
             .is_none()
@@ -579,16 +581,17 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
     }
     std::fs::write(
         data.path().join("config.json"),
-        serde_json::json!({"opencode2": {
+        serde_json::json!({"format":2,"opencode2": {
             "executable": data.path().join("bin/opencode"),
             "plugin": data.path().join("plugin"),
         }})
         .to_string(),
     )
     .unwrap();
-    let expected = crate::holder::digest::expected(data.path())
-        .remove("opencode2")
-        .expect("the server's digests");
+    let expected =
+        crate::holder::digest::expected(data.path(), crate::config::tests::at(data.path()))
+            .remove("opencode2")
+            .expect("the server's digests");
     let other_launch = crate::holder::compat::Digests {
         launch: "sha256:launched-with-other-settings".into(),
         ..expected.clone()
@@ -596,7 +599,14 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
     let mut flagged = held_with(data.path(), "opencode2", &[], Some(other_launch));
     let mut same = held_with(data.path(), "second", &[], Some(expected.clone()));
     let dir = flagged.dir.clone();
-    let mut compat = crate::wire::start_compat(data.path());
+    let mut compat = crate::wire::start_compat(data.path(), crate::config::tests::at(data.path()));
+    // Keep exercising the flagged policy with an explicit expectation; the real
+    // startup now drains OpenCode when its launch changes.
+    compat
+        .digests
+        .get_mut("opencode2")
+        .unwrap()
+        .replace_changed_launch = false;
     // A second configured host, expected exactly as it was launched.
     compat
         .digests
@@ -657,7 +667,7 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
         ..expected
     };
     let mut replaced = held_with(data.path(), "opencode2", &[], Some(other_plugin));
-    let compat = crate::wire::start_compat(data.path());
+    let compat = crate::wire::start_compat(data.path(), crate::config::tests::at(data.path()));
     assert_eq!(
         check_holders(
             &dir,

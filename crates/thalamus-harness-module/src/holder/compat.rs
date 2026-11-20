@@ -192,11 +192,20 @@ impl JudgedHosts {
 /// Where a host's expectation is measured from, so a host left for a plugin that couldn't
 /// be measured ([`Verdict::Leave`]) is measured again when its holder is asked again: the
 /// module data folder, the home folder the hosted heads run in, and this build's commit.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Source {
     pub root: std::path::PathBuf,
     pub home: Option<std::path::PathBuf>,
     pub commit: Option<String>,
+    pub(crate) config: std::sync::Arc<crate::config::LaunchConfig>,
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What this build serves, and what it expects of each host's digests.

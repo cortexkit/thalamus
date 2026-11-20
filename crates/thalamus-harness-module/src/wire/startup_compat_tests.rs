@@ -90,7 +90,7 @@ async fn one_start(
     // An ambient operator config must not redirect this test outside its private root.
     assert!(std::env::var_os("THALAMUS_HARNESS_CONFIG").is_none());
     std::fs::create_dir_all(root).unwrap();
-    std::fs::write(root.join("config.json"), br#"{"pi":{}}"#).unwrap();
+    std::fs::write(root.join("config.json"), br#"{"format":2,"pi":{}}"#).unwrap();
     let legacy = [
         root.join("holders/stale.secret"),
         root.join("vault-relay/token"),
@@ -100,6 +100,60 @@ async fn one_start(
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, crate::holder::secret::random_hex(32)).unwrap();
     }
+    let (listener, mut task, control, key, daemon_id, version) = start_control(root).await;
+    let mut sdk = tokio::task::JoinSet::new();
+    let vault = crate::module_secrets::test_daemon::State::default();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let changed = probe.changed.notified();
+            if probe.consumers.lock().unwrap().iter().any(|(name, _)| *name == "pi") {
+                break;
+            }
+            tokio::select! {
+                ended = &mut task => panic!("module startup ended before its compatibility consumers: {ended:?}"),
+                _ = changed => {}
+                accepted = listener.accept() => {
+                    sdk.spawn(crate::module_secrets::test_daemon::serve(accepted.unwrap().0,
+                        key.clone(), daemon_id, version.into(), vault.clone()));
+                }
+            }
+        }
+    }).await.expect("the module did not reach all three compatibility consumers");
+    for path in legacy {
+        assert!(
+            !path.exists(),
+            "startup left a legacy secret file: {}",
+            path.display()
+        );
+    }
+    assert!(
+        vault.lock().unwrap().metadata()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["name"] == crate::module_secrets::RELAY_TOKEN),
+        "startup copied a legacy file into the vault"
+    );
+    drop(control);
+    drop(listener);
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the module did not finish after control EOF")
+        .unwrap()
+        .unwrap();
+    std::mem::take(&mut *probe.consumers.lock().unwrap())
+}
+
+async fn start_control(
+    root: &Path,
+) -> (
+    TcpListener,
+    tokio::task::JoinHandle<Result<(), Error>>,
+    TcpStream,
+    Vec<u8>,
+    [u8; 16],
+    &'static str,
+) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let connection_path = root.join("connection.json");
     let key = vec![7; 32];
@@ -123,7 +177,12 @@ async fn one_start(
     )
     .unwrap();
     // Each simulated instance is unregistered and uses this fixture's TCP daemon.
-    let mut task = tokio::spawn(run_inner(connection_path, |_| {}, None));
+    let task = tokio::spawn(run_inner(
+        connection_path,
+        root.join("user.jsonc"),
+        |_| {},
+        None,
+    ));
     let (mut control, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
         .unwrap()
@@ -170,54 +229,7 @@ async fn one_start(
     )
     .await
     .unwrap();
-    let mut sdk = tokio::task::JoinSet::new();
-    let vault = crate::module_secrets::test_daemon::State::default();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let changed = probe.changed.notified();
-            if probe
-                .consumers
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(name, _)| *name == "pi")
-            {
-                break;
-            }
-            tokio::select! {
-                ended = &mut task => panic!("module startup ended before its compatibility consumers: {ended:?}"),
-                _ = changed => {}
-                accepted = listener.accept() => {
-                    sdk.spawn(crate::module_secrets::test_daemon::serve(accepted.unwrap().0,
-                        key.clone(), daemon_id, version.into(), vault.clone()));
-                }
-            }
-        }
-    })
-    .await
-    .expect("the module did not reach all three compatibility consumers");
-    for path in legacy {
-        assert!(
-            !path.exists(),
-            "startup left a legacy secret file: {}",
-            path.display()
-        );
-    }
-    assert!(
-        vault.lock().unwrap().metadata()["items"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "startup copied a legacy file into the vault"
-    );
-    drop(control);
-    drop(listener);
-    tokio::time::timeout(Duration::from_secs(10), task)
-        .await
-        .expect("the module did not finish after control EOF")
-        .unwrap()
-        .unwrap();
-    std::mem::take(&mut *probe.consumers.lock().unwrap())
+    (listener, task, control, key, daemon_id, version)
 }
 
 #[test]
@@ -270,5 +282,92 @@ async fn preflight_runner_and_pi_receive_the_same_compatibility_snapshot() {
             Ok("sha256:0000000000000000000000000000000000000000000000000000000000000001")
         );
         assert_eq!(compat.digests, consumers[0].1.digests);
+    }
+}
+
+#[tokio::test]
+async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_state() {
+    for (card, user, file, at) in [
+        (r#"{"format":2,"pi":{}}"#, "{", "user.jsonc", "\"\""),
+        (
+            r#"{"format":2,"pi":{}}"#,
+            r#"{"pi":{"env":{"BASH_ENV":"sentinel"}}}"#,
+            "user.jsonc",
+            "/pi/env/BASH_ENV",
+        ),
+        (
+            r#"{"format":2,"pi":{},"unknown":"sentinel"}"#,
+            "{}",
+            "config.json",
+            "/unknown",
+        ),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path();
+        std::fs::write(root.join("config.json"), card).unwrap();
+        std::fs::write(root.join("user.jsonc"), user).unwrap();
+        let legacy = root.join("pi-heads.json");
+        std::fs::write(&legacy, "keep me").unwrap();
+        let (_listener, task, mut control, _, _, _) = start_control(root).await;
+        let request = |corr, body: serde_json::Value| {
+            Frame::build(
+                FrameType::Request,
+                flags(),
+                if corr == 1 { 0 } else { 1 },
+                0,
+                corr,
+                serde_json::to_vec(&body).unwrap(),
+            )
+            .unwrap()
+        };
+        write_frame(
+            &mut control,
+            &request(1, serde_json::json!({"op":"health.check"})),
+        )
+        .await
+        .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut control))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["status"], "degraded", "{body}");
+        let settings = &body["metrics"]["components"]["settings"];
+        assert_eq!(settings["ready"], false, "{body}");
+        let reason = settings["reason"].as_str().unwrap();
+        assert!(reason.contains(file) && reason.contains(at), "{reason}");
+        assert!(!body.to_string().contains("sentinel"));
+        write_frame(
+            &mut control,
+            &request(2, serde_json::json!({"method":"session.send","params":{}})),
+        )
+        .await
+        .unwrap();
+        let refused = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut control))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(refused.header.ty, FrameType::Error);
+        assert!(
+            String::from_utf8_lossy(&refused.body).contains("llm-runner surface is not available")
+        );
+        drop(control);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("config.json")).unwrap(),
+            card
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("user.jsonc")).unwrap(),
+            user
+        );
+        assert_eq!(std::fs::read_to_string(legacy).unwrap(), "keep me");
+        assert!(!root.join("store.db").exists());
     }
 }

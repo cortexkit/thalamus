@@ -189,7 +189,7 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         scratch::create_private_dir_all(dir).unwrap();
     }
     let harness_config = rig.join("harness-config.json");
-    std::fs::write(&harness_config, br#"{"vault_relay":{"enabled":true}}"#).unwrap();
+    std::fs::write(&harness_config, br#"{"format":2}"#).unwrap();
     let vault_ready = rig.join("vault-ready");
     let vault_metadata = rig.join("vault-metadata.json");
     std::fs::write(
@@ -197,7 +197,7 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         serde_json::to_vec_pretty(&json!({
             "version":1,"storage":{"backend":"sqlite","data_home":data},
             "modules":{MODULE_ID:{"program":wrapper,"reserved":true,"registration_channel":true,"args":[],
-                    "env":{"THALAMUS_HARNESS_CONFIG":harness_config}},
+                    "env":{"THALAMUS_HARNESS_CONFIG":harness_config,"XDG_CONFIG_HOME":rig.join("config")}},
                 "claustrum":{"program":vault,"reserved":true,"env":{"FIXTURE_EVIDENCE":vault_metadata,"FIXTURE_VAULT_READY":vault_ready}}}
         }))
         .unwrap(),

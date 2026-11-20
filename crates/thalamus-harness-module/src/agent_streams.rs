@@ -33,7 +33,6 @@ pub(crate) mod writer;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const MIB: u64 = 1024 * 1024;
@@ -83,15 +82,6 @@ impl Default for Pacing {
             snapshot_ratio: 2,
         }
     }
-}
-
-/// The `agent_streams` section of the module's configuration file. A missing file, a
-/// missing section and `{}` all leave streaming off.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    #[serde(default)]
-    pub enabled: bool,
 }
 
 /// The container a session's stream lives in: the first 16 bytes of
@@ -168,26 +158,11 @@ pub(crate) fn subscribe() -> (Arc<Inbox>, Arc<tokio::sync::Notify>) {
     (inbox, wake)
 }
 
-impl Config {
-    /// Read the section from the module's configuration file, as the other sections are
-    /// read ([`crate::config`]).
-    pub fn read(root: &Path) -> Result<Self, crate::Error> {
-        crate::config::section(root, "agent_streams")
-    }
-}
-
 pub use producer::{start, Producer};
 pub use restore::{RestoreRequest, Restorer};
 
 /// The management operation that rebuilds missing harness data from the streams.
 pub const RESTORE_OPERATION: &str = "agent_streams.restore";
-
-/// What a start runs when the configuration turns agent streams on: the producer, and the
-/// restore operation's service. Dropping it stops the producer.
-pub struct Started {
-    pub producer: Producer,
-    pub restorer: Arc<Restorer>,
-}
 
 /// Apply the agent streams' cursor chain to `store`.
 pub(crate) fn migrate(store: &Arc<cortexkit_store::SqliteStore>) -> Result<(), crate::Error> {
@@ -203,40 +178,6 @@ pub fn restore_reported(report: &thalamus_high_water::Report) -> bool {
             report.case,
             Case::Replaced | Case::ReplacedAfterCrash | Case::SidecarLost | Case::PreFeatureStore
         )
-}
-
-/// Start agent streams for a module start when the configuration's `agent_streams`
-/// section turns them on; `None` when it doesn't.
-pub fn open(
-    root: &Path,
-    store: &Arc<cortexkit_store::SqliteStore>,
-    door: Arc<dyn door::Transport>,
-    runner: &Arc<crate::runner::Runner>,
-    opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
-    health: &Arc<crate::health::Health>,
-    restored: bool,
-) -> Result<Option<Started>, crate::Error> {
-    if !Config::read(root)?.enabled {
-        return Ok(None);
-    }
-    let claude_code_version = crate::claude_code::configured(root)?.map(|config| config.version);
-    let restorer = Arc::new(Restorer::new(
-        store.clone(),
-        door.clone(),
-        runner,
-        opencode2.clone(),
-    )?);
-    let producer = start(
-        store.clone(),
-        door,
-        runner,
-        opencode2,
-        claude_code_version,
-        health,
-        restored,
-    )?;
-    tracing::info!(target: "agent_streams", restored, "agent streams started");
-    Ok(Some(Started { producer, restorer }))
 }
 
 /// Serve one `agent_streams.restore` request. Only the operator may call it: an unscoped

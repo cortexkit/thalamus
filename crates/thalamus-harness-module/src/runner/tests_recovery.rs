@@ -555,3 +555,76 @@ async fn a_seal_past_its_budget_still_stops_the_hosts_within_the_stop_bound() {
         "the seal reached a session it couldn't lock"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_is_interrupted() {
+    let f = fixture();
+    let root = f._dir.path();
+    let sent = f
+        .call(&owner(), "session.send", send("hello", "before-restart"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
+    let read_run = || {
+        let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+        runs.into_iter()
+            .find(|run| run.run_id == sent["run_id"])
+            .unwrap()
+    };
+    assert_eq!(read_run().state, "active");
+
+    let host_id = crate::opencode2::held::HOST_ID;
+    let mut launched = crate::preflight::tests::held(root, host_id, &[]);
+    let path = crate::holder::record::record_path(&launched.dir, host_id);
+    let secrets = crate::module_secrets::Secrets::stand_in_for(&[&launched]);
+    let reaper = tokio::task::spawn_blocking(move || launched.child.wait());
+    std::fs::write(
+        root.join("config.json"),
+        r#"{"format":2,"opencode2":{"executable":"/not-launched","plugin":"/not-loaded"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("user.jsonc"),
+        r#"{"opencode2":{"enabled":false}}"#,
+    )
+    .unwrap();
+    let config = crate::config::tests::at(root);
+    let compat = Arc::new(crate::wire::start_compat(root, config.clone()));
+    let health = Arc::new(crate::health::Health::default());
+    let opened = crate::wire::open_runner(
+        &f.store,
+        &f.ledger,
+        root,
+        crate::high_water::test_handle(&f.store),
+        &health,
+        &root.join("connection.json"),
+        None,
+        &compat,
+        &secrets,
+        &config,
+    )
+    .unwrap();
+    assert!(
+        opened.opencode2.is_none(),
+        "a disabled host has a launch path"
+    );
+    let refused = opened
+        .runner
+        .host_for_harness(crate::opencode2::HARNESS)
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused.code,
+        cortexkit_role_llm_runner::errors::INVALID_PARAMS
+    );
+    assert!(refused.message.contains("this module hosts no harness"));
+    crate::wire::disabled_hosts::stop(root, &config, &compat, 2, &secrets, &opened.runner, &health)
+        .await;
+    assert!(!path.exists(), "the retired holder record survived");
+    assert_eq!(read_run().state, "interrupted");
+    assert_eq!(read_run().reason.as_deref(), Some(RUNNER_SHUTDOWN));
+    assert!(reaper.await.unwrap().unwrap().success());
+}

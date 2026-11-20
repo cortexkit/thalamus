@@ -1,0 +1,184 @@
+use super::*;
+
+pub(crate) fn at(root: &Path) -> std::sync::Arc<LaunchConfig> {
+    std::sync::Arc::new(
+        LaunchConfig::read(&root.join("config.json"), &root.join("user.jsonc")).unwrap(),
+    )
+}
+
+#[test]
+fn format_two_refuses_non_deployment_keys_at_any_depth_without_values() {
+    for (value, expected) in [
+        (
+            json!({"format":2,"carry_containment":"sentinel"}),
+            "/carry_containment",
+        ),
+        (json!({"format":2,"vault_relay":"sentinel"}), "/vault_relay"),
+        (
+            json!({"format":2,"agent_streams":"sentinel"}),
+            "/agent_streams",
+        ),
+        (
+            json!({"format":2,"opencode2":{"executable":"/o","plugin":"/p","providers":{"enabled_providers":"sentinel"}}}),
+            "/opencode2/providers/enabled_providers",
+        ),
+        (
+            json!({"format":2,"opencode2":{"executable":"/o","plugin":"/p","hosts":{"auth":{"bad":"sentinel"}}}}),
+            "/opencode2/hosts/auth",
+        ),
+        (
+            json!({"format":2,"pi":{"hosted_heads":{"pi":"/p","node":"/n","a/b~":"sentinel"}}}),
+            "/pi/hosted_heads/a~1b~0",
+        ),
+        (
+            json!({"format":2,"claude_code":{"executable":"/c","version":"sentinel","fork_tools":true}}),
+            "/claude_code/fork_tools",
+        ),
+    ] {
+        let problem = Deployment::parse(value.to_string().as_bytes())
+            .err()
+            .unwrap();
+        assert_eq!(problem.pointer, expected, "{problem:?}");
+        assert!(!format!("{problem:?}").contains("sentinel"));
+    }
+}
+
+fn installed() -> serde_json::Value {
+    json!({"format":2,
+        "opencode2":{"executable":"/o","plugin":"/p"},
+        "pi":{},
+        "claude_code":{"executable":"/c","version":crate::claude_code::process::PINNED_VERSION}
+    })
+}
+
+#[test]
+fn deployment_sections_cannot_be_positional_arrays() {
+    for (value, expected) in [
+        (json!([2]), ""),
+        (json!({"format":2, "pi":[]}), "/pi"),
+        (
+            json!({"format":2, "opencode2":{"executable":"/o", "plugin":"/p", "hosts":{"logins":[["anthropic","vault"]]}}}),
+            "/opencode2/hosts/logins/0",
+        ),
+    ] {
+        let problem = Deployment::parse(value.to_string().as_bytes())
+            .err()
+            .unwrap();
+        assert_eq!(problem.pointer, expected, "{problem:?}");
+    }
+}
+
+fn resolve(card: &serde_json::Value, settings: Settings) -> LaunchConfig {
+    LaunchConfig::resolve(
+        Deployment::parse(card.to_string().as_bytes()).unwrap(),
+        settings,
+    )
+}
+
+#[test]
+fn installed_hosts_use_defaults_without_creating_a_user_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), installed().to_string()).unwrap();
+    let config = at(dir.path());
+    assert!(config.settings.carry_containment);
+    assert!(config.opencode2.as_ref().unwrap().fork_tools);
+    assert!(config.claude_code.as_ref().unwrap().fork_tools);
+    assert!(config.pi.as_ref().unwrap().fork_tools);
+    assert!(!dir.path().join("user.jsonc").exists());
+    let vacant = resolve(&json!({"format":2}), Settings::default());
+    assert!(vacant.opencode2.is_none() && vacant.pi.is_none() && vacant.claude_code.is_none());
+    let mut settings = Settings::default();
+    settings.opencode2.enabled = false;
+    settings.pi.enabled = false;
+    settings.claude_code.enabled = false;
+    let disabled = resolve(&installed(), settings);
+    assert!(
+        disabled.opencode2.is_none() && disabled.pi.is_none() && disabled.claude_code.is_none()
+    );
+}
+
+#[test]
+fn providers_follow_the_explicit_list_then_first_seen_logins_then_launcher_default() {
+    let mut card = installed();
+    let mut settings = Settings::default();
+    let provider = json!({"stand-in":{"options":{"baseURL":"http://localhost"}}});
+    card["opencode2"]["providers"] = json!({"provider":provider, "model":"stand-in/model"});
+    assert!(resolve(&card, settings.clone())
+        .opencode2
+        .unwrap()
+        .server_providers()
+        .get("enabled_providers")
+        .is_none());
+    card["opencode2"]["hosts"] = json!({"logins":[
+        {"provider":"zeta","method":"one"},
+        {"provider":"alpha","method":"one"},
+        {"provider":"zeta","method":"two"},
+    ]});
+    assert_eq!(
+        resolve(&card, settings.clone())
+            .opencode2
+            .unwrap()
+            .server_providers()["enabled_providers"],
+        json!(["zeta", "alpha"])
+    );
+    settings.opencode2.enabled_providers = Some(Vec::new());
+    assert_eq!(
+        resolve(&card, settings.clone())
+            .opencode2
+            .unwrap()
+            .server_providers()["enabled_providers"],
+        json!([])
+    );
+    settings.opencode2.enabled_providers = Some(vec!["alpha".into(), "beta".into()]);
+    let resolved = resolve(&card, settings);
+    let providers = resolved.opencode2.unwrap().server_providers();
+    assert_eq!(providers["enabled_providers"], json!(["alpha", "beta"]));
+    assert_eq!(providers["provider"], provider);
+    assert_eq!(providers["model"], "stand-in/model");
+    assert_eq!(resolved.warnings.len(), 1);
+    assert_eq!(
+        resolved.warnings[0].pointer,
+        "/opencode2/enabled_providers/1"
+    );
+    assert!(!format!("{:?}", resolved.warnings).contains("beta"));
+}
+
+#[test]
+fn card_wins_collisions_and_neither_host_gets_direct_vault_variables() {
+    let mut card = installed();
+    let env = json!({"SHARED_DIR":"card", "CLAUSTRUM_SUBC_CONNECTION":"sentinel",
+        "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE":"sentinel",
+        "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE":"sentinel"});
+    card["opencode2"]["hosts"] = json!({"env":env});
+    card["pi"]["hosted_heads"] = json!({"node":"/n", "pi":"/p", "env":env});
+    let mut settings = Settings::default();
+    settings.pi.env = [
+        ("SHARED_DIR".into(), "loser".into()),
+        ("USER_DIR".into(), "user".into()),
+    ]
+    .into();
+    settings.opencode2.env = settings.pi.env.clone();
+    let resolved = resolve(&card, settings);
+    for env in [
+        resolved.opencode2.unwrap().hosts.env,
+        resolved.pi.unwrap().hosted_heads.unwrap().env,
+    ] {
+        assert_eq!(
+            env,
+            [
+                ("SHARED_DIR".into(), "card".into()),
+                ("USER_DIR".into(), "user".into())
+            ]
+            .into()
+        );
+    }
+    assert_eq!(
+        resolved
+            .warnings
+            .iter()
+            .map(|p| p.pointer.as_str())
+            .collect::<Vec<_>>(),
+        ["/opencode2/env/SHARED_DIR", "/pi/env/SHARED_DIR"]
+    );
+    assert!(!format!("{:?}", resolved.warnings).contains("loser"));
+}

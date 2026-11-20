@@ -234,11 +234,6 @@ async fn real_opencode2_auth_plugin_reads_its_share_through_the_vault_relay() {
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     // A short label: the relay's socket path lives under it.
     let root = crate::tests::scratch::scratch("vr");
-    std::fs::write(
-        root.join("config.json"),
-        r#"{"vault_relay": {"enabled": true}}"#,
-    )
-    .unwrap();
     let plugin = root.join("stand-in-auth");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
@@ -298,10 +293,9 @@ export default {
         move || -> Arc<dyn super::Vault> { shared },
         Some(&host),
         &crate::module_secrets::Secrets::stand_in(),
+        &crate::health::Health::default(),
     )
     .await
-    .unwrap()
-    .expect("the configuration turns the relay on")
     .relay
     .expect("the relay started");
     host.start_server()
@@ -415,11 +409,6 @@ async fn relayed_host(
             .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.3.0"),
     );
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    std::fs::write(
-        root.join("config.json"),
-        r#"{"vault_relay": {"enabled": true}}"#,
-    )
-    .unwrap();
     let plugin = root.join("stand-in-auth");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
@@ -450,10 +439,9 @@ async fn relayed_host(
         move || -> Arc<dyn super::Vault> { shared },
         Some(&host),
         &crate::module_secrets::Secrets::stand_in(),
+        &crate::health::Health::default(),
     )
     .await
-    .unwrap()
-    .expect("the configuration turns the relay on")
     .relay
     .expect("the relay started");
     (host, relay, vault)

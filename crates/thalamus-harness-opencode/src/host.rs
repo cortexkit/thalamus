@@ -1327,6 +1327,49 @@ fn prepare_tree(
     })
 }
 
+/// Names reserved by the OpenCode launcher, including inherited settings it clears.
+pub const LAUNCH_ENV: LaunchEnv = LaunchEnv {
+    cleared_prefixes: &["OPENCODE_", "SUBC_", "THALAMUS_"],
+    cleared: &[
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+    ],
+    set: &[
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "TMPDIR",
+        "SHELL",
+        "CORTEXKIT_VAULT_HOST",
+    ],
+};
+
+pub struct LaunchEnv {
+    cleared_prefixes: &'static [&'static str],
+    cleared: &'static [&'static str],
+    set: &'static [&'static str],
+}
+
+impl LaunchEnv {
+    fn clears(&self, name: &str) -> bool {
+        self.cleared.contains(&name)
+            || self
+                .cleared_prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+    }
+
+    pub fn owns(&self, name: &str) -> bool {
+        self.clears(name) || self.set.contains(&name)
+    }
+}
+
 /// The server's environment on `command`, apart from its password and its plugin's link,
 /// which whoever starts it sets.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1339,19 +1382,8 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
     // variables carry its hosted marker) takes no vault connection from here either.
     let relayed = config.env.contains_key("CORTEXKIT_VAULT_HOST");
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("OPENCODE_")
-            || key.to_string_lossy().starts_with("SUBC_")
-            || key.to_string_lossy().starts_with("THALAMUS_BRIDGE_")
+        if LAUNCH_ENV.clears(&key.to_string_lossy())
             || (relayed && key == "CLAUSTRUM_SUBC_CONNECTION")
-            || key == "THALAMUS_NATIVE_TOOLS"
-            || key == "THALAMUS_OPENCODE_VERSION"
-            || key == "OPENAI_API_KEY"
-            || key == "ANTHROPIC_API_KEY"
-            // These would point OpenCode's git at another repository than the
-            // session folder's own, and so give its sessions another project root.
-            || key == "GIT_DIR"
-            || key == "GIT_WORK_TREE"
-            || key == "GIT_COMMON_DIR"
         {
             command.env_remove(key);
         }

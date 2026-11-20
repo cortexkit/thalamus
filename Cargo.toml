@@ -68,10 +68,12 @@ opt-level = 3
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-subc-protocol = "=0.37.2"
+subc-protocol = "=0.37.5"
 subc-transport = "=0.18.0"
-subc-client-rs = "=0.41.1"
-subc-os = "=0.1.41"
+subc-client-rs = "=0.41.7"
+subc-config = "=0.1.4"
+subc-jsonc = "=0.1.3"
+subc-os = "=0.1.45"
 # Claude Code's asynchronous compaction: compaction-provider is the gateway's contract
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).

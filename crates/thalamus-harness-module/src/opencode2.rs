@@ -246,23 +246,6 @@ pub(crate) fn launch_digests(
     })
 }
 
-/// The `opencode2` section of the module's configuration file, when there is one: the
-/// file `THALAMUS_HARNESS_CONFIG` names, or `config.json` in the module's data folder.
-/// Other sections are not read here.
-pub fn configured(root: &std::path::Path) -> Result<Option<Config>, crate::Error> {
-    let path = std::env::var_os("THALAMUS_HARNESS_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("config.json"));
-    if !path.exists() {
-        return Ok(None);
-    }
-    let file: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-    match file.get("opencode2") {
-        None | Some(Value::Null) => Ok(None),
-        Some(section) => Ok(Some(serde_json::from_value(section.clone())?)),
-    }
-}
-
 /// The running parts of the OpenCode 2 host: its plugin endpoint, the driver that brings
 /// finished messages in, and the watcher that keeps the shared server up. Dropping it stops
 /// them; the server itself runs on under its holder until a stop asks the holder to end it.

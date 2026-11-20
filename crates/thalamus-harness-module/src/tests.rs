@@ -166,6 +166,7 @@ async fn a_full_start_records_exactly_the_reported_chains() {
         None,
         &Default::default(),
         &crate::module_secrets::Secrets::stand_in(),
+        &crate::config::tests::at(&data_root),
     )
     .unwrap();
     let recorded: std::collections::BTreeMap<String, u32> = store
@@ -199,6 +200,7 @@ pub(crate) fn started_schema(path: &Path) -> Vec<(String, String, String)> {
         None,
         &Default::default(),
         &crate::module_secrets::Secrets::stand_in(),
+        &crate::config::tests::at(&data_root),
     )
     .unwrap();
     let schema = store

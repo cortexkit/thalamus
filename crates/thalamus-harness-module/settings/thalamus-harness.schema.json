@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "carry_containment": {
+      "default": true,
+      "description": "Keep held hosts across a module restart when the daemon carries them.",
+      "type": "boolean",
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ]
+    },
+    "claude_code": {
+      "description": "Claude Code host settings.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Run Claude Code when installed.",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
+        "fork_tools": {
+          "default": true,
+          "description": "Allow opted-in quick questions to use read-only tools.",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ]
+    },
+    "opencode2": {
+      "description": "OpenCode 2 host settings.",
+      "properties": {
+        "drain_max_minutes": {
+          "default": 10,
+          "description": "Minutes a held host may drain before a planned replacement; zero replaces immediately.",
+          "maximum": 60,
+          "minimum": 0,
+          "type": "integer",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "description": "Run OpenCode 2 when installed.",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
+        "enabled_providers": {
+          "description": "Providers to enable, or omit to use the installed logins or launcher defaults.",
+          "items": {
+            "description": "OpenCode provider ID.",
+            "pattern": "^[a-z0-9][a-z0-9-]*$",
+            "type": "string",
+            "x-ck-apply": "module_restart",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-required": false
+          },
+          "type": "array",
+          "uniqueItems": true,
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-required": false
+        },
+        "env": {
+          "default": {},
+          "description": "Extra environment variables for this host; card variables take precedence.",
+          "patternProperties": {
+            "^[A-Z][A-Z0-9_]*$": {
+              "description": "Environment variable value.",
+              "type": "string",
+              "x-ck-apply": "module_restart",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
+        "fork_tools": {
+          "default": true,
+          "description": "Allow opted-in quick questions to use read-only tools.",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ]
+    },
+    "payer": {
+      "description": "Session billing declarations.",
+      "properties": {
+        "declare": {
+          "default": [
+            "claude_code",
+            "opencode",
+            "pi"
+          ],
+          "description": "Harnesses whose sessions are declared in the payer feed.",
+          "items": {
+            "description": "Harness whose sessions are declared.",
+            "enum": [
+              "claude_code",
+              "opencode",
+              "pi"
+            ],
+            "type": "string",
+            "x-ck-apply": "module_restart",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-required": false
+          },
+          "type": "array",
+          "uniqueItems": true,
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ]
+    },
+    "pi": {
+      "description": "Pi host settings.",
+      "properties": {
+        "drain_max_minutes": {
+          "default": 10,
+          "description": "Minutes a held host may drain before a planned replacement; zero replaces immediately.",
+          "maximum": 60,
+          "minimum": 0,
+          "type": "integer",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "description": "Run Pi when installed.",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
+        "env": {
+          "default": {},
+          "description": "Extra environment variables for this host; card variables take precedence.",
+          "patternProperties": {
+            "^[A-Z][A-Z0-9_]*$": {
+              "description": "Environment variable value.",
+              "type": "string",
+              "x-ck-apply": "module_restart",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-required": false
+            }
+          },
+          "type": "object",
+          "unevaluatedProperties": false,
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
+        "fork_tools": {
+          "default": true,
+          "description": "Allow opted-in quick questions to use read-only tools.",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "module_restart",
+      "x-ck-layers": [
+        "user"
+      ]
+    }
+  },
+  "type": "object",
+  "unevaluatedProperties": false
+}

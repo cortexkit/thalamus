@@ -268,7 +268,7 @@ fn configured_opencode2(root: &Path) -> String {
     }
     std::fs::write(
         root.join("config.json"),
-        json!({"opencode2": {
+        json!({"format":2,"opencode2": {
             "executable": root.join("bin/opencode"),
             "plugin": root.join("plugin"),
         }})
@@ -341,9 +341,12 @@ fn a_same_build_restart_predicts_a_sign_in_only_update_will_keep_the_server() {
     std::fs::write(&b, "sign-in plugin B").unwrap();
     config["opencode2"]["loader"] = json!(root.join("plugin"));
     config["opencode2"]["hosts"] = json!({"plugins": [a]});
-    config["vault_relay"] = json!({"enabled": true});
     std::fs::write(&config_path, config.to_string()).unwrap();
-    let (_, facts) = crate::opencode2::auth_plugins::expectation(root).unwrap();
+    let (_, facts) = crate::opencode2::auth_plugins::expectation(
+        root,
+        crate::config::tests::at(root).opencode2.as_ref(),
+    )
+    .unwrap();
     let original_digest = launch_digest(&facts);
     let (dir, record) = live_opencode2_holder(root, &original_digest, &plugin);
     // The previous start adopted this server and recorded its launch facts.
@@ -361,12 +364,15 @@ fn a_same_build_restart_predicts_a_sign_in_only_update_will_keep_the_server() {
 
     config["opencode2"]["hosts"]["plugins"] = json!([b]);
     std::fs::write(&config_path, config.to_string()).unwrap();
-    assert_ne!(expected(root)["opencode2"].launch, record.launch_digest);
+    assert_ne!(
+        expected(root, crate::config::tests::at(root))["opencode2"].launch,
+        record.launch_digest
+    );
     assert_eq!(
-        crate::wire::start_compat(root).verdict(&record),
+        crate::wire::start_compat(root, crate::config::tests::at(root)).verdict(&record),
         Verdict::Adopt
     );
-    let plan = restart_plan(root, &Ok(()), None);
+    let plan = restart_plan(root, &Ok(()), None, crate::config::tests::at(root));
     assert_eq!(plan.len(), 1, "{plan:?}");
     assert_eq!(plan[0].fate, "kept", "{plan:?}");
 }
@@ -385,7 +391,7 @@ async fn a_host_whose_plugin_cant_be_measured_is_left_and_measured_again_at_the_
     let (dir, record) = live_opencode2_holder(root, "sha256:launched-with-other-settings", &plugin);
     std::fs::rename(root.join("plugin"), root.join("plugin-away")).unwrap();
 
-    let compat = crate::wire::start_compat(root);
+    let compat = crate::wire::start_compat(root, crate::config::tests::at(root));
     assert_eq!(
         crate::preflight::check_holders(
             &dir,
@@ -416,7 +422,7 @@ async fn a_host_whose_plugin_cant_be_measured_is_left_and_measured_again_at_the_
         .await
         .expect("a host left unadopted wasn't measured again");
     assert!(
-        matches!(again.verdict(&record), Verdict::AdoptFlagged(_)),
+        matches!(again.verdict(&record), Verdict::Drain(_)),
         "{:?}",
         again.verdict(&record)
     );
@@ -426,8 +432,8 @@ async fn a_host_whose_plugin_cant_be_measured_is_left_and_measured_again_at_the_
         "an adopted host was measured again"
     );
 
-    std::fs::write(root.join("config.json"), json!({}).to_string()).unwrap();
-    let compat = crate::wire::start_compat(root);
+    std::fs::write(root.join("config.json"), json!({"format":2}).to_string()).unwrap();
+    let compat = crate::wire::start_compat(root, crate::config::tests::at(root));
     assert_eq!(compat.verdict(&record), Verdict::NotConfigured);
     assert_eq!(compat.check(&record), Ok(()));
     assert_eq!(not_adoptable(root), Vec::<String>::new());
@@ -446,14 +452,16 @@ async fn a_restart_into_the_same_build_keeps_the_hosts_unless_one_speaks_an_unse
     let bound = std::time::Duration::from_secs(5);
     live_opencode2_holder(root, "sha256:launched-with-other-settings", &plugin);
     assert_eq!(
-        next_instance_adopts_with(root, &image, &image, bound).await,
+        next_instance_adopts_with(root, &image, &image, bound, crate::config::tests::at(root))
+            .await,
         Ok(()),
         "a launch difference stopped the hosts"
     );
     let (dir, mut record) =
         live_opencode2_holder(root, "sha256:launched-with-other-settings", "sha256:other");
     assert_eq!(
-        next_instance_adopts_with(root, &image, &image, bound).await,
+        next_instance_adopts_with(root, &image, &image, bound, crate::config::tests::at(root))
+            .await,
         Ok(()),
         "a plugin difference stopped every host"
     );
@@ -463,7 +471,9 @@ async fn a_restart_into_the_same_build_keeps_the_hosts_unless_one_speaks_an_unse
         &record,
     )
     .unwrap();
-    let stopped = next_instance_adopts_with(root, &image, &image, bound).await;
+    let stopped =
+        next_instance_adopts_with(root, &image, &image, bound, crate::config::tests::at(root))
+            .await;
     assert!(
         matches!(&stopped, Err(why) if why.contains("thalamus-holder/9")),
         "a protocol this build doesn't serve kept the hosts: {stopped:?}"
@@ -501,7 +511,14 @@ async fn a_restart_into_another_build_keeps_the_hosts_only_when_it_answers_resta
     );
     let bound = std::time::Duration::from_secs(5);
     assert_eq!(
-        next_instance_adopts_with(root, &restart, &running, bound).await,
+        next_instance_adopts_with(
+            root,
+            &restart,
+            &running,
+            bound,
+            crate::config::tests::at(root)
+        )
+        .await,
         Ok(())
     );
     assert_eq!(
@@ -524,14 +541,26 @@ async fn a_restart_into_another_build_keeps_the_hosts_only_when_it_answers_resta
             "echo 'usage: ck-thalamus-harness' >&2; exit 2",
         ),
     ] {
-        let answer = next_instance_adopts_with(root, &next(name, body), &running, bound).await;
+        let answer = next_instance_adopts_with(
+            root,
+            &next(name, body),
+            &running,
+            bound,
+            crate::config::tests::at(root),
+        )
+        .await;
         assert!(answer.is_err(), "{name} kept the hosts");
     }
     let started = std::time::Instant::now();
     let hang = next("hang", "sleep 30");
-    let answer =
-        next_instance_adopts_with(root, &hang, &running, std::time::Duration::from_millis(300))
-            .await;
+    let answer = next_instance_adopts_with(
+        root,
+        &hang,
+        &running,
+        std::time::Duration::from_millis(300),
+        crate::config::tests::at(root),
+    )
+    .await;
     assert!(
         matches!(&answer, Err(why) if why.contains("within")),
         "{answer:?}"
@@ -564,7 +593,12 @@ fn a_restart_names_what_becomes_of_each_held_host() {
     let restart = json!({"placement": "restart", "replaced": [replaced], "flagged": [],
         "protocols": [], "digests": [], "unmeasured": []});
     assert_eq!(
-        fates(restart_plan(root, &Ok(()), Some(&restart))),
+        fates(restart_plan(
+            root,
+            &Ok(()),
+            Some(&restart),
+            crate::config::tests::at(root)
+        )),
         [
             (
                 "opencode2".to_owned(),
@@ -579,7 +613,12 @@ fn a_restart_names_what_becomes_of_each_held_host() {
         json!({"placement": "refused", "unmeasured": [unmeasured], "replaced": [replaced]});
     let stopped = Err("the next build answers refused".to_owned());
     assert_eq!(
-        fates(restart_plan(root, &stopped, Some(&refused))),
+        fates(restart_plan(
+            root,
+            &stopped,
+            Some(&refused),
+            crate::config::tests::at(root)
+        )),
         [
             ("opencode2".to_owned(), "stopped", unmeasured.to_owned()),
             (
@@ -591,7 +630,12 @@ fn a_restart_names_what_becomes_of_each_held_host() {
     );
     // The next instance is this build: the server records another launch, and this
     // configuration names no `pi-demo` host.
-    let same = fates(restart_plan(root, &Ok(()), None));
+    let same = fates(restart_plan(
+        root,
+        &Ok(()),
+        None,
+        crate::config::tests::at(root),
+    ));
     assert_eq!((same[0].0.as_str(), same[0].1), ("opencode2", "kept"));
     assert!(same[0].2.contains("launch digest"), "{same:?}");
     assert_eq!(
@@ -609,7 +653,12 @@ fn a_restart_names_what_becomes_of_each_held_host() {
         &other,
     )
     .unwrap();
-    let same = fates(restart_plan(root, &Ok(()), None));
+    let same = fates(restart_plan(
+        root,
+        &Ok(()),
+        None,
+        crate::config::tests::at(root),
+    ));
     assert_eq!(
         (same[0].0.as_str(), same[0].1),
         ("opencode2", "replaced"),
@@ -624,7 +673,12 @@ fn a_restart_names_what_becomes_of_each_held_host() {
         later.to_string(),
     )
     .unwrap();
-    let plan = fates(restart_plan(root, &Ok(()), None));
+    let plan = fates(restart_plan(
+        root,
+        &Ok(()),
+        None,
+        crate::config::tests::at(root),
+    ));
     let named = plan
         .iter()
         .find(|(host, ..)| host == "pi-later")
@@ -636,5 +690,36 @@ fn a_restart_names_what_becomes_of_each_held_host() {
             crate::holder::record::RECORD_VERSION + 1
         )),
         "{plan:?}"
+    );
+}
+
+#[test]
+fn a_joined_user_environment_change_drains_the_held_server_without_a_loader() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    let plugin = configured_opencode2(root);
+    let original = expected(root, crate::config::tests::at(root));
+    let (_, record) = live_opencode2_holder(root, &original["opencode2"].launch, &plugin);
+    assert_eq!(
+        crate::wire::start_compat(root, crate::config::tests::at(root)).verdict(&record),
+        Verdict::Adopt
+    );
+    std::fs::write(
+        root.join("user.jsonc"),
+        r#"{"opencode2":{"env":{"AUTH_STATE_DIR":"/state/new"}}}"#,
+    )
+    .unwrap();
+    let updated = crate::config::tests::at(root);
+    let next = expected(root, updated.clone());
+    assert_eq!(next["opencode2"].plugin, original["opencode2"].plugin);
+    assert_ne!(next["opencode2"].launch, original["opencode2"].launch);
+    assert!(matches!(
+        crate::wire::start_compat(root, updated).verdict(&record),
+        Verdict::Drain(_)
+    ));
+    let (_, replaced) = live_opencode2_holder(root, &next["opencode2"].launch, &plugin);
+    assert_eq!(
+        crate::wire::start_compat(root, crate::config::tests::at(root)).verdict(&replaced),
+        Verdict::Adopt
     );
 }
