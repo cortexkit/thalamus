@@ -32,7 +32,7 @@ pub fn config(pi: &Path) -> Value {
     }}})
 }
 
-pub fn stage(root: &Path, repo: &Path, address: std::net::SocketAddr) -> Result<(), HarnessError> {
+pub fn stage(root: &Path, repo: &Path, address: &str) -> Result<(), HarnessError> {
     let identity = thalamus_harness_module::supervisor_build_identity();
     let mut parts = identity.rsplit(':');
     let state = parts.next();
@@ -42,10 +42,14 @@ pub fn stage(root: &Path, repo: &Path, address: std::net::SocketAddr) -> Result<
             "hosted Pi needs a clean build to select its staged extension",
         ));
     };
+    stage_build(root, repo, address, &revision[..9])
+}
+
+fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<(), HarnessError> {
     let data = root.join("data/cortexkit/thalamus-harness");
     let agent = data.join("pi-sessions-agent");
     private_dir(&agent)?;
-    let installed = data.join(format!("pi-extension-{}", &revision[..9]));
+    let installed = data.join(format!("pi-extension-{commit}"));
     if !installed.is_symlink() {
         std::os::unix::fs::symlink(
             repo.join("pi-extension/thalamus")
@@ -103,4 +107,24 @@ pub fn stage(root: &Path, repo: &Path, address: std::net::SocketAddr) -> Result<
             "baseUrl":format!("http://{address}/v1"), "api":"openai-completions", "apiKey":"local-test-only", "models":models
         }}}),
     )
+}
+
+#[test]
+fn pi_stages_on_demand_settings_and_no_listed_heads() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    stage_build(dir.path(), &repo, "127.0.0.1:8172", "012345678").unwrap();
+    let data = dir.path().join("data/cortexkit/thalamus-harness");
+    assert!(!data.join("hosted-heads").exists());
+    assert!(data.join("pi-extension-012345678/index.ts").is_file());
+    let read = |file: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(data.join("pi-sessions-agent").join(file)).unwrap())
+            .unwrap()
+    };
+    let settings = read("settings.json");
+    let models = read("models.json");
+    let provider = &models["providers"][settings["defaultProvider"].as_str().unwrap()];
+    assert_eq!(provider["baseUrl"], "http://127.0.0.1:8172/v1");
+    assert_eq!(provider["models"][0]["id"], settings["defaultModel"]);
+    assert_eq!(settings["compaction"]["enabled"], false);
 }

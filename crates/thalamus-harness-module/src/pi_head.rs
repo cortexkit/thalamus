@@ -2273,6 +2273,17 @@ fn live_held_identity(
 
 impl PiHeadHost {
     pub(crate) const STARTS_SESSIONS: bool = cfg!(unix);
+
+    #[cfg(unix)]
+    fn is_on_demand_reference(&self, reference: &str, data: Option<&Path>) -> bool {
+        !data.is_some_and(|data| on_demand::listed_reference(data, reference))
+            && !self
+                .attached
+                .lock()
+                .unwrap()
+                .values()
+                .any(|attached| attached.reference == reference)
+    }
 }
 
 #[async_trait]
@@ -2290,7 +2301,14 @@ impl Host for PiHeadHost {
         crate::runner::host::RunLimitSupport {
             no_tools: match launch {
                 Some(launch) => launch.private_host_paths.is_some(),
-                None => self.checks_launch_model(reference),
+                // The shape of a first send doesn't change when the supervisor is
+                // disabled. A valid tool-free send still gets the launch refusal.
+                None => self.is_on_demand_reference(
+                    reference,
+                    self.session_supervisor()
+                        .as_ref()
+                        .map(|supervisor| supervisor.data()),
+                ),
             },
             ..Default::default()
         }
@@ -2299,13 +2317,7 @@ impl Host for PiHeadHost {
     #[cfg(unix)]
     fn checks_launch_model(&self, reference: &str) -> bool {
         self.session_supervisor().is_some_and(|supervisor| {
-            !on_demand::listed_reference(supervisor.data(), reference)
-                && !self
-                    .attached
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .any(|attached| attached.reference == reference)
+            self.is_on_demand_reference(reference, Some(supervisor.data()))
         })
     }
 

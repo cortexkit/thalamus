@@ -899,7 +899,7 @@ impl Subject {
         // own, so the folder is named here.
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"XDG_CONFIG_HOME":root.join("config"),"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
         if self.host == Host::Pi {
-            super::pi::stage(root, &self.repo, self.model.address)?;
+            super::pi::stage(root, &self.repo, &self.model.address)?;
             harness_env["HOME"] = json!(root.join("home"));
         }
         harness_env[thalamus_harness_module::runner::test_queue::HOLD_DIRECTORY_ENV] =
@@ -1682,9 +1682,6 @@ impl LlmRunnerSubject for Subject {
         )
     }
     fn host_plan(&self, _session: &str, alternate: bool) -> Option<Map<String, Value>> {
-        if self.host == Host::Pi {
-            return None;
-        }
         let mut plan = self.plan();
         if alternate {
             plan["tool_items"][0]["params"] = json!({"plan_variant": "alternate"});

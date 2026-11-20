@@ -218,13 +218,14 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
     assert!(!runner.hosts.contains_key("opencode"));
 
     // A new session has no native id yet. It can be retried once a supervisor is configured.
-    let refused = runner
-        .dispatch(
-            &binding,
-            br#"{"method":"session.send","params":{"send_id":"first","prompt":"start a session"}}"#,
-        )
-        .await
-        .unwrap_err();
+    // A tool-free request is also valid for a send-started Pi.
+    #[cfg(unix)]
+    let send = br#"{"method":"session.send","params":{"send_id":"first","prompt":"start a session","tools":[]}}"#.as_slice();
+    #[cfg(not(unix))]
+    let send =
+        br#"{"method":"session.send","params":{"send_id":"first","prompt":"start a session"}}"#
+            .as_slice();
+    let refused = runner.dispatch(&binding, send).await.unwrap_err();
     assert_eq!(refused.code, "transient", "{refused:?}");
     assert_eq!(
         refused.detail.unwrap()["host_error"],

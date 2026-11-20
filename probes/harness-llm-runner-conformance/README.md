@@ -55,13 +55,17 @@ worker plan runs and that the model sees its result.
 
 ```sh
 KIT_HOST=pi \
-KIT_CASES=baseline_owner_only,baseline_matches_admission_reply,scoped_session_start_owner_only,send_id_retry_written_once,send_id_reuse_writes_nothing,read_from_ordinal_zero \
+KIT_CASES=baseline_owner_only,baseline_matches_admission_reply,scoped_session_start_owner_only,send_id_retry_written_once,send_id_reuse_writes_nothing,read_from_ordinal_zero,adopt_host_turn_is_a_run,read_below_host_marker \
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 
-The Pi fixture does not start listed heads with `harness.host_start`, drive Pi as a
-person, observe native command menus, or inject native history edits and crash cuts.
-The filtered run makes no claim about cases outside the named selection.
+The first six cases cover sends, their admission baseline, and the resulting history.
+Two cases in this selection are expected to report N/A: `adopt_host_turn_is_a_run`
+needs a fixture that can start a turn as a person in Pi; `read_below_host_marker` needs
+a fixture that can put a native compaction marker in Pi's journal. The Pi fixture does
+not start a core-managed session with `harness.host_start`, observe native command menus,
+edit native history, or simulate crashes at selected points. The filtered run makes no
+claim about cases outside the named selection.
 
 `conformance-tools` keeps one late-results feed for the harness module, its one
 custodian, as tool-provider CONTRACT §7 has it: person commands' progress and results
