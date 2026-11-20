@@ -63,9 +63,6 @@ fn convert_between_writes(
     let (_, existing) = select_user(user, &user_text)?;
 
     let saved = read_if_present(backup)?;
-    if existing.is_none() && saved.as_ref().is_some_and(|saved| saved != &old) {
-        return Err(failure(backup, "backup differs from legacy config"));
-    }
     if saved.as_deref() != Some(old.as_slice()) {
         // After a rollback, the legacy deployment file can name different plugin folders.
         // Save the file this start found so the next rollback restores the right deployment.

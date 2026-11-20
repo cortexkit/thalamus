@@ -280,14 +280,26 @@ fn converter_keeps_person_created_user_settings_and_saves_a_missing_backup() {
 }
 
 #[test]
-fn converter_stops_for_unmatched_backup_when_user_settings_are_missing() {
-    let rig = Rig::new(LIVE);
-    fs::write(&rig.backup, b"different bytes").unwrap();
-    let problem = rig.run().unwrap_err();
-    assert_eq!(problem.path, rig.backup);
-    assert_eq!(fs::read(&rig.deployment).unwrap(), LIVE);
-    assert_eq!(fs::read(&rig.backup).unwrap(), b"different bytes");
+fn converter_refreshes_a_stale_backup_before_creating_user_settings() {
+    let first = br#"{"carry_containment":false,"pi":{}}"#;
+    let rig = Rig::new(first);
+    let stopped = rig.run_with(|at| {
+        if at == WriteBoundary::BeforeUser {
+            Err(failure(&rig.user, "simulated process exit"))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        stopped.unwrap_err().problem.reason,
+        "simulated process exit"
+    );
+    assert_eq!(fs::read(&rig.backup).unwrap(), first);
     assert!(!rig.user.exists());
+
+    fs::write(&rig.deployment, LIVE).unwrap();
+    rig.run().expect("a stale backup cannot block conversion");
+    rig.assert_converted_live();
 }
 
 #[test]
