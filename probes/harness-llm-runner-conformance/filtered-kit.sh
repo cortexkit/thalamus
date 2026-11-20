@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs a named subset of the official kit's cases on Linux, under the resource watchdog.
-# Usage: [KIT_HOST=claude-code] KIT_CASES=case_a,case_b probes/harness-llm-runner-conformance/filtered-kit.sh
+# Usage: [KIT_HOST=claude-code|pi] KIT_CASES=case_a,case_b probes/harness-llm-runner-conformance/filtered-kit.sh
 # At most 15 cases, the size of a narrow run. KIT_CASES_MAX raises that when the whole
 # kit is split into shards across parallel jobs.
 # KIT_HOST=claude-code runs the cases on Claude Code instead of OpenCode 2.
@@ -124,8 +124,12 @@ claude-code)
     "$root/probes/claude-code-linux/fetch.sh" "$work/claude-code"
     export THALAMUS_CLAUDE_CODE_BIN="$work/claude-code/claude"
     ;;
+pi)
+    npm ci --prefix "$root/pi-extension/thalamus" --cache "$TMPDIR/npm-cache"
+    export PI_BIN="$root/pi-extension/thalamus/node_modules/.bin/pi"
+    ;;
 *)
-    echo "KIT_HOST=$KIT_HOST: name opencode2 or claude-code" >&2
+    echo "KIT_HOST=$KIT_HOST: name opencode2, claude-code or pi" >&2
     exit 2
     ;;
 esac

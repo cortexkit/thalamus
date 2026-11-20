@@ -228,6 +228,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_turn_survives_module_restart",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_roots_and_payer_rows_survive_reattach",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_starts_from_a_worker_plan",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_tool_free_turns_survive_idle_stop",
     # Two real hosted heads restart independently after a change to their auth package.
     "thalamus-harness-module pi_hosted::tests::real::host_update_drain::real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",

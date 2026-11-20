@@ -256,6 +256,15 @@ impl Rig {
     }
 
     pub async fn with_hosts(shape: Shape, rows: Vec<Value>, hosted: &[Shape]) -> Self {
+        Self::with_hosts_and_pi_starts(shape, rows, hosted, false).await
+    }
+
+    pub async fn with_hosts_and_pi_starts(
+        shape: Shape,
+        rows: Vec<Value>,
+        hosted: &[Shape],
+        pi_starts: bool,
+    ) -> Self {
         assert!(hosted.contains(&shape));
         let f = fixture();
         let owner = owner();
@@ -291,7 +300,8 @@ impl Rig {
             .write(&key, |tx| tx.put_session(&session, 1_000_000))
             .unwrap();
         let host = Arc::new(WindowHost {
-            starts_sessions: shape != Shape::Pi,
+            starts_sessions: shape != Shape::Pi || pi_starts,
+            prefers_off_host_summarizers: shape == Shape::Pi,
             ..Default::default()
         });
         *host.rows.lock().unwrap() = rows;
@@ -309,7 +319,8 @@ impl Rig {
                         host.clone()
                     } else {
                         Arc::new(WindowHost {
-                            starts_sessions: *candidate != Shape::Pi,
+                            starts_sessions: *candidate != Shape::Pi || pi_starts,
+                            prefers_off_host_summarizers: *candidate == Shape::Pi,
                             ..Default::default()
                         })
                     };
@@ -906,6 +917,7 @@ async fn a_claude_code_step_keeps_its_refusal_when_the_provider_is_away() {
 #[derive(Default)]
 pub(in crate::runner) struct WindowHost {
     starts_sessions: bool,
+    prefers_off_host_summarizers: bool,
     pub rows: Mutex<Vec<Value>>,
     /// The rows the last read handed out. A row unchanged since is handed out again as
     /// the same shared row, as a host that keeps its rows does (the OpenCode 2 host's
@@ -960,6 +972,10 @@ impl WindowHost {
 impl crate::runner::host::Host for WindowHost {
     fn starts_sessions(&self) -> bool {
         self.starts_sessions
+    }
+
+    fn prefers_off_host_summarizers(&self) -> bool {
+        self.prefers_off_host_summarizers
     }
     fn renders_compaction(&self) -> bool {
         true

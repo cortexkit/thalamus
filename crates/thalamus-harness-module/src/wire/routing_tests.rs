@@ -42,7 +42,6 @@ fn routing_harness_starts_sessions_matches_each_host() {
         },
         root,
     );
-    let pi = pi_head::PiHeadHost::new(ledger.clone()).unwrap();
     let claude = claude_code::host::ClaudeCodeHost::new(
         ledger,
         claude_code::Config {
@@ -57,7 +56,6 @@ fn routing_harness_starts_sessions_matches_each_host() {
     let limits = &manifest["role_declarations"][ROLE_DECLARATIONS_KEY]["runner"]["harness_limits"];
     for (harness, host) in [
         (opencode2::HARNESS, &opencode2 as &dyn Host),
-        (pi_head::HARNESS, &pi),
         (claude_code::HARNESS, claude.as_ref()),
     ] {
         assert_eq!(
@@ -66,6 +64,10 @@ fn routing_harness_starts_sessions_matches_each_host() {
             "{harness}"
         );
     }
+    assert_eq!(
+        limits[pi_head::HARNESS]["starts_sessions"].as_bool(),
+        Some(pi_head::PiHeadHost::STARTS_SESSIONS)
+    );
 }
 
 #[test]
@@ -137,6 +139,13 @@ async fn routing_hello_runner_entry_bytes() {
         );
         // Keep the bytes from the frame rather than reserializing the parsed object.
         let raw = &tail[..stream.byte_offset()];
+        #[cfg(unix)]
+        if harnesses.is_none() {
+            assert_eq!(
+                raw,
+                include_str!("../../test-vectors/routing-pi-starts-sessions-v1/all-harnesses.json")
+            );
+        }
         if let Some(output) = std::env::var_os("THALAMUS_RECORD_ROUTING_RUNNER") {
             std::fs::write(PathBuf::from(output).join(name), raw).unwrap();
         }

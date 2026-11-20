@@ -161,6 +161,7 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
         runner.hosts.keys().map(String::as_str).collect::<Vec<_>>(),
         ["pi"]
     );
+    assert!(!runner.hosts["pi"].starts_sessions());
     let mut binding = tests::owner();
     binding.identity.harness = "pi".into();
     let reference = binding.session_ref().unwrap();
@@ -193,7 +194,9 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
         bootstrap: Default::default(),
         selections: Default::default(),
         scope: None,
-        native_id: None,
+        native_id: Some(thalamus_harness::contract::NativeSessionId(
+            "known-pi-head".into(),
+        )),
         open_id: uuid::Uuid::new_v4(),
         no_tools: false,
         submit: None,
@@ -213,6 +216,21 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
     // restart cut off, rather than retrying while every operation waits for it.
     assert!(crate::runner::recovery::Failure::refusal(&refused).permanent);
     assert!(!runner.hosts.contains_key("opencode"));
+
+    // A new session has no native id yet. It can be retried once a supervisor is configured.
+    let refused = runner
+        .dispatch(
+            &binding,
+            br#"{"method":"session.send","params":{"send_id":"first","prompt":"start a session"}}"#,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "transient", "{refused:?}");
+    assert_eq!(
+        refused.detail.unwrap()["host_error"],
+        "pi_sessions_not_configured"
+    );
+    assert!(runner.session(&launch.session_ref).unwrap().is_none());
 }
 
 /// Plan checks use the runner's own groups: Pi serves no output references, so a Pi

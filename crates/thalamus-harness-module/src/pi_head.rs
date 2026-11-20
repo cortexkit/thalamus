@@ -2272,7 +2272,7 @@ fn live_held_identity(
 }
 
 impl PiHeadHost {
-    pub(crate) const STARTS_SESSIONS: bool = false;
+    pub(crate) const STARTS_SESSIONS: bool = cfg!(unix);
 }
 
 #[async_trait]
@@ -2492,7 +2492,18 @@ impl Host for PiHeadHost {
     }
 
     fn starts_sessions(&self) -> bool {
-        Self::STARTS_SESSIONS
+        #[cfg(unix)]
+        {
+            self.session_supervisor().is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn prefers_off_host_summarizers(&self) -> bool {
+        true
     }
     /// The extension renders each model request from the view's render plan.
     fn renders_compaction(&self) -> bool {
@@ -2579,6 +2590,11 @@ impl Host for PiHeadHost {
                 private_host_paths: None,
                 commit: Default::default(),
             }),
+            None if launch.native_id.is_none() && !self.starts_sessions() => Err(json!({
+                "ok": false,
+                "error": "pi_sessions_not_configured",
+                "message": "starting a Pi session requires pi.hosted_heads in the deployment configuration"
+            })),
             None => Err(
                 json!({"ok":false,"error":"resume_unsupported","message":"the Pi head is not attached; it resumes when its Pi attaches"}),
             ),

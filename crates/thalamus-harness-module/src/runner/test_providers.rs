@@ -12,6 +12,8 @@ pub(crate) struct Mc {
     /// Every call in order: `{method, params, harness, session}`, the last two naming the
     /// session the route was bound to (empty on a module-level route).
     pub calls: Mutex<Vec<Value>>,
+    /// The wire bytes of Setup calls, for tests that pin the provider request.
+    pub setup_bodies: Mutex<Vec<Vec<u8>>>,
     /// The answer to `transform.declare`.
     pub declaration: Mutex<Option<Value>>,
     /// The answer to every `transform.hook`.
@@ -37,6 +39,9 @@ impl Mc {
     fn answer(&self, body: &[u8], harness: &str, session: &str) -> Result<Vec<u8>, ()> {
         let call: Value = serde_json::from_slice(body).map_err(|_| ())?;
         if !self.unrecorded.load(Ordering::Relaxed) {
+            if call["method"] == "compaction.setup" {
+                self.setup_bodies.lock().unwrap().push(body.to_vec());
+            }
             self.calls
                 .lock()
                 .unwrap()

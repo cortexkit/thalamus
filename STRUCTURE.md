@@ -42,7 +42,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
 | `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the shared server, the driver that ingests its messages, and the endpoint its plugin calls. |
 | `holder.rs`, `holder/` | Holders: the process that keeps a host (the OpenCode 2 server, each hosted Pi head) across module restarts, its control protocol, its host-call listener and plugin listener, and the module's attachment to it (`holder/attached.rs`). |
-| `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi heads: the host, the attach endpoint, intake of a session's entries from Pi's journal (`pi_head/open/intake.rs`), core's plan at attach, and the supervisor for hosted heads. |
+| `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi's host and attach endpoint, journal intake (`pi_head/open/intake.rs`), and core's plan at listed-head attach. `pi_hosted/on_demand.rs` supervises Pi processes started by a send; `pi_hosted/sessions.rs` chooses their journal paths and prepares the shared agent folder; `pi_hosted/billing.rs` maintains their folder declarations. |
 | `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and on-demand calls through tool providers, with the late-results feed and handed-back call notices. Tool-route pushes are drained and dropped. |
 | `routing.rs`, `routing/` | The routing relay for account choices. |
 | `session_events.rs`, `session_events/` | Session-event publication and `events_get`. |

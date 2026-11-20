@@ -9,13 +9,15 @@ mod host;
 mod model;
 #[path = "support/native.rs"]
 mod native;
+#[path = "support/pi.rs"]
+mod pi;
 #[path = "support/rig.rs"]
 mod rig;
 #[path = "support/route.rs"]
 mod route;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE2_BIN (or KIT_HOST=claude-code and THALAMUS_CLAUDE_CODE_BIN); see README"]
+#[ignore = "requires private pinned CK_SUBC_BIN and THALAMUS_SUBCONSCIOUS_ROOT plus a pinned host; see README"]
 async fn real_runner_preflight_spawn() {
     use cortexkit_role_harness::Harness;
 
@@ -43,7 +45,7 @@ async fn real_runner_preflight_spawn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires private pinned CK_SUBC_BIN, THALAMUS_SUBCONSCIOUS_ROOT and stock THALAMUS_OPENCODE2_BIN (or KIT_HOST=claude-code and THALAMUS_CLAUDE_CODE_BIN); see README"]
+#[ignore = "requires private pinned CK_SUBC_BIN and THALAMUS_SUBCONSCIOUS_ROOT plus a pinned host; see README"]
 async fn real_runner_conformance() {
     let subject = rig::Subject::new();
     // Remote checkout ancestors can belong to a different uid. The daemon only

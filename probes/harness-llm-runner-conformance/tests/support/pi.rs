@@ -1,0 +1,106 @@
+//! Pi's on-demand host in the private-daemon kit. There are no listed heads here:
+//! the first runner send launches Pi with the case's plan and model.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use cortexkit_role_harness::HarnessError;
+use serde_json::{json, Value};
+
+use super::rig::{error, json_file, private_dir};
+
+pub fn executable() -> PathBuf {
+    let path = PathBuf::from(std::env::var_os("PI_BIN").expect("PI_BIN names Pi 1.6.0"));
+    let path = path
+        .canonicalize()
+        .expect("PI_BIN resolves to the Pi binary");
+    let version = Command::new(&path).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), "1.6.0");
+    path
+}
+
+pub fn config(pi: &Path) -> Value {
+    let node = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .find(|dir| dir.join("node").is_file())
+        .expect("node on PATH")
+        .canonicalize()
+        .unwrap();
+    json!({"format": 2, "pi": {"hosted_heads": {
+        "pi": pi, "node": node,
+        "env": {"PI_OFFLINE":"1", "PI_SKIP_VERSION_CHECK":"1", "PI_TELEMETRY":"0"}
+    }}})
+}
+
+pub fn stage(root: &Path, repo: &Path, address: std::net::SocketAddr) -> Result<(), HarnessError> {
+    let identity = thalamus_harness_module::supervisor_build_identity();
+    let mut parts = identity.rsplit(':');
+    let state = parts.next();
+    let revision = parts.next().filter(|sha| sha.len() == 40);
+    let Some(revision) = revision.filter(|_| state == Some("clean")) else {
+        return Err(error(
+            "hosted Pi needs a clean build to select its staged extension",
+        ));
+    };
+    let data = root.join("data/cortexkit/thalamus-harness");
+    let agent = data.join("pi-sessions-agent");
+    private_dir(&agent)?;
+    let installed = data.join(format!("pi-extension-{}", &revision[..9]));
+    if !installed.is_symlink() {
+        std::os::unix::fs::symlink(
+            repo.join("pi-extension/thalamus")
+                .canonicalize()
+                .map_err(error)?,
+            installed,
+        )
+        .map_err(error)?;
+    }
+
+    // All model calls go to the kit's loopback service. The noop package satisfies
+    // the hosted lookup without reading or using anyone's real credentials.
+    let auth = root.join("home/auth/@cortexkit/pi-anthropic-auth");
+    let user_agent = root.join("home/.pi/agent");
+    private_dir(&auth)?;
+    private_dir(&user_agent)?;
+    json_file(
+        &user_agent.join("settings.json"),
+        &json!({"packages":[auth]}),
+    )?;
+    json_file(
+        &auth.join("package.json"),
+        &json!({
+            "name":"@cortexkit/pi-anthropic-auth", "type":"module", "pi":{"extensions":["./index.js"]}
+        }),
+    )?;
+    std::fs::write(
+        auth.join("index.js"),
+        "export default function anthropicAuthStandIn() {}\n",
+    )
+    .map_err(error)?;
+    json_file(
+        &agent.join("auth.json"),
+        &json!({
+            "anthropic":{"type":"api_key","key":"local-test-only"}
+        }),
+    )?;
+    json_file(
+        &agent.join("settings.json"),
+        &json!({
+            "defaultProvider": "conformance", "defaultModel": "script-0",
+            "compaction": {"enabled": false}, "cacheWarming": "off", "retry": {"enabled": false}
+        }),
+    )?;
+    let models: Vec<_> = (0..1024)
+        .map(|n| {
+            let id = format!("script-{n}");
+            json!({"id":id, "name":id, "input":["text"], "reasoning":false,
+            "contextWindow":1048576, "maxTokens":32768})
+        })
+        .collect();
+    json_file(
+        &agent.join("models.json"),
+        &json!({"providers":{"conformance":{
+            "baseUrl":format!("http://{address}/v1"), "api":"openai-completions", "apiKey":"local-test-only", "models":models
+        }}}),
+    )
+}

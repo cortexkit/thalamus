@@ -222,8 +222,8 @@ const ROUTED_HARNESSES: &[&str] = &[
 /// routing for each account choice through the `cortexkit.routing` relay its host
 /// plugin exposes, so it follows that choice. Routing selects this runner for a session
 /// only once its policy lists it. `harnesses` are the harnesses the module hosts that
-/// relay account choices, the first being the default. OpenCode 2 and Claude Code can
-/// start sessions from a send; Pi needs a head to attach first. `standing_limits`
+/// relay account choices, the first being the default. Start support describes what
+/// this build can do when a host is configured; HELLO precedes configuration. `standing_limits`
 /// limits the runner to credentials of the named providers. `harness_limits` narrows
 /// pairs and providers for single harnesses; each must stay within the runner-wide
 /// values, which routing checks. The same per-harness entries carry start support and

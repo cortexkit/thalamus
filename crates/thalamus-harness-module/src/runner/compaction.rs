@@ -229,18 +229,26 @@ fn numbers_unknown(tags: Option<Vec<u64>>) -> Refusal {
 }
 
 impl Runner {
-    /// Leave a provider's child sessions on their parent's harness when its host can
-    /// start them from a send. Otherwise name a hosted host that can, preferring
-    /// OpenCode 2, then any other in name order. Name none if no hosted host can.
+    /// Keep children on the parent's harness unless it can't start them or prefers
+    /// another host. Prefer OpenCode 2, then the first eligible host in name order.
     fn child_harness(&self, harness: &str) -> Option<&str> {
-        if self.hosts.get(harness)?.starts_sessions() {
+        let (own_name, own_host) = self.hosts.get_key_value(harness)?;
+        let can_start = own_host.starts_sessions();
+        if can_start && !own_host.prefers_off_host_summarizers() {
             return None;
         }
+        let can_start_elsewhere =
+            |name: &str, host: &dyn host::Host| name != harness && host.starts_sessions();
         self.hosts
             .get_key_value(crate::opencode2::HARNESS)
-            .filter(|(_, host)| host.starts_sessions())
-            .or_else(|| self.hosts.iter().find(|(_, host)| host.starts_sessions()))
+            .filter(|(name, host)| can_start_elsewhere(name, host.as_ref()))
+            .or_else(|| {
+                self.hosts
+                    .iter()
+                    .find(|(name, host)| can_start_elsewhere(name, host.as_ref()))
+            })
             .map(|(name, _)| name.as_str())
+            .or_else(|| can_start.then_some(own_name.as_str()))
     }
 
     /// The session's provider, preset, model and the model's limits, or `None` when its

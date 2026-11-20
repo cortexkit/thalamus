@@ -86,6 +86,8 @@ pub struct Generation {
     stopped: watch::Sender<Option<bool>>,
     recorded: watch::Sender<Option<bool>>,
     cleaned: watch::Sender<bool>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) ready_boot_seconds: OnceLock<f64>,
 }
 
 impl Generation {
@@ -113,6 +115,8 @@ impl Generation {
             stopped: watch::Sender::new(None),
             recorded: watch::Sender::new(None),
             cleaned: watch::Sender::new(false),
+            #[cfg(all(test, target_os = "linux"))]
+            ready_boot_seconds: OnceLock::new(),
         }
     }
 
@@ -283,6 +287,13 @@ impl Generation {
                 return false;
             }
             state.order = Some(report.clone());
+            #[cfg(all(test, target_os = "linux"))]
+            if let Some(seconds) = std::fs::read_to_string("/proc/uptime")
+                .ok()
+                .and_then(|text| text.split_whitespace().next()?.parse().ok())
+            {
+                let _ = self.ready_boot_seconds.set(seconds);
+            }
             true
         })
     }
@@ -889,7 +900,7 @@ impl Supervisor {
         })
     }
 
-    async fn park_idle(&self, idle: Duration) {
+    pub(in crate::pi_hosted) async fn park_idle(&self, idle: Duration) {
         let Some(runner) = self.runner() else { return };
         let candidates: Vec<_> = self
             .room

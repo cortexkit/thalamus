@@ -4,7 +4,8 @@
 `cortexkit-role-llm-runner-conformance = 0.17.55` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.3.2** server, or, with `KIT_HOST=claude-code`, on real Claude
-Code **2.1.329** (see [Claude Code](#claude-code)). It is an opt-in, Linux-only test
+Code **2.1.329** (see [Claude Code](#claude-code)), or, with `KIT_HOST=pi`, on real
+Pi **1.6.0** for [send-created sessions](#pi). It is an opt-in, Linux-only test
 (`#[ignore]`d, and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
 that the module and its private daemon start.
 
@@ -42,6 +43,25 @@ the daemon stamps their principal and scope. Where a case needs what a person or
 OpenCode itself would do to a session (type a turn, undo history, list the command
 menu), the adapter calls the shared server directly, with the address and password
 from the module's owner-only `opencode2-attach.json` (`tests/support/native.rs`).
+
+### Pi
+
+Use a clean build and `KIT_HOST=pi` with the filtered kit. It installs the extension's
+pinned Pi via `npm ci`. The fixture stages this build's extension alongside the
+private daemon's scratch store and points Pi at the kit's loopback scripted model.
+It does not add a listed head: the first `session.send` creates the worker and
+subsequent calls use the same Pi session. The preflight checks that a tool from the
+worker plan runs and that the model sees its result.
+
+```sh
+KIT_HOST=pi \
+KIT_CASES=baseline_owner_only,baseline_matches_admission_reply,scoped_session_start_owner_only,send_id_retry_written_once,send_id_reuse_writes_nothing,read_from_ordinal_zero \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
+The Pi fixture does not start listed heads with `harness.host_start`, drive Pi as a
+person, observe native command menus, or inject native history edits and crash cuts.
+The filtered run makes no claim about cases outside the named selection.
 
 `conformance-tools` keeps one late-results feed for the harness module, its one
 custodian, as tool-provider CONTRACT §7 has it: person commands' progress and results

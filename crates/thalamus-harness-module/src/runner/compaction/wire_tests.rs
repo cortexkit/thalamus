@@ -9,16 +9,49 @@ use super::rig::{surface, Rig, Shape};
 
 /// The Setup the session's first step sent.
 async fn first_setup(shape: Shape, hosted: &[Shape]) -> Value {
+    let body = first_setup_body(shape, hosted, false).await;
+    serde_json::from_slice::<Value>(&body).unwrap()["params"].clone()
+}
+
+async fn first_setup_body(shape: Shape, hosted: &[Shape], pi_starts: bool) -> Vec<u8> {
     let (system, tools) = surface();
-    let mut rig = Rig::with_hosts(shape, shape.turns(0, 2, 1, 1_000), hosted).await;
+    let mut rig =
+        Rig::with_hosts_and_pi_starts(shape, shape.turns(0, 2, 1, 1_000), hosted, pi_starts).await;
     // The rig keeps no log of the provider's calls unless asked.
     rig.mc
         .unrecorded
         .store(false, std::sync::atomic::Ordering::Relaxed);
     rig.step(&system, &tools).await;
-    let setups = rig.mc.calls_to("compaction.setup");
+    let mut setups = rig.mc.setup_bodies.lock().unwrap();
     assert_eq!(setups.len(), 1, "{setups:?}");
-    setups[0]["params"].clone()
+    setups.pop().unwrap()
+}
+
+#[tokio::test]
+async fn pi_starting_sessions_does_not_change_setup_with_opencode2() {
+    let hosts = [Shape::Pi, Shape::ClaudeCode, Shape::Opencode2];
+    // Captured before Pi could start sessions. Check the actual outgoing bytes, not
+    // the value after parsing and reserializing it.
+    let pinned = concat!(
+        r#"{"method":"compaction.setup","params":{"preset":"head","child_harness":"opencode2","model":{"provider":"anthropic","model":"claude-opus-5"},"view_anchor":true,"#,
+        r#""limits":{"page":{"max_entries":512,"max_bytes":1048576}},"context_window":1000000,"output_reserve":32000,"#,
+        r#""rules":{"signed_parts":"none","history_edit_cost":"suffix"},"detects":["model_change","surface_change","over_limit"],"#,
+        r#""newest":{"ordinal":6,"mid":"msg_00000005","digest":"4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363"},"now":1000000}}"#,
+    );
+    let body = first_setup_body(Shape::Pi, &hosts, true).await;
+    assert_eq!(std::str::from_utf8(&body).unwrap(), pinned);
+}
+
+#[tokio::test]
+async fn pi_starting_sessions_falls_back_to_itself_only_when_no_other_host_can_start() {
+    for (hosted, expected) in [
+        (&[Shape::Pi, Shape::ClaudeCode][..], "claude-code"),
+        (&[Shape::Pi][..], "pi"),
+    ] {
+        let body = first_setup_body(Shape::Pi, hosted, true).await;
+        let setup: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(setup["params"]["child_harness"], expected, "{setup}");
+    }
 }
 
 /// A Pi session's Setup names OpenCode 2 for its provider's child sessions, such as

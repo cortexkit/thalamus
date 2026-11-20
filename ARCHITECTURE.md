@@ -26,7 +26,7 @@ the user settings and installed by the corresponding section of the deployment
 | Harness | Hosts | Settings and deployment section |
 |---|---|---|
 | `opencode2` | OpenCode 2 sessions, all on one shared OpenCode 2 server that the module starts. | `opencode2` |
-| `pi` | Pi heads: Pi sessions the module runs headless, each listed with `ck-thalamus-harness pi-head add`. | `pi` |
+| `pi` | One headless Pi process per session. With `pi.hosted_heads` configured, the module starts both listed heads and sessions from a send. | `pi` |
 | `claude-code` | Claude Code sessions (below). | `claude_code` |
 
 The module has one daemon identity, data folder
@@ -153,10 +153,17 @@ A Pi head runs the same runner with a different host:
   a second Pi; a holder that doesn't answer leaves the head Unknown (named on health,
   asked again). The module starts Pi again once its holder reports Pi's end and the old
   holder, keeper and Pi are proven gone.
-- **Attach.** The extension reads the discovery file the module publishes (its
-  loopback address and a token) and opens the session (`POST /pi/open`) with Pi's
-  session file, folder, version and model. The module asks core for the head's plan,
-  admits and freezes it, and answers a session-scoped token.
+- **Attach.** The extension opens the session through its holder (`POST /pi/open`)
+  with Pi's session file, folder, version and model. For a listed head the module asks
+  Prefrontal Core for the head's plan, admits and freezes it, and answers with a
+  session-scoped token.
+- **On demand.** With `pi.hosted_heads` configured, a send to a new session starts a
+  separate Pi under its holder with the tools and system text admitted for the send,
+  not a plan fetched from Prefrontal Core on attach. The module waits for Pi to report its
+  installed tools, then hands over the prompt. Pi writes the session journal under
+  `<data>/pi-sessions/`; after an idle stop, the next send starts Pi on that same file.
+  A Pi session's compaction Setup names another hosted harness for summarizers when
+  available (OpenCode 2 first, then by name), or Pi itself in a Pi-only deployment.
 - **Sends.** The owner sends turns with `session.send`. The module gives each message
   to Pi over Pi's RPC (`prompt` starts a turn, `steer` joins the running one), one at a
   time, and the delivery lands when Pi's journal holds it.
@@ -165,8 +172,9 @@ A Pi head runs the same runner with a different host:
   line whose id carries the module instance's generation. It reads run state
   (`get_state`), stops a turn (`clear_queue`, then `abort`), and sets a run's model
   (`set_model`, `set_thinking_level`). A Pi this instance started whose attach doesn't
-  arrive within 30 s is stopped through its holder (stdin closed first) and started again;
-  a refused attach is logged and never makes the module stop a Pi. An attach names the
+  arrive within 30 s is stopped through its holder (stdin closed first). A listed head
+  is started again; an on-demand launch instead refuses the send. A refused attach can
+  stop only the matching on-demand launch, not a listed head. An attach names the
   Pi's launch token, checked by its hash, which the holder's record keeps; before the
   module has adopted the holder it is answered `503 recovering`. The extension attaches in
   the background, each attempt bounded at 25 s, and waits out an outage on its holder's

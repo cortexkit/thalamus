@@ -639,7 +639,7 @@ fn manifest_declares_this_runner_to_routing() {
     assert_eq!(
         serde_json::to_value(&limits["pi"]).unwrap(),
         serde_json::json!({
-            "starts_sessions": false,
+            "starts_sessions": cfg!(unix),
             "capabilities": ["plans", "fork_answer"],
             "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
             "explicit_providers": ["anthropic"],
@@ -757,7 +757,7 @@ fn routing_gateway_declaration_narrows_every_harness() {
         serde_json::json!({
             "pairs": [{"wire_api":"anthropic.messages", "auth_method":"oauth"}],
             "explicit_providers": ["anthropic"],
-            "starts_sessions": false,
+            "starts_sessions": cfg!(unix),
             "capabilities": ["plans", "fork_answer"],
         })
     );
@@ -772,9 +772,8 @@ fn routing_gateway_declaration_narrows_every_harness() {
     );
 }
 
-/// Pi heads relay anthropic-auth's account choices, and the manifest's one runner entry
-/// covers that pair. A runner listing only `pi` would start no session: a Pi head is the
-/// person's own Pi process.
+/// The manifest covers the account choices relayed by Pi and advertises the build's
+/// ability to start Pi sessions from a send.
 #[test]
 fn the_manifest_covers_pi_heads_routing() {
     let pairs: Vec<(String, String)> = crate::wire::OPENCODE2_PAIRS_FOR_TESTS
@@ -794,7 +793,11 @@ fn the_manifest_covers_pi_heads_routing() {
         .unwrap()
         .runner
         .expect("a runner declaration");
-    assert!(!runner.starts_sessions);
+    assert_eq!(runner.starts_sessions, cfg!(unix));
+    assert_eq!(
+        runner.harness_limits.unwrap()["pi"]["starts_sessions"],
+        cfg!(unix)
+    );
     assert_eq!(runner.harnesses.as_deref(), Some(&["pi".to_owned()][..]));
     assert_eq!(runner.default_harness.as_deref(), Some("pi"));
 }

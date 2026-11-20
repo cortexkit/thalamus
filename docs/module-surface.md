@@ -66,6 +66,8 @@ for the full shape.
 | `opencode2.enabled`, `pi.enabled`, `claude_code.enabled` | Allow the module to run the host when it is installed. | `true` |
 | `opencode2.fork_tools`, `pi.fork_tools`, `claude_code.fork_tools` | Expose the host's fork tools. | `true` |
 | `opencode2.drain_max_minutes`, `pi.drain_max_minutes` | Minutes to drain a host before replacing it (integer from 0 through 60). | `10` |
+| `pi.sessions_max` | Maximum number of on-demand Pi processes (positive integer). Listed heads do not count. At the limit the supervisor parks the longest-idle eligible process, or refuses the new start as retryable when none can be parked. | `6` |
+| `pi.idle_stop_minutes` | Idle minutes before parking and stopping an on-demand Pi (positive integer). An active run, held message or reservation prevents idling out. The next send starts Pi on the same journal. | `2` |
 | `opencode2.enabled_providers` | Providers to offer in OpenCode's own config; distinct names matching `^[a-z0-9][a-z0-9-]*$`. | Absent |
 | `opencode2.env`, `pi.env` | Additional launch variables; keys match `^[A-Z][A-Z0-9_]*$` and values are strings. | `{}` |
 
@@ -176,6 +178,9 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `moved-rows/` | Owner-only. Moved sessions' rows files placed by `install-moved-rows`, as `<session id>.jsonl` while they wait, renamed `<session id>.jsonl.taken` once taken in. |
 | `hosted-heads/<name>.json` | One owner-only record per listed Pi head. |
 | `pi-heads/<name>/agent/` | A hosted head's Pi agent folder. Pi's stderr goes to `pi-heads/<name>/pi.stderr`. |
+| `pi-sessions-agent/` | Shared agent folder prepared on demand for Pi processes started by a send, separate from listed heads' agent folders. |
+| `pi-sessions/<key>/session.jsonl` | Journal written only by Pi for a send-started session. The holder uses this same path after a park or idle stop. |
+| `pi/roots.json` | Billing folder declarations for send-started sessions, never listed heads. A declaration gets its native session id at attach. |
 | `hosted-heads-processes/` | Process records of running hosted heads. |
 | `pi-extension-<commit>/` | The Pi extension placed for a build, named by the first nine hex digits of its commit. |
 
@@ -192,8 +197,10 @@ can attest the module's own claim.
 
 The module hosts Pi heads only if `pi.enabled` is `true` in user settings and the
 deployment file has a `pi` section. It registers the Pi host and serves the
-holder-facing Pi attach endpoint. It launches listed heads only with
-`pi.hosted_heads` in the deployment file (§3.2). Session references use runner
+holder-facing Pi attach endpoint. It launches listed heads and starts new sessions from
+`session.send` only with `pi.hosted_heads` in the deployment file (§3.2). A fresh send
+without that configuration refuses with `transient` and
+`detail.host_error: "pi_sessions_not_configured"`. Session references use runner
 `thalamus-harness` and harness `pi`, and every route a Pi head's session opens
 attests `thalamus-harness`.
 
@@ -497,6 +504,14 @@ module started:
 None degrades health. Proven by
 `health::tests::message_numbers_differ_is_reported_without_degrading_health` and
 `runner::compaction::number_fill_tests`.
+
+With hosted Pi configured, `pi_billing_kept_folders` counts finished on-demand session
+folders still retained for billing. A folder is removed only after the retention delay
+and an Astrocyte acknowledgement for its owner session at or after `done_at_ms`. Health
+is Degraded under `pi_billing` if a finished folder's acknowledgement is overdue.
+An invalid shared `pi-sessions-agent` folder also degrades health, under that folder's
+name, with `pi_sessions_agent_invalid`. The module leaves the invalid folder untouched
+and refuses new on-demand launches until the folder is repaired.
 
 When the runner is ready, the metrics also report `hook_times`: for OpenCode 2 and Pi,
 how long the plugin's or extension's hook took before each model request, as the hook

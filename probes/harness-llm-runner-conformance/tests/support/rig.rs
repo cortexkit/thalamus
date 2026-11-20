@@ -222,7 +222,7 @@ fn with_provider_sender(plan: &mut Value) {
     }
 }
 
-fn error(e: impl std::fmt::Display) -> HarnessError {
+pub(super) fn error(e: impl std::fmt::Display) -> HarnessError {
     HarnessError::new(e.to_string())
 }
 
@@ -236,7 +236,7 @@ async fn fixture_call(
         other => Err(error(format!("{method}: {other:?}"))),
     }
 }
-fn json_file(path: &Path, value: &Value) -> Result<(), HarnessError> {
+pub(super) fn json_file(path: &Path, value: &Value) -> Result<(), HarnessError> {
     std::fs::write(path, value.to_string()).map_err(error)
 }
 /// Open a log for appending, so a restart on the same root keeps the earlier daemon's lines.
@@ -524,6 +524,7 @@ fn opt_in_fork_tools(configuration: &mut Value, host: Host, setting: Option<&std
     let host_section = match host {
         Host::OpenCode2 => "opencode2",
         Host::ClaudeCode => "claude_code",
+        Host::Pi => "pi",
     };
     configuration[host_section]["fork_tools"] = json!(enabled);
 }
@@ -664,6 +665,7 @@ impl Subject {
         let executable = match host {
             Host::OpenCode2 => opencode2_executable(),
             Host::ClaudeCode => claude_code_executable(),
+            Host::Pi => super::pi::executable(),
         };
         eprintln!("KIT_HOST {}", host.harness());
         let daemon = ckdev_binary(PathBuf::from(
@@ -702,6 +704,7 @@ impl Subject {
         match self.host {
             Host::OpenCode2 => "conformance",
             Host::ClaudeCode => CLAUDE_CODE_PROVIDER,
+            Host::Pi => "conformance",
         }
     }
     fn model(&self, session: &str) -> String {
@@ -743,6 +746,9 @@ impl Subject {
         plan
     }
     fn model_provider(&self, session: &str, model: &str) -> &'static str {
+        if self.host == Host::Pi {
+            return self.text_provider();
+        }
         if self.host == Host::ClaudeCode {
             CLAUDE_CODE_PROVIDER
         } else if model.starts_with("claude-")
@@ -780,6 +786,9 @@ impl Subject {
     /// installed and how. The person's choices go in the user settings file instead
     /// ([`Self::harness_settings`]).
     fn harness_config(&self) -> Value {
+        if self.host == Host::Pi {
+            return super::pi::config(&self.executable);
+        }
         if self.host == Host::ClaudeCode {
             return json!({"format": 2, "claude_code": {
                 "executable": self.executable,
@@ -834,6 +843,9 @@ impl Subject {
             settings["opencode2"] =
                 json!({"enabled_providers": ["conformance", ANTHROPIC_PROVIDER]});
         }
+        if self.host == Host::Pi {
+            settings["pi"] = json!({"fork_tools":false});
+        }
         opt_in_fork_tools(
             &mut settings,
             self.host,
@@ -886,6 +898,10 @@ impl Subject {
         // daemon's own subc.jsonc sits in; the daemon gives a module no environment of its
         // own, so the folder is named here.
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"XDG_CONFIG_HOME":root.join("config"),"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        if self.host == Host::Pi {
+            super::pi::stage(root, &self.repo, self.model.address)?;
+            harness_env["HOME"] = json!(root.join("home"));
+        }
         harness_env[thalamus_harness_module::runner::test_queue::HOLD_DIRECTORY_ENV] =
             json!(root.join("idle-queue-holds"));
         if self.host == Host::OpenCode2 {
@@ -1233,6 +1249,7 @@ impl LlmRunnerSubject for Subject {
                 &frozen,
                 &self.repo.join("claude-code-plugin/thalamus"),
             )?,
+            Host::Pi => return Err(error("the Pi adapter cannot observe native command menus")),
         };
         let (calls, requests) = {
             let state = self.model.shared.0.lock().unwrap();
@@ -1268,6 +1285,9 @@ impl LlmRunnerSubject for Subject {
         // with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
         declared.insert(Capability::RenderedModelInput);
+        if self.host == Host::Pi {
+            return declared;
+        }
         // The run limits (step limit, output-token cap, no tools). The module declares
         // each one in `role.describe` only while it can enforce it, which needs its
         // compaction service's step hook; that service runs in this rig. Each case also
@@ -1662,6 +1682,9 @@ impl LlmRunnerSubject for Subject {
         )
     }
     fn host_plan(&self, _session: &str, alternate: bool) -> Option<Map<String, Value>> {
+        if self.host == Host::Pi {
+            return None;
+        }
         let mut plan = self.plan();
         if alternate {
             plan["tool_items"][0]["params"] = json!({"plan_variant": "alternate"});
@@ -1673,6 +1696,9 @@ impl LlmRunnerSubject for Subject {
         &self,
         session: &str,
     ) -> Option<cortexkit_role_llm_runner::host_start::HostStartModel> {
+        if self.host == Host::Pi {
+            return None;
+        }
         Some(cortexkit_role_llm_runner::host_start::HostStartModel::new(
             self.text_provider(),
             self.model(session),
@@ -1689,6 +1715,9 @@ impl LlmRunnerSubject for Subject {
         prompt: Option<&str>,
     ) -> Result<(), HarnessError> {
         use cortexkit_role_llm_runner_conformance::RunnerRoute as _;
+        if self.host == Host::Pi {
+            return Err(error("the Pi adapter creates sessions by send, not host_start"));
+        }
         let native = native::bound_name(session);
         let model = self.model(session);
         let route = self.bound(handle, session, &self.owner_stamp()).await?;
@@ -1990,6 +2019,7 @@ impl LlmRunnerSubject for Subject {
             Host::ClaudeCode => {
                 claude_code::notices_stored_output(&handle.root, session, arguments)
             }
+            Host::Pi => Err(error("the Pi adapter has no native notice journal observer")),
         }
     }
     /// The seeded call is one the session's history holds from before it moved here: the
@@ -2135,6 +2165,7 @@ impl LlmRunnerSubject for Subject {
         match self.host {
             Host::OpenCode2 => Some(structured_result(texts)),
             Host::ClaudeCode => Some(text_blocks_result(texts)),
+            Host::Pi => None,
         }
     }
     /// The part keys the runner serves in a read's `part_digests` for an OpenCode 2
@@ -2144,6 +2175,7 @@ impl LlmRunnerSubject for Subject {
         match self.host {
             Host::OpenCode2 => opencode2_parts(message),
             Host::ClaudeCode => anthropic_parts(message),
+            Host::Pi => Vec::new(),
         }
     }
     /// A person's message for the tag-read cases, sent the way a person's app sends one:
@@ -2832,6 +2864,7 @@ fn host_description(host: Host) -> Value {
     match host {
         Host::OpenCode2 => runner::describe_opencode2(),
         Host::ClaudeCode => runner::describe_claude_code(),
+        Host::Pi => runner::describe_pi(),
     }
 }
 

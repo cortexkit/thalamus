@@ -352,6 +352,12 @@ pub trait Host: Send + Sync {
     /// first. The runner relies on this to choose where a compaction provider can create
     /// its child sessions, such as summarizers.
     fn starts_sessions(&self) -> bool;
+
+    /// Prefer another hosted harness for summarizer children to avoid starting an
+    /// extra process on this host for each child.
+    fn prefers_off_host_summarizers(&self) -> bool {
+        false
+    }
     /// Whether this host installs a changed plan's tools and system text itself, in
     /// place, at the start of its next run, instead of being restarted on the new plan.
     /// Such a host asks for the surface each run must use (`run_start_surface`) and
