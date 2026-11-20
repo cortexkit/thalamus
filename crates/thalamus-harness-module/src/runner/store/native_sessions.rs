@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Association {
     harness: String,
     native: String,
+    project_root: String,
 }
 
 impl Association {
@@ -16,6 +17,10 @@ impl Association {
         Some(Self {
             harness: record["harness"].as_str()?.to_owned(),
             native: record["host"]["id"].as_str()?.to_owned(),
+            project_root: record["project_root"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         })
     }
 }
@@ -68,6 +73,18 @@ impl Index {
             .first()
             .cloned()
     }
+
+    /// The live sessions of `harness`, in the folder `project_root` when one is named,
+    /// from the index alone.
+    pub(super) fn in_folder(&self, harness: &str, project_root: Option<&str>) -> Vec<String> {
+        self.by_session
+            .iter()
+            .filter(|(_, at)| {
+                at.harness == harness && project_root.is_none_or(|root| at.project_root == root)
+            })
+            .map(|(reference, _)| reference.clone())
+            .collect()
+    }
 }
 
 impl Store {
@@ -76,6 +93,21 @@ impl Store {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .find(harness, native)
+    }
+
+    /// The sessions of `harness` that have a live host session, in the folder
+    /// `project_root` when one is named, without reading any stored record. A host plugin
+    /// that starts in a folder asks for these, and the store holds every session it ever
+    /// served.
+    pub(crate) fn live_sessions_in_folder(
+        &self,
+        harness: &str,
+        project_root: Option<&str>,
+    ) -> Vec<String> {
+        self.native_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .in_folder(harness, project_root)
     }
 }
 
