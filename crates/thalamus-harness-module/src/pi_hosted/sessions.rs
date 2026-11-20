@@ -10,6 +10,17 @@ use serde_json::{json, Value};
 const AGENT: &str = "pi-sessions-agent";
 const STAGING: &str = ".pi-sessions-agent-stage-";
 const AGENT_INVALID: &str = "pi_sessions_agent_invalid";
+const LAUNCH_TREE: &str = "pi-session-launch";
+
+pub(crate) fn is_session_holder(id: &str) -> bool {
+    id.strip_prefix("pi-session.")
+        .is_some_and(|hash| hash.len() == 40 && is_hex(hash))
+}
+
+fn is_hex(name: &str) -> bool {
+    name.bytes()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// An on-demand Pi's holder id and its two separate disk paths.
 #[derive(Debug)]
@@ -26,7 +37,7 @@ pub fn choose_paths(data: &Path, key: &str) -> io::Result<SessionPaths> {
     let hash = crate::pi_head::launch_hash(key);
     let tree = super::session_tree(&data);
     let dir = tree.join(&hash);
-    let launch_tree = data.join("pi-session-launch");
+    let launch_tree = data.join(LAUNCH_TREE);
     for parent in [&tree, &dir, &launch_tree] {
         match DirBuilder::new().mode(0o700).create(parent) {
             Ok(()) => {}
@@ -47,6 +58,54 @@ pub fn choose_paths(data: &Path, key: &str) -> io::Result<SessionPaths> {
         session_file: dir.join("session.jsonl"),
         launch_dir: launch_tree.join(hash),
     })
+}
+
+/// Reuse the stored directory, including its hash component, rather than
+/// regenerating either the journal path or the launch path from the key.
+pub(crate) fn stored_paths(
+    data: &Path,
+    stored: &crate::runner::host::PrivateHostPaths,
+) -> Option<SessionPaths> {
+    let root = fs::canonicalize(data).ok()?;
+    if !is_session_holder(&stored.holder_id)
+        || stored.session_dir.parent()? != super::session_tree(&root)
+        || fs::canonicalize(&stored.session_dir).ok()? != stored.session_dir
+    {
+        return None;
+    }
+    Some(SessionPaths {
+        host_id: stored.holder_id.clone(),
+        session_file: stored.session_dir.join("session.jsonl"),
+        launch_dir: root.join(LAUNCH_TREE).join(stored.session_dir.file_name()?),
+    })
+}
+
+/// This tree holds only launcher logs. A journal directory's final component
+/// names its logs, even if the hash used for new sessions changes.
+pub(super) fn sweep_launch_folders(
+    data: &Path,
+    keep: &std::collections::BTreeSet<std::ffi::OsString>,
+) -> io::Result<()> {
+    let tree = data.join(LAUNCH_TREE);
+    match fs::symlink_metadata(&tree) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(io::Error::other("Pi launch tree is not a real directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    for entry in fs::read_dir(tree)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !keep.contains(&name)
+            && name
+                .to_str()
+                .is_some_and(|name| name.len() == 64 && is_hex(name))
+            && entry.file_type()?.is_dir()
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn existing_agent(path: &Path) -> Result<Option<PathBuf>, String> {

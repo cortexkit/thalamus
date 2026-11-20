@@ -3,6 +3,9 @@ use crate::bridge::shim_v4::{PI_OUTBOX, PI_TOOLS_EXECUTE, WATCH};
 use crate::pi_head::open::tests as open_tests;
 use crate::runner::{Binding, Refusal, SEND_RECORDED_BARRIER};
 
+#[path = "sessions/restart.rs"]
+mod restart;
+
 const RESPONDING_PI: &str = r#"#!/bin/sh
 printf '%s\n' "$THALAMUS_HEAD_LAUNCH" > "$PWD/pi-$$"
 while IFS= read -r line; do

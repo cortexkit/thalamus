@@ -2,7 +2,7 @@ use super::*;
 use crate::pi_hosted::{
     self,
     on_demand::{Generation, PendingLaunch, SessionLaunch, Started},
-    sessions::{choose_paths, SessionPaths},
+    sessions::choose_paths,
 };
 use crate::runner::host::{LaunchCommit, LaunchLease};
 use std::sync::Weak;
@@ -190,7 +190,10 @@ impl PiHeadHost {
                 .unwrap()
                 .iter()
                 .find_map(|(hash, pi)| (pi.session_file == file).then(|| hash.clone()));
-            if held.is_some_and(|hash| self.session_generation(&hash).is_none()) {
+            if held.is_some_and(|hash| {
+                self.session_generation(&hash)
+                    .is_none_or(|generation| generation.reopen.is_some() && !generation.is_active())
+            }) {
                 // The holder is already known for this file, but no reopened
                 // connection is ready. A replacement could write the same journal.
                 return Err(refused("resume_unsupported"));
@@ -215,30 +218,13 @@ impl PiHeadHost {
             .runner()
             .ok_or_else(|| refused("module_stopping"))?;
         let (paths, taken_nothing) = match &launch.private_host_paths {
-            Some(stored) => {
-                let component = stored
-                    .session_dir
-                    .file_name()
-                    .ok_or_else(|| refused("pi_session_file_lost"))?;
-                let root =
-                    std::fs::canonicalize(data).map_err(|_| refused("pi_session_file_lost"))?;
-                if stored.session_dir.parent() != Some(root.join("pi-sessions").as_path())
-                    || !std::fs::canonicalize(&stored.session_dir)
-                        .is_ok_and(|dir| dir == stored.session_dir)
-                {
-                    return Err(refused("pi_session_file_lost"));
-                }
-                (
-                    SessionPaths {
-                        host_id: stored.holder_id.clone(),
-                        session_file: stored.session_dir.join("session.jsonl"),
-                        launch_dir: data.join("pi-session-launch").join(component),
-                    },
-                    runner
-                        .pi_took_nothing(&launch.session_ref)
-                        .map_err(|_| refused(RECOVERING))?,
-                )
-            }
+            Some(stored) => (
+                pi_hosted::sessions::stored_paths(data, stored)
+                    .ok_or_else(|| refused("pi_session_file_lost"))?,
+                runner
+                    .pi_took_nothing(&launch.session_ref)
+                    .map_err(|_| refused(RECOVERING))?,
+            ),
             None => (
                 choose_paths(data, key).map_err(|_| refused("pi_session_path_taken"))?,
                 true,

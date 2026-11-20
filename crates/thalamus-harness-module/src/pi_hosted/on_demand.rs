@@ -15,6 +15,8 @@ use crate::pi_hosted::rpc::PiRpc;
 use crate::pi_hosted::sessions::SessionPaths;
 use crate::runner::{host::Launch, Runner};
 
+#[path = "on_demand/restart.rs"]
+mod restart;
 #[cfg(test)]
 #[path = "on_demand/tests.rs"]
 mod tests;
@@ -77,6 +79,7 @@ pub struct Generation {
     rpc: OnceLock<Arc<PiRpc>>,
     pub(crate) open_metadata: OnceLock<OpenMetadata>,
     pub(crate) opening_credential: OnceLock<String>,
+    pub(crate) reopen: Option<tokio::sync::Mutex<()>>,
     first_watch: std::sync::atomic::AtomicBool,
     pub(crate) empty_outbox_drained: std::sync::atomic::AtomicBool,
     stopped: watch::Sender<Option<bool>>,
@@ -103,6 +106,7 @@ impl Generation {
             rpc: OnceLock::new(),
             open_metadata: OnceLock::new(),
             opening_credential: OnceLock::new(),
+            reopen: None,
             first_watch: true.into(),
             empty_outbox_drained: false.into(),
             stopped: watch::Sender::new(None),
@@ -153,7 +157,31 @@ impl Generation {
     pub(crate) fn native_id(&self) -> Option<String> {
         let state = self.state.borrow();
         (state.phase != Phase::Retired).then_some(())?;
-        state.opened.as_ref().map(|open| open.id.clone())
+        state
+            .opened
+            .as_ref()
+            .map(|open| open.id.clone())
+            .or_else(|| {
+                self.reopen.as_ref()?;
+                Some(self.request.launch.native_id.as_ref()?.0.clone())
+            })
+    }
+
+    pub(crate) fn finish_reopen(&self) -> Result<bool, &'static str> {
+        let mut result = Ok(false);
+        self.state.send_if_modified(|state| match state.phase {
+            Phase::Retired => {
+                result = Err("pi_head_not_hosted");
+                false
+            }
+            Phase::Active => false,
+            _ => {
+                state.phase = Phase::Active;
+                result = Ok(true);
+                true
+            }
+        });
+        result
     }
 
     pub(crate) fn bound_id(&self) -> Option<String> {
@@ -570,6 +598,9 @@ impl Supervisor {
             crate::pi_head::launch_hash(&token),
         ));
         let key = &generation.request.key;
+        if self.unclaimed_holder(&generation) {
+            return Err(error("resume_unsupported"));
+        }
         let mut excluded = BTreeSet::new();
         loop {
             if *self.halt.borrow() != Halt::Run {
@@ -658,6 +689,9 @@ impl Supervisor {
             };
             match victim {
                 Decision::SameKey(other) => {
+                    if other.reopen.is_some() && !other.is_active() {
+                        return Err(error("resume_unsupported"));
+                    }
                     let mut state = other.state.subscribe();
                     let mut halt = self.halt.clone();
                     let active = tokio::select! {
@@ -848,22 +882,32 @@ impl Supervisor {
             }
         };
         if let Some(attached) = &attached {
-            if tokio::select! {
-                _ = halt.wait_for(|halt| *halt != Halt::Run) => false,
-                _ = attached.wait_end() => { generation.retire("pi_holder_ended", false); false },
+            tokio::select! {
+                _ = halt.wait_for(|halt| *halt != Halt::Run) => {},
+                _ = attached.wait_end() => { generation.retire("pi_holder_ended", false); },
                 waited = tokio::time::timeout_at(deadline, state.wait_for(|s| s.order.is_some() || s.phase == Phase::Retired)) => {
                     if waited.is_err() { generation.retire("startup_timeout", false); }
-                    waited.is_ok_and(|state| state.is_ok_and(|s| s.phase != Phase::Retired))
                 },
-            } {
-                tokio::select! {
-                    _ = halt.wait_for(|halt| *halt != Halt::Run) => {},
-                    _ = attached.wait_end() => { generation.retire("pi_holder_ended", false); },
-                    _ = state.wait_for(|s| s.phase == Phase::Retired) => {},
-                }
+            };
+        }
+        self.track(generation, attached).await;
+    }
+
+    async fn track(&self, generation: Arc<Generation>, attached: Option<Arc<Attached>>) {
+        let mut halt = self.halt.clone();
+        let mut state = generation.state.subscribe();
+        if let Some(attached) = &attached {
+            tokio::select! {
+                biased;
+                _ = state.wait_for(|s| s.phase == Phase::Retired) => {},
+                _ = attached.wait_end() => { generation.retire("pi_holder_ended", false); },
+                _ = halt.wait_for(|halt| *halt != Halt::Run) => {},
             }
         }
-        if *halt.borrow() == Halt::Release && generation.is_active() {
+        if *halt.borrow() == Halt::Release
+            && (generation.is_active()
+                || (generation.reopen.is_some() && state.borrow().phase != Phase::Retired))
+        {
             generation.retire("module_stopping", false);
             self.forget(&generation, false);
             generation.stopped.send_replace(Some(true));
@@ -1121,11 +1165,26 @@ impl Supervisor {
         )
         .await?;
         let attached = Arc::new(attached);
+        self.install_rpc(generation, attached.clone(), events);
+        Ok(attached)
+    }
+
+    fn install_rpc(
+        &self,
+        generation: &Generation,
+        attached: Arc<Attached>,
+        events: tokio::sync::mpsc::UnboundedReceiver<super::HeldEvent>,
+    ) {
         let (broken, _) = watch::channel(None);
-        let rpc = super::held_rpc(&request.key, attached.clone(), events, Arc::new(broken));
-        let _ = settings.host.host_pi_hashed_identity(
+        let rpc = super::held_rpc(
+            &generation.request.key,
+            attached.clone(),
+            events,
+            Arc::new(broken),
+        );
+        let _ = self.settings.host.host_pi_hashed_identity(
             generation.id(),
-            request.paths.session_file.clone(),
+            generation.request.paths.session_file.clone(),
             rpc.clone(),
             attached
                 .record
@@ -1134,7 +1193,6 @@ impl Supervisor {
                 .map(|host| host.identity.clone()),
         );
         let _ = generation.rpc.set(rpc);
-        Ok(attached)
     }
 
     async fn reattach_to_stop(&self, found: &HolderRecord) -> Option<Arc<Attached>> {

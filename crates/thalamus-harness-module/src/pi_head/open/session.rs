@@ -19,6 +19,10 @@ impl Endpoint {
             return Err("invalid_request");
         }
         generation.check_native_id(&self.runner, &request.session_id)?;
+        let _reopen = match &generation.reopen {
+            Some(reopen) => Some(reopen.lock().await),
+            None => None,
+        };
         let launch = &generation.request.launch;
         if self
             .runner
@@ -29,7 +33,8 @@ impl Endpoint {
             return Err("pi_session_mismatch");
         }
         let active = generation.is_active();
-        let (surface, mut reply) = if active {
+        let adopted = generation.reopen.is_some();
+        let (surface, mut reply) = if active || adopted {
             let record = self
                 .runner
                 .session(&launch.session_ref)
@@ -77,7 +82,8 @@ impl Endpoint {
             credential,
             &surface,
         )?;
-        if !active
+        if !adopted
+            && !active
             && launch
                 .native_id
                 .as_ref()
@@ -90,6 +96,31 @@ impl Endpoint {
                     &request.session_id,
                 )
                 .map_err(|_| RECOVERING)?;
+        }
+        if adopted && !active {
+            let key = &generation.request.key;
+            let session = SessionId(request.session_id.clone());
+            self.host
+                .attach(key, &launch.session_ref, session.clone(), request.model)
+                .map_err(|_| "pi_session_mismatch")?;
+            self.host
+                .bind_launch_hash(generation.id(), key, &session, &request.cwd)
+                .map_err(|_| RECOVERING)?;
+            self.host.set_answers_forks(key, value["forks"] == 1);
+            self.runner
+                .recover_pi_handoffs(&self.host, &launch.session_ref)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(target: "pi_head", session = %launch.session_ref, %error,
+                    "the adopted Pi session's handoffs could not be reconciled at reopen");
+                    RECOVERING
+                })?;
+            self.runner
+                .declare_outbox(&launch.session_ref, value["outbox"] == 1);
+            self.intake.forget(&launch.session_ref);
+            if generation.finish_reopen()? {
+                self.session_activated(generation);
+            }
         }
         shim_v4::open_bounds(&mut reply);
         reply["run_control"] = json!(RUN_CONTROL);

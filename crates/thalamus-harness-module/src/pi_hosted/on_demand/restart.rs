@@ -1,0 +1,267 @@
+use super::*;
+use crate::holder::classify::{classify_found, Classification};
+use crate::pi_hosted::{supervise, HeadRecord};
+use crate::runner::held_ends;
+
+impl Supervisor {
+    pub(in crate::pi_hosted::supervise) async fn recover_at_start(self: &Arc<Self>) -> bool {
+        let Some(runner) = self.runner() else {
+            return true;
+        };
+        let launches = match runner.private_host_launches(crate::pi_head::HARNESS) {
+            Ok(launches) => launches,
+            Err(error) => {
+                supervise::unknown(
+                    &self.settings,
+                    "pi-session",
+                    Some(format!("could not read stored Pi launches: {error}")),
+                );
+                return false;
+            }
+        };
+        let dir = crate::holder::holders_dir(self.data());
+        let (found, unreadable) = supervise::session_records(&dir);
+        for (id, why) in unreadable {
+            supervise::unknown(&self.settings, &id, Some(why));
+        }
+        futures_util::future::join_all(found.into_iter().map(|found| {
+            let launch = found.pi.as_ref().and_then(|pi| launches.get(&pi.head));
+            self.recover_one(&runner, found, launch)
+        }))
+        .await;
+
+        supervise::sweep_session_launches(self.data(), &launches);
+        true
+    }
+
+    async fn recover_one(
+        self: &Arc<Self>,
+        runner: &Runner,
+        found: HolderRecord,
+        launch: Option<&Launch>,
+    ) {
+        let pi = found
+            .pi
+            .as_ref()
+            .expect("Pi holder scan requires a Pi record");
+        let id = &found.host_id;
+        let hash = &pi.launch_token_hash;
+        let settings = &self.settings;
+        let paths = launch.and_then(|launch| {
+            let paths = crate::pi_hosted::sessions::stored_paths(
+                self.data(),
+                launch.private_host_paths.as_ref()?,
+            )?;
+            (paths.host_id == *id
+                && paths.session_file == pi.session_file
+                && launch.native_id.is_some())
+            .then_some(paths)
+        });
+        let work = if runner.carry_containment() && paths.is_some() {
+            let launch = launch.expect("stored paths require a launch");
+            match runner.private_host_has_work(&launch.session_ref, &pi.head, hash) {
+                Ok(work) => work,
+                Err(error) => {
+                    self.unknown_session(
+                        &found,
+                        &format!("could not read the held Pi session: {error}"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        let (send, events) = tokio::sync::mpsc::unbounded_channel();
+        let reason = if record::absence(&found) != record::Absence::Gone
+            && crate::holder::client::to_replace(&settings.compat, &found).is_some()
+        {
+            match Attached::attach_to_replace(
+                &settings.secrets,
+                &found,
+                settings.generation,
+                settings.hello_wait,
+                &settings.compat,
+            )
+            .await
+            {
+                Ok(attached) => {
+                    self.stop_at_start(&attached, held_ends::PLUGIN_REPLACED)
+                        .await
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            let plugin = supervise::plugin_answerer(settings, hash, &pi.head);
+            match classify_found(
+                &settings.secrets,
+                found.clone(),
+                settings.generation,
+                settings.hello_wait,
+                send,
+                Some(plugin),
+                &settings.compat,
+            )
+            .await
+            {
+                Classification::Live(attached) if work => {
+                    let launch = launch.expect("work requires a stored launch");
+                    let working_dir = std::fs::canonicalize(&launch.project_root)
+                        .unwrap_or_else(|_| launch.project_root.clone().into());
+                    let request = SessionLaunch {
+                        key: pi.head.clone(),
+                        paths: paths.expect("work requires stored paths"),
+                        launch: launch.clone(),
+                        // An adopted process only opens from the stored session.
+                        surface: OpenSurface {
+                            generation: 0,
+                            system_text: None,
+                            tools: Vec::new(),
+                        },
+                    };
+                    let mut generation = Generation::new(
+                        request,
+                        working_dir,
+                        self.data().join("pi-sessions-agent"),
+                        hash.clone(),
+                    );
+                    generation.reopen = Some(tokio::sync::Mutex::new(()));
+                    generation.recorded.send_replace(Some(true));
+                    let _ = generation.holder.set(attached.record.clone());
+                    let revision = super::program_revision(settings).ok();
+                    if let Some(revision) = revision {
+                        // Only mark the running program current if the launch digest
+                        // also matches today's inputs. Idle maintenance then parks an
+                        // adopted process when a subsequent update changes them.
+                        let request = &generation.request;
+                        let record = HeadRecord {
+                            name: request.key.clone(),
+                            session_file: request.paths.session_file.clone(),
+                            agent_dir: generation.agent_dir.clone(),
+                        };
+                        let current = supervise::head_digests(
+                            &record,
+                            &settings.hosted,
+                            &settings.home,
+                            settings.vault_relay.is_some(),
+                            &settings.data,
+                            settings.commit.as_deref(),
+                        )
+                        .is_ok_and(|digests| digests.launch == found.launch_digest);
+                        let _ = generation.program_revision.set(if current {
+                            revision
+                        } else {
+                            String::new()
+                        });
+                    }
+                    let generation = Arc::new(generation);
+                    let attached = Arc::new(attached);
+                    {
+                        let mut room = self.room.lock().unwrap();
+                        room.slots.insert(
+                            pi.head.clone(),
+                            Slot {
+                                generation: generation.clone(),
+                                claimed: false,
+                            },
+                        );
+                        room.revision += 1;
+                    }
+                    // The token must dispatch to the session route before a published
+                    // RPC pipe could make it enter the listed-head open path.
+                    self.host().register_session_generation(&generation);
+                    self.install_rpc(&generation, attached.clone(), events);
+                    let supervisor = self.clone();
+                    tokio::spawn(async move { supervisor.track(generation, Some(attached)).await });
+                    return;
+                }
+                Classification::Live(attached) => {
+                    self.stop_at_start(&attached, "idle_at_start").await
+                }
+                Classification::Ended(attached, notice) => {
+                    self.stop_at_start(&attached, held_ends::reason_of(Some(notice.reason)))
+                        .await
+                }
+                Classification::Gone(found) => Ok(held_ends::reason_of(found.exit_reason)),
+                Classification::Unknown(error) => Err(error),
+                Classification::Absent => unreachable!("holder was read before classification"),
+            }
+        };
+        let reason = match reason {
+            Ok(reason) => reason,
+            Err(error) => {
+                self.unknown_session(&found, &error);
+                return;
+            }
+        };
+        if let Some(launch) = launch {
+            let mut halt = self.halt.clone();
+            loop {
+                match runner
+                    .park_exited_generation(
+                        &launch.session_ref,
+                        &pi.head,
+                        hash,
+                        reason,
+                        &BTreeSet::new(),
+                    )
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(error) => {
+                        tracing::warn!(target: "pi_hosted", holder = %id, %error, "could not park the ended Pi session");
+                        if !supervise::pause(settings.reask, &mut halt).await {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.host().release_pi_hashed(hash);
+    }
+
+    async fn stop_at_start(
+        &self,
+        attached: &Attached,
+        reason: &'static str,
+    ) -> Result<&'static str, String> {
+        if !supervise::stop_held(attached, reason, &self.settings.secrets).await {
+            return Err("the stopped holder and its processes are not proven gone".into());
+        }
+        Ok(if reason == held_ends::PLUGIN_REPLACED {
+            reason
+        } else {
+            exit_reason(Some(attached))
+        })
+    }
+
+    fn unknown_session(&self, found: &HolderRecord, reason: &str) {
+        if let Some(pi) = &found.pi {
+            self.host().pi_adoption_unknown(&pi.launch_token_hash);
+        }
+        tracing::warn!(target: "pi_hosted", holder = %found.host_id, %reason, "the held Pi session could not be recovered");
+        supervise::unknown(&self.settings, &found.host_id, Some(reason.to_owned()));
+    }
+
+    /// Take no new process beside an unclassifiable holder. A normal reservation
+    /// for the key, including adoption, is handled by the room state instead.
+    pub(super) fn unclaimed_holder(&self, generation: &Generation) -> bool {
+        let path = record::record_path(
+            &crate::holder::holders_dir(self.data()),
+            &generation.request.paths.host_id,
+        );
+        let not_gone = match record::read_record(&path) {
+            Ok(found) => {
+                found.is_some_and(|found| record::absence(&found) != record::Absence::Gone)
+            }
+            Err(_) => true,
+        };
+        not_gone
+            && !self
+                .room
+                .lock()
+                .unwrap()
+                .slots
+                .contains_key(&generation.request.key)
+    }
+}

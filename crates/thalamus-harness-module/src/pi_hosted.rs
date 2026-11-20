@@ -40,6 +40,8 @@ mod supervise;
 pub(crate) use supervise::head_digests;
 #[cfg(test)]
 pub(crate) use supervise::held_rpc;
+#[cfg(unix)]
+pub(crate) use supervise::sweep_session_launches;
 pub(crate) use supervise::{build_commit, launch_digests};
 #[cfg(unix)]
 pub use supervise::{on_demand, recovering, start, Hosted};

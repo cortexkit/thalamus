@@ -696,7 +696,12 @@ pub(crate) fn host_id(name: &str) -> String {
 /// attach is answered `503 recovering` until this instance's supervisor adopts it. Call it
 /// before the attach endpoint listens.
 pub fn recovering(data: &Path, host: &PiHeadHost) {
-    for found in held_records(&crate::holder::holders_dir(data)) {
+    let dir = crate::holder::holders_dir(data);
+    let sessions = session_records(&dir).0;
+    for found in held_records(&dir).into_iter().chain(sessions) {
+        if record::absence(&found) == Absence::Gone {
+            continue;
+        }
         if let Some(pi) = &found.pi {
             host.recovering_pi_identity(
                 &pi.launch_token_hash,
@@ -704,6 +709,69 @@ pub fn recovering(data: &Path, host: &PiHeadHost) {
                 found.host.as_ref().map(|host| host.identity.clone()),
             );
         }
+    }
+}
+
+/// Include dead records: a crash may leave a session still bound to their generation.
+fn session_records(dir: &Path) -> (Vec<HolderRecord>, Vec<(String, String)>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Default::default(),
+        Err(error) => return (Vec::new(), vec![("pi-session".into(), error.to_string())]),
+    };
+    let mut records = Vec::new();
+    let mut unreadable = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                unreadable.push(("pi-session".into(), error.to_string()));
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| super::sessions::is_session_holder(id))
+        else {
+            continue;
+        };
+        match record::read_record(&entry.path()) {
+            Ok(Some(found)) if found.host_id == id && found.pi.is_some() => records.push(found),
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                unreadable.push((id.to_owned(), "not a matching Pi holder record".into()))
+            }
+            Err(error) => unreadable.push((id.to_owned(), error.to_string())),
+        }
+    }
+    (records, unreadable)
+}
+
+pub(crate) fn sweep_session_launches(
+    data: &Path,
+    launches: &BTreeMap<String, crate::runner::host::Launch>,
+) {
+    // A folder named by any not-proven-gone holder must survive, including
+    // holders left Unknown. An unreadable record may name any folder, so leave
+    // the tree alone until the holder records can be read.
+    let (held, unreadable) = session_records(&crate::holder::holders_dir(data));
+    if !unreadable.is_empty() {
+        return;
+    }
+    let keep = launches
+        .values()
+        .filter_map(|launch| launch.private_host_paths.as_ref()?.session_dir.file_name())
+        .chain(
+            held.iter()
+                .filter(|found| record::absence(found) != Absence::Gone)
+                .filter_map(|found| found.pi.as_ref()?.session_file.parent()?.file_name()),
+        )
+        .map(ToOwned::to_owned)
+        .collect();
+    if let Err(error) = super::sessions::sweep_launch_folders(data, &keep) {
+        tracing::warn!(target: "pi_hosted", %error, "could not finish sweeping Pi launch folders");
     }
 }
 
@@ -825,12 +893,15 @@ async fn supervise(
     let startup = tokio::spawn({
         let sessions = sessions.clone();
         async move {
+            let recovered = sessions.recover_at_start().await;
             for task in retiring {
                 if task.await.is_err() {
                     return;
                 }
             }
-            sessions.startup_complete();
+            if recovered {
+                sessions.startup_complete();
+            }
         }
     });
     loop {

@@ -3,9 +3,19 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::holder::classify::{classify, Classification};
+use crate::holder::classify::{classify, classify_found, Classification};
 use crate::holder::{compat::Compat, record};
 use crate::runner::{held_ends::HeldHost, Runner};
+
+fn private_pi(id: &str) -> bool {
+    #[cfg(unix)]
+    return crate::pi_hosted::sessions::is_session_holder(id);
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        false
+    }
+}
 
 pub(crate) async fn stop(
     root: &Path,
@@ -26,11 +36,11 @@ pub(crate) async fn stop(
             Some(HeldHost::Opencode2),
         ));
     }
-    if config
+    let pi_disabled = config
         .pi
         .as_ref()
-        .is_none_or(|pi| pi.hosted_heads.is_none())
-    {
+        .is_none_or(|pi| pi.hosted_heads.is_none());
+    if pi_disabled {
         // With no listed-head supervisor, startup must still retire any previously
         // listed Pi that uses the module's on-demand journal tree.
         let (listed, _) = crate::pi_hosted::read_records(&crate::pi_hosted::folder(root));
@@ -39,10 +49,11 @@ pub(crate) async fn stop(
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
             let Some(id) = path.file_stem().and_then(|s| s.to_str()).filter(|id| {
-                id.strip_prefix("pi-").is_some_and(|name| {
-                    crate::pi_hosted::valid_name(name)
-                        && (config.pi.is_none() || reserved.contains_key(name))
-                })
+                private_pi(id)
+                    || id.strip_prefix("pi-").is_some_and(|name| {
+                        crate::pi_hosted::valid_name(name)
+                            && (config.pi.is_none() || reserved.contains_key(name))
+                    })
             }) else {
                 continue;
             };
@@ -58,6 +69,15 @@ pub(crate) async fn stop(
             health.host(Some(format!("{id}: disabled held host could not be retired")));
         }
     })).await;
+    #[cfg(unix)]
+    if pi_disabled {
+        match runner.private_host_launches(crate::pi_head::HARNESS) {
+            Ok(launches) => crate::pi_hosted::sweep_session_launches(root, &launches),
+            Err(error) => {
+                tracing::warn!(target: "pi_hosted", %error, "could not read stored Pi launches for cleanup")
+            }
+        }
+    }
 }
 
 async fn stop_one(
@@ -70,7 +90,33 @@ async fn stop_one(
 ) -> Result<(), crate::Error> {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let waited = crate::holder::hello_wait();
-    let found = match classify(secrets, &path, generation, waited, tx, None, compat).await {
+    let classified = if let Some(id) = path
+        .file_stem()
+        .and_then(|id| id.to_str())
+        .filter(|id| private_pi(id))
+    {
+        let Some(found) = record::read_record(&path)? else {
+            return Ok(());
+        };
+        if found.host_id != id || found.pi.is_none() {
+            return Err("not a matching Pi holder record".into());
+        }
+        if crate::holder::client::to_replace(compat, &found).is_some()
+            && record::absence(&found) != record::Absence::Gone
+        {
+            Classification::Live(
+                crate::holder::attached::Attached::attach_to_replace(
+                    secrets, &found, generation, waited, compat,
+                )
+                .await?,
+            )
+        } else {
+            classify_found(secrets, found, generation, waited, tx, None, compat).await
+        }
+    } else {
+        classify(secrets, &path, generation, waited, tx, None, compat).await
+    };
+    let found = match classified {
         Classification::Absent => return Ok(()),
         Classification::Unknown(error) => return Err(error.into()),
         Classification::Gone(found) => found,
@@ -95,13 +141,32 @@ async fn stop_one(
             attached.record.clone()
         }
     };
-    let host = host.or_else(|| {
+    if private_pi(&found.host_id) {
+        #[cfg(unix)]
+        if let Some(pi) = &found.pi {
+            if let Some(launch) = runner
+                .private_host_launches(crate::pi_head::HARNESS)?
+                .get(&pi.head)
+            {
+                runner
+                    .park_exited_generation(
+                        &launch.session_ref,
+                        &pi.head,
+                        &pi.launch_token_hash,
+                        crate::runner::held_ends::reason_of(
+                            found.exit_reason.or(Some(record::ExitReason::Stopped)),
+                        ),
+                        &Default::default(),
+                    )
+                    .await?;
+            }
+        }
+    } else if let Some(host) = host.or_else(|| {
         found
             .pi
             .as_ref()
             .map(|pi| HeldHost::PiHead(pi.session_file.clone()))
-    });
-    if let Some(host) = host {
+    }) {
         runner.end_held_runs(&host, "runner_shutdown").await?;
     }
     if record::read_record(&path)?

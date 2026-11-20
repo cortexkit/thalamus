@@ -40,6 +40,58 @@ impl Lifecycle {
 
 impl Runner {
     #[cfg(unix)]
+    pub(crate) fn private_host_launches(
+        &self,
+        harness: &str,
+    ) -> Result<std::collections::BTreeMap<String, super::host::Launch>, Error> {
+        let mut launches = std::collections::BTreeMap::new();
+        for reference in self.store.session_refs()? {
+            if let Some(record) = self
+                .store
+                .snapshot(&reference, |tx| tx.session::<SessionRecord>())?
+            {
+                if record.harness == harness && record.launch.private_host_paths.is_some() {
+                    launches.insert(record.key, record.launch);
+                }
+            }
+        }
+        Ok(launches)
+    }
+
+    /// An already running private process may survive a restart only if the
+    /// current lineage still has a turn or a message to finish on it.
+    #[cfg(unix)]
+    pub(crate) fn private_host_has_work(
+        &self,
+        reference: &str,
+        key: &str,
+        generation: &str,
+    ) -> Result<bool, Error> {
+        self.store.snapshot(reference, |tx| {
+            let Some(record) = tx.session::<SessionRecord>()? else {
+                return Ok(false);
+            };
+            if record.key != key
+                || record.head
+                || record.parked
+                || record.ended_reason.is_some()
+                || record.expired_at.is_some()
+                || !record
+                    .host
+                    .as_ref()
+                    .is_some_and(|host| host.host.id.0 == generation)
+            {
+                return Ok(false);
+            }
+            let runs: Vec<super::read::RunMeta> = tx.run_summaries()?;
+            Ok(runs
+                .iter()
+                .any(|run| matches!(run.state.as_str(), "active" | "paused"))
+                || tx.has_unsettled_sends()?)
+        })
+    }
+
+    #[cfg(unix)]
     pub(crate) fn pi_took_nothing(&self, reference: &str) -> Result<bool, Error> {
         self.store.snapshot(reference, |tx| {
             let Some(record) = tx.session::<SessionRecord>()? else {

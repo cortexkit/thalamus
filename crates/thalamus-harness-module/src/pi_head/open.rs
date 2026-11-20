@@ -513,7 +513,14 @@ impl Endpoint {
                     return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
                 }
                 if !generation.is_active() {
-                    return self.before_session_commit(generation, path, &value);
+                    if generation.reopen.is_none() {
+                        return self.before_session_commit(generation, path, &value);
+                    }
+                    // The plugin drains its report queue before it opens.
+                    // Other routes must ask it to reopen, not wait for a new launch.
+                    if path != shim_v4::PI_OUTBOX {
+                        return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
+                    }
                 }
             }
             generation.request.launch.session_ref.clone()
