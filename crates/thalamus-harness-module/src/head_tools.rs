@@ -60,6 +60,7 @@ const LET_GO_EVERY: Duration = Duration::from_secs(60);
 /// A session's lane, with the runner's reference for the session it was frozen for.
 struct Frozen {
     reference: String,
+    scope: crate::management::SessionScope,
     lane: Arc<Lane>,
 }
 
@@ -273,46 +274,69 @@ impl HeadTools {
     /// The session's tool lane, frozen on first use from the plan its record holds, and
     /// again when the runner moved the session's scope since ([`Runner::rescope_lane`]).
     async fn lane(&self, reference: &str, session: &str) -> Result<Arc<Lane>, &'static str> {
-        if self.runner.rescoped(reference) {
-            // A call still running in the old lane keeps it until the call ends.
-            self.lanes.lock().unwrap().remove(session);
-        }
-        if let Some(frozen) = self.lanes.lock().unwrap().get(session) {
-            return Ok(frozen.lane.clone());
-        }
-        let record = self
-            .runner
-            .session(reference)
-            .map_err(|_| "shim_unavailable")?
-            .ok_or("session_missing")?;
-        let provider = self.runner.plan_provider().ok_or("lane_disabled")?;
-        let scope = record.launch.scope.clone().ok_or("lane_disabled")?;
-        let lane = Lane::freeze_recovering(
-            provider,
-            self.ledger.clone(),
-            scope,
-            &record.launch.selections,
-            record.session_bind(),
-            self.away.clone(),
-            session,
-        )
-        .await
-        .map_err(|error| match error.away_module() {
-            Some(module) if self.away.waits(session, module) => crate::runner::steps::RECOVERING,
-            _ => "tool_catalog_unavailable",
-        })?;
-        let mut lanes = self.lanes.lock().unwrap();
-        Ok(match lanes.entry(session.into()) {
-            // Another request froze it meanwhile.
-            std::collections::btree_map::Entry::Occupied(frozen) => frozen.get().lane.clone(),
-            std::collections::btree_map::Entry::Vacant(place) => {
-                let frozen = place.insert(Frozen {
-                    reference: reference.to_owned(),
-                    lane,
-                });
-                frozen.lane.clone()
+        let read = || {
+            self.runner
+                .session(reference)
+                .map_err(|_| "shim_unavailable")?
+                .ok_or("session_missing")
+        };
+        loop {
+            let record = {
+                let mut lanes = self.lanes.lock().unwrap();
+                if self.runner.rescoped(reference) {
+                    // Calls already sent keep their old lane for cancellation.
+                    lanes.remove(session);
+                    self.modes.lock().unwrap().remove(session);
+                }
+                let record = read()?;
+                if let Some(frozen) = lanes.get(session).filter(|frozen| {
+                    frozen.reference == reference
+                        && Some(&frozen.scope) == record.launch.scope.as_ref()
+                }) {
+                    return Ok(frozen.lane.clone());
+                }
+                record
+            };
+            let provider = self.runner.plan_provider().ok_or("lane_disabled")?;
+            let scope = record.launch.scope.clone().ok_or("lane_disabled")?;
+            let frozen = Lane::freeze_recovering(
+                provider,
+                self.ledger.clone(),
+                scope.clone(),
+                &record.launch.selections,
+                record.session_bind(),
+                self.away.clone(),
+                session,
+            )
+            .await;
+            let mut lanes = self.lanes.lock().unwrap();
+            // Another request may already be freezing the new scope. Neither request may
+            // publish a lane for a scope that no longer matches the committed session.
+            if read()?.launch.scope.as_ref() != Some(&scope) {
+                continue;
             }
-        })
+            if let Some(current) = lanes
+                .get(session)
+                .filter(|current| current.reference == reference && current.scope == scope)
+            {
+                return Ok(current.lane.clone());
+            }
+            let lane = frozen.map_err(|error| match error.away_module() {
+                Some(module) if self.away.waits(session, module) => {
+                    crate::runner::steps::RECOVERING
+                }
+                _ => "tool_catalog_unavailable",
+            })?;
+            lanes.insert(
+                session.into(),
+                Frozen {
+                    reference: reference.to_owned(),
+                    scope,
+                    lane: lane.clone(),
+                },
+            );
+            return Ok(lane);
+        }
     }
 
     /// One plan tool call: started, waited on again, or stopped. The runner's committed

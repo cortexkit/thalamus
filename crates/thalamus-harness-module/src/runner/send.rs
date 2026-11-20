@@ -2194,7 +2194,6 @@ impl Runner {
             tracing::info!(target: "runner", session_ref, epoch = scope.epoch,
                 project_id = scope.project_id.as_deref().unwrap_or(""), "session follows its scope's new epoch");
             session.launch.scope = Some(scope.clone());
-            self.rescope_lane(session_ref);
             if let Some(host) = session.host.clone() {
                 if let Ok(selected) = self.host_for(&session) {
                     let key = session.key.clone();
@@ -2725,6 +2724,12 @@ impl Runner {
                     .ok_or_else(|| Refusal::transient("session record missing"))?
                     .0;
             }
+        }
+        if base
+            .as_ref()
+            .is_some_and(|base| base.launch.scope != session.launch.scope)
+        {
+            self.rescope_lane(session_ref);
         }
         self.publish_billing_change(base.as_deref().map(billing::declared_part), &session)?;
         super::send_clock::mark("write");

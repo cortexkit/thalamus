@@ -309,3 +309,79 @@ async fn a_send_that_moves_the_scope_reopens_tool_routes_under_it() {
     assert_eq!(epochs[1], epochs[0] + 1, "{epochs:?}");
     assert_eq!(Some(&opened.last().unwrap().scope), recorded.as_ref());
 }
+
+#[tokio::test]
+async fn a_lane_frozen_across_a_scope_move_cannot_win_publication() {
+    let (f, provider) = notifying_fixture();
+    let (reference, _) = idle_session(&f).await;
+    let native = f
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    let tools = module_tools(&f);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "RAN"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *f.provider.catalog_gate.lock().unwrap() = Some(gate.clone());
+    let execute = |id| {
+        let request = json!({"call_id": id, "tool": "bash", "args": {"command": "true"}});
+        let tools = &tools;
+        let reference = &reference;
+        let native = &native;
+        async move {
+            tools
+                .call(
+                    tools.notice_target(reference),
+                    reference,
+                    native,
+                    ToolOp::Execute,
+                    &request,
+                )
+                .await
+        }
+    };
+    let old = execute("old");
+    tokio::pin!(old);
+    assert!(futures_util::poll!(&mut old).is_pending());
+    let mut binding = owner();
+    binding.stamp.as_mut().unwrap().scope_epoch += 1;
+    f.call(
+        &binding,
+        "session.send",
+        json!({"prompt": "again", "send_id": "b"}),
+    )
+    .await
+    .unwrap();
+    let new = execute("new");
+    tokio::pin!(new);
+    assert!(futures_util::poll!(&mut new).is_pending());
+    *f.provider.catalog_gate.lock().unwrap() = None;
+    gate.add_permits(1);
+    old.await.unwrap();
+    new.await.unwrap();
+    assert_eq!(
+        execute("later").await.unwrap()["result"]["outcome"],
+        "completed"
+    );
+    let expected = f
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .launch
+        .scope
+        .unwrap();
+    let opened = provider.opened.lock().unwrap();
+    assert_eq!(
+        opened.last().unwrap().scope.epoch,
+        expected.epoch,
+        "the published lane kept the old epoch"
+    );
+}
