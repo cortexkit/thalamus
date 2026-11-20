@@ -239,3 +239,60 @@ test("a fork asked across a version switch keeps its connection, route and stop"
   assert.equal(again.calls[0]!.signal.aborted, true, "the newer version's stop reached the earlier version's fork");
   await again.retire();
 });
+
+// A long-lived head answers many tool-free forks. Each fork's question and answer are
+// kept as the objects that went out only for the forks asked last (KEPT_BRANCHES): a fork
+// asked again after many others is rebuilt from the module's text.
+test("only the last few forks' native branches are kept", async () => {
+  const pi = fakePi();
+  Object.assign(pi, { getThinkingLevel: () => "high", getSettings: () => ({}) });
+  const take = (forkId: string, branch: ForkTake["branch"]): ForkTake => ({
+    fork_id: forkId, attempt: 1, session: `pi-${forkId}`, head: "ses", based_at_ms: 150, at: "u1",
+    model: { provider: MODEL.provider, id: MODEL.id }, question: "what now?", branch,
+  });
+  let next = take("fork_0", []);
+  let answered!: () => void;
+  const connection = fake<HeadConnection>({
+    forkTake: async () => next,
+    forkAnswer: async () => { answered(); return {}; },
+  });
+  registerForks(pi, {
+    connection: (id) => (id === "ses" ? connection : undefined),
+    systemText: () => undefined,
+    turnNotes: () => [],
+    kept: createKeptRequests(),
+    convertToLlm: async () => (messages) => messages,
+    now: () => 100,
+  });
+  const sent: AgentMessage[][] = [];
+  const replies: unknown[] = [];
+  const ctx = {
+    sessionManager: new FakeSessionManager([message("u1")], "ses"), model: MODEL,
+    modelRegistry: {
+      streamSimple(_model: unknown, context: { messages: AgentMessage[] }) {
+        sent.push(context.messages);
+        const reply = { role: "assistant", content: [{ type: "text", text: "answer" }], stopReason: "stop" };
+        replies.push(reply);
+        return { result: async () => reply };
+      },
+    },
+  };
+  await pi.emit("context_with_system", { type: "context_with_system", messages: [msg("user", "u1")] }, ctx);
+  const ask = async (forkTake: ForkTake) => {
+    next = forkTake;
+    const done = new Promise<void>((resolve) => { answered = resolve; });
+    await pi.commands.get("thalamus-fork")!.handler(`${forkTake.fork_id} 1`, ctx);
+    await done;
+  };
+  await ask(take("fork_0", []));
+  const first = replies[0];
+  // Asked again at once, the fork's earlier answer goes out as the very object.
+  await ask(take("fork_0", [{ question: "what now?", answer: "answer" }]));
+  assert.equal(sent.at(-1)![2], replies[0], "a fork asked again at once repeats its native answer");
+  for (let n = 1; n <= 40; n += 1) await ask(take(`fork_${n}`, []));
+  await ask(take("fork_0", [{ question: "what now?", answer: "answer" }, { question: "what now?", answer: "answer" }]));
+  const again = sent.at(-1)!;
+  assert.notEqual(again[2], first, "a fork asked after 40 others still held its native branch");
+  assert.notEqual(again[4], replies[1], "a fork asked after 40 others still held its native branch");
+  assert.deepEqual((again[4] as { content: unknown }).content, [{ type: "text", text: "answer" }], "rebuilt from the module's text");
+});

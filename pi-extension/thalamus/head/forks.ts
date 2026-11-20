@@ -43,6 +43,13 @@ export function appliedEffort(message: unknown): ForkEffort | undefined {
 // so a base older than this many requests is refused.
 export const KEPT_REQUESTS = 8;
 
+// How many forks' earlier questions and answers are kept as the objects that went out,
+// and how many bytes of them (as JSON) at most. The module doesn't tell this extension
+// when it is done with a fork, so the forks asked longest ago are let go first; a fork
+// let go of is rebuilt from the module's text when it asks again.
+export const KEPT_BRANCHES = 16;
+export const KEPT_BRANCH_BYTES = 8 << 20;
+
 // One request as it went out: when, the messages Pi sent (the leading system message
 // with the prompt and the tool declarations included), the newest stored entry then, the
 // model and thinking level it went to, and the turn notes the auth plugin placed in it.
@@ -154,8 +161,29 @@ function sharedFlights(): Map<string, Flight> {
 export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
   const { connection, systemText, turnNotes, kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
   // The fork's questions and answers as they went out, by fork, so the next question
-  // repeats them byte for byte. Rebuilt from the module's text after a restart.
-  const branches = new Map<string, AgentMessage[]>();
+  // repeats them byte for byte, with their size as JSON, the fork asked longest ago
+  // first. Rebuilt from the module's text after a restart, or once let go of
+  // (KEPT_BRANCHES).
+  const branches = new Map<string, { messages: AgentMessage[]; bytes: number }>();
+  let branchBytes = 0;
+  function forgetBranch(forkId: string) {
+    const held = branches.get(forkId);
+    if (!held) return false;
+    branchBytes -= held.bytes;
+    return branches.delete(forkId);
+  }
+  function keepBranch(forkId: string, messages: AgentMessage[]) {
+    forgetBranch(forkId);
+    let bytes = 0;
+    try { bytes = JSON.stringify(messages).length; } catch { return; }
+    if (bytes > KEPT_BRANCH_BYTES) return;
+    branches.set(forkId, { messages, bytes });
+    branchBytes += bytes;
+    for (const oldest of branches.keys()) {
+      if (branches.size <= KEPT_BRANCHES && branchBytes <= KEPT_BRANCH_BYTES) break;
+      forgetBranch(oldest);
+    }
+  }
   const flights = sharedFlights();
   // The questions this version is asking, each until its answer went to the module: a
   // retired version keeps its connections open until these settle.
@@ -231,7 +259,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
         const applied = effort ? appliedEffort(message) : undefined;
         const final = { message, ...(applied ? { effort_applied: applied } : {}) };
         if (!run || grant?.step === undefined) {
-          branches.set(forkId, [...branch, question, message]);
+          keepBranch(forkId, [...branch, question, message]);
           return final;
         }
         const step = grant.step;
@@ -239,7 +267,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
         if (report.accepted !== true) throw new Error("the fork reply was not recorded");
         // The module owns the committed branch. Drop any native cache from a previous
         // tool-free ask so it cannot hide a newly committed question/answer pair.
-        branches.delete(forkId);
+        forgetBranch(forkId);
         if (message.stopReason !== "stop" && message.stopReason !== "length" && message.stopReason !== "toolUse") return final;
         const calls = message.content.filter((block) => block.type === "toolCall");
         if (!take.tool_calls || calls.length === 0) return final;
@@ -280,7 +308,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
   // still holds them and they are the ones the module lists; otherwise rebuilt from the
   // module's text.
   function branchOf(forkId: string, take: ForkTake, model: { provider?: string; id?: string; api?: string }): AgentMessage[] {
-    const held = branches.get(forkId);
+    const held = branches.get(forkId)?.messages;
     if (held && held.length === take.branch.length * 2) return held;
     return take.branch.flatMap(({ question, answer }) => [userMessage(question, 0), assistantMessage(answer, model)]);
   }
@@ -329,7 +357,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
 
   return {
     route,
-    forget: (forkId: string) => branches.delete(forkId),
+    forget: (forkId: string) => forgetBranch(forkId),
     // Settles once every question this version started has been answered to the module
     // (or has failed), those started while it waits included.
     async settled() {
