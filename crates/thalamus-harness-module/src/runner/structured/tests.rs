@@ -37,9 +37,9 @@ async fn implemented_hosts_declare_structured_output_and_streamed_siblings() {
     assert!(claude_code
         .iter()
         .any(|v| v == groups::SUBMIT_STREAMED_SIBLINGS));
-    assert!(!names(crate::runner::describe_pi())
-        .iter()
-        .any(|v| v == groups::STRUCTURED_OUTPUT || v == groups::SUBMIT_STREAMED_SIBLINGS));
+    let pi = names(crate::runner::describe_pi());
+    assert!(pi.iter().any(|v| v == groups::STRUCTURED_OUTPUT));
+    assert!(pi.iter().any(|v| v == groups::SUBMIT_STREAMED_SIBLINGS));
     let f = fixture();
     let served = f
         .call(&owner(), ops::ROLE_DESCRIBE, json!({}))

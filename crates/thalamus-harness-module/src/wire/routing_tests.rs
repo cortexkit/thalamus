@@ -143,7 +143,7 @@ async fn routing_hello_runner_entry_bytes() {
         if harnesses.is_none() {
             assert_eq!(
                 raw,
-                include_str!("../../test-vectors/routing-pi-starts-sessions-v1/all-harnesses.json")
+                include_str!("../../test-vectors/routing-pi-structured-v1/all-harnesses.json")
             );
         }
         if let Some(output) = std::env::var_os("THALAMUS_RECORD_ROUTING_RUNNER") {

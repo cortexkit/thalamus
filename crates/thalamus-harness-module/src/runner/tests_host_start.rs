@@ -58,6 +58,8 @@ async fn every_role_describe_serves_the_bytes_it_served_before_its_extensions_we
         .dispatch(&owner(), br#"{"method":"role.describe","params":{}}"#)
         .await
         .unwrap();
+    // Pi and Claude Code each list these two groups side by side, in this order.
+    const STRUCTURED_GROUPS: &str = "\"structured_output\",\"submit_streamed_siblings\",";
     let all_limits = host::RunLimitSupport {
         no_tools: true,
         max_output_tokens: true,
@@ -70,14 +72,25 @@ async fn every_role_describe_serves_the_bytes_it_served_before_its_extensions_we
             "opencode2-cleared",
             describe_opencode2_with(true).to_string(),
         ),
-        ("pi", describe_pi_with(false).to_string()),
-        ("pi-cleared", describe_pi_with(true).to_string()),
-        // These two groups are test-only; the historical fixture pins shipping bytes.
+        (
+            "pi",
+            describe_pi_with(false)
+                .to_string()
+                .replace(STRUCTURED_GROUPS, ""),
+        ),
+        (
+            "pi-cleared",
+            describe_pi_with(true)
+                .to_string()
+                .replace(STRUCTURED_GROUPS, ""),
+        ),
+        // Structured results were declared on these hosts after the historical fixtures
+        // were recorded; the fixtures pin the bytes the rest of each describe kept.
         (
             "claude-code",
             describe_claude_code()
                 .to_string()
-                .replace("\"structured_output\",\"submit_streamed_siblings\",", ""),
+                .replace(STRUCTURED_GROUPS, ""),
         ),
         ("fallback", describe().to_string()),
         ("fallback-all-limits", describe_with(all_limits).to_string()),

@@ -640,7 +640,7 @@ fn manifest_declares_this_runner_to_routing() {
         serde_json::to_value(&limits["pi"]).unwrap(),
         serde_json::json!({
             "starts_sessions": cfg!(unix),
-            "capabilities": ["plans", "fork_answer"],
+            "capabilities": ["plans", "fork_answer", "submit_tool", "final_text"],
             "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
             "explicit_providers": ["anthropic"],
         }),
@@ -758,7 +758,7 @@ fn routing_gateway_declaration_narrows_every_harness() {
             "pairs": [{"wire_api":"anthropic.messages", "auth_method":"oauth"}],
             "explicit_providers": ["anthropic"],
             "starts_sessions": cfg!(unix),
-            "capabilities": ["plans", "fork_answer"],
+            "capabilities": ["plans", "fork_answer", "submit_tool", "final_text"],
         })
     );
     assert_eq!(

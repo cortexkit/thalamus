@@ -358,6 +358,11 @@ pub const GROUPS_PI: &[&str] = &[
     // Each finished model step is announced on the live bus once Pi's journal entry for
     // it is stored, with its model, token counts and times (`runner::step_events`).
     groups::STEP_EVENTS,
+    // A run's structured result, through the plan's `submit_result` tool or the final
+    // message's text (`runner::structured::journal`). Pi writes a reply before it runs
+    // its calls, so calls after the submit in that reply are skipped, as on OpenCode 2.
+    groups::STRUCTURED_OUTPUT,
+    groups::SUBMIT_STREAMED_SIBLINGS,
     // Pi names a message only when it stores it, so a reply's live text goes out under a
     // `live_id` until then, to subscribers that ask for it.
     groups::LIVE_EVENTS,
@@ -1024,9 +1029,6 @@ pub(crate) fn groups_for_harness(harness: &str) -> &'static [&'static str] {
 
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
-    if harness == crate::pi_head::HARNESS && PI_STRUCTURED_GROUPS.contains(&group) {
-        return PI_STRUCTURED_OUTPUT_DECLARED;
-    }
     if group == groups::FORK_EFFORT {
         return fork::effort::declared(harness);
     }
@@ -1037,10 +1039,6 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 /// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
 /// §9.24): every build does, now that the conformance kit's promotion cases pass.
 const SEND_PROMOTE_DECLARED: bool = true;
-// Pi's result readers must accept its published samples before these are advertised.
-const PI_STRUCTURED_OUTPUT_DECLARED: bool = false;
-const PI_STRUCTURED_GROUPS: &[&str] =
-    &[groups::STRUCTURED_OUTPUT, groups::SUBMIT_STREAMED_SIBLINGS];
 
 /// `list`, a host's ops or capability groups, as this build declares them: without
 /// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`]. Anything that
@@ -1063,9 +1061,6 @@ fn as_declared(list: &[&'static str]) -> Vec<String> {
 
 pub(crate) fn declared_host_groups(harness: &str) -> Vec<&'static str> {
     let mut capabilities = declared(groups_for_harness(harness));
-    if harness == crate::pi_head::HARNESS && PI_STRUCTURED_OUTPUT_DECLARED {
-        capabilities.extend_from_slice(PI_STRUCTURED_GROUPS);
-    }
     if fork::effort::declared(harness) {
         capabilities.push(groups::FORK_EFFORT);
     }

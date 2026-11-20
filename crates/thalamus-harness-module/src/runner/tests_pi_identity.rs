@@ -67,6 +67,8 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "client_message_id",
         "finish_reason",
         "step_events",
+        "structured_output",
+        "submit_streamed_siblings",
         "live_events",
         "live_ids",
         "message_senders",
