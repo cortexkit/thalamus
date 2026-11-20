@@ -45,6 +45,41 @@ fn ordinals(notice: &cortexkit_role_compaction::notice::NoticeRequest) -> Vec<u6
     notice.entries.iter().map(|entry| entry.ordinal).collect()
 }
 
+thread_local! {
+    static WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+pub(super) fn inspected(entries: usize) {
+    WORK.with(|work| {
+        let (visited, serialized) = work.get();
+        work.set((visited + entries, serialized));
+    });
+}
+
+pub(super) fn serialized(entries: usize) {
+    WORK.with(|work| {
+        let (visited, serialized) = work.get();
+        work.set((visited, serialized + entries));
+    });
+}
+
+#[test]
+fn a_one_entry_notice_seeks_the_suffix_and_only_sizes_that_entry() {
+    let entries = entries(4096, "x");
+    let mut outbox = Outbox::default();
+    outbox.set_up(Named::of(&entries[..4095]));
+    WORK.with(|work| work.set((0, 0)));
+    let notice = outbox
+        .next(&entries, None, conditions(), None, false)
+        .unwrap();
+    assert_eq!(ordinals(&notice), [4096]);
+    let (inspected, serialized) = WORK.with(std::cell::Cell::get);
+    assert!(
+        inspected <= 32 && serialized == 1,
+        "one new entry inspected {inspected} entries and serialized {serialized}"
+    );
+}
+
 #[test]
 fn redundant_writes_after_receipt_do_not_send_another_notice() {
     let entries = entries(2, "x");

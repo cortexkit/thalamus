@@ -248,9 +248,7 @@ impl Outbox {
         let resend_from = match (self.changed_from, sent) {
             (Some(from), _) => from,
             (None, Some(sent)) => {
-                let same = entries
-                    .iter()
-                    .any(|entry| entry.ordinal == sent.ordinal && entry.digest == sent.digest);
+                let same = at(entries, sent).is_some_and(|entry| entry.digest == sent.digest);
                 if same {
                     sent.ordinal + 1
                 } else {
@@ -268,6 +266,12 @@ impl Outbox {
             .map(|sent| sent.ordinal)
             .min();
         let resend_from = changed_running.map_or(resend_from, |from| from.min(resend_from));
+        let first = entries.partition_point(|entry| {
+            #[cfg(test)]
+            tests::inspected(1);
+            entry.ordinal < resend_from
+        });
+        let resent = &entries[first..];
         // A write signal can race a notice or repeat a host batch. Once the provider
         // received this state, another signal alone is not a transcript change.
         // Explicit edits and events still go out, even if the newest cursor is stable,
@@ -277,32 +281,13 @@ impl Outbox {
             && self.events.is_empty()
             && newest == self.sent_newest
             && self.sent_context.as_ref() == Some(&context)
-            && !entries.iter().any(|entry| entry.ordinal >= resend_from)
+            && resent.is_empty()
         {
             self.dirty = false;
             return None;
         }
         self.wake = false;
-        let mut carried: Vec<Entry> = entries
-            .iter()
-            .filter(|entry| entry.ordinal >= resend_from)
-            .map(|entry| {
-                let mut compact = super::compact(entry);
-                super::speaks_for_as_declared(&mut compact, speaks_for);
-                if let Some(counting) = counting {
-                    counting.add(entry, &mut compact);
-                }
-                compact
-            })
-            .collect();
-        // Over the budget, the entries' counts go first, then the entries themselves; the
-        // provider reads what it misses with `session.entries` (W4.11 "Notice budget").
-        if over_budget(&carried) && carried.iter().any(carries_counts) {
-            carried.iter_mut().for_each(strip_counts);
-        }
-        if over_budget(&carried) {
-            carried.clear();
-        }
+        let carried = carry(resent, counting, speaks_for);
         let counted = carried.iter().any(carries_counts) || condition_counts;
         let mut events = Vec::new();
         self.sending_changed_from = self.changed_from.take();
@@ -318,7 +303,7 @@ impl Outbox {
         self.dirty = false;
         self.sending_newest = newest.clone();
         self.sending_context = Some(context);
-        self.sending_running = self.running_after(entries, resend_from);
+        self.sending_running = self.running_after(entries, resend_from, resent);
         let mut notice = NoticeRequest::new(self.seq, conditions)
             .with_events(events)
             .with_entries(carried);
@@ -406,15 +391,18 @@ impl Outbox {
     /// past its budget, leaves the provider to read). Oldest first, at most
     /// [`RUNNING_KEPT`]. Its cost follows the kept set and the entries resent, never the
     /// entries before `resend_from`.
-    fn running_after(&self, entries: &[Entry], resend_from: u64) -> Vec<Cursor> {
+    fn running_after(&self, entries: &[Entry], resend_from: u64, resent: &[Entry]) -> Vec<Cursor> {
         let held = self.sent_running.iter().filter(|sent| {
             sent.ordinal < resend_from
                 && at(entries, sent).is_some_and(|entry| entry.digest == sent.digest)
         });
-        let first = entries.partition_point(|entry| entry.ordinal < resend_from);
-        let resent = entries[first..]
+        let resent = resent
             .iter()
-            .filter(|entry| may_change(entry))
+            .filter(|entry| {
+                #[cfg(test)]
+                tests::inspected(1);
+                may_change(entry)
+            })
             .map(|entry| Cursor::new(entry.ordinal, entry.mid.clone(), entry.digest.clone()));
         held.cloned().chain(resent).take(RUNNING_KEPT).collect()
     }
@@ -424,7 +412,11 @@ impl Outbox {
 /// message. `None` when the entries no longer hold it there.
 fn at<'a>(entries: &'a [Entry], sent: &Cursor) -> Option<&'a Entry> {
     let index = entries
-        .binary_search_by_key(&sent.ordinal, |entry| entry.ordinal)
+        .binary_search_by_key(&sent.ordinal, |entry| {
+            #[cfg(test)]
+            tests::inspected(1);
+            entry.ordinal
+        })
         .ok()?;
     Some(&entries[index]).filter(|entry| entry.mid == sent.mid)
 }
@@ -441,9 +433,63 @@ fn may_change(entry: &Entry) -> bool {
     })
 }
 
-/// Whether `entries`, a notice's compact entries, are over the notice's budget.
-fn over_budget(entries: &[Entry]) -> bool {
-    serde_json::to_vec(entries).map_or(usize::MAX, |bytes| bytes.len()) > ENTRIES_BUDGET_BYTES
+/// When even the bare suffix can't fit, the provider reads it itself. Don't map or
+/// token-count the rest of that suffix, or allocate its serialized bytes, to decide this.
+fn carry(entries: &[Entry], counting: Option<&Counting<'_>>, speaks_for: bool) -> Vec<Entry> {
+    let mut carried = Vec::new();
+    let mut budget = Budget(ENTRIES_BUDGET_BYTES - 2); // The JSON array's brackets.
+    for entry in entries {
+        #[cfg(test)]
+        tests::inspected(1);
+        let mut compact = super::compact(entry);
+        super::speaks_for_as_declared(&mut compact, speaks_for);
+        if !budget.fits(&compact, !carried.is_empty()) {
+            return Vec::new();
+        }
+        carried.push(compact);
+    }
+    if let Some(counting) = counting {
+        let mut budget = Budget(ENTRIES_BUDGET_BYTES - 2);
+        for (index, (entry, compact)) in entries.iter().zip(&mut carried).enumerate() {
+            counting.add(entry, compact);
+            if !budget.fits(compact, index != 0) {
+                // Send the full suffix without counts rather than only part of it.
+                carried[..=index].iter_mut().for_each(strip_counts);
+                break;
+            }
+        }
+    }
+    carried
+}
+
+struct Budget(usize);
+
+impl Budget {
+    fn fits(&mut self, entry: &Entry, comma: bool) -> bool {
+        #[cfg(test)]
+        tests::serialized(1);
+        if comma {
+            let Some(left) = self.0.checked_sub(1) else {
+                return false;
+            };
+            self.0 = left;
+        }
+        serde_json::to_writer(self, entry).is_ok()
+    }
+}
+
+impl std::io::Write for Budget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("notice entries exceeded budget"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
