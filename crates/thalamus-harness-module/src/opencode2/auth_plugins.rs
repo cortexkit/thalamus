@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use thalamus_harness::process_identity::ProcessIdentity;
 
+mod abandoned;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Facts {
     holder: ProcessIdentity,
@@ -120,6 +122,19 @@ fn same_launch_except_auth(old: &Value, new: &Value) -> bool {
 }
 
 impl Opencode2Host {
+    pub(super) async fn reap_abandoned_auth_checks(&self) {
+        let root = self.data_root.clone();
+        match tokio::task::spawn_blocking(move || abandoned::reap(&root)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "opencode2", %error, "could not scan for abandoned sign-in checks")
+            }
+            Err(error) => {
+                tracing::warn!(target: "opencode2", %error, "the abandoned sign-in check scan stopped")
+            }
+        }
+    }
+
     pub(super) fn record_launch_facts(&self, record: &HolderRecord) -> std::io::Result<()> {
         let facts = launch_facts(&self.config, self.vault_relay.get().is_some())?;
         self.write_launch_facts(record, facts, State::Applied)
@@ -205,7 +220,7 @@ impl Opencode2Host {
     async fn check_auth_plugins(&self) -> Result<Value, String> {
         let root = self
             .data_root
-            .join(format!("auth-plugin-check-{}", message_id()));
+            .join(format!("{}{}", abandoned::PREFIX, message_id()));
         crate::holder::record::private_dir(&root).map_err(|e| e.to_string())?;
         let test = Arc::new(Self::new(self.ledger.clone(), self.config.clone(), &root));
         // Use the normal holder/launcher path so the plugins' registration requests

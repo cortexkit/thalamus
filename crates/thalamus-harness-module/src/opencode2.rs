@@ -361,6 +361,7 @@ pub async fn start(
     runner: &Arc<crate::runner::Runner>,
     host: Arc<Opencode2Host>,
 ) -> Result<Running, crate::Error> {
+    host.reap_abandoned_auth_checks().await;
     let endpoint = endpoint::Endpoint::new(runner.clone(), host.clone());
     runner.declare_cache_policy(HARNESS, &host.config.hosts.cache_policy);
     // The plugin reaches the endpoint through the server's holder.

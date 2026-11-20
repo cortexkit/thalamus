@@ -305,3 +305,64 @@ async fn real_opencode2_auth_plugins_interrupted_commit_rewrites_the_earlier_con
         .is_some_and(|r| r["name"] == "a"));
     rig.running.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_start_removes_only_proven_gone_sign_in_check_roots() {
+    let mut rig = Rig::start("real-opencode2-auth-abandoned").await;
+    let binding = rig.binding("ses_auth_abandoned");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"First.", "send_id":"first", "model":model()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed");
+    let live = held_record(&rig);
+    let mut gone = live.clone();
+    // A re-used pid with a different start time proves the recorded process is gone.
+    gone.holder.identity.start.push_str("-previous");
+    gone.keeper
+        .as_mut()
+        .unwrap()
+        .identity
+        .start
+        .push_str("-previous");
+    gone.host
+        .as_mut()
+        .unwrap()
+        .identity
+        .start
+        .push_str("-previous");
+    use crate::holder::record::{absence, record_path, write_record, Absence};
+    assert_eq!(absence(&gone), Absence::Gone);
+    assert!(matches!(absence(&live), Absence::NotProven(_)));
+    let dead_root = rig.root.join(format!(
+        "auth-plugin-check-{}",
+        crate::opencode2::message_id()
+    ));
+    let live_root = rig.root.join(format!(
+        "auth-plugin-check-{}",
+        crate::opencode2::message_id()
+    ));
+    for (root, record) in [(&dead_root, &gone), (&live_root, &live)] {
+        let holders = crate::holder::holders_dir(root);
+        crate::holder::record::private_dir(&holders).unwrap();
+        write_record(&record_path(&holders, "opencode2"), record).unwrap();
+    }
+    let pid = rig.running.server_pid().await;
+    rig.restart_keeping_hosts(None).await.unwrap();
+    let dead_remains = dead_root.exists();
+    let live_remains = live_root.exists();
+    assert_eq!(rig.running.server_pid().await, pid);
+    assert!(rig.root.join("opencode2-server/opencode.json").exists());
+    rig.running.shutdown().await;
+    assert!(
+        !dead_remains,
+        "the startup scan left a proven-gone sign-in check behind"
+    );
+    assert!(
+        live_remains,
+        "the startup scan removed a root with recorded live processes"
+    );
+}

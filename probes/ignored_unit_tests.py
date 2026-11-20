@@ -351,6 +351,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_update_in_place_on_a_server_launched_before_the_sidecar",
     "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_failed_load_keeps_config_and_names_health",
     "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_interrupted_commit_rewrites_the_earlier_config",
+    "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_start_removes_only_proven_gone_sign_in_check_roots",
     "thalamus-harness-module runner::tests_opencode2_real::view_window::real_opencode2_undo_view_reopens_an_earlier_cut_without_a_whole_read",
     # OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN: an undo behind the applied view's cut
     # refuses the view by name, the next view applies, and no read starts at the
