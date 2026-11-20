@@ -34,6 +34,49 @@ impl Supervisor {
         true
     }
 
+    pub(in crate::pi_hosted::supervise) fn reconcile_billing_at_start(&self) -> bool {
+        let Some(runner) = self.runner() else {
+            return true;
+        };
+        let launches = match runner.private_host_launches(crate::pi_head::HARNESS) {
+            Ok(launches) => launches,
+            Err(error) => {
+                supervise::unknown(
+                    &self.settings,
+                    "pi-session",
+                    Some(format!("could not read stored Pi launches: {error}")),
+                );
+                return false;
+            }
+        };
+        let dir = crate::holder::holders_dir(self.data());
+        let (held, unreadable) = supervise::session_records(&dir);
+        let (heads, unreadable_heads) = supervise::held_pi_records(&dir);
+        if unreadable.is_empty() && unreadable_heads.is_empty() {
+            let keep = launches
+                .values()
+                .filter_map(|launch| Some(launch.private_host_paths.as_ref()?.session_dir.clone()))
+                .chain(
+                    held.iter()
+                        .chain(&heads)
+                        .filter(|found| record::absence(found) != record::Absence::Gone)
+                        .filter_map(|found| {
+                            Some(found.pi.as_ref()?.session_file.parent()?.to_owned())
+                        }),
+                )
+                .collect();
+            if let Err(error) = self.billing.reconcile(&keep, runner.now()) {
+                self.settings.health.as_deref().inspect(|health| {
+                    health.host_for(crate::pi_hosted::billing::HEALTH, Some(error.clone()));
+                });
+                tracing::warn!(target: "pi_hosted", %error, "could not reconcile Pi billing declarations at startup");
+                return false;
+            }
+        }
+        self.maintain_billing();
+        true
+    }
+
     async fn recover_one(
         self: &Arc<Self>,
         runner: &Runner,

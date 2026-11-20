@@ -46,6 +46,8 @@ impl Failure {
                 | "unsupported_policy"
                 | "resume_unsupported"
                 | "pi_session_file_lost"
+                | "pi_session_path_taken"
+                | "pi_owner_session_taken"
                 | "no_adapter"
                 | "native_preset_invalid"
                 | "native_tool_name_collision"

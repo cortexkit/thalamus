@@ -565,6 +565,8 @@ fn bootstrap(object: &Map<String, Value>) -> Result<Bootstrap, Refusal> {
 /// Retrying can't clear any of them.
 pub(super) const OPERATOR_FAULTS: &[&str] = &[
     "pi_sessions_agent_invalid",
+    "pi_session_path_taken",
+    "pi_owner_session_taken",
     "host_configuration_invalid",
     "host_version_unsupported",
     "host_platform_unsupported",
@@ -1838,6 +1840,17 @@ impl Runner {
             agent,
             host_text_rules: selected_host.host_text_rules(),
             private_host_paths: None,
+            owner_session: (binding.harness() == crate::pi_head::HARNESS)
+                .then(|| binding.identity.session.clone()),
+            owner_principal: (binding.harness() == crate::pi_head::HARNESS)
+                .then(|| match binding.attested() {
+                    Some(subc_protocol::Principal::Reserved { module_id }) => {
+                        Some(module_id.clone())
+                    }
+                    Some(subc_protocol::Principal::Direct) => Some(crate::MODULE_ID.to_owned()),
+                    _ => None,
+                })
+                .flatten(),
             open_surface,
         };
         let offered = admitted

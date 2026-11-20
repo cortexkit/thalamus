@@ -34,6 +34,7 @@ pub mod logging;
 mod test_tracing;
 
 pub mod agent_streams;
+mod billing_roots;
 pub mod bridge;
 pub mod claude_code;
 pub mod cli;

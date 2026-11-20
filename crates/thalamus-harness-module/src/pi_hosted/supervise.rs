@@ -899,7 +899,7 @@ async fn supervise(
                     return;
                 }
             }
-            if recovered {
+            if recovered && sessions.reconcile_billing_at_start() {
                 sessions.startup_complete();
             }
         }

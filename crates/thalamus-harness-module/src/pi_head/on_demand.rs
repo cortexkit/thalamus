@@ -2,7 +2,7 @@ use super::*;
 use crate::pi_hosted::{
     self,
     on_demand::{Generation, PendingLaunch, SessionLaunch, Started},
-    sessions::choose_paths,
+    sessions::plan_paths,
 };
 use crate::runner::host::{LaunchCommit, LaunchLease};
 use std::sync::Weak;
@@ -34,9 +34,9 @@ impl Generation {
         &self,
         runner: &crate::runner::Runner,
         id: &str,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         if let Some(bound) = self.native_id() {
-            return (bound == id).then_some(()).ok_or("pi_session_mismatch");
+            return (bound == id).then_some(false).ok_or("pi_session_mismatch");
         }
         let launch = &self.request.launch;
         let rebind = check_file(
@@ -50,7 +50,7 @@ impl Generation {
         if !rebind && launch.native_id.as_ref().is_some_and(|bound| bound.0 != id) {
             return Err("pi_session_mismatch");
         }
-        Ok(())
+        Ok(rebind)
     }
 }
 
@@ -226,7 +226,7 @@ impl PiHeadHost {
                     .map_err(|_| refused(RECOVERING))?,
             ),
             None => (
-                choose_paths(data, key).map_err(|_| refused("pi_session_path_taken"))?,
+                plan_paths(data, key).map_err(|_| refused("pi_session_path_taken"))?,
                 true,
             ),
         };

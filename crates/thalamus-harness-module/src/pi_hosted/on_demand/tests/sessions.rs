@@ -63,6 +63,85 @@ struct SessionRig {
     reference: String,
 }
 
+#[tokio::test]
+async fn pi_session_billing_is_declared_before_spawn() {
+    let rig = SessionRig::new();
+    let roots = rig.layout.data.join("pi/roots.json");
+    let observed = rig.layout.root.join("work/roots-at-spawn.json");
+    // Capture what the child can read as its first action, not what the module sees
+    // after /pi/open or after the test gets scheduled again.
+    let script = format!(
+        "#!/bin/sh\n/bin/cat '{}' > '{}'\n{}",
+        roots.display(),
+        observed.display(),
+        RESPONDING_PI.strip_prefix("#!/bin/sh\n").unwrap(),
+    );
+    thalamus_harness::test_support::write_executable(
+        &rig.supervisor.settings.hosted.pi,
+        script.as_bytes(),
+    )
+    .unwrap();
+    let mut send = rig.send(json!({"prompt":"hello", "send_id":"first"}), None);
+    let (generation, _, _) = rig.await_spawn(None, &mut send).await;
+    let seen = std::fs::read(&observed).unwrap();
+    send.abort();
+    rig.halt.send_replace(Halt::Stop);
+    rig.supervisor.settled().await;
+    let path = generation.request.paths.session_file.parent().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&seen).expect("the child must see a roots file"),
+        json!({"version":1,"roots":[{
+            "path":path, "session":null, "session_ref":rig.reference,
+            "owner_session":"worker-not-the-pi-id", "owner_principal":"prefrontal-core",
+            "state":"active", "done_at_ms":null,
+        }]}),
+    );
+    let after: Value = serde_json::from_slice(&std::fs::read(roots).unwrap()).unwrap();
+    assert_eq!(after["roots"], json!([]));
+    assert!(
+        !path.exists(),
+        "abandon kept a journal directory that took nothing"
+    );
+}
+
+#[tokio::test]
+async fn pi_session_billing_refuses_taken_paths_without_spawning() {
+    let rig = SessionRig::new();
+    let key = format!("runner:{}:1", rig.reference);
+    let paths = choose_paths(&rig.layout.data, &key).unwrap();
+    let parent = paths.session_file.parent().unwrap();
+    let check = async |code: &'static str| {
+        let reply = rig
+            .send(json!({"prompt":"hello", "send_id":"first"}), None)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(reply.code, "host_unavailable", "{reply:?}");
+        assert_eq!(reply.detail.unwrap()["host_error"], code);
+        assert!(rig.supervisor.room.lock().unwrap().slots.is_empty());
+        assert!(!crate::holder::record::record_path(
+            &crate::holder::holders_dir(&rig.layout.data),
+            &paths.host_id
+        )
+        .exists());
+    };
+    std::fs::write(&paths.session_file, "do not import").unwrap();
+    check("pi_session_path_taken").await;
+    assert_eq!(
+        std::fs::read_to_string(&paths.session_file).unwrap(),
+        "do not import"
+    );
+    std::fs::remove_file(&paths.session_file).unwrap();
+    std::fs::remove_dir(parent).unwrap();
+    let outside = rig.layout.data.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, parent).unwrap();
+    check("pi_session_path_taken").await;
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!rig.layout.data.join("pi/roots.json").exists());
+    rig.close().await;
+}
+
 impl SessionRig {
     fn new() -> Self {
         crate::holder::image().expect("holder image");
@@ -444,6 +523,8 @@ async fn pi_session_unlanded_prompt_wakes_after_its_holder_exits() {
         let key = format!("runner:room-reservation:{index}");
         let mut launch = first.request.launch.clone();
         launch.private_host_paths = None;
+        launch.native_id = None;
+        launch.owner_session = Some(key.clone());
         let request = SessionLaunch {
             paths: choose_paths(&rig.layout.data, &key).unwrap(),
             key,
@@ -537,6 +618,15 @@ async fn pi_session_expiry_stops_the_holder_without_a_wake() {
         .expired_at
         .is_some());
     assert!(rig.supervisor.room.lock().unwrap().slots.is_empty());
+    let roots: Value =
+        serde_json::from_slice(&std::fs::read(rig.layout.data.join("pi/roots.json")).unwrap())
+            .unwrap();
+    assert_eq!(roots["roots"][0]["state"], "done");
+    assert!(roots["roots"][0]["done_at_ms"].is_u64());
+    assert!(
+        generation.request.paths.session_file.exists(),
+        "unacknowledged journal was removed"
+    );
     rig.close().await;
 }
 
@@ -906,7 +996,17 @@ async fn pi_session_relaunch_rebinds_an_empty_journal_at_the_persisted_path() {
     paths.session_dir = paths
         .session_dir
         .with_file_name("stored-not-derived-from-key");
-    std::fs::create_dir(&paths.session_dir).unwrap();
+    // Move the whole fixture binding, including the declaration. A live binding may
+    // not move to another path; this one simulates a path selected by an earlier build.
+    rig.supervisor.billing.move_fixture_binding(
+        &record
+            .launch
+            .private_host_paths
+            .as_ref()
+            .unwrap()
+            .session_dir,
+        &paths.session_dir,
+    );
     let chosen = paths.session_dir.join("session.jsonl");
     record.launch.private_host_paths = Some(paths.clone());
     record.content = Some(crate::runner::store::harness_content::ContentLocator::Pi {

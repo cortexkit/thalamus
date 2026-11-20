@@ -31,6 +31,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(unix)]
+mod billing;
 pub mod rpc;
 #[cfg(unix)]
 pub mod sessions;

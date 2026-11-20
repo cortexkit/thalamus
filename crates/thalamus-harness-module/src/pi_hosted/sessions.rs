@@ -33,12 +33,11 @@ pub struct SessionPaths {
 /// Choose the path for a new session. Pi alone creates the file; the caller can persist
 /// its parent and reuse it for later launches instead of hashing the key again.
 pub fn choose_paths(data: &Path, key: &str) -> io::Result<SessionPaths> {
-    let data = fs::canonicalize(data)?;
-    let hash = crate::pi_head::launch_hash(key);
-    let tree = super::session_tree(&data);
-    let dir = tree.join(&hash);
-    let launch_tree = data.join(LAUNCH_TREE);
-    for parent in [&tree, &dir, &launch_tree] {
+    let paths = plan_paths(data, key)?;
+    let dir = paths.session_file.parent().expect("planned journal");
+    let tree = dir.parent().expect("planned session tree");
+    let launch_tree = paths.launch_dir.parent().expect("planned launch tree");
+    for parent in [tree, dir, launch_tree] {
         match DirBuilder::new().mode(0o700).create(parent) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -51,12 +50,36 @@ pub fn choose_paths(data: &Path, key: &str) -> io::Result<SessionPaths> {
             ));
         }
     }
-    let dir = fs::canonicalize(dir)?;
+    Ok(paths)
+}
+
+/// Proposal only: a refused billing declaration must not create the journal folder.
+pub(crate) fn plan_paths(data: &Path, key: &str) -> io::Result<SessionPaths> {
+    let data = fs::canonicalize(data)?;
+    let hash = crate::pi_head::launch_hash(key);
     Ok(SessionPaths {
         // The vault secret also includes `holder.` and must fit in 64 bytes.
         host_id: format!("pi-session.{}", &hash[..40]),
-        session_file: dir.join("session.jsonl"),
-        launch_dir: launch_tree.join(hash),
+        session_file: super::session_tree(&data).join(&hash).join("session.jsonl"),
+        launch_dir: data.join(LAUNCH_TREE).join(hash),
+    })
+}
+
+pub(super) fn remove_launch_folder(launch_dir: &Path) -> io::Result<()> {
+    use crate::billing_roots::{self, ResolveError};
+    billing_roots::remove_folder(launch_dir).map_err(|error| match error {
+        ResolveError::Redirected(path) => {
+            io::Error::other(format!("Pi launch folder redirects to {}", path.display()))
+        }
+        ResolveError::Io(error) => error,
+    })
+}
+
+pub(super) fn launch_dir(data: &Path, session_dir: &Path) -> Option<PathBuf> {
+    let data = fs::canonicalize(data).ok()?;
+    (session_dir.parent()? == super::session_tree(&data)).then(|| {
+        data.join(LAUNCH_TREE)
+            .join(session_dir.file_name().expect("session folder name"))
     })
 }
 

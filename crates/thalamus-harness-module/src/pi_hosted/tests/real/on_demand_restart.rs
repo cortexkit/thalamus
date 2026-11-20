@@ -116,3 +116,143 @@ async fn real_pi_session_turn_survives_module_restart() {
     );
     hosted.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
+    let rig = rig_with_commit("012345678".into()).await;
+    // Keep the listed head: its native journal must not be named in this manifest.
+    let agent = crate::pi_hosted::sessions::prepare_agent(&rig.data, None).unwrap();
+    std::fs::write(
+        agent.join("models.json"),
+        probe_models(rig.mock.1).to_string(),
+    )
+    .unwrap();
+    std::fs::write(agent.join("settings.json"), json!({
+        "defaultProvider":"probe", "defaultModel":"probe", "compaction":{"enabled":false}, "cacheWarming":"off"
+    }).to_string()).unwrap();
+    let auth = rig
+        .home
+        .join("auth/node_modules/@cortexkit/pi-anthropic-auth/index.js");
+    std::fs::write(
+        auth,
+        include_str!("../../../../tests/fixtures/payer-billing-pi.mjs"),
+    )
+    .unwrap();
+    let runner = open_tests::runner(&rig.f);
+    let payer_dir = tempfile::tempdir().unwrap();
+    let payer = crate::payer::Payer::open_declaring(payer_dir.path(), None, ["pi"].into()).unwrap();
+    runner.enable_payer(payer.clone()).unwrap();
+    let hosted = boot(&rig);
+    let mut owner = crate::runner::stand_in::owner();
+    owner.identity.harness = "pi".into();
+    owner.identity.session = "ses_core_bound_conversation".into();
+    owner.set_folder(rig.data.parent().unwrap().join("work"));
+    let reference = owner.session_ref().unwrap();
+    let roots_file = rig.data.join("pi/roots.json");
+    let mut native = None;
+    let mut prior_generation = None;
+    let payer_rows = || {
+        payer
+            .store()
+            .with_read(|conn| {
+                conn.prepare(
+                    "SELECT r.session, s.owner_principal, r.provider_response_id
+                      FROM payer_record r LEFT JOIN payer_session s
+                      ON (s.harness, s.session) = (r.harness, r.session)
+                      WHERE r.harness = 'pi' ORDER BY r.seq",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+    };
+    for (index, prompt) in ["Roots sample first turn", "Roots sample after reattach"]
+        .into_iter()
+        .enumerate()
+    {
+        let turn = open_tests::went_out(
+            &runner,
+            &owner,
+            &json!({"send_id":format!("sample-{index}"),
+            "prompt":prompt, "tools":[], "model":{"provider":"probe", "model":"probe"}}),
+        )
+        .await;
+        let end = ended(&runner, &owner, &turn["run_id"], 60).await;
+        assert_eq!(end["state"], "completed", "{end}");
+        until("the Pi call's payer row", 60, &rig.stderr, || {
+            payer_rows().len() > index
+        })
+        .await;
+        let record = runner.session(&reference).unwrap().unwrap();
+        let host = record.host.as_ref().unwrap();
+        assert_ne!(prior_generation.as_ref(), Some(&host.host.id.0));
+        assert_eq!(
+            native.get_or_insert(host.native_id.0.clone()),
+            &host.native_id.0
+        );
+        let rows = payer_rows();
+        assert_eq!(rows.len(), index + 1, "one row per call: {rows:?}");
+        for (session, principal, response) in &rows {
+            assert_eq!(session, &host.native_id.0);
+            assert_eq!(principal.as_deref(), Some("prefrontal-core"));
+            assert!(!response.is_empty());
+        }
+        if index == 0 {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                if runner
+                    .park_host_generation(&reference, &record.key, &host.host.id.0)
+                    .await
+                    .unwrap()
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Pi did not become parkable");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            prior_generation = Some(host.host.id.0.clone());
+        } else {
+            assert_ne!(
+                rows[0].2, rows[1].2,
+                "the second row must describe the second call"
+            );
+            let mut document: Value =
+                serde_json::from_slice(&std::fs::read(&roots_file).unwrap()).unwrap();
+            assert_eq!(
+                document["roots"].as_array().unwrap().len(),
+                1,
+                "only on-demand Pi is declared"
+            );
+            let root = &mut document["roots"][0];
+            let paths = record.launch.private_host_paths.as_ref().unwrap();
+            assert_eq!(root["path"], json!(paths.session_dir));
+            assert_eq!(root["session"], json!(host.native_id.0));
+            assert_eq!(root["session_ref"], json!(reference));
+            assert_eq!(root["owner_session"], json!(record.session));
+            assert_eq!(root["owner_principal"], json!("prefrontal-core"));
+            // Keep the real wire shape and fixed fake identities, not the scratch path
+            // or the native and runner identifiers generated for this run.
+            root["path"] = json!("/example/cortexkit/thalamus-harness/pi-sessions/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+            root["session"] = json!("26e7281d-b7a2-4dec-a019-a523175d101d");
+            root["session_ref"] = json!("pi-session-ref-example");
+            let sample = format!("{}\n", serde_json::to_string_pretty(&document).unwrap());
+            if let Some(folder) = std::env::var_os("THALAMUS_PI_ROOTS_SAMPLE_DIR") {
+                let folder = PathBuf::from(folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("roots.json"), &sample).unwrap();
+            }
+            assert_eq!(
+                sample,
+                include_str!("../../../../test-vectors/pi-session-roots-v1/roots.json")
+            );
+        }
+    }
+    hosted.shutdown().await;
+}

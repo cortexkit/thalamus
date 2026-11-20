@@ -76,13 +76,15 @@ impl Rig {
         if startup_ready {
             supervisor.startup_complete();
         }
+        let supervisor = Arc::new(supervisor);
+        host.set_session_supervisor(&supervisor);
         Self {
             layout,
             _home: home_dir,
             f,
             host,
             endpoint,
-            supervisor: Arc::new(supervisor),
+            supervisor,
             halt,
         }
     }
@@ -96,6 +98,7 @@ impl Rig {
             launch: serde_json::from_value(json!({
                 "session_ref": name, "project_root":self.layout.root.join("work"),
                 "open_id":uuid::Uuid::new_v4(),
+                "owner_session":name, "owner_principal":"test",
             }))
             .unwrap(),
             surface: OpenSurface {
@@ -163,6 +166,7 @@ impl Rig {
                 id,
                 credential,
                 &generation.request.surface,
+                || Ok(()),
             )
             .unwrap();
     }

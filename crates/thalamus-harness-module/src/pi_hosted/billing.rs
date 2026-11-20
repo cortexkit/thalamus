@@ -1,0 +1,519 @@
+//! Declarations read by Astrocyte for Pi journals outside Pi's own session root.
+
+use crate::billing_roots::{self, ResolveError, Source, DELETE_AFTER_MS, OVERDUE_MS};
+use crate::runner::host::{Launch, PrivateHostPaths};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const JOURNAL: &str = "session.jsonl";
+const PROMPT: &str = ".prompt-handed";
+pub(super) const HEALTH: &str = "pi_billing";
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Active,
+    Done,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Root {
+    path: PathBuf,
+    session: Option<String>,
+    session_ref: String,
+    owner_session: String,
+    owner_principal: String,
+    state: State,
+    done_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Document {
+    version: u32,
+    roots: Vec<Root>,
+}
+
+#[derive(Debug)]
+pub(super) enum DeclareError {
+    Taken,
+    OwnerTaken,
+    Unavailable(String),
+}
+
+impl DeclareError {
+    pub(super) fn reply(self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::Taken => json!({"ok":false,"error":"pi_session_path_taken"}),
+            Self::OwnerTaken => json!({"ok":false,"error":"pi_owner_session_taken"}),
+            Self::Unavailable(message) => {
+                json!({"ok":false,"error":"pi_billing_unavailable","message":message})
+            }
+        }
+    }
+}
+
+pub(super) struct Billing {
+    data: PathBuf,
+    source: Source<Document>,
+    acks: Option<PathBuf>,
+}
+
+impl Billing {
+    pub(super) fn new(data: &Path) -> Self {
+        Self {
+            data: data.to_owned(),
+            source: Source::new("Pi", &data.join("pi")),
+            acks: data
+                .parent()
+                .map(|home| home.join("astrocyte/acks/pi.json")),
+        }
+    }
+
+    fn loaded<'a>(&self, slot: &'a mut Option<Document>) -> Result<&'a mut Document, String> {
+        if slot.is_none() {
+            let read_error = |error| format!("Pi's billing roots file can't be read: {error}");
+            let file = self.source.file();
+            let source_dir = file.parent().expect("billing source directory");
+            if fs::symlink_metadata(source_dir).is_ok_and(|meta| !meta.is_dir())
+                || fs::symlink_metadata(&file).is_ok_and(|meta| !meta.is_file())
+            {
+                return Err(read_error(
+                    "expected a regular roots file in a real directory".into(),
+                ));
+            }
+            let document = match fs::read(file) {
+                Ok(bytes) => serde_json::from_slice::<Document>(&bytes)
+                    .map_err(|error| read_error(error.to_string()))?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Document {
+                    version: 1,
+                    roots: Vec::new(),
+                },
+                Err(error) => return Err(read_error(error.to_string())),
+            };
+            if document.version != 1 {
+                return Err(read_error(format!("unknown version {}", document.version)));
+            }
+            *slot = Some(document);
+        }
+        Ok(slot.as_mut().expect("document loaded"))
+    }
+
+    pub(super) fn declare(
+        &self,
+        paths: &PrivateHostPaths,
+        launch: &Launch,
+    ) -> Result<(), DeclareError> {
+        let path = &paths.session_dir;
+        let (Some(owner), Some(principal)) = (&launch.owner_session, &launch.owner_principal)
+        else {
+            return Err(DeclareError::Unavailable(
+                "the Pi launch has no stored owner".into(),
+            ));
+        };
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot).map_err(DeclareError::Unavailable)?;
+        let folder = self.check_path(path).map_err(|_| DeclareError::Taken)?;
+        let existing = current.roots.iter().find(|root| &root.path == path);
+        if let Some(root) = existing {
+            if root.state == State::Done || !root.owned_by(launch) {
+                return Err(DeclareError::Taken);
+            }
+        }
+        if current
+            .roots
+            .iter()
+            .any(|root| &root.owner_session == owner && &root.path != path)
+        {
+            return Err(DeclareError::OwnerTaken);
+        }
+        // Never accept an existing journal or a dangling link at a new declaration's path.
+        if (existing.is_none() || launch.native_id.is_none()) && !missing(&path.join(JOURNAL)) {
+            return Err(DeclareError::Taken);
+        }
+        if !folder {
+            let tree = path.parent().expect("checked session tree");
+            private_dir(tree)
+                .and_then(|()| private_dir(path))
+                .and_then(|()| billing_roots::sync_directory(tree))
+                .map_err(|error| {
+                    DeclareError::Unavailable(format!(
+                        "Pi's session folder couldn't be created: {error}"
+                    ))
+                })?;
+            if !self.check_path(path).map_err(|_| DeclareError::Taken)? {
+                return Err(DeclareError::Taken);
+            }
+        }
+        if existing.is_some() {
+            if !self.source.file().exists() {
+                self.write(current).map_err(DeclareError::Unavailable)?;
+            }
+            return Ok(());
+        }
+        let mut next = current.clone();
+        next.roots.push(Root {
+            path: path.clone(),
+            session: None,
+            session_ref: launch.session_ref.clone(),
+            owner_session: owner.clone(),
+            owner_principal: principal.clone(),
+            state: State::Active,
+            done_at_ms: None,
+        });
+        self.replace(current, next)
+            .map_err(DeclareError::Unavailable)?;
+        Ok(())
+    }
+
+    pub(super) fn bind(&self, launch: &Launch, id: &str, rebind: bool) -> Result<(), String> {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        let at = Self::active(current, launch)?;
+        let root = &current.roots[at];
+        match &root.session {
+            Some(previous) if previous == id => return Ok(()),
+            Some(_) if !rebind => {
+                return Err("Pi's billing declaration has another native id".into())
+            }
+            _ => {}
+        }
+        let mut next = current.clone();
+        next.roots[at].session = Some(id.to_owned());
+        self.replace(current, next)
+    }
+
+    fn active(document: &Document, launch: &Launch) -> Result<usize, String> {
+        let paths = launch
+            .private_host_paths
+            .as_ref()
+            .ok_or("no private Pi path")?;
+        document
+            .roots
+            .iter()
+            .position(|root| {
+                root.path == paths.session_dir
+                    && root.owned_by(launch)
+                    && root.state == State::Active
+            })
+            .ok_or_else(|| "no matching active Pi billing declaration".into())
+    }
+
+    /// Remember the first handoff before sending anything across the pipe. Even a crash
+    /// between sending and receiving Pi's answer must not make the binding look unused.
+    pub(super) fn mark_prompt(&self, launch: &Launch, session: &str) -> Result<bool, String> {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        let root = &current.roots[Self::active(current, launch)?];
+        if root.session.as_deref() != Some(session) || !self.check_path(&root.path)? {
+            return Err("Pi's prompt does not match an active billing folder".into());
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.path.join(PROMPT))
+        {
+            Ok(file) => {
+                file.sync_all()
+                    .and_then(|()| billing_roots::sync_directory(&root.path))
+                    .map_err(|error| error.to_string())?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Only the task that made the first mark may undo it, and only on proof that no
+    /// bytes were written. Callers serialize prompt handoffs for the binding.
+    pub(super) fn undo_prompt_mark(&self, launch: &Launch, session: &str) -> Result<(), String> {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        let Ok(at) = Self::active(current, launch) else {
+            return Ok(());
+        };
+        let root = &current.roots[at];
+        if root.session.as_deref() == Some(session) && self.check_path(&root.path)? {
+            fs::remove_file(root.path.join(PROMPT))
+                .and_then(|()| billing_roots::sync_directory(&root.path))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The caller must first prove the holder is gone. An unproven handoff or any
+    /// journal (including a link) is enough to require normal read acknowledgement.
+    pub(super) fn finish(&self, launch: &Launch, now: u64) -> Result<bool, String> {
+        let Some(paths) = &launch.private_host_paths else {
+            return Ok(true);
+        };
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        let Some(at) = current
+            .roots
+            .iter()
+            .position(|root| root.path == paths.session_dir)
+        else {
+            return Ok(!self.check_path(&paths.session_dir)?);
+        };
+        if !current.roots[at].owned_by(launch) {
+            return Err("the Pi folder is declared for another owner".into());
+        }
+        self.finish_at(current, at, now)
+    }
+
+    fn finish_at(&self, current: &mut Document, at: usize, now: u64) -> Result<bool, String> {
+        let root = &current.roots[at];
+        if root.state == State::Done {
+            return Ok(false);
+        }
+        // If the path is unsafe or its status can't be read, retire but never unlink it.
+        if self.check_path(&root.path).is_ok()
+            && missing(&root.path.join(JOURNAL))
+            && missing(&root.path.join(PROMPT))
+        {
+            self.remove(current, at)?;
+            return Ok(true);
+        }
+        let mut next = current.clone();
+        next.roots[at].state = State::Done;
+        next.roots[at].done_at_ms = Some(now);
+        self.replace(current, next)?;
+        Ok(false)
+    }
+
+    /// Paths are compared to the stored launches and holder records, not regenerated
+    /// from current launch inputs. Unreadable holder inventories must skip reconciliation.
+    pub(super) fn reconcile(
+        &self,
+        keep: &std::collections::BTreeSet<PathBuf>,
+        now: u64,
+    ) -> Result<(), String> {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        for at in (0..current.roots.len()).rev() {
+            let root = &current.roots[at];
+            if root.state == State::Active && !keep.contains(&root.path) {
+                self.finish_at(current, at, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sweep acknowledged folders and publish a health snapshot from the same document.
+    pub(super) fn maintain(&self, health: Option<&crate::health::Health>, now: u64) {
+        let acks = self.acknowledged();
+        let mut slot = self.source.lock();
+        let current = match self.loaded(&mut slot) {
+            Ok(current) => current,
+            Err(error) => {
+                if let Some(health) = health {
+                    health.host_for(HEALTH, Some(error));
+                }
+                return;
+            }
+        };
+        let mut failures = Vec::new();
+        let mut overdue = Vec::new();
+        for at in (0..current.roots.len()).rev() {
+            let root = &current.roots[at];
+            let (State::Done, Some(done)) = (root.state, root.done_at_ms) else {
+                continue;
+            };
+            if acks
+                .get(&root.owner_session)
+                .is_some_and(|at_ms| *at_ms >= done)
+            {
+                if now >= done.saturating_add(DELETE_AFTER_MS) {
+                    if let Err(error) = self.remove(current, at) {
+                        failures.push(error);
+                    }
+                }
+            } else if now.saturating_sub(done) > OVERDUE_MS {
+                overdue.push(root.owner_session.clone());
+            }
+        }
+        if !overdue.is_empty() {
+            failures.push(format!("Astrocyte hasn't acknowledged reading Pi session(s) {} more than 24 hours after they ended; their folders are kept", overdue.join(", ")));
+        }
+        if let Some(health) = health {
+            let kept = current
+                .roots
+                .iter()
+                .filter(|root| root.state == State::Done)
+                .count();
+            health.pi_billing(kept, (!failures.is_empty()).then(|| failures.join("; ")));
+        }
+    }
+
+    fn replace(&self, current: &mut Document, next: Document) -> Result<(), String> {
+        self.write(&next)?;
+        *current = next;
+        Ok(())
+    }
+
+    fn write(&self, next: &Document) -> Result<(), String> {
+        let source_dir = self.data.join("pi");
+        private_dir(&source_dir)
+            .and_then(|()| billing_roots::sync_directory(&self.data))
+            .map_err(|error| {
+                format!("Pi's billing source directory could not be prepared: {error}")
+            })?;
+        self.source.write(next)
+    }
+
+    fn remove(&self, current: &mut Document, at: usize) -> Result<(), String> {
+        let path = &current.roots[at].path;
+        self.check_path(path)?;
+        billing_roots::remove_folder(path).map_err(|error| path_error(path, error))?;
+        // Do not durably erase the entry before the unlink is durable, even on retry.
+        let tree = path.parent().expect("checked path");
+        if !missing(tree) {
+            billing_roots::sync_directory(tree)
+                .map_err(|error| format!("Pi's session directory could not be synced: {error}"))?;
+        }
+        let mut next = current.clone();
+        next.roots.remove(at);
+        self.replace(current, next)
+    }
+
+    fn check_path(&self, path: &Path) -> Result<bool, String> {
+        let tree = super::session_tree(
+            &self
+                .data
+                .canonicalize()
+                .map_err(|error| error.to_string())?,
+        );
+        if path.parent() != Some(tree.as_path()) || path.file_name().is_none() {
+            return Err(format!(
+                "{} is not in Pi's private session tree",
+                path.display()
+            ));
+        }
+        for component in [&tree, path] {
+            match fs::symlink_metadata(component) {
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(format!("{} is not a real directory", component.display()))
+                }
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(error.to_string())
+                }
+                _ => {}
+            }
+        }
+        billing_roots::confined_folder(path)
+            .map(|folder| folder.is_some())
+            .map_err(|error| path_error(path, error))
+    }
+
+    fn acknowledged(&self) -> BTreeMap<String, u64> {
+        let Some(path) = &self.acks else {
+            return BTreeMap::new();
+        };
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
+            Err(error) => {
+                tracing::debug!(target: "pi_hosted", %error, "Astrocyte's acknowledgement file can't be read; no Pi folder is deleted");
+                return BTreeMap::new();
+            }
+        };
+        parse_acks(&bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn move_fixture_binding(&self, from: &Path, to: &Path) {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot).unwrap();
+        let mut next = current.clone();
+        next.roots
+            .iter_mut()
+            .find(|root| root.path == from)
+            .unwrap()
+            .path = to.to_owned();
+        fs::rename(from, to).unwrap();
+        self.replace(current, next).unwrap();
+    }
+}
+
+fn path_error(path: &Path, error: ResolveError) -> String {
+    match error {
+        ResolveError::Redirected(resolved) => format!(
+            "Pi's folder {} resolves to {}; it is kept",
+            path.display(),
+            resolved.display()
+        ),
+        ResolveError::Io(error) => format!(
+            "Pi's folder {} could not be removed or resolved: {error}",
+            path.display()
+        ),
+    }
+}
+
+fn parse_acks(bytes: &[u8]) -> BTreeMap<String, u64> {
+    #[derive(Deserialize)]
+    struct Acks {
+        version: u64,
+        read_through: Vec<ReadThrough>,
+    }
+
+    #[derive(Deserialize)]
+    struct ReadThrough {
+        session: String,
+        at_ms: u64,
+    }
+
+    match serde_json::from_slice::<Acks>(bytes) {
+        Ok(acks) if acks.version == 1 => {
+            let mut read = BTreeMap::<_, u64>::new();
+            for entry in acks.read_through {
+                read.entry(entry.session)
+                    .and_modify(|at| *at = (*at).max(entry.at_ms))
+                    .or_insert(entry.at_ms);
+            }
+            read
+        }
+        Ok(acks) => {
+            tracing::debug!(target: "pi_hosted", version = acks.version, "Astrocyte's acknowledgement file is another version; no Pi folder is deleted");
+            BTreeMap::new()
+        }
+        Err(error) => {
+            tracing::debug!(target: "pi_hosted", %error, "Astrocyte's acknowledgement file can't be decoded; no Pi folder is deleted");
+            BTreeMap::new()
+        }
+    }
+}
+
+impl Root {
+    fn owned_by(&self, launch: &Launch) -> bool {
+        self.session_ref == launch.session_ref
+            && launch.owner_session.as_ref() == Some(&self.owner_session)
+            && launch.owner_principal.as_ref() == Some(&self.owner_principal)
+    }
+}
+
+fn missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+#[cfg(test)]
+mod tests;
+
+pub(super) fn private_dir(path: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(path)?.is_dir() =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}

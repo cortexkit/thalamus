@@ -18,7 +18,7 @@ impl Endpoint {
         {
             return Err("invalid_request");
         }
-        generation.check_native_id(&self.runner, &request.session_id)?;
+        let rebind = generation.check_native_id(&self.runner, &request.session_id)?;
         let _reopen = match &generation.reopen {
             Some(reopen) => Some(reopen.lock().await),
             None => None,
@@ -81,22 +81,27 @@ impl Endpoint {
             &request.session_id,
             credential,
             &surface,
+            || {
+                let supervisor = self.host.session_supervisor().ok_or(RECOVERING)?;
+                supervisor
+                    .bind_billing(generation, &request.session_id, rebind)
+                    .map_err(|error| {
+                        tracing::warn!(target: "pi_head", session = %launch.session_ref, %error,
+                        "Pi's native id could not be bound to its billing declaration");
+                        RECOVERING
+                    })?;
+                if rebind && launch.native_id.is_some() && !adopted && !active {
+                    self.runner
+                        .rebind_pi_payer(
+                            &launch.session_ref,
+                            &generation.request.key,
+                            &request.session_id,
+                        )
+                        .map_err(|_| RECOVERING)?;
+                }
+                Ok(())
+            },
         )?;
-        if !adopted
-            && !active
-            && launch
-                .native_id
-                .as_ref()
-                .is_some_and(|bound| bound.0 != request.session_id)
-        {
-            self.runner
-                .rebind_pi_payer(
-                    &launch.session_ref,
-                    &generation.request.key,
-                    &request.session_id,
-                )
-                .map_err(|_| RECOVERING)?;
-        }
         if adopted && !active {
             let key = &generation.request.key;
             let session = SessionId(request.session_id.clone());

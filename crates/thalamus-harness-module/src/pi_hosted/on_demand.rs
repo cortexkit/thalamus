@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use super::{program_revision, record, Attached, Halt, HolderRecord, Settings};
+use crate::pi_hosted::billing::Billing;
 use crate::pi_hosted::rpc::PiRpc;
 use crate::pi_hosted::sessions::SessionPaths;
 use crate::runner::{host::Launch, Runner};
@@ -210,6 +211,7 @@ impl Generation {
         id: &str,
         credential: &str,
         surface: &OpenSurface,
+        bind: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         if self.rpc.get().is_none() {
             return Err(crate::pi_head::RECOVERING);
@@ -228,6 +230,7 @@ impl Generation {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut result = Ok(());
+        let mut bind = Some(bind);
         self.state.send_if_modified(|state| {
             if state.phase == Phase::Retired {
                 result = Err("pi_head_not_hosted");
@@ -239,6 +242,10 @@ impl Generation {
                 if opened.id != id || opened.credential != credential || surface_changed {
                     result = Err("pi_session_mismatch");
                 }
+                return false;
+            }
+            if let Err(error) = bind.take().expect("open checks at most once")() {
+                result = Err(error);
                 return false;
             }
             state.opened = Some(Opened {
@@ -312,6 +319,20 @@ impl Generation {
         self.prove_stopped().await
     }
 
+    pub(crate) async fn abandon(&self) -> Result<(), crate::Error> {
+        self.recorded.send_if_modified(|state| {
+            if state.is_some() {
+                return false;
+            }
+            *state = Some(false);
+            true
+        });
+        self.retire("launch_abandoned", false);
+        self.prove_stopped().await?;
+        self.cleaned.subscribe().wait_for(|done| *done).await?;
+        Ok(())
+    }
+
     async fn prove_stopped(&self) -> Result<(), crate::Error> {
         if self.wait_stopped().await {
             Ok(())
@@ -374,7 +395,7 @@ impl PendingLaunch {
                 .failure
                 .clone()
                 .unwrap_or_else(|| "startup_timeout".into());
-            self.generation.wait_stopped().await;
+            let _ = self.generation.abandon().await;
             return Err(error(&reason));
         }
         Ok(Ready {
@@ -393,7 +414,7 @@ impl PendingLaunch {
     /// wait for the stop. Preserve the host's named error in the send reply.
     pub async fn fail(self, reason: &str) -> Value {
         self.generation.retire(reason, false);
-        self.generation.wait_stopped().await;
+        let _ = self.generation.abandon().await;
         error(reason)
     }
 
@@ -507,6 +528,7 @@ pub struct Supervisor {
     halt: watch::Receiver<Halt>,
     room: Mutex<Room>,
     attach_within: Duration,
+    billing: Billing,
 }
 
 impl Supervisor {
@@ -532,6 +554,7 @@ impl Supervisor {
         halt: watch::Receiver<Halt>,
     ) -> Self {
         Self {
+            billing: Billing::new(&settings.data),
             settings,
             runner,
             startup: watch::Sender::new(false),
@@ -732,6 +755,15 @@ impl Supervisor {
                 }
             }
         }
+        let launch = &generation.request.launch;
+        let paths = launch.private_host_paths.as_ref().expect("selected paths");
+        if let Err(error) = self.billing.declare(paths, launch) {
+            self.forget(&generation, false);
+            generation.retire("pi_billing_unavailable", false);
+            generation.stopped.send_replace(Some(true));
+            generation.cleaned.send_replace(true);
+            return Err(error.reply());
+        }
         self.settings.host.register_session_generation(&generation);
         let supervisor = self.clone();
         let owned = generation.clone();
@@ -760,8 +792,12 @@ impl Supervisor {
     }
 
     pub(super) async fn maintain(self: Arc<Self>) {
+        if self.await_startup().await.is_err() {
+            return;
+        }
         let mut halt = self.halt.clone();
         loop {
+            self.maintain_billing();
             let minutes = crate::settings::read(&crate::settings::user_path())
                 .unwrap_or_default()
                 .pi
@@ -775,6 +811,82 @@ impl Supervisor {
                 _ = tokio::time::sleep(self.settings.poll) => {},
             }
         }
+    }
+
+    fn maintain_billing(&self) {
+        let now = self
+            .runner()
+            .map_or_else(|| crate::now().0, |runner| runner.now());
+        self.billing.maintain(self.settings.health.as_deref(), now);
+    }
+
+    pub(crate) fn bind_billing(
+        &self,
+        generation: &Generation,
+        session: &str,
+        rebind: bool,
+    ) -> Result<(), String> {
+        self.billing
+            .bind(&generation.request.launch, session, rebind)
+    }
+
+    pub(crate) fn mark_prompt(
+        &self,
+        generation: &Generation,
+        session: &str,
+    ) -> Result<bool, String> {
+        self.billing
+            .mark_prompt(&generation.request.launch, session)
+    }
+
+    pub(crate) fn undo_prompt_mark(
+        &self,
+        generation: &Generation,
+        session: &str,
+    ) -> Result<(), String> {
+        self.billing
+            .undo_prompt_mark(&generation.request.launch, session)
+    }
+
+    pub(crate) async fn delete_recorded(&self, key: &str, launch: &Launch) -> bool {
+        let Some(paths) = &launch.private_host_paths else {
+            return true;
+        };
+        let generation = self
+            .room
+            .lock()
+            .unwrap()
+            .slots
+            .get(key)
+            .map(|slot| slot.generation.clone());
+        if let Some(generation) = generation {
+            if generation.request.launch.private_host_paths.as_ref() != Some(paths)
+                || generation.stop_owned().await.is_err()
+            {
+                return false;
+            }
+        }
+        if !self.holder_gone(&paths.holder_id) {
+            return false;
+        }
+        let Some(launch_dir) =
+            crate::pi_hosted::sessions::launch_dir(self.data(), &paths.session_dir)
+        else {
+            return false;
+        };
+        self.finish_billing(launch, &launch_dir)
+    }
+
+    fn holder_gone(&self, id: &str) -> bool {
+        if !crate::pi_hosted::sessions::is_session_holder(id) {
+            return false;
+        }
+        let path = record::record_path(&crate::holder::holders_dir(self.data()), id);
+        record::read_record(&path).is_ok_and(|found| {
+            found.is_none_or(|found| {
+                found.host_id == id && record::absence(&found) == record::Absence::Gone
+            })
+        })
     }
 
     async fn park_idle(&self, idle: Duration) {
@@ -939,7 +1051,7 @@ impl Supervisor {
             }
         }
         let gone = match found {
-            None => true,
+            None => self.holder_gone(&generation.request.paths.host_id),
             Some(found) => self.wait_gone(found, super::STOP_BOUND).await,
         };
         if gone {
@@ -948,7 +1060,11 @@ impl Supervisor {
         } else {
             generation.stopped.send_replace(Some(false));
             // A failed stop keeps counting until the holder is proven gone.
-            let found = found.expect("only a spawned holder can remain");
+            let Some(found) = found else {
+                // The failed spawn may have left a holder we cannot identify. Keep the
+                // path and slot reserved until the next startup can classify its record.
+                return;
+            };
             loop {
                 if *halt.borrow() != Halt::Run {
                     break;
@@ -990,6 +1106,27 @@ impl Supervisor {
             // an observer must still see a holder-managed session, not a missing host.
             self.settle_exit(generation, reason, &unlanded).await;
         }
+        let disposition = if let Some(recorded) = recorded {
+            recorded
+        } else {
+            // The caller may wait for the stop before dropping the launch lease. Keep
+            // the key unavailable until we know whether the runner wrote its record.
+            generation.stopped.send_replace(Some(true));
+            *generation
+                .recorded
+                .subscribe()
+                .wait_for(Option::is_some)
+                .await
+                .expect("generation owns its sender")
+                .as_ref()
+                .expect("disposition ready")
+        };
+        if !disposition && generation.request.launch.native_id.is_none() {
+            let _ = self.finish_billing(
+                &generation.request.launch,
+                &generation.request.paths.launch_dir,
+            );
+        }
         self.forget(generation, found.is_some());
         generation.stopped.send_replace(Some(true));
         if found.is_some() {
@@ -1000,20 +1137,27 @@ impl Supervisor {
         if !running || stop == "session_stopped" || (unexpected && recorded == Some(true)) {
             return;
         }
-        // A record write can have been in flight when Pi exited. Unlike readiness,
-        // settling its exit must wait for the store's commit or the lease's drop.
-        if !*generation
-            .recorded
-            .subscribe()
-            .wait_for(Option::is_some)
-            .await
-            .expect("generation owns the sender")
-            .as_ref()
-            .expect("disposition ready")
-        {
-            return;
+        if disposition {
+            self.settle_exit(generation, reason, &unlanded).await;
         }
-        self.settle_exit(generation, reason, &unlanded).await;
+    }
+
+    fn finish_billing(&self, launch: &Launch, launch_dir: &Path) -> bool {
+        if let Err(error) = crate::pi_hosted::sessions::remove_launch_folder(launch_dir) {
+            tracing::warn!(target: "pi_hosted", %error, "Pi launch logs could not be removed");
+        }
+        let now = self
+            .runner()
+            .map_or_else(|| crate::now().0, |runner| runner.now());
+        let result = self.billing.finish(launch, now);
+        self.maintain_billing();
+        match result {
+            Ok(removed) => removed,
+            Err(error) => {
+                tracing::warn!(target: "pi_hosted", session = %launch.session_ref, %error, "Pi's billing declaration could not be finalized");
+                false
+            }
+        }
     }
 
     async fn settle_exit(
@@ -1079,6 +1223,10 @@ impl Supervisor {
     async fn spawn(&self, generation: &Generation, token: &str) -> Result<Arc<Attached>, String> {
         let settings = &self.settings;
         let request = &generation.request;
+        crate::pi_hosted::billing::private_dir(
+            request.paths.launch_dir.parent().expect("launch tree"),
+        )
+        .map_err(|error| error.to_string())?;
         let _ = generation.program_revision.set(program_revision(settings)?);
         let input = super::session_launch_for(&request.paths.session_file, settings, token)?;
         let held = thalamus_harness_pi::host::prepare_held_session(

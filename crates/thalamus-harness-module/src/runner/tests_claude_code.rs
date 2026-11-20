@@ -135,6 +135,8 @@ impl Rig {
             host_text_rules: None,
             private_host_paths: None,
             open_surface: None,
+            owner_session: None,
+            owner_principal: None,
         };
         let key = "claude-code-key".to_owned();
         let launched = host::Host::launch(host.as_ref(), &key, &launch, None)

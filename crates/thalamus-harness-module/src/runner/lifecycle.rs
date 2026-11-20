@@ -326,6 +326,8 @@ impl Runner {
                         host_text_rules: None,
                         private_host_paths: None,
                         open_surface: None,
+                        owner_session: None,
+                        owner_principal: None,
                     },
                     host: Some(thalamus_harness::contract::SessionHandle {
                         id: thalamus_harness::contract::SessionId(request.session_id.clone()),

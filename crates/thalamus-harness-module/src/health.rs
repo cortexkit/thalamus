@@ -49,6 +49,7 @@ struct Readiness {
     /// served, and a degraded report could drive a restart that cuts its turns.
     held_settings: Option<String>,
     host_errors: std::collections::BTreeMap<String, String>,
+    pi_billing_kept_folders: Option<usize>,
     bridge_errors: std::collections::BTreeMap<String, String>,
     native_tools_configured: bool,
     native_sessions: std::collections::BTreeMap<String, Value>,
@@ -93,6 +94,7 @@ impl Default for Health {
                 routing_outbox: None,
                 held_settings: None,
                 host_errors: Default::default(),
+                pi_billing_kept_folders: None,
                 bridge_errors: Default::default(),
                 native_tools_configured: false,
                 native_sessions: Default::default(),
@@ -267,6 +269,14 @@ impl Health {
             r.host_errors.remove(caller);
         }
         r.host = r.host_errors.values().next().cloned();
+    }
+    #[cfg(unix)]
+    pub(crate) fn pi_billing(&self, kept: usize, error: Option<String>) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .pi_billing_kept_folders = Some(kept);
+        self.host_for("pi_billing", error);
     }
     /// What [`Self::host_for`] names wrong with host `caller` now.
     #[cfg(test)]
@@ -461,6 +471,9 @@ impl Health {
         metrics["host_orphans"] = json!(thalamus_harness::process_identity::recovery_snapshot());
         // Every host named degraded, by its name: the reason above names only the first.
         metrics["host_errors"] = json!(r.host_errors);
+        if let Some(kept) = r.pi_billing_kept_folders {
+            metrics["pi_billing_kept_folders"] = json!(kept);
+        }
         if let Some(runner) = self
             .runner
             .read()

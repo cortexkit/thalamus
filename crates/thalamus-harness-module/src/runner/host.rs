@@ -104,6 +104,12 @@ pub struct Launch {
     /// new names for the same process and journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_host_paths: Option<PrivateHostPaths>,
+    /// Billing identity as attested at admission. Restarts use the same owner, even
+    /// when no caller is present to attest it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_principal: Option<String>,
     /// The admitted system text and ordered tool definitions, available to the
     /// host before the runner record exists.
     #[serde(skip)]
@@ -860,6 +866,11 @@ pub trait Host: Send + Sync {
     }
     /// Erase the session's private host history. True when it is gone.
     async fn delete(&self, key: &str, session: &SessionId) -> bool;
+    /// Delete a recorded lifetime, even if its private host is parked and cannot
+    /// supply the last generation's path.
+    async fn delete_recorded(&self, key: &str, session: &SessionId, _launch: &Launch) -> bool {
+        self.delete(key, session).await
+    }
     /// Undo `launched`, a launch whose session the runner refused before recording it, so
     /// the refusal leaves no host session behind (llm-runner §9.5.1). A session the launch
     /// created is deleted. One it found is left as it was, since its history isn't the

@@ -21,13 +21,13 @@
 //! The module root is the store's folder, `<data home>/thalamus-harness`, the folder the
 //! OpenCode billing roots live under too (`runner::billing`), so the data home is its
 //! parent.
+use crate::billing_roots::{self, ResolveError, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// The roots file's name, in the host's folder.
-pub const ROOTS: &str = "roots.json";
+pub use billing_roots::ROOTS;
 
 /// Whether a Claude Code step event is keyed by its request id and a roots entry names
 /// `owner_session`. The two change together because the usage feed needs both to replace
@@ -38,11 +38,11 @@ pub(crate) const STEP_KEY_AND_OWNER_SESSION: bool = true;
 
 /// How long after a session became done its folder is kept, even once Astrocyte has
 /// acknowledged reading it.
-pub const DELETE_AFTER_MS: u64 = 60 * 60 * 1000;
+pub use billing_roots::DELETE_AFTER_MS;
 
 /// How long after a session became done Astrocyte's acknowledgement may stay missing
 /// before the module's health names the session.
-pub const OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
+pub use billing_roots::OVERDUE_MS;
 
 /// Whether a session may still write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,7 +121,7 @@ pub struct Billing {
     /// The roots file as last written, read from disk on first use. A file that can't be
     /// read is never written over, since it may list done sessions still waiting for
     /// Astrocyte.
-    document: Mutex<Option<Document>>,
+    document: Source<Document>,
     /// Whether entries are written with `owner_session`: [`STEP_KEY_AND_OWNER_SESSION`],
     /// which a test may switch off to prove the earlier file shape.
     owner_session: std::sync::atomic::AtomicBool,
@@ -140,7 +140,7 @@ impl Billing {
         Self {
             folder: folder.to_path_buf(),
             acks,
-            document: Mutex::new(None),
+            document: Source::new("Claude Code", folder),
             owner_session: std::sync::atomic::AtomicBool::new(STEP_KEY_AND_OWNER_SESSION),
             #[cfg(test)]
             fail_session_directory_sync: std::sync::atomic::AtomicBool::new(false),
@@ -149,7 +149,7 @@ impl Billing {
 
     /// The roots file Astrocyte reads.
     pub fn roots_file(&self) -> PathBuf {
-        self.folder.join(ROOTS)
+        self.document.file()
     }
 
     #[cfg(test)]
@@ -297,15 +297,15 @@ impl Billing {
             return Ok(Deletion::Waiting);
         }
         if let Some(folder) = folder {
-            match std::fs::remove_dir_all(&folder) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(format!(
-                        "Claude Code session {session}'s folder wasn't removed: {error}"
-                    ))
+            billing_roots::remove_folder(&folder).map_err(|error| match error {
+                ResolveError::Redirected(path) => format!(
+                    "Claude Code session {session}'s folder resolves to {}; it is kept",
+                    path.display()
+                ),
+                ResolveError::Io(error) => {
+                    format!("Claude Code session {session}'s folder wasn't removed: {error}")
                 }
-            }
+            })?;
         }
         // The roots file is in a different directory. Its durable replacement must not
         // get ahead of the unlink, including when a retry finds the folder already gone.
@@ -325,13 +325,9 @@ impl Billing {
         {
             return Err("the Claude Code sessions directory could not be synced".into());
         }
-        #[cfg(unix)]
-        std::fs::File::open(self.folder.join("sessions"))
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| {
-                format!("the Claude Code sessions directory could not be synced: {error}")
-            })?;
-        Ok(())
+        billing_roots::sync_directory(&self.folder.join("sessions")).map_err(|error| {
+            format!("the Claude Code sessions directory could not be synced: {error}")
+        })
     }
 
     /// Why Claude Code billing puts the module's health in Degraded, if it does: the done
@@ -365,7 +361,7 @@ impl Billing {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Document>> {
-        self.document.lock().unwrap_or_else(|p| p.into_inner())
+        self.document.lock()
     }
 
     /// The roots file's document, read from disk into `slot` the first time. A missing
@@ -436,14 +432,13 @@ impl Billing {
             Err(error) => return Err(format!("Claude Code's folder can't be resolved: {error}")),
         };
         let expected = folder.join("sessions").join(session.to_string());
-        match expected.canonicalize() {
-            Ok(resolved) if resolved == expected => Ok(Some(resolved)),
-            Ok(resolved) => Err(format!(
+        match billing_roots::confined_folder(&expected) {
+            Ok(resolved) => Ok(resolved),
+            Err(ResolveError::Redirected(resolved)) => Err(format!(
                 "Claude Code session {session}'s folder resolves to {}; it is kept",
                 resolved.display()
             )),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!(
+            Err(ResolveError::Io(error)) => Err(format!(
                 "Claude Code session {session}'s folder can't be resolved: {error}"
             )),
         }
@@ -485,7 +480,6 @@ impl Billing {
     /// renamed over it, then the folder synced. A reader sees the old file or the new one,
     /// never part of one, and an entry this returned for survives a crash.
     fn write(&self, document: &Document) -> Result<(), String> {
-        use std::io::Write;
         let mut wire = document.clone();
         if !self
             .owner_session
@@ -495,30 +489,7 @@ impl Billing {
                 root.owner_session = None;
             }
         }
-        let temporary = self
-            .folder
-            .join(format!(".roots-{}.tmp", uuid::Uuid::new_v4()));
-        let result = (|| -> std::io::Result<()> {
-            std::fs::create_dir_all(&self.folder)?;
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut file = options.open(&temporary)?;
-            file.write_all(&serde_json::to_vec(&wire)?)?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, self.roots_file())?;
-            #[cfg(unix)]
-            std::fs::File::open(&self.folder)?.sync_all()?;
-            Ok(())
-        })();
-        result.map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            format!("Claude Code's billing roots file wasn't written: {error}")
-        })
+        self.document.write(&wire)
     }
 }
 

@@ -75,12 +75,25 @@ impl Runner {
             if !permitted {
                 return Ok(());
             }
-            let deleted = match &session.host {
-                Some(host) => {
+            let parked_private_id = session.launch.private_host_paths.as_ref().and_then(|_| {
+                session
+                    .launch
+                    .native_id
+                    .as_ref()
+                    .map(|native| thalamus_harness::contract::SessionId(native.0.clone()))
+            });
+            let id = session
+                .host
+                .as_ref()
+                .map(|host| &host.id)
+                .or(parked_private_id.as_ref());
+            let deleted = match id {
+                Some(id) => {
                     self.session_io(
                         session_ref,
                         guard,
-                        self.host_for(session)?.delete(&session.key, &host.id),
+                        self.host_for(session)?
+                            .delete_recorded(&session.key, id, &session.launch),
                     )
                     .await?
                 }

@@ -1238,6 +1238,16 @@ impl PiHeadHost {
         );
         #[cfg(test)]
         let held = self.handoff_hold.lock().unwrap().clone();
+        #[cfg(unix)]
+        let billing = self
+            .on_demand_for(&key, &request.session)
+            .map(|generation| {
+                (
+                    self.session_supervisor(),
+                    generation,
+                    request.session.0.clone(),
+                )
+            });
         tokio::spawn(async move {
             let _handing = handing;
             #[cfg(test)]
@@ -1245,7 +1255,23 @@ impl PiHeadHost {
                 // A closed gate lets every message through.
                 let _ = gate.acquire().await;
             }
-            let sent = rpc.deliver(&id, &text, &images, steer).await;
+            #[cfg(unix)]
+            let marked = match &billing {
+                Some((Some(supervisor), generation, session)) => {
+                    supervisor.mark_prompt(generation, session)
+                }
+                Some((None, _, _)) => Err("Pi supervisor is no longer available".into()),
+                None => Ok(false),
+            };
+            #[cfg(not(unix))]
+            let marked = Ok::<bool, String>(false);
+            let sent = match &marked {
+                Ok(_) => rpc.deliver(&id, &text, &images, steer).await,
+                Err(error) => {
+                    tracing::warn!(target: "pi_head", session = %reference, %error, "Pi's prompt handoff could not be recorded");
+                    Err(RpcError::NotWritten)
+                }
+            };
             let given = |attached: &Mutex<BTreeMap<String, Attached>>| {
                 if let Some(handed) = attached
                     .lock()
@@ -1259,6 +1285,14 @@ impl PiHeadHost {
             match sent {
                 Ok(()) => given(&attached),
                 Err(RpcError::NotWritten) => {
+                    #[cfg(unix)]
+                    if matches!(marked, Ok(true)) {
+                        if let Some((Some(supervisor), generation, session)) = &billing {
+                            if let Err(error) = supervisor.undo_prompt_mark(generation, session) {
+                                tracing::warn!(target: "pi_head", session = %reference, %error, "Pi's unforwarded handoff mark could not be cleared");
+                            }
+                        }
+                    }
                     let refused = ledger.lock().unwrap().refuse_not_forwarded(
                         &delivery,
                         DeliverError::TransportUnavailable,
@@ -2940,6 +2974,32 @@ impl Host for PiHeadHost {
     }
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         self.stop(key, session).await.is_ok()
+    }
+
+    async fn abandon(&self, key: &str, launched: &Launched) {
+        if !launched.created {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(generation) = self.session_generation(&launched.session.host.id.0) {
+            if let Err(error) = generation.abandon().await {
+                tracing::warn!(target: "pi_head", %error, "the refused Pi launch could not be stopped");
+            }
+            return;
+        }
+        let _ = self.delete(key, &launched.session.id).await;
+    }
+
+    async fn delete_recorded(&self, key: &str, session: &SessionId, launch: &Launch) -> bool {
+        #[cfg(unix)]
+        if launch.private_host_paths.is_some() {
+            return match self.session_supervisor() {
+                Some(supervisor) => supervisor.delete_recorded(key, launch).await,
+                None => false,
+            };
+        }
+        let _ = launch;
+        self.delete(key, session).await
     }
 
     /// A copy of the session's journal, up to its last complete line
