@@ -188,6 +188,106 @@ async fn pi_keeps_an_upload_readable_by_its_original_digest_after_landing() {
     assert_eq!(media["data"], PNG);
 }
 
+/// `bytes` as a committed `image/png` upload, appended in chunks the upload route takes.
+async fn upload_bytes(f: &Fixture, core: &crate::runner::Binding, bytes: &[u8]) -> String {
+    let digest = cortexkit_role_llm_runner::content_digest::sha256_hex(bytes);
+    let begun = call_as(
+        &f.endpoint.runner,
+        core,
+        "session.upload_begin",
+        json!({"mime":"image/png", "bytes":bytes.len(), "sha256":digest}),
+    )
+    .await
+    .unwrap();
+    let id = begun["upload_id"].as_str().unwrap().to_owned();
+    let chunk = cortexkit_role_llm_runner::attachments::CHUNK_MAX;
+    for (n, part) in bytes.chunks(chunk).enumerate() {
+        call_as(
+            &f.endpoint.runner,
+            core,
+            "session.upload_append",
+            json!({"upload_id":id, "offset":n * chunk, "data":STANDARD.encode(part)}),
+        )
+        .await
+        .unwrap();
+    }
+    call_as(
+        &f.endpoint.runner,
+        core,
+        "session.upload_commit",
+        json!({"upload_id":id}),
+    )
+    .await
+    .unwrap();
+    id
+}
+
+/// A hosted Pi takes a message and all its images in one command line, which its holder
+/// takes only up to its line limit. A send whose images would make that line longer is
+/// refused `too_large` at admission, and nothing reaches Pi; one just within it is taken.
+#[tokio::test]
+async fn a_pi_send_whose_images_exceed_one_holder_line_is_refused_at_admission() {
+    let f = fixture();
+    let core = adopted_head(&f, "pi-large-photos").await;
+    let limit = crate::holder::protocol::MAX_LINE as u64;
+    // Three images whose base64 alone fills the line, then three that leave it room.
+    let over = vec![7u8; (limit / 4) as usize];
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(upload_bytes(&f, &core, &over).await);
+    }
+    let content: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"type":"upload","upload_id":id}))
+        .collect();
+    let refusal = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({"send_id":"too-large", "prompt":"look", "content":content}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, "too_large", "{refusal:?}");
+    let detail = refusal.detail.clone().unwrap();
+    assert_eq!(detail["limit"], limit, "{refusal:?}");
+    assert!(detail["bytes"].as_u64().unwrap() > limit, "{refusal:?}");
+    assert!(
+        !f.pi
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| command["type"] == "prompt"),
+        "a refused send reached Pi"
+    );
+    // A host with no delivery bound of its own takes the same send.
+    use crate::runner::host::Host;
+    let unbounded = crate::runner::stand_in::StandInHost::new(f.endpoint.host.ledger(), None);
+    assert_eq!(
+        unbounded.delivery_too_large("look", &[("image/png", over.len() as u64); 3]),
+        None
+    );
+
+    let within = vec![7u8; ((limit - (64 << 10)) / 4 / 3 * 3) as usize];
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(upload_bytes(&f, &core, &within).await);
+    }
+    let content: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"type":"upload","upload_id":id}))
+        .collect();
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({"send_id":"within", "prompt":"look", "content":content}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("a send within the line was refused: {refusal:?}"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_uploads_a_photo_to_the_model_and_reads_it_back() {

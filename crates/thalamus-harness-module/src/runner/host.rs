@@ -532,6 +532,13 @@ pub trait Host: Send + Sync {
     fn accepts_upload(&self, _mime: &str) -> bool {
         true
     }
+    /// Whether a send of `prompt` with images of `images` (each image's MIME type and size
+    /// in bytes) is too large for this host to take as one delivery: `Some((bytes,
+    /// limit))`, what it would take and the most the host takes, and send admission
+    /// refuses it `too_large`. A host with no such bound takes any size.
+    fn delivery_too_large(&self, _prompt: &str, _images: &[(&str, u64)]) -> Option<(u64, u64)> {
+        None
+    }
     /// Replace inline media with contract markers for readers that did not request
     /// bytes. None leaves the shared legacy formatter in charge.
     fn inline_media(&self, _message: &Value) -> Option<Value> {

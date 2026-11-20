@@ -451,6 +451,16 @@ impl PiRpc {
         }
     }
 
+    /// The command whose id is `op_id` was never handed to the holder, so it reached
+    /// neither the holder nor Pi: its caller is answered that it wasn't written.
+    pub(crate) fn never_sent(&self, op_id: &str) {
+        let mut calls = self.calls.lock().unwrap();
+        calls.subjects.remove(op_id);
+        if let Some(answer) = calls.waiting.remove(op_id) {
+            let _ = answer.send(Err(RpcError::NotWritten));
+        }
+    }
+
     /// Stop Pi's turn: queued messages are removed first, so Pi doesn't run them once
     /// the turn stops, then the turn is aborted. Answers once Pi is idle, with what
     /// `cleared` returned: it is called once Pi has answered the clear and before the

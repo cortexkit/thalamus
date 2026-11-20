@@ -1143,7 +1143,7 @@ impl Runner {
             self.check_follow_plan(session, &object)?;
             self.check_follow_settings(session, &object, retention)?;
         }
-        let upload_mimes = self.send_upload_mimes(&session_ref, record.is_some(), &object)?;
+        let uploads = self.send_uploads(&session_ref, record.is_some(), &object)?;
         // Catch-up can ingest host rows and waking a private host renews retention.
         // Neither should happen for a request local validation already refuses.
         super::send_clock::mark("checks");
@@ -1179,15 +1179,33 @@ impl Runner {
         } else {
             preflight
         };
-        if !upload_mimes.is_empty() {
+        if !uploads.is_empty() {
             let session = record
                 .as_ref()
                 .ok_or_else(|| Refusal::transient("session vanished"))?;
             let input = self
                 .session_io_host(&session_ref, &mut _guard, self.model_input_cached(session))
                 .await??;
-            for mime in &upload_mimes {
+            for (mime, _) in &uploads {
                 super::attachments::check_model(&input, mime, &session.harness)?;
+            }
+        }
+        if let Some(session) = record.as_ref() {
+            // A host may take a send's text and files only up to a size of its own (a
+            // hosted Pi's holder line, say). Such a send could never reach it, so it is
+            // refused here, before anything is recorded for it.
+            let images: Vec<(&str, u64)> = uploads
+                .iter()
+                .map(|(mime, size)| (mime.as_str(), *size))
+                .collect();
+            if let Some((bytes, limit)) =
+                self.host_for(session)?.delivery_too_large(&prompt, &images)
+            {
+                return Err(Refusal::new(
+                    errors::TOO_LARGE,
+                    "the message and its attachments are too large for one delivery to the host",
+                    Some(json!({"bytes": bytes, "limit": limit})),
+                ));
             }
         }
         if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {

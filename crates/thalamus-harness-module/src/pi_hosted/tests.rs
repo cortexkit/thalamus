@@ -1,6 +1,7 @@
 use super::supervise::{
-    anthropic_auth_package, commit_of, failures_after, launch_for, line_mutation, reconcile,
-    restart_delay, start_with, Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY, STABLE_RUN,
+    anthropic_auth_package, commit_of, failures_after, fits_holder_line, launch_for, line_mutation,
+    reconcile, restart_delay, start_with, Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY,
+    STABLE_RUN,
 };
 use super::*;
 use crate::config::HostedHeadsConfig;
@@ -1902,6 +1903,56 @@ fn a_prompt_lines_delivery_subject_is_private_to_its_holder_operation() {
         command.body.unwrap(),
         json!({"id":"thalamus-g3-p0-7", "type":"prompt", "message":"words"})
     );
+}
+
+/// A delivery that send admission takes at the bound (`pi_head::delivery_line_bytes`)
+/// still fits the holder's control line as the mutation that carries it, and a command
+/// line longer than the holder takes is held back before the holder sees it.
+#[test]
+fn a_delivery_admitted_at_the_bound_fits_its_holder_line() {
+    use crate::holder::protocol::{ToHolder, MAX_LINE};
+    let (text, mime) = ("/look at these", "image/png");
+    let fixed = crate::pi_head::delivery_line_bytes(text, [(mime, 0)]);
+    let size = (MAX_LINE as u64 - fixed) / 4 * 3;
+    assert!(crate::pi_head::delivery_line_bytes(text, [(mime, size)]) <= MAX_LINE as u64);
+    assert!(crate::pi_head::delivery_line_bytes(text, [(mime, size + 3)]) > MAX_LINE as u64);
+    let images = [
+        json!({"type": "image", "data": "A".repeat(size.div_ceil(3) as usize * 4), "mimeType": mime}),
+    ];
+    let mut command =
+        super::rpc::PiRpc::delivery_command(&crate::pi_head::to_pi(text), &images, false);
+    command["id"] = json!("thalamus-g12345-p12345-1234567");
+    command[super::rpc::DELIVERY_SUBJECT] = json!("delivery-0123456789abcdef0123456789abcdef");
+    let line = command.to_string();
+    let mutation = line_mutation(u64::MAX, u64::MAX, u64::MAX, &line).unwrap();
+    assert!(fits_holder_line(&line, &mutation));
+    let frame = serde_json::to_vec(&ToHolder::Mutate {
+        protocol: None,
+        proof: None,
+        id: u64::MAX,
+        generation: u64::MAX,
+        op_id: mutation.op_id,
+        fingerprint: mutation.fingerprint,
+        conflict: mutation.conflict,
+        method: mutation.method,
+        path: mutation.path,
+        body: mutation.body,
+        once: mutation.once,
+        subject: mutation.subject,
+    })
+    .unwrap();
+    // The holder counts the newline in its bound.
+    assert!(
+        frame.len() < MAX_LINE,
+        "{} bytes against {MAX_LINE}",
+        frame.len()
+    );
+    let long = json!({"id": "thalamus-g3-p0-9", "type": "prompt", "message": "x".repeat(MAX_LINE)})
+        .to_string();
+    assert!(!fits_holder_line(
+        &long,
+        &line_mutation(3, 0, 2, &long).unwrap()
+    ));
 }
 
 /// A command line whose op is `unknown`, or one the holder refused behind such a line,

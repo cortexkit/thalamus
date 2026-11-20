@@ -998,6 +998,17 @@ pub(crate) fn held_rpc(
             let Some(mutation) = line_mutation(generation, pipe, written, &line) else {
                 continue;
             };
+            if !fits_holder_line(&line, &mutation) {
+                // The holder would refuse the line as a framing error and end this
+                // attachment, with every other command on it. Not sending it leaves Pi's
+                // stdin as it was, so the next command can still go.
+                tracing::warn!(target: "pi_hosted", head = %head, op = %mutation.op_id, bytes = line.len(),
+                    "a command to the held Pi head is longer than its holder takes; it is not sent");
+                if let Some(rpc) = outcomes.upgrade() {
+                    rpc.never_sent(&mutation.op_id);
+                }
+                continue;
+            }
             let written = attached
                 .mutate(mutation, super::rpc::COMMAND_DEADLINE)
                 .await;
@@ -1061,6 +1072,22 @@ pub(super) fn line_mutation(
         once: true,
         subject,
     })
+}
+
+/// Room in a holder `mutate` line for everything but the command's own bytes, its op id,
+/// fingerprint and delivery subject: the message's field names, its request id and
+/// generation, its conflict key and method, and the newline.
+const MUTATION_FIELDS_BYTES: usize = 256;
+
+/// Whether `mutation`, made from the command line `line` ([`line_mutation`]), fits the
+/// holder's control line ([`crate::holder::protocol::MAX_LINE`]). The mutation carries the
+/// command without its delivery subject, so `line` bounds the command's part of it.
+pub(super) fn fits_holder_line(line: &str, mutation: &Mutation) -> bool {
+    let envelope = MUTATION_FIELDS_BYTES
+        + mutation.op_id.len()
+        + mutation.fingerprint.len()
+        + mutation.subject.as_ref().map_or(0, String::len);
+    line.len() + envelope <= crate::holder::protocol::MAX_LINE
 }
 
 /// Why Pi's stdin can carry no more lines after `written`, one line's outcome: the line

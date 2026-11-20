@@ -296,6 +296,32 @@ pub(crate) fn to_pi(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Room in a command line to a held Pi for everything but the message's text and its
+/// images: the command's own fields, its id and delivery subject, and the holder
+/// mutation's envelope around it (op id, fingerprint, conflict key).
+pub(crate) const COMMAND_ENVELOPE_BYTES: usize = 4 << 10;
+
+/// How long the line that gives a held Pi the message `text` with images of `images`
+/// (each image's type and size in bytes) is at most, holder envelope included. Each
+/// image goes in that one line base64-encoded (`delivery_images`), and the text
+/// JSON-escaped. The holder takes no control line longer than
+/// [`crate::holder::protocol::MAX_LINE`], so a delivery whose line would be longer can
+/// never reach Pi.
+pub(crate) fn delivery_line_bytes<'a>(
+    text: &str,
+    images: impl IntoIterator<Item = (&'a str, u64)>,
+) -> u64 {
+    let escaped = |text: &str| serde_json::to_string(text).map_or(0, |quoted| quoted.len()) as u64;
+    let images: u64 = images
+        .into_iter()
+        .map(|(mime, size)| {
+            // `{"type":"image","data":"...","mimeType":"..."},` around the bytes.
+            size.div_ceil(3) * 4 + escaped(mime) + 40
+        })
+        .sum();
+    escaped(&to_pi(text)) + images + COMMAND_ENVELOPE_BYTES as u64
+}
+
 /// Take the one [`MARK`] [`to_pi`] put in front off `entry`, a Pi journal entry: a user
 /// message's first text (its string content, or its first text part) loses a mark at its
 /// start. Every other entry, and every other text, is left as it is. Answers whether the
@@ -2591,6 +2617,15 @@ impl Host for PiHeadHost {
 
     fn accepts_upload(&self, mime: &str) -> bool {
         IMAGE_MIME_TYPES.contains(&mime)
+    }
+
+    /// A hosted Pi takes the message and all its images in one command line, which its
+    /// holder refuses past its line limit ([`crate::holder::protocol::MAX_LINE`]). Such a
+    /// send could never reach Pi.
+    fn delivery_too_large(&self, prompt: &str, images: &[(&str, u64)]) -> Option<(u64, u64)> {
+        let bytes = delivery_line_bytes(prompt, images.iter().copied());
+        let limit = crate::holder::protocol::MAX_LINE as u64;
+        (bytes > limit).then_some((bytes, limit))
     }
 
     fn inline_media(&self, message: &Value) -> Option<Value> {
