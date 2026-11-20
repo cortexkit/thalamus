@@ -237,6 +237,92 @@ async fn an_adopted_handoff_waits_while_pi_still_lists_a_queued_message() {
     assert_eq!(given_to_pi(&f, 2).await.len(), 2);
 }
 
+/// While an adopted prompt stays pending (Pi still lists a queued message), each look at
+/// its handoffs reads only the receipts of the journal tail's user messages: as many as
+/// before when the session's history holds hundreds more landed receipts.
+#[tokio::test]
+async fn a_pending_adopted_handoff_reads_only_the_tails_receipts() {
+    use crate::pi_head::tests::RECEIPTS_READ;
+    use thalamus_harness::contract::MessageId;
+    use thalamus_harness::ledger::HostDeliveryMetadata;
+    let mut f = fixture();
+    let handed = handed_after_history(&f, "queued before restart").await;
+    f.pi.state
+        .lock()
+        .unwrap()
+        .queued
+        .push("queued before restart".into());
+    append(&f, "typed-user", "old-reply", "typed by someone");
+    let (status, opened) = adopt(&mut f, &handed.key).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    // A look can be given up when something else changed the head meanwhile (a look the
+    // adoption started may still be running): it is asked again, and the receipts the
+    // look that went through read are counted.
+    async fn looked(f: &Fixture, key: &str) -> usize {
+        let mut last = String::new();
+        for _ in 0..50 {
+            RECEIPTS_READ.with(|read| read.set(0));
+            match f
+                .endpoint
+                .runner
+                .recover_pi_handoffs(&f.endpoint.host, key)
+                .await
+            {
+                Ok(()) => return RECEIPTS_READ.with(|read| read.get()),
+                Err(error) => last = error,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the adopted handoffs were never looked at: {last}");
+    }
+    let before = looked(&f, &handed.key).await;
+    let template = receipt(&f, &handed).request;
+    {
+        let shared = f.endpoint.host.ledger();
+        let mut ledger = shared.lock().unwrap();
+        for n in 0..300 {
+            let mut old = template.clone();
+            old.delivery_id = DeliveryId(format!("history-{n}"));
+            ledger.accept(old.clone(), crate::now()).unwrap();
+            ledger
+                .transition(&old.delivery_id, ReceiptState::HandedToHost, crate::now())
+                .unwrap();
+            let metadata = HostDeliveryMetadata {
+                encoding: crate::pi_head::PI_ENTRY_ENCODING.into(),
+                message_id: MessageId(format!("history-entry-{n}")),
+                part_id: String::new(),
+            };
+            ledger
+                .land_named(&old.delivery_id, metadata, crate::now())
+                .unwrap();
+        }
+    }
+    let after = looked(&f, &handed.key).await;
+    let landed = f
+        .endpoint
+        .host
+        .ledger()
+        .lock()
+        .unwrap()
+        .receipts()
+        .landed_messages(
+            &template.session,
+            crate::pi_head::PI_ENTRY_ENCODING,
+            &["history-entry-7".into(), "typed-user".into()],
+        )
+        .unwrap();
+    assert_eq!(
+        landed.into_iter().collect::<Vec<_>>(),
+        ["history-entry-7"],
+        "the landed lookup names exactly the landed entries asked about"
+    );
+    assert_eq!(receipt(&f, &handed).state, ReceiptState::HandedToHost);
+    assert!(
+        after == before && after <= 1,
+        "a look read {before} receipts, then {after} with 300 more in the session's history"
+    );
+}
+
 #[tokio::test]
 async fn an_unreadable_adopted_tail_keeps_the_receipt_handed_and_refuses_adoption() {
     let mut f = fixture();

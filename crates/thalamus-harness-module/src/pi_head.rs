@@ -1476,16 +1476,39 @@ impl PiHeadHost {
             }
         };
         unchanged()?;
-        let reference = self
+        let (reference, pending) = self
             .attached
             .lock()
             .unwrap()
             .get(key)
-            .map(|current| current.reference.clone());
+            .map(|current| {
+                let pending: Vec<String> = current
+                    .handed
+                    .iter()
+                    .filter(|(_, handed)| handed.at.is_none())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                (Some(current.reference.clone()), pending)
+            })
+            .unwrap_or_default();
         let replay_members = reference
             .as_deref()
             .map(|reference| self.replay_members(reference))
             .unwrap_or_default();
+        // Only a user message in the tail can be a delivery's landing, so only receipts
+        // naming one of those are read: none at all for a tail without one. They are read
+        // on the store's read pool, holding neither the ledger nor any head's attachment.
+        let candidates: Vec<String> = rows
+            .iter()
+            .filter(|row| row.entry["type"] == "message" && row.entry["message"]["role"] == "user")
+            .filter_map(|row| row.entry["id"].as_str().map(str::to_owned))
+            .collect();
+        let receipts = self.ledger.lock().unwrap().receipts();
+        let attributed = receipts
+            .landed_messages(session, PI_ENTRY_ENCODING, &candidates)
+            .map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        tests::RECEIPTS_READ.with(|read| read.set(read.get() + attributed.len()));
         let mut attached = self.attached.lock().unwrap();
         let current = attached
             .get_mut(key)
@@ -1494,17 +1517,19 @@ impl PiHeadHost {
                     && current.rpc().is_some_and(|bound| Arc::ptr_eq(&bound, &rpc))
             })
             .ok_or("the adopted Pi changed while its journal was read")?;
+        // A handoff that landed (or ended otherwise) while the receipts were read may have
+        // landed on an entry of this tail that `attributed` doesn't name yet: this look is
+        // given up, and the next one reads them again.
+        if pending.iter().any(|id| {
+            !current
+                .handed
+                .get(id)
+                .is_some_and(|handed| handed.at.is_none())
+        }) {
+            return Err("the adopted Pi's handoffs changed while their landings were read".into());
+        }
         current.adopting_intake = false;
         let mut ledger = self.ledger.lock().unwrap();
-        let attributed: std::collections::BTreeSet<_> = ledger
-            .session_receipts(session)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }))
-            .filter_map(|receipt| receipt.host_metadata)
-            .filter(|metadata| metadata.encoding == PI_ENTRY_ENCODING)
-            .map(|metadata| metadata.message_id.0)
-            .collect();
         // An attributed entry may occur in a replayed tail. Earlier unattributed user
         // entries are not evidence for a delivery handed after that known entry.
         let first = rows

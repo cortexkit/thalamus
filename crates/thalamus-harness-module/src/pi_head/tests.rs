@@ -210,6 +210,13 @@ async fn until_handed(f: &Fixture) {
     let _ = handing.lock().await;
 }
 
+thread_local! {
+    /// How many delivery receipts the adopted handoffs' recovery read on this thread
+    /// ([`PiHeadHost::recover_handed`]), for the test that their cost follows the journal
+    /// tail rather than the session's history.
+    pub(crate) static RECEIPTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PiHeadHost {
     /// The RPC pipe of the Pi session `key` is bound to, for tests that drive Pi past
     /// the module, as the extension does when it aborts a turn.

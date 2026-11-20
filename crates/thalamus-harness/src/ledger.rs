@@ -392,6 +392,50 @@ impl Receipts {
     pub fn record(&self, id: &DeliveryId) -> Result<Option<Receipt>> {
         receipt_record(&self.store, id)
     }
+
+    /// Which of `message_ids` a landed receipt of `session` names as the host message it
+    /// landed as, under host encoding `encoding`. Each is looked up through the index of
+    /// deliveries by the message they wrote (`harness_delivery_message`), so the cost
+    /// follows how many are asked about, not the session's history of receipts. Nothing
+    /// for a session being moved to another holder, as [`Ledger::session_receipts`]
+    /// answers.
+    pub fn landed_messages(
+        &self,
+        session: &SessionId,
+        encoding: &str,
+        message_ids: &[String],
+    ) -> Result<std::collections::BTreeSet<String>> {
+        if message_ids.is_empty() {
+            return Ok(Default::default());
+        }
+        read_committed(&self.store, |connection| {
+            let moving: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_agent_fence WHERE session = ?1 AND holder IS NOT NULL)",
+                [&session.0],
+                |r| r.get(0),
+            )?;
+            let mut landed = std::collections::BTreeSet::new();
+            if moving {
+                return Ok(landed);
+            }
+            let mut query = connection.prepare(
+                "SELECT receipt FROM harness_delivery INDEXED BY harness_delivery_message \
+                 WHERE json_extract(receipt, '$.host_metadata.message_id') = ?2 \
+                 AND session = ?1 AND state = 'landed'",
+            )?;
+            for id in message_ids {
+                let rows = query.query_map(params![session.0, id], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let receipt: Receipt = serde_json::from_str(&row?)?;
+                    if let Some(metadata) = receipt.host_metadata.filter(|m| m.encoding == encoding)
+                    {
+                        landed.insert(metadata.message_id.0);
+                    }
+                }
+            }
+            Ok(landed)
+        })
+    }
 }
 
 fn read_committed<T>(
