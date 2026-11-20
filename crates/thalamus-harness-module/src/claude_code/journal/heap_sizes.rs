@@ -71,6 +71,12 @@ impl Owned for Settled {
     }
 }
 
+impl Owned for AssistantIds {
+    fn owned(&self) -> usize {
+        self.ordered.owned() + table(&self.position)
+    }
+}
+
 impl Owned for Request {
     fn owned(&self) -> usize {
         self.id.owned() + self.base.owned() + self.tail.owned() + self.model.owned()
@@ -152,6 +158,11 @@ impl Journal {
                 self.visible_fingerprints.len(),
             ),
             (
+                "assistants_by_fingerprint",
+                table(&self.assistants_by_fingerprint),
+                self.assistants_by_fingerprint.len(),
+            ),
+            (
                 "unlinked_blobs",
                 set(&self.unlinked_blobs),
                 self.unlinked_blobs.len(),
@@ -172,9 +183,24 @@ impl Journal {
                 self.latest.as_ref().map_or(0, Vec::len),
             ),
             (
-                "latest_mids",
-                self.latest_mids.owned(),
-                self.latest_mids.len(),
+                "open_index.entries",
+                self.open_index.entries.owned(),
+                self.open_index.entries.len(),
+            ),
+            (
+                "open_index.positions",
+                table(&self.open_index.positions),
+                self.open_index.positions.len(),
+            ),
+            (
+                "open_index.by_mid",
+                table(&self.open_index.by_mid),
+                self.open_index.by_mid.len(),
+            ),
+            (
+                "open_index.missing",
+                self.open_index.missing.len() * size_of::<usize>(),
+                self.open_index.missing.len(),
             ),
             ("host_rows", table(&self.host_rows), self.host_rows.len()),
             (

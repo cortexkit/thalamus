@@ -173,7 +173,8 @@ impl Journal {
                         self.assistant_ids
                             .get(hash)
                             .map(|ids| {
-                                ids.iter()
+                                ids.ordered
+                                    .iter()
                                     .filter(|mid| Some(mid.as_str()) != exclude)
                                     .collect()
                             })
