@@ -430,13 +430,13 @@ pub struct Compaction {
     /// ([`Self::next_statement_seq`]). Absent for a session this process hasn't stamped a
     /// statement for: its range then starts above what the store reserved.
     statement_seqs: Mutex<HashMap<String, StampRange>>,
-    /// The sessions whose Setup this process had answered `ready`, each with the
-    /// statement epoch that Setup carried: `None` when the provider didn't declare
-    /// statement order then, and its statements go without epoch and stamp until the
-    /// next Setup. Kept in memory only, so a session set up by an earlier process isn't
+    /// The sessions whose Setup this process had answered `ready`, each with its local
+    /// generation and whether that generation was sent as a wire epoch. A provider that
+    /// doesn't declare statement order receives no epoch or stamp. Kept in memory only,
+    /// so a session set up by an earlier process isn't
     /// here: its stored `ready` doesn't count ([`Self::load`]) and its next step calls
     /// Setup again, as the contract requires after a runner restart (S1, F3).
-    setups: Mutex<HashMap<String, Option<String>>>,
+    setups: Mutex<HashMap<String, (String, bool)>>,
     /// Host-part support fixed by each session's Setup in this process, never stored.
     host_parts: Mutex<HashMap<String, bool>>,
     /// Whether each session's provider declared at its Setup in this process that it takes
@@ -687,7 +687,7 @@ impl Compaction {
         self.setups
             .lock()
             .expect("setups")
-            .insert(session_ref.to_owned(), None);
+            .insert(session_ref.to_owned(), (new_statement_epoch(), false));
     }
 
     /// Stop rendering with the session's applied view, as a step does when the view stops
@@ -797,10 +797,8 @@ impl Compaction {
     ) -> Result<SetupOutcome, String> {
         // The provider reads the session's history while it answers.
         self.provider_reads(session_ref);
-        let epoch = self
-            .statement_seq_declared(&facts.provider, route)
-            .await
-            .then(new_statement_epoch);
+        let stamped = self.statement_seq_declared(&facts.provider, route).await;
+        let generation = new_statement_epoch();
         let host_parts = self
             .declares(
                 &facts.provider,
@@ -822,8 +820,7 @@ impl Compaction {
         let (applied, statement_seq) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let applied = self.read(session_ref)?.views.applied_name();
-            let statement_seq = epoch
-                .is_some()
+            let statement_seq = stamped
                 .then(|| self.next_statement_seq(session_ref))
                 .transpose()?;
             (applied, statement_seq)
@@ -838,8 +835,8 @@ impl Compaction {
             });
         let mut request =
             super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
-        if let (Some(epoch), Some(seq)) = (&epoch, statement_seq) {
-            request = request.with_statement_order(epoch.clone(), seq, true)?;
+        if let Some(seq) = statement_seq {
+            request = request.with_statement_order(generation.clone(), seq, true)?;
         }
         if !facts.child_sessions_available {
             tracing::warn!(target: "runner", session = session_ref, harness = %facts.harness,
@@ -894,7 +891,7 @@ impl Compaction {
                 self.setups
                     .lock()
                     .expect("setups")
-                    .insert(session_ref.to_owned(), epoch);
+                    .insert(session_ref.to_owned(), (generation, stamped));
             }
             SetupOutcome::Refused(refusal) => {
                 tracing::warn!(target: "runner", session_ref, provider = %facts.provider,
@@ -1346,7 +1343,7 @@ impl Compaction {
         // The provider may read the session's history to answer.
         self.provider_reads(session_ref);
         // Read in one locked section with the ride's stamp, as a step's ride reads them.
-        let (reading, order, applied, moved, floor_declared) = {
+        let (reading, order, applied, moved, floor_declared, generation) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let stored = self.load(session_ref)?;
             let order = self.statement_order(session_ref)?;
@@ -1356,6 +1353,7 @@ impl Compaction {
                 stored.views.applied_name(),
                 stored.views.moved.clone(),
                 stored.setup.signed_floor,
+                self.setup_generation(session_ref),
             )
         };
         let mut conditions = facts.conditions(entries, moved.as_ref(), &reading, floor_declared);
@@ -1389,8 +1387,10 @@ impl Compaction {
         if outcome.setup_required {
             let _guard = self.lock(session_ref).lock_owned().await;
             let mut stored = self.load(session_ref)?;
-            stored.setup.ready = false;
-            self.save(session_ref, &mut stored)?;
+            if self.setup_generation(session_ref) == generation {
+                stored.setup.ready = false;
+                self.save(session_ref, &mut stored)?;
+            }
         }
         Ok(outcome)
     }
@@ -1620,11 +1620,21 @@ impl Compaction {
             .lock()
             .expect("setups")
             .get(session_ref)
-            .cloned()
-            .flatten();
+            .filter(|(_, stamped)| *stamped)
+            .map(|(epoch, _)| epoch.clone());
         epoch
             .map(|epoch| Ok((epoch, self.next_statement_seq(session_ref)?)))
             .transpose()
+    }
+
+    /// Captured before a ride goes out, so a refusal for an old Setup cannot clear a
+    /// newer Setup's readiness even when the provider doesn't take statement order.
+    fn setup_generation(&self, session_ref: &str) -> Option<String> {
+        self.setups
+            .lock()
+            .expect("setups")
+            .get(session_ref)
+            .map(|(generation, _)| generation.clone())
     }
 
     async fn send_notices(
@@ -1991,11 +2001,16 @@ impl Compaction {
                 // would let a notice built in between carry a higher stamp with an older
                 // reading than this ride's. Taken after a Setup this step made, it is
                 // above that Setup's stamp and beside that Setup's epoch.
-                let (reading, ride_order, ride_applied) = {
+                let (reading, ride_order, ride_applied, generation) = {
                     let _guard = self.lock(session_ref).lock_owned().await;
                     let ride_applied = self.load(session_ref)?.views.applied_name();
                     let ride_order = self.statement_order(session_ref)?;
-                    (self.steps.of(session_ref), ride_order, ride_applied)
+                    (
+                        self.steps.of(session_ref),
+                        ride_order,
+                        ride_applied,
+                        self.setup_generation(session_ref),
+                    )
                 };
                 let mut conditions =
                     facts.conditions(entries, moved.as_ref(), &reading, floor_declared);
@@ -2021,7 +2036,7 @@ impl Compaction {
                 tracing::info!(target: "compaction", session = session_ref,
                     elapsed_ms = crate::logging::elapsed_ms(started),
                     with_view = outcome.view.is_some(), "compaction ride round trip");
-                Some(outcome)
+                Some((outcome, generation))
             }
             None => None,
         };
@@ -2035,14 +2050,14 @@ impl Compaction {
         if refused.is_some()
             && ridden
                 .as_ref()
-                .is_some_and(|outcome| outcome.absence.is_none())
+                .is_some_and(|(outcome, _)| outcome.absence.is_none())
         {
             if let Some(kept) = stored.setup.length_refusal.as_mut() {
                 kept.ride_owed = false;
             }
         }
-        if let Some(outcome) = ridden {
-            if outcome.setup_required {
+        if let Some((outcome, generation)) = ridden {
+            if outcome.setup_required && self.setup_generation(session_ref) == generation {
                 stored.setup.ready = false;
             }
             if let Some(view) = outcome.view {

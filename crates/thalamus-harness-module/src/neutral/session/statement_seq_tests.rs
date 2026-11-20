@@ -29,9 +29,12 @@ struct Recorder {
     declares: bool,
     hold_notices: bool,
     lost: bool,
+    hold_ride_refusal: bool,
     calls: Mutex<Vec<(String, Vec<u8>)>>,
     notice_in_transit: tokio::sync::Notify,
     released: tokio::sync::Notify,
+    ride_in_transit: tokio::sync::Notify,
+    ride_released: tokio::sync::Notify,
 }
 
 impl Recorder {
@@ -84,16 +87,89 @@ impl Route for Recorder {
             self.notice_in_transit.notify_one();
             self.released.notified().await;
         }
+        if self.hold_ride_refusal && method == "compaction.ride" {
+            self.ride_in_transit.notify_one();
+            self.ride_released.notified().await;
+        }
         self.calls.lock().unwrap().push((method.clone(), body));
         let answer = match method.as_str() {
             "compaction.setup" => json!({"answer": "ready"}),
             "compaction.notice" if self.lost => json!({"answer": "setup_required"}),
             "compaction.notice" => json!({"answer": "received"}),
+            "compaction.ride" if self.hold_ride_refusal => {
+                return Err(CallError::Refused(
+                    cortexkit_role_compaction::wire::Refusal::new(
+                        "unknown_session",
+                        "no Setup for this ride",
+                        None,
+                    ),
+                ));
+            }
             "compaction.ride" => json!({"answer": "nothing"}),
             other => panic!("unexpected call {other}"),
         };
         Ok(serde_json::to_vec(&answer).unwrap())
     }
+}
+
+async fn late_ride_refusal_keeps_new_setup_ready(declares: bool, foreground: bool) {
+    let (_dir, store) = store();
+    let compaction = started(&store);
+    let provider = Recorder {
+        declares,
+        hold_ride_refusal: true,
+        ..Default::default()
+    };
+    let entries = entries();
+    let facts = facts();
+    let model = opus();
+    step(&compaction, &provider, &entries, false).await;
+    let ride = async {
+        if foreground {
+            let planned = compaction
+                .before_step(
+                    "s1",
+                    &facts,
+                    &provider,
+                    &before(&model, true),
+                    &entries,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                planned.managed,
+                "the ride refusal stopped a newly set-up step"
+            );
+        } else {
+            let answer = compaction
+                .ride_after_refusal("s1", &facts, &provider, &entries, None)
+                .await
+                .unwrap();
+            assert!(answer.setup_required);
+        }
+    };
+    let setup = async {
+        provider.ride_in_transit.notified().await;
+        compaction.setup_again("s1").await.unwrap();
+        step(&compaction, &provider, &entries, false).await;
+        provider.ride_released.notify_one();
+    };
+    tokio::join!(ride, setup);
+    assert!(
+        compaction.load("s1").unwrap().setup.ready,
+        "the old ride cleared the newer Setup"
+    );
+}
+
+#[tokio::test]
+async fn a_stamped_background_ride_refusal_does_not_clear_a_newer_setup() {
+    late_ride_refusal_keeps_new_setup_ready(true, false).await;
+}
+
+#[tokio::test]
+async fn an_unstamped_foreground_ride_refusal_does_not_clear_a_newer_setup() {
+    late_ride_refusal_keeps_new_setup_ready(false, true).await;
 }
 
 fn entries() -> Vec<Entry> {
