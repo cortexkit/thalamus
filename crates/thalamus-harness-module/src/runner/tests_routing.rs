@@ -667,6 +667,54 @@ async fn a_reported_limit_builds_the_error_without_adding_backoff() {
     );
 }
 
+/// The router must accept the decision before the prompt reaches the host, even
+/// when a later observation starts the run.
+#[tokio::test]
+async fn an_ordered_start_checks_its_decision_before_delivery() {
+    let f = super::super::tests::fixture();
+    let binding = super::super::tests::owner();
+    let reference = binding.session_ref().unwrap();
+    let fake = Fake::new();
+    *fake.answer.lock().unwrap() = Err(json!({"code":"unknown_decision"}));
+    f.runner.set_routing(Relay::new(fake.clone()));
+    let calls = || {
+        fake.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, op, _)| op == "route.account_for")
+            .count()
+    };
+    let common = json!({"prompt":"refuse this decision", "send_id":"control",
+        "route_decision_id":"expired", "model":{"provider":"anthropic","model":"opus"}});
+    let control = f
+        .call(&binding, "session.send", common.clone())
+        .await
+        .unwrap();
+    assert_eq!(control["delivered"]["as"], "not_sent", "control: {control}");
+    assert_eq!(calls(), 1);
+    let mut ordered = common;
+    ordered["send_id"] = json!("ordered");
+    ordered["delivery"] = json!(["idle_start"]);
+    f.call(&binding, "session.send", ordered).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let rows = f
+        .host
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .flat_map(|s| &s.rows)
+        .filter(|row| row["type"] == "user" && row["text"] == "refuse this decision")
+        .count();
+    assert_eq!(
+        (calls(), rows),
+        (2, 0),
+        "(preflight calls, prompts reaching the host)"
+    );
+}
+
 /// A routing decision pins the run's account. Reusing it for a later model
 /// request makes no new admission and must not restart the same reservation.
 #[tokio::test]

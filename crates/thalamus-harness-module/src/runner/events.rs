@@ -2009,6 +2009,15 @@ impl Runner {
                         .filter(|_| session.ended_reason.is_none())
                         .and_then(|p| Self::delivery_request(&session, send, p))
                     {
+                        if !Box::pin(self.run_start_preflight(session_ref, guard, &session, send))
+                            .await
+                            .map_err(|refusal| refusal.message)?
+                        {
+                            continue;
+                        }
+                        if starts_pending && send.route_decision_id.is_some() {
+                            send.routing_checked = Some(send.delivery_id.clone());
+                        }
                         tried = true;
                         let handed = self
                             .session_io(
@@ -2103,6 +2112,17 @@ impl Runner {
                     || (send.delivery == "steer"
                         && send.ordered.as_ref().is_some_and(|order| order.staged)))
             {
+                if !Box::pin(self.run_start_preflight(session_ref, guard, &session, send))
+                    .await
+                    .map_err(|refusal| refusal.message)?
+                {
+                    continue;
+                }
+                if send.route_decision_id.is_some()
+                    && runs.iter().any(|run| run.send_id == send.send_id)
+                {
+                    send.routing_checked = Some(send.delivery_id.clone());
+                }
                 let handed = self
                     .session_io(
                         session_ref,

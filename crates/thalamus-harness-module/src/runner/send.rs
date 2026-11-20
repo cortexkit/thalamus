@@ -2,6 +2,7 @@
 //! `session.retract` and `run.cancel`.
 use super::record_patch::RecordPatch;
 use super::*;
+
 use crate::management::{Bootstrap, OpenModel, SessionScope};
 use cortexkit_role_llm_runner::{
     adopt::{check_drift, AdoptReply, AdoptRequest},
@@ -2546,6 +2547,7 @@ impl Runner {
             client_message_id,
             route_decision_id: route_decision_id.clone(),
             structured_request: structured_request.clone(),
+            routing_checked: None,
             model: (!joins).then(|| run_model.clone()).flatten(),
             notice_maps: marks.notice,
             marks,
@@ -2770,20 +2772,9 @@ impl Runner {
             && (joins || (drain.is_none() && !self.intake_running(session_ref)));
         // A run started under the caller's routing decision checks it with routing
         // before its prompt reaches the host; a refused decision ends the run there.
-        let decision_refused = match route_decision_id.as_deref() {
-            Some(decision) if would_start && !joins => {
-                self.route_decision_refused(
-                    session_ref,
-                    guard,
-                    &session,
-                    &run_id,
-                    run_model.as_ref(),
-                    decision,
-                )
-                .await?
-            }
-            _ => false,
-        };
+        let decision_ready = !starts_now
+            || joins
+            || Box::pin(self.run_start_preflight(session_ref, guard, &session, &send)).await?;
         super::send_clock::mark("routing");
         // Ordered sends on an idle session have no run until observation chooses
         // their mode. Their durable receipt can be answered before that pass too.
@@ -2793,7 +2784,7 @@ impl Runner {
                 && !joins
                 && active.is_none()
                 && delivery != "interrupt"
-                && !decision_refused)
+                && decision_ready)
         {
             let reply = self.recorded_reply(session_ref, &send_id)?;
             let runner = self.self_ref.clone();
@@ -2819,7 +2810,7 @@ impl Runner {
         if interrupt_first {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
-        if let Some(request) = (starts_now && !decision_refused)
+        if let Some(request) = (starts_now && decision_ready)
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()
         {
@@ -2931,6 +2922,10 @@ impl Runner {
             .filter(|_| !older_waits && self.host_drain_phase(&session).is_none())
             .and_then(|prompt| Self::delivery_request(&session, &send, prompt))
         {
+            if !Box::pin(self.run_start_preflight(session_ref, &mut guard, &session, &send)).await?
+            {
+                return Ok(());
+            }
             let _ = self
                 .session_io(
                     session_ref,
@@ -3407,6 +3402,76 @@ fn newer_scope(
 const UNKNOWN_DECISION: &str = "unknown_decision";
 
 impl Runner {
+    /// Only the send that starts a run asks routing before handing over. A concurrent
+    /// observation must wait for that result, not offer the prompt on its own.
+    pub(super) async fn run_start_preflight(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        session: &SessionRecord,
+        send: &SendRecord,
+    ) -> Result<bool, Refusal> {
+        let Some(decision) = send.route_decision_id.as_deref() else {
+            return Ok(true);
+        };
+        let ready = |stored: &SendRecord| {
+            stored.state == SendState::Accepted
+                && stored.delivery_id == send.delivery_id
+                && stored.delivered.is_none()
+        };
+        let (stored, own_run) = self.store.snapshot(session_ref, |tx| {
+            Ok((
+                tx.send::<SendRecord>(&send.send_id)?,
+                tx.run_summary::<super::read::RunMeta>(&send.run_id)?,
+            ))
+        })?;
+        let Some(stored) = stored.filter(ready) else {
+            return Ok(false);
+        };
+        let Some(run) = own_run else { return Ok(false) };
+        if run.send_id != send.send_id {
+            return Ok(true);
+        }
+        if run.state != "pending" {
+            return Ok(false);
+        }
+        if stored.routing_checked.as_deref() == Some(&send.delivery_id) {
+            return Ok(true);
+        }
+        let key = (session_ref.to_owned(), run.run_id.clone());
+        if !self.route_preflights.lock().unwrap().insert(key.clone()) {
+            return Ok(false);
+        }
+        let _flight = RoutePreflight { runner: self, key };
+        if self
+            .route_decision_refused(
+                session_ref,
+                guard,
+                session,
+                &run.run_id,
+                send.model.as_ref(),
+                decision,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        Ok(self.store.write(session_ref, |tx| {
+            let Some(mut current) = tx.send::<SendRecord>(&send.send_id)?.filter(ready) else {
+                return Ok(false);
+            };
+            if !tx
+                .run_summary::<super::read::RunMeta>(&run.run_id)?
+                .is_some_and(|current| current.state == "pending")
+            {
+                return Ok(false);
+            }
+            current.routing_checked = Some(send.delivery_id.clone());
+            tx.put_send(&current.send_id, &current)?;
+            Ok(true)
+        })?)
+    }
+
     /// Before a run started under the caller's routing decision hands its prompt to the
     /// host, ask routing for the run's account under that decision. The run's later
     /// account requests reuse routing's answer. When routing refuses the decision as
@@ -3420,7 +3485,7 @@ impl Runner {
     /// harness records one. The model the session was launched with is only the fallback:
     /// a session whose plan has since changed its model no longer uses it, and the
     /// caller's decision was made for the model in use.
-    pub(super) async fn route_decision_refused(
+    async fn route_decision_refused(
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
@@ -3503,6 +3568,21 @@ impl Runner {
             Ok(())
         })?;
         Ok(true)
+    }
+}
+
+struct RoutePreflight<'a> {
+    runner: &'a Runner,
+    key: (String, String),
+}
+
+impl Drop for RoutePreflight<'_> {
+    fn drop(&mut self) {
+        self.runner
+            .route_preflights
+            .lock()
+            .unwrap()
+            .remove(&self.key);
     }
 }
 

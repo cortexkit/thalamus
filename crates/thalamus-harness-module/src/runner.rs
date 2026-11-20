@@ -1678,6 +1678,9 @@ pub(crate) struct SendRecord {
     /// A queued send has no run yet to keep the schema it requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_request: Option<structured::Frozen>,
+    /// The delivery id whose routing decision was checked before handing over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_checked: Option<String>,
     /// The model the run this send starts runs under, on a harness declaring
     /// `head_selection`: the send's own model, else the session's selection when the send
     /// was accepted. Its delivery asks the host to run under it.
@@ -1890,6 +1893,7 @@ pub struct Runner {
     host_parts: std::sync::atomic::AtomicBool,
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
+    route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
     /// The parts each session's signed floor leaves out of a request rendered without a
     /// compaction view, kept while nothing they were read from can change
     /// ([`signed_floor::FloorDrops`]).
@@ -2281,6 +2285,7 @@ impl Runner {
             submitted: Mutex::default(),
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
+            route_preflights: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
             message_numbers: Default::default(),
             hook_times: Default::default(),
