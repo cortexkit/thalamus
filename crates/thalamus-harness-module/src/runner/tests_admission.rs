@@ -22,6 +22,11 @@ async fn a_sessions_bind_is_its_own_harness_and_session() {
         .session(&owner().session_ref().unwrap())
         .unwrap()
         .unwrap();
+    let launch = serde_json::to_value(&session.launch).unwrap();
+    assert!(
+        launch.get("owner_session").is_none() && launch.get("owner_principal").is_none(),
+        "a host that does not declare billing roots before spawn must omit both launch owner fields"
+    );
     let bind = session.session_bind();
     assert_eq!(
         (

@@ -2651,6 +2651,10 @@ impl Host for PiHeadHost {
         true
     }
 
+    fn records_billing_owner(&self) -> bool {
+        true
+    }
+
     async fn prepare_ids(
         &self,
         key: &str,

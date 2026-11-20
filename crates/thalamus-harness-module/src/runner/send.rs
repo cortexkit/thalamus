@@ -1821,6 +1821,7 @@ impl Runner {
             }
             serde_json::from_value(surface).expect("admission constructs a launch surface")
         });
+        let records_billing_owner = selected_host.records_billing_owner();
         let launch = host::Launch {
             session_ref: session_ref.to_owned(),
             project_root: project_root.clone(),
@@ -1840,9 +1841,8 @@ impl Runner {
             agent,
             host_text_rules: selected_host.host_text_rules(),
             private_host_paths: None,
-            owner_session: (binding.harness() == crate::pi_head::HARNESS)
-                .then(|| binding.identity.session.clone()),
-            owner_principal: (binding.harness() == crate::pi_head::HARNESS)
+            owner_session: records_billing_owner.then(|| binding.identity.session.clone()),
+            owner_principal: records_billing_owner
                 .then(|| match binding.attested() {
                     Some(subc_protocol::Principal::Reserved { module_id }) => {
                         Some(module_id.clone())

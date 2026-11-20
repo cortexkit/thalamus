@@ -466,6 +466,11 @@ pub trait Host: Send + Sync {
     fn host_text_rules(&self) -> Option<u32> {
         None
     }
+    /// Whether the host needs the attested owner at launch to tell the billing reader
+    /// where the session journal will be. Store the owner so a relaunch can reuse it.
+    fn records_billing_owner(&self) -> bool {
+        false
+    }
     /// How the host's turn ended for a run whose deliveries are `deliveries` and whose
     /// newest prompt the runner holds is `latest_user`, for a host whose stored messages
     /// don't say how a step ended (an `anthropic-messages` body carries no finish reason)
