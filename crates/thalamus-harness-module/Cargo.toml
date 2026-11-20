@@ -63,6 +63,7 @@ subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
 subc-config = { workspace = true }
 subc-jsonc = { workspace = true }
+tempfile = { workspace = true }
 subc-os = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-role-step-transform-provider = { workspace = true }
@@ -131,7 +132,6 @@ tracing-subscriber = "0.3"
 thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }
 thalamus-harness-opencode = { path = "../thalamus-harness-opencode", features = ["test-support"] }
 cortexkit-test-support = "0.1.6"
-tempfile = { workspace = true }
 libc = "0.2"
 tokio = { workspace = true, features = ["test-util"] }
 

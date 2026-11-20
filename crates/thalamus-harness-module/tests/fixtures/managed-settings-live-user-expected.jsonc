@@ -1,0 +1,37 @@
+{
+  "carry_containment": true,
+  "claude_code": {
+    "enabled": true,
+    "fork_tools": false
+  },
+  "opencode2": {
+    "drain_max_minutes": 10,
+    "enabled": true,
+    "enabled_providers": [
+      "anthropic",
+      "openai",
+      "google",
+      "deepseek",
+      "cerebras",
+      "openrouter",
+      "meta",
+      "opencode-go",
+      "ollama-cloud"
+    ],
+    "env": {},
+    "fork_tools": false
+  },
+  "payer": {
+    "declare": [
+      "claude_code",
+      "opencode",
+      "pi"
+    ]
+  },
+  "pi": {
+    "drain_max_minutes": 10,
+    "enabled": true,
+    "env": {},
+    "fork_tools": false
+  }
+}

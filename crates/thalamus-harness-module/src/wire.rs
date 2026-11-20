@@ -1052,25 +1052,27 @@ async fn run_inner(
     );
     tokio::pin!(serve);
     let root = module_data_root(&storage_descriptor(&ack)?)?;
-    let config =
-        match crate::config::LaunchConfig::read(&crate::config::config_path(&root), &user_path) {
-            Ok(config) => Arc::new(config),
-            Err(error) => {
-                health.settings(Some(error.to_string()), Vec::new());
-                serving.send_replace(Serving::Unavailable);
-                let result = tokio::select! {
-                    result = &mut serve => result,
-                    result = &mut writer_task => result?,
-                };
-                writer_task.abort();
-                health.connected(false);
-                return registration::connection_result(
-                    result,
-                    registered_channel,
-                    drain.notice().is_some(),
-                );
-            }
-        };
+    let deployment = crate::config::config_path(&root);
+    let config = match crate::config::converter::convert(&root, &deployment, &user_path)
+        .and_then(|()| crate::config::LaunchConfig::read(&deployment, &user_path))
+    {
+        Ok(config) => Arc::new(config),
+        Err(error) => {
+            health.settings(Some(error.to_string()), Vec::new());
+            serving.send_replace(Serving::Unavailable);
+            let result = tokio::select! {
+                result = &mut serve => result,
+                result = &mut writer_task => result?,
+            };
+            writer_task.abort();
+            health.connected(false);
+            return registration::connection_result(
+                result,
+                registered_channel,
+                drain.notice().is_some(),
+            );
+        }
+    };
     let warnings = config.warnings.iter().map(|warning| {
         tracing::warn!(target: "settings", pointer = %warning.pointer, reason = warning.reason, "settings warning");
         format!("{}: {}", warning.pointer, warning.reason)

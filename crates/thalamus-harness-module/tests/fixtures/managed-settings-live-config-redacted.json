@@ -1,0 +1,118 @@
+{
+  "vault_relay": {
+    "enabled": true
+  },
+  "payer": {
+    "declare": [
+      "claude-code",
+      "opencode",
+      "pi"
+    ]
+  },
+  "carry_containment": true,
+  "opencode2": {
+    "executable": "/home/user/.local/share/cortexkit/opencode-hosts/2.3.2/opencode",
+    "plugin": "/home/user/.local/share/cortexkit/thalamus-harness/opencode2-plugin-e95c5e916",
+    "providers": {
+      "enabled_providers": [
+        "anthropic",
+        "openai",
+        "google",
+        "deepseek",
+        "cerebras",
+        "openrouter",
+        "meta",
+        "opencode-go",
+        "ollama-cloud"
+      ]
+    },
+    "hosts": {
+      "plugins": [
+        "/home/user/.local/share/cortexkit/live/anthropic-auth-npm-2.16.3/node_modules/@cortexkit/opencode-anthropic-auth",
+        "/home/user/.local/share/cortexkit/live/openai-auth-npm-1.19.1/node_modules/@cortexkit/opencode-openai-auth",
+        "/home/user/.local/share/cortexkit/live/claustrum-auth-npm-0.4.2/node_modules/@cortexkit/opencode-claustrum-auth",
+        "/home/user/.local/share/cortexkit/live/antigravity-auth-npm-3.1.10/node_modules/@cortexkit/opencode-antigravity-auth"
+      ],
+      "env": {
+        "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE": "/home/user/.local/state/cortexkit/anthropic-auth/opencode-enrollment.json",
+        "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE": "/home/user/.local/share/cortexkit/run/subc-connection.json",
+        "CLAUSTRUM_SUBC_CONNECTION": "/home/user/.local/share/cortexkit/run/subc-connection.json",
+        "OPENCODE_OPENAI_AUTH_STATE_FILE": "/home/user/.local/share/cortexkit/thalamus-harness/provider-auth/openai-auth-state.json",
+        "OPENCODE_OPENAI_AUTH_FILE": "/home/user/.local/share/cortexkit/thalamus-harness/provider-auth/openai-auth.json",
+        "OPENCODE_CLAUSTRUM_AUTH_STATE_DIR": "/home/user/.local/share/cortexkit/thalamus-harness/provider-auth/claustrum-auth",
+        "OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR": "/home/user/.local/share/cortexkit/thalamus-harness/provider-auth/antigravity-auth"
+      },
+      "auth": {},
+      "logins": [
+        {
+          "provider": "anthropic",
+          "method": "native-claude-vault",
+          "plugin": "anthropic-auth"
+        },
+        {
+          "provider": "openai",
+          "method": "openai-auth-vault",
+          "plugin": "openai-auth"
+        },
+        {
+          "provider": "google",
+          "method": "antigravity-vault",
+          "plugin": "antigravity-auth"
+        },
+        {
+          "provider": "deepseek",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "cerebras",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "openrouter",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "meta",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "opencode-go",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        },
+        {
+          "provider": "ollama-cloud",
+          "method": "claustrum-auth",
+          "plugin": "claustrum-auth"
+        }
+      ],
+      "cache_policy": [
+        "openai",
+        "anthropic"
+      ]
+    },
+    "loader": "/home/user/.local/share/cortexkit/thalamus-harness/opencode2-loader-bbf75554e05f"
+  },
+  "claude_code": {
+    "executable": "/home/user/.local/share/cortexkit/thalamus-harness/claude-code-2.1.328/claude",
+    "version": "2.1.328",
+    "plugin": "/home/user/.local/share/cortexkit/thalamus-harness/claude-code-plugin-e95c5e916"
+  },
+  "pi": {
+    "hosted_heads": {
+      "pi": "/home/user/.local/share/cortexkit/pi-hosts/1.5.2/node_modules/.bin/pi",
+      "node": "/opt/homebrew/bin",
+      "env": {
+        "OPENCODE_ANTHROPIC_AUTH_DUMP_DIR": "/home/user/.local/share/cortexkit/thalamus-harness/anthropic-auth-dumps"
+      },
+      "loader": "/home/user/.local/share/cortexkit/thalamus-harness/pi-loader-e181768bfbba",
+      "cache_policy": [
+        "anthropic"
+      ]
+    }
+  }
+}

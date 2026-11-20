@@ -301,6 +301,12 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
             "config.json",
             "/unknown",
         ),
+        (
+            r#"{"pi":{},"opencode2":{"hosts":{"env":{"CARD_DIR":"sentinel-env"},"auth":{"provider":"sentinel-auth"}}}}"#,
+            "{}",
+            "config.json",
+            "/opencode2/hosts/auth",
+        ),
     ] {
         let data = tempfile::tempdir().unwrap();
         let root = data.path();
@@ -369,5 +375,7 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
         );
         assert_eq!(std::fs::read_to_string(legacy).unwrap(), "keep me");
         assert!(!root.join("store.db").exists());
+        assert!(!root.join(crate::config::converter::BACKUP_NAME).exists());
+        assert!(!root.join("host-supervisor").exists());
     }
 }
