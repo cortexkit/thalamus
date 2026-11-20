@@ -673,6 +673,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_stops_a_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resumes_after_a_module_restart",
     "thalamus-harness-module runner::tests_claude_code_real::not_delivered::real_claude_code_no_stdin_twice_reads_not_delivered_and_never_writes_the_prompt",
+    # Measurement probe: streamed dispatch order with and without readOnlyHint, and three
+    # ways to end the next request, including raw journal/result/read evidence and --resume.
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output_probe::real_claude_code_structured_output_dispatch_and_turn_endings",
     # Raw stream-json queue controls, with private loopback model and gated MCP tool.
     "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_later_and_capabilities",
     "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_cancel_pending_and_taken",
