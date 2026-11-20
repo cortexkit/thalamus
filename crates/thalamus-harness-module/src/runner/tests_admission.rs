@@ -123,6 +123,48 @@ async fn the_owners_principal_on_a_flow_or_run_route_is_not_the_owner() {
         .expect("the owner on a plain route reads its session");
 }
 
+/// A local operator tool's route, one that presents no consumer identity (`direct`), may
+/// read any session, as on Broca, but never act on it: a send, cancel or refresh from it
+/// is refused before anything is observed or written, and so are the reads outside the
+/// operator set, such as another sender's send status.
+#[tokio::test]
+async fn a_direct_route_reads_any_session_and_acts_on_none() {
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", send("hello there", "first"))
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "general kenobi");
+    let mut operator = owner();
+    operator.principal = Some(Principal::Direct);
+    for (method, params) in [
+        ("session.read", json!({})),
+        ("session.head", json!({})),
+        ("session.history", json!({})),
+        ("run.status", json!({"run_id": reply["run_id"]})),
+    ] {
+        f.call(&operator, method, params)
+            .await
+            .unwrap_or_else(|error| panic!("{method}: {error:?}"));
+    }
+    for (method, params) in [
+        ("send.status", json!({"send_id": "first"})),
+        (
+            "session.send",
+            json!({"send_id": "operator", "prompt": "hi"}),
+        ),
+        ("run.cancel", json!({"run_id": reply["run_id"]})),
+        ("session.refresh", json!({})),
+        ("run.result", json!({"run_id": reply["run_id"]})),
+        ("run.tool_calls", json!({"run_id": reply["run_id"]})),
+    ] {
+        refused_without_effects(&f, &operator, method, params).await;
+    }
+    let mut unverified = owner();
+    unverified.principal = Some(Principal::Unverified);
+    refused_without_effects(&f, &unverified, "session.read", json!({})).await;
+}
+
 /// Every `run.cancel` admission lets through logs one line naming the session, the caller,
 /// the run it named and the answer, whether it stopped a run or named one that isn't
 /// running, so a Stop that named the wrong run can be told from one that never arrived. A

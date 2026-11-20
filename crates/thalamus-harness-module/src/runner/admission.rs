@@ -60,6 +60,22 @@ pub(crate) const APP_READER_OPS: [&str; 8] = [
     ops::SESSION_SUBSCRIBE,
 ];
 
+/// What a local operator tool may read on any session: a route that presents no consumer
+/// identity (`direct`), which only a process holding this computer's daemon connection
+/// opens, such as the person's own command-line client (`ck`). The llm-runner contract leaves these reads to
+/// each runner ("local operator tools on a direct connection"); Broca admits these too.
+/// Send statuses stay with their senders, since a send is found by who sent it. It reads
+/// only: sends, cancels and every owner operation stay refused.
+const OPERATOR_READ_OPS: &[&str] = &[
+    ops::SESSION_HEAD,
+    ops::SESSION_READ,
+    ops::SESSION_MEDIA_READ,
+    ops::SESSION_PLAN_VIEW,
+    ops::SESSION_HISTORY,
+    ops::RUN_STATUS,
+    ops::SESSION_SUBSCRIBE,
+];
+
 impl Runner {
     pub(super) fn unserved_method(
         &self,
@@ -83,6 +99,28 @@ impl Runner {
         ))
     }
 
+    /// Admit a local operator tool's read (`OPERATOR_READ_OPS`) on any session, with the
+    /// same refusal of sessions older than verified window storage that every reader gets.
+    fn admit_operator_read(&self, binding: &Binding, method: &str) -> Result<(), Refusal> {
+        let reference = binding.session_ref()?;
+        if self
+            .store
+            .snapshot(&reference, |tx| tx.admission())?
+            .is_some()
+            && self
+                .store
+                .snapshot(&reference, |tx| tx.window_session_is_legacy())?
+        {
+            return Err(Refusal::new(
+                "runner_session_predates_window_store",
+                "this session predates verified window storage",
+                Some(json!({"reason":"runner_session_predates_window_store"})),
+            ));
+        }
+        tracing::debug!(target: "runner", session = %reference, method, "local operator read admitted");
+        Ok(())
+    }
+
     /// Admit the caller before recovery, observation, or operation-specific store reads.
     /// Provider authority comes from the recorded principal, never the bind harness.
     /// Modules named as senders in the frozen plan may send, upload, read their own
@@ -90,6 +128,13 @@ impl Runner {
     pub(super) fn admit_session(&self, binding: &Binding, method: &str) -> Result<(), Refusal> {
         if method == ops::ROLE_DESCRIBE {
             return Ok(());
+        }
+        // A local operator tool presents no consumer identity, so it never counts as an
+        // attested module below; it is admitted to the operator reads alone.
+        if matches!(binding.principal, Some(Principal::Direct))
+            && OPERATOR_READ_OPS.contains(&method)
+        {
+            return self.admit_operator_read(binding, method);
         }
         let module = match binding.attested() {
             Some(Principal::Reserved { module_id }) => module_id,
