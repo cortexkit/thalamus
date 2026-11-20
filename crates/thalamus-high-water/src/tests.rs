@@ -161,8 +161,8 @@ fn sidecar_body(dir: &Path) -> sidecar::Body {
     }
 }
 
-/// A copy of the live store taken with SQLite's online backup API while the store is
-/// open, the way Engram's `backup-api-live` capture takes one.
+/// A copy of the live store taken while the store is open, the way an Engram capture
+/// takes one: a consistent snapshot read under one read lock.
 fn backup(dir: &Path, to: &Path) {
     let source = rusqlite::Connection::open(store_path(dir)).unwrap();
     let mut copy = rusqlite::Connection::open(to).unwrap();

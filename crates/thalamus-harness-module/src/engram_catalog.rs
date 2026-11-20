@@ -24,14 +24,17 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// schema's order and there is no trailing newline, so `write` has one form to compare
 /// against. Excluded files omit `mechanism`, as Engram's catalog contract permits.
 ///
-/// The store is captured through the SQLite backup API, which is safe against this
-/// process's live writer. The entry names a path so a rename shows up as drift
-/// instead of a silent gap in what a backup claims to hold.
+/// The store is captured page by page inside a read transaction (`page-db`), which is
+/// safe against this process's live writer and uploads only the pages that changed since
+/// the last capture. It needs the database in WAL mode with its `-wal` file present,
+/// which both databases here always are. The entry names a path so a rename shows up as
+/// drift instead of a silent gap in what a backup claims to hold.
 ///
 /// Capture the payer database after the runner store: restoring the pair may replay
 /// an outbox entry already in the payer database. Its unique `attempt_id` makes that
 /// insert a no-op, then the outbox entry is dropped. The reverse order could lose a
-/// row whose outbox entry was drained between captures.
+/// row whose outbox entry was drained between captures. Engram captures page-db entries
+/// in catalog order, so listing the store first is what keeps that order.
 /// The payer lease and high-water guard stay local and are not captured.
 ///
 /// `removals/` holds the store's removals journal: the record of every deletion that
@@ -41,10 +44,10 @@ pub const FILE_NAME: &str = "engram-catalog.json";
 /// the store refuses to open a database that is ahead of its journal.
 pub const CATALOG_JSON: &str = concat!(
     r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
-    r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
-    r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
-    r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"whole-db","#,
-    r#""path":"payer/payer.db","writer_interaction":"backup-api-live"},"#,
+    r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"page-db","#,
+    r#""path":"store.db","writer_interaction":"read-transaction-live"},"#,
+    r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"page-db","#,
+    r#""path":"payer/payer.db","writer_interaction":"read-transaction-live"},"#,
     r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
     r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
 );
@@ -160,10 +163,10 @@ mod tests {
             text,
             concat!(
                 r#"{"schema_version":1,"module_id":"thalamus-harness","entries":["#,
-                r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"whole-db","#,
-                r#""path":"store.db","writer_interaction":"backup-api-live"},"#,
-                r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"whole-db","#,
-                r#""path":"payer/payer.db","writer_interaction":"backup-api-live"},"#,
+                r#"{"entry_id":"thalamus-harness/store","class":"portable","mechanism":"page-db","#,
+                r#""path":"store.db","writer_interaction":"read-transaction-live"},"#,
+                r#"{"entry_id":"thalamus-harness/payer","class":"portable","mechanism":"page-db","#,
+                r#""path":"payer/payer.db","writer_interaction":"read-transaction-live"},"#,
                 r#"{"entry_id":"thalamus-harness/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
                 r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
             )
@@ -177,8 +180,8 @@ mod tests {
             parsed["entries"][1],
             serde_json::json!({
                 "entry_id": "thalamus-harness/payer", "class": "portable",
-                "mechanism": "whole-db", "path": "payer/payer.db",
-                "writer_interaction": "backup-api-live"
+                "mechanism": "page-db", "path": "payer/payer.db",
+                "writer_interaction": "read-transaction-live"
             })
         );
         // The removals journal is backed up as its own directory, copied after the
@@ -201,7 +204,7 @@ mod tests {
         assert!(parsed["entries"][2].get("mechanism").is_none());
         assert_eq!(parsed["entries"][0]["entry_id"], "thalamus-harness/store");
         assert_eq!(parsed["entries"][0]["class"], "portable");
-        assert_eq!(parsed["entries"][0]["mechanism"], "whole-db");
+        assert_eq!(parsed["entries"][0]["mechanism"], "page-db");
         assert_eq!(parsed["entries"][0]["path"], "store.db");
         // Portable entries need a capture mechanism. Excluded entries deliberately
         // omit one because Engram must never capture or install their bytes.
