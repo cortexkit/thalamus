@@ -1,4 +1,5 @@
 use crate::{cli, health::Health, management::SharedLedger, Error, MODULE_ID};
+use cortexkit_role_routing::placement::HarnessCapability;
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::StorageDescriptor;
 use std::{
@@ -37,6 +38,13 @@ pub(crate) const RUNNER_FRAME_LIMIT: usize = cortexkit_role_llm_runner::TRANSPOR
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
+    manifest_with_harnesses(nonce, ROUTED_HARNESSES)
+}
+
+pub(crate) fn manifest_with_harnesses(
+    nonce: Option<subc_os::LaunchNonceSource>,
+    harnesses: &[&str],
+) -> ModuleManifest {
     ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations {
@@ -90,12 +98,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
                 optional: vec![],
             },
         }))
-        .role_declarations(routing_declarations(
-            ROUTED_HARNESSES,
-            RUNNER_PAIRS,
-            Some(OPENCODE2_PROVIDERS),
-            HARNESS_LIMITS,
-        ))
+        .role_declarations(routing_declarations(harnesses))
         .events(Some(
             crate::session_events::EVENT_NAMES
                 .iter()
@@ -162,18 +165,21 @@ const OPENCODE2_PROVIDERS: &[&str] = &[
 const PI_LIMIT: HarnessLimit = HarnessLimit {
     pairs: &[("anthropic.messages", "oauth")],
     providers: &["anthropic"],
+    starts_sessions: crate::pi_head::PiHeadHost::STARTS_SESSIONS,
 };
 
 /// Claude Code's gateway can send with a subscription or the company key routing chose.
 const CLAUDE_CODE_LIMIT: HarnessLimit = HarnessLimit {
     pairs: &[("anthropic.messages", "oauth"), GATEWAY_PAIR],
     providers: &["anthropic"],
+    starts_sessions: crate::claude_code::host::ClaudeCodeHost::STARTS_SESSIONS,
 };
 
-/// What one harness can drive, a subset of the runner-wide pairs and providers.
-pub(crate) struct HarnessLimit {
-    pub pairs: &'static [(&'static str, &'static str)],
-    pub providers: &'static [&'static str],
+/// A harness's account limits and whether it starts a session from a send.
+struct HarnessLimit {
+    pairs: &'static [(&'static str, &'static str)],
+    providers: &'static [&'static str],
+    starts_sessions: bool,
 }
 
 /// Every harness has a limit: an unlisted harness would inherit the gateway pair,
@@ -185,6 +191,7 @@ const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
         HarnessLimit {
             pairs: OPENCODE2_PAIRS,
             providers: OPENCODE2_PROVIDERS,
+            starts_sessions: crate::opencode2::Opencode2Host::STARTS_SESSIONS,
         },
     ),
     (crate::pi_head::HARNESS, PI_LIMIT),
@@ -198,7 +205,8 @@ pub(crate) const OPENCODE2_PAIRS_FOR_TESTS: &[(&str, &str)] = OPENCODE2_PAIRS;
 
 /// The harnesses routing may select this runner for: OpenCode 2, the default; Pi heads,
 /// whose relay lives in the Pi extension; and Claude Code, whose gateway asks routing for
-/// each request's account.
+/// each request's account. HELLO is sent before deployment settings are available, so
+/// this lists everything the build can host, not just the configured hosts.
 const ROUTED_HARNESSES: &[&str] = &[
     crate::opencode2::HARNESS,
     crate::pi_head::HARNESS,
@@ -214,18 +222,14 @@ const ROUTED_HARNESSES: &[&str] = &[
 /// routing for each account choice through the `cortexkit.routing` relay its host
 /// plugin exposes, so it follows that choice. Routing selects this runner for a session
 /// only once its policy lists it. `harnesses` are the harnesses the module hosts that
-/// relay account choices, the first being the default. The runner starts OpenCode 2
-/// sessions when routing asks; a Pi head is the person's own Pi process, which routing
-/// can't start, so a runner listing only `pi` says it starts none. `providers`, when
-/// given, limits the runner to credentials of those providers
-/// (`standing_limits.explicit_providers`). `limits` narrows both for single harnesses
-/// (`harness_limits`, routing 0.7.11 and later); each must stay within the runner-wide
-/// values, which routing checks.
-pub(crate) fn routing_declarations(
+/// relay account choices, the first being the default. OpenCode 2 and Claude Code can
+/// start sessions from a send; Pi needs a head to attach first. `standing_limits`
+/// limits the runner to credentials of the named providers. `harness_limits` narrows
+/// pairs and providers for single harnesses; each must stay within the runner-wide
+/// values, which routing checks. The same per-harness entries carry start support and
+/// the task capabilities routing can select for.
+fn routing_declarations(
     harnesses: &[&str],
-    pairs: &[(&str, &str)],
-    providers: Option<&[&str]>,
-    limits: &[(&str, HarnessLimit)],
 ) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
     let pair_values = |pairs: &[(&str, &str)]| -> Vec<serde_json::Value> {
         pairs
@@ -233,36 +237,70 @@ pub(crate) fn routing_declarations(
             .map(|(wire_api, auth_method)| serde_json::json!({"wire_api": wire_api, "auth_method": auth_method}))
             .collect()
     };
-    let harness_limits: serde_json::Map<String, serde_json::Value> = limits
+    let limits = HARNESS_LIMITS
         .iter()
-        .filter(|(harness, _)| harnesses.contains(harness))
+        .filter(|(harness, _)| harnesses.contains(harness));
+    let starts_sessions = limits.clone().any(|(_, limit)| limit.starts_sessions);
+    let harness_limits: serde_json::Map<String, serde_json::Value> = limits
         .map(|(harness, limit)| {
             let entry = serde_json::json!({
                 "pairs": pair_values(limit.pairs),
                 "explicit_providers": limit.providers,
+                "starts_sessions": limit.starts_sessions,
+                "capabilities": routing_capabilities(
+                    &crate::runner::declared_host_groups(harness), limit.starts_sessions,
+                ),
             });
             ((*harness).to_owned(), entry)
         })
         .collect();
-    let pairs = pair_values(pairs);
     let slot = serde_json::json!({"runner": {
-        "pairs": pairs,
+        "pairs": pair_values(RUNNER_PAIRS),
         "follows_account_choice": true,
-        "starts_sessions": harnesses.iter().any(|harness| *harness != "pi"),
+        "starts_sessions": starts_sessions,
         "harnesses": harnesses,
         "default_harness": harnesses.first(),
+        "standing_limits": {"explicit_providers": OPENCODE2_PROVIDERS},
     }});
     let serde_json::Value::Object(mut slot) = slot else {
         unreachable!("a JSON object literal")
     };
-    if let Some(providers) = providers {
-        slot["runner"]["standing_limits"] = serde_json::json!({"explicit_providers": providers});
-    }
     if !harness_limits.is_empty() {
         slot["runner"]["harness_limits"] = serde_json::Value::Object(harness_limits);
     }
-    std::collections::BTreeMap::from([("routing/v1".to_owned(), slot)])
+    std::collections::BTreeMap::from([(
+        cortexkit_role_routing::ROLE_DECLARATIONS_KEY.to_owned(),
+        slot,
+    )])
 }
+
+fn routing_capabilities(groups: &[&str], starts_sessions: bool) -> Vec<HarnessCapability> {
+    use cortexkit_role_llm_runner::capabilities as runner;
+    use HarnessCapability::*;
+
+    let mut capabilities = Vec::new();
+    if groups.contains(&runner::PLANS) {
+        capabilities.push(Plans);
+    }
+    if groups.contains(&runner::FORK_ANSWER) {
+        capabilities.push(ForkAnswer);
+    }
+    if groups.contains(&runner::STRUCTURED_OUTPUT) {
+        capabilities.extend([SubmitTool, FinalText]);
+    }
+    if groups.contains(&runner::MAX_OUTPUT_TOKENS) {
+        capabilities.push(OutputCap);
+    }
+    // Routing's one-off task needs a new tool-free session, not just a turn on a session
+    // that has already attached to the runner.
+    if starts_sessions && groups.contains(&runner::NO_TOOLS) {
+        capabilities.push(OneOff);
+    }
+    capabilities
+}
+
+#[cfg(test)]
+mod routing_tests;
 
 /// The runner's compaction: each session's provider state and the routes to
 /// providers, attesting this module's id. Sessions a store restore affected move to
@@ -319,8 +357,16 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     nonce: Option<&subc_os::LaunchNonce>,
 ) -> Result<ModuleHelloAckBody, Error> {
+    handshake_manifest(stream, nonce, manifest(nonce.map(|n| n.source()))).await
+}
+
+async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    nonce: Option<&subc_os::LaunchNonce>,
+    manifest: ModuleManifest,
+) -> Result<ModuleHelloAckBody, Error> {
     let body = serde_json::to_vec(&ModuleHelloBody {
-        manifest: manifest(nonce.map(|n| n.source())),
+        manifest,
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(vec![
             subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into()

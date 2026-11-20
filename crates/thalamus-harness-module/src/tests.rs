@@ -639,6 +639,8 @@ fn manifest_declares_this_runner_to_routing() {
     assert_eq!(
         serde_json::to_value(&limits["pi"]).unwrap(),
         serde_json::json!({
+            "starts_sessions": false,
+            "capabilities": ["plans", "fork_answer"],
             "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
             "explicit_providers": ["anthropic"],
         }),
@@ -743,15 +745,30 @@ fn routing_gateway_declaration_narrows_every_harness() {
     }
     assert_eq!(
         limits["opencode2"],
-        serde_json::json!({"pairs":old_pairs, "explicit_providers":old_providers})
+        serde_json::json!({
+            "pairs": old_pairs,
+            "explicit_providers": old_providers,
+            "starts_sessions": true,
+            "capabilities": ["plans", "fork_answer", "submit_tool", "final_text", "output_cap", "one_off"],
+        })
     );
     assert_eq!(
         limits["pi"],
-        serde_json::json!({"pairs":[{"wire_api":"anthropic.messages", "auth_method":"oauth"}], "explicit_providers":["anthropic"]})
+        serde_json::json!({
+            "pairs": [{"wire_api":"anthropic.messages", "auth_method":"oauth"}],
+            "explicit_providers": ["anthropic"],
+            "starts_sessions": false,
+            "capabilities": ["plans", "fork_answer"],
+        })
     );
     assert_eq!(
         limits["claude-code"],
-        serde_json::json!({"pairs":[{"wire_api":"anthropic.messages", "auth_method":"oauth"}, gateway], "explicit_providers":["anthropic"]})
+        serde_json::json!({
+            "pairs": [{"wire_api":"anthropic.messages", "auth_method":"oauth"}, gateway],
+            "explicit_providers": ["anthropic"],
+            "starts_sessions": true,
+            "capabilities": ["plans", "fork_answer", "submit_tool", "final_text", "output_cap", "one_off"],
+        })
     );
 }
 
@@ -770,12 +787,10 @@ fn the_manifest_covers_pi_heads_routing() {
             "{wire_api}/{auth_method} isn't declared"
         );
     }
-    let declarations =
-        crate::wire::routing_declarations(&["pi"], &[("anthropic.messages", "oauth")], None, &[]);
-    let slot = serde_json::Value::Object(
-        declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone(),
-    );
-    let runner = cortexkit_role_routing::parse_consumer_declarations(&slot)
+    let manifest =
+        serde_json::to_value(crate::wire::manifest_with_harnesses(None, &["pi"])).unwrap();
+    let slot = &manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY];
+    let runner = cortexkit_role_routing::parse_consumer_declarations(slot)
         .unwrap()
         .runner
         .expect("a runner declaration");

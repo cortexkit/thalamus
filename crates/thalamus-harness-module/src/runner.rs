@@ -1048,12 +1048,19 @@ fn as_declared(list: &[&'static str]) -> Vec<String> {
     declared(list).into_iter().map(str::to_owned).collect()
 }
 
-fn host_groups(harness: &str, list: &[&'static str]) -> Vec<String> {
-    let mut capabilities = as_declared(list);
+pub(crate) fn declared_host_groups(harness: &str) -> Vec<&'static str> {
+    let mut capabilities = declared(groups_for_harness(harness));
     if fork::effort::declared(harness) {
-        capabilities.push(groups::FORK_EFFORT.to_owned());
+        capabilities.push(groups::FORK_EFFORT);
     }
     capabilities
+}
+
+fn host_groups(harness: &str) -> Vec<String> {
+    declared_host_groups(harness)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The `role.describe` of the module serving OpenCode 2 sessions.
@@ -1077,7 +1084,7 @@ fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::desc
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(host_groups(crate::opencode2::HARNESS, GROUPS_OPENCODE2))
+    .with_capabilities(host_groups(crate::opencode2::HARNESS))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1108,7 +1115,7 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(host_groups(crate::pi_head::HARNESS, GROUPS_PI))
+    .with_capabilities(host_groups(crate::pi_head::HARNESS))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1137,7 +1144,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(host_groups(crate::claude_code::HARNESS, GROUPS_CLAUDE_CODE))
+    .with_capabilities(host_groups(crate::claude_code::HARNESS))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(

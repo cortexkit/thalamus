@@ -2170,6 +2170,10 @@ fn live_held_identity(
     Some(identity)
 }
 
+impl PiHeadHost {
+    pub(crate) const STARTS_SESSIONS: bool = false;
+}
+
 #[async_trait]
 impl Host for PiHeadHost {
     #[allow(private_interfaces)]
@@ -2355,7 +2359,7 @@ impl Host for PiHeadHost {
     }
 
     fn starts_sessions(&self) -> bool {
-        false
+        Self::STARTS_SESSIONS
     }
     /// The extension renders each model request from the view's render plan.
     fn renders_compaction(&self) -> bool {
