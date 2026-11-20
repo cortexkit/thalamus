@@ -125,7 +125,7 @@ async function managedPi(t: TestContext, { module = connector(), loadHelpers = a
   host.manager.sessionID = SESSION;
   const errors: unknown[] = [];
   const head = registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
-    headOptions: { env, launch: "ab".repeat(32), holder: { link: { origin: "http://127.0.0.1:1", token: randomBytes(32).toString("hex") } }, readVersion: async () => "1.5.2", connect: () => module.connection } });
+    headOptions: { env, launch: "ab".repeat(32), holder: { link: { origin: "http://127.0.0.1:1", token: randomBytes(32).toString("hex") } }, readVersion: async () => "1.6.0", connect: () => module.connection } });
   // Pi reads nothing from its RPC pipe until every session_start handler has returned, so
   // session_start must return whether or not the module has answered the open yet.
   const returned = await Promise.race([host.pi.emit("session_start", {}, host.ctx).then(() => true),

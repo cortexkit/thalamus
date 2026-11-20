@@ -32,7 +32,7 @@ case "$MODE" in
     integrity "$BUNDLE/anthropic-ai-claude-code-darwin-arm64-2.1.329.tgz" "$CC_INTEGRITY"
     cp "$ROOT/pi-extension/thalamus/package.json" "$ROOT/pi-extension/thalamus/package-lock.json" "$WORK/"
     npm ci --ignore-scripts --no-audit --no-fund --prefix "$WORK"
-    tar -czf "$BUNDLE/pi-1.5.2-dependencies.tar.gz" -C "$WORK" node_modules package.json package-lock.json
+    tar -czf "$BUNDLE/pi-1.6.0-dependencies.tar.gz" -C "$WORK" node_modules package.json package-lock.json
     curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-darwin-arm64.tar.gz" -o "$BUNDLE/node-v$NODE_VERSION-darwin-arm64.tar.gz"
     curl -fsSL "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt" -o "$WORK/NODE-SHASUMS256.txt"
     python3 - "$WORK/NODE-SHASUMS256.txt" "$BUNDLE/node-v$NODE_VERSION-darwin-arm64.tar.gz" <<'PY'
@@ -42,7 +42,7 @@ expected = next(line.split()[0] for line in manifest.read_text().splitlines() if
 if hashlib.sha256(artifact.read_bytes()).hexdigest() != expected:
     raise SystemExit("refusing: Node SHASUMS256 mismatch")
 PY
-    (cd "$BUNDLE" && shasum -a 256 opencode-cli-darwin-arm64-2.3.2.tgz anthropic-ai-claude-code-darwin-arm64-2.1.329.tgz pi-1.5.2-dependencies.tar.gz "node-v$NODE_VERSION-darwin-arm64.tar.gz" > SHA256SUMS)
+    (cd "$BUNDLE" && shasum -a 256 opencode-cli-darwin-arm64-2.3.2.tgz anthropic-ai-claude-code-darwin-arm64-2.1.329.tgz pi-1.6.0-dependencies.tar.gz "node-v$NODE_VERSION-darwin-arm64.tar.gz" > SHA256SUMS)
     ;;
   stage)
     [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || { echo 'needs macOS arm64' >&2; exit 2; }
@@ -53,7 +53,7 @@ PY
     mkdir -p "$DEST/opencode2" "$DEST/claude-code" "$DEST/pi" "$DEST/node"
     tar -xzf "$BUNDLE/opencode-cli-darwin-arm64-2.3.2.tgz" -C "$DEST/opencode2"
     tar -xzf "$BUNDLE/anthropic-ai-claude-code-darwin-arm64-2.1.329.tgz" -C "$DEST/claude-code"
-    tar -xzf "$BUNDLE/pi-1.5.2-dependencies.tar.gz" -C "$DEST/pi"
+    tar -xzf "$BUNDLE/pi-1.6.0-dependencies.tar.gz" -C "$DEST/pi"
     tar -xzf "$BUNDLE/node-v$NODE_VERSION-darwin-arm64.tar.gz" -C "$DEST/node" --strip-components=1
     (cd "$DEST" && printf '%s\n' \
       '635c523002b6eaf897597facba703729794cb07bdb59044d5e173b07b77ff934  opencode2/package/bin/opencode' \
@@ -65,9 +65,9 @@ PY
     export HOME="$DEST/home" XDG_CONFIG_HOME="$DEST/home/config" XDG_DATA_HOME="$DEST/home/data" XDG_CACHE_HOME="$DEST/home/cache" XDG_STATE_HOME="$DEST/home/state"
     [ "$("$DEST/opencode2/package/bin/opencode" --version)" = 'opencode v2.3.2' ]
     [ "$("$DEST/claude-code/package/claude" --version)" = '2.1.329 (Claude Code)' ]
-    [ "$("$DEST/pi/node_modules/.bin/pi" --version)" = '1.5.2' ]
+    [ "$("$DEST/pi/node_modules/.bin/pi" --version)" = '1.6.0' ]
     [ "$(node --version)" = "v$NODE_VERSION" ]
-    printf 'staged: OpenCode 2.3.2, Pi 1.5.2, Claude Code 2.1.329, Node %s\n' "$NODE_VERSION"
+    printf 'staged: OpenCode 2.3.2, Pi 1.6.0, Claude Code 2.1.329, Node %s\n' "$NODE_VERSION"
     ;;
   *) echo "unknown mode: $MODE" >&2; exit 2 ;;
 esac

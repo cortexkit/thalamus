@@ -199,7 +199,7 @@ attests `thalamus-harness`.
 
 Every head attaches through its holder's plugin connection; there is no discovery file
 or direct attach listener. A Pi without a holder link remains unattached. A head attaches only from
-Pi 1.5.2, and only with Pi's compaction and cache warming switched off.
+Pi 1.6.0, and only with Pi's compaction and cache warming switched off.
 
 A Pi tool call the module keys is keyed `<Pi session id>/<assistant entry id>/<call id>`,
 by the module and the extension alike. A call a session moved in from another runner

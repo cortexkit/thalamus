@@ -42,10 +42,10 @@ a direct HTTP prompt with production-style delivery metadata. It does not run
 the Rust module or its readiness function. The ordinary swap run leaves native
 tool plugins enabled, so its native-tool count is not shipping-config parity.
 
-## Fixed-loader rehearsal (OpenCode 2.3.0 / Pi 1.5.2)
+## Fixed-loader rehearsal (OpenCode 2.3.0 / Pi 1.6.0)
 
-The loader modes use probe implementations, not the production plugin. A fixed
-entry registers stable tool/hook delegates and serializes calls into the active
+The loader modes use probe implementations, not the production plugin. The host
+loads the same entry file as implementation versions change. That entry registers stable tool/hook delegates and serializes calls into the active
 version. Its variable `import(path)` points outside the loader's directory to
 version folders containing `index.ts` and its static relative `identity.ts`
 dependency. A candidate fetches registrations before becoming active; an old

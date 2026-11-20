@@ -232,7 +232,7 @@ test("an_account_choice_during_an_outage_ends_within_its_deadline", async (t) =>
     sleep: async (ms) => { clock += ms; },
   });
   t.after(() => connection.close());
-  await connection.open(fake({ session_id: "attached", session_file: "/p/s.jsonl", cwd: "/p", pi_version: "1.5.2", model: null }));
+  await connection.open(fake({ session_id: "attached", session_file: "/p/s.jsonl", cwd: "/p", pi_version: "1.6.0", model: null }));
   installRouting({ session: (id) => (id === "attached" ? { connection } : undefined) });
   const started = clock;
   const choice = await routing("attached")!.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 2_000 });
@@ -264,7 +264,7 @@ test("an_account_choice_that_needs_a_reopen_ends_within_its_deadline", async (t)
     },
   });
   t.after(() => connection.close());
-  await connection.open(fake({ session_id: "attached", session_file: "/p/s.jsonl", cwd: "/p", pi_version: "1.5.2", model: null }));
+  await connection.open(fake({ session_id: "attached", session_file: "/p/s.jsonl", cwd: "/p", pi_version: "1.6.0", model: null }));
   installRouting({ session: (id) => (id === "attached" ? { connection } : undefined) });
   const started = performance.now();
   const choice = await routing("attached")!.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 500 });

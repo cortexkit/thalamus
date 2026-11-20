@@ -119,7 +119,7 @@ impl Hosts {
         // from (`SUPPORTED_PI_VERSIONS` in src/pi_head/open.rs).
         assert_eq!(
             version(&pi, &scratch.join("pi")),
-            "1.5.2",
+            "1.6.0",
             "{}",
             pi.display()
         );

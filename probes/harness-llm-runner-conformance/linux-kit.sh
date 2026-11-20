@@ -58,12 +58,12 @@ fi
 # 2.1.329 is staged by its fetch script, which checks the download against its pinned
 # checksums and needs the network only when the binary isn't staged yet.
 if [[ -z ${PI_BIN:-} ]]; then
-    echo "Set PI_BIN to Pi 1.5.2 (pi-extension/thalamus/node_modules/.bin/pi after npm ci)" >&2
+    echo "Set PI_BIN to Pi 1.6.0 (pi-extension/thalamus/node_modules/.bin/pi after npm ci)" >&2
     exit 2
 fi
 PI_BIN="$(realpath "$PI_BIN")"
 export PI_BIN
-[[ $("$PI_BIN" --version) == "1.5.2" ]]
+[[ $("$PI_BIN" --version) == "1.6.0" ]]
 claude_code_dir="$root/target/claude-code-linux-2.1.329"
 bash "$root/probes/claude-code-linux/fetch.sh" "$claude_code_dir"
 THALAMUS_CLAUDE_CODE_BIN="$claude_code_dir/claude"

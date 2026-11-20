@@ -1,5 +1,5 @@
-//! `session.export` on a real Pi 1.5.2 head: a head with two turns, a ride on a tool
-//! result, a plan-template send and a steer is refused while a send waits and while a turn
+//! `session.export` on a real Pi 1.6.0 head: a head with two turns, a notice delivered
+//! alongside a tool result, a plan-template send and a steer is refused while a send waits and while a turn
 //! runs, then exported held and idle. The file is a copy of Pi's journal up to its last
 //! complete line, the live journal only read, and the side file lists each send. With
 //! `THALAMUS_RECORD_DIR` set (a folder relative to the repository root), the export, its

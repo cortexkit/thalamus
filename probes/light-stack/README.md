@@ -1,6 +1,6 @@
 # Own-interface host surface measurements
 
-These fixtures run **unmodified Pi 1.5.2 and OpenCode 2.3.0 terminal UIs**, not
+These fixtures run **unmodified Pi 1.6.0 and OpenCode 2.3.0 terminal UIs**, not
 Pi RPC or an OpenCode `serve` launch. Run only on a networked Linux build server
 (`runon: "linux,4c,net"`: four Linux vCPUs with outbound network access), from
 this repository's root. No Cargo is needed.

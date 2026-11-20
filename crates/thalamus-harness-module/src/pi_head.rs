@@ -362,7 +362,7 @@ pub(crate) fn unmark_entry(entry: &mut Value) -> bool {
 /// followed by a blank line and one note per image it converted, resized or left out, each
 /// on a line of its own (`[Image: original WxH, displayed at ...]`, `[Image converted from
 /// ...]`, `[Image omitted: ...]`; `AgentSession._normalizePromptImages` in
-/// pi-coding-agent 1.5.2, for prompts and for queued messages alike).
+/// pi-coding-agent 1.6.0, for prompts and for queued messages alike).
 fn stored_as(stored: &str, given: &str) -> bool {
     stored == given
         || stored
