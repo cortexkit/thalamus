@@ -71,6 +71,371 @@ fn pi_identity(
         .identity
 }
 
+async fn structured_rig() -> Rig {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/pi_hosted/tests/real/structured_provider.py");
+    rig_with_provider("012345678".into(), Some(&script)).await
+}
+
+fn structured(mode: &str) -> Value {
+    json!({"mode":mode,"schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}})
+}
+
+async fn structured_send(
+    runner: &crate::runner::Runner,
+    owner: &crate::runner::Binding,
+    id: &str,
+    prompt: &str,
+    structured: Option<Value>,
+    first: bool,
+) -> Value {
+    let mut send =
+        json!({"send_id":id,"prompt":prompt,"model":{"provider":"probe","model":"probe"}});
+    if first {
+        send["plan"] = open_tests::head_plan(false, false, false);
+        if structured
+            .as_ref()
+            .is_some_and(|request| request["mode"] == "final_text")
+        {
+            send["tools"] = json!([]);
+        }
+    }
+    if let Some(structured) = structured {
+        send["structured_output"] = structured;
+    }
+    open_tests::went_out(runner, owner, &send).await["run_id"].clone()
+}
+
+fn journal_rows(session: &SessionRecord) -> Vec<Value> {
+    std::fs::read_to_string(journal(session))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+async fn vector(
+    runner: &crate::runner::Runner,
+    owner: &crate::runner::Binding,
+    run: &Value,
+    status: &Value,
+    name: &str,
+) {
+    let result = open_tests::call_as(runner, owner, "run.result", json!({"run_id":run}))
+        .await
+        .unwrap();
+    assert_eq!(result["structured_output"], status["structured_output"]);
+    assert_eq!(result["structured_output"]["enforcement"], "best_effort");
+    assert_eq!(result["structured_output"]["reason"], "host_unsupported");
+    if std::env::var_os("THALAMUS_PRINT_PI_STRUCTURED_VECTORS").is_some() {
+        eprintln!(
+            "PI_VECTOR {name} {}",
+            json!({"run_status":status,"run_result":result})
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_structured_submit_orders_siblings_and_ends_one_turn() {
+    let rig = structured_rig().await;
+    let (hosted, owner) = start_sessions(&rig);
+    let baseline = open_tests::captures(rig.mock.1).len();
+    let runner = open_tests::runner(&rig.f);
+    let reference = owner.session_ref().unwrap();
+    let provider = open_tests::provider(&rig.f);
+    provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"plan tool ran"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let submit_gate = open_tests::hold_submit_acceptance(&rig.f);
+    let run = structured_send(
+        &runner,
+        &owner,
+        "ordered",
+        "ordered siblings",
+        Some(structured("submit_tool")),
+        true,
+    )
+    .await;
+    let session = runner.session(&reference).unwrap().unwrap();
+    let native = &session.host.as_ref().unwrap().native_id.0;
+    let mid = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(row) = journal_rows(&session).into_iter().find(|row| {
+                row["message"]["content"]
+                    .as_array()
+                    .is_some_and(|content| content.iter().any(|part| part["id"] == "submit"))
+            }) {
+                break row["id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Pi stored its reply");
+    let exec = |value| {
+        open_tests::on_demand_request(
+            &rig.f,
+            &reference,
+            native,
+            crate::bridge::shim_v4::PI_TOOLS_EXECUTE,
+            value,
+        )
+    };
+    assert!(
+        open_tests::host(&rig.f)
+            .runs_for_test(&reference)
+            .iter()
+            .all(|run| run.accepted_submits.is_empty()),
+        "forced execute must precede acceptance"
+    );
+    let early = exec(json!({"call_id":"third","call_key":format!("{native}/{mid}/third"),"tool":"bash","args":{"command":"never run"}})).await.unwrap();
+    assert_eq!(
+        early,
+        json!({"accepted":false,"reason":"skipped_after_submit"})
+    );
+    for call in [
+        json!({"call_id":"first","tool":"bash","args":{"command":"not keyed"}}),
+        json!({"call_id":"first","call_key":format!("{native}/no-row/first"),"tool":"bash","args":{"command":"unmatched"}}),
+    ] {
+        assert_eq!(exec(call).await.unwrap()["reason"], "unmatched_call_key");
+    }
+    let pending = open_tests::call_as(&runner, &owner, "run.status", json!({"run_id":run}))
+        .await
+        .unwrap();
+    assert_eq!(pending["state"], "active", "{pending}");
+    assert!(pending.get("structured_output").is_none(), "{pending}");
+    let reopened = runner.surface_in_effect(&reference).await.unwrap();
+    assert_eq!(
+        reopened["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["name"] == "submit_result")
+            .count(),
+        1
+    );
+    gate.add_permits(1);
+    submit_gate.add_permits(1);
+    let status = ended(&runner, &owner, &run, 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        status["structured_output"]["value"],
+        json!({"answer":"accepted"}),
+        "{status}"
+    );
+    assert_eq!(
+        status["structured_output"]["skipped_siblings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{status}"
+    );
+    assert!(status["structured_output"]["skipped_siblings"]
+        .to_string()
+        .contains("ill_typed"));
+    assert_eq!(open_tests::captures(rig.mock.1).len() - baseline, 1);
+    let rows = journal_rows(&session);
+    let aborts: Vec<_> = rows
+        .iter()
+        .filter(|row| row["message"]["stopReason"] == "aborted")
+        .collect();
+    assert_eq!(aborts.len(), 1, "{rows:?}");
+    assert_eq!(aborts[0]["message"]["content"], json!([]));
+    assert!(rows
+        .iter()
+        .any(|row| row["message"]["toolCallId"] == "first"
+            && row["message"]["content"]
+                .to_string()
+                .contains("plan tool ran")));
+    assert!(rows
+        .iter()
+        .any(|row| row["message"]["toolCallId"] == "third"
+            && row["message"]["content"]
+                .to_string()
+                .contains("skipped_after_submit")));
+    let submitted = json!({"call_id":"submit","call_key":format!("{native}/{mid}/submit"),"tool":"submit_result","args":{"answer":"accepted"}});
+    let replay = exec(submitted.clone()).await.unwrap();
+    assert_eq!(replay["run_over"], true, "{replay}");
+    assert_eq!(replay, exec(submitted).await.unwrap());
+    assert_eq!(ended(&runner, &owner, &run, 1).await, status);
+    vector(&runner, &owner, &run, &status, "submit-skipped").await;
+    let display = open_tests::call_as(
+        &runner,
+        &owner,
+        "session.history",
+        json!({"form":"display","limit":100}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !display["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["mid"] == aborts[0]["id"]),
+        "{display}"
+    );
+
+    let following = structured_send(
+        &runner,
+        &owner,
+        "following",
+        "next ordinary run",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(
+        ended(&runner, &owner, &following, 30).await["state"],
+        "completed"
+    );
+    let captures = open_tests::captures(rig.mock.1).split_off(baseline);
+    assert_eq!(captures.len(), 2, "{captures:?}");
+    let names = |index: usize| {
+        captures[index]["body"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["function"]["name"] == "submit_result")
+            .count()
+    };
+    assert_eq!(names(0), 1);
+    assert_eq!(names(1), 0);
+    *provider.tool_gate.lock().unwrap() = None;
+    let ordinary =
+        exec(json!({"call_id":"id-only","tool":"bash","args":{"command":"legacy path"}}))
+            .await
+            .unwrap();
+    assert_eq!(ordinary["result"]["outcome"], "completed", "{ordinary}");
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_structured_final_text_is_validated() {
+    let rig = structured_rig().await;
+    let (hosted, owner) = start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let baseline = open_tests::captures(rig.mock.1).len();
+    for (first, prompt, validation) in [
+        (true, "final valid", "passed"),
+        (false, "unparseable final text", "failed"),
+    ] {
+        let run = structured_send(
+            &runner,
+            &owner,
+            validation,
+            prompt,
+            Some(structured("final_text")),
+            first,
+        )
+        .await;
+        let status = ended(&runner, &owner, &run, 30).await;
+        assert_eq!(status["state"], "completed", "{status}");
+        assert_eq!(
+            status["structured_output"]["validation"], validation,
+            "{status}"
+        );
+        if first {
+            assert_eq!(
+                status["structured_output"]["value"],
+                json!({"answer":"final"})
+            );
+        }
+        vector(
+            &runner,
+            &owner,
+            &run,
+            &status,
+            &format!("final-text-{validation}"),
+        )
+        .await;
+    }
+    let calls = open_tests::captures(rig.mock.1).split_off(baseline);
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|capture| capture["body"].get("tools").is_none()),
+        "{calls:?}"
+    );
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_structured_invalid_submit_does_not_end_the_turn() {
+    let rig = structured_rig().await;
+    let (hosted, owner) = start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let baseline = open_tests::captures(rig.mock.1).len();
+    for (first, prompt, validation, request_count) in [
+        (true, "invalid submit", "failed", 2),
+        (false, "corrected submit", "passed", 2),
+        (false, "no submit", "absent", 1),
+    ] {
+        let before = open_tests::captures(rig.mock.1).len();
+        let run = structured_send(
+            &runner,
+            &owner,
+            validation,
+            prompt,
+            Some(structured("submit_tool")),
+            first,
+        )
+        .await;
+        let status = ended(&runner, &owner, &run, 30).await;
+        assert_eq!(status["state"], "completed", "{status}");
+        assert_eq!(
+            status["structured_output"]["validation"], validation,
+            "{status}"
+        );
+        if validation == "failed" {
+            assert!(status["structured_output"]["errors"]
+                .to_string()
+                .contains("#/answer"));
+            assert!(status["structured_output"]["skipped_siblings"]
+                .to_string()
+                .contains("after_invalid"));
+        }
+        if validation == "passed" {
+            assert_eq!(
+                status["structured_output"]["value"],
+                json!({"answer":"corrected"})
+            );
+        }
+        assert_eq!(
+            open_tests::captures(rig.mock.1).len() - before,
+            request_count,
+            "{status}"
+        );
+        vector(
+            &runner,
+            &owner,
+            &run,
+            &status,
+            &format!("submit-{validation}"),
+        )
+        .await;
+    }
+    let calls = open_tests::captures(rig.mock.1).split_off(baseline);
+    assert!(calls
+        .iter()
+        .all(|capture| capture["body"]["tools"]
+            .as_array()
+            .is_some_and(|tools| tools
+                .iter()
+                .filter(|tool| tool["function"]["name"] == "submit_result")
+                .count()
+                == 1)));
+    hosted.shutdown().await;
+}
+
 #[cfg(target_os = "linux")]
 fn report_attach_time(rig: &Rig, session: &SessionRecord) {
     let pi = pi_identity(rig, session);

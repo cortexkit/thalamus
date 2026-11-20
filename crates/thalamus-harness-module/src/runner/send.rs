@@ -1086,7 +1086,7 @@ impl Runner {
 
         // Decode, check declaration and compile before waking or observing the host:
         // every structured-output refusal leaves the store untouched.
-        self.structured_admit(binding.harness(), &object, record.as_ref())?;
+        self.structured_admit(binding, &object, record.as_ref())?;
 
         // A top-level cache policy is checked before anything is written, the wake of a
         // parked session below included: only a planless session's creating send carries
@@ -1806,7 +1806,12 @@ impl Runner {
         let agent = crate::session_events::session_agent(scope.as_ref(), binding.stamp.as_ref());
         let structured = structured
             .as_ref()
-            .map(super::structured::Frozen::new)
+            .map(|request| {
+                super::structured::Frozen::new_for_journal(
+                    request,
+                    selected_host.journal_ordered_submits(session_ref, None),
+                )
+            })
             .transpose()?;
         let in_place = selected_host.reinstalls_in_place();
         let open_surface = in_place.then(|| {
@@ -2355,6 +2360,7 @@ impl Runner {
                 }
             }
         }
+        let structured = self.structured_admit(binding, &object, Some(&session))?;
         self.accept_boxed(
             session_ref,
             session,
@@ -2369,10 +2375,7 @@ impl Runner {
             client_message_id(&object)?,
             route_decision_id(&object)?,
             send_model,
-            super::structured::parse(&object)?
-                .as_ref()
-                .map(super::structured::Frozen::new)
-                .transpose()?,
+            structured,
             None,
             None,
             super::attachments::upload_ids(&object)?,
@@ -2849,6 +2852,7 @@ impl Runner {
                         ended_at: Some(now),
                         structured_output: None,
                         structured_request: structured_request.clone(),
+                        accepted_submits: Vec::new(),
                         rich_ui: None,
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
@@ -2882,6 +2886,7 @@ impl Runner {
                         ended_at: None,
                         structured_output: None,
                         structured_request: structured_request.clone(),
+                        accepted_submits: Vec::new(),
                         // Provisional: the head reports a run whose prompt was handed
                         // to the host as active before it lands, and its stamp then.
                         // Landing overwrites it from the plan in effect at that point.

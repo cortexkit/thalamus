@@ -516,6 +516,24 @@ pub(crate) fn runner(f: &Fixture) -> Arc<Runner> {
 }
 
 #[cfg(unix)]
+pub(crate) async fn on_demand_request(
+    f: &Fixture,
+    reference: &str,
+    native: &str,
+    path: &str,
+    value: Value,
+) -> Result<Value, &'static str> {
+    f.endpoint.request(reference, native, path, value).await
+}
+
+#[cfg(unix)]
+pub(crate) fn hold_submit_acceptance(f: &Fixture) -> Arc<tokio::sync::Semaphore> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *f.endpoint.intake.submit_gate.lock().unwrap() = Some(gate.clone());
+    gate
+}
+
+#[cfg(unix)]
 pub(crate) fn sqlite(f: &Fixture) -> Arc<cortexkit_store::SqliteStore> {
     f.store.clone()
 }

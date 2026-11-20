@@ -180,6 +180,7 @@ impl Runner {
                 reason,
                 &withdrawn,
                 Some(host),
+                Default::default(),
             )?);
         }
         Ok(ended)
@@ -196,7 +197,7 @@ impl Runner {
         reason: &str,
         unlanded: &BTreeSet<String>,
     ) -> Result<(), Error> {
-        let _guard = self.lock(reference).await;
+        let mut guard = Some(self.lock(reference).await);
         let Some(session) = self
             .store
             .snapshot(reference, |tx| tx.session::<SessionRecord>())?
@@ -213,7 +214,17 @@ impl Runner {
         else {
             return Ok(());
         };
-        self.end_held_session(reference, &session, reason, unlanded, None)?;
+        let runs = self
+            .store
+            .snapshot(reference, |tx| tx.live_runs::<RunRecord>())?;
+        let mut structured = std::collections::BTreeMap::new();
+        for run in runs.into_iter().filter(|run| run.has_journal_submits()) {
+            let attempts = self
+                .read_journal_submits(reference, &session, &run, &mut guard)
+                .await?;
+            structured.insert(run.run_id, attempts);
+        }
+        self.end_held_session(reference, &session, reason, unlanded, None, structured)?;
         self.forget_host_activity(reference);
         self.wake.notify_one();
         Ok(())
@@ -228,6 +239,7 @@ impl Runner {
         reason: &str,
         withdrawn: &BTreeSet<String>,
         shared: Option<&HeldHost>,
+        mut structured: std::collections::BTreeMap<String, Vec<super::structured::JournalSubmit>>,
     ) -> Result<Vec<String>, Error> {
         let stopping_for_update =
             self.host_drain_phase(read) == Some(super::host_drain::Phase::Stopping);
@@ -290,6 +302,11 @@ impl Runner {
                     run.state = "interrupted".into();
                     run.reason = Some(reason.to_owned());
                     run.ended_at = Some(now);
+                    if run.has_journal_submits() {
+                        run.finish_journal_submits(
+                            structured.remove(&run.run_id).unwrap_or_default(),
+                        );
+                    }
                     tx.put_run(&run.run_id, &*run)?;
                     tx.event(json!({"event": "run_ended", "run_id": run.run_id,
                             "state": run.state, "reason": run.reason}));
@@ -546,6 +563,7 @@ fn hand_over_withdrawn(
                     ended_at: None,
                     structured_output: None,
                     structured_request: None,
+                    accepted_submits: Vec::new(),
                     // Provisional, as for a send's run: landing fixes them from the plan
                     // in effect as the run starts.
                     rich_ui: super::rich_ui::for_start(session),

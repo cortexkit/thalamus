@@ -261,7 +261,7 @@ export type ToolOutcome =
   | { outcome: "cancelled" }
   | { outcome: "outcome_unknown"; code: string }
   | { outcome: "session_scope_missing" };
-export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome;
+export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome; run_over?: true;
   // For a call that settled: why the model request that follows must ask the module, when
   // something waits that only a step's answer delivers (the module's `Runner::step_asks`).
   step_asks?: string };

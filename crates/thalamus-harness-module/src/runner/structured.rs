@@ -2,10 +2,12 @@
 //! in memory; intake reconstructs the terminal result from the stored submit step,
 //! committing its calls and the run end together, including after a restart.
 mod intake;
+mod journal;
 mod lane;
 pub(super) use intake::finish_split_step;
 pub(super) use intake::finish_step;
 pub(crate) use intake::SubmitStep;
+pub(crate) use journal::{AcceptedSubmit, JournalSubmit};
 pub(super) use lane::apply_surface;
 pub(super) use lane::Submission;
 pub use lane::SubmitOrder;
@@ -81,9 +83,22 @@ pub(crate) struct Frozen {
     pub schema_jcs: String,
     pub enforcement: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_submit_tool: Option<Value>,
 }
 
 impl Frozen {
+    pub(super) fn new_for_journal(
+        request: &StructuredOutput,
+        journal: bool,
+    ) -> Result<Self, Refusal> {
+        let mut frozen = Self::new(request)?;
+        if journal {
+            frozen.journal_submit_tool = submit_tool(&frozen.request());
+        }
+        Ok(frozen)
+    }
+
     pub(super) fn new(request: &StructuredOutput) -> Result<Self, Refusal> {
         Ok(Self {
             mode: request.mode,
@@ -92,6 +107,7 @@ impl Frozen {
                 .expect("JCS is UTF-8"),
             enforcement: enforcement::BEST_EFFORT.into(),
             reason: reasons::HOST_UNSUPPORTED.into(),
+            journal_submit_tool: None,
         })
     }
 
@@ -172,6 +188,7 @@ pub(super) enum Produced<'a> {
     /// A completed `final_text` run's joined final text.
     FinalText(&'a str),
     Submit(Value),
+    UnacceptedSubmit(Value, &'a str),
 }
 
 /// The run's `structured_output` result (`run.result` and `run.status`).
@@ -191,9 +208,13 @@ pub(super) fn result(
             result
         }
     };
+    let not_accepted = match &produced {
+        Produced::UnacceptedSubmit(_, reason) => Some(*reason),
+        _ => None,
+    };
     let value = match produced {
         Produced::Nothing => return finish(base(validation::ABSENT), Vec::new()),
-        Produced::Submit(value) => value,
+        Produced::Submit(value) | Produced::UnacceptedSubmit(value, _) => value,
         Produced::FinalText(text) => match serde_json::from_str::<Value>(text) {
             Ok(value) => value,
             Err(error) => {
@@ -208,7 +229,12 @@ pub(super) fn result(
     };
     let errors = errors(&request.schema, &value);
     let result = if errors.is_empty() {
-        base(validation::PASSED).with_value(value)
+        match not_accepted {
+            Some(error) => base(validation::FAILED)
+                .with_value(value)
+                .with_errors(vec![error.to_owned()]),
+            None => base(validation::PASSED).with_value(value),
+        }
     } else {
         base(validation::FAILED)
             .with_value(value)

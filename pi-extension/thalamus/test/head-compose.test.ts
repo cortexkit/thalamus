@@ -253,6 +253,36 @@ test("the plan's tools run in the module and its system text replaces Pi's promp
   await assert.rejects(search.execute("call-2", {}, undefined, undefined, pi.ctx), /no_results/);
 });
 
+test("an accepted submit refuses only its own turn even without a run-start answer", async (t) => {
+  const submit = { name: "submit_result", input_schema: { type: "object" } };
+  let accepted = false;
+  const module = connector({ opened: { tools: [submit] }, surface: () => { throw new Error("offline"); },
+    toolReply: () => accepted ? { run_over: true, result: { outcome: "completed", result: {} } }
+      : { accepted: false, reason: "skipped_after_submit" } });
+  const host = await managedPi(t, { module });
+  const { pi, ctx } = host;
+  const execute = host.registered[0].execute;
+  const context = async () => (await pi.emit("context", { messages: [] }, ctx)).filter(Boolean);
+  let aborts = 0;
+  ctx.abort = () => { aborts++; };
+
+  await pi.emit("before_agent_start", {}, ctx);
+  await pi.emit("agent_start", {}, ctx);
+  await assert.rejects(execute("skipped", {}, undefined, undefined, ctx), /skipped_after_submit/);
+  assert.deepEqual(await context(), []);
+  accepted = true;
+  await execute("accepted", {}, undefined, undefined, ctx);
+  assert.deepEqual(await context(), [{ messages: [] }]);
+  assert.equal(aborts, 1);
+  await pi.emit("agent_end", { messages: [], willRetry: false }, ctx);
+
+  assert.deepEqual(await context(), [], "agent_end dropped the mark");
+  await pi.emit("before_agent_start", {}, ctx);
+  await pi.emit("agent_start", {}, ctx);
+  assert.deepEqual(await context(), []);
+  assert.equal(aborts, 1);
+});
+
 test("a session whose Pi helpers can't load hands nothing over, and Pi is asked to shut down", async (t) => {
   const pi = await managedPi(t, { loadHelpers: async () => { throw new Error("pi_host_package_unresolved"); } });
   assert.equal(pi.notices.length, 1);

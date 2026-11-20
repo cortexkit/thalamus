@@ -365,6 +365,21 @@ pub trait Host: Send + Sync {
     fn reinstalls_in_place(&self) -> bool {
         false
     }
+
+    /// This session's host gates structured executes by their stored reply order.
+    fn journal_ordered_submits(&self, _reference: &str, _launch: Option<&Launch>) -> bool {
+        false
+    }
+
+    /// The structured attempts on the journal path after the run's first prompt.
+    #[allow(private_interfaces)]
+    async fn journal_submit_attempts(
+        &self,
+        _content: Option<&super::store::harness_content::ContentLocator>,
+        _start: &str,
+    ) -> Result<Vec<super::structured::JournalSubmit>, crate::Error> {
+        Ok(Vec::new())
+    }
     /// Whether the runner sees each model request's tools as the host sends them (a host
     /// whose requests go through the module's gateway). Such a host's signed floor
     /// (llm-runner §11.1.1) moves only when the tools a request offers differ from the

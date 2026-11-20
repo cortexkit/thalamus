@@ -263,6 +263,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     post: (payload) => connection.events(payload), identify: identifyStored,
   }) });
   const windowHooks = registerWindow(pi, { head: managed, create, onError, fenced: () => marked(),
+    runOver: (id) => tools.runOver(id),
     settled: (ctx) => managed.started(ctx.sessionManager.getSessionId()) });
   const boundary = (event: BoundaryEvent, ctx: ExtensionContext) => markers.get(ctx.sessionManager.getSessionId())?.boundary(event, ctx.sessionManager);
   pi.on("turn_end", boundary);

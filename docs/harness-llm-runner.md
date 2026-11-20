@@ -407,10 +407,11 @@ prompt.
 
 ## Structured results (`structured_output`)
 
-On OpenCode 2 and Claude Code a send may carry `structured_output {mode, schema, name?}`
+On OpenCode 2, Claude Code and send-started Pi sessions a send may carry `structured_output {mode, schema, name?}`
 (llm-runner §9.4). The first send of a run freezes it; a later send of the same run must
-carry the same member or none, and a different one is refused naming the field. Pi sessions
-declare neither `structured_output` nor `submit_streamed_siblings`, and refuse the member.
+carry the same member or none, and a different one is refused naming the field. Pi heads
+registered with `pi-head add` do not accept the member. Pi does not advertise `structured_output` or
+`submit_streamed_siblings` until consumers pass its published response samples.
 
 - **`submit_tool`.** The run's tools gain `submit_result`, whose input schema is the
   frozen schema, in every request of the run. The run's first `submit_result` call is
@@ -449,6 +450,24 @@ On Claude Code the same rules hold, with these host differences:
 - **`final_text`.** The schema instruction is added to the system text the gateway sends
   for that run's requests.
 - **Restarts.** The commit is rebuilt from Claude Code's session file.
+
+Pi uses the order of calls in the assistant reply it writes to its journal before it
+runs any of them. On a `submit_tool` run, an execute must identify one reply row and
+one call in it. The first `submit_result` in each reply is the boundary: earlier calls
+may run; every later call is skipped, even if it arrives first or Pi rejects it before
+execute. Ordinary and `final_text` runs do not install the synthetic tool or use this
+gate.
+
+A keyed submit that passes validation is recorded before it is answered; a retry gets
+that answer again. The extension stops only that Pi turn before its next model request
+and clears the stop at turn end. Display history omits an empty aborted row only if it
+immediately follows that accepted reply's tool results. Without an accepted execute,
+the journal alone cannot prove a pass. An attempt with no tool result remains pending
+while the turn is live. At run end, the last accepted submit wins; otherwise the last
+failed attempt supplies the bounded errors, or the result is `absent` if there was no
+attempt. Pi validates the whole final assistant message for `final_text`. In both modes
+it reports `best_effort` with `host_unsupported`; it cannot ask the provider for strict
+validation.
 
 On every host, a run that ends `interrupted` because the host interrupted its own turn
 while its process kept running carries the reason `host_interrupted`. `host_exited` means

@@ -103,6 +103,7 @@ mod export;
 #[cfg(unix)]
 mod on_demand;
 pub mod open;
+pub(crate) mod structured;
 pub(crate) mod turn_end;
 
 /// How far the extension inside a Pi the module started has got with attaching it.
@@ -2288,6 +2289,23 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    #[cfg(unix)]
+    fn journal_ordered_submits(&self, reference: &str, launch: Option<&Launch>) -> bool {
+        match launch {
+            Some(launch) => launch.private_host_paths.is_some(),
+            None => self.checks_launch_model(reference),
+        }
+    }
+
+    #[allow(private_interfaces)]
+    async fn journal_submit_attempts(
+        &self,
+        content: Option<&crate::runner::store::harness_content::ContentLocator>,
+        start: &str,
+    ) -> Result<Vec<crate::runner::structured::JournalSubmit>, crate::Error> {
+        structured::attempts(content, start).await
+    }
+
     fn supervises_idle_parking(&self) -> bool {
         true
     }

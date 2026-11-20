@@ -1257,7 +1257,42 @@ impl Runner {
             }
             None => surface(&session),
         };
-        self.structured_surface(session_ref, value)
+        self.run_surface_for_start(session_ref, &session, value, true)
+    }
+
+    // Pi may start a queued prompt before the previous turn's end arrives. Its
+    // starting surface belongs to that handed prompt, not the older active run.
+    fn run_surface_for_start(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        surface: Value,
+        include_other_hosts: bool,
+    ) -> Result<Value, Refusal> {
+        if !self
+            .hosts
+            .get(&session.harness)
+            .is_some_and(|host| host.journal_ordered_submits(reference, Some(&session.launch)))
+        {
+            return if include_other_hosts {
+                self.structured_surface(reference, surface)
+            } else {
+                Ok(surface)
+            };
+        }
+        let starting = self
+            .starting_run(reference)
+            .map_err(|error| Refusal::transient(&error.to_string()))?;
+        let Some(starting) = starting else {
+            return self.structured_surface(reference, surface);
+        };
+        let run = self
+            .store
+            .snapshot(reference, |tx| tx.run_state::<RunRecord>(&starting))?;
+        Ok(match run.and_then(|run| run.structured_request) {
+            Some(request) => super::structured::apply_surface(surface, &request),
+            None => surface,
+        })
     }
 
     /// The session's surface in effect, offering no pending change: what a later model
@@ -1413,7 +1448,7 @@ impl Runner {
             }
             tracing::info!(target: "runner", session = %session_ref, generation,
                 "an install report named no pending change; answered the surface in effect");
-            return Ok(surface(&session));
+            return self.run_surface_for_start(session_ref, &session, surface(&session), false);
         };
         tracing::info!(target: "runner", session = %session_ref, generation, verified,
             "the host reported installing a plan change in place");
@@ -1428,7 +1463,7 @@ impl Runner {
                         .make_mut()
                         .insert(HOST_TOOLS.into(), (**definitions).clone());
                 }
-                surface(&applied)
+                self.run_surface_for_start(session_ref, &applied, surface(&applied), false)?
             };
             // The change applies to the run the host is starting, which the runner holds
             // active only once that run's prompt lands. A run it holds active that already
@@ -1484,7 +1519,8 @@ impl Runner {
                 .starting_run(session_ref)
                 .map_err(|error| Refusal::transient(&error.to_string()))?;
         }
-        let mut answer = surface(&session);
+        let mut answer =
+            self.run_surface_for_start(session_ref, &session, surface(&session), false)?;
         if pending.required {
             answer["abort"] =
                 json!(cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED);

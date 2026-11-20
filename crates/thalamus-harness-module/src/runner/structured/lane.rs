@@ -83,7 +83,7 @@ impl Runner {
                 }
             }
         }
-        self.structured_admit(binding.harness(), object, session.as_ref())?;
+        self.structured_admit(binding, object, session.as_ref())?;
         let steer = object.get("delivery").and_then(Value::as_str) == Some("steer")
             || object
                 .get("delivery_order")
@@ -110,7 +110,7 @@ impl Runner {
 
     pub(in crate::runner) fn structured_admit(
         &self,
-        harness: &str,
+        binding: &crate::runner::Binding,
         object: &Map<String, Value>,
         session: Option<&SessionRecord>,
     ) -> Result<Option<Frozen>, Refusal> {
@@ -129,11 +129,19 @@ impl Runner {
                 }
             })
             .unwrap_or_default();
+        let journal_order = self.hosts.get(binding.harness()).is_some_and(|host| {
+            binding.session_ref().is_ok_and(|reference| {
+                host.journal_ordered_submits(&reference, session.map(|s| &s.launch))
+            })
+        });
         request
-            .check(self.structured_enabled(harness), &tools)
+            .check(
+                self.structured_enabled(binding.harness()) || journal_order,
+                &tools,
+            )
             .map_err(Refusal::invalid)?;
         admit(&request, &tools)?;
-        Frozen::new(&request).map(Some)
+        Frozen::new_for_journal(&request, journal_order).map(Some)
     }
 
     pub(in crate::runner) fn structured_run(
@@ -328,7 +336,11 @@ impl Runner {
 }
 
 pub(in crate::runner) fn apply_surface(mut surface: Value, frozen: &Frozen) -> Value {
-    if let Some(tool) = submit_tool(&frozen.request()) {
+    if let Some(tool) = frozen
+        .journal_submit_tool
+        .clone()
+        .or_else(|| submit_tool(&frozen.request()))
+    {
         let tools = surface["tools"].as_array_mut().expect("surface has tools");
         tools.retain(|tool| tool["name"] != SUBMIT_RESULT_TOOL);
         tools.push(tool);

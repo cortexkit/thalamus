@@ -732,18 +732,25 @@ impl Endpoint {
                 // so the journal is read here, beside the call: the compaction provider
                 // hears of the reply while the call runs, and a view it hands over is in
                 // place for the request after the call.
-                if path == shim_v4::PI_TOOLS_EXECUTE {
-                    self.read_later(reference);
-                }
                 let record = self
                     .runner
                     .session(reference)
                     .map_err(|_| "shim_unavailable")?
                     .ok_or("session_missing")?;
+                if path == shim_v4::PI_TOOLS_EXECUTE {
+                    if record.launch.private_host_paths.is_some() {
+                        if let Some(answer) =
+                            self.gate_submit_execute(reference, session, &value).await?
+                        {
+                            return Ok(answer);
+                        }
+                    }
+                    self.read_later(reference);
+                }
                 let host: Arc<dyn crate::runner::host::Host> = self.host.clone();
                 let mut answer = self
                     .tools
-                    .call(
+                    .call_after_structured_gate(
                         crate::native_tools::NoticeTarget::Host(host, record.key),
                         reference,
                         session,

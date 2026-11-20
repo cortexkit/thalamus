@@ -1735,6 +1735,7 @@ impl Runner {
                         ended_at: None,
                         structured_output: None,
                         structured_request: send.structured_request.clone(),
+                        accepted_submits: Vec::new(),
                         // Provisional, as for a send's run: the head reports a run whose
                         // prompt was handed to the host as active before it lands, and
                         // its stamp then. Landing overwrites it from the plan in effect.
@@ -2914,8 +2915,6 @@ impl Runner {
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
         {
-            // No host offers `submit_result` (only OpenCode 1's plugin did, from the
-            // launch's `submit` definition), so no run ends by a counted submission here.
             let mut runner_made = false;
             let ended = if ceiling.is_some() {
                 Some(("context_ceiling".to_owned(), None))
@@ -3183,7 +3182,12 @@ impl Runner {
                     host_failed.insert(run.run_id.clone());
                 }
                 run.ended_at = Some(now);
-                if let Some(frozen) = &run.structured_request {
+                if run.has_journal_submits() {
+                    let attempts = self
+                        .read_journal_submits(session_ref, &session, run, guard)
+                        .await?;
+                    run.finish_journal_submits(attempts);
+                } else if let Some(frozen) = &run.structured_request {
                     let text = rows
                         .as_ref()
                         .zip(attribution.as_ref())
@@ -3381,6 +3385,7 @@ impl Runner {
                 ended_at: None,
                 structured_output: None,
                 structured_request: None,
+                accepted_submits: Vec::new(),
                 // Provisional, as for a send's run: landing fixes them from the plan in
                 // effect as the run starts.
                 rich_ui: super::rich_ui::for_start(&session),
@@ -4393,6 +4398,7 @@ impl Runner {
                         ended_at: None,
                         structured_output: None,
                         structured_request: send.structured_request.clone(),
+                        accepted_submits: Vec::new(),
                         // Provisional, as for a send's run: landing fixes them from the
                         // plan in effect as the run starts.
                         rich_ui: super::rich_ui::for_start(session),

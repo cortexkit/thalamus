@@ -257,6 +257,10 @@ async fn rig() -> Rig {
 }
 
 async fn rig_with_commit(commit: String) -> Rig {
+    rig_with_provider(commit, None).await
+}
+
+async fn rig_with_provider(commit: String, script: Option<&Path>) -> Rig {
     let pi = std::fs::canonicalize(std::env::var("PI_BIN").expect("PI_BIN names the pi binary"))
         .unwrap();
     let _ = tracing_subscriber::fmt()
@@ -271,7 +275,10 @@ async fn rig_with_commit(commit: String) -> Rig {
     let f = open_tests::fixture();
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    let mock = Mock::start(&repo);
+    let mock = match script {
+        Some(script) => Mock::start_script(script),
+        None => Mock::start(&repo),
+    };
     let node = node_dir();
 
     // The head's agent folder as a head needs it, plus the stand-in model.

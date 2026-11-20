@@ -1018,6 +1018,9 @@ pub(crate) fn groups_for_harness(harness: &str) -> &'static [&'static str] {
 
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
+    if harness == crate::pi_head::HARNESS && PI_STRUCTURED_GROUPS.contains(&group) {
+        return PI_STRUCTURED_OUTPUT_DECLARED;
+    }
     if group == groups::FORK_EFFORT {
         return fork::effort::declared(harness);
     }
@@ -1028,6 +1031,10 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 /// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
 /// §9.24): every build does, now that the conformance kit's promotion cases pass.
 const SEND_PROMOTE_DECLARED: bool = true;
+// Pi's result readers must accept its published samples before these are advertised.
+const PI_STRUCTURED_OUTPUT_DECLARED: bool = false;
+const PI_STRUCTURED_GROUPS: &[&str] =
+    &[groups::STRUCTURED_OUTPUT, groups::SUBMIT_STREAMED_SIBLINGS];
 
 /// `list`, a host's ops or capability groups, as this build declares them: without
 /// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`]. Anything that
@@ -1050,6 +1057,9 @@ fn as_declared(list: &[&'static str]) -> Vec<String> {
 
 pub(crate) fn declared_host_groups(harness: &str) -> Vec<&'static str> {
     let mut capabilities = declared(groups_for_harness(harness));
+    if harness == crate::pi_head::HARNESS && PI_STRUCTURED_OUTPUT_DECLARED {
+        capabilities.extend_from_slice(PI_STRUCTURED_GROUPS);
+    }
     if fork::effort::declared(harness) {
         capabilities.push(groups::FORK_EFFORT);
     }
@@ -1794,6 +1804,9 @@ pub(crate) struct RunRecord {
     /// ignored by older builds, so this addition does not raise the store version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_request: Option<structured::Frozen>,
+    /// Accepted journal-ordered submits, committed before the execute is answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_submits: Vec<structured::AcceptedSubmit>,
     /// The rich UI stamp of the plan in effect when the run started, fixed then: a
     /// later plan change never restamps it. Absent for an unstamped plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]

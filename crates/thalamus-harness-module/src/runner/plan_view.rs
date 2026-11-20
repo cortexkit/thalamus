@@ -236,7 +236,22 @@ fn plan_tools(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let definitions: Vec<_> = if session.harness == crate::pi_head::HARNESS {
-        pi_definitions(definitions, pi_order.ok_or_else(pi_order_unrecorded)?)?
+        let order = pi_order.ok_or_else(pi_order_unrecorded)?;
+        let synthetic = cortexkit_role_llm_runner::structured_output::SUBMIT_RESULT_TOOL;
+        if session.launch.private_host_paths.is_some()
+            && order.iter().any(|name| name == synthetic)
+            && !definitions.iter().any(|tool| tool["name"] == synthetic)
+        {
+            // The temporary run tool is not part of the session's applied plan.
+            let plan: Vec<_> = order
+                .iter()
+                .filter(|name| *name != synthetic)
+                .cloned()
+                .collect();
+            pi_definitions(definitions, &plan)?
+        } else {
+            pi_definitions(definitions, order)?
+        }
     } else {
         definitions.iter().collect()
     };

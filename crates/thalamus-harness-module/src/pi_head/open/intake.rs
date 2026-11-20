@@ -87,6 +87,8 @@ impl JournalTurn {
 #[derive(Default)]
 pub(in crate::pi_head) struct Intake {
     readers: Mutex<BTreeMap<String, Shared>>,
+    #[cfg(test)]
+    pub(super) submit_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// How many store writes took entries in, for the test that a long catch-up is
     /// stored in pieces.
     #[cfg(test)]
@@ -161,6 +163,75 @@ async fn read<T: Send + 'static>(
 }
 
 impl Endpoint {
+    pub(super) async fn gate_submit_execute(
+        &self,
+        reference: &str,
+        session: &str,
+        value: &Value,
+    ) -> Result<Option<Value>, &'static str> {
+        use crate::pi_head::structured::{self, Order};
+        use cortexkit_role_llm_runner::structured_output::SUBMIT_RESULT_TOOL;
+        let identity = structured::key(session, value);
+        let mid = identity.map(|(_, mid)| mid);
+        let Some(run) = self.runner.journal_submit_run(reference, mid)? else {
+            return Ok(None);
+        };
+        let unmatched = || Some(json!({"accepted":false,"reason":"unmatched_call_key"}));
+        let Some((key, mid)) = identity else {
+            return Ok(unmatched());
+        };
+        let tool = value["tool"].as_str().ok_or("invalid_request")?;
+        if tool == SUBMIT_RESULT_TOOL {
+            if let Some(answer) = run.journal_submit_answer(key, &value["args"]) {
+                return Ok(Some(answer));
+            }
+        }
+        // Store the reply's assignment before answering a new execute. In particular,
+        // a keyed request can't attach a reply from an earlier turn to the live run.
+        self.take_in(reference, false).await?;
+        let Some(run) = self.runner.journal_submit_run(reference, Some(mid))? else {
+            return Ok(unmatched());
+        };
+        let Some(start) = run.start_message.clone() else {
+            return Ok(unmatched());
+        };
+        let Some((reader, bound_session)) = self.reader(reference)? else {
+            return Ok(unmatched());
+        };
+        if bound_session != session {
+            return Ok(unmatched());
+        }
+        let journal = reader.lock().await.journal.clone();
+        let path = read(&journal, move |journal| journal.path_after(Some(&start))).await?;
+        let Some(path) = path else {
+            return Ok(unmatched());
+        };
+        let call = value["call_id"].as_str().ok_or("invalid_request")?;
+        match structured::order(&path, mid, call, tool) {
+            Some(Order::After) => Ok(Some(
+                json!({"accepted":false,"reason":"skipped_after_submit"}),
+            )),
+            Some(Order::Before) if self.runner.owns_submit_reply(reference, &run, mid)? => Ok(None),
+            Some(Order::Counted(position, args)) if args == &value["args"] => {
+                #[cfg(test)]
+                {
+                    let gate = self.intake.submit_gate.lock().unwrap().clone();
+                    if let Some(gate) = gate {
+                        gate.acquire()
+                            .await
+                            .expect("submit test gate stays open")
+                            .forget();
+                    }
+                }
+                self.runner
+                    .accept_journal_submit(reference, &run.run_id, key, mid, position, args)
+                    .await
+                    .map(Some)
+            }
+            _ => Ok(unmatched()),
+        }
+    }
+
     /// `reference`'s reader, and the session's id in Pi.
     fn reader(&self, reference: &str) -> Result<Option<(ReaderRef, String)>, &'static str> {
         let record = self

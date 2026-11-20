@@ -181,6 +181,9 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
   const registered = new Map<string, string>();
   // Per session, the surface the next run uses.
   const surfaces = new Map<string | undefined, Surface>();
+  // Capture the local turn before awaiting execute. A reply that comes back after
+  // agent_end must not stop a later turn, even if the surface fetch failed.
+  const turns = new Map<string, { over: boolean }>();
   // pi-schema, loaded once when the first plan tool is installed: `{lib}`, or `{error}`
   // when it couldn't be loaded. Every run's start waits for it, so a call never finds it
   // still loading.
@@ -220,6 +223,7 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
           const sessionId = ctx.sessionManager.getSessionId();
           const current = session(sessionId);
           if (!current) throw new Error("thalamus_session_detached");
+          const turn = turns.get(sessionId);
           // The module records the call's dispatch under its key, which every reader of
           // the session is served; a call whose reply can't be found goes by its id alone.
           const key = callKey(ctx.sessionManager, sessionId, toolCallId);
@@ -255,7 +259,10 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
             }
             if (reply?.accepted === false) throw new Error(reply.reason ?? "tool_refused");
             const outcome = reply?.result;
-            if (outcome?.outcome === "completed") return piResult(outcome.result);
+            if (outcome?.outcome === "completed") {
+              if (reply?.run_over === true && turn) turn.over = true;
+              return piResult(outcome.result);
+            }
             // The call ended without a result. Pi records the throw as a failed call,
             // and the model reads this text as the error result.
             if (outcome?.outcome === "provider_unavailable") throw new Error(`provider_unavailable: ${tool.module_id ?? "unknown"}`);
@@ -307,7 +314,8 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
       onRunCache(id!, raw?.cache);
       const answered = readSurface(raw);
       if (answered) {
-        if (answered.install || answered.generation !== surface.generation) {
+        if (answered.install || answered.generation !== surface.generation
+          || JSON.stringify(answered.tools) !== JSON.stringify(surface.tools)) {
           install(answered.tools);
           if (!answered.install) attached.connection.setToolOrder({ generation: answered.generation, names: pi.getActiveTools() });
         }
@@ -377,6 +385,7 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
     const id = ctx.sessionManager.getSessionId();
     const attached = session(id);
     const surface = surfaces.get(id);
+    if (attached) turns.set(id, { over: false });
     if (!attached || !surface?.install) return;
     // Pi keeps surviving tools in their slots and appends newly active ones. The
     // plan's input order can't stand in for Pi's active loadout.
@@ -416,11 +425,14 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
       attached.connection.setToolOrder({ generation: surface.generation, names });
     }
   });
+  const endTurn = (_event: unknown, ctx: ExtensionContext) => { turns.delete(ctx.sessionManager.getSessionId()); };
+  pi.on("agent_end", endTurn);
+  pi.on("session_shutdown", endTurn);
   // The system text the session's current run went out with (`before_agent_start`
   // above), for a fork's copy of one of its requests (head/forks.ts).
   const systemText = (id: string) => {
     const text = surfaces.get(id)?.system_text;
     return typeof text === "string" ? text : undefined;
   };
-  return { attached, systemText };
+  return { attached, systemText, runOver: (id: string) => turns.get(id)?.over === true };
 }

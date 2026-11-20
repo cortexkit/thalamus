@@ -799,12 +799,29 @@ impl Runner {
                 break;
             }
             for message in messages {
+                let submit_abort = request.form() == HistoryForm::Display
+                    && crate::pi_head::structured::empty_abort(&message["message"]);
                 let message: ReadMessage = serde_json::from_value(message)
                     .map_err(|_| Refusal::transient("history entry unavailable"))?;
                 if message.ordinal >= to {
                     return Ok((out, blocked));
                 }
                 next = message.ordinal + 1;
+                if submit_abort {
+                    if let Some(run) = &message.run {
+                        if self.store.snapshot(reference, |tx| {
+                            Ok(tx
+                                .run_state::<super::RunRecord>(&run.run_id)?
+                                .is_some_and(|run| {
+                                    run.accepted_submits.iter().any(|submit| {
+                                        submit.omit_abort.as_deref() == Some(&message.mid)
+                                    })
+                                }))
+                        })? {
+                            continue;
+                        }
+                    }
+                }
                 let role = message.role.clone().unwrap_or_default();
                 let entry = HistoryEntry::from_read(message)
                     .ok_or_else(|| Refusal::transient("history entry has no creation time"))?;

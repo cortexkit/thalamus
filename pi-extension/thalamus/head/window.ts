@@ -64,7 +64,7 @@ export type ActiveWindow = {
 };
 
 export function registerWindow(pi: ExtensionAPI,
-  { head, create, onError = () => {}, now = Date.now, fenced = () => false, settled = () => Promise.resolve() }: {
+  { head, create, onError = () => {}, now = Date.now, fenced = () => false, settled = () => Promise.resolve(), runOver = () => false }: {
     head: Head;
     create: (session: HeadSession & { sessionID: string }) => ActiveWindow | undefined;
     onError?: (error: unknown) => void;
@@ -75,6 +75,7 @@ export function registerWindow(pi: ExtensionAPI,
     fenced?: (ctx: ExtensionContext) => boolean;
     // Settles once the session's attach, if one is still in progress, has settled.
     settled?: (ctx: ExtensionContext) => Promise<unknown>;
+    runOver?: (session: string) => boolean;
   }) {
   const windows = new Map<string, { connection: HeadSession["connection"]; window: ActiveWindow | undefined }>();
   function active(ctx: ExtensionContext) {
@@ -133,6 +134,7 @@ export function registerWindow(pi: ExtensionAPI,
     return rendered.then(report, (error) => refuse(ctx, error));
   }
   pi.on("context", (event, ctx) => {
+    if (runOver(ctx.sessionManager.getSessionId())) return refuse(ctx, failure("thalamus_submit_done"));
     const window = active(ctx);
     if (window) return serve(window, event, ctx);
     if (!fenced(ctx)) return undefined;
