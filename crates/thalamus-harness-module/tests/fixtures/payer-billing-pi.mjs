@@ -20,7 +20,8 @@ export default function payerBillingStandIn(pi) {
     const usage = message.usage ?? {};
     const report = {
       kind: "billing",
-      attempt_id: `pi-stand-in-${session}-${sent}`,
+      // The same session may reopen in another process with its counter reset.
+      attempt_id: `pi-stand-in-${session}-${process.pid}-${sent}`,
       request_kind: "primary",
       credential_id: "vault:stand-in",
       account_id: "acct-stand-in",

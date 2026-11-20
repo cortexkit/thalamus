@@ -121,11 +121,14 @@ async fn real_pi_session_turn_survives_module_restart() {
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
     let rig = rig_with_commit("012345678".into()).await;
+    let payer_provider = Mock::start_script(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi-payer-provider.py"),
+    );
     // Keep the listed head: its native journal must not be named in this manifest.
     let agent = crate::pi_hosted::sessions::prepare_agent(&rig.data, None).unwrap();
     std::fs::write(
         agent.join("models.json"),
-        probe_models(rig.mock.1).to_string(),
+        probe_models(payer_provider.1).to_string(),
     )
     .unwrap();
     std::fs::write(agent.join("settings.json"), json!({
@@ -177,13 +180,12 @@ async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
         .into_iter()
         .enumerate()
     {
-        let turn = open_tests::went_out(
-            &runner,
-            &owner,
-            &json!({"send_id":format!("sample-{index}"),
-            "prompt":prompt, "tools":[], "model":{"provider":"probe", "model":"probe"}}),
-        )
-        .await;
+        let mut send = json!({"send_id":format!("sample-{index}"), "prompt":prompt});
+        if index == 0 {
+            send["tools"] = json!([]);
+            send["model"] = json!({"provider":"probe", "model":"probe"});
+        }
+        let turn = open_tests::went_out(&runner, &owner, &send).await;
         let end = ended(&runner, &owner, &turn["run_id"], 60).await;
         assert_eq!(end["state"], "completed", "{end}");
         until("the Pi call's payer row", 60, &rig.stderr, || {

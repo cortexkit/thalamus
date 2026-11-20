@@ -22,8 +22,12 @@ struct Mock(std::process::Child, u16);
 
 impl Mock {
     fn start(repo: &Path) -> Self {
+        Self::start_script(&repo.join("probes/pi/mock_provider.py"))
+    }
+
+    fn start_script(script: &Path) -> Self {
         let mut child = Command::new("python3")
-            .arg(repo.join("probes/pi/mock_provider.py"))
+            .arg(script)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
