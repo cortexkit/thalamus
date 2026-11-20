@@ -81,7 +81,7 @@ fn converter_of_partial_config_writes_old_effective_values_and_preserves_card_fa
         "opencode2": {
             "executable": "/bin/opencode", "plugin": "/plugin",
             "providers": {"enabled_providers": [], "model": "fixture/example", "provider": {"fixture": {"option": 3}}},
-            "hosts": {"env": {"SUBC_OTHER_CARD_SETTING": "kept", "CLAUSTRUM_SUBC_CONNECTION": "removed"}}
+            "hosts": {"env": {"OPENCODE_OPENAI_AUTH_FILE": "kept", "CUSTOM_OUTPUT_DIR": "/custom", "CLAUSTRUM_SUBC_CONNECTION": "removed"}}
         },
         "pi": {
             "fork_tools": true, "drain_max_minutes": null,
@@ -103,9 +103,9 @@ fn converter_of_partial_config_writes_old_effective_values_and_preserves_card_fa
             "opencode2": {
                 "executable": "/bin/opencode", "plugin": "/plugin",
                 "providers": {"model": "fixture/example", "provider": {"fixture": {"option": 3}}},
-                "hosts": {"env": {"SUBC_OTHER_CARD_SETTING": "kept"}}
+                "hosts": {"env": {"OPENCODE_OPENAI_AUTH_FILE": "kept"}}
             },
-            "pi": {"hosted_heads": {"pi": "/bin/pi", "node": "/bin", "env": {"STATE_DIR": "/state"}}}
+            "pi": {"hosted_heads": {"pi": "/bin/pi", "node": "/bin", "env": {}}}
         })
     );
     let user: Value = serde_json::from_slice(&fs::read(&rig.user).unwrap()).unwrap();
@@ -114,9 +114,9 @@ fn converter_of_partial_config_writes_old_effective_values_and_preserves_card_fa
         json!({
             "carry_containment": false,
             "payer": {"declare": ["pi", "claude_code", "opencode"]},
-            "opencode2": {"enabled": true, "fork_tools": false, "drain_max_minutes": 10, "enabled_providers": [], "env": {}},
-            "pi": {"enabled": true, "fork_tools": true, "drain_max_minutes": 10, "env": {}},
-            "claude_code": {"enabled": false, "fork_tools": false}
+            "opencode2": {"enabled": true, "enabled_providers": [], "env": {"CUSTOM_OUTPUT_DIR": "/custom"}},
+            "pi": {"enabled": true, "fork_tools": true, "drain_max_minutes": 10, "env": {"STATE_DIR": "/state"}},
+            "claude_code": {"enabled": false}
         })
     );
 }
@@ -134,9 +134,9 @@ fn converter_uses_old_defaults_when_the_combined_file_was_empty_or_null() {
             user,
             json!({
                 "carry_containment": false, "payer": {"declare": ["claude_code"]},
-                "opencode2": {"enabled": false, "fork_tools": false, "drain_max_minutes": 10, "env": {}},
-                "pi": {"enabled": false, "fork_tools": false, "drain_max_minutes": 10, "env": {}},
-                "claude_code": {"enabled": false, "fork_tools": false}
+                "opencode2": {"enabled": false},
+                "pi": {"enabled": false},
+                "claude_code": {"enabled": false}
             })
         );
         assert_eq!(
@@ -144,6 +144,32 @@ fn converter_uses_old_defaults_when_the_combined_file_was_empty_or_null() {
             "{\n  \"format\": 2\n}\n"
         );
     }
+}
+
+#[test]
+fn converter_leaves_omitted_fork_tools_to_the_settings_schema() {
+    let rig = Rig::new(br#"{"opencode2":{},"pi":{},"claude_code":{"fork_tools":false}}"#);
+    rig.run().unwrap();
+    let user: Value = serde_json::from_slice(&fs::read(&rig.user).unwrap()).unwrap();
+    assert_eq!(user["opencode2"], json!({"enabled":true}));
+    assert_eq!(user["pi"], json!({"enabled":true}));
+    assert_eq!(
+        user["claude_code"],
+        json!({"enabled":true,"fork_tools":false})
+    );
+    let loaded = settings::read(&rig.user).unwrap();
+    let schema = settings::schema();
+    for (host, actual) in [
+        ("opencode2", loaded.opencode2.fork_tools),
+        ("pi", loaded.pi.fork_tools),
+    ] {
+        assert!(actual);
+        assert_eq!(
+            schema["properties"][host]["properties"]["fork_tools"]["default"],
+            actual
+        );
+    }
+    assert!(!loaded.claude_code.fork_tools);
 }
 
 #[test]
@@ -183,6 +209,10 @@ fn converter_refuses_unknown_auth_and_invalid_user_fields_before_any_write() {
         (
             json!({"pi":{"drain_max_minutes":61}}),
             "/pi/drain_max_minutes",
+        ),
+        (
+            json!({"pi":{"hosted_heads":{"env":{"BASH_ENV":"secret-value"}}}}),
+            "/pi/env/BASH_ENV",
         ),
         (
             json!({"opencode2":{"providers":{"enabled_providers":["UPPER"]}}}),
@@ -333,7 +363,7 @@ fn converter_logs_only_pointers_and_preserves_user_edits_after_rollback() {
             .with_ansi(false)
             .finish(),
     );
-    let old = br#"{"carry_containment":true,"opencode2":{"hosts":{"env":{"CARD_DIR":"card-value-sentinel"}},"providers":{"enabled_providers":["probe"]}}}"#;
+    let old = br#"{"carry_containment":true,"opencode2":{"hosts":{"env":{"CUSTOM_DIR":"legacy-value-sentinel","OPENCODE_OPENAI_AUTH_FILE":"card-value-sentinel"}},"providers":{"enabled_providers":["probe"]}}}"#;
     let rig = Rig::new(old);
     fs::write(&rig.backup, old).unwrap();
     let edited = br#"// keep the user's comment
@@ -345,7 +375,7 @@ fn converter_logs_only_pointers_and_preserves_user_edits_after_rollback() {
     let deployment: Value = serde_json::from_slice(&fs::read(&rig.deployment).unwrap()).unwrap();
     assert_eq!(
         deployment,
-        json!({"format": 2, "opencode2": {"hosts": {"env": {"CARD_DIR": "card-value-sentinel"}}}})
+        json!({"format": 2, "opencode2": {"hosts": {"env": {"OPENCODE_OPENAI_AUTH_FILE": "card-value-sentinel"}}}})
     );
 
     let refused = Rig::new(br#"{"opencode2":{"hosts":{"auth":{"name":"auth-value-sentinel"}}}}"#);
@@ -357,6 +387,7 @@ fn converter_logs_only_pointers_and_preserves_user_edits_after_rollback() {
     for at in [
         "/carry_containment",
         "/opencode2/providers/enabled_providers",
+        "/opencode2/hosts/env/CUSTOM_DIR",
     ] {
         assert!(
             log.lines()

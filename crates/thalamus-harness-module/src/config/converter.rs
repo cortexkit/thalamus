@@ -79,7 +79,7 @@ fn convert_between_writes(
     boundary(WriteBoundary::AfterDeployment)?;
     if existing.is_some_and(|bytes| bytes != user_text.as_bytes()) {
         for at in plan.superseded {
-            tracing::info!(target: "settings", pointer = at, action = "superseded",
+            tracing::info!(target: "settings", pointer = %at, action = "superseded",
                 reason = "using existing user settings instead of the legacy value");
         }
     }
@@ -170,7 +170,7 @@ fn publish(path: &Path, bytes: &[u8], how: Publish<'_>) -> Result<(), FileProble
 struct Plan {
     deployment: Value,
     user: Value,
-    superseded: Vec<&'static str>,
+    superseded: Vec<String>,
 }
 
 fn plan(mut deployment: Value) -> Result<Plan, Problem> {
@@ -260,10 +260,10 @@ fn take(
     fields: &mut Map<String, Value>,
     key: &str,
     at: &'static str,
-    superseded: &mut Vec<&'static str>,
+    superseded: &mut Vec<String>,
 ) -> Option<Value> {
     let value = fields.remove(key)?;
-    superseded.push(at);
+    superseded.push(at.into());
     Some(value)
 }
 
@@ -288,9 +288,9 @@ fn payer_declarations(payer: Option<Value>) -> Value {
 
 fn opencode_settings(
     config: Option<&mut Value>,
-    superseded: &mut Vec<&'static str>,
+    superseded: &mut Vec<String>,
 ) -> Result<Value, Problem> {
-    let mut user = draining_host(config.is_some());
+    let mut user = json!({"enabled": config.is_some()});
     if let Some(config) = config {
         let host = object(
             config,
@@ -310,9 +310,11 @@ fn opencode_settings(
             ("drain_max_minutes", "/opencode2/drain_max_minutes"),
         ] {
             if let Some(value) = take(host, key, at, superseded) {
-                if key != "drain_max_minutes" || !value.is_null() {
-                    user[key] = value;
-                }
+                user[key] = if key == "drain_max_minutes" {
+                    legacy_drain(value)
+                } else {
+                    value
+                };
             }
         }
         if let Some(providers) = host.get_mut("providers") {
@@ -359,17 +361,14 @@ fn opencode_settings(
                     )?;
                 }
             }
-            strip_vault_names(hosts, "/opencode2/hosts/env")?;
+            move_user_env(hosts, "/opencode2/hosts/env", &mut user, superseded)?;
         }
     }
     Ok(user)
 }
 
-fn pi_settings(
-    config: Option<&mut Value>,
-    superseded: &mut Vec<&'static str>,
-) -> Result<Value, Problem> {
-    let mut user = draining_host(config.is_some());
+fn pi_settings(config: Option<&mut Value>, superseded: &mut Vec<String>) -> Result<Value, Problem> {
+    let mut user = json!({"enabled": config.is_some()});
     if let Some(config) = config {
         let host = object(
             config,
@@ -384,10 +383,8 @@ fn pi_settings(
             "drain_max_minutes",
             "/pi/drain_max_minutes",
             superseded,
-        )
-        .filter(|v| !v.is_null())
-        {
-            user["drain_max_minutes"] = drain;
+        ) {
+            user["drain_max_minutes"] = legacy_drain(drain);
         }
         if let Some(heads) = host.get_mut("hosted_heads").filter(|v| !v.is_null()) {
             let heads = object(
@@ -395,45 +392,78 @@ fn pi_settings(
                 "/pi/hosted_heads",
                 &["pi", "node", "loader", "env", "cache_policy"],
             )?;
-            strip_vault_names(heads, "/pi/hosted_heads/env")?;
+            move_user_env(heads, "/pi/hosted_heads/env", &mut user, superseded)?;
         }
     }
     Ok(user)
 }
 
-fn draining_host(enabled: bool) -> Value {
-    json!({"enabled": enabled, "fork_tools": false, "drain_max_minutes": super::default_drain_max_minutes(), "env": {}})
+fn legacy_drain(value: Value) -> Value {
+    if value.is_null() {
+        json!(10)
+    } else {
+        value
+    }
 }
 
 fn claude_settings(
     config: Option<&mut Value>,
-    superseded: &mut Vec<&'static str>,
+    superseded: &mut Vec<String>,
 ) -> Result<Value, Problem> {
-    let enabled = config.is_some();
-    let fork = if let Some(config) = config {
+    let mut user = json!({"enabled": config.is_some()});
+    if let Some(config) = config {
         let host = object(
             config,
             "/claude_code",
             &["executable", "plugin", "version", "fork_tools"],
         )?;
-        take(host, "fork_tools", "/claude_code/fork_tools", superseded)
-    } else {
-        None
-    };
-    Ok(json!({"enabled": enabled, "fork_tools": fork.unwrap_or(Value::Bool(false))}))
+        if let Some(fork) = take(host, "fork_tools", "/claude_code/fork_tools", superseded) {
+            user["fork_tools"] = fork;
+        }
+    }
+    Ok(user)
 }
 
-fn strip_vault_names(host: &mut Map<String, Value>, at: &str) -> Result<(), Problem> {
+const REMOVED_VAULT_ENV: &[&str] = &[
+    "CLAUSTRUM_SUBC_CONNECTION",
+    "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE",
+    "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE",
+];
+
+// The deployment script sets these paths alongside the sign-in plugins that use them.
+// Retired direct-vault names are removed even if the deployment script used to set them.
+const CARD_STATE_ENV: &[&str] = &[
+    "OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR",
+    "OPENCODE_OPENAI_AUTH_FILE",
+    "OPENCODE_OPENAI_AUTH_STATE_FILE",
+    "OPENCODE_CLAUSTRUM_AUTH_STATE_DIR",
+    "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE",
+];
+
+fn move_user_env(
+    host: &mut Map<String, Value>,
+    at: &str,
+    user: &mut Value,
+    superseded: &mut Vec<String>,
+) -> Result<(), Problem> {
     if let Some(env) = host.get_mut("env") {
         let env = env
             .as_object_mut()
             .ok_or_else(|| Problem::new(at, "expected an object"))?;
-        for name in [
-            "CLAUSTRUM_SUBC_CONNECTION",
-            "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE",
-            "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE",
-        ] {
-            env.remove(name);
+        let mut user_env = Map::new();
+        for (name, value) in std::mem::take(env) {
+            if REMOVED_VAULT_ENV.contains(&name.as_str()) {
+                continue;
+            }
+            if CARD_STATE_ENV.contains(&name.as_str()) {
+                env.insert(name, value);
+            } else {
+                superseded.push(pointer(at, &name));
+                user_env.insert(name, value);
+            }
+        }
+        if !user_env.is_empty() {
+            user["env"] = Value::Object(user_env);
         }
     }
     Ok(())

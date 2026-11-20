@@ -80,9 +80,7 @@
       "cache_policy": [
         "anthropic"
       ],
-      "env": {
-        "OPENCODE_ANTHROPIC_AUTH_DUMP_DIR": "/home/user/.local/share/cortexkit/thalamus-harness/anthropic-auth-dumps"
-      },
+      "env": {},
       "loader": "/home/user/.local/share/cortexkit/thalamus-harness/pi-loader-e181768bfbba",
       "node": "/opt/homebrew/bin",
       "pi": "/home/user/.local/share/cortexkit/pi-hosts/1.5.2/node_modules/.bin/pi"

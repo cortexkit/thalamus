@@ -690,7 +690,16 @@ async fn the_module_runs_under_the_pinned_daemon_which_carries_its_containment()
         &std::fs::read(rig.root.join("config/cortexkit/thalamus-harness.jsonc")).unwrap(),
     )
     .unwrap();
-    assert_eq!(user["carry_containment"], true, "{user}");
+    assert_eq!(
+        user,
+        json!({
+            "carry_containment": true,
+            "payer": {"declare": ["claude_code"]},
+            "opencode2": {"enabled": false},
+            "pi": {"enabled": false},
+            "claude_code": {"enabled": false}
+        })
+    );
     let backup: Value =
         serde_json::from_slice(&std::fs::read(data.join("config.json.pre-settings")).unwrap())
             .unwrap();

@@ -306,8 +306,9 @@ async fn fleet_terminal_upgrade_and_rollback_seal_turns_and_a_later_restart_keep
         json!({
             "carry_containment": carry,
             "payer": {"declare": ["claude_code"]},
-            "opencode2": {"fork_tools": false, "enabled_providers": enabled_providers},
-            "pi": {"fork_tools": false}
+            "opencode2": {"enabled": true, "enabled_providers": enabled_providers},
+            "pi": {"enabled": true},
+            "claude_code": {"enabled": false}
         })
         .to_string(),
     )

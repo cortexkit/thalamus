@@ -1,11 +1,9 @@
 {
   "carry_containment": true,
   "claude_code": {
-    "enabled": true,
-    "fork_tools": false
+    "enabled": true
   },
   "opencode2": {
-    "drain_max_minutes": 10,
     "enabled": true,
     "enabled_providers": [
       "anthropic",
@@ -17,9 +15,7 @@
       "meta",
       "opencode-go",
       "ollama-cloud"
-    ],
-    "env": {},
-    "fork_tools": false
+    ]
   },
   "payer": {
     "declare": [
@@ -29,9 +25,9 @@
     ]
   },
   "pi": {
-    "drain_max_minutes": 10,
     "enabled": true,
-    "env": {},
-    "fork_tools": false
+    "env": {
+      "OPENCODE_ANTHROPIC_AUTH_DUMP_DIR": "/home/user/.local/share/cortexkit/thalamus-harness/anthropic-auth-dumps"
+    }
   }
 }
