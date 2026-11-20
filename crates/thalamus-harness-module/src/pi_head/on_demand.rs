@@ -163,6 +163,20 @@ impl PiHeadHost {
             return Ok(None);
         }
         supervisor.await_startup().await?;
+        if let Some(stored) = &launch.private_host_paths {
+            let file = stored.session_dir.join("session.jsonl");
+            let held = self
+                .hosted
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|(hash, pi)| (pi.session_file == file).then(|| hash.clone()));
+            if held.is_some_and(|hash| self.session_generation(&hash).is_none()) {
+                // The holder is already known for this file, but no reopened
+                // connection is ready. A replacement could write the same journal.
+                return Err(refused("resume_unsupported"));
+            }
+        }
         if self
             .held_keys
             .lock()

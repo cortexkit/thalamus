@@ -270,7 +270,14 @@ async fn pi_session_send_open_and_order_gate_the_commit() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(serde_json::from_str::<Value>(&reply).unwrap()["run_id"].is_string());
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    // An ordered send can answer before it is chosen for a run. The successful
+    // first send must still answer the baseline committed with its session.
+    assert!(reply["baseline"].is_object(), "{reply}");
+    assert!(
+        matches!(reply["state"].as_str(), Some("pending" | "active")),
+        "{reply}"
+    );
     until(|| generation.is_active().then_some(())).await;
     let record = rig.runner.session(&rig.reference).unwrap().unwrap();
     assert_eq!(record.launch.native_id.unwrap().0, "provided-by-pi");
@@ -454,6 +461,15 @@ async fn pi_session_relaunch_rebinds_an_empty_journal_at_the_persisted_path() {
     store
         .write(&rig.reference, |tx| tx.put_session(&record, 1))
         .unwrap();
+    rig.host.recovering_pi("held-not-opened", chosen.clone());
+    let awaiting = rig
+        .host
+        .launch(&record.key, &record.launch, None)
+        .await
+        .unwrap_err();
+    assert_eq!(awaiting["error"], "resume_unsupported");
+    assert!(rig.supervisor.room.lock().unwrap().slots.is_empty());
+    rig.host.release_pi_hashed("held-not-opened");
     let mut send = rig.send(json!({"prompt":"wake", "send_id":"wake"}), None);
     let (new, pid, token) = rig.await_spawn(Some(old.id()), &mut send).await;
     assert_eq!(new.request.paths.session_file, chosen);

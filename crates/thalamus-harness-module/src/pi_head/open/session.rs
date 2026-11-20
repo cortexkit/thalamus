@@ -109,6 +109,13 @@ impl Endpoint {
         value: &Value,
     ) -> (StatusCode, Value) {
         if path == shim_v4::PI_OUTBOX && value["entries"].as_array().is_some_and(Vec::is_empty) {
+            generation
+                .empty_outbox_drained
+                .store(true, std::sync::atomic::Ordering::Release);
+            if generation.is_active() {
+                self.runner
+                    .note_outbox_drained(&generation.request.launch.session_ref);
+            }
             return (
                 StatusCode::OK,
                 json!({"protocol_version": PROTOCOL_VERSION,
@@ -139,11 +146,24 @@ impl Endpoint {
         if let Some(metadata) = generation.open_metadata.get() {
             self.runner.declare_outbox(reference, metadata.outbox);
         }
+        if generation
+            .empty_outbox_drained
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.runner.note_outbox_drained(reference);
+        }
         self.intake.forget(reference);
     }
 
     pub(crate) fn session_activated(&self, generation: &Generation) {
         if let Some(session) = generation.native_id() {
+            if generation
+                .empty_outbox_drained
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                self.runner
+                    .note_outbox_drained(&generation.request.launch.session_ref);
+            }
             self.liveness.attached(&session);
             self.take_in_later(&generation.request.launch.session_ref);
             self.host

@@ -77,6 +77,7 @@ pub struct Generation {
     pub(crate) open_metadata: OnceLock<OpenMetadata>,
     pub(crate) opening_credential: OnceLock<String>,
     first_watch: std::sync::atomic::AtomicBool,
+    pub(crate) empty_outbox_drained: std::sync::atomic::AtomicBool,
     stopped: watch::Sender<Option<bool>>,
     cleaned: watch::Sender<bool>,
 }
@@ -100,6 +101,7 @@ impl Generation {
             open_metadata: OnceLock::new(),
             opening_credential: OnceLock::new(),
             first_watch: true.into(),
+            empty_outbox_drained: false.into(),
             stopped: watch::Sender::new(None),
             cleaned: watch::Sender::new(false),
         }

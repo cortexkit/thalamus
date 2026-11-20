@@ -160,6 +160,15 @@ impl Runner {
                 .contains(session_ref)
     }
 
+    pub(crate) fn note_outbox_drained(&self, session_ref: &str) {
+        self.outbox
+            .drained
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_ref.to_owned());
+        self.outbox.changed.notify_waiters();
+    }
+
     /// The deadline of a queue still awaited before recovery may take an I/O slot.
     /// An unattached holder cannot deliver its plugin's queue to this instance; its
     /// runs stay open anyway, and the endpoint still requires a drain after attachment.
@@ -374,13 +383,10 @@ impl Runner {
                 "acknowledgements absent from the plugin's queue could not be pruned");
         }
         if !acks.iter().any(|ack| ack["refused"] == "shim_unavailable") {
-            self.outbox
-                .drained
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(session_ref.to_owned());
+            self.note_outbox_drained(session_ref);
+        } else {
+            self.outbox.changed.notify_waiters();
         }
-        self.outbox.changed.notify_waiters();
         #[cfg(test)]
         self.outbox.answered.lock().unwrap().push((
             session_ref.to_owned(),
