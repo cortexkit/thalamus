@@ -196,6 +196,13 @@ async function post(credentials: Credentials, request: Prepared,
       if (reply.accepted === false) {
         const error: CodedError & { field?: string } = failure(/^[a-z][a-z0-9_]{0,63}$/.test(reply.reason ?? "") ? reply.reason : "invalid_head_reply");
         if (reply.detail?.field === "plan.compaction_item") error.field = "plan.compaction_item";
+        // Pi writes this message as the submit's tool result. Keep the refusal code
+        // for the connector, but tell the model what to fix on its next attempt.
+        if (path === "/pi/tools/execute" && error.code === "invalid_submit"
+          && Array.isArray(reply.errors) && reply.errors.length > 0 && reply.errors.every((item: unknown) => typeof item === "string")) {
+          const suffix = reply.errors_truncated === true ? "\n[errors truncated]" : "";
+          error.message = `${error.code}: ${reply.errors.join("\n")}${suffix}`;
+        }
         throw error;
       }
       if (path === "/pi/open" && (typeof reply.lineage !== "string" || !reply.lineage

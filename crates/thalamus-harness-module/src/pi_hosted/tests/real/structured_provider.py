@@ -41,6 +41,8 @@ class Provider(BaseHTTPRequestHandler):
                          ("after_invalid", "bash", {"command": "never run"})]
             elif "corrected submit" in prompt and not any(m.get("tool_call_id") == "corrected" for m in messages):
                 tools = [("corrected", "submit_result", {"answer": "corrected"})]
+        if "check missing confirmation" in prompt and not tool_results:
+            tools = [("missing_confirmation", "submit_result", {"answer": "not an email"})]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()

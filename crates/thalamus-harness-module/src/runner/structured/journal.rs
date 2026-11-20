@@ -149,9 +149,14 @@ impl Runner {
                 }
                 let result = frozen.result(Produced::Submit(args.clone()), Vec::new());
                 if result.validation != validation::PASSED {
-                    // Validation errors are reported by the journal, after the host writes
-                    // the tool's result. A refused execute can't complete the turn.
-                    return Ok(Some(json!({"accepted":false,"reason":"invalid_submit"})));
+                    // Give the model the same bounded diagnostics so it can try again.
+                    // A refusal still doesn't decide the run's result; the journal does.
+                    return Ok(Some(json!({
+                        "accepted": false,
+                        "reason": "invalid_submit",
+                        "errors": result.errors,
+                        "errors_truncated": result.errors_truncated,
+                    })));
                 }
                 run.accepted_submits.push(AcceptedSubmit {
                     key: key.to_owned(),

@@ -433,6 +433,56 @@ async fn real_pi_structured_invalid_submit_does_not_end_the_turn() {
                 .filter(|tool| tool["function"]["name"] == "submit_result")
                 .count()
                 == 1)));
+
+    // Pi checks format assertions, so its local validator doesn't take the `then`
+    // branch for this answer. The runner treats `format` as an annotation and checks
+    // both required properties. This exercises the runner's refusal, not Pi's own.
+    let run = structured_send(
+        &runner,
+        &owner,
+        "missing-confirmation",
+        "check missing confirmation",
+        Some(json!({"mode":"submit_tool","schema":{
+            "type":"object",
+            "if":{"properties":{"answer":{"format":"email"}}},
+            "then":{"required":["confirmation", "é".repeat(300)]}
+        }})),
+        false,
+    )
+    .await;
+    let status = ended(&runner, &owner, &run, 30).await;
+    let output = &status["structured_output"];
+    assert_eq!(output["validation"], "failed", "{status}");
+    let session = runner
+        .session(&owner.session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    let result = journal_rows(&session)
+        .into_iter()
+        .find(|row| {
+            row["message"]["role"] == "toolResult"
+                && row["message"]["toolCallId"] == "missing_confirmation"
+        })
+        .expect("Pi recorded the rejected submit's tool result");
+    assert_eq!(result["message"]["isError"], true, "{result}");
+    let text = result["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("invalid_submit: ")
+            && text.contains("\"confirmation\" is a required property"),
+        "{text}"
+    );
+    assert_eq!(output["errors_truncated"], true);
+    let errors: Vec<_> = output["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|error| error.as_str().unwrap())
+        .collect();
+    assert!(errors.iter().all(|error| error.len() <= 256));
+    assert_eq!(
+        text,
+        format!("invalid_submit: {}\n[errors truncated]", errors.join("\n"))
+    );
     hosted.shutdown().await;
 }
 
