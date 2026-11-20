@@ -21,6 +21,36 @@ while IFS= read -r line; do
 done
 "#;
 
+fn write_journal_prompt(generation: &Generation, finished: bool) {
+    use std::io::Write;
+
+    let file = &generation.request.paths.session_file;
+    let at = crate::now().0;
+    let timestamp = crate::runner::store::entry_codec::pi::timestamp(at);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+    {
+        Ok(mut journal) => {
+            let header = json!({"type":"session", "version":3, "id":"native-id", "cwd":generation.working_dir});
+            let user = json!({"type":"message", "id":"user", "parentId":null, "timestamp":timestamp,
+                "message":{"role":"user", "content":[{"type":"text", "text":"first prompt"}], "timestamp":at}});
+            writeln!(journal, "{header}\n{user}").unwrap();
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => panic!("could not create stand-in Pi journal: {error}"),
+    }
+    if finished {
+        // Pi appends the reply. Rewriting the prompt would change the bytes the runner already indexed.
+        let reply = json!({"type":"message", "id":"reply", "parentId":"user", "timestamp":timestamp,
+            "message":{"role":"assistant", "content":[{"type":"text", "text":"done"}], "timestamp":at,
+                "stopReason":"stop", "provider":"mock", "model":"stand-in"}});
+        let mut journal = std::fs::OpenOptions::new().append(true).open(file).unwrap();
+        writeln!(journal, "{reply}").unwrap();
+    }
+}
+
 struct SessionRig {
     layout: Layout,
     _home: tempfile::TempDir,
@@ -254,20 +284,7 @@ impl SessionRig {
     }
 
     async fn journal_prompt(&self, generation: &Generation, finished: bool) {
-        let header =
-            json!({"type":"session", "version":3, "id":"native-id", "cwd":generation.working_dir});
-        let at = crate::now().0;
-        let timestamp = crate::runner::store::entry_codec::pi::timestamp(at);
-        let user = json!({"type":"message", "id":"user", "parentId":null, "timestamp":timestamp,
-            "message":{"role":"user", "content":[{"type":"text", "text":"first prompt"}], "timestamp":at}});
-        let reply = json!({"type":"message", "id":"reply", "parentId":"user", "timestamp":timestamp,
-            "message":{"role":"assistant", "content":[{"type":"text", "text":"done"}], "timestamp":at,
-                "stopReason":"stop", "provider":"mock", "model":"stand-in"}});
-        let mut rows = format!("{header}\n{user}\n");
-        if finished {
-            rows.push_str(&format!("{reply}\n"));
-        }
-        std::fs::write(&generation.request.paths.session_file, rows).unwrap();
+        write_journal_prompt(generation, finished);
         self.fixture
             .endpoint
             .take_in(&self.reference, false)

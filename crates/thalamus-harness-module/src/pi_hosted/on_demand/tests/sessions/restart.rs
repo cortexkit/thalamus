@@ -112,6 +112,10 @@ async fn pi_session_restart_adopts_a_busy_holder_and_reopens_from_the_record() {
     let (status, opened) = next.open(&first, &token).await;
     assert_eq!(status, 200, "{opened}");
     assert_ne!(opened["accepted"], false, "{opened}");
+    assert!(
+        adopted.is_active(),
+        "reopen returned before adoption completed"
+    );
     assert_eq!(opened["lineage"], before.lineage);
     assert_eq!(open_tests::listed_plan_calls(&rig.fixture), plan_calls);
     let after = next.runner.session(&rig.reference).unwrap().unwrap();
@@ -133,7 +137,10 @@ async fn pi_session_restart_adopts_a_busy_holder_and_reopens_from_the_record() {
         1
     );
 
-    rig.journal_prompt(&first, true).await;
+    let journal = &adopted.request.paths.session_file;
+    let prefix = std::fs::read(journal).unwrap();
+    write_journal_prompt(&adopted, true);
+    assert!(std::fs::read(journal).unwrap().starts_with(&prefix));
     next.endpoint.take_in(&rig.reference, false).await.unwrap();
     next.runner.host_reported(&rig.reference).await;
     let end = open_tests::run_end(&next.runner, &rig.binding, &run).await;
