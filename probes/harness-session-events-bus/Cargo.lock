@@ -2453,6 +2453,7 @@ dependencies = [
  "subc-protocol",
  "subc-transport",
  "subtle",
+ "tempfile",
  "thalamus-harness",
  "thalamus-harness-claude",
  "thalamus-harness-opencode",
