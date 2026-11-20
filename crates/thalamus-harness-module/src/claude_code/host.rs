@@ -2398,10 +2398,7 @@ impl ClaudeCodeHost {
             .ledger
             .lock()
             .map_err(|_| "ledger mutex poisoned")?
-            .session_receipts(&session.handle())?
-            .into_iter()
-            .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
-            .collect();
+            .handed_session_receipts(&session.handle())?;
         let by_uuid: HashMap<String, &Receipt> = receipts
             .iter()
             .map(|receipt| (delivery_uuid(&receipt.request.delivery_id), receipt))

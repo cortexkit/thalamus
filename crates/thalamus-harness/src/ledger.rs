@@ -433,6 +433,8 @@ pub struct Ledger {
     /// A condition on a `harness_late_result` row under which it is kept past
     /// [`LATE_RESULT_KEPT_MS`] ([`Ledger::keep_late_results_while`]).
     late_kept_while: Option<&'static str>,
+    #[cfg(feature = "test-support")]
+    receipts_read: std::sync::atomic::AtomicUsize,
 }
 impl Ledger {
     /// Identify the shared store for the dispatcher's per-reference lock domain.
@@ -452,6 +454,8 @@ impl Ledger {
             receipt_commit_hook: None,
             high_water: self.high_water.clone(),
             late_kept_while: self.late_kept_while,
+            #[cfg(feature = "test-support")]
+            receipts_read: Default::default(),
         }
     }
     /// Attach to the caller's store and record migration versions in `cortexkit_schema_version`,
@@ -479,6 +483,8 @@ impl Ledger {
             receipt_commit_hook: None,
             high_water: None,
             late_kept_while: None,
+            #[cfg(feature = "test-support")]
+            receipts_read: Default::default(),
         })
     }
 
@@ -769,8 +775,34 @@ impl Ledger {
                 "SELECT receipt FROM harness_delivery WHERE session = ?1 AND NOT EXISTS (SELECT 1 FROM harness_agent_fence WHERE session=?1 AND holder IS NOT NULL) ORDER BY rowid",
             )?;
             let rows = query.query_map([&session.0], |r| r.get::<_, String>(0))?;
-            rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+            rows.map(|row| self.decode_session_receipt(row)).collect()
         })
+    }
+
+    /// Read only unsettled hand-offs for this session, in acceptance order. The
+    /// `harness_delivery_handed` index lets SQLite skip terminal receipts.
+    pub fn handed_session_receipts(&self, session: &SessionId) -> Result<Vec<Receipt>> {
+        self.read(|connection| {
+            let mut query = connection.prepare(
+                "SELECT receipt FROM harness_delivery WHERE state = 'handed_to_host' AND session = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM harness_agent_fence WHERE session=?1 AND holder IS NOT NULL) ORDER BY rowid",
+            )?;
+            let rows = query.query_map([&session.0], |r| r.get::<_, String>(0))?;
+            rows.map(|row| self.decode_session_receipt(row)).collect()
+        })
+    }
+
+    fn decode_session_receipt(&self, row: rusqlite::Result<String>) -> Result<Receipt> {
+        #[cfg(feature = "test-support")]
+        self.receipts_read
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(serde_json::from_str(&row?)?)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn session_receipts_read(&self) -> usize {
+        self.receipts_read
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Where this module last read `provider`'s late-results feed (its opaque cursor, as

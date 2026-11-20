@@ -1452,6 +1452,37 @@ async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
 }
 
 /// A delivery for `session` that starts a run.
+#[test]
+fn landing_reads_only_the_in_flight_receipts() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let at = crate::now();
+    let before = {
+        let mut ledger = host.ledger.lock().unwrap();
+        for i in 0..100 {
+            let request = starting_delivery(&session.handle(), &format!("old-{i}"));
+            let id = request.delivery_id.clone();
+            ledger.accept(request, at).unwrap();
+            ledger
+                .transition(&id, ReceiptState::HandedToHost, at)
+                .unwrap();
+            ledger
+                .transition(&id, ReceiptState::OutcomeUnknown, at)
+                .unwrap();
+        }
+        let request = starting_delivery(&session.handle(), "current");
+        let id = request.delivery_id.clone();
+        ledger.accept(request, at).unwrap();
+        ledger
+            .transition(&id, ReceiptState::HandedToHost, at)
+            .unwrap();
+        ledger.session_receipts_read()
+    };
+    host.land(&Journal::new(&session.file), &session).unwrap();
+    let read = host.ledger.lock().unwrap().session_receipts_read() - before;
+    assert_eq!(read, 1, "the landing pass must decode only handed receipts");
+}
+
 fn starting_delivery(session: &SessionId, id: &str) -> DeliveryRequest {
     use thalamus_harness::{
         contract::{DeliveryClass, DeliveryOrigin},

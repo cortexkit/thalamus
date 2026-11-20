@@ -371,7 +371,7 @@ impl ClaudeCodeHost {
         let Ok(mut ledger) = self.ledger.lock() else {
             return;
         };
-        let receipts = match ledger.session_receipts(&session.handle()) {
+        let receipts = match ledger.handed_session_receipts(&session.handle()) {
             Ok(receipts) => receipts,
             Err(error) => {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error,
@@ -379,10 +379,10 @@ impl ClaudeCodeHost {
                 return;
             }
         };
-        for receipt in receipts.into_iter().filter(|receipt| {
-            receipt.state == ReceiptState::HandedToHost
-                && untaken.contains(&delivery_uuid(&receipt.request.delivery_id))
-        }) {
+        for receipt in receipts
+            .into_iter()
+            .filter(|receipt| untaken.contains(&delivery_uuid(&receipt.request.delivery_id)))
+        {
             let id = &receipt.request.delivery_id;
             if let Err(error) = ledger.transition(id, ReceiptState::OutcomeUnknown, crate::now()) {
                 tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error,
