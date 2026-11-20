@@ -125,6 +125,8 @@ pub struct Billing {
     /// Whether entries are written with `owner_session`: [`STEP_KEY_AND_OWNER_SESSION`],
     /// which a test may switch off to prove the earlier file shape.
     owner_session: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_session_directory_sync: std::sync::atomic::AtomicBool,
 }
 
 impl Billing {
@@ -140,6 +142,8 @@ impl Billing {
             acks,
             document: Mutex::new(None),
             owner_session: std::sync::atomic::AtomicBool::new(STEP_KEY_AND_OWNER_SESSION),
+            #[cfg(test)]
+            fail_session_directory_sync: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -303,11 +307,31 @@ impl Billing {
                 }
             }
         }
+        // The roots file is in a different directory. Its durable replacement must not
+        // get ahead of the unlink, including when a retry finds the folder already gone.
+        self.sync_session_directory()?;
         let mut next = current.clone();
         next.roots.remove(at);
         self.write(&next)?;
         *current = next;
         Ok(Deletion::Deleted)
+    }
+
+    fn sync_session_directory(&self) -> Result<(), String> {
+        #[cfg(test)]
+        if self
+            .fail_session_directory_sync
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err("the Claude Code sessions directory could not be synced".into());
+        }
+        #[cfg(unix)]
+        std::fs::File::open(self.folder.join("sessions"))
+            .and_then(|directory| directory.sync_all())
+            .map_err(|error| {
+                format!("the Claude Code sessions directory could not be synced: {error}")
+            })?;
+        Ok(())
     }
 
     /// Why Claude Code billing puts the module's health in Degraded, if it does: the done

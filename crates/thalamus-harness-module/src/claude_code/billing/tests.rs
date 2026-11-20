@@ -171,6 +171,42 @@ fn an_atomic_rewrite_keeps_the_other_entries() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
+#[test]
+fn an_unsynced_folder_removal_keeps_the_billing_root_until_a_synced_retry() {
+    use std::sync::atomic::Ordering;
+    let home = Home::new();
+    let id = home.session();
+    home.billing
+        .declare(id, "runner/session", "prefrontal-core", "runner-session")
+        .unwrap();
+    home.billing.retire(id, T).unwrap();
+    home.acknowledge(&[id]);
+    let before = home.file();
+    home.billing
+        .fail_session_directory_sync
+        .store(true, Ordering::Relaxed);
+    let remove = || home.billing.delete_if_read(id, T + DELETE_AFTER_MS);
+    assert!(
+        remove().is_err(),
+        "a failed parent-directory sync must keep the billing root"
+    );
+    assert!(
+        !home.session_folder(id).exists(),
+        "the failure happens after unlinking the folder"
+    );
+    assert_eq!(home.file(), before);
+    assert!(
+        remove().is_err(),
+        "a retry must sync even if the folder is already absent"
+    );
+    assert_eq!(home.file(), before);
+    home.billing
+        .fail_session_directory_sync
+        .store(false, Ordering::Relaxed);
+    assert_eq!(remove(), Ok(Deletion::Deleted));
+    assert_eq!(home.file()["roots"], json!([]));
+}
+
 /// Retiring a session marks it done with the time of the write that first says so; a
 /// later retirement keeps that time, and a done session is never declared active again.
 #[test]
