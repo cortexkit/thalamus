@@ -17,13 +17,14 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::time::Instant;
 
-/// The parts a send's time is split into, in the order a send reaches them:
+/// The parts a send's time is split into:
 /// - `admit`: dispatch's checks and the wait for the session's recovery;
 /// - `catch_up`: taking in what the host stored since the runner last looked;
 /// - `awaken`: resuming a parked session's host;
 /// - `template`: working out the numbers a template's slots show;
 /// - `gate`: waiting for the session's send gate and lock;
-/// - `checks`: decoding the send and every refusal check up to the plan's hooks;
+/// - `checks`: decoding and local refusal checks before catch-up, then the remaining
+///   checks before the plan's hooks;
 /// - `hook`: the plan's `pre_user` hooks;
 /// - `prepare`: admitting a first send's plan, or reconciling a later send with the
 ///   session, and the observation made before the send is written;

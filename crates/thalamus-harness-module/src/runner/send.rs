@@ -922,7 +922,7 @@ impl Runner {
     }
 
     pub(super) async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
-        self.send_inner(binding, params, false).await
+        self.send_inner(binding, params, false, false).await
     }
 
     pub(crate) async fn send_provider_notice(
@@ -949,27 +949,20 @@ impl Runner {
         binding: &Binding,
         params: Value,
         provider_notice: bool,
+        catch_up: bool,
     ) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
         if !provider_notice
             && !super::recovery_reads::local_only()
             && params.get("template").is_none_or(Value::is_null)
         {
-            if let Some(reply) = self.replay_recorded_send(binding, &params).await? {
+            if let Some(reply) = self
+                .replay_recorded_send(binding, &params, catch_up)
+                .await?
+            {
                 return Ok(reply);
             }
         }
-        // A template's `part_tag` slots render the numbers the session's next request
-        // shows. Working them out reads the host's transcript, so it happens before the
-        // session's lock is taken, and only for a send that names a template.
-        let numbering = match params.get("template").filter(|value| !value.is_null()) {
-            Some(_) if super::recovery_reads::local_only() => {
-                Err(super::recovery_reads::recovering())
-            }
-            Some(_) => self.next_shown_numbers(&session_ref).await,
-            None => Ok(None),
-        };
-        super::send_clock::mark("template");
         let mut send_gate = Some(self.send_gate(&session_ref).await);
         // The send gate serializes intake even while host I/O releases the session lock.
         let mut _guard = Some(self.lock(&session_ref).await);
@@ -1068,11 +1061,18 @@ impl Runner {
             if record.is_none() {
                 return Err(Refusal::transient("session record missing"));
             }
-            if record
-                .as_ref()
-                .is_some_and(|session| session.parked || session.parked_recovery)
+            if catch_up {
+                super::send_clock::mark("checks");
+                self.catch_up_send(&session_ref, &mut _guard).await?;
+                super::send_clock::mark("catch_up");
+            }
+            if catch_up
+                || record
+                    .as_ref()
+                    .is_some_and(|session| session.parked || session.parked_recovery)
             {
                 self.awaken_guarded(&session_ref, &mut _guard).await?;
+                super::send_clock::mark("awaken");
             }
             self.observe_locked(&session_ref, &mut _guard).await;
             return self.recorded_reply(&session_ref, &existing.send_id);
@@ -1095,12 +1095,12 @@ impl Runner {
             super::cache_policy::check_send(&object, creating)?;
         }
         let describe = self.delivery_describe(binding.harness());
-        let mut prepared =
-            delivery::prepare(binding, record.as_ref(), &request, &describe, || {
-                numbering.clone()
-            })?;
-        if prepared.1 == "steer"
-            || prepared.2.as_ref().is_some_and(|order| {
+        let template = object.get("template").is_some_and(|value| !value.is_null());
+        let preflight = delivery::prepare(binding, record.as_ref(), &request, &describe, || {
+            Ok(Some(Arc::new(delivery::UncheckedPartNumbers)))
+        })?;
+        if preflight.1 == "steer"
+            || preflight.2.as_ref().is_some_and(|order| {
                 order
                     .modes
                     .contains(&cortexkit_role_llm_runner::delivery_order::Mode::Steer)
@@ -1110,18 +1110,9 @@ impl Runner {
                 super::structured::check_follow(&object, run.structured_request.as_ref())?;
             }
         }
-        if record
-            .as_ref()
-            .is_some_and(|session| session.parked || session.parked_recovery)
-        {
-            record = self.awaken_guarded(&session_ref, &mut _guard).await?;
-            prepared = delivery::prepare(binding, record.as_ref(), &request, &describe, || {
-                numbering.clone()
-            })?;
-        }
-        let (prompt, delivery, ordered, urgent) = prepared;
         super::directives::requested(&object)?;
         client_message_id(&object)?;
+        route_decision_id(&object)?;
         // A runner declaring `cache_policy` takes `cache`, checked above.
         let takes_cache = self.declares_cache_policy(binding.harness());
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| {
@@ -1134,12 +1125,6 @@ impl Runner {
         }) {
             return Err(Refusal::invalid(name.clone()));
         }
-        self.session_io_host(
-            &session_ref,
-            &mut _guard,
-            self.check_uploads(&session_ref, record.as_ref(), &object),
-        )
-        .await??;
         // A run limit the host cannot enforce is refused by name, whether the send
         // names it or the session froze it: nothing runs without its limits.
         super::run_params::check_support(
@@ -1152,6 +1137,59 @@ impl Runner {
                     .run_limit_support(),
             },
         )?;
+        if let Some(session) = record.as_ref().filter(|session| {
+            session.expired_at.is_none() && self.expiry(&session_ref, session).is_none()
+        }) {
+            self.check_follow_plan(session, &object)?;
+            self.check_follow_settings(session, &object, retention)?;
+        }
+        let upload_mimes = self.send_upload_mimes(&session_ref, record.is_some(), &object)?;
+        // Catch-up can ingest host rows and waking a private host renews retention.
+        // Neither should happen for a request local validation already refuses.
+        super::send_clock::mark("checks");
+        if catch_up {
+            self.catch_up_send(&session_ref, &mut _guard).await?;
+            super::send_clock::mark("catch_up");
+        }
+        let parked = record
+            .as_ref()
+            .is_some_and(|s| s.parked || s.parked_recovery);
+        if catch_up || parked {
+            let woken = self.awaken_guarded(&session_ref, &mut _guard).await?;
+            super::send_clock::mark("awaken");
+            if parked {
+                record = woken;
+            }
+        }
+        let (prompt, delivery, ordered, urgent) = if template || parked {
+            let numbering = if template {
+                self.session_io_host(
+                    &session_ref,
+                    &mut _guard,
+                    Box::pin(self.next_shown_numbers(&session_ref)),
+                )
+                .await??
+            } else {
+                None
+            };
+            super::send_clock::mark("template");
+            delivery::prepare(binding, record.as_ref(), &request, &describe, || {
+                Ok(numbering)
+            })?
+        } else {
+            preflight
+        };
+        if !upload_mimes.is_empty() {
+            let session = record
+                .as_ref()
+                .ok_or_else(|| Refusal::transient("session vanished"))?;
+            let input = self
+                .session_io_host(&session_ref, &mut _guard, self.model_input_cached(session))
+                .await??;
+            for mime in &upload_mimes {
+                super::attachments::check_model(&input, mime, &session.harness)?;
+            }
+        }
         if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
             if let Some(host) = &session.host {
                 let ceiling = self
@@ -1221,6 +1259,9 @@ impl Runner {
                 .await
             }
             Some(session) => {
+                let policy = Box::new(delivery::PreparedPolicy::new(
+                    &session, request, &object, urgent,
+                ));
                 // The person's own steer, or the scope owner's urgent message, asks the
                 // session's waiting calls to hand back (`call_yield`, `notice_yield`). That
                 // goes out only once the send is stored, on a task of its own: the reply
@@ -1245,6 +1286,7 @@ impl Runner {
                         retention,
                         fields,
                         ordered,
+                        policy,
                         &mut _guard,
                         &mut send_gate,
                     )
@@ -1280,6 +1322,7 @@ impl Runner {
         &self,
         binding: &Binding,
         params: &Value,
+        catch_up: bool,
     ) -> Result<Option<Value>, Refusal> {
         let Some(object) = params.as_object() else {
             return Ok(None);
@@ -1292,7 +1335,7 @@ impl Runner {
             return Ok(None);
         };
         let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
+        let mut guard = Some(self.lock(&session_ref).await);
         let record = self.session(&session_ref)?;
         let Some(session) = record
             .as_ref()
@@ -1355,7 +1398,28 @@ impl Runner {
             ));
         }
         Self::check_retracted(&existing)?;
+        if catch_up {
+            super::send_clock::mark("checks");
+            self.catch_up_send(&session_ref, &mut guard).await?;
+            super::send_clock::mark("catch_up");
+            self.awaken_guarded(&session_ref, &mut guard).await?;
+            super::send_clock::mark("awaken");
+        }
         Ok(Some(self.recorded_reply(&session_ref, &existing.send_id)?))
+    }
+
+    async fn catch_up_send(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Refusal> {
+        // A head imported with existing history can take sends while its first
+        // history report runs.
+        if !self.intake_running(session_ref) {
+            self.session_io_host(session_ref, guard, self.catch_up(session_ref))
+                .await?;
+        }
+        Ok(())
     }
 
     /// An ordered steer chosen for a running turn (say, one waiting on a held tool
@@ -2022,6 +2086,7 @@ impl Runner {
             fields,
             None,
             ordered,
+            None,
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             route_decision_id(&object)?,
@@ -2058,6 +2123,7 @@ impl Runner {
         retention: Option<u64>,
         fields: BTreeMap<String, String>,
         ordered: Option<delivery::OrderedSend>,
+        policy: Box<delivery::PreparedPolicy>,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
         send_gate: &'a mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Refusal>> + Send + 'a>> {
@@ -2072,35 +2138,24 @@ impl Runner {
             retention,
             fields,
             ordered,
+            policy,
             guard,
             send_gate,
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn follow(
+    fn check_follow_plan(
         &self,
-        binding: &Binding,
-        session_ref: &str,
-        mut session: SessionRecord,
-        object: Map<String, Value>,
-        prompt: String,
-        send_id: String,
-        delivery: String,
-        retention: Option<u64>,
-        fields: BTreeMap<String, String>,
-        ordered: Option<delivery::OrderedSend>,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-        send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
-    ) -> Result<Value, Refusal> {
+        session: &SessionRecord,
+        object: &Map<String, Value>,
+    ) -> Result<(), Refusal> {
         if let Some(reason) = &session.ended_reason {
             return Err(Refusal::new("session_ended", reason, None));
         }
         if let Some(plan) = object.get("plan").filter(|p| !p.is_null()) {
             let plan = plan.as_object().ok_or_else(|| Refusal::invalid("plan"))?;
             let sent = plan::identity(plan)?;
-            // While a change is pending, the plan in effect and the latest accepted one
-            // are both current (llm-runner §10.2).
+            // The caller may name either the applied plan or the latest accepted one.
             let accepted = session
                 .change
                 .pending
@@ -2118,6 +2173,65 @@ impl Runner {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn check_follow_settings(
+        &self,
+        session: &SessionRecord,
+        object: &Map<String, Value>,
+        retention: Option<u64>,
+    ) -> Result<(), Refusal> {
+        // The run's model selection has its own check on harnesses that allow it.
+        let head_selection = self.declares_head_selection(&session.harness);
+        for field in FROZEN_FIELDS {
+            if head_selection && *field == "model" {
+                continue;
+            }
+            if let Some(value) = object.get(*field).filter(|v| !v.is_null()) {
+                if session.frozen.get(*field) != Some(value) {
+                    return Err(Refusal::invalid(*field));
+                }
+            }
+        }
+        super::run_params::check_follow(object, &session.frozen)?;
+        if let Some(seconds) = retention {
+            let limits = Retention::new(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS);
+            let check = cortexkit_role_llm_runner::send::SendRequest::new("", "")
+                .with_retention(seconds)
+                .check_retention(Some(&limits), Some(session.retention));
+            if let Err(detail) = check {
+                return Err(Refusal::new(
+                    errors::INVALID_PARAMS,
+                    "retention may only be shortened",
+                    Some(
+                        serde_json::to_value(detail)
+                            .unwrap_or_else(|_| json!({"field": "retention"})),
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn follow(
+        &self,
+        binding: &Binding,
+        session_ref: &str,
+        mut session: SessionRecord,
+        object: Map<String, Value>,
+        prompt: String,
+        send_id: String,
+        delivery: String,
+        retention: Option<u64>,
+        fields: BTreeMap<String, String>,
+        ordered: Option<delivery::OrderedSend>,
+        policy: Box<delivery::PreparedPolicy>,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<Value, Refusal> {
+        self.check_follow_plan(&session, &object)?;
         // A change waiting for a run boundary applies before this send starts a run. Boxed,
         // so its restart path doesn't enlarge every send's future; skipped without a read
         // when nothing is pending.
@@ -2134,20 +2248,8 @@ impl Runner {
         // ([`RecordPatch`]), never this copy whole.
         let read = Box::new(session.clone());
         session.observe_head_scope(binding.stamp.as_ref());
-        // A send never runs under settings other than the ones it named: anything it
-        // names must be what the session froze. On a harness with head selection, a send's
-        // model is instead the model of the run it starts (checked below).
+        self.check_follow_settings(&session, &object, retention)?;
         let head_selection = self.declares_head_selection(&session.harness);
-        for field in FROZEN_FIELDS {
-            if head_selection && *field == "model" {
-                continue;
-            }
-            if let Some(value) = object.get(*field).filter(|v| !v.is_null()) {
-                if session.frozen.get(*field) != Some(value) {
-                    return Err(Refusal::invalid(*field));
-                }
-            }
-        }
         let send_model = if head_selection {
             // Only between runs: a run's own switch may still be on its way to the host.
             let between_runs = self
@@ -2163,22 +2265,7 @@ impl Runner {
         } else {
             None
         };
-        super::run_params::check_follow(&object, &session.frozen)?;
         if let Some(seconds) = retention {
-            let limits = Retention::new(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS);
-            let check = cortexkit_role_llm_runner::send::SendRequest::new(&prompt, &send_id)
-                .with_retention(seconds)
-                .check_retention(Some(&limits), Some(session.retention));
-            if let Err(detail) = check {
-                return Err(Refusal::new(
-                    errors::INVALID_PARAMS,
-                    "retention may only be shortened",
-                    Some(
-                        serde_json::to_value(detail)
-                            .unwrap_or_else(|_| json!({"field": "retention"})),
-                    ),
-                ));
-            }
             session.retention = Some(seconds);
         }
         session.last_activity = self.now();
@@ -2224,6 +2311,7 @@ impl Runner {
             fields,
             Some(read),
             ordered,
+            Some((binding, policy)),
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             route_decision_id(&object)?,
@@ -2258,6 +2346,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         read: Option<Box<SessionRecord>>,
         ordered: Option<delivery::OrderedSend>,
+        policy: Option<(&'a Binding, Box<delivery::PreparedPolicy>)>,
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
@@ -2279,6 +2368,7 @@ impl Runner {
             fields,
             read,
             ordered,
+            policy,
             directives,
             client_message_id,
             route_decision_id,
@@ -2307,6 +2397,7 @@ impl Runner {
         fields: BTreeMap<String, String>,
         read: Option<Box<SessionRecord>>,
         ordered: Option<delivery::OrderedSend>,
+        policy: Option<(&Binding, Box<delivery::PreparedPolicy>)>,
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
@@ -2393,6 +2484,9 @@ impl Runner {
                     "private host changed during send preparation",
                 ));
             }
+            if let Some((binding, policy)) = policy {
+                policy.check_current(binding, &current)?;
+            }
         }
         // Only the history line's runs in progress can be joined: they're read through
         // their own index, and only the one joined is loaded whole.
@@ -2410,30 +2504,41 @@ impl Runner {
                 // A native POST may be in flight before its user row or first model
                 // request is visible. Steers belong to that starting run too. An
                 // accepted queue entry with no handoff is not enough evidence to join it.
-                let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
-                let starting_runs: std::collections::BTreeSet<String> = {
-                    let ledger = &self.receipts;
-                    sends
-                        .iter()
-                        .filter(|s| s.lineage == session.lineage)
-                        .filter_map(|send| {
-                            let receipt = ledger
-                                .record(&DeliveryId(send.delivery_id.clone()))
-                                .ok()??;
-                            matches!(
-                                receipt.state,
-                                ReceiptState::HandedToHost
-                                    | ReceiptState::OutcomeUnknown
-                                    | ReceiptState::Landed { .. }
-                            )
-                            .then(|| send.run_id.clone())
-                        })
-                        .collect()
-                };
-                live.iter()
-                    .rev()
-                    .find(|run| run.state == "pending" && starting_runs.contains(&run.run_id))
-                    .map(|run| run.run_id.clone())
+                let mut started = None;
+                for run in live.iter().rev().filter(|run| run.state == "pending") {
+                    let deliveries = self.store.read(session_ref, |tx| {
+                        // The starter and steers joined to this run are the only sends
+                        // whose receipts can prove its startup. Both lookups are keyed.
+                        let steers = tx.run_steers(&run.run_id)?;
+                        let mut deliveries = Vec::new();
+                        for id in std::iter::once(&run.send_id).chain(&steers) {
+                            if let Some(send) = tx.send::<SendRecord>(id)?.filter(|send| {
+                                send.lineage == run.lineage && send.run_id == run.run_id
+                            }) {
+                                deliveries.push(DeliveryId(send.delivery_id));
+                            }
+                        }
+                        Ok(deliveries)
+                    })?;
+                    if deliveries.iter().any(|id| {
+                        self.receipts
+                            .record(id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|receipt| {
+                                matches!(
+                                    receipt.state,
+                                    ReceiptState::HandedToHost
+                                        | ReceiptState::OutcomeUnknown
+                                        | ReceiptState::Landed { .. }
+                                )
+                            })
+                    }) {
+                        started = Some(run.run_id.clone());
+                        break;
+                    }
+                }
+                started
             }
             (_, None) => None,
         };

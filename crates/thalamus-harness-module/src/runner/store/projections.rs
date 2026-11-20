@@ -146,6 +146,27 @@ impl Tx<'_> {
             .optional()
     }
 
+    /// A receipt needs a write when its binding has changed, or when its input or
+    /// a direct reply was ingested without an owner before that binding was known.
+    pub(crate) fn needs_receipt_attribution(
+        &self,
+        lineage: &str,
+        mid: &str,
+        run: &str,
+    ) -> rusqlite::Result<bool> {
+        if self.needs_mid_owner(mid, run, None)? {
+            return Ok(true);
+        }
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 AND mid=?3 AND run_id IS NULL)
+             OR EXISTS(SELECT 1 FROM harness_runner_entry INDEXED BY harness_runner_unowned_parent
+             WHERE session_ref=?1 AND lineage=?2 AND parent_mid=?3 AND run_id IS NULL)",
+            params![self.session_ref, lineage, mid],
+            |row| row.get(0),
+        )
+    }
+
     /// Record a receipt's owner even before its input can acquire an ordinal.
     /// Repair only that input and its direct replies if they were already ingested.
     pub(crate) fn attribute_receipt(

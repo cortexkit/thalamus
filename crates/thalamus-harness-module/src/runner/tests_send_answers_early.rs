@@ -28,6 +28,70 @@ fn prompts(f: &Fixture, text: &str) -> usize {
 }
 
 #[tokio::test]
+async fn sending_during_run_start_does_not_read_receipts_of_past_sends() {
+    use crate::runner::{store::records::take_cost, Delivered, SendRecord};
+    use thalamus_harness::test_support::take_ledger_receipt_reads;
+
+    async fn count_work(history: usize) -> (u64, u64) {
+        let f = fixture();
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        *f.host.park_next_delivery.lock().unwrap() = true;
+        let reply = f
+            .runner
+            .send(&binding, send("waiting for host evidence", "first"))
+            .await
+            .unwrap();
+        handover_finished(&f).await;
+        let run: RunRecord = f
+            .runner
+            .store
+            .read(&reference, |tx| tx.run(reply["run_id"].as_str().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.state, "pending");
+        let first: SendRecord = f
+            .runner
+            .store
+            .read(&reference, |tx| tx.send(&run.send_id))
+            .unwrap()
+            .unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut older = first.clone();
+                // These sends are closed, regardless of how far along the current run is.
+                older.delivered = Some(Delivered::new("turn"));
+                older.reconcile_deadline_ms = None;
+                older.prompt = None;
+                for n in 0..history {
+                    older.send_id = format!("older-send-{n}");
+                    older.delivery_id = format!("older-delivery-{n}");
+                    older.run_id = format!("older-run-{n}");
+                    tx.put_send(&older.send_id, &older)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        take_ledger_receipt_reads();
+        take_cost();
+        f.runner
+            .send(&binding, send("next prompt", "second"))
+            .await
+            .unwrap();
+        (take_cost().decoded[0], take_ledger_receipt_reads())
+    }
+
+    let short = count_work(0).await;
+    let long = count_work(64).await;
+    assert_eq!(
+        long, short,
+        "(send rows decoded, receipt queries) grew with history"
+    );
+}
+
+#[tokio::test]
 async fn reply_returns_while_host_deliver_is_blocked_then_the_run_starts() {
     let f = fixture();
     let (entered, release) = pause_delivery(&f);
@@ -113,6 +177,61 @@ async fn ordered_idle_start_keeps_its_structured_request() {
     assert!(
         runs[0].structured_request.is_some(),
         "the ordered run lost its admitted schema"
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_send_leaves_the_session_parked_without_renewing_it() {
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    f.call(&binding, "session.send", send("first", "first"))
+        .await
+        .unwrap();
+    handover_finished(&f).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    // Keep the retention window open but advance the clock beyond the last send
+    // and reply, so an unintended renewal cannot pass by writing the same value.
+    let mut parked = f.runner.session(&reference).unwrap().unwrap();
+    parked.parked = true;
+    parked.retention = Some(300);
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&parked, f.runner.now()))
+        .unwrap();
+    f.clock
+        .fetch_add(10_000, std::sync::atomic::Ordering::SeqCst);
+    let launches = f.host.launches.lock().unwrap().len();
+    let observations = f
+        .host
+        .observations
+        .load(std::sync::atomic::Ordering::SeqCst);
+
+    let mut invalid = send("must not be sent", "invalid");
+    invalid["unknown_send_member"] = json!(true);
+    let error = f.call(&binding, "session.send", invalid).await.unwrap_err();
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(error.detail.unwrap()["field"], "unknown_send_member");
+    let mut unknown_upload = send("must not be sent", "unknown-upload");
+    unknown_upload["content"] = json!([{"type": "upload", "upload_id": "unknown"}]);
+    let error = f
+        .call(&binding, "session.send", unknown_upload)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "unknown_upload");
+    let after = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        (after.parked, after.last_activity),
+        (true, parked.last_activity),
+        "a refused send unparked or renewed the session"
+    );
+    assert_eq!(f.host.launches.lock().unwrap().len(), launches);
+    assert_eq!(
+        f.host
+            .observations
+            .load(std::sync::atomic::Ordering::SeqCst),
+        observations
     );
 }
 

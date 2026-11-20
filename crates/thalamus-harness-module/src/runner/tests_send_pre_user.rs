@@ -140,6 +140,67 @@ async fn first_send_pre_user_retry_does_not_call_the_hook_again() {
 }
 
 #[tokio::test]
+async fn a_send_retries_when_its_own_follow_applies_a_changed_pre_user_item() {
+    let f = fixture();
+    let (mc, mut plan) = subscribing(&f, "refuse");
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "old system".into());
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    f.call(
+        &binding,
+        "session.send",
+        json!({"prompt": "first", "send_id": "first", "plan": plan}),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&reference).await;
+
+    // Change the system text too, so the transform's plan takes effect at an
+    // idle boundary, not on the refresh while the first run is active.
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "new system".into());
+    plan["step_transform_items"][0]["params"] = json!({"variant": "new"});
+    f.runner
+        .refresh(
+            &binding,
+            &json!({"plan": plan, "policy": "immediately", "generation": 1}),
+        )
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    let before = f.runner.session(&reference).unwrap().unwrap();
+    assert!(before.change.pending.is_some());
+    assert!(before.step_items[0].params.is_empty());
+
+    let error = f
+        .runner
+        .send(&binding, send("not under the old hook", "second"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, errors::TRANSIENT);
+    let after = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after.step_items[0].params["variant"], "new");
+    assert_eq!(mc.calls_to("transform.hook").len(), 2);
+    assert_eq!(stored_prompts(&f).len(), 1);
+    assert_eq!(
+        f.runner
+            .store
+            .read(&reference, |tx| tx.run_summaries::<Value>())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn first_send_pre_user_unavailable_pass_stores_the_original_prompt() {
     let f = fixture();
     let (mc, plan) = subscribing(&f, "pass");

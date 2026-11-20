@@ -133,6 +133,130 @@ pub(super) fn sender_grant<'a>(senders: &'a [PlanSender], caller: &str) -> Optio
     senders.iter().find(|sender| sender.module == module)
 }
 
+fn delivery_order(harness: &str, request: &SendRequest) -> Result<Option<DeliveryOrder>, Refusal> {
+    // Like ordered sends, Pi legacy queues must wait where Send now can move them
+    // before the adapter takes their words. The original request still keys retries.
+    let pi_queue = [Mode::IdleStart];
+    let modes = request.delivery_order.as_deref().or_else(|| {
+        (harness == crate::pi_head::HARNESS
+            && request.delivery.unwrap_or(Delivery::Queue) == Delivery::Queue)
+            .then_some(pi_queue.as_slice())
+    });
+    DeliveryOrder::decode(modes, &request.runner_params).map_err(Refusal::invalid)
+}
+
+fn authorize_send(
+    binding: &Binding,
+    session: &SessionRecord,
+    caller: &str,
+    list: Option<&DeliveryOrder>,
+    legacy: Delivery,
+) -> Result<(), Refusal> {
+    if session.owner.admits(binding) {
+        return Ok(());
+    }
+    let who = sender_for_plan(&session.senders, caller);
+    // Legacy interrupt has its own grant, not an empty delivery list.
+    match list {
+        Some(list) => order::admit(who, Some(""), &session.senders, &list.modes),
+        None => order::admit_delivery(who, Some(""), &session.senders, legacy),
+    }
+    .map_err(|(_code, field)| {
+        field
+            .map(Refusal::invalid)
+            .unwrap_or_else(|| Refusal::not_owner(Some(&session.owner)))
+    })?;
+    Ok(())
+}
+
+/// The plan members used to prepare an uncommitted send. A refresh can take effect
+/// while the lock is released, including while the send applies a pending plan.
+pub(super) struct PreparedPolicy {
+    request: SendRequest,
+    senders: Shared<Vec<PlanSender>>,
+    step_items: Vec<super::step_transform::StepItem>,
+    hand_back_fields: Map<String, Value>,
+    urgent: bool,
+}
+
+impl PreparedPolicy {
+    pub(super) fn new(
+        session: &SessionRecord,
+        request: SendRequest,
+        object: &Map<String, Value>,
+        urgent: bool,
+    ) -> Self {
+        Self {
+            request,
+            senders: session.senders.clone(),
+            step_items: session.step_items.clone(),
+            hand_back_fields: ["delivery", "notice", "speaks_for"]
+                .into_iter()
+                .filter_map(|key| object.get(key).map(|value| (key.to_owned(), value.clone())))
+                .collect(),
+            urgent,
+        }
+    }
+
+    pub(super) fn check_current(
+        &self,
+        binding: &Binding,
+        session: &SessionRecord,
+    ) -> Result<(), Refusal> {
+        let caller = sender(binding)?;
+        let list = delivery_order(binding.harness(), &self.request)?;
+        authorize_send(
+            binding,
+            session,
+            &caller,
+            list.as_ref(),
+            self.request.delivery.unwrap_or(Delivery::Queue),
+        )?;
+
+        fn template<'a>(
+            senders: &'a [PlanSender],
+            caller: &str,
+            id: &str,
+        ) -> Option<&'a order::Template> {
+            sender_grant(senders, caller)?
+                .templates
+                .iter()
+                .find(|template| template.id == id)
+        }
+        let template_changed = list
+            .as_ref()
+            .and_then(|list| list.template.as_ref())
+            .is_some_and(|used| {
+                template(&self.senders, &caller, &used.id)
+                    != template(&session.senders, &caller, &used.id)
+            });
+        let groups = super::groups_for_harness(binding.harness());
+        let person_steer_changed =
+            person_steer(binding, &self.senders, &self.hand_back_fields, groups)
+                != person_steer(binding, &session.senders, &self.hand_back_fields, groups);
+        let urgent_changed = self.urgent
+            && !matches!(
+                notice_yield(
+                    binding,
+                    &self.request,
+                    &session.senders,
+                    session.launch.scope.as_ref().map(|scope| &scope.owner),
+                ),
+                Ok(true)
+            );
+        if template_changed
+            || session.step_items != self.step_items
+            || person_steer_changed
+            || urgent_changed
+        {
+            return Err(Refusal::transient(
+                "the plan changed how the send is prepared; retry",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The send in `object`. `media_only_send` is whether the session's runner declares
 /// `media_only_send`, which lets a send carry uploads and no prompt.
 pub(super) fn request(
@@ -190,6 +314,17 @@ pub(crate) trait PartNumbers: Send + Sync {
     fn number_of(&self, mid: &str, part: &str) -> Option<u64>;
 }
 
+/// Check the template, digest and slot values before reading the host's part numbers.
+/// The text produced here is only a validation result; template sends render again
+/// with the actual numbers before their prompt can be used.
+pub(super) struct UncheckedPartNumbers;
+
+impl PartNumbers for UncheckedPartNumbers {
+    fn number_of(&self, _mid: &str, _part: &str) -> Option<u64> {
+        Some(1)
+    }
+}
+
 /// `numbering` answers the tag numbers the session's next model request shows; it is
 /// asked only when the send uses a template. The send is checked against the groups and
 /// delivery modes of its session's harness, `describe` naming those modes
@@ -223,37 +358,15 @@ pub(super) fn prepare(
         None => binding.stamp.as_ref().map(|stamp| &stamp.owner),
     };
     let urgent = notice_yield(binding, request, &plan_senders, scope_owner)?;
-    // Pi's adapter holds queue deliveries until Pi is quiet. Keep legacy queues in
-    // the same runner queue as delivery-list sends so Send now can move them before
-    // the adapter hands their words to Pi. The original request still keys retries.
-    let pi_queue = [Mode::IdleStart];
-    let modes = request.delivery_order.as_deref().or_else(|| {
-        (binding.harness() == crate::pi_head::HARNESS
-            && request.delivery.unwrap_or(Delivery::Queue) == Delivery::Queue)
-            .then_some(pi_queue.as_slice())
-    });
-    let list = DeliveryOrder::decode(modes, &request.runner_params).map_err(Refusal::invalid)?;
-    if let Some(session) = session.filter(|s| !s.owner.admits(binding)) {
-        // Interrupt is a string with its own grant, not an empty delivery list.
-        let admission = match &list {
-            Some(list) => order::admit(
-                sender_for_plan(&plan_senders, &caller),
-                Some(""),
-                &plan_senders,
-                &list.modes,
-            ),
-            None => order::admit_delivery(
-                sender_for_plan(&plan_senders, &caller),
-                Some(""),
-                &plan_senders,
-                request.delivery.unwrap_or(Delivery::Queue),
-            ),
-        };
-        admission.map_err(|(_code, field)| {
-            field
-                .map(Refusal::invalid)
-                .unwrap_or_else(|| Refusal::not_owner(Some(&session.owner)))
-        })?;
+    let list = delivery_order(binding.harness(), request)?;
+    if let Some(session) = session {
+        authorize_send(
+            binding,
+            session,
+            &caller,
+            list.as_ref(),
+            request.delivery.unwrap_or(Delivery::Queue),
+        )?;
     }
     let text = match list.as_ref().and_then(|o| o.template.as_ref()) {
         Some(use_) => {
@@ -351,10 +464,9 @@ fn notice_yield(
         .map_err(Refusal::invalid)
 }
 
-/// The check [`prepare`] makes of a send's `yield` and its plan's `yields` marks, made
-/// before the request does anything else. Before a send is prepared, the runner catches
-/// the session up with its host and wakes a parked session, and both write; a send refused
-/// for these marks must leave no trace, as one refused for its display marks doesn't.
+/// The check [`prepare`] makes of a send's `yield` and its plan's `yields` marks, also
+/// made before dispatch waits for host recovery. Refused yield marks must leave
+/// the session unchanged.
 /// `admission` is the session's admission record, absent before the session exists. A
 /// send whose other members don't decode is left to the later checks, which name them.
 pub(super) fn check_notice_yield(

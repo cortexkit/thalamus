@@ -94,6 +94,93 @@ fn held_fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn quiet_handed_receipts_do_not_open_writers_even_with_more_history() {
+    let f = held_fixture();
+    let sent = queued_behind_a_turn(&f).await;
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    let count = || f.runner.store.write_transactions();
+    let before = count();
+    f.runner.observe(&reference).await;
+    let short = count() - before;
+
+    let mut older = send_record(&f, "queued");
+    older.delivered = Some(Delivered::new("turn"));
+    older.reconcile_deadline_ms = None;
+    older.prompt = None;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            for n in 0..64 {
+                older.send_id = format!("older-send-{n}");
+                older.delivery_id = format!("older-delivery-{n}");
+                tx.put_send(&older.send_id, &older)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let before = count();
+    f.runner.observe(&reference).await;
+    let long = count() - before;
+    assert_eq!(
+        receipt(&f, &sent["run_id"]).state,
+        ReceiptState::HandedToHost
+    );
+    assert_eq!(
+        (short, long),
+        (0, 0),
+        "unchanged in-flight ownership opened writers"
+    );
+
+    // A reply ingested without a run still needs repair even when the input's
+    // receipt already has a binding and its host row has not landed yet.
+    let run = sent["run_id"].as_str().unwrap();
+    let mid = receipt(&f, &sent["run_id"])
+        .host_metadata
+        .unwrap()
+        .message_id
+        .0;
+    let lineage = f.runner.session(&reference).unwrap().unwrap().lineage;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.append_entries(
+                &lineage,
+                &[super::store::entries::EntryInput {
+                    mid: "unowned-reply",
+                    raw: r#"{"id":"unowned-reply","type":"assistant","content":[]}"#,
+                    written_at: f.runner.now(),
+                    role: "assistant",
+                    parent_mid: Some(&mid),
+                    origin: "runner",
+                    host_semantic_digest: "",
+                    entry_digest: "",
+                    run_id: None,
+                    delivered_as: None,
+                    anchor_mid: None,
+                    tag_rendered: false,
+                }],
+                Default::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    super::store::entries::take_visits();
+    f.runner.observe(&reference).await;
+    assert_eq!(super::store::entries::take_visits().projection_writes, 1);
+    let reply = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.entry_by_mid(&lineage, "unowned-reply"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.run_id.as_deref(), Some(run));
+    let before = count();
+    f.runner.observe(&reference).await;
+    assert_eq!(count(), before);
+}
+
+#[tokio::test]
 async fn an_interrupt_recorded_before_a_restart_still_stops_its_run() {
     interrupt_recorded_before_restart(false).await;
 }

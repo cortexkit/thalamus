@@ -17,6 +17,19 @@ pub fn write_fixture_executable(path: &std::path::Path, script: &str, before_wri
     write_executable(path, script.as_bytes()).unwrap();
 }
 
+thread_local! {
+    static LEDGER_RECEIPT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn count_ledger_receipt_read() {
+    LEDGER_RECEIPT_READS.set(LEDGER_RECEIPT_READS.get() + 1);
+}
+
+/// Point reads attempted on this thread since the last call, including misses.
+pub fn take_ledger_receipt_reads() -> u64 {
+    LEDGER_RECEIPT_READS.replace(0)
+}
+
 /// Assert that sending `signal` through the adapter reports true while the host
 /// is live, and false after the host has been killed and reaped.
 pub fn assert_supervisor_signal_ack<E: std::fmt::Debug>(

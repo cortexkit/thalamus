@@ -2673,7 +2673,6 @@ impl Runner {
             | ops::SESSION_SEND_STATUS
             | ops::SEND_STATUS
             | ops::RUN_STATUS => !self.reads_as_provider(binding, method),
-            ops::SESSION_SEND => true,
             ops::SESSION_REFRESH => binding.session_ref().is_ok_and(|reference| {
                 matches!(self.session(&reference), Ok(Some(record))
                     if self.host_for(&record).is_ok_and(|host| host.reinstalls_in_place()))
@@ -2969,6 +2968,7 @@ impl Runner {
             let wait = deadline.min(tokio::time::Instant::now() + ADOPT_CATCH_UP_WAIT);
             self.adopt_catch_up(&binding.session_ref()?, wait).await;
         } else if method != ops::ROLE_DESCRIBE
+            && method != ops::SESSION_SEND
             && !delivered_promotion
             && !(held_recovering && matches!(method, ops::RUN_CANCEL | ops::SESSION_STOP_ALL))
         {
@@ -2982,12 +2982,10 @@ impl Runner {
                 self.catch_up(&reference).await;
             }
         }
-        send_clock::mark("catch_up");
-        if matches!(method, ops::SESSION_SEND | ops::SESSION_USER_COMMAND) {
+        if method == ops::SESSION_USER_COMMAND {
             let reference = binding.session_ref()?;
             self.awaken(&reference).await?;
         }
-        send_clock::mark("awaken");
         let answered = self
             .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
             .await;
@@ -3106,11 +3104,7 @@ impl Runner {
                 text(self.user_command_status(binding, &params, deadline).await?)
             }),
             ops::SESSION_SEND => Box::pin(async move {
-                text(if provider_notice {
-                    Box::pin(self.send_inner(binding, params, true)).await?
-                } else {
-                    Box::pin(self.send(binding, params)).await?
-                })
+                text(Box::pin(self.send_inner(binding, params, provider_notice, true)).await?)
             }),
             ops::SESSION_UPLOAD_BEGIN
             | ops::SESSION_UPLOAD_APPEND

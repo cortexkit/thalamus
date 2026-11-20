@@ -404,6 +404,8 @@ fn read_committed<T>(
 /// The receipt of delivery `id`, or `None` when there is none or its session is being
 /// moved to another holder.
 fn receipt_record(store: &SqliteStore, id: &DeliveryId) -> Result<Option<Receipt>> {
+    #[cfg(feature = "test-support")]
+    crate::test_support::count_ledger_receipt_read();
     read_committed(store, |connection| {
         let receipt = load_receipt(connection, id)?;
         match receipt {

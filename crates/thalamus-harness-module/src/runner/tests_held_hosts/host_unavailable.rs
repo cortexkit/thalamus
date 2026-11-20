@@ -55,6 +55,51 @@ async fn assert_retired(f: &Fixture, send: &SendRecord) {
 }
 
 #[tokio::test]
+async fn a_host_wait_short_of_its_deadline_does_not_decode_earlier_runs() {
+    use crate::runner::store::records::take_cost;
+
+    let (f, held, _) = unavailable().await;
+    let reference = owner().session_ref().unwrap();
+    assert!(send_record(&f, "held").host_wait.is_some());
+    f.clock.store(held.accepted_at + 60_000, Ordering::SeqCst);
+    let _guard = f.runner.lock(&reference).await;
+    let count = || {
+        take_cost();
+        let before = f.runner.store.write_transactions();
+        f.runner.host_waiting(&reference, None).unwrap();
+        let cost = take_cost();
+        (
+            cost.decoded[1],
+            f.runner.store.write_transactions() - before,
+        )
+    };
+    let short = count();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut record: RunRecord = tx.run(&held.run_id)?.unwrap();
+            record.state = "completed".into();
+            record.ended_at = Some(held.accepted_at.saturating_sub(1));
+            for n in 0..64 {
+                record.run_id = format!("older-run-{n}");
+                tx.put_run(&record.run_id, &record)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let long = count();
+    assert_eq!(
+        long, short,
+        "(run rows decoded, write transactions) grew with history"
+    );
+    assert_eq!(
+        long.1, 0,
+        "an unchanged wait short of its deadline opened a writer"
+    );
+    assert!(send_record(&f, "held").not_delivered.is_none());
+}
+
+#[tokio::test]
 async fn host_unavailable_deadline_survives_restart_before_and_after_five_minutes() {
     for restart_at in [240_000, 420_000] {
         let (mut f, held, keys) = unavailable().await;

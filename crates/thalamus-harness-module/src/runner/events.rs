@@ -1462,16 +1462,35 @@ impl Runner {
         // Whether this pass found the owner's input that starts the reserved run with its
         // host: handed over, or landed.
         let mut start_handed = false;
+        let mut bindings = Vec::new();
         for send in &sends {
             let ids = self
                 .receipts
                 .record(&DeliveryId(send.delivery_id.clone()))?
                 .and_then(|receipt| receipt.host_metadata);
             if let Some(ids) = ids {
-                self.store.write(session_ref, |tx| {
-                    tx.attribute_receipt(&session.lineage, &ids.message_id.0, &send.run_id, None)
-                })?;
+                bindings.push((ids.message_id.0, send.run_id.as_str()));
             }
+        }
+        // Idle receipts normally have nothing new to attribute. Check against the
+        // indexed ownership and reply rows before taking the shared writer.
+        let needs_attribution = self.store.snapshot(session_ref, |tx| {
+            for (mid, run) in &bindings {
+                if tx.needs_receipt_attribution(&session.lineage, mid, run)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        if needs_attribution {
+            self.store.write(session_ref, |tx| {
+                for (mid, run) in &bindings {
+                    if tx.needs_receipt_attribution(&session.lineage, mid, run)? {
+                        tx.attribute_receipt(&session.lineage, mid, run, None)?;
+                    }
+                }
+                Ok(())
+            })?;
         }
         let open_tools = self.store.snapshot(session_ref, |tx| {
             for run in runs.iter().filter(|run| run.state == "active") {
@@ -2182,9 +2201,13 @@ impl Runner {
                             )
                             .expect("delivery JSON")
                         });
-                self.store.write(session_ref, |tx| {
-                    tx.bind_mid_owner(&ids.message_id.0, &send.run_id, delivery.as_deref())
-                })?;
+                if self.store.snapshot(session_ref, |tx| {
+                    tx.needs_mid_owner(&ids.message_id.0, &send.run_id, delivery.as_deref())
+                })? {
+                    self.store.write(session_ref, |tx| {
+                        tx.bind_mid_owner(&ids.message_id.0, &send.run_id, delivery.as_deref())
+                    })?;
+                }
             }
             if receipt.state == ReceiptState::Accepted && state == host::HostState::Ended {
                 receipt = self

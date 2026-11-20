@@ -22,6 +22,153 @@ async fn idle_session() -> (Fixture, String) {
 }
 
 #[tokio::test]
+async fn a_send_waiting_on_host_state_rechecks_a_revoked_sender_grant() {
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let mut plan = worker_plan();
+    plan["senders"] = json!([{"module":"peer","idle_start":true}]);
+    let mut first = send("start the turn", "first");
+    first["plan"] = plan.clone();
+    f.call(&binding, "session.send", first).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_state.lock().unwrap() = Some((started, resume));
+    let runner = f.runner.clone();
+    let task = tokio::spawn(async move {
+        let peer = stand_in::binding_as("peer");
+        runner
+            .send(&peer, send("not admitted yet", "peer-send"))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = json!(["peer", "peer-send"]).to_string();
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.send::<Value>(&id))
+        .unwrap()
+        .is_none());
+    plan["senders"] = json!([]);
+    f.runner
+        .refresh(
+            &binding,
+            &json!({"plan":plan,"policy":"notes_until_rebuild","generation":1}),
+        )
+        .await
+        .unwrap();
+    assert!(f
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .senders
+        .is_empty());
+    release.send(()).unwrap();
+    let answer = task.await.unwrap();
+    assert!(
+        answer.is_err(),
+        "a send with a revoked grant was admitted: {answer:?}"
+    );
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.send::<Value>(&id))
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_send_prepared_with_a_replaced_template_can_retry() {
+    refresh_during_template_send(true).await;
+}
+
+#[tokio::test]
+async fn a_send_prepared_with_an_unchanged_template_survives_refresh() {
+    refresh_during_template_send(false).await;
+}
+
+async fn refresh_during_template_send(replace_used_template: bool) {
+    use cortexkit_role_llm_runner::delivery_order::{template_digest, Template};
+
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let template: Template = serde_json::from_value(json!({
+        "id": "note", "text": "Note {n}",
+        "slots": {"n": {"type": "integer", "min": 1, "max": 9}}
+    }))
+    .unwrap();
+    let digest = template_digest(&template);
+    let mut plan = worker_plan();
+    plan["senders"] = json!([{"module": "peer", "idle_start": true, "templates": [template]}]);
+    let mut first = send("start the turn", "first");
+    first["plan"] = plan.clone();
+    f.call(&binding, "session.send", first).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_state.lock().unwrap() = Some((started, resume));
+    let runner = f.runner.clone();
+    let task = tokio::spawn(async move {
+        runner
+            .send(
+                &stand_in::binding_as("peer"),
+                json!({
+                    "send_id": "note", "delivery": ["idle_start"],
+                    "template": {"id": "note", "digest": digest, "slots": {"n": 4}}
+                }),
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    if replace_used_template {
+        plan["senders"][0]["templates"][0]["text"] = json!("New note {n}");
+    } else {
+        plan["senders"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"module": "another-peer", "idle_start": true}));
+    }
+    f.runner
+        .refresh(
+            &binding,
+            &json!({"plan": plan, "policy": "immediately", "generation": 1}),
+        )
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let answer = task.await.unwrap();
+    let id = json!(["peer", "note"]).to_string();
+    let (recorded, run_count) = f
+        .runner
+        .store
+        .read(&reference, |tx| {
+            Ok((tx.send::<Value>(&id)?, tx.run_summaries::<Value>()?.len()))
+        })
+        .unwrap();
+    assert_eq!(run_count, 1);
+    if replace_used_template {
+        assert_eq!(answer.unwrap_err().code, errors::TRANSIENT);
+        assert!(recorded.is_none());
+    } else {
+        assert_eq!(answer.unwrap()["state"], "pending");
+        assert_eq!(recorded.unwrap()["prompt"], "Note 4");
+    }
+}
+
+#[tokio::test]
 async fn ordinary_observation_compares_only_fields_it_can_change() {
     let (f, reference) = idle_session().await;
     let mut before = f.runner.session(&reference).unwrap().unwrap();

@@ -116,6 +116,7 @@ impl Runner {
                 .snapshot(reference, |tx| tx.session::<SessionRecord>())?
                 .is_some_and(|session| self.host_drain_phase(&session).is_some());
         let cause = if draining { None } else { cause };
+        let now = self.now();
         let waiting = self.store.snapshot(reference, |tx| {
             let sends: Vec<SendRecord> = match lineage {
                 Some(lineage) => tx.live_sends_on(lineage)?,
@@ -124,7 +125,11 @@ impl Runner {
             Ok(sends.iter().any(|send| {
                 send.state == SendState::Accepted
                     && send.delivered.is_none()
-                    && (cause.is_some() || send.host_wait.is_some())
+                    && send.not_delivered.is_none()
+                    && match &send.host_wait {
+                        Some(wait) => draining || now >= wait.due_at_ms.saturating_add(WAIT_MS),
+                        None => cause.is_some(),
+                    }
             }))
         })?;
         if !waiting {
@@ -143,7 +148,22 @@ impl Runner {
                 Ok(())
             });
         }
-        let now = self.now();
+        // The session guard keeps the timing facts current until the write below.
+        // Only a new wait or a deadline that can fire needs to read past live runs.
+        let boundary = self.store.snapshot(reference, |tx| match lineage {
+            Some(lineage) => tx.host_wait_boundary(lineage).map(Some),
+            None => tx
+                .session::<SessionRecord>()?
+                .map(|s| tx.host_wait_boundary(&s.lineage))
+                .transpose(),
+        })?;
+        let Some((due_after, ceiling_wait, paused)) = boundary else {
+            return Ok(());
+        };
+        // An unreachable host does not prove that a context ceiling cleared.
+        if ceiling_wait {
+            return Ok(());
+        }
         let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
         let notices = self.store.write(reference, |tx| {
             let Some(session) = tx.session::<SessionRecord>()? else {
@@ -160,29 +180,8 @@ impl Runner {
                 return Ok(Vec::new());
             }
             let mut sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
-            let mut runs: Vec<RunRecord> = tx.runs()?;
-            let busy = runs.iter().any(|run| {
-                run.lineage == session.lineage && matches!(run.state.as_str(), "active" | "paused")
-            });
-            let due_after = runs
-                .iter()
-                .filter(|run| run.lineage == session.lineage)
-                .filter_map(|run| run.ended_at)
-                .max()
-                .unwrap_or(0);
-            // The contract leaves a context-ceiling wait unbounded. An unreachable
-            // host does not prove that ceiling cleared; a later observed run does.
-            let ceiling_wait = runs.iter().any(|run| {
-                run.lineage == session.lineage
-                    && run.ended_at == Some(due_after)
-                    && (run.state == "context_ceiling" || run.context_ceiling.is_some())
-            });
-            let later_run = runs.iter().any(|run| {
-                run.lineage == session.lineage && run.started_at.is_some_and(|at| at > due_after)
-            });
-            if ceiling_wait && !later_run {
-                return Ok(Vec::new());
-            }
+            let mut runs: Vec<RunRecord> = tx.live_runs_on(&session.lineage)?;
+            let busy = paused || runs.iter().any(|run| run.state == "active");
             let first_start = sends
                 .iter()
                 .find(|send| {

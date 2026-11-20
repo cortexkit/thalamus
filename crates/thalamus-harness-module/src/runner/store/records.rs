@@ -1001,6 +1001,34 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Vec<T>> {
         self.record_rows_on("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2 AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq", Kind::Run, lineage)
     }
+
+    /// Host-wait timing depends on the newest end by timestamp, not by run order:
+    /// two runs can finish out of order. Read those scalar facts without hydrating
+    /// any historical calls or steer members.
+    pub(crate) fn host_wait_boundary(&self, lineage: &str) -> rusqlite::Result<(u64, bool, bool)> {
+        self.tx.query_row(
+            "SELECT MAX(ended), MAX(started), MAX(CASE WHEN ceiling THEN ended END), MAX(paused)
+             FROM (SELECT json_extract(summary,'$.ended_at') AS ended,
+                          json_extract(summary,'$.started_at') AS started,
+                          (json_extract(summary,'$.state')='context_ceiling' OR
+                           json_extract(summary,'$.context_ceiling') IS NOT NULL) AS ceiling,
+                          json_extract(summary,'$.state')='paused' AS paused
+                   FROM harness_runner_run WHERE session_ref=?1
+                     AND json_extract(summary,'$.lineage')=?2)",
+            params![self.session_ref, lineage],
+            |row| {
+                let ended = row.get::<_, Option<u64>>(0)?.unwrap_or(0);
+                let started = row.get::<_, Option<u64>>(1)?;
+                let ceiling = row.get::<_, Option<u64>>(2)?;
+                let paused = row.get::<_, Option<bool>>(3)?.unwrap_or(false);
+                Ok((
+                    ended,
+                    ceiling == Some(ended) && started.is_none_or(|at| at <= ended),
+                    paused,
+                ))
+            },
+        )
+    }
     /// The runs [`Self::live_runs`] reads, in the same order, each as its id and its
     /// stored text, unparsed. Two reads that answer the same list mean no run of the
     /// session started or ended between them, and none that is going was written.
@@ -1035,6 +1063,16 @@ impl Tx<'_> {
         mid: &str,
     ) -> rusqlite::Result<Option<(String, Option<String>)>> {
         self.tx.query_row("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2",params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
+    }
+    pub(crate) fn needs_mid_owner(
+        &self,
+        mid: &str,
+        run: &str,
+        delivered: Option<&str>,
+    ) -> rusqlite::Result<bool> {
+        Ok(self.mid_owner(mid)?.is_none_or(|(owner, mode)| {
+            owner != run || delivered.is_some_and(|delivery| mode.as_deref() != Some(delivery))
+        }))
     }
     /// The facts kept beside user message `mid` from the send that wrote it: its sender,
     /// the sender's key for that send, its `client_message_id` and its display marks.
@@ -1177,7 +1215,7 @@ impl Tx<'_> {
         run: &str,
         delivered: Option<&str>,
     ) -> rusqlite::Result<()> {
-        self.tx.execute("INSERT INTO harness_runner_mid_owner(session_ref,mid,run_id,delivered_as) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET run_id=excluded.run_id,delivered_as=COALESCE(excluded.delivered_as,delivered_as)",params![self.session_ref,mid,run,delivered])?;
+        self.tx.execute("INSERT INTO harness_runner_mid_owner(session_ref,mid,run_id,delivered_as) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET run_id=excluded.run_id,delivered_as=COALESCE(excluded.delivered_as,delivered_as) WHERE run_id IS NOT excluded.run_id OR (?4 IS NOT NULL AND delivered_as IS NOT ?4)",params![self.session_ref,mid,run,delivered])?;
         Ok(())
     }
     pub(crate) fn window_landings(
@@ -1193,7 +1231,7 @@ impl Tx<'_> {
             .collect();
         records
     }
-    fn members(&self, id: &str) -> rusqlite::Result<Vec<String>> {
+    pub(crate) fn run_steers(&self, id: &str) -> rusqlite::Result<Vec<String>> {
         self.tx.prepare("SELECT send_id FROM harness_runner_run_steer WHERE session_ref=?1 AND run_id=?2 ORDER BY seq")?.query_map(params![self.session_ref,id],|row| { decoded(Kind::Run); row.get(0) })?.collect()
     }
     pub(crate) fn join_run(&self, id: &str, send: &str) -> rusqlite::Result<()> {
@@ -1231,7 +1269,7 @@ impl Tx<'_> {
             .optional()?;
         let Some(raw) = raw else { return Ok(None) };
         let mut value: Value = parse(&raw, Kind::Run)?;
-        value["steers"] = json!(self.members(id)?);
+        value["steers"] = json!(self.run_steers(id)?);
         if calls && value["calls_external"] == true {
             let mut query=self.tx.prepare("SELECT record FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 ORDER BY slot")?;
             let records = query

@@ -157,15 +157,6 @@ impl Runner {
         )))
     }
 
-    pub(super) async fn attachment_input(
-        &self,
-        session: &SessionRecord,
-    ) -> Result<HeadInput, Refusal> {
-        let resumed = self.awaken(&session.launch.session_ref).await?;
-        self.model_input_cached(resumed.as_ref().unwrap_or(session))
-            .await
-    }
-
     pub(super) async fn model_input_cached(
         &self,
         session: &SessionRecord,
@@ -204,18 +195,22 @@ impl Runner {
         }
     }
 
-    pub(super) async fn check_uploads(
+    /// Check references in the runner's store without waking a host for a send
+    /// whose upload is unknown, gone, or still being written.
+    pub(super) fn send_upload_mimes(
         &self,
         key: &str,
-        session: Option<&SessionRecord>,
+        has_session: bool,
         object: &Map<String, Value>,
     ) -> Result<Vec<String>, Refusal> {
         let ids = upload_ids(object)?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let session = session.ok_or_else(|| refused(errors::UNKNOWN_UPLOAD))?;
-        let input = self.attachment_input(session).await?;
+        if !has_session {
+            return Err(refused(errors::UNKNOWN_UPLOAD));
+        }
+        let mut mimes = Vec::with_capacity(ids.len());
         for id in &ids {
             let upload = self
                 .store
@@ -227,9 +222,9 @@ impl Runner {
             if upload.committed_at.is_none() {
                 return Err(refused(errors::UPLOAD_NOT_COMMITTED));
             }
-            check_model(&input, &upload.mime, &session.harness)?;
+            mimes.push(upload.mime);
         }
-        Ok(ids)
+        Ok(mimes)
     }
 
     pub(super) async fn media_read(
