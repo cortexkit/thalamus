@@ -121,6 +121,69 @@ mod relay {
 
     const WAIT: Duration = Duration::from_secs(10);
 
+    struct TokenStoreFailure(bool);
+
+    #[async_trait::async_trait]
+    impl crate::module_secrets::Vault for TokenStoreFailure {
+        async fn list(
+            &self,
+        ) -> Result<
+            Vec<cortexkit_claustrum_client::ModuleSecretSummary>,
+            cortexkit_claustrum_client::ModuleSecretError,
+        > {
+            unreachable!()
+        }
+        async fn get(
+            &self,
+            _: &str,
+        ) -> Result<
+            cortexkit_claustrum_client::ModuleSecret,
+            cortexkit_claustrum_client::ModuleSecretError,
+        > {
+            use cortexkit_claustrum_client::ModuleSecretError;
+            if self.0 {
+                Err(ModuleSecretError::VersionConflict)
+            } else {
+                crate::module_secrets::Vault::get(
+                    &crate::module_secrets::memory::Memory::default(),
+                    crate::module_secrets::RELAY_TOKEN,
+                )
+                .await
+            }
+        }
+        async fn put(
+            &self,
+            _: &str,
+            _: cortexkit_claustrum_client::Secret<Vec<u8>>,
+            _: Option<u64>,
+        ) -> Result<
+            cortexkit_claustrum_client::ModuleSecretWritten,
+            cortexkit_claustrum_client::ModuleSecretError,
+        > {
+            Err(cortexkit_claustrum_client::ModuleSecretError::VersionConflict)
+        }
+        async fn delete(
+            &self,
+            _: &str,
+            _: Option<u64>,
+        ) -> Result<(), cortexkit_claustrum_client::ModuleSecretError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_token_failure_keeps_runner_startup_available() {
+        for fail_read in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let secrets =
+                crate::module_secrets::Secrets::new(Arc::new(TokenStoreFailure(fail_read)));
+            let health = crate::health::Health::default();
+            let opened = open_for_hosts(dir.path(), || StandIn::new(), None, &secrets, &health).await;
+            assert!(opened.relay.is_none());
+            assert_eq!(opened.hosts, HostVault::Unavailable);
+        }
+    }
+
     fn start(dir: &std::path::Path) -> (Relay, Arc<StandIn>) {
         let vault = StandIn::new();
         let relay =
