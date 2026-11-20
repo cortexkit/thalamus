@@ -1675,6 +1675,9 @@ pub(crate) struct SendRecord {
     /// even when that run starts later than the send (an ordered send).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_decision_id: Option<String>,
+    /// A queued send has no run yet to keep the schema it requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_request: Option<structured::Frozen>,
     /// The model the run this send starts runs under, on a harness declaring
     /// `head_selection`: the send's own model, else the session's selection when the send
     /// was accepted. Its delivery asks the host to run under it.

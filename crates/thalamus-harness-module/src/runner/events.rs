@@ -1698,7 +1698,7 @@ impl Runner {
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
-                        structured_request: None,
+                        structured_request: send.structured_request.clone(),
                         // Provisional, as for a send's run: the head reports a run whose
                         // prompt was handed to the host as active before it lands, and
                         // its stamp then. Landing overwrites it from the plan in effect.
@@ -4286,7 +4286,7 @@ impl Runner {
                         started_at: None,
                         ended_at: None,
                         structured_output: None,
-                        structured_request: None,
+                        structured_request: send.structured_request.clone(),
                         // Provisional, as for a send's run: landing fixes them from the
                         // plan in effect as the run starts.
                         rich_ui: super::rich_ui::for_start(session),

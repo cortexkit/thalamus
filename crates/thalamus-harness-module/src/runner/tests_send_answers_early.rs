@@ -93,6 +93,30 @@ async fn retract_before_ledger_accept_prevents_handoff() {
 }
 
 #[tokio::test]
+async fn ordered_idle_start_keeps_its_structured_request() {
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let mut request = send("produce the answer as a JSON value", "structured");
+    request["delivery"] = json!(["idle_start"]);
+    request["structured_output"] = json!({"mode":"final_text", "schema":{"type":"object"}});
+    let reply = f.runner.send(&binding, request).await.unwrap();
+    assert_eq!(reply["state"], "pending");
+    handover_finished(&f).await;
+    f.observe(&reference).await;
+    let runs: Vec<RunRecord> = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.live_runs())
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert!(
+        runs[0].structured_request.is_some(),
+        "the ordered run lost its admitted schema"
+    );
+}
+
+#[tokio::test]
 async fn the_next_send_waits_through_handover_and_observation() {
     let f = fixture();
     let (entered, release) = pause_delivery(&f);

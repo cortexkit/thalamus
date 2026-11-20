@@ -2545,6 +2545,7 @@ impl Runner {
             prompt: Some(prompt.clone()),
             client_message_id,
             route_decision_id: route_decision_id.clone(),
+            structured_request: structured_request.clone(),
             model: (!joins).then(|| run_model.clone()).flatten(),
             notice_maps: marks.notice,
             marks,
