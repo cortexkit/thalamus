@@ -67,6 +67,20 @@ impl Work {
         self.active = Gaps::None;
     }
 
+    /// Put the active recovery back in the queue, unrun: no server could take its log
+    /// reads yet, and its sessions stay pending until one can.
+    pub(super) fn restore(&mut self) {
+        match std::mem::take(&mut self.active) {
+            Gaps::None => {}
+            Gaps::All => self.queued = Gaps::All,
+            Gaps::Scoped(sessions) => {
+                for native in sessions {
+                    self.queued.add(Some(&native));
+                }
+            }
+        }
+    }
+
     pub(super) fn contains(&self, native: &str) -> bool {
         self.active.contains(native) || self.queued.contains(native)
     }

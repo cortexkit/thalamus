@@ -85,6 +85,9 @@ pub struct Driver {
     /// The durable log cursor and any gap after it, by session.
     seqs: Mutex<HashMap<String, Sequence>>,
     gaps: Mutex<gaps::Work>,
+    /// Signalled when a server becomes ready for log reads ([`Self::server_ready`]), so a
+    /// recovery that found none ready runs then.
+    server_ready: Arc<tokio::sync::Notify>,
     /// Per session, the moved rows file a pass refused ([`moved`]), until a later check
     /// passes or the file is gone.
     refused: Mutex<HashMap<String, moved::Refused>>,
@@ -140,6 +143,7 @@ impl Driver {
             named_rows: Mutex::new(HashMap::new()),
             seqs: Mutex::new(HashMap::new()),
             gaps: Mutex::new(gaps::Work::default()),
+            server_ready: Arc::default(),
             refused: Mutex::new(HashMap::new()),
             newest_replies: Mutex::new(HashMap::new()),
             #[cfg(test)]
@@ -418,6 +422,12 @@ impl Driver {
 
     pub(super) fn gap_pending(&self, native: &str) -> bool {
         self.gaps.lock().unwrap().contains(native)
+    }
+
+    /// A server is ready for log reads: run a recovery that found none ready. The signal
+    /// is kept when no recovery waits, so one that starts waiting later runs at once.
+    pub(super) fn server_ready(&self) {
+        self.server_ready.notify_one();
     }
 
     #[cfg(test)]
@@ -1378,7 +1388,12 @@ async fn follow(driver: Weak<Driver>) {
         Some(current) => current.stream_down.subscribe(),
         None => return,
     };
+    let Some(server_ready) = driver.upgrade().map(|current| current.server_ready.clone()) else {
+        return;
+    };
     let mut recovery = tokio::task::JoinSet::new();
+    // Set while a recovery waits for a server to become ready: catch-ups only queue.
+    let mut waiting = false;
     loop {
         let incoming = async {
             #[cfg(test)]
@@ -1388,9 +1403,20 @@ async fn follow(driver: Weak<Driver>) {
         };
         let event = tokio::select! {
             event = incoming => event,
-            _ = recovery.join_next(), if !recovery.is_empty() => {
+            finished = recovery.join_next(), if !recovery.is_empty() => {
                 let Some(current) = driver.upgrade() else { return };
-                current.gaps.lock().unwrap().done();
+                waiting = matches!(finished, Some(Ok(Recovered::NoServer)));
+                if waiting {
+                    current.gaps.lock().unwrap().restore();
+                } else {
+                    current.gaps.lock().unwrap().done();
+                    recover_queued(&current, &mut recovery);
+                }
+                continue;
+            }
+            _ = server_ready.notified(), if waiting => {
+                waiting = false;
+                let Some(current) = driver.upgrade() else { return };
                 recover_queued(&current, &mut recovery);
                 continue;
             }
@@ -1405,7 +1431,9 @@ async fn follow(driver: Weak<Driver>) {
             super::held::HeldEvent::CatchUp { session_id } => {
                 current.gaps.lock().unwrap().note(session_id.as_deref());
                 current.mark_live_gap(session_id.as_deref());
-                recover_queued(&current, &mut recovery);
+                if !waiting {
+                    recover_queued(&current, &mut recovery);
+                }
             }
             super::held::HeldEvent::Event(data) => {
                 let Ok(event) = serde_json::from_str::<Value>(&data) else {
@@ -1422,7 +1450,16 @@ async fn follow(driver: Weak<Driver>) {
     }
 }
 
-fn recover_queued(driver: &Arc<Driver>, task: &mut tokio::task::JoinSet<()>) {
+/// How a recovery task ended.
+enum Recovered {
+    Ran,
+    /// No server could take its log reads: a server whose predecessor's runs are still
+    /// ending takes no log reads until they have ended, and a server that has ended takes
+    /// none at all. Its sessions stay pending, and it runs again once a server is ready.
+    NoServer,
+}
+
+fn recover_queued(driver: &Arc<Driver>, task: &mut tokio::task::JoinSet<Recovered>) {
     if !task.is_empty() {
         return;
     }
@@ -1433,7 +1470,9 @@ fn recover_queued(driver: &Arc<Driver>, task: &mut tokio::task::JoinSet<()>) {
             let client = driver.host.running_client().await;
             #[cfg(test)]
             let client = client.or_else(|| driver.event_client.get().cloned());
-            let Some(client) = client else { return };
+            let Some(client) = client else {
+                return Recovered::NoServer;
+            };
             match scope {
                 gaps::Gaps::All => driver.recover_gap(&client, None).await,
                 gaps::Gaps::Scoped(sessions) => {
@@ -1443,6 +1482,7 @@ fn recover_queued(driver: &Arc<Driver>, task: &mut tokio::task::JoinSet<()>) {
                 }
                 gaps::Gaps::None => {}
             }
+            Recovered::Ran
         });
     }
 }

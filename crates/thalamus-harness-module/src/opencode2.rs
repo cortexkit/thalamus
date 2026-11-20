@@ -2336,6 +2336,14 @@ impl Opencode2Host {
         {
             runner.host_ready();
         }
+        if let Some(driver) = self
+            .driver
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|_| !ending)
+        {
+            driver.server_ready();
+        }
         client
     }
 

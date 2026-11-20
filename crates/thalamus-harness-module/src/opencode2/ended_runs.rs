@@ -193,6 +193,7 @@ impl Opencode2Host {
             runner.host_ready();
         }
         if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
+            driver.server_ready();
             for native in self.catch_up_sessions() {
                 driver.wake(&native);
             }
