@@ -273,6 +273,74 @@ async fn a_routing_hold_on_the_heads_account_refuses_the_ask_and_sends_nothing()
     );
 }
 
+#[tokio::test]
+async fn ending_a_fork_while_routing_is_pending_prevents_a_model_request() {
+    let f = forked().await;
+    let now = now_ms();
+    f.keep(now - 2_000, now - 1_500);
+    let fork_id = f.prepare().await.unwrap();
+    let mut fork = f.fork(&fork_id);
+    fork.account = Some(crate::runner::fork::FrozenAccount {
+        account_id: "acct-1".into(),
+        credential_id: gateway::tests::ONE.into(),
+        provider: "anthropic".into(),
+        model: "claude-haiku-5-5".into(),
+        head_key: f.rig.reference(),
+    });
+    f.rig
+        .runner
+        .store
+        .write(&f.rig.reference(), |tx| {
+            tx.put_fork(&fork.fork_id, &fork.child, &fork)
+        })
+        .unwrap();
+    let fake = crate::routing::tests::Fake::new();
+    *fake.answer.lock().unwrap() = Ok(json!({"account": {
+        "account_id": "acct-1", "credential_id": gateway::tests::ONE,
+    }}));
+    let release = Arc::new(tokio::sync::Notify::new());
+    *fake.account_release.lock().unwrap() = Some(release.clone());
+    f.rig
+        .runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    let ask = f.ask(&fork_id, "ask-1", "Q?");
+    tokio::pin!(ask);
+    tokio::select! {
+        _ = &mut ask => panic!("the ask finished before routing released it"),
+        _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !fake.calls.lock().unwrap().iter().any(|(_, method, _)| method == "route.account_for") {
+                tokio::task::yield_now().await;
+            }
+        }) => {}
+    }
+    assert!(fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, method, _)| method == "route.account_for"));
+    f.rig
+        .runner
+        .fork_call_for_test(
+            &f.caller,
+            ops::SESSION_FORK_END,
+            json!({"fork_id": fork_id}),
+        )
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(1), ask)
+        .await
+        .expect("the ended ask stops even before routing replies")
+        .unwrap();
+    release.notify_one();
+    assert!(
+        f.received().is_empty(),
+        "an ended fork must not send a model request"
+    );
+    assert_eq!(answer["finish"], "model_error");
+    assert_eq!(fake.observations(1).await[0]["kind"], "run_finished");
+}
+
 /// The payer store's rows, as Astrocyte reads them, without the store's own sequence.
 fn payer_rows(payer: &crate::payer::Payer) -> Vec<Value> {
     payer

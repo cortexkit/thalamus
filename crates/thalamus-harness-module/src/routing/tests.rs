@@ -28,6 +28,7 @@ pub(crate) struct Fake {
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
+    pub(crate) account_release: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// The daemon refuses the next account calls itself with this code, as it does while
     /// routing restarts: routing's handler never sees them.
     account_daemon: Mutex<Option<String>>,
@@ -48,6 +49,7 @@ impl Fake {
             capabilities: Mutex::new(Some(BTreeSet::from(["account_warm_credential".into()]))),
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
+            account_release: Mutex::new(None),
             account_daemon: Mutex::new(None),
             observation_pending: std::sync::atomic::AtomicBool::new(false),
             observation_replies: Mutex::new(VecDeque::new()),
@@ -107,6 +109,10 @@ impl Provider for Fake {
             }
             self.observation_answer.lock().unwrap().clone()
         } else {
+            let release = self.account_release.lock().unwrap().take();
+            if let Some(release) = release {
+                release.notified().await;
+            }
             if self.account_pending.load(Ordering::Relaxed) {
                 return std::future::pending().await;
             }

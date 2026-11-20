@@ -84,7 +84,7 @@ pub(crate) struct ForkAsk<'a> {
     /// How long the request may take before it is dropped.
     pub limit: Duration,
     /// Stops the request when notified (the fork ended).
-    pub stop: &'a tokio::sync::Notify,
+    pub stop: &'a tokio::sync::watch::Sender<bool>,
 }
 
 /// What a fork's request came to.
@@ -274,17 +274,26 @@ impl ForkLane {
         body: Vec<u8>,
         effort: Option<ForkEffort>,
     ) -> Result<ForkSent, String> {
-        let account = match ask.account.clone() {
-            Some(choice) => credential::routed_account(&self.vault, choice)
-                .await
-                .map_err(|refusal| refusal.message)?,
-            None => base.request.account.clone(),
+        let deadline = tokio::time::Instant::now() + ask.limit;
+        let mut stop = ask.stop.subscribe();
+        let account = async {
+            Ok::<_, String>(match ask.account.clone() {
+                Some(choice) => credential::routed_account(&self.vault, choice)
+                    .await
+                    .map_err(|refusal| refusal.message)?,
+                None => base.request.account.clone(),
+            })
         };
-        let lease = self
-            .vault
-            .lease(&account, false)
-            .await
-            .map_err(|refusal| refusal.message)?;
+        let (account, lease) = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => return Err("the fork was stopped".into()),
+            () = tokio::time::sleep_until(deadline) => return Err("the fork's request timed out before sending".into()),
+            credential = async {
+                let account = account.await?;
+                let lease = self.vault.lease(&account, false).await.map_err(|refusal| refusal.message)?;
+                Ok::<_, String>((account, lease))
+            } => credential?,
+        };
         let headers =
             forward::upstream_headers(&base.request.headers, &lease.token, &lease.upstream)
                 .map_err(|refusal| refusal.message)?;
@@ -303,14 +312,14 @@ impl ForkLane {
             message_id: None,
             outcome: names::FAILED,
         };
-        let deadline = tokio::time::Instant::now() + ask.limit;
         let response = tokio::select! {
-            response = self.sender.send(&lease.upstream, &base.request.path, headers, Bytes::from(body)) => response,
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => return Ok(sent),
             () = tokio::time::sleep_until(deadline) => {
                 tracing::warn!(target: "claude_code", "a fork's request had no answer within its limit; it is dropped");
                 return Ok(sent);
             }
-            () = ask.stop.notified() => return Ok(sent),
+            response = self.sender.send(&lease.upstream, &base.request.path, headers, Bytes::from(body)) => response,
         };
         let response = match response {
             Ok(response) => response,
@@ -348,12 +357,13 @@ impl ForkLane {
         // Dropping the body closes the connection, which cancels the request.
         let cut = loop {
             let frame = tokio::select! {
-                frame = body.frame() => frame,
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => break true,
                 () = tokio::time::sleep_until(deadline) => {
                     tracing::warn!(target: "claude_code", "a fork's answer didn't end within its limit; it is dropped");
                     break true;
                 }
-                () = ask.stop.notified() => break true,
+                frame = body.frame() => frame,
             };
             match frame {
                 None => break false,

@@ -281,6 +281,11 @@ impl Runner {
             } else {
                 outcome.map(|reply| run.finish_reply(&flight, reply))
             }
+        } else if binding.harness() == crate::claude_code::HARNESS
+            && !matches!(self.fork_of_caller(binding, &fork.fork_id), Ok(current) if current.ended_at_ms.is_none())
+        {
+            // An end before the claim published its flight had no stop handle to signal.
+            Ok(ForkReply::failed(RunUsage::new()))
         } else {
             host.turn(self, &fork, &flight, &request.question).await
         };
@@ -560,7 +565,7 @@ impl Runner {
     }
 
     /// Release a fork attempt's routing admission.
-    fn fork_release(&self, module: &str, admission_id: &str, run_id: &str) {
+    pub(super) fn fork_release(&self, module: &str, admission_id: &str, run_id: &str) {
         let relay = self
             .store
             .routing

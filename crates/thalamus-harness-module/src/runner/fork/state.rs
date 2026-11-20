@@ -56,6 +56,8 @@ pub(crate) struct Flight {
     pub(crate) gate: tokio::sync::OnceCell<Result<(), crate::runner::Refusal>>,
     /// Only opted-in runs have a tool gate or a shared request budget.
     pub(crate) tool_run: std::sync::OnceLock<Arc<super::tools::ToolRun>>,
+    /// Remembers a stop even before a host begins waiting for it.
+    pub(crate) stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Flight {
@@ -90,6 +92,7 @@ impl Flight {
             reply: Mutex::new(None),
             gate: tokio::sync::OnceCell::new(),
             tool_run: std::sync::OnceLock::new(),
+            stop: tokio::sync::watch::Sender::new(false),
         }
     }
 

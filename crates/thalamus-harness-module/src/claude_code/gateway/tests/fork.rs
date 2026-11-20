@@ -125,7 +125,7 @@ async fn a_forks_request_extends_the_heads_and_its_tool_call_ends_the_answer() {
             .filter(|base| base.answer_joins())
     })
     .await;
-    let stop = tokio::sync::Notify::new();
+    let stop = tokio::sync::watch::Sender::new(false);
     let branch = [("First?".to_owned(), "One.".to_owned())];
     let sent = lane
         .ask(
@@ -257,7 +257,7 @@ async fn the_heads_answer_joins_only_when_finished_by_then_and_without_a_tool_ca
         .is_some_and(|base| base.answer_joins()));
     assert!(sent_at <= prepared_at);
 
-    let stop = tokio::sync::Notify::new();
+    let stop = tokio::sync::watch::Sender::new(false);
     rig.provider
         .replies
         .lock()
@@ -298,8 +298,8 @@ async fn a_stopped_request_fails_without_an_answer() {
     let lane = rig.gateway.forks();
     let base = lane.base(SESSION_REF, now_ms()).unwrap();
     *rig.provider.pace.lock().unwrap() = Some(Duration::from_millis(200));
-    let stop = tokio::sync::Notify::new();
-    stop.notify_one();
+    let stop = tokio::sync::watch::Sender::new(false);
+    stop.send_replace(true);
     let sent = lane
         .ask(
             &base,
@@ -313,9 +313,7 @@ async fn a_stopped_request_fails_without_an_answer() {
                 stop: &stop,
             },
         )
-        .await
-        .unwrap();
-    assert_eq!(sent.status, None);
-    assert_eq!(sent.finish, crate::runner::fork::ReplyFinish::ModelError);
-    assert_eq!(sent.outcome, crate::payer::report::names::FAILED);
+        .await;
+    assert_eq!(sent.err().as_deref(), Some("the fork was stopped"));
+    assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
 }

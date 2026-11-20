@@ -988,8 +988,6 @@ pub struct ClaudeCodeHost {
     /// The gateway's requests kept for forks and its way to the provider, once the
     /// gateway runs.
     fork_lane: RwLock<Option<Arc<super::gateway::ForkLane>>>,
-    /// Per fork asking a question now: what stops its request when the fork ends.
-    fork_stops: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     me: Weak<Self>,
 }
 
@@ -1017,7 +1015,6 @@ impl ClaudeCodeHost {
             barrier_bound: Mutex::new(CLAUDE_CODE_BARRIER),
             forks: Arc::default(),
             fork_lane: RwLock::new(None),
-            fork_stops: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
     }
@@ -1188,10 +1185,6 @@ impl ClaudeCodeHost {
     }
 
     /// Per fork asking a question now, what stops its request.
-    pub(crate) fn fork_stops(&self) -> &Mutex<HashMap<String, Arc<tokio::sync::Notify>>> {
-        &self.fork_stops
-    }
-
     /// The full model id session `session_ref`'s newest run selected, if it has run here.
     pub(crate) fn selected_model(&self, session_ref: &str) -> Option<String> {
         let session = self.by_reference(session_ref)?;

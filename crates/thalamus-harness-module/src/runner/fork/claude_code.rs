@@ -48,8 +48,24 @@ pub(crate) const PROVIDER: &str = "anthropic";
 /// head's live admission and `head_turn` marked as on the parent. Until that contract is
 /// published, a Claude Code fork is admitted as OpenCode 2 and Pi forks are
 /// ([`Runner::fork_admit`]).
-async fn fork_account(runner: &Runner, flight: &Flight) -> Result<(), Refusal> {
-    runner.fork_admit(flight).await
+async fn fork_account(runner: &Runner, flight: &Arc<Flight>) -> Result<(), Refusal> {
+    let runner = runner
+        .self_ref
+        .upgrade()
+        .ok_or_else(|| Refusal::transient("the runner is stopping"))?;
+    let flight = flight.clone();
+    // Let the routing exchange finish even when the ask stops waiting for it. Routing
+    // may already have reserved the account and a grant must get its release.
+    tokio::spawn(async move {
+        let result = runner.fork_admit(&flight).await;
+        let stopped = *flight.stop.borrow();
+        if let Some(admitted) = stopped.then(|| flight.take_admission()).flatten() {
+            runner.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
+        }
+        result
+    })
+    .await
+    .map_err(|_| Refusal::transient("the fork's routing exchange failed"))?
 }
 
 #[async_trait::async_trait]
@@ -129,18 +145,30 @@ impl ForkHost for ClaudeCodeHost {
             .fork_lane()
             .ok_or_else(|| Refusal::transient("the Claude Code gateway isn't running"))?;
         let deadline = tokio::time::Instant::now() + self.forks().ask_limit();
-        let base = lane
-            .wait_base(&fork.session_ref, fork.based_at_ms, deadline)
-            .await
-            .ok_or_else(|| {
-                base_unavailable("none of the head's requests as of the fork's preparation is kept")
-            })?;
+        let mut stop = flight.stop.subscribe();
+        let failed = || Ok(ForkReply::failed(RunUsage::new()));
+        let base = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => return failed(),
+            base = lane.wait_base(&fork.session_ref, fork.based_at_ms, deadline) => base,
+        }
+        .ok_or_else(|| {
+            base_unavailable("none of the head's requests as of the fork's preparation is kept")
+        })?;
         let tool_run = flight.tool_run.get();
         if tool_run.is_none() {
             if !runner.fork_base_stands(flight) {
                 return Err(base_unavailable("the head no longer holds the fork's base"));
             }
-            fork_account(runner, flight).await?;
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => return failed(),
+                _ = tokio::time::sleep_until(deadline) => {
+                    flight.stop.send_replace(true);
+                    return failed();
+                }
+                result = fork_account(runner, flight) => result?,
+            }
         }
         let branch = runner.fork_branch(fork);
         // The head's own output cap, as OpenCode 2's plugin and Pi's extension take it for
@@ -152,7 +180,6 @@ impl ForkHost for ClaudeCodeHost {
             .and_then(|session| {
                 crate::runner::run_params::of_session(&session.frozen).max_output_tokens
             });
-        let stop = Arc::new(tokio::sync::Notify::new());
         let ask = ForkAsk {
             effort: runner.fork_effort_hint(
                 crate::claude_code::HARNESS,
@@ -164,7 +191,7 @@ impl ForkHost for ClaudeCodeHost {
             max_tokens,
             account: flight.admitted().map(|admitted| admitted.account),
             limit: deadline.saturating_duration_since(tokio::time::Instant::now()),
-            stop: &stop,
+            stop: &flight.stop,
         };
         if let Some(run) = tool_run {
             // The runner owns the deadline for the whole loop and drops it on cancellation.
@@ -181,15 +208,7 @@ impl ForkHost for ClaudeCodeHost {
                 )
                 .await;
         }
-        self.fork_stops()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(fork.fork_id.clone(), stop.clone());
         let sent = lane.ask(&base, ask).await;
-        self.fork_stops()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&fork.fork_id);
         let sent = match sent {
             Ok(sent) => sent,
             Err(why) => {
@@ -227,14 +246,8 @@ impl ForkHost for ClaudeCodeHost {
 
     /// Stop the request of the question the fork is asking now, if any.
     async fn interrupt(&self, _runner: &Runner, fork: &ForkRecord) {
-        let stop = self
-            .fork_stops()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&fork.fork_id)
-            .cloned();
-        if let Some(stop) = stop {
-            stop.notify_one();
+        if let Some(flight) = self.forks().flying(&fork.fork_id) {
+            flight.stop.send_replace(true);
         }
     }
 
