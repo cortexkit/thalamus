@@ -93,6 +93,70 @@ fn held_fixture() -> Fixture {
     f
 }
 
+#[tokio::test]
+async fn an_interrupt_recorded_before_a_restart_still_stops_its_run() {
+    interrupt_recorded_before_restart(false).await;
+}
+
+#[tokio::test]
+async fn an_interrupt_recorded_before_a_restart_does_not_abort_after_its_run_ended() {
+    interrupt_recorded_before_restart(true).await;
+}
+
+async fn interrupt_recorded_before_restart(target_ends: bool) {
+    let mut f = held_fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let first = f
+        .call(&binding, "session.send", send("long turn", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    assert_eq!(run_state(&f, &first["run_id"]), "active");
+
+    // Pause after the durable send transaction, before any call to the host.
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let runner = f.runner.clone();
+    let task = tokio::spawn(crate::runner::send::SEND_RECORDED_BARRIER.scope(
+        std::cell::RefCell::new(Some(started)),
+        async move {
+            let mut interrupt = send("take over", "interrupt");
+            interrupt["delivery"] = json!("interrupt");
+            runner.send(&binding, interrupt).await
+        },
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let recorded = send_record(&f, "interrupt");
+    assert_eq!(run_state(&f, &json!(recorded.run_id)), "pending");
+    assert!(f.host.session(|session| session.busy));
+    assert_eq!(f.host.session(|session| session.interrupts), 0);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    if target_ends {
+        f.host
+            .answer(&f.host.only(), "the old turn finished on its own");
+    }
+
+    let original = f.host.only();
+    // The stand-in's generic launch would allocate a fresh idle handle. Leave
+    // the existing handle attached, as it is when the server survives a runner restart.
+    *f.host.refuse.lock().unwrap() = Some(json!({"error":"resume_unsupported"}));
+    f.restart();
+    f.runner.recover().await.unwrap();
+    f.observe(&reference).await;
+    assert_eq!(f.host.only(), original);
+    assert_eq!(
+        f.host.session(|session| session.interrupts),
+        u32::from(!target_ends),
+        "an interrupt must stop only its still-running original turn"
+    );
+}
+
 #[test]
 fn recovery_reads_do_not_inline_the_send_future_into_every_dispatch() {
     let f = held_fixture();

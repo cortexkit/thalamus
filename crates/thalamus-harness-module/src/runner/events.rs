@@ -1387,6 +1387,16 @@ impl Runner {
         let mut sends: Vec<SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
+        // A recovered interrupt has to settle its native stop before any pending
+        // prompt is offered. Never wait on the send gate while holding the session lock.
+        let _send_gate = if sends.iter().any(|send| send.interrupt_target.is_some()) {
+            match self.send_mutex(session_ref).try_lock_owned() {
+                Ok(gate) => Some(gate),
+                Err(_) => return Ok(state),
+            }
+        } else {
+            None
+        };
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.
         sends.sort_by_key(|send| send.delivery.is_empty());
@@ -2017,6 +2027,20 @@ impl Runner {
                         }
                         if starts_pending && send.route_decision_id.is_some() {
                             send.routing_checked = Some(send.delivery_id.clone());
+                        }
+                        if send.interrupt_target.is_some() {
+                            if !Box::pin(self.settle_send_interrupt(
+                                session_ref,
+                                guard,
+                                &session,
+                                send,
+                            ))
+                            .await
+                            .map_err(|refusal| refusal.message)?
+                            {
+                                break;
+                            }
+                            send.interrupt_target = None;
                         }
                         tried = true;
                         let handed = self

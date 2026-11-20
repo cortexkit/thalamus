@@ -3,6 +3,11 @@
 use super::record_patch::RecordPatch;
 use super::*;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static SEND_RECORDED_BARRIER:
+        std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
+}
 use crate::management::{Bootstrap, OpenModel, SessionScope};
 use cortexkit_role_llm_runner::{
     adopt::{check_drift, AdoptReply, AdoptRequest},
@@ -15,9 +20,16 @@ use cortexkit_role_tool_provider::catalog::composition_digest;
 use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin};
 use thalamus_harness::{
-    contract::{DeliveryClass, DeliveryId, DeliveryOrigin, NativeSessionId},
+    contract::{DeliveryClass, DeliveryId, DeliveryOrigin, NativeSessionId, SessionId},
     ledger::{DeliveryCaller, DeliveryRequest, HoldLimit, ReceiptState, RunModel},
 };
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct InterruptTarget {
+    run_id: String,
+    native_session: SessionId,
+    generation: thalamus_harness::process_identity::ProcessIdentity,
+}
 
 /// Per-send members this runner cannot honour yet. Each is refused
 /// `invalid_params` naming it, before anything is written, so the owner strips it by
@@ -2527,6 +2539,25 @@ impl Runner {
         if let Some(order) = ordered.as_mut() {
             order.proof_id = format!("landing_{}", short(&delivery_id));
         }
+        let interrupting = delivery == "interrupt" && active.is_some();
+        let interrupt_target = if interrupting {
+            session
+                .host
+                .as_ref()
+                .zip(active.as_ref())
+                .and_then(|(native, run)| {
+                    self.host_for(&session)
+                        .ok()?
+                        .held_identity(session.content.as_ref())
+                        .map(|generation| InterruptTarget {
+                            run_id: run.run_id.clone(),
+                            native_session: native.id.clone(),
+                            generation,
+                        })
+                })
+        } else {
+            None
+        };
         let send = SendRecord {
             directives: directives.clone(),
             send_id: send_id.clone(),
@@ -2548,6 +2579,7 @@ impl Runner {
             route_decision_id: route_decision_id.clone(),
             structured_request: structured_request.clone(),
             routing_checked: None,
+            interrupt_target,
             model: (!joins).then(|| run_model.clone()).flatten(),
             notice_maps: marks.notice,
             marks,
@@ -2555,7 +2587,6 @@ impl Runner {
             pi_replay: None,
             not_delivered: None,
         };
-        let interrupting = delivery == "interrupt" && active.is_some();
         // No prompt reaches the host, and the run ends `error`, when a required plan
         // change's host restart failed, or when the plan names a compaction provider and
         // the session's host can't render its views. On a host that renders them, each
@@ -2575,6 +2606,9 @@ impl Runner {
         }
         let joins = joins && !blocked;
         let interrupting = interrupting && !blocked;
+        if blocked {
+            send.interrupt_target = None;
+        }
         let now = self.now();
         // The send, its run and its events, written in the same transaction as the session.
         let record_send = |tx: &mut super::store::Tx<'_>,
@@ -2744,6 +2778,11 @@ impl Runner {
             }
             super::crash_hook::reached(cortexkit_role_llm_runner::points::SEND_RECORDED);
         }
+        #[cfg(test)]
+        if let Ok(Some(entered)) = SEND_RECORDED_BARRIER.try_with(|barrier| barrier.take()) {
+            let _ = entered.send(());
+            std::future::pending::<()>().await;
+        }
         // An idle owner's input must not outrun older queued steers. Observation
         // offers those sends first and starts this input after their native rows
         // are staged and posted; the caller can receive pending in the meantime.
@@ -2806,11 +2845,18 @@ impl Runner {
         }
         // Most hosts take the prompt first and then stop the running turn; a host that
         // drops a prompt posted before its interrupt takes it after.
-        let interrupt_first = interrupting && self.host_for(&session)?.interrupts_before_delivery();
+        let retained_interrupt = send.interrupt_target.is_some();
+        let interrupt_ready = !retained_interrupt
+            || (decision_ready
+                && Box::pin(self.settle_send_interrupt(session_ref, guard, &session, &send))
+                    .await?);
+        let interrupt_first = interrupting
+            && !retained_interrupt
+            && self.host_for(&session)?.interrupts_before_delivery();
         if interrupt_first {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
-        if let Some(request) = (starts_now && decision_ready)
+        if let Some(request) = (starts_now && decision_ready && interrupt_ready)
             .then(|| Self::delivery_request(&session, &send, &prompt))
             .flatten()
         {
@@ -2828,7 +2874,7 @@ impl Runner {
                 super::crash_hook::wait_after_handoff(&run_id, &send_id).await;
             }
         }
-        if interrupting && !interrupt_first {
+        if interrupting && !interrupt_first && !retained_interrupt {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
         super::send_clock::mark("deliver");
@@ -2951,6 +2997,94 @@ impl Runner {
         }
         self.observe_locked(session_ref, &mut guard).await;
         Ok(())
+    }
+
+    /// Settle the stop while the caller holds the send gate, before offering the prompt.
+    pub(super) async fn settle_send_interrupt(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        session: &SessionRecord,
+        send: &SendRecord,
+    ) -> Result<bool, Refusal> {
+        let Some(intent) = &send.interrupt_target else {
+            return Ok(true);
+        };
+        let Some(native) = &session.host else {
+            return Ok(false);
+        };
+        let adapter = self.host_for(session)?;
+        let attached =
+            adapter.held_classification(&session.key) == host::HeldClassification::Attached;
+        let generation = adapter.held_identity(session.content.as_ref());
+        let same_host =
+            native.id == intent.native_session && generation.as_ref() == Some(&intent.generation);
+        if !attached && same_host {
+            return Ok(false);
+        }
+        let target_current = || {
+            self.store.snapshot(reference, |tx| {
+                let runs = tx.live_runs_on::<super::read::RunMeta>(&session.lineage)?;
+                Ok(runs
+                    .iter()
+                    .rev()
+                    .find(|run| run.state == "active")
+                    .is_some_and(|run| run.run_id == intent.run_id))
+            })
+        };
+        let send_current = || {
+            self.store.snapshot(reference, |tx| {
+                Ok(tx
+                    .send::<SendRecord>(&send.send_id)?
+                    .is_some_and(|current| {
+                        current.state == SendState::Accepted
+                            && current.delivery_id == send.delivery_id
+                    }))
+            })
+        };
+        if same_host && target_current()? {
+            let state = self
+                .session_io(reference, guard, adapter.state(&session.key, &native.id))
+                .await?;
+            if !send_current()? {
+                return Ok(false);
+            }
+            match state {
+                Ok((host::HostState::Busy, _)) if target_current()? => {
+                    // The send gate keeps another runner send from starting before the
+                    // abort. The target can finish on its own while the abort travels;
+                    // in that case the native session is idle and there is nothing to stop.
+                    if self
+                        .session_io_host(
+                            reference,
+                            guard,
+                            adapter.interrupt_held(
+                                &session.key,
+                                &native.id,
+                                &format!("interrupt-send:{}", send.delivery_id),
+                                &intent.generation,
+                            ),
+                        )
+                        .await?
+                        .is_err()
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok((host::HostState::Unknown, _)) | Err(_) => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(self.store.write(reference, |tx| {
+            let Some(mut current) = tx.send::<SendRecord>(&send.send_id)?.filter(|current| {
+                current.state == SendState::Accepted && current.delivery_id == send.delivery_id
+            }) else {
+                return Ok(false);
+            };
+            current.interrupt_target = None;
+            tx.put_send(&current.send_id, &current)?;
+            Ok(true)
+        })?)
     }
 
     /// Stop the session's running turn on its host, for an interrupting send. A failed

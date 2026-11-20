@@ -1681,6 +1681,9 @@ pub(crate) struct SendRecord {
     /// The delivery id whose routing decision was checked before handing over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_checked: Option<String>,
+    /// The exact surviving turn this send must stop before it can start its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_target: Option<send::InterruptTarget>,
     /// The model the run this send starts runs under, on a harness declaring
     /// `head_selection`: the send's own model, else the session's selection when the send
     /// was accepted. Its delivery asks the host to run under it.
@@ -2700,14 +2703,16 @@ impl Runner {
     /// Serialize session admission and sends, including duplicate send-id checks,
     /// while external I/O releases the mutation lock used by model steps.
     async fn send_gate(&self, reference: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let gate = self
-            .send_gates
+        self.send_mutex(reference).lock_owned().await
+    }
+
+    fn send_mutex(&self, reference: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.send_gates
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(reference.to_owned())
             .or_default()
-            .clone();
-        gate.lock_owned().await
+            .clone()
     }
 
     /// Drop the bodies this process holds in memory for `session_ref`, so the next read
