@@ -81,10 +81,12 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
         "export default function anthropicAuthStandIn() {}\n",
     )
     .map_err(error)?;
+    // The module refuses a shared agent folder whose auth.json holds anything but
+    // anthropic-auth's vault placeholder, so stage exactly the one it writes itself.
     json_file(
         &agent.join("auth.json"),
         &json!({
-            "anthropic":{"type":"api_key","key":"local-test-only"}
+            "anthropic":{"type":"api_key","key":"common-auth-placeholder-anthropic"}
         }),
     )?;
     json_file(
