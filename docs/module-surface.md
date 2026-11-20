@@ -27,7 +27,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness pi-head remove --data <module data folder> --name <head>` | Unlist a head; a running module stops it. |
 | `ck-thalamus-harness pi-head list --data <module data folder>` | Print each listed head as one JSON line. |
 | `ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]` | Copy sessions another runner hosted into this module's store, with both modules stopped (§3.3). |
-| `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Have the running module rebuild streamed agent sessions whose harness data is missing, from their Engram streams (§4). It prints what the module would rebuild before anything runs. |
+| `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Requests an agent-session restore (§4). The running module refuses it as `unavailable` because agent streaming is off. |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
 
 Exactly one command is accepted. The whole argument list is parsed first, so an
@@ -35,67 +35,122 @@ unknown argument is refused before the launch nonce, the connection file or the 
 is touched. Proven by `unknown_flag_is_refused_before_any_io` and
 `version_and_migration_chains_are_offline` in `crates/thalamus-harness-module/tests/cli.rs`.
 
-The module has one mode. Which hosts it runs follows its configuration (§2.1): the
-OpenCode 2 server with an `opencode2` section, Pi heads with a `pi` section.
+The module has one mode. It runs a host only if it is both enabled in the user
+settings and installed by the deployment file (§2.1).
 
 ## 2. `thalamus-harness`
 
 ### 2.1 Configuration
 
-The module reads the file named by `THALAMUS_HARNESS_CONFIG`, or `config.json` in its
-data folder. The `opencode2` section configures the OpenCode 2 server and the `pi`
-section Pi heads (§3). Without an `opencode2` section, the module hosts no OpenCode 2
-sessions and refuses a send naming that harness as `invalid_params {field: "harness"}`.
-The `opencode2` section's fields:
+The module reads two files at start: user settings choose how it runs, and the
+deployment file describes what is installed. A host runs only when its `enabled`
+setting is `true` and the deployment file has its section. HELLO still advertises
+all supported harnesses, but a send naming a disabled or uninstalled harness is
+refused as `invalid_params {field: "harness"}`.
 
-| Field | Meaning |
-|---|---|
-| `executable` | The OpenCode 2 executable. Required. |
-| `plugin` | The plugin folder loaded into the server (`opencode2-plugin/thalamus`). Required. |
-| `providers` | Provider configuration written into the server's own config. Defaults to `{}`. |
-| `hosts.plugins` | Further plugins loaded before the Thalamus plugin, such as auth plugins. |
-| `hosts.env` | Variables those plugins read. |
-| `hosts.auth` | Entries written to the server's `auth.json` when it does not exist yet. |
-| `hosts.logins` | Unattended logins run before a fresh server first starts. |
+#### User settings
 
-Any other field in the section is refused by name. The server runs with a private home,
-configuration and temporary folder, with project configuration and external skills
-switched off and every built-in tool removed.
+Edit `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is
+`$XDG_CONFIG_HOME`, or `~/.config` when that is unset. No override selects a different
+settings file. Changes take effect on module restart. A missing file or `{}` uses
+all defaults; with a format-2 deployment the module does not create a missing settings
+file. Omitted sections and fields take their defaults independently. Unknown fields
+and explicit `null` are refused. See the
+[settings schema](../crates/thalamus-harness-module/settings/thalamus-harness.schema.json)
+for the full shape.
 
-The top-level `carry_containment` (`true` or `false`, off when missing) mirrors the
-operator's `carry_containment` for this module in `subc.jsonc`, and is set together
-with it. It is read at start. Before every stop the daemon sends a drain notice naming
-its reason. With the setting on, a `restart` leaves the OpenCode 2 server, the hosted Pi
-heads and their sessions' runs as they are: the module neither seals those runs nor
-stops those hosts. Only Claude Code's active runs end `interrupted`/`runner_shutdown`,
-and each `claude` is stopped. Every other reason, an
+| Setting | Meaning | Default |
+|---|---|---|
+| `carry_containment` | Keep eligible held hosts across a module restart. | `true` |
+| `payer.declare` | Session declarations, from `claude_code`, `opencode`, `pi`, without repeats. | `["claude_code", "opencode", "pi"]` |
+| `opencode2.enabled`, `pi.enabled`, `claude_code.enabled` | Allow the module to run the host when it is installed. | `true` |
+| `opencode2.fork_tools`, `pi.fork_tools`, `claude_code.fork_tools` | Expose the host's fork tools. | `true` |
+| `opencode2.drain_max_minutes`, `pi.drain_max_minutes` | Minutes to drain a host before replacing it (integer from 0 through 60). | `10` |
+| `opencode2.enabled_providers` | Providers to offer in OpenCode's own config; distinct names matching `^[a-z0-9][a-z0-9-]*$`. | Absent |
+| `opencode2.env`, `pi.env` | Additional launch variables; keys match `^[A-Z][A-Z0-9_]*$` and values are strings. | `{}` |
+
+Set `carry_containment` together with the daemon's setting for the module in
+`subc.jsonc`: both must allow carrying the hosts. Before every stop the daemon sends
+a drain notice naming its reason. With carrying enabled, a `restart` leaves the
+OpenCode 2 server, the hosted Pi heads and their sessions' runs as they are: the module
+neither seals those runs nor stops those hosts. Only Claude Code's active runs end
+`interrupted`/`runner_shutdown`, and each `claude` is stopped. Every other reason, an
 unknown one, and a control connection that closes with no notice, end every active run
 `interrupted`/`runner_shutdown` and then stop every host, within 20 seconds of the end
 of the control connection. After sealing the runs, the hosted Pi heads and the shared
 OpenCode 2 server are asked to stop at the same time, so one that does not answer cannot
 use up the other's opportunity to stop. The deadline a drain notice names is not that limit: it is
 how long the daemon waits for the module's routes to go quiet before it ends the
-connection.
+connection. At the next start, a carried host that is now disabled is stopped through
+its holder, ending its runs `interrupted`/`runner_shutdown` and accepting no new sends.
+An enabled carried host whose launch settings changed is drained and replaced.
 
-The `payer` section configures the payer store Astrocyte reads who paid for each model
-request from ([data model](data-model.md#6-the-payer-store)). Its one field:
-
-| Field | Meaning |
-|---|---|
-| `declare` | The hosts whose sessions are declared in the payer store, by the step feed's names: `claude-code`, `opencode`, `pi`. Defaults to `["claude-code"]`. |
-
+`payer.declare` selects which hosts' sessions the module declares in the
+[payer store](data-model.md#6-the-payer-store). The billing feed still spells Claude
+Code `claude-code`.
 A declared session makes Astrocyte hold each of its calls for up to ten minutes, waiting
-for its payer row, so a host belongs here only once its requests produce payer rows:
+for its payer row. Whether a host produces those rows depends on its billing setup:
 Claude Code's gateway writes them itself, while OpenCode 2 and Pi need auth plugins that
 send `billing` reports. Rows that do arrive from an undeclared host are still written. A
 host added to the list has its live sessions declared at the next start, before their
-next request. Any other field, or a name that isn't one of the three, is refused by name;
-the module then serves without payer rows and logs why.
+next request. This setting does not change billing roots or how long the payer store
+keeps its records.
 
-The `agent_streams` section, `{"enabled": true}`, turns on per-agent chat history
-streams to Engram's `session-door`: each agent head's harness history is streamed into a
-container of its own, so `restore-agents` can rebuild it. It is off when the file or the
-section is missing, and any other field is refused by name.
+If `opencode2.enabled_providers` is set, OpenCode gets exactly that list in that order,
+including an empty list. Otherwise the module uses the providers named by
+`opencode2.hosts.logins`, deduplicated in first-seen order. With neither a list nor any
+login, OpenCode gets no provider override. An explicitly listed provider without a
+matching login stays in the list and is reported as a warning.
+
+User `env` maps cannot set variables that select executable code, that the launcher
+sets or clears, that look like credentials, or that name vault connections or
+enrollment files. Values cannot contain a NUL character or `{env:` or `{file:`
+expansion tokens.
+
+#### Deployment file
+
+The module reads `config.json` in its data folder, or the file named by
+`THALAMUS_HARNESS_CONFIG`. The deployment writes this file; it is not a user settings
+layer. A missing file means no host is installed. The format-2 file has only these keys:
+
+| Key | Meaning |
+|---|---|
+| `format` | Must be `2`. |
+| `opencode2.executable`, `opencode2.plugin` | The OpenCode 2 executable and Thalamus plugin folder. Required in the `opencode2` section. |
+| `opencode2.loader` | Loader folder for the carried OpenCode 2 server. |
+| `opencode2.providers` | Deployment-written object passed to OpenCode's provider settings as-is (for example, `provider` or `model` for a test rig). `enabled_providers` is refused here; it belongs in the user file. |
+| `opencode2.hosts.plugins` | Further plugins loaded before the Thalamus plugin, such as auth plugins. |
+| `opencode2.hosts.logins` | Unattended logins run before a fresh server first starts. |
+| `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
+| `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
+| `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi executable for hosted heads (§3.2). |
+| `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
+| `claude_code.executable`, `claude_code.version` | The Claude Code executable and version. Required in the `claude_code` section. |
+| `claude_code.plugin` | Optional Claude Code plugin folder. |
+
+Unknown deployment keys are refused. The OpenCode 2 server runs with a private home,
+configuration and temporary folder, with project configuration and external skills
+switched off and every built-in tool removed.
+
+On upgrade from a legacy combined file, let the module convert it on first start
+before creating a user settings file. The module saves the original as
+`config.json.pre-settings` in its data folder. To roll back to a build that reads
+the legacy format, stop the module and restore that backup over the deployment file
+before swapping the binary. The user settings file can stay.
+
+#### Host variables and vault relay
+
+OpenCode 2 and Pi combine their deployment and user `env` maps at launch. When both
+maps name a variable, the deployment value wins and the ignored user entry is
+reported as a warning. The launcher removes `CLAUSTRUM_SUBC_CONNECTION`,
+`OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE` and
+`OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE` from the combined variables,
+regardless of their source.
+
+The vault relay always runs. It gives hosted auth plugins access to their accounts
+through the module's vault grant, without giving a plugin a direct vault connection.
+If the relay cannot open, hosts still start without relay access to the vault and
+health reports the relay unavailable. There is no direct-connection fallback.
 
 ### 2.2 Data folder
 
@@ -108,13 +163,13 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `store.db` | The store, at the path the daemon's descriptor names. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
 | `engram-catalog.json` | What Engram backs up. |
-| `config.json` | Operator configuration (optional). |
+| `config.json` | Deployment state (optional); user settings live outside the data folder. |
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |
 | `opencode2-server/`, `hosts/` | The shared server's private state and its process record, which names the server's holder as its owner. |
 | `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the shared server and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log` (the host's output, with its secrets masked, at most 1 MiB per launch), each with `<host id>.holder.log.prev` and `<host id>.host.log.prev`, the previous launch's copy, which each launch replaces. Control secrets live only in Claustrum as `holder.<host id>`, not in this folder. For the shared server only, while an ended server's runs are still to end: `opencode2.ending` (JSON `{"holder", "reason"}`: the ended holder's identity and the reason its runs end with), written before the next server is launched, since that server's holder replaces `opencode2.json`, and removed once those runs have ended; it has no `.json` ending, so no reader takes it for a holder record. It lives outside the store and changes nothing in it. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
-| `vault-relay/` | Owner-only, while the vault relay is on: `relay.sock`, the relay's socket, at the same path on every start. The token lives in Claustrum as `vault-relay.token`: reused while any holder record is not proven Gone (by pid and start time), replaced once every record is Gone or there are none. |
+| `vault-relay/` | Owner-only: `relay.sock`, the relay's socket, at the same path on every start. The token lives in Claustrum as `vault-relay.token`: reused while any holder record is not proven Gone (by pid and start time), replaced once every record is Gone or there are none. |
 | `claude-code/roots.json` | Claude Code billing roots, including the runner's `owner_session` name from the build that sends request-id step keys; see [Claude Code notes](harness-llm-runner.md#claude-code-notes). |
 | `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
 | `moved-views/` | First views placed by `install-moved-view`. |
@@ -135,12 +190,12 @@ can attest the module's own claim.
 
 ### 3.1 Identity and attach
 
-The module hosts Pi heads when its configuration has a `pi` section: it registers the
-Pi host, serves the holder-facing Pi attach endpoint and runs the hosted-head supervisor. Without
-the section, none of those start. `{}` hosts heads but starts no listed head; heads
-start only when the section has `hosted_heads` (§3.2). Any other field is refused by
-name. Session references use runner `thalamus-harness` and harness `pi`, and every route
-a Pi head's session opens attests `thalamus-harness`.
+The module hosts Pi heads only if `pi.enabled` is `true` in user settings and the
+deployment file has a `pi` section. It registers the Pi host and serves the
+holder-facing Pi attach endpoint. It launches listed heads only with
+`pi.hosted_heads` in the deployment file (§3.2). Session references use runner
+`thalamus-harness` and harness `pi`, and every route a Pi head's session opens
+attests `thalamus-harness`.
 
 Every head attaches through its holder's plugin connection; there is no discovery file
 or direct attach listener. A Pi without a holder link remains unattached. A head attaches only from
@@ -153,8 +208,9 @@ held keeps that runner's key and is served with `call_carrier` naming it (§3.3)
 ### 3.2 Hosted heads
 
 Pi heads run headless under the module. A head is listed with
-`ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>`,
-and the module runs it and keeps it running.
+`ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>`.
+When hosted heads are enabled and installed, the module runs listed heads and keeps
+them running.
 
 `pi-head add` checks that the session file is a Pi session file whose header names a
 working directory, and that the head's agent folder `pi-heads/<name>/agent/` exists, with
@@ -164,8 +220,8 @@ holds only anthropic-auth's vault placeholder as its `anthropic` entry. It refus
 naming the file and setting, when any of that fails, and also refuses a name already
 listed or a session file another head runs. A name is up to 40 lowercase letters, digits, `-` and
 `_`, starting with a letter or digit. The command works whether the module runs or
-not; a running module reads the list every two seconds, starts added heads and stops
-removed ones through their holders. Pi's polite phase closes stdin and allows up to
+not; the hosted-head supervisor reads the list every two seconds, starts added heads
+and stops removed ones through their holders. Pi's polite phase closes stdin and allows up to
 5 seconds for Pi to exit. Only if Pi still runs does its keeper send SIGTERM to Pi's
 own process, wait 500 ms, send SIGKILL and reap it.
 
@@ -205,8 +261,8 @@ and logs why. `<anthropic-auth>` is the single entry ending in
 `~/.pi/agent/settings.json`, read again at every start; none, or more than one, starts
 no head. The environment is built from nothing: `PATH` (the configured Node folder,
 then `/usr/bin:/bin`), `HOME` (the module process's own), `PI_CODING_AGENT_DIR` (the head's
-agent folder), `THALAMUS_HEAD_DISCOVERY_FILE`, `PI_ANTHROPIC_AUTH_FILE`
-(`~/.pi/agent/anthropic-auth.json`) and the configured `env`; the holder adds
+agent folder), `PI_ANTHROPIC_AUTH_FILE` (`~/.pi/agent/anthropic-auth.json`) and the joined
+variables from `pi.hosted_heads.env` and `pi.env`; the holder adds
 `THALAMUS_MANAGED_HEAD` (the head's name) and `THALAMUS_HOLDER_ENDPOINT` (its plugin
 listener, which takes no token yet: the extension doesn't use it).
 
@@ -219,28 +275,34 @@ while it runs, and an extension question is answered as cancelled, since no pers
 there to answer it: by the module, or by the holder while no module is attached. Pi is the
 only writer of its session file. Hosted heads run on Unix only.
 
-Heads start only when the `pi` section has `hosted_heads`:
+Example deployment `config.json` for installed Pi heads, with a deployment variable
+for a plugin that reads `AUTH_PLUGIN_STATE_DIR`:
 
 ```json
 {
+  "format": 2,
   "pi": {
     "hosted_heads": {
       "pi": "/opt/pi/node_modules/.bin/pi",
       "node": "/opt/node/bin",
-      "env": { "CLAUSTRUM_SUBC_CONNECTION": "/run/claustrum.json" }
+      "env": { "AUTH_PLUGIN_STATE_DIR": "/var/lib/pi-auth" }
     }
   }
 }
 ```
 
-| Field | Meaning |
-|---|---|
-| `pi` | The Pi executable, an absolute path. |
-| `node` | The folder holding the Node binary Pi runs on, an absolute path. |
-| `env` | Variables for the extensions Pi loads. It may not set `PATH`, `HOME`, `PI_CODING_AGENT_DIR`, `THALAMUS_HEAD_DISCOVERY_FILE` or `PI_ANTHROPIC_AUTH_FILE`, which the launch sets, nor any `THALAMUS_BRIDGE_*` or `THALAMUS_PI_*` name: those prefixes are reserved for a module-launched Pi, and the extension takes that path instead of attaching when it finds such a launch variable. |
+Additional variables go in `thalamus-harness.jsonc`, for example:
 
-Refusals name the field: a relative `pi` or `node`, an unknown field, or a forbidden
-`env` name.
+```json
+{
+  "pi": { "env": { "TZ": "UTC" } }
+}
+```
+
+Pi is enabled by default. Deployment paths `pi`, `node` and `loader` within
+`hosted_heads` must be absolute. Neither variable map can set `PATH`, `HOME`,
+`PI_CODING_AGENT_DIR`, `PI_ANTHROPIC_AUTH_FILE` or any `THALAMUS_*` name; those
+belong to the launcher.
 
 ### 3.3 Moving sessions in from another runner
 
@@ -316,17 +378,16 @@ running it on the live store.
 
 ## 4. Management operations
 
-The module declares four management operations: `events_get` (query), described in
-[session events](harness-session-events.md#events_get), and `agent_streams.restore`
-(mutate), which `restore-agents` calls. `agent_streams.restore` answers only an unscoped
-direct caller, the operator, as `ck` reaches the module; every module is refused
-`caller_forbidden`, and while agent streams are off it is refused `unavailable`. Its
-params are `{dry_run?, sessions?}`; it answers each streamed session with `action`
-(`present`, `rebuild` on a dry run, `rebuilt`) or `refused {code, message}`.
+The module declares `events_get` (query), described in
+[session events](harness-session-events.md#events_get). It also declares
+`agent_streams.restore` (mutate), which `restore-agents` calls. Other modules are
+refused `caller_forbidden`; the unscoped operator is refused `unavailable` because
+the module does not stream agent history.
 
 `scenario.copy` (mutate) takes `{session}`, the native id of an idle session on the
 shared OpenCode 2 server. It admits the same unscoped operator as
-`agent_streams.restore`, and starts the server if necessary. OpenCode's native fork
+`agent_streams.restore`. It requires OpenCode 2 to be enabled and installed, and
+starts the server if necessary. OpenCode's native fork
 copies the whole settled history to a fresh session without writing the source;
 unfinished rows are not copied. It replies `{session_id, messages}`, counting the
 rows actually copied. Before replying, the module durably records the copy and
@@ -348,16 +409,22 @@ the routes a session's compaction provider opens. Any other method is refused as
 ## 5. Health
 
 `health.check` answers `Ok` or `Degraded`, never `Failing`, while the process can
-answer. The detail is the first component that is not ready, in this order: `store`,
-`lease`, `migration`, `control`, `host_readiness`, `bridge_handshake`,
-`observation_quality`, `opencode_billing`, `opencode_sign_in`, `routing_outbox`, `agent_streams`, `refusing_steps`. The
-metrics report each as
-`{ready, reason}`, together with `engram_catalog`, `scan_cache`, `high_water`,
-`session_events`, `native_tools` when configured, the sessions, recovery and the
-routing relay. Proven by `health::tests::health_separates_components_and_never_fails`.
-A stopped agent stream degrades the module with the detail `agent stream stopped:
-<session_ref>: <code>`, proven by
-`health::tests::a_stopped_agent_stream_degrades_naming_its_session_and_code`.
+answer. The fixed entries in `metrics.components`, in component order, are `store`,
+`lease`, `settings`, `migration`, `preflight`, `engram_catalog`, `scan_cache`,
+`high_water`, `control`, `host_readiness`, `bridge_handshake`, `observation_quality`,
+`routing_outbox`, `vault_relay`, `held_settings`, `opencode_billing`, `held_runs`,
+`refusing_steps`, `opencode_sign_in`, `moved_rows`. Most report `{ready, reason}`.
+The aggregate detail uses a separate priority: a settings error comes first, and
+step refusals come last. An unavailable vault relay is reported with
+`components.vault_relay.ready: false` but does not by itself degrade health.
+
+`components.settings` reports `{ready, reason, warnings}`. An invalid user file,
+an invalid deployment file or a stopped conversion gives `Degraded`. The reason
+names the file, JSON pointer and problem without including a setting's value. The
+module completes HELLO, starts no host and refuses runner requests rather than
+holding them. Non-fatal warnings, such as a provider without a matching login or
+an unused user variable, are logged at start and name the affected setting by
+pointer (for example, `/pi/env/SHARED_DIR`). Warnings alone do not degrade health.
 
 `sessions_refusing_steps` counts live sessions whose three newest ended runs all
 ended because a model step could not be sent, with the same refusal reason. Two
@@ -381,8 +448,8 @@ and `runner::store::refusal_health::tests::refusing_steps_count_survives_restart
 When the runner is ready, the metrics also report `carry_containment` as a boolean
 beside `placement_live_runs`, for example `{"carry_containment":true}`. It is the
 module's setting read at start, not a readiness component: `false` is valid and never
-degrades health. It does not confirm the daemon's matching setting. Enable both as
-described in [the placement steps](deploy-and-rollback.md#31-host-code-and-configuration).
+degrades health. It does not confirm the daemon's matching setting in `subc.jsonc`
+(§2.1).
 Proven by `health::tests::carry_containment_true_is_reported_without_degrading_health`
 and `health::tests::carry_containment_false_is_reported_without_degrading_health`.
 
