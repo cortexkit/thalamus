@@ -111,7 +111,7 @@ pub(super) type Finish = Box<dyn FnOnce(ResponseOutcome) + Send + Sync>;
 
 /// Called with the response's provider message id and a `tool_use` block's id, for each
 /// tool call the response makes, before any byte of that call reaches Claude Code.
-pub(super) type Calls = Box<dyn Fn(&str, &str) + Send + Sync>;
+pub(super) type Calls = Box<dyn Fn(&str, &str, &str) + Send + Sync>;
 
 /// Called with the response's provider message id, how many content blocks it holds and
 /// the counts it reported, once the whole response has come (a stream's `message_stop`,
@@ -259,7 +259,7 @@ impl<B> Tee<B> {
         }
         if let (Some(calls), Some(message), Some(id)) = (&self.calls, message, block["id"].as_str())
         {
-            calls(message, id);
+            calls(message, id, block["name"].as_str().unwrap_or_default());
         }
     }
 
@@ -766,7 +766,7 @@ mod tests {
                 Arc::new(BTreeSet::from(["echo".to_owned()])),
                 Box::new(|_| {}),
             )
-            .with_calls(Box::new(move |message, call| {
+            .with_calls(Box::new(move |message, call, _| {
                 tell.lock()
                     .unwrap()
                     .push((message.to_owned(), call.to_owned()))

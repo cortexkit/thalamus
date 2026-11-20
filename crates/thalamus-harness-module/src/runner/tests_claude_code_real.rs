@@ -45,6 +45,7 @@ mod retention;
 mod selection;
 mod send_answers_early;
 mod stop_all;
+mod structured_output;
 mod structured_output_probe;
 mod tool_input_delta;
 mod tools;

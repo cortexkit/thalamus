@@ -11,6 +11,7 @@
 //! record, and a call that may not run twice never does.
 use super::{CallKey, CallStep, PlanTools};
 use crate::head_tools::{HeadTools, ToolOp};
+use crate::runner::structured::SubmitOrder;
 use crate::runner::{host::Host, Runner};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -63,6 +64,10 @@ pub trait CallKeys: Send + Sync {
     fn step_of(&self, _key: &str) -> Option<u64> {
         None
     }
+    fn submit_order(&self, _key: &str) -> Option<SubmitOrder> {
+        None
+    }
+    fn accepted_submit(&self, _key: &str) {}
     /// The call `key` names, which has no record yet, is about to run.
     fn dispatched(&self, _key: &str) {}
     /// The gate refused the call `key` names unrun, answering it `content`, because the
@@ -246,18 +251,53 @@ struct SessionLane {
 impl PlanTools for SessionLane {
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
         // The tools the host has the process list while it puts a change on it.
-        if let Some(listing) = self.keys.listing() {
-            return Ok(listing);
+        #[allow(unused_mut)]
+        let mut listing = match self.keys.listing() {
+            Some(listing) => listing,
+            // The host confirms plan changes between runs before they go in effect.
+            None => self
+                .lane
+                .runner
+                .surface_in_effect(&self.reference)
+                .await
+                .map_err(|_| "shim_unavailable")?["tools"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        };
+        #[cfg(test)]
+        if super::READ_ONLY_LISTINGS
+            .lock()
+            .unwrap()
+            .contains(&self.reference)
+        {
+            for tool in &mut listing {
+                tool["test_read_only"] = json!(true);
+            }
         }
-        // The plan's tools in effect: a change applies only once it is in effect, which
-        // the host confirms between runs.
-        let surface = self
+        Ok(listing)
+    }
+
+    async fn structured(&self, call: &Value) -> Result<Option<Value>, &'static str> {
+        let Some(key) = call["call_key"].as_str() else {
+            return Ok(None);
+        };
+        let Some(order) = self.keys.submit_order(key) else {
+            return Ok(None);
+        };
+        let answer = self
             .lane
             .runner
-            .surface_in_effect(&self.reference)
-            .await
-            .map_err(|_| "shim_unavailable")?;
-        Ok(surface["tools"].as_array().cloned().unwrap_or_default())
+            .structured_tool_call_ordered(&self.reference, call, Some(order))
+            .await?;
+        if order == SubmitOrder::Counted
+            && answer
+                .as_ref()
+                .is_some_and(|reply| reply["result"]["outcome"] == "completed")
+        {
+            self.keys.accepted_submit(key);
+        }
+        Ok(answer)
     }
 
     async fn key(&self, tool_use: &str) -> Result<CallKey, &'static str> {
@@ -328,7 +368,7 @@ impl PlanTools for SessionLane {
             .key;
         self.lane
             .tools
-            .call(
+            .call_after_structured_gate(
                 crate::native_tools::NoticeTarget::Host(self.host.clone(), key),
                 &self.reference,
                 &self.session,

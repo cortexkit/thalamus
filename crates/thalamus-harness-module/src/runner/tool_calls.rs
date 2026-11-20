@@ -108,7 +108,10 @@ pub(crate) fn gate_refusal(block: &Value) -> Option<&'static str> {
         return None;
     }
     let text = result_text(block)?;
-    if text == crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT {
+    if matches!(
+        text,
+        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT | super::structured::SKIPPED
+    ) {
         return Some(outcomes::NOT_EXECUTED);
     }
     [TOOL_NOT_SELECTED, AMBIGUOUS, NOT_FOUND]

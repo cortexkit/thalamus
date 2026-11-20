@@ -349,7 +349,7 @@ async fn a_turns_ending_is_told_once_its_rows_are_stored() {
         .lock()
         .unwrap()
         .stored(1, idle(true), Instant::now() + SETTLE));
-    assert_eq!(told(host, session, id).await, Some(TurnEnding::Interrupted));
+    assert_eq!(told(host, session, id).await, Some(TurnEnding::HostExited));
     // A turn stopped by an interrupt needs no answer.
     let (_dir, host, session, id) = ended(|state| {
         apply(state, 1, Event::TurnEnded(TurnEnding::Interrupted));
@@ -931,13 +931,13 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
     }
     assert_eq!(
         ending(vec![running.clone(), waiting.clone()]).await,
-        Some(TurnEnding::Interrupted)
+        Some(TurnEnding::HostExited)
     );
-    assert_eq!(ending(vec![waiting]).await, Some(TurnEnding::Interrupted));
+    assert_eq!(ending(vec![waiting]).await, Some(TurnEnding::HostExited));
     // A prompt handed to the process after it exited ends at once.
     let late = DeliveryId("llmr:late".into());
     session.mark(|state| state.register(delivery_uuid(&late), generation));
-    assert_eq!(ending(vec![late]).await, Some(TurnEnding::Interrupted));
+    assert_eq!(ending(vec![late]).await, Some(TurnEnding::HostExited));
 }
 
 /// The ledger records a delivery as handed over before anything of its prompt is written
@@ -2573,7 +2573,7 @@ async fn a_steer_claude_code_has_not_taken_keeps_the_session_busy_until_its_turn
             .ending
             .as_ref()
             .map(|(_, ending)| ending.clone()),
-        Some(TurnEnding::Interrupted)
+        Some(TurnEnding::HostExited)
     );
     let mut state = session.state.lock().unwrap();
     state.alive = true;

@@ -1,10 +1,14 @@
-//! Per-run structured output on OpenCode 2. The lane's provisional answers are kept
+//! Per-run structured output. The lane's provisional answers are kept
 //! in memory; intake reconstructs the terminal result from the stored submit step,
 //! committing its calls and the run end together, including after a restart.
 mod intake;
 mod lane;
+pub(super) use intake::finish_split_step;
 pub(super) use intake::finish_step;
+pub(crate) use intake::SubmitStep;
 pub(super) use lane::Submission;
+pub use lane::SubmitOrder;
+pub(crate) use lane::SKIPPED;
 #[cfg(test)]
 mod tests;
 

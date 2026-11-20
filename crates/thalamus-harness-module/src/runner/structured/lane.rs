@@ -3,12 +3,42 @@ use crate::runner::{RunRecord, Runner, SessionRecord};
 
 pub(crate) const SKIPPED: &str = "skipped_after_submit";
 
+/// Where a call sits relative to the first submit block of its model reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitOrder {
+    Before,
+    Counted,
+    After,
+}
+
 pub(crate) struct Submission {
     key: String,
     reply: Value,
 }
 
 impl Runner {
+    /// A submit reply and its tool result may already be on disk even when the old
+    /// module died before committing them. Read those records before recovery would
+    /// otherwise end the idle host's run as interrupted.
+    pub(in crate::runner) async fn recover_structured_submit(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        guard: &mut Option<crate::runner::session_lock::SessionGuard>,
+    ) -> Result<(), crate::Error> {
+        if self
+            .structured_submit_active(reference)
+            .map_err(|refusal| refusal.message)?
+        {
+            if let Some(native) = &session.host {
+                let target = self.host_for(session)?;
+                self.session_io_host(reference, guard, target.catch_up(&session.key, &native.id))
+                    .await??;
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::runner) fn forget_committed_submissions(&self, reference: &str) {
         let mut submitted = self.submitted.lock().unwrap_or_else(|p| p.into_inner());
         submitted.retain(|(session, run), _| {
@@ -72,7 +102,10 @@ impl Runner {
     }
 
     pub(crate) fn structured_enabled(&self, harness: &str) -> bool {
-        harness == crate::opencode2::HARNESS
+        matches!(
+            harness,
+            crate::opencode2::HARNESS | crate::claude_code::HARNESS
+        )
     }
 
     pub(in crate::runner) fn structured_admit(
@@ -158,6 +191,18 @@ impl Runner {
         reference: &str,
         value: &Value,
     ) -> Result<Option<Value>, &'static str> {
+        self.structured_tool_call_ordered(reference, value, None)
+            .await
+    }
+
+    /// The same lane for a host that keys each call by its position in the provider
+    /// reply. The call handler uses emission order even when calls arrive out of order.
+    pub(crate) async fn structured_tool_call_ordered(
+        &self,
+        reference: &str,
+        value: &Value,
+        order: Option<SubmitOrder>,
+    ) -> Result<Option<Value>, &'static str> {
         let _guard = self.lock(reference).await;
         let run = self
             .store
@@ -199,6 +244,18 @@ impl Runner {
             return Ok(None);
         }
         let tool = value["tool"].as_str().ok_or("invalid_request")?;
+        match order {
+            Some(SubmitOrder::Before) => return Ok(None),
+            Some(SubmitOrder::After) => {
+                return Ok(Some(
+                    json!({"accepted":false,"reason":SKIPPED,"run_over":true}),
+                ));
+            }
+            Some(SubmitOrder::Counted) if tool != SUBMIT_RESULT_TOOL => {
+                return Err("invalid_request")
+            }
+            _ => {}
+        }
         let key = value["call_key"]
             .as_str()
             .or_else(|| value["call_id"].as_str())
@@ -249,6 +306,41 @@ impl Runner {
             },
         );
         Ok(Some(reply))
+    }
+
+    pub(crate) fn structured_submit_active(&self, reference: &str) -> Result<bool, Refusal> {
+        Ok(self.structured_run(reference)?.is_some_and(|run| {
+            run.structured_request
+                .is_some_and(|request| request.mode == Mode::SubmitTool)
+        }))
+    }
+
+    /// Whether this stored call was the counted submit of its run, not an ordinary
+    /// tool coincidentally named `submit_result`.
+    pub(crate) fn is_committed_submit(&self, reference: &str, mid: &str, id: &str) -> bool {
+        self.store
+            .snapshot(reference, |tx| {
+                let Some(owner) = tx.run_of_call_message(mid)? else {
+                    return Ok(false);
+                };
+                let Some(run) = tx.run::<RunRecord>(&owner)? else {
+                    return Ok(false);
+                };
+                if !run.structured_output.as_ref().is_some_and(|output| {
+                    output["mode"] == "submit_tool" && output["validation"] != "absent"
+                }) {
+                    return Ok(false);
+                }
+                Ok(run
+                    .calls
+                    .iter()
+                    .find(|call| call.name == SUBMIT_RESULT_TOOL)
+                    .is_some_and(|call| {
+                        call.tool_call_id == id
+                            && call.call_key.as_deref() == Some(&format!("{mid}/{id}"))
+                    }))
+            })
+            .unwrap_or(false)
     }
 }
 

@@ -4,7 +4,7 @@ impl State {
     pub(super) fn process_ending(&self) -> TurnEnding {
         match &self.policy_refusal {
             Some(why) => policy_ending(why),
-            None => TurnEnding::Interrupted,
+            None => TurnEnding::HostExited,
         }
     }
     /// Register a prompt written, or about to be written, to the process started
@@ -20,7 +20,7 @@ impl State {
             let ending = if generation == self.generation {
                 self.process_ending()
             } else {
-                TurnEnding::Interrupted
+                TurnEnding::HostExited
             };
             prompt.end(self.turns, ending);
         }

@@ -422,6 +422,19 @@ pub trait GatewaySessions: Send + Sync {
     /// Claude Code, so before Claude Code can run its tool: the call's key is
     /// `<message>/<tool_use>`.
     fn tool_use(&self, _session_ref: &str, _message: &str, _tool_use: &str) {}
+    fn tool_block(&self, session_ref: &str, message: &str, tool_use: &str, _name: &str) {
+        self.tool_use(session_ref, message, tool_use);
+    }
+    async fn finish_structured(&self, _session_ref: &str, _request: &Value) -> bool {
+        false
+    }
+    async fn committed_submits(
+        &self,
+        _session_ref: &str,
+        _ids: &[&str],
+    ) -> std::collections::BTreeSet<String> {
+        Default::default()
+    }
 
     /// A main-thread response of the session, provider message id `message`, came whole
     /// (through its `message_stop`), holding `blocks` content blocks: one model step of its
@@ -812,6 +825,13 @@ async fn serve(
     };
     spent.parse = Spent::lap(&mut mark);
     request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
+    if state
+        .sessions
+        .finish_structured(&hosted.session_ref, &value)
+        .await
+    {
+        return Err(Refusal::not_served("the run ended with submit_result"));
+    }
     if request::main_thread(
         parts,
         &value,
@@ -995,6 +1015,17 @@ async fn serve(
         true => sent,
     };
     spent.floor = Spent::lap(&mut mark);
+    let candidates = request::submit_interrupt_candidates(&value);
+    let sent = if candidates.is_empty() {
+        sent
+    } else {
+        let counted = state
+            .sessions
+            .committed_submits(&hosted.session_ref, &candidates)
+            .await;
+        request::strip_submit_interrupts(sent, &counted)
+            .map_err(|error| Refusal::invalid(&error))?
+    };
     outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
     spent.check = Spent::lap(&mut mark);
     #[cfg(test)]
@@ -1307,8 +1338,8 @@ where
             }),
         ),
     )
-    .with_calls(Box::new(move |message, tool_use| {
-        calls_to.tool_use(&calls_of, message, tool_use)
+    .with_calls(Box::new(move |message, tool_use, name| {
+        calls_to.tool_block(&calls_of, message, tool_use, name)
     }))
     .with_completed(payer::on_completed(
         attempt.clone(),

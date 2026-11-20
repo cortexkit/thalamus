@@ -53,6 +53,7 @@ use thalamus_harness::{
 
 mod bookkeeping;
 mod lifecycle;
+mod structured;
 
 #[cfg(test)]
 use bookkeeping::apply;
@@ -704,6 +705,7 @@ struct Session {
 /// memory only, from the prompt that starts the run on: a module restart ends the run.
 #[derive(Debug, Default)]
 struct RunSteps {
+    structured: structured::StreamOrder,
     /// The provider message ids of the run's responses that came whole, in order.
     completed: Vec<String>,
     /// How many content blocks each response that came whole holds, by provider message
@@ -2229,7 +2231,17 @@ impl ClaudeCodeHost {
             }
             for entry in fresh.iter().filter(|entry| entry.role != "assistant") {
                 match journal.entry_facts(&entry.mid) {
-                    Ok(facts) => responses.push(facts),
+                    Ok(mut facts) => {
+                        if let Some(body) = bodies.get(&entry.mid) {
+                            match structured::stored_submit(&runner, session, &journal, body) {
+                                Ok(step) => facts.submit_step = step,
+                                Err(error) => {
+                                    return self.hold_up(&runner, session, &error.to_string())
+                                }
+                            }
+                        }
+                        responses.push(facts);
+                    }
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 }
             }
@@ -3445,6 +3457,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             .cloned()
             .unwrap_or(plan_text);
         let definitions = surface["tools"].as_array().cloned().unwrap_or_default();
+        self.observe_submit_surface(&runner, &session, &definitions);
         // Compare what the model will receive, not Claude Code's saved definitions.
         // On routes whose thinking signatures bind to the tools, a changed definition
         // makes the signed thinking before it unusable. The runner then moves the
@@ -3602,6 +3615,30 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .unwrap_or_else(|p| p.into_inner())
                 .number(message);
         }
+    }
+
+    fn tool_block(&self, session_ref: &str, message: &str, tool_use: &str, name: &str) {
+        self.tool_use(session_ref, message, tool_use);
+        if let Some(session) = self.by_reference(session_ref) {
+            session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .structured
+                .saw_block(message, tool_use, name);
+        }
+    }
+
+    async fn finish_structured(&self, session_ref: &str, request: &Value) -> bool {
+        self.hold_submit_request(session_ref, request).await
+    }
+
+    async fn committed_submits(
+        &self,
+        session_ref: &str,
+        ids: &[&str],
+    ) -> std::collections::BTreeSet<String> {
+        self.committed_submit_ids(session_ref, ids).await
     }
 
     fn response_complete(&self, session_ref: &str, message: &str, blocks: usize) {
@@ -3921,6 +3958,14 @@ impl super::mcp::CallKeys for SessionKeys {
             .get(message)
             .copied();
         step
+    }
+
+    fn submit_order(&self, key: &str) -> Option<crate::runner::structured::SubmitOrder> {
+        self.order_of(key)
+    }
+
+    fn accepted_submit(&self, key: &str) {
+        self.counted_submit(key);
     }
 
     /// The call `key` names is about to run: its answer is stored as soon as Claude Code

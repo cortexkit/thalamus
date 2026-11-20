@@ -72,7 +72,13 @@ async fn every_role_describe_serves_the_bytes_it_served_before_its_extensions_we
         ),
         ("pi", describe_pi_with(false).to_string()),
         ("pi-cleared", describe_pi_with(true).to_string()),
-        ("claude-code", describe_claude_code().to_string()),
+        // These two groups are test-only; the historical fixture pins shipping bytes.
+        (
+            "claude-code",
+            describe_claude_code()
+                .to_string()
+                .replace("\"structured_output\",\"submit_streamed_siblings\",", ""),
+        ),
         ("fallback", describe().to_string()),
         ("fallback-all-limits", describe_with(all_limits).to_string()),
     ] {

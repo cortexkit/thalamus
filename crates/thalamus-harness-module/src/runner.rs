@@ -87,7 +87,7 @@ pub use store::session_parts::Shared;
 pub(crate) mod length_refusal_support;
 #[cfg(test)]
 pub(crate) mod stand_in;
-mod structured;
+pub(crate) mod structured;
 pub(crate) mod subscribe;
 mod sweep;
 #[cfg(test)]
@@ -198,6 +198,8 @@ const ADOPT_CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(
 use cortexkit_role_llm_runner::run::interrupt_reasons::{
     HOST_EXITED, RUNNER_CRASH, RUNNER_SHUTDOWN,
 };
+/// The host reported that its turn was interrupted, but the host itself did not exit.
+const HOST_INTERRUPTED: &str = "host_interrupted";
 
 /// The ledger listener that wakes the runner's watcher when the outcome of one of the
 /// runner's own deliveries is recorded, so it records the change at once instead of
@@ -798,6 +800,11 @@ pub const OPS_OPENCODE2: &[&str] = &[
 /// grant is served on `session.head` (`head_sender`); its named readers are admitted to
 /// reads (`app_readers`).
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
+    // Expose the group to real-host tests without enabling discovery in shipping builds.
+    #[cfg(any(test, feature = "test-support"))]
+    groups::STRUCTURED_OUTPUT,
+    #[cfg(any(test, feature = "test-support"))]
+    groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
     groups::ADOPT,
     groups::QUEUE,

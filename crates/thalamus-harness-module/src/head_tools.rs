@@ -353,6 +353,30 @@ impl HeadTools {
     /// `wait`. No request stays open longer than a slice, however long the call is held.
     pub(crate) async fn call(
         &self,
+        host: NoticeTarget,
+        reference: &str,
+        session: &str,
+        op: ToolOp,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        if op == ToolOp::Execute
+            && value["call_id"]
+                .as_str()
+                .filter(Self::well_formed_id)
+                .is_some()
+        {
+            if let Some(reply) = self.runner.structured_tool_call(reference, value).await? {
+                return Ok(reply);
+            }
+        }
+        self.call_after_structured_gate(host, reference, session, op, value)
+            .await
+    }
+
+    /// Dispatch a call whose host already checked the structured lane. In particular,
+    /// a call before the submit block must not be gated again by its arrival time.
+    pub(crate) async fn call_after_structured_gate(
+        &self,
         _host: NoticeTarget,
         reference: &str,
         session: &str,
@@ -364,11 +388,6 @@ impl HeadTools {
             .as_str()
             .filter(Self::well_formed_id)
             .ok_or("invalid_request")?;
-        if op == ToolOp::Execute {
-            if let Some(reply) = self.runner.structured_tool_call(reference, value).await? {
-                return Ok(reply);
-            }
-        }
         // A call the host names by a durable key apart from the model's call id (a model
         // may reuse a call id) is recorded, and runs at most once whatever replies are
         // lost (`durable`). One without is known by its call id, in memory only.

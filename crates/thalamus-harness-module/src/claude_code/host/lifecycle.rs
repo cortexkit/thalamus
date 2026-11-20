@@ -215,10 +215,9 @@ impl ClaudeCodeHost {
             session: session.id,
             resume: session.file.exists(),
             model: session.model.clone(),
-            system: surface["system_text"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
+            // Only the gateway applies a run's final-text instruction. The native
+            // process retains the plan text it can carry across runs and resume.
+            system: record.launch.bootstrap.system.clone().unwrap_or_default(),
             mcp_config: super::mcp::config_for(&tools.url, &registration.token),
             allowed_tools: vec![super::tool_names::SERVER_RULE.to_owned()],
             plugin: self.config.plugin.clone(),

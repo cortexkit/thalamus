@@ -238,6 +238,78 @@ pub(super) fn strip_held_continuations(body: &[u8]) -> Result<Vec<u8>, String> {
     })
 }
 
+/// An interrupt marker immediately after a group of tool results in one user message.
+/// Claude Code adds one newline when it merges a later user prompt after the marker.
+fn submit_interrupt(message: &Value) -> Option<(usize, Vec<&str>)> {
+    use crate::claude_code::journal::{host_parts::INTERRUPTED_MARKER, image_note::block_of};
+    if message["role"] != "user" {
+        return None;
+    }
+    let mut results = Vec::new();
+    for (at, block) in message["content"].as_array()?.iter().enumerate() {
+        if block["type"] == "tool_result" {
+            results.extend(block["tool_use_id"].as_str());
+        } else {
+            let marker = matches!(block_of(block), Block::Text(text)
+                if text == INTERRUPTED_MARKER || text.strip_suffix('\n') == Some(INTERRUPTED_MARKER));
+            if !results.is_empty() && marker {
+                return Some((at, results));
+            }
+            results.clear();
+        }
+    }
+    None
+}
+
+pub(super) fn submit_interrupt_candidates(request: &Value) -> Vec<&str> {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(submit_interrupt)
+        .flat_map(|(_, ids)| ids)
+        .collect()
+}
+
+/// Only a durably counted submit warrants this edit. If a deleted block marked a
+/// provider cache breakpoint, move it to the preceding retained block so the request
+/// still marks the same history for caching. Leave all other bytes intact.
+pub(super) fn strip_submit_interrupts(
+    body: Vec<u8>,
+    counted: &BTreeSet<String>,
+) -> Result<Vec<u8>, String> {
+    if counted.is_empty() {
+        return Ok(body);
+    }
+    let walk = |Malformed(at)| format!("the request body could not be walked at byte {at}");
+    let top = scan::object(&body, &scan::root(&body).map_err(walk)?).map_err(walk)?;
+    let Some(messages) = scan::member(&top, "messages") else {
+        return Ok(body);
+    };
+    let mut edits = Edits::default();
+    for message in scan::array(&body, &messages.value).map_err(walk)? {
+        let value: Value =
+            serde_json::from_slice(&body[message.clone()]).map_err(|error| error.to_string())?;
+        let Some((at, ids)) = submit_interrupt(&value) else {
+            continue;
+        };
+        if !ids.iter().any(|id| counted.contains(*id)) {
+            continue;
+        }
+        let fields = scan::object(&body, &message).map_err(walk)?;
+        if let Some(content) = scan::member(&fields, "content") {
+            let items = scan::array(&body, &content.value).map_err(walk)?;
+            edit_blocks(&body, &items, &|_| vec![(at, Change::Remove)], &mut edits)
+                .map_err(walk)?;
+        }
+    }
+    if edits.is_empty() {
+        Ok(body)
+    } else {
+        edits.apply(&body).map_err(walk)
+    }
+}
+
 /// Change the blocks of each user message of `body` that `plan` names, by position, as
 /// [`strip_image_notes`] describes, changing only those blocks' bytes. With `nested`, the
 /// content of each `tool_result` block of a user message is planned and changed the same
@@ -757,6 +829,32 @@ mod tests {
             held_continuation::strip_message(message);
         }
         assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
+    }
+
+    #[test]
+    fn counted_submit_interrupt_is_removed_without_reserializing_other_bytes() {
+        use super::{strip_submit_interrupts, submit_interrupt_candidates};
+        let before = br#"{ "tools": [], "messages":[
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"ordinary","content":"kept"},{"type":"text","text":"[Request interrupted by user]"}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"counted","content":"ok"},{"type":"text","text":"[Request interrupted by user]\n"},{"type":"text","text":"keep", "cache_control":{"type":"ephemeral"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"counted","content":"ok"},{"type":"text","text":"[Request interrupted by user]","cache_control":{"type":"ephemeral"}}]}] }"#;
+        let after = br#"{ "tools": [], "messages":[
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"ordinary","content":"kept"},{"type":"text","text":"[Request interrupted by user]"}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"counted","content":"ok"},{"type":"text","text":"keep", "cache_control":{"type":"ephemeral"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"counted","content":"ok","cache_control":{"type":"ephemeral"}}]}] }"#;
+        let value = serde_json::from_slice(before).unwrap();
+        assert_eq!(
+            submit_interrupt_candidates(&value),
+            ["ordinary", "counted", "counted"]
+        );
+        assert_eq!(
+            strip_submit_interrupts(before.to_vec(), &Default::default()).unwrap(),
+            before
+        );
+        assert_eq!(
+            strip_submit_interrupts(before.to_vec(), &["counted".into()].into()).unwrap(),
+            after
+        );
     }
 
     /// On a session whose rule takes notes out of tool results, the note Claude Code

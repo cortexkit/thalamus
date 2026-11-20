@@ -676,6 +676,14 @@ LOCAL_HOST_BINARY = {
     # Measurement probe: streamed dispatch order with and without readOnlyHint, and three
     # ways to end the next request, including raw journal/result/read evidence and --resume.
     "thalamus-harness-module runner::tests_claude_code_real::structured_output_probe::real_claude_code_structured_output_dispatch_and_turn_endings",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output_probe::real_claude_code_empty_end_turn_completes",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output_probe::real_claude_code_module_interrupt_does_not_report_host_exit",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_ends_without_another_model_request",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_gates_plain_and_read_only_siblings",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_failed_absent_and_follow_up",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_final_text_uses_per_run_system_text",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_without_structured_output_preserves_request_bytes",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_recovers_from_the_journal",
     # Raw stream-json queue controls, with private loopback model and gated MCP tool.
     "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_later_and_capabilities",
     "thalamus-harness-module runner::tests_claude_code_real::queue_controls::real_claude_code_queue_cancel_pending_and_taken",

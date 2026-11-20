@@ -1185,6 +1185,7 @@ impl Journal {
                 0
             }
         };
+        self.index_no_visible_output();
         #[cfg(test)]
         if self.whole_path {
             let previous = std::mem::take(&mut self.latest_mids);
@@ -1247,6 +1248,53 @@ impl Journal {
                 },
                 self.messages.contains_key(&hash),
             );
+        }
+    }
+
+    /// After an empty reply, Claude Code can append its no-visible-output prompt to its
+    /// preceding tool results without writing a journal row containing the merged message.
+    /// Recover it from those rows only when their exact content matches the request hash.
+    fn index_no_visible_output(&mut self) {
+        let Some(&hash) = self.latest.as_ref().ok().and_then(|path| path.last()) else {
+            return;
+        };
+        if self.messages.contains_key(&hash) {
+            return;
+        }
+        let Some((&last, before)) = self.user_stretch.split_last() else {
+            return;
+        };
+        if self.host_rows.get(&last.offset) != Some(&host_parts::NO_VISIBLE_OUTPUT_CODE) {
+            return;
+        }
+        let Ok(mut file) = self.open() else {
+            return;
+        };
+        let mut rows = vec![last];
+        let mut content = as_blocks(&json!(host_parts::NO_VISIBLE_OUTPUT));
+        for &span in before.iter().rev() {
+            let Ok(line) = Self::read_line(&mut file, span) else {
+                return;
+            };
+            let mut blocks = as_blocks(&line["message"]["content"]);
+            if blocks.is_empty() || blocks.iter().any(|block| block["type"] != "tool_result") {
+                return;
+            }
+            rows.push(span);
+            blocks.append(&mut content);
+            content = blocks;
+            if message_hash(&json!({"role":"user", "content": &content})) == hex(&hash) {
+                rows.reverse();
+                self.messages.insert(
+                    hash,
+                    Indexed {
+                        role: "user".into(),
+                        source: Source::Rows(rows),
+                    },
+                );
+                self.open_index.found(&hash);
+                return;
+            }
         }
     }
 

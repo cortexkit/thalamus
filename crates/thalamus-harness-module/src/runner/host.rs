@@ -187,9 +187,10 @@ pub enum SteerHandoff {
 pub enum TurnEnding {
     /// The turn ran to its answer.
     Completed,
-    /// The turn was stopped before its answer: an interrupt, or the host's process
-    /// going away mid-turn.
+    /// The turn was interrupted before its answer, without evidence of a process exit.
     Interrupted,
+    /// The process running the turn exited before reporting its end.
+    HostExited,
     /// The turn ended with an error the host reported.
     Failed(Box<cortexkit_role_llm_runner::run::RunError>),
 }

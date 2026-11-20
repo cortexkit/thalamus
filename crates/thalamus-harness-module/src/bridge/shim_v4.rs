@@ -353,6 +353,9 @@ pub struct Step {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StepFacts {
     pub mid: String,
+    /// Ordered call evidence read by an in-process host, never accepted over the bridge.
+    #[serde(skip)]
+    pub(crate) submit_step: Option<crate::runner::structured::SubmitStep>,
     /// The host's request id for this reply, kept beside its model-visible body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_request_id: Option<String>,

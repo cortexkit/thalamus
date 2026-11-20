@@ -46,6 +46,7 @@ use std::time::Duration;
 mod lane;
 mod reply;
 
+pub use crate::runner::structured::SubmitOrder;
 pub use lane::{CallKeys, ModuleLane, Unkeyed, AMBIGUOUS, NOT_FOUND, NO_LONGER_HELD};
 
 /// The text a call of a tool the session's plan doesn't name is refused with, unrun. The
@@ -131,6 +132,10 @@ pub trait PlanTools: Send + Sync {
             key: None,
             recorded: false,
         })
+    }
+    /// Answer calls owned by the run's structured lane before any provider dispatch.
+    async fn structured(&self, _call: &Value) -> Result<Option<Value>, &'static str> {
+        Ok(None)
     }
     /// One step of the call `call` names (`call_id`, the `call_key` [`Self::key`] gave,
     /// and for [`CallStep::Start`] `tool` and `args`). Answers the call's settled reply,
@@ -617,12 +622,18 @@ pub(super) fn listed(tool: &Value) -> Option<Value> {
         .filter(|schema| schema.is_object())
         .cloned()
         .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-    Some(json!({
+    #[allow(unused_mut)]
+    let mut listed = json!({
         "name": name,
         "description": tool["description"].as_str().unwrap_or_default(),
         "inputSchema": schema,
         "_meta": {"anthropic/maxResultSizeChars": RESULT_CHARS},
-    }))
+    });
+    #[cfg(test)]
+    if tool["test_read_only"] == true {
+        listed["annotations"] = json!({"readOnlyHint": true});
+    }
+    Some(listed)
 }
 
 /// One JSON-RPC message as a server-sent event.
@@ -640,6 +651,16 @@ enum End {
     Settled(Value),
 }
 
+enum PreparedCall {
+    Stopped,
+    Structured(Value),
+    Dispatch {
+        call: Value,
+        new_key: Option<String>,
+        tool: Value,
+    },
+}
+
 type Step =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, &'static str>> + Send>>;
 
@@ -648,6 +669,15 @@ type Step =
 #[cfg(test)]
 pub(crate) static DISPATCH_TIMES: Mutex<Vec<(String, std::time::SystemTime)>> =
     Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) static STRUCTURED_REPLY_HOLDS: Mutex<
+    std::collections::BTreeMap<String, Arc<tokio::sync::Notify>>,
+> = Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) static READ_ONLY_LISTINGS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
 
 /// Numbers the calls the server runs, so a call that ends removes its own entry and never
 /// one a later call made under the same request id.
@@ -761,20 +791,22 @@ impl Admitted {
         let prepared = tokio::select! {
             biased;
             _ = &mut stopped => return status(StatusCode::ACCEPTED),
-            prepared = self.prepare_call(call_id, name) => prepared,
+            prepared = self.prepare_call(&registration, call_id, name, args) => prepared,
         };
-        let (keyed, tool) = match prepared {
-            Ok(prepared) => prepared,
+        let (call, new_key, tool) = match prepared {
+            Ok(PreparedCall::Dispatch {
+                call,
+                new_key,
+                tool,
+            }) => (call, new_key, tool),
+            _ if !registration.begin() => return status(StatusCode::ACCEPTED),
+            Ok(PreparedCall::Stopped) => return status(StatusCode::ACCEPTED),
+            Ok(PreparedCall::Structured(answer)) => {
+                return json_response(&rpc_result(&id, reply::result(&answer, &Value::Null)));
+            }
             Err(reason) => return json_response(&rpc_result(&id, reply::refusal(reason))),
         };
-        let bound = reply::bound(&tool, &args);
-        let mut call = json!({"call_id": call_id, "tool": name, "args": args});
-        let new_key = if let Some(key) = keyed.key {
-            call["call_key"] = json!(key);
-            (!keyed.recorded).then_some(key)
-        } else {
-            None
-        };
+        let bound = reply::bound(&tool, &call["args"]);
         let (frames, stream) = tokio::sync::mpsc::channel::<Bytes>(8);
         #[cfg(test)]
         let runs = self.runs.clone();
@@ -812,12 +844,34 @@ impl Admitted {
 
     async fn prepare_call(
         &self,
+        registration: &Registration,
         call_id: &str,
         name: &str,
-    ) -> Result<(CallKey, Value), &'static str> {
+        args: Value,
+    ) -> Result<PreparedCall, &'static str> {
         // The call's key comes first: a call that already has a record is answered from
         // it whatever the plan says now, and one whose key can't be told runs nowhere.
         let keyed = self.tools.key(call_id).await?;
+        if !registration.begin() {
+            return Ok(PreparedCall::Stopped);
+        }
+        let mut call = json!({"call_id": call_id, "tool": name, "args": args});
+        let new_key = if let Some(key) = keyed.key {
+            call["call_key"] = json!(key);
+            (!keyed.recorded).then_some(key)
+        } else {
+            None
+        };
+        if let Some(answer) = self.tools.structured(&call).await? {
+            #[cfg(test)]
+            {
+                let release = STRUCTURED_REPLY_HOLDS.lock().unwrap().remove(call_id);
+                if let Some(release) = release {
+                    release.notified().await;
+                }
+            }
+            return Ok(PreparedCall::Structured(answer));
+        }
         // No new call runs unless the session's tool list includes its tool. The tool
         // definition also says how long the call may run.
         let tool = match self.tools.list().await {
@@ -832,7 +886,11 @@ impl Admitted {
             None if keyed.recorded => json!({"name": name}),
             None => return Err(TOOL_NOT_SELECTED),
         };
-        Ok((keyed, tool))
+        Ok(PreparedCall::Dispatch {
+            call,
+            new_key,
+            tool,
+        })
     }
 
     fn step(&self, step: CallStep, call: &Value) -> Step {

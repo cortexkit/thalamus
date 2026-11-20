@@ -754,6 +754,15 @@ impl Runner {
                     if !fresh {
                         continue;
                     }
+                    if let Some(step) = batch
+                        .steps
+                        .iter()
+                        .flat_map(|step| &step.step_facts)
+                        .find(|facts| facts.mid == message.mid)
+                        .and_then(|facts| facts.submit_step.as_ref())
+                    {
+                        super::structured::finish_split_step(tx, step, &session.lineage, now)?;
+                    }
                     let Some(owner) = owner else { continue };
                     let Some(run) = tx.run_state::<super::RunRecord>(owner)? else {
                         continue;

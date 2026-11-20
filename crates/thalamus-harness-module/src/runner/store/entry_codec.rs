@@ -104,6 +104,7 @@ pub(crate) enum CallState {
 }
 
 /// A tool call as a stored message holds it, for a run's call records.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredCall {
     /// The model's id for the call.
     pub tool_call_id: String,

@@ -745,17 +745,30 @@ struct WaitingForKey {
     lane: Arc<Fake>,
     finding_key: tokio::sync::Notify,
     key_ready: tokio::sync::Notify,
+    hold_in_structured: bool,
+    structured_calls: AtomicU64,
 }
 
 #[async_trait::async_trait]
 impl PlanTools for WaitingForKey {
     async fn key(&self, _tool_use: &str) -> Result<CallKey, &'static str> {
-        self.finding_key.notify_one();
-        self.key_ready.notified().await;
+        if !self.hold_in_structured {
+            self.finding_key.notify_one();
+            self.key_ready.notified().await;
+        }
         Ok(CallKey {
             key: None,
             recorded: false,
         })
+    }
+
+    async fn structured(&self, _call: &Value) -> Result<Option<Value>, &'static str> {
+        self.structured_calls.fetch_add(1, Ordering::Relaxed);
+        if self.hold_in_structured {
+            self.finding_key.notify_one();
+            self.key_ready.notified().await;
+        }
+        Ok(Some(completed("structured answer")))
     }
 
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
@@ -767,12 +780,14 @@ impl PlanTools for WaitingForKey {
     }
 }
 
-async fn stop_during_attribution(release: bool) {
+async fn stop_during_admission(release: bool, hold_in_structured: bool) {
     let served = serve().await;
     let tools = Arc::new(WaitingForKey {
         lane: Fake::new(vec![echo_tool()], Some(0), completed("ran")),
         finding_key: tokio::sync::Notify::new(),
         key_ready: tokio::sync::Notify::new(),
+        hold_in_structured,
+        structured_calls: AtomicU64::new(0),
     });
     let token = served.server.admit("s1", tools.clone());
     let url = served.listener.url.clone();
@@ -791,7 +806,7 @@ async fn stop_during_attribution(release: bool) {
     });
     tokio::time::timeout(Duration::from_secs(5), tools.finding_key.notified())
         .await
-        .expect("the call reached attribution");
+        .expect("the call reached the admission pause");
     if release {
         served.server.release("s1");
     } else {
@@ -814,6 +829,10 @@ async fn stop_during_attribution(release: bool) {
         [],
         "a stopped call must not reach the lane"
     );
+    assert_eq!(
+        tools.structured_calls.load(Ordering::Relaxed),
+        u64::from(hold_in_structured)
+    );
     assert_eq!(status, StatusCode::ACCEPTED);
     assert!(
         body.is_empty(),
@@ -823,12 +842,17 @@ async fn stop_during_attribution(release: bool) {
 
 #[tokio::test]
 async fn cancellation_during_attribution_does_not_start_a_tool_call() {
-    stop_during_attribution(false).await;
+    stop_during_admission(false, false).await;
 }
 
 #[tokio::test]
 async fn release_during_attribution_does_not_start_a_tool_call() {
-    stop_during_attribution(true).await;
+    stop_during_admission(true, false).await;
+}
+
+#[tokio::test]
+async fn cancellation_while_the_structured_gate_waits_suppresses_its_answer() {
+    stop_during_admission(false, true).await;
 }
 
 /// A call runs apart from the stream that asked for it: a connection that drops under it

@@ -178,7 +178,7 @@ fn unsent_ending(
             )),
         ),
         host::TurnEnding::Failed(error) => (states::ERROR, Some(*error)),
-        host::TurnEnding::Interrupted => (states::INTERRUPTED, None),
+        host::TurnEnding::Interrupted | host::TurnEnding::HostExited => (states::INTERRUPTED, None),
     }
 }
 
@@ -1045,6 +1045,8 @@ impl Runner {
                 .write(session_ref, |tx| tx.clear_parked_recovery())?
                 .ok_or("session vanished during crash reconciliation")?;
         }
+        self.recover_structured_submit(session_ref, &session, &mut _guard)
+            .await?;
         self.observe_inner(session_ref, true, &mut _guard).await?;
         if session.restore_recovery {
             self.store
@@ -2814,6 +2816,11 @@ impl Runner {
             if matches!(ending, host::TurnEnding::Failed(_)) {
                 host_failed.insert(run.run_id.clone());
             }
+            let interruption = if matches!(ending, host::TurnEnding::HostExited) {
+                HOST_EXITED
+            } else {
+                HOST_INTERRUPTED
+            };
             let (terminal, error) = unsent_ending(ending);
             // A run its caller cancelled ends `cancelled`, as one whose turn started does.
             run.state = if run.cancel_requested {
@@ -2828,7 +2835,7 @@ impl Runner {
                 run.reason = Some(interrupted_reason(
                     recovering,
                     state,
-                    session.ended_reason.as_deref().unwrap_or(HOST_EXITED),
+                    session.ended_reason.as_deref().unwrap_or(interruption),
                 ));
             }
             run.ended_at = Some(now);
@@ -3045,7 +3052,9 @@ impl Runner {
                         None if host_endings.contains_key(&run.run_id) => {
                             Some(match &host_endings[&run.run_id] {
                                 host::TurnEnding::Completed => ("completed".to_owned(), None),
-                                host::TurnEnding::Interrupted => ("interrupted".to_owned(), None),
+                                host::TurnEnding::Interrupted | host::TurnEnding::HostExited => {
+                                    ("interrupted".to_owned(), None)
+                                }
                                 host::TurnEnding::Failed(error) => {
                                     ("error".to_owned(), Some(error.as_ref().clone()))
                                 }
@@ -3135,10 +3144,18 @@ impl Runner {
                 };
                 run.state = terminal;
                 if run.state == "interrupted" {
+                    let fallback = if matches!(
+                        host_endings.get(&run.run_id),
+                        Some(host::TurnEnding::Interrupted)
+                    ) {
+                        HOST_INTERRUPTED
+                    } else {
+                        HOST_EXITED
+                    };
                     run.reason = Some(interrupted_reason(
                         recovering,
                         state,
-                        session.ended_reason.as_deref().unwrap_or(HOST_EXITED),
+                        session.ended_reason.as_deref().unwrap_or(fallback),
                     ));
                 }
                 if run.state == "context_ceiling" {

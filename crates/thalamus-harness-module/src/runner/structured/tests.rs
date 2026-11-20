@@ -15,11 +15,9 @@ fn send(id: &str, member: Value) -> Value {
     json!({"prompt":"result please","send_id":id,"structured_output":member})
 }
 
-/// Only OpenCode 2 serves structured output: its describe names `structured_output` and
-/// `submit_streamed_siblings`, the other hosts' describes name neither, and the runner
-/// handles a structured result only for OpenCode 2 sessions.
+/// Both implemented hosts advertise their streamed submit lane in test builds.
 #[tokio::test]
-async fn opencode2_declares_structured_output_and_no_other_host_does() {
+async fn implemented_hosts_declare_structured_output_and_streamed_siblings() {
     use cortexkit_role_llm_runner::capabilities as groups;
     let names = |description: Value| -> Vec<String> {
         description["capabilities"]
@@ -34,15 +32,14 @@ async fn opencode2_declares_structured_output_and_no_other_host_does() {
     assert!(opencode2
         .iter()
         .any(|v| v == groups::SUBMIT_STREAMED_SIBLINGS));
-    for other in [
-        crate::runner::describe_pi(),
-        crate::runner::describe_claude_code(),
-    ] {
-        let other = names(other);
-        assert!(!other
-            .iter()
-            .any(|v| v == groups::STRUCTURED_OUTPUT || v == groups::SUBMIT_STREAMED_SIBLINGS));
-    }
+    let claude_code = names(crate::runner::describe_claude_code());
+    assert!(claude_code.iter().any(|v| v == groups::STRUCTURED_OUTPUT));
+    assert!(claude_code
+        .iter()
+        .any(|v| v == groups::SUBMIT_STREAMED_SIBLINGS));
+    assert!(!names(crate::runner::describe_pi())
+        .iter()
+        .any(|v| v == groups::STRUCTURED_OUTPUT || v == groups::SUBMIT_STREAMED_SIBLINGS));
     let f = fixture();
     let served = f
         .call(&owner(), ops::ROLE_DESCRIBE, json!({}))
@@ -51,7 +48,7 @@ async fn opencode2_declares_structured_output_and_no_other_host_does() {
     assert!(names(served).iter().any(|v| v == groups::STRUCTURED_OUTPUT));
     assert!(f.runner.structured_enabled(crate::opencode2::HARNESS));
     assert!(!f.runner.structured_enabled(crate::pi_head::HARNESS));
-    assert!(!f.runner.structured_enabled(crate::claude_code::HARNESS));
+    assert!(f.runner.structured_enabled(crate::claude_code::HARNESS));
 }
 
 async fn start(f: &Fixture, mode: &str) -> (String, String) {
@@ -64,6 +61,37 @@ async fn start(f: &Fixture, mode: &str) -> (String, String) {
     f.handover_finished(&reference).await;
     f.observe(&reference).await;
     (reference, reply["run_id"].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn ordered_submit_gates_by_emission_order_even_when_calls_arrive_out_of_order() {
+    let f = fixture();
+    let (reference, _) = start(&f, "submit_tool").await;
+    let after = json!({"tool":"submit_result","call_key":"reply/later","args":{"n":99}});
+    let answer = f
+        .runner
+        .structured_tool_call_ordered(&reference, &after, Some(SubmitOrder::After))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer["reason"], SKIPPED);
+
+    let counted = json!({"tool":"submit_result","call_key":"reply/first","args":{"n":5}});
+    let answer = f
+        .runner
+        .structured_tool_call_ordered(&reference, &counted, Some(SubmitOrder::Counted))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer["result"]["result"]["value"], json!({"n":5}));
+
+    let before = json!({"tool":"echo","call_key":"reply/before","args":{"text":"kept"}});
+    assert!(f
+        .runner
+        .structured_tool_call_ordered(&reference, &before, Some(SubmitOrder::Before))
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

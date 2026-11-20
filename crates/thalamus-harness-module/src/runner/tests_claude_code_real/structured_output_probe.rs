@@ -279,6 +279,13 @@ async fn ending_case(action: &str) -> Value {
         std::fs::write(case.standins.out.join("release-held-request"), "go").unwrap();
     }
     let initial = case.initial_evidence(&binding, run, status).await;
+    if action == "interrupt" && initial["run_status"]["reason"] == "host_interrupted" {
+        let result = case
+            .rig
+            .call(&binding, "run.result", json!({"run_id":initial["run_id"]}))
+            .await;
+        super::structured_output::sample("host-interrupted", &initial["run_status"], &result);
+    }
     let request_offset = case.requests().len();
     let result_offset = case.results().len();
     let reference = binding.session_ref().unwrap();
@@ -324,6 +331,42 @@ fn retain_report(report: &Value) {
         std::fs::write(&path, serde_json::to_vec_pretty(report).unwrap()).unwrap();
         println!("CLAUDE_CODE_STRUCTURED_OUTPUT_REPORT {}", path.display());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3"]
+async fn real_claude_code_empty_end_turn_completes() {
+    let evidence = ending_case("empty").await;
+    let initial = &evidence["initial"];
+    assert_eq!(
+        initial["stream_json_results"][0]["terminal_reason"],
+        "completed"
+    );
+    assert_eq!(initial["stream_json_results"][0]["result"], "");
+    assert_eq!(
+        initial["run_status"]["state"], "completed",
+        "{}",
+        initial["run_status"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3"]
+async fn real_claude_code_module_interrupt_does_not_report_host_exit() {
+    let evidence = ending_case("interrupt").await;
+    let initial = &evidence["initial"];
+    let following = &evidence["following_same_process_attempt"];
+    assert_eq!(
+        following["process_starts_before"],
+        following["process_starts_after"]
+    );
+    assert_eq!(following["run_status"]["state"], "completed");
+    assert_eq!(initial["run_status"]["state"], "interrupted");
+    assert_eq!(
+        initial["run_status"]["reason"], "host_interrupted",
+        "{}",
+        initial["run_status"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
