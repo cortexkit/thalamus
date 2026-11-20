@@ -178,7 +178,8 @@ mod relay {
             let secrets =
                 crate::module_secrets::Secrets::new(Arc::new(TokenStoreFailure(fail_read)));
             let health = crate::health::Health::default();
-            let opened = open_for_hosts(dir.path(), || StandIn::new(), None, &secrets, &health).await;
+            let opened =
+                open_for_hosts(dir.path(), || StandIn::new(), None, &secrets, &health).await;
             assert!(opened.relay.is_none());
             assert_eq!(opened.hosts, HostVault::Unavailable);
         }
