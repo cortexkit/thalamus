@@ -188,6 +188,58 @@ async fn pi_keeps_an_upload_readable_by_its_original_digest_after_landing() {
     assert_eq!(media["data"], PNG);
 }
 
+/// A photo message whose sender's last paragraph looks like one of Pi's image notes reads
+/// with that paragraph: Pi added nothing after the text the delivery handed it.
+#[tokio::test]
+async fn a_pi_photo_read_keeps_a_senders_paragraph_that_looks_like_an_image_note() {
+    let f = fixture();
+    open_on_journal(&f, "pi-literal-note").await;
+    let core = head_binding("pi-literal-note", "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.adopt",
+        json!({"send_id":format!("adopt:{identity}"), "plan":plan}),
+    )
+    .await
+    .unwrap();
+    let (id, _) = upload(&f, &core).await;
+    let words = "Here is the chart.\n\n[Image reference for the report]";
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({"send_id":"literal-note", "prompt":words, "content":[{"type":"upload","upload_id":id}]}),
+    )
+    .await
+    .unwrap();
+    given_to_pi(&f, 1).await;
+    let key = core.session_ref().unwrap();
+    let mut user = pi_user("literal-entry", 10, words);
+    user["message"]["content"] = json!([
+        {"type":"text","text":words},
+        {"type":"image","mimeType":"image/png","data":PNG}
+    ]);
+    store_entries(&f, &key, &[user]).await;
+    for media in ["inline", "media_refs"] {
+        let read = call_as(
+            &f.endpoint.runner,
+            &core,
+            "session.read",
+            json!({"media": media}),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"))
+        .to_string();
+        assert!(
+            read.contains("[Image reference for the report]"),
+            "the {media} read lost the sender's last paragraph: {read}"
+        );
+    }
+}
+
 /// `bytes` as a committed `image/png` upload, appended in chunks the upload route takes.
 async fn upload_bytes(f: &Fixture, core: &crate::runner::Binding, bytes: &[u8]) -> String {
     let digest = cortexkit_role_llm_runner::content_digest::sha256_hex(bytes);

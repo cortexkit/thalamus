@@ -1159,13 +1159,19 @@ impl Runner {
             let message: Value =
                 serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
             // A Pi photo message shows its sender's words without the image notes Pi added
-            // for the model. Blocks and descriptors reads identify parts by the digests
-            // taken at intake, so they serve the message as stored.
+            // for the model, told apart by the text its delivery handed Pi. Blocks and
+            // descriptors reads identify parts by the digests taken at intake, so they
+            // serve the message as stored.
             let shown = match media {
                 MediaMode::Inline | MediaMode::MediaRefs
                     if session.harness == crate::pi_head::HARNESS =>
                 {
-                    crate::pi_head::attachments::without_image_notes(&message)
+                    crate::pi_head::attachments::without_image_notes(&message, || {
+                        self.store
+                            .snapshot(session_ref, |tx| tx.message_send_facts(&row.id))
+                            .ok()
+                            .and_then(|facts| facts.text)
+                    })
                 }
                 _ => None,
             };

@@ -5,8 +5,14 @@ use cortexkit_role_llm_runner::attachments as wire;
 /// followed by a blank line and one note per image it converted, resized or left out
 /// ([`super::stored_as`]). Those notes tell the model how the image it sees maps to the
 /// original; they aren't the person's words, so a read shows the message without them.
-/// `None` when the entry has none.
-pub(crate) fn without_image_notes(entry: &Value) -> Option<Value> {
+/// `sent` answers the text of the delivery that wrote the message, which tells where the
+/// sender's words end: a sender's own last paragraph can look like a note, and only what
+/// Pi added after the sent text is taken off. A message whose delivery can't be found is
+/// shown as stored. `None` when the entry has nothing to take off.
+pub(crate) fn without_image_notes(
+    entry: &Value,
+    sent: impl FnOnce() -> Option<String>,
+) -> Option<Value> {
     if entry["type"] != "message" || entry["message"]["role"] != "user" {
         return None;
     }
@@ -14,30 +20,21 @@ pub(crate) fn without_image_notes(entry: &Value) -> Option<Value> {
     if !blocks.iter().any(|block| block["type"] == "image") {
         return None;
     }
+    let sent = sent()?;
     let mut out = entry.clone();
-    let mut changed = false;
     for block in out["message"]["content"].as_array_mut()? {
         if block["type"] != "text" {
             continue;
         }
-        let Some(kept) = block["text"].as_str().and_then(before_image_notes) else {
+        let Some(text) = block["text"].as_str() else {
             continue;
         };
-        block["text"] = json!(kept);
-        changed = true;
+        if text != sent && super::stored_as(text, &sent) {
+            block["text"] = json!(sent);
+            return Some(out);
+        }
     }
-    changed.then_some(out)
-}
-
-/// `text` without the image notes Pi put after it: the paragraph after its last blank
-/// line, when every line of that paragraph is one. `None` when it ends in none.
-fn before_image_notes(text: &str) -> Option<String> {
-    let (kept, notes) = text.rsplit_once("\n\n")?;
-    let notes_only = !notes.is_empty()
-        && notes
-            .split('\n')
-            .all(|line| line.starts_with("[Image") && line.ends_with(']'));
-    notes_only.then(|| kept.to_owned())
+    None
 }
 
 /// Keep Pi's journal shape on ordinary reads, but show a marker instead of silently
@@ -99,15 +96,13 @@ mod tests {
     #[test]
     fn a_pi_read_leaves_out_the_image_notes_pi_added_to_a_photo_message() {
         let note = "[Image: original 3000x1035, displayed at 2000x690. Multiply coordinates by 1.50 to map to original image.]";
+        let sent = "What's this about?\n\nSecond paragraph.";
         let entry = json!({"type":"message","id":"photo","message":{"role":"user","content":[
-            {"type":"text","text":format!("What's this about?\n\nSecond paragraph.\n\n{note}\n[Image omitted: too large]")},
+            {"type":"text","text":format!("{sent}\n\n{note}\n[Image omitted: too large]")},
             {"type":"image","mimeType":"image/jpeg","data":"YWJj"}
         ]}});
-        let shown = without_image_notes(&entry).unwrap();
-        assert_eq!(
-            shown["message"]["content"][0]["text"],
-            "What's this about?\n\nSecond paragraph."
-        );
+        let shown = without_image_notes(&entry, || Some(sent.into())).unwrap();
+        assert_eq!(shown["message"]["content"][0]["text"], sent);
         assert_eq!(
             shown["message"]["content"][1],
             entry["message"]["content"][1]
@@ -118,7 +113,8 @@ mod tests {
             {"type":"image","mimeType":"image/png","data":"YWJj"}
         ]}});
         assert_eq!(
-            without_image_notes(&alone).unwrap()["message"]["content"][0]["text"],
+            without_image_notes(&alone, || Some(String::new())).unwrap()["message"]["content"][0]
+                ["text"],
             ""
         );
         // Text that only looks like a note stays when the message has no image, and a
@@ -126,12 +122,36 @@ mod tests {
         let no_image = json!({"type":"message","message":{"role":"user","content":[
             {"type":"text","text":format!("Look:\n\n{note}")}
         ]}});
-        assert!(without_image_notes(&no_image).is_none());
+        assert!(without_image_notes(&no_image, || Some("Look:".into())).is_none());
         let mixed = json!({"type":"message","message":{"role":"user","content":[
             {"type":"text","text":format!("Look:\n\n{note}\nand this")},
             {"type":"image","mimeType":"image/png","data":"YWJj"}
         ]}});
-        assert!(without_image_notes(&mixed).is_none());
+        assert!(without_image_notes(&mixed, || Some("Look:".into())).is_none());
+    }
+
+    /// The sender's own last paragraph can look like one of Pi's notes. Only what Pi
+    /// added after the text its delivery handed Pi is taken off; a message whose delivery
+    /// isn't known is shown as stored.
+    #[test]
+    fn a_senders_paragraph_that_looks_like_an_image_note_is_kept() {
+        let sent = "Here is the chart.\n\n[Image reference for the report]";
+        let image = json!({"type":"image","mimeType":"image/png","data":"YWJj"});
+        let unchanged = json!({"type":"message","message":{"role":"user","content":[
+            {"type":"text","text":sent}, image
+        ]}});
+        assert!(without_image_notes(&unchanged, || Some(sent.into())).is_none());
+        assert!(without_image_notes(&unchanged, || None).is_none());
+        let note = "[Image: original 3000x1035, displayed at 2000x690. Multiply coordinates by 1.50 to map to original image.]";
+        let resized = json!({"type":"message","message":{"role":"user","content":[
+            {"type":"text","text":format!("{sent}\n\n{note}")}, image
+        ]}});
+        assert_eq!(
+            without_image_notes(&resized, || Some(sent.into())).unwrap()["message"]["content"][0]
+                ["text"],
+            sent
+        );
+        assert!(without_image_notes(&resized, || None).is_none());
     }
 
     #[test]
