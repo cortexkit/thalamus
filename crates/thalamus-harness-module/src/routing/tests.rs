@@ -2804,6 +2804,33 @@ async fn an_unreadable_answer_parks_its_row_while_the_rows_behind_it_are_deliver
     assert_eq!(stored(&store), vec![]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_parked_observation_does_not_delay_the_same_runs_next_admission() {
+    let fake = Fake::new();
+    fake.observation_replies.lock().unwrap().extend([
+        Ok(json!({"observation":{"duplicate":false}})),
+        Err(CallFailure::Unreadable),
+    ]);
+    let store = scratch_store("parked-admission-wait");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    relay.report("s", 1, &exhausted());
+    until(|| relay.snapshot()["observations"]["parked"] == 1 && relay.outbox.held() == 1).await;
+    assert!(stored(&store).iter().all(|(_, parked)| parked.is_some()));
+    let before = tokio::time::Instant::now();
+    let choice = relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    assert!(!choice.is_null());
+    assert_eq!(
+        before.elapsed(),
+        Duration::ZERO,
+        "selection waited on an observation the sender has parked"
+    );
+}
+
 /// An outbox past 10,000 rows is logged at warning naming its count, when it grows past
 /// that and at a start that finds it so, but not again for every observation. Nothing is
 /// dropped to keep it smaller.

@@ -20,7 +20,7 @@ use std::{
     collections::VecDeque,
     ops::RangeInclusive,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, RwLock, Weak,
     },
 };
@@ -125,6 +125,9 @@ pub(super) struct Outbox {
     stored: tokio::sync::Notify,
     /// Wakes account questions waiting for rows from their own run to be answered.
     removed: tokio::sync::Notify,
+    /// Highest row this sender has disposed of. Parked rows left by an earlier sender
+    /// are still eligible for replay; those this sender advanced past no longer block it.
+    advanced: AtomicI64,
     parked_sink: Option<ParkedSink>,
     events: RwLock<Weak<crate::fact_events::Publisher>>,
     clock: (u64, tokio::time::Instant),
@@ -181,6 +184,7 @@ impl Outbox {
             parked: AtomicU64::new(parked as u64),
             stored: tokio::sync::Notify::new(),
             removed: tokio::sync::Notify::new(),
+            advanced: AtomicI64::new(0),
             parked_sink,
             events: RwLock::new(Weak::new()),
             clock: (crate::now().0, tokio::time::Instant::now()),
@@ -365,7 +369,6 @@ impl Outbox {
             if parked {
                 self.parked.fetch_sub(1, Ordering::Relaxed);
             }
-            self.removed.notify_waiters();
         }
         if row.parked.is_some() || matches!(deleted, Ok(Some(true))) {
             self.report_parked();
@@ -410,6 +413,8 @@ impl Outbox {
         {
             pending.rows.pop_front();
         }
+        self.advanced.store(row.seq, Ordering::Release);
+        self.removed.notify_waiters();
     }
 
     /// Close the outbox for a stop: once nothing is left to send, [`Outbox::next`]
@@ -443,10 +448,13 @@ impl Outbox {
                 outbox.store.with_read(|connection| {
                     let mut query = connection.prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM harness_runner_routing_outbox \
-                         WHERE event_id >= ?1 AND event_id < ?2)",
+                         WHERE event_id >= ?1 AND event_id < ?2 AND seq > ?3)",
                     )?;
+                    let advanced = outbox.advanced.load(Ordering::Acquire);
                     for (start, end) in ranges.iter() {
-                        if query.query_row(params![start, end], |row| row.get::<_, bool>(0))? {
+                        if query
+                            .query_row(params![start, end, advanced], |row| row.get::<_, bool>(0))?
+                        {
                             return Ok(true);
                         }
                     }
