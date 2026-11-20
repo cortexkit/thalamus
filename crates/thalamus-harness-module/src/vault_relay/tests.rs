@@ -1336,6 +1336,51 @@ mod relay {
     }
 
     #[tokio::test]
+    async fn a_new_vault_view_invalidates_a_previously_shared_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let mut client = Client::connect(&relay.launch(), "anthropic-auth").await;
+        client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .unwrap();
+        let watch = client.watch("auth.watch_scoped").await;
+        eventually("the vault watch opened", || {
+            vault.open_watches(Service::Claustrum) == 1
+        })
+        .await;
+        let notice = stand_in::NOTICES[0];
+        let changed: Value = serde_json::from_str(notice).unwrap();
+        let mut listing: Value = serde_json::from_str(&stand_in::listing()).unwrap();
+        listing["result"]["view"] = changed["view"].clone();
+        for row in listing["result"]["credentials"].as_array_mut().unwrap() {
+            if row["id"] == "oauth:anthropic" {
+                row["refresh_adapter"] = json!("other");
+            }
+        }
+        // Claustrum still serves the credential to the module under the same id.
+        *vault.listing.lock().unwrap() = listing.to_string();
+        vault.notify(Service::Claustrum, notice);
+        let forwarded: Value = serde_json::from_str(&client.line().await.unwrap()).unwrap();
+        assert_eq!(forwarded["id"], watch);
+        let reply = client
+            .call(
+                "credential.get_scoped",
+                json!({"credential_id":"oauth:anthropic"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reply,
+            server::NOT_FOUND,
+            "the previous share was still authorized"
+        );
+        assert!(vault
+            .sent(Service::Claustrum, "credential.get_scoped")
+            .is_empty());
+    }
+
+    #[tokio::test]
     async fn a_restart_closes_the_socket_and_the_next_start_takes_only_its_own_token() {
         let dir = tempfile::tempdir().unwrap();
         let (relay, vault) = start(dir.path());

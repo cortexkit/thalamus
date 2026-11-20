@@ -209,22 +209,17 @@ impl Shared {
         }
     }
 
-    /// Whether `credential_id` is in `plugin`'s share. A credential the kept listing
-    /// shares is answered at once; one it doesn't is decided by a new listing, so a
-    /// credential added since is found.
+    /// A positive share is usable only from the newest known listing. Read again on
+    /// a miss so a credential shared since the last listing can also be found.
     async fn holds(self: &Arc<Self>, plugin: Plugin, credential_id: &str) -> Result<bool, Failure> {
-        if let Some(listing) = self.cached() {
-            if listing.holds(plugin, credential_id) {
-                if !self.fresh(&listing) {
-                    let shared = self.clone();
-                    tokio::spawn(async move {
-                        let _ = shared.read_listing().await;
-                    });
-                }
-                return Ok(true);
-            }
+        if self
+            .cached()
+            .is_some_and(|listing| listing.holds(plugin, credential_id) && self.fresh(&listing))
+        {
+            return Ok(true);
         }
-        Ok(self.read_listing().await?.holds(plugin, credential_id))
+        let listing = self.read_listing().await?;
+        Ok(listing.holds(plugin, credential_id) && self.fresh(&listing))
     }
 }
 
