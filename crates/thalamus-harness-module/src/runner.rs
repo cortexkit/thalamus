@@ -198,10 +198,8 @@ pub const HOST_START_EXTENSION: &str = cortexkit_role_llm_runner::ops::HARNESS_H
 const ADOPT_CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 use cortexkit_role_llm_runner::run::interrupt_reasons::{
-    HOST_EXITED, RUNNER_CRASH, RUNNER_SHUTDOWN,
+    HOST_EXITED, HOST_INTERRUPTED, RUNNER_CRASH, RUNNER_SHUTDOWN,
 };
-/// The host reported that its turn was interrupted, but the host itself did not exit.
-const HOST_INTERRUPTED: &str = "host_interrupted";
 
 /// The ledger listener that wakes the runner's watcher when the outcome of one of the
 /// runner's own deliveries is recorded, so it records the change at once instead of
