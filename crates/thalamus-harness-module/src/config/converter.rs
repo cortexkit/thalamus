@@ -4,7 +4,8 @@ use std::{fs, io, io::Write, path::Path};
 
 use serde_json::{json, Map, Value};
 
-use crate::settings::{self, pointer, FileProblem, Problem};
+use super::Deployment;
+use crate::settings::{self, pointer, FileProblem, Problem, Settings};
 
 pub(crate) const BACKUP_NAME: &str = "config.json.pre-settings";
 
@@ -15,6 +16,24 @@ pub(crate) fn convert(root: &Path, deployment: &Path, user: &Path) -> Result<(),
                 reason = error.problem.reason);
         },
     )
+}
+
+pub(super) fn preview(
+    deployment: &Path,
+    user: &Path,
+) -> Result<(Deployment, Settings), FileProblem> {
+    let Some(bytes) = read_if_present(deployment)? else {
+        return Ok((Deployment::default(), settings::read(user)?));
+    };
+    let parse =
+        |bytes: &[u8]| Deployment::parse(bytes).map_err(|p| FileProblem::new(deployment, p));
+    match legacy_plan(deployment, &bytes)? {
+        Some(plan) => {
+            let (settings, _) = select_user(user, &document(&plan.user))?;
+            Ok((parse(document(&plan.deployment).as_bytes())?, settings))
+        }
+        None => Ok((parse(&bytes)?, settings::read(user)?)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,36 +55,26 @@ fn convert_between_writes(
     let Some(old) = read_if_present(deployment)? else {
         return Ok(());
     };
-    let config: Value = serde_json::from_slice(&old)
-        .map_err(|_| failure(deployment, "invalid legacy config JSON"))?;
-    if config.get("format").and_then(Value::as_u64) == Some(2) {
+    let Some(plan) = legacy_plan(deployment, &old)? else {
         return Ok(());
-    }
-    let plan = plan(config).map_err(|problem| FileProblem::new(deployment, problem))?;
+    };
     let new = document(&plan.deployment);
     let user_text = document(&plan.user);
-    validate_user(user, user_text.as_bytes())?;
+    let (_, existing) = select_user(user, &user_text)?;
 
     let saved = read_if_present(backup)?;
-    if saved.as_ref().is_some_and(|saved| saved != &old) {
+    if existing.is_none() && saved.as_ref().is_some_and(|saved| saved != &old) {
         return Err(failure(backup, "backup differs from legacy config"));
     }
-    let existing = read_if_present(user)?;
-    if let Some(existing) = &existing {
-        if saved.is_none() {
-            return Err(failure(
-                user,
-                "user settings exist without a matching backup",
-            ));
-        }
-        // The user file wins only if startup can use it. Leave the legacy config alone
-        // when that file needs repair, even though a previous start wrote the backup.
-        validate_user(user, existing)?;
-    }
-
-    if saved.is_none() {
+    if saved.as_deref() != Some(old.as_slice()) {
+        // After a rollback, the legacy deployment file can name different plugin folders.
+        // Save the file this start found so the next rollback restores the right deployment.
         boundary(WriteBoundary::BeforeBackup)?;
-        publish(backup, &old, Publish::Create)?;
+        publish(
+            backup,
+            &old,
+            saved.as_deref().map_or(Publish::Create, Publish::Replace),
+        )?;
         boundary(WriteBoundary::AfterBackup)?;
     }
     if existing.is_none() {
@@ -94,13 +103,19 @@ fn document(value: &Value) -> String {
     text
 }
 
-fn validate_user(path: &Path, bytes: &[u8]) -> Result<(), FileProblem> {
+fn select_user(path: &Path, generated: &str) -> Result<(Settings, Option<Vec<u8>>), FileProblem> {
     if !path.is_absolute() {
         return Err(failure(path, "user settings path must be absolute"));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| failure(path, "invalid UTF-8 settings"))?;
-    settings::parse(text).map_err(|problem| FileProblem::new(path, problem))?;
-    Ok(())
+    let existing = read_if_present(path)?;
+    let text = match &existing {
+        Some(bytes) => {
+            std::str::from_utf8(bytes).map_err(|_| failure(path, "invalid UTF-8 settings"))?
+        }
+        None => generated,
+    };
+    let settings = settings::parse(text).map_err(|problem| FileProblem::new(path, problem))?;
+    Ok((settings, existing))
 }
 
 fn failure(path: &Path, reason: &'static str) -> FileProblem {
@@ -151,13 +166,10 @@ fn publish(path: &Path, bytes: &[u8], how: Publish<'_>) -> Result<(), FileProble
         })?,
         Publish::Replace(expected) => {
             if read_if_present(path)?.as_deref() != Some(expected) {
-                return Err(failure(
-                    path,
-                    "legacy config changed during settings conversion",
-                ));
+                return Err(failure(path, "file changed during settings conversion"));
             }
             temp.persist(path)
-                .map_err(|_| failure(path, "cannot replace legacy config"))?
+                .map_err(|_| failure(path, "cannot replace conversion file"))?
         }
     };
     #[cfg(unix)]
@@ -171,6 +183,17 @@ struct Plan {
     deployment: Value,
     user: Value,
     superseded: Vec<String>,
+}
+
+fn legacy_plan(path: &Path, bytes: &[u8]) -> Result<Option<Plan>, FileProblem> {
+    let config: Value =
+        serde_json::from_slice(bytes).map_err(|_| failure(path, "invalid legacy config JSON"))?;
+    if config.get("format").and_then(Value::as_u64) == Some(2) {
+        return Ok(None);
+    }
+    plan(config)
+        .map(Some)
+        .map_err(|problem| FileProblem::new(path, problem))
 }
 
 fn plan(mut deployment: Value) -> Result<Plan, Problem> {

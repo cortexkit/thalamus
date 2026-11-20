@@ -89,8 +89,6 @@ async fn one_start(
 ) -> Vec<(&'static str, Arc<crate::holder::compat::Compat>)> {
     // An ambient operator config must not redirect this test outside its private root.
     assert!(std::env::var_os("THALAMUS_HARNESS_CONFIG").is_none());
-    std::fs::create_dir_all(root).unwrap();
-    std::fs::write(root.join("config.json"), br#"{"format":2,"pi":{}}"#).unwrap();
     let legacy = [
         root.join("holders/stale.secret"),
         root.join("vault-relay/token"),
@@ -232,9 +230,15 @@ async fn start_control(
     (listener, task, control, key, daemon_id, version)
 }
 
+fn format_two_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("config.json"), br#"{"format":2,"pi":{}}"#).unwrap();
+    root
+}
+
 #[test]
 fn a_module_start_computes_compatibility_once_and_each_later_start_computes_again() {
-    let root = tempfile::tempdir().unwrap();
+    let root = format_two_fixture();
     let registered = Registered::new(root.path());
     // A process restart drops its runtime, including process-lifetime background tasks.
     // Keeping one runtime across both starts would not model that process boundary.
@@ -265,7 +269,7 @@ fn a_module_start_computes_compatibility_once_and_each_later_start_computes_agai
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preflight_runner_and_pi_receive_the_same_compatibility_snapshot() {
-    let root = tempfile::tempdir().unwrap();
+    let root = format_two_fixture();
     let registered = Registered::new(root.path());
     let consumers = one_start(root.path(), &registered.probe).await;
     assert_eq!(
@@ -283,6 +287,40 @@ async fn preflight_runner_and_pi_receive_the_same_compatibility_snapshot() {
         );
         assert_eq!(compat.digests, consumers[0].1.digests);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn module_starts_after_rollback_and_saves_the_new_legacy_deployment() {
+    use crate::config::converter::{convert, BACKUP_NAME};
+    use std::fs;
+
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    let deployment = root.join("config.json");
+    let user = root.join("user.jsonc");
+    let backup = root.join(BACKUP_NAME);
+    fs::write(&deployment, br#"{"carry_containment":false,"pi":{}}"#).unwrap();
+    convert(root, &deployment, &user).unwrap();
+    let previous_backup = fs::read(&backup).unwrap();
+    let previous_user = fs::read(&user).unwrap();
+
+    fs::copy(&backup, &deployment).unwrap();
+    let mut restored: serde_json::Value = serde_json::from_slice(&previous_backup).unwrap();
+    let hosted = serde_json::json!({"pi": "/card/pi", "node": "/card/node"});
+    restored["pi"]["hosted_heads"] = hosted.clone();
+    restored["carry_containment"] = serde_json::json!(true);
+    let restored_bytes = serde_json::to_vec(&restored).unwrap();
+    fs::write(&deployment, &restored_bytes).unwrap();
+
+    let registered = Registered::new(root);
+    let consumers = one_start(root, &registered.probe).await;
+    assert!(consumers.iter().any(|(name, _)| *name == "runner"));
+    assert_eq!(fs::read(&backup).unwrap(), restored_bytes);
+    assert_eq!(fs::read(&user).unwrap(), previous_user);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&deployment).unwrap()).unwrap(),
+        serde_json::json!({"format": 2, "pi": {"hosted_heads": hosted}})
+    );
 }
 
 #[tokio::test]

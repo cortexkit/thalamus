@@ -128,14 +128,16 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
         return 2;
     }
     let root = Path::new(data);
-    let config =
-        match crate::config::LaunchConfig::read(&crate::config::config_path(root), user_path) {
-            Ok(config) => config,
-            Err(error) => {
-                eprintln!("refusing: {error}");
-                return 1;
-            }
-        };
+    let config = match crate::config::LaunchConfig::read_for_offline(
+        &crate::config::config_path(root),
+        user_path,
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("refusing: {error}");
+            return 1;
+        }
+    };
     let mut compat = crate::wire::start_compat(root, std::sync::Arc::new(config));
     // A sign-in plugin update is applied in place on a server whose launch facts the
     // module recorded beside its holder record, as at a real start (`wire::start_compat`):

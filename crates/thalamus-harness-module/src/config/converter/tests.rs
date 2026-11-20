@@ -269,37 +269,33 @@ fn converter_resumes_before_and_after_each_atomic_write() {
 }
 
 #[test]
-fn converter_stops_for_unmatched_backup_or_existing_user_without_backup() {
-    for (has_user, has_backup) in [(true, false), (true, true), (false, true)] {
-        let rig = Rig::new(LIVE);
-        if has_user {
-            rig.place_user(USER);
-        }
-        if has_backup {
-            fs::write(&rig.backup, b"different bytes").unwrap();
-        }
-        let problem = rig.run().unwrap_err();
-        assert_eq!(
-            problem.path,
-            if has_backup { &rig.backup } else { &rig.user }.to_owned()
-        );
-        assert_eq!(fs::read(&rig.deployment).unwrap(), LIVE);
-        assert_eq!(
-            fs::read(&rig.user).ok().as_deref(),
-            has_user.then_some(USER)
-        );
-        assert_eq!(
-            fs::read(&rig.backup).ok().as_deref(),
-            has_backup.then_some(b"different bytes".as_slice())
-        );
-    }
+fn converter_keeps_person_created_user_settings_and_saves_a_missing_backup() {
+    let rig = Rig::new(LIVE);
+    let user = b"{\n  // My choice, not the legacy value.\n  \"carry_containment\": false\n}\n";
+    rig.place_user(user);
+    rig.run().expect("a valid user file wins without a backup");
+    assert_eq!(fs::read(&rig.deployment).unwrap(), DEPLOYMENT);
+    assert_eq!(fs::read(&rig.backup).unwrap(), LIVE);
+    assert_eq!(fs::read(&rig.user).unwrap(), user);
+}
+
+#[test]
+fn converter_stops_for_unmatched_backup_when_user_settings_are_missing() {
+    let rig = Rig::new(LIVE);
+    fs::write(&rig.backup, b"different bytes").unwrap();
+    let problem = rig.run().unwrap_err();
+    assert_eq!(problem.path, rig.backup);
+    assert_eq!(fs::read(&rig.deployment).unwrap(), LIVE);
+    assert_eq!(fs::read(&rig.backup).unwrap(), b"different bytes");
+    assert!(!rig.user.exists());
 }
 
 #[test]
 fn converter_preserves_invalid_existing_user_and_reports_its_check_pointer() {
     let rig = Rig::new(LIVE);
     let invalid = br#"{"pi":{"env":{"PATH":"hidden-value"}}}"#;
-    fs::write(&rig.backup, LIVE).unwrap();
+    let previous_backup = b"{}";
+    fs::write(&rig.backup, previous_backup).unwrap();
     rig.place_user(invalid);
     let problem = rig.run().unwrap_err();
     assert_eq!(problem.path, rig.user);
@@ -307,7 +303,7 @@ fn converter_preserves_invalid_existing_user_and_reports_its_check_pointer() {
     assert!(!problem.to_string().contains("hidden-value"));
     assert_eq!(fs::read(&rig.user).unwrap(), invalid);
     assert_eq!(fs::read(&rig.deployment).unwrap(), LIVE);
-    assert_eq!(fs::read(&rig.backup).unwrap(), LIVE);
+    assert_eq!(fs::read(&rig.backup).unwrap(), previous_backup);
 }
 
 #[test]

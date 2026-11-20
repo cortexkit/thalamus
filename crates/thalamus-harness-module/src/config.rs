@@ -288,6 +288,12 @@ impl LaunchConfig {
         ))
     }
 
+    /// Measure what startup would use without converting either file on disk.
+    pub(crate) fn read_for_offline(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
+        let (deployment, settings) = converter::preview(deployment, user)?;
+        Ok(Self::resolve(deployment, settings))
+    }
+
     pub(crate) fn resolve(deployment: Deployment, settings: Settings) -> Self {
         let mut warnings = Vec::new();
         let opencode2 = deployment

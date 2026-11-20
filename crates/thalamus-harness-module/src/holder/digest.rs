@@ -602,14 +602,16 @@ pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
             return 2;
         }
     };
-    let config =
-        match crate::config::LaunchConfig::read(&crate::config::config_path(&root), user_path) {
-            Ok(config) => config,
-            Err(error) => {
-                eprintln!("refusing: {error}");
-                return 1;
-            }
-        };
+    let config = match crate::config::LaunchConfig::read_for_offline(
+        &crate::config::config_path(&root),
+        user_path,
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("refusing: {error}");
+            return 1;
+        }
+    };
     println!("{}", report(&root, config));
     0
 }
