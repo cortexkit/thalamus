@@ -514,14 +514,18 @@ fn default_plan() -> Value {
 }
 
 fn opt_in_fork_tools(configuration: &mut Value, host: Host, setting: Option<&std::ffi::OsStr>) {
-    // The host's normal setting controls both advertisement and admission.
-    if setting.is_some_and(|value| value == "1") {
-        let host_section = match host {
-            Host::OpenCode2 => "opencode2",
-            Host::ClaudeCode => "claude_code",
-        };
-        configuration[host_section]["fork_tools"] = json!(true);
-    }
+    // The host's normal setting controls both advertisement and admission. It is on by
+    // default, as shipped; `KIT_FORK_TOOLS=0` turns it off to check the undeclared host.
+    let enabled = match setting.and_then(|value| value.to_str()) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => return,
+    };
+    let host_section = match host {
+        Host::OpenCode2 => "opencode2",
+        Host::ClaudeCode => "claude_code",
+    };
+    configuration[host_section]["fork_tools"] = json!(enabled);
 }
 
 #[test]
@@ -535,7 +539,7 @@ fn fork_tools_setting_opts_in_only_the_selected_host() {
         opt_in_fork_tools(&mut configuration, host, None);
         assert_eq!(configuration, original);
         opt_in_fork_tools(&mut configuration, host, Some("0".as_ref()));
-        assert_eq!(configuration, original);
+        assert_eq!(configuration[selected]["fork_tools"], false);
         opt_in_fork_tools(&mut configuration, host, Some("1".as_ref()));
         assert_eq!(configuration[selected]["fork_tools"], true);
         assert_eq!(configuration[other], original[other]);
@@ -772,9 +776,12 @@ impl Subject {
     /// providers reach the loopback model, or Claude Code's, whose gateway the module
     /// points at the loopback model ([`Self::launch`] names it in the module's
     /// environment).
+    /// The deployment file (`config.json` format 2) the module reads: which hosts are
+    /// installed and how. The person's choices go in the user settings file instead
+    /// ([`Self::harness_settings`]).
     fn harness_config(&self) -> Value {
         if self.host == Host::ClaudeCode {
-            return json!({"claude_code": {
+            return json!({"format": 2, "claude_code": {
                 "executable": self.executable,
                 "version": thalamus_harness_module::claude_code::process::PINNED_VERSION,
                 "plugin": self.repo.join("claude-code-plugin/thalamus"),
@@ -801,7 +808,7 @@ impl Subject {
                 json!({"name":format!("Claude 5.5 script {n}"),"limit":{"context":1048576,"output":32768}}),
             );
         }
-        let mut opencode2 = json!({"executable":self.executable,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
+        let mut opencode2 = json!({"executable":self.executable,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
         // A run opted into the cleared-ride cases loads the cleared-note auth stand-in
         // into the server, reading its routes from the rig's folder.
         if let Some(folder) = &self.cleared_routes {
@@ -816,7 +823,23 @@ impl Subject {
         if std::env::var_os("KIT_LOADER").is_some() {
             opencode2["loader"] = json!(self.repo.join("opencode2-plugin/thalamus/loader"));
         }
-        json!({ "opencode2": opencode2 })
+        json!({ "format": 2, "opencode2": opencode2 })
+    }
+    /// The user settings file the module reads beside the deployment file: the providers
+    /// OpenCode may use, whether held hosts survive a restart, and (when the run opts in)
+    /// fork tools.
+    fn harness_settings(&self) -> Value {
+        let mut settings = json!({"carry_containment": self.host_survives_restart()});
+        if self.host == Host::OpenCode2 {
+            settings["opencode2"] =
+                json!({"enabled_providers": ["conformance", ANTHROPIC_PROVIDER]});
+        }
+        opt_in_fork_tools(
+            &mut settings,
+            self.host,
+            std::env::var_os("KIT_FORK_TOOLS").as_deref(),
+        );
+        settings
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
         self.launch_with_events(root, false).await
@@ -853,17 +876,16 @@ impl Subject {
         }
         start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
-        let mut configuration = self.harness_config();
-        opt_in_fork_tools(
-            &mut configuration,
-            self.host,
-            std::env::var_os("KIT_FORK_TOOLS").as_deref(),
-        );
-        configuration["session_events"] = json!(events);
-        configuration["carry_containment"] = json!(self.host_survives_restart());
-        json_file(&harness_config, &configuration)?;
+        json_file(&harness_config, &self.harness_config())?;
+        json_file(
+            &root.join("config/cortexkit/thalamus-harness.jsonc"),
+            &self.harness_settings(),
+        )?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
-        let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        // The module reads its user settings from the configuration folder, the one the
+        // daemon's own subc.jsonc sits in; the daemon gives a module no environment of its
+        // own, so the folder is named here.
+        let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"XDG_CONFIG_HOME":root.join("config"),"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
         harness_env[thalamus_harness_module::runner::test_queue::HOLD_DIRECTORY_ENV] =
             json!(root.join("idle-queue-holds"));
         if self.host == Host::OpenCode2 {
