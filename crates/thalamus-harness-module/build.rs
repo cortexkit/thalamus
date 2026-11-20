@@ -16,6 +16,10 @@ struct HeadResolution {
 fn main() {
     let manifest_dir =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
+    // Resolve links first, so the revision and tree state describe the checkout the
+    // sources live in. The conformance kit builds this crate through a mirror whose
+    // entries link to the real checkout but which holds no `.git` of its own.
+    let manifest_dir = manifest_dir.canonicalize().unwrap_or(manifest_dir);
     let root = manifest_dir
         .ancestors()
         .find(|path| path.join("Cargo.lock").is_file())
