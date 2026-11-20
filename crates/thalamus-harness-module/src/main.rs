@@ -53,10 +53,10 @@ fn main() -> Result<(), Error> {
             std::process::exit(thalamus_harness_module::move_sessions::run(args))
         }
         Command::LaunchDigests(args) => {
-            std::process::exit(thalamus_harness_module::holder::digest::run(args))
+            std::process::exit(thalamus_harness_module::holder::digest::run(args, &thalamus_harness_module::user_path()))
         }
         Command::StageCompatibility(args) => {
-            std::process::exit(thalamus_harness_module::staging::run(args))
+            std::process::exit(thalamus_harness_module::staging::run(args, &thalamus_harness_module::user_path()))
         }
         Command::RestoreAgents(args) => std::process::exit(
             thalamus_harness_module::agent_streams::command::run(args),
@@ -71,7 +71,7 @@ fn main() -> Result<(), Error> {
             let result = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(wire::run(path));
+                .block_on(wire::run(path, thalamus_harness_module::user_path()));
             if result.is_err() {
                 tracing::error!(target: "lifecycle", reason = "module_run_failed", "harness module stopped");
             } else {

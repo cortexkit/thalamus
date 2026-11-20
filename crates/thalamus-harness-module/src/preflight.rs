@@ -269,4 +269,4 @@ fn ahead(versions: &BTreeMap<String, u64>) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1,0 +1,192 @@
+use super::*;
+
+#[test]
+fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
+    let generated = schema();
+    let committed: Value =
+        serde_json::from_str(include_str!("../../settings/thalamus-harness.schema.json")).unwrap();
+    assert_eq!(generated, committed);
+    let managed = subc_config::Schema::new(generated).unwrap();
+    assert_eq!(
+        managed.defaults(),
+        serde_json::to_value(Settings::default()).unwrap()
+    );
+}
+
+#[test]
+fn missing_empty_and_sparse_jsonc_settings_resolve_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("user.jsonc");
+    assert_eq!(read(&path).unwrap(), Settings::default());
+    assert!(!path.exists());
+    std::fs::write(&path, "{}").unwrap();
+    assert_eq!(read(&path).unwrap(), Settings::default());
+    std::fs::write(
+        &path,
+        "{ /* stop on restart */ \"carry_containment\": false, }",
+    )
+    .unwrap();
+    assert_eq!(
+        read(&path).unwrap(),
+        Settings {
+            carry_containment: false,
+            ..Settings::default()
+        }
+    );
+}
+
+#[test]
+fn malformed_and_null_settings_never_resolve_as_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("user.jsonc");
+    for (text, at) in [
+        ("{", ""),
+        ("null", ""),
+        (r#"{"opencode2":null}"#, "/opencode2"),
+        (
+            r#"{"opencode2":{"enabled_providers":null}}"#,
+            "/opencode2/enabled_providers",
+        ),
+        (
+            r#"{"pi":{"drain_max_minutes":61}}"#,
+            "/pi/drain_max_minutes",
+        ),
+        (r#"{"pi":{"env":{"lower":"sentinel"}}}"#, "/pi/env/lower"),
+        (r#"{"payer":{"declare":["pi","pi"]}}"#, "/payer/declare"),
+        (
+            r#"{"payer":{"declare":["claude-code"]}}"#,
+            "/payer/declare/0",
+        ),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let error = read(&path).unwrap_err();
+        assert_eq!(error.path, path);
+        assert_eq!(error.problem.pointer, at, "{text}: {error}");
+        assert!(!error.to_string().contains("sentinel"));
+    }
+    assert_eq!(
+        read(Path::new("relative/settings.jsonc"))
+            .unwrap_err()
+            .problem
+            .reason,
+        "user settings path must be absolute"
+    );
+}
+
+fn refuses(name: &str, value: &str, reason: &str) {
+    for pi in [false, true] {
+        let mut settings = Settings::default();
+        let vars = if pi {
+            &mut settings.pi.env
+        } else {
+            &mut settings.opencode2.env
+        };
+        vars.insert(name.into(), value.into());
+        let error = check(&settings).unwrap_err();
+        assert_eq!(
+            error.pointer,
+            format!("/{}/env/{name}", if pi { "pi" } else { "opencode2" })
+        );
+        assert_eq!(error.reason, reason);
+    }
+}
+
+#[test]
+fn refuses_names_that_select_code() {
+    for name in [
+        "DYLD_INSERT_LIBRARIES",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PERL5LIB",
+        "RUBYOPT",
+        "RUBYLIB",
+        "BASH_ENV",
+        "ENV",
+    ] {
+        refuses(name, "sentinel", "variable selects executable code");
+    }
+}
+
+#[test]
+fn refuses_names_owned_by_the_launchers() {
+    for name in ["PATH", "HOME", "THALAMUS_EXTRA"] {
+        refuses(name, "sentinel", "variable belongs to the host launcher");
+    }
+    let mut settings = Settings::default();
+    for name in [
+        "OPENCODE_CONFIG",
+        "OPENCODE_DISABLE_SETTINGS",
+        "XDG_CONFIG_HOME",
+        "GIT_DIR",
+        "CORTEXKIT_VAULT_HOST",
+        "SUBC_LAUNCH_NONCE",
+    ] {
+        settings
+            .opencode2
+            .env
+            .insert(name.into(), "sentinel".into());
+        assert_eq!(
+            check(&settings).unwrap_err().pointer,
+            format!("/opencode2/env/{name}")
+        );
+        settings.opencode2.env.clear();
+    }
+    for name in ["PI_CODING_AGENT_DIR", "PI_ANTHROPIC_AUTH_FILE"] {
+        settings.pi.env.insert(name.into(), "sentinel".into());
+        assert_eq!(
+            check(&settings).unwrap_err().pointer,
+            format!("/pi/env/{name}")
+        );
+        settings.pi.env.clear();
+    }
+}
+
+#[test]
+fn refuses_credential_shaped_names() {
+    for name in ["KEY", "MY_TOKEN", "MY_DEEP_SECRET", "DATABASE_PASSWORD"] {
+        refuses(name, "sentinel", "variable name looks like a credential");
+    }
+}
+
+#[test]
+fn refuses_vault_connection_and_enrollment_names() {
+    for name in [
+        "CLAUSTRUM_SUBC_CONNECTION",
+        "SUBC_CONNECTION_FILE",
+        "AUTH_CLAUSTRUM_CONNECTION_FILE",
+        "AUTH_CLAUSTRUM_ENROLLMENT_FILE",
+    ] {
+        refuses(
+            name,
+            "sentinel",
+            "variable names a vault connection or enrollment",
+        );
+    }
+}
+
+#[test]
+fn refuses_nul_in_values() {
+    refuses("MY_DIR", "sentinel\0suffix", "variable value contains NUL");
+}
+
+#[test]
+fn refuses_environment_expansion_tokens_in_values() {
+    refuses(
+        "MY_DIR",
+        "sentinel{env:HOME}",
+        "variable value contains an expansion token",
+    );
+}
+
+#[test]
+fn refuses_file_expansion_tokens_in_values() {
+    refuses(
+        "MY_DIR",
+        "prefix{file:sentinel}",
+        "variable value contains an expansion token",
+    );
+}

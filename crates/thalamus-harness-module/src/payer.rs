@@ -2,7 +2,7 @@
 //! Astrocyte reads (`payer.db`, contract `docs/thalamus-payer-records-contract.md` in
 //! astrocyte, version 1).
 //!
-//! - **Sessions.** A session of a host the configuration declares ([`Settings`]) is
+//! - **Sessions.** A session of a host listed in the user setting `payer.declare` is
 //!   declared (`payer_session`) before its first request goes out: in the runner write
 //!   that records it with its host session (created, adopted or relaunched), and at start
 //!   for every session that already exists, so a host added to the setting has its live
@@ -61,87 +61,8 @@ pub(crate) fn feed_name(harness: &str) -> Option<&'static str> {
     }
 }
 
-/// The feed name of Claude Code, whose sessions are declared unless the configuration
-/// says otherwise: its gateway writes a payer row for every request itself.
-const CLAUDE_CODE: &str = "claude-code";
-
-/// Every feed name a payer row may carry.
-const FEED_NAMES: &[&str] = &[CLAUDE_CODE, "opencode", "pi"];
-
-/// The `payer` section of the module's configuration file.
-///
-/// `declare` lists, by feed name, the hosts whose sessions are declared in `payer_session`.
-/// A declared session makes Astrocyte hold each of its transcript calls for up to ten
-/// minutes waiting for its payer row, and while it holds a call of the shared OpenCode 2
-/// store it holds back its read position in that store too. So a host is declared only
-/// once payer rows come for its calls: Claude Code's gateway writes them itself, while
-/// OpenCode 2 and Pi depend on their auth plugins sending `billing` reports. Rows that do
-/// come are written whether or not their host is declared.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Settings {
-    pub declare: std::collections::BTreeSet<&'static str>,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            declare: [CLAUDE_CODE].into(),
-        }
-    }
-}
-
-impl Settings {
-    /// The section in the module's configuration file under `root`, found the way
-    /// `crate::config` finds it for the other sections. A missing file or section takes the
-    /// defaults.
-    pub(crate) fn read(root: &std::path::Path) -> Result<Self, crate::Error> {
-        Self::read_file(&crate::config::config_path(root))
-    }
-
-    /// Read the section from `path`, refusing a field this build doesn't know and a host
-    /// name that isn't a feed name, each by name.
-    pub(crate) fn read_file(path: &std::path::Path) -> Result<Self, crate::Error> {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Section {
-            #[serde(default)]
-            declare: Option<Vec<String>>,
-        }
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default())
-            }
-            Err(error) => return Err(format!("module config {}: {error}", path.display()).into()),
-        };
-        let file: Value = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("module config {}: {error}", path.display()))?;
-        let section: Section = match file.get("payer") {
-            None | Some(Value::Null) => return Ok(Self::default()),
-            Some(section) => serde_json::from_value(section.clone())
-                .map_err(|error| format!("module config {}: payer: {error}", path.display()))?,
-        };
-        let Some(names) = section.declare else {
-            return Ok(Self::default());
-        };
-        let declare = names
-            .iter()
-            .map(|name| {
-                FEED_NAMES
-                    .iter()
-                    .find(|known| *known == name)
-                    .copied()
-                    .ok_or_else(|| {
-                        format!(
-                            "module config {}: payer.declare names {name:?}, which is not one of {FEED_NAMES:?}",
-                            path.display()
-                        )
-                    })
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self { declare })
-    }
-}
+/// Claude Code's feed spelling is independent of the settings enum's spelling.
+pub(crate) const CLAUDE_CODE: &str = "claude-code";
 
 /// The session owner a runner session record names, as the roots files spell it: the
 /// attested module id, this module for a direct caller, and none for an unverified one.
@@ -186,7 +107,7 @@ pub(crate) struct Payer {
     /// Step events of OpenCode 2 and Pi sessions published without cache facts, by reason:
     /// no billing report matched yet, or a matched report with no usable `cache`.
     steps_without_cache: Mutex<(u64, u64)>,
-    /// The hosts whose sessions are declared ([`Settings::declare`]).
+    /// The hosts whose sessions are declared in the payer feed.
     declare: std::collections::BTreeSet<&'static str>,
 }
 
@@ -209,18 +130,16 @@ impl MissingCache {
 }
 
 impl Payer {
-    /// Open the payer store under `module_root`, declaring the hosts the module's
-    /// configuration names ([`Settings`]). `astrocyte` serves `watermark.get`; without it
-    /// nothing is ever deleted.
+    #[cfg(test)]
     pub(crate) fn open(
         module_root: &std::path::Path,
         astrocyte: Option<Arc<dyn crate::compaction::client::Transport>>,
     ) -> Result<Arc<Self>, crate::Error> {
-        let settings = Settings::read(module_root)?;
-        Self::open_declaring(module_root, astrocyte, settings.declare)
+        Self::open_declaring(module_root, astrocyte, [CLAUDE_CODE].into())
     }
 
-    /// [`Payer::open`], declaring the hosts `declare` names.
+    /// Open the payer store and declare sessions from the listed feeds. `astrocyte`
+    /// serves `watermark.get`; without it nothing is ever deleted.
     pub(crate) fn open_declaring(
         module_root: &std::path::Path,
         astrocyte: Option<Arc<dyn crate::compaction::client::Transport>>,
@@ -457,7 +376,7 @@ impl Payer {
             known.session = session;
             known.owner = owner;
             known.done = done;
-            // Only a host the configuration declares ([`Settings`]); its rows are written
+            // Only a host the configuration declares; its rows are written
             // all the same.
             let declared_host = self.declare.contains(harness);
             (!known.declared && !done && declared_host)

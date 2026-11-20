@@ -475,7 +475,7 @@ pub(crate) fn launch_for(
     let mut env: Vec<(String, OsString)> = vec![
         (LAUNCH_ENV.into(), token.into()),
         (
-            "PI_ANTHROPIC_AUTH_FILE".into(),
+            crate::config::HeadLaunchEnv::AUTH_FILE.into(),
             settings.home.join(".pi/agent/anthropic-auth.json").into(),
         ),
     ];
@@ -584,7 +584,7 @@ pub(crate) fn build_commit() -> Option<String> {
 /// that can't be read, or no home folder, leaves every listed head unmeasurable.
 pub(crate) fn launch_digests(
     root: &Path,
-    relay: bool,
+    hosted: Option<&HostedHeadsConfig>,
     home: Option<&Path>,
     commit: Option<&str>,
     only: Option<&str>,
@@ -601,12 +601,7 @@ pub(crate) fn launch_digests(
             .map(|(name, _)| (host_id(&name), Expectation::unmeasurable(reason.clone())))
             .collect()
     };
-    let config = match crate::config::PiConfig::configured(root) {
-        Ok(Some(config)) => config,
-        Ok(None) => return BTreeMap::new(),
-        Err(error) => return unmeasurable(format!("the Pi configuration can't be read: {error}")),
-    };
-    let Some(hosted) = config.hosted_heads else {
+    let Some(hosted) = hosted else {
         return BTreeMap::new();
     };
     let Some(home) = home else {
@@ -614,7 +609,7 @@ pub(crate) fn launch_digests(
     };
     let mut digests = BTreeMap::new();
     for (name, record) in listed() {
-        let launch = launch_facts(&record, &hosted, home, relay)
+        let launch = launch_facts(&record, hosted, home, true)
             .map(|facts| crate::holder::digest::launch_digest(&facts));
         let plugin = match commit {
             None => Err("this build names no commit, so no extension folder belongs to it".into()),
@@ -640,7 +635,7 @@ pub(crate) fn launch_digests(
                 algorithm: crate::holder::digest::ALGORITHM.into(),
                 launch,
                 plugin,
-                replace_changed_launch: hosted.loader.is_some(),
+                replace_changed_launch: true,
             },
         );
     }

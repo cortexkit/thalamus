@@ -1023,10 +1023,11 @@ done
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_digest_report_equals_what_a_heads_launch_records() {
         let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
-        let settings = settings(&layout, &home, Some("012345678"));
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        settings.vault_relay = Some(crate::vault_relay::HostVault::Unavailable);
         std::fs::write(
             layout.data.join("config.json"),
-            json!({"pi": {"hosted_heads": {
+            json!({"format":2,"pi": {"hosted_heads": {
                 "pi": settings.hosted.pi,
                 "node": settings.hosted.node,
                 "env": settings.hosted.env,
@@ -1039,6 +1040,7 @@ done
         let record = holder_of_pi(&layout.data, "demo", pids(&bin)[0]).await;
         let report = crate::holder::digest::report_of(crate::holder::digest::expected_with(
             &layout.data,
+            &crate::config::tests::at(&layout.data),
             Some(&home),
             Some("012345678"),
         ));
@@ -1487,7 +1489,7 @@ done
         }
         assert_eq!(layout.add("other", &other), 0);
         let first = settings(&layout, &home, Some("012345678"));
-        let heads_config = json!({"pi": {"hosted_heads": {
+        let heads_config = json!({"format":2,"pi": {"hosted_heads": {
             "pi": first.hosted.pi,
             "node": first.hosted.node,
             "env": first.hosted.env,
@@ -1524,10 +1526,14 @@ done
         // The configuration the next build's digests are measured from, as its start reads
         // it: the heads' Pi, Node and variables.
         std::fs::write(layout.data.join("config.json"), heads_config.to_string()).unwrap();
-        let expected =
-            crate::holder::digest::expected_with(&layout.data, Some(&home), Some("012345678"))
-                .remove(&super::super::supervise::host_id("demo"))
-                .expect("the demo head's digests");
+        let expected = crate::holder::digest::expected_with(
+            &layout.data,
+            &crate::config::tests::at(&layout.data),
+            Some(&home),
+            Some("012345678"),
+        )
+        .remove(&super::super::supervise::host_id("demo"))
+        .expect("the demo head's digests");
         assert_ne!(expected.plugin, demo.plugin.digest);
         let (end_runs, ended) = recording();
         let mut second = settings(&layout, &home, Some("012345678"));

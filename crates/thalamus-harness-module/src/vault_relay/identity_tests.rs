@@ -280,6 +280,7 @@ async fn compatibility_candidate_module() {
         &candidate,
         &running,
         std::time::Duration::from_secs(10),
+        Default::default(),
     );
     let inspect = async {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -336,11 +337,6 @@ async fn opencode2_module() {
     let _registration = take_nonce();
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    std::fs::write(
-        root.join("config.json"),
-        r#"{"vault_relay": {"enabled": true}}"#,
-    )
-    .unwrap();
     let opencode = root.join("bin/opencode");
     std::fs::create_dir_all(opencode.parent().unwrap()).unwrap();
     thalamus_harness::test_support::write_executable(
@@ -379,10 +375,9 @@ async fn opencode2_module() {
         || -> std::sync::Arc<dyn super::Vault> { StandIn::new() },
         Some(&host),
         &crate::module_secrets::Secrets::stand_in(),
+        &crate::health::Health::default(),
     )
     .await
-    .unwrap()
-    .expect("the configuration turns the relay on")
     .relay
     .expect("the relay started");
     host.start_server()

@@ -39,6 +39,8 @@ pub mod claude_code;
 pub mod cli;
 pub mod compaction;
 pub mod config;
+mod settings;
+pub use settings::user_path;
 pub(crate) mod drain;
 pub mod engram_catalog;
 pub(crate) mod fact_events;

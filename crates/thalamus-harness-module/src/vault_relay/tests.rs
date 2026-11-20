@@ -254,7 +254,7 @@ mod relay {
     }
 
     #[tokio::test]
-    async fn the_opencode2_servers_get_the_relay_only_when_the_configuration_turns_it_on() {
+    async fn the_opencode2_servers_always_get_the_relay() {
         let dir = tempfile::tempdir().unwrap();
         let (_, ledger) = crate::tests::open(&dir.path().join("store.db"));
         let configured: BTreeMap<String, String> = [
@@ -283,31 +283,18 @@ mod relay {
             )
         };
         let vault = || -> Arc<dyn Vault> { StandIn::new() };
-        // Off (no `vault_relay` section): no socket, and the configured settings.
-        let off = host();
         let secrets = crate::module_secrets::Secrets::stand_in();
-        assert!(open_for_hosts(dir.path(), vault, Some(&off), &secrets)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(
-            !dir.path().join("vault-relay").exists(),
-            "a socket was opened"
-        );
-        assert_eq!(off.host_env(), configured);
-        // On: the relay instead of the vault connection.
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{"vault_relay": {"enabled": true}}"#,
-        )
-        .unwrap();
         let on = host();
-        let relay = open_for_hosts(dir.path(), vault, Some(&on), &secrets)
-            .await
-            .unwrap()
-            .unwrap()
-            .relay
-            .expect("the relay started");
+        let relay = open_for_hosts(
+            dir.path(),
+            vault,
+            Some(&on),
+            &secrets,
+            &crate::health::Health::default(),
+        )
+        .await
+        .relay
+        .expect("the relay started");
         let launch = relay.launch();
         let expected: BTreeMap<String, String> = [
             ("CORTEXKIT_VAULT_HOST", "thalamus"),
@@ -326,7 +313,7 @@ mod relay {
             .is_ok());
     }
 
-    /// A relay that can't start, switched on, leaves the module's start going: the cause
+    /// A relay that can't start leaves the module's start going: the cause
     /// is logged, and the server's plugins get the hosted marker with no relay and no
     /// vault connection, so each refuses vault reads instead of using its own enrollment.
     #[tokio::test]
@@ -356,15 +343,10 @@ mod relay {
             },
             dir.path(),
         );
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{"vault_relay": {"enabled": true}}"#,
-        )
-        .unwrap();
         // A file where the relay's folder goes: the socket can't be made.
         std::fs::write(dir.path().join("vault-relay"), "").unwrap();
         let (lines, _guard) = crate::logging::tests::Lines::of(&[
-            "the vault relay is switched on but did not start; the hosts' auth plugins get no vault until a module start opens it",
+            "the hosts' auth plugins get no vault until a module start opens the relay",
         ]);
         let vault = || -> Arc<dyn Vault> { StandIn::new() };
         let opened = open_for_hosts(
@@ -372,10 +354,9 @@ mod relay {
             vault,
             Some(&host),
             &crate::module_secrets::Secrets::stand_in(),
+            &crate::health::Health::default(),
         )
-        .await
-        .expect("the module's start goes on")
-        .expect("the configuration turns the relay on");
+        .await;
         assert!(opened.relay.is_none());
         assert_eq!(opened.hosts, HostVault::Unavailable);
         let logged = lines.taken();

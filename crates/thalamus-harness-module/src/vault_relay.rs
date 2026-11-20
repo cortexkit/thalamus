@@ -24,12 +24,9 @@
 //! installs `globalThis[Symbol.for("cortexkit.vault")]`, which gives each plugin a client
 //! of common-auth's `ClaustrumScopedClient` shape.
 //!
-//! The relay runs only when the module configuration turns it on
-//! ([`crate::config::VaultRelayConfig`]). Off, nothing here runs and hosts get the vault
-//! settings the configuration names, as before. On, hosts get the relay's address, its
-//! token and the hosted marker instead of any vault connection setting
-//! ([`host_environment`]). A relay switched on that can't start leaves the module
-//! serving, and hosts get the hosted marker alone ([`HostVault::Unavailable`]).
+//! Hosts get the relay's address, its token and a marker that tells plugins never to use
+//! a direct vault connection. If the relay can't start, the module still serves and
+//! passes only the marker ([`HostVault::Unavailable`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -161,7 +158,7 @@ pub fn host_environment(
     environment
 }
 
-/// The relay as a module start opened it, while the configuration switches it on.
+/// The relay opened during a module start.
 pub struct Opened {
     /// The running relay; `None` when it didn't start.
     pub relay: Option<Relay>,
@@ -169,53 +166,39 @@ pub struct Opened {
     pub hosts: HostVault,
 }
 
-/// Start the relay when the module configuration in `root` turns it on, answering from
-/// `vault`, and have the servers `opencode2` starts carry it. Off, nothing starts, the
-/// host keeps the configured vault settings, and `None` is answered.
+/// Open the relay and have the servers `opencode2` starts carry its launch environment.
 pub async fn open_for_hosts(
     root: &Path,
     vault: impl FnOnce() -> Arc<dyn Vault>,
     opencode2: Option<&crate::opencode2::Opencode2Host>,
     secrets: &crate::module_secrets::Secrets,
-) -> Result<Option<Opened>, crate::Error> {
-    let opened = open_configured(root, vault, secrets).await?;
-    if let (Some(opened), Some(host)) = (&opened, opencode2) {
-        host.set_vault_relay(opened.hosts.clone());
-    }
-    Ok(opened)
-}
-
-/// Start the relay when the module configuration in `root` turns it on, answering from
-/// `vault`. Off, nothing starts and `None` is answered. A configuration that can't be read
-/// stops the start, as the other sections of the file do. A relay that can't start
-/// doesn't: the module goes on serving every host's sessions, the cause is logged, and the
-/// hosts get the hosted marker without a relay ([`HostVault::Unavailable`]).
-pub async fn open_configured(
-    root: &Path,
-    vault: impl FnOnce() -> Arc<dyn Vault>,
-    secrets: &crate::module_secrets::Secrets,
-) -> Result<Option<Opened>, crate::Error> {
-    let config = crate::config::VaultRelayConfig::read(root)?;
-    if !config.enabled {
-        return Ok(None);
-    }
-    let token = server::start_token(root, secrets).await?;
-    match Relay::start(root, vault(), token) {
+    health: &crate::health::Health,
+) -> Opened {
+    let started = match server::start_token(root, secrets).await {
+        Ok(token) => Relay::start(root, vault(), token),
+        Err(error) => Err(error),
+    };
+    let opened = match started {
         Ok(relay) => {
             tracing::info!(target: "vault_relay", address = %relay.launch().address,
                 "the vault relay is serving the hosts' auth plugins");
-            Ok(Some(Opened {
+            Opened {
                 hosts: HostVault::Relay(relay.launch()),
                 relay: Some(relay),
-            }))
+            }
         }
         Err(error) => {
             tracing::error!(target: "vault_relay", %error,
-                "the vault relay is switched on but did not start; the hosts' auth plugins get no vault until a module start opens it");
-            Ok(Some(Opened {
+                "the hosts' auth plugins get no vault until a module start opens the relay");
+            health.vault_relay_unavailable();
+            Opened {
                 relay: None,
                 hosts: HostVault::Unavailable,
-            }))
+            }
         }
+    };
+    if let Some(host) = opencode2 {
+        host.set_vault_relay(opened.hosts.clone());
     }
+    opened
 }

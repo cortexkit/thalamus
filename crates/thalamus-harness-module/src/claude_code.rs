@@ -83,32 +83,6 @@ impl Config {
     }
 }
 
-/// The `claude_code` section of the module's configuration file, when there is one: the
-/// file `THALAMUS_HARNESS_CONFIG` names, or `config.json` in the module's data folder.
-/// Other sections are not read here. A plugin Claude Code can't load is logged, and
-/// leaves the section in place: its sessions are refused, naming the problem.
-pub fn configured(root: &std::path::Path) -> Result<Option<Config>, crate::Error> {
-    let path = std::env::var_os("THALAMUS_HARNESS_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("config.json"));
-    if !path.exists() {
-        return Ok(None);
-    }
-    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-    match file.get("claude_code") {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(section) => {
-            let config: Config = serde_json::from_value(section.clone())?;
-            config.check()?;
-            if let Some(problem) = config.plugin_problem() {
-                tracing::error!(target: "lifecycle", %problem,
-                    "Claude Code's mod can't be loaded; its sessions are refused");
-            }
-            Ok(Some(config))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,15 +122,16 @@ mod tests {
             }
             std::fs::write(
                 root.path().join("config.json"),
-                serde_json::json!({"claude_code": section}).to_string(),
+                serde_json::json!({"format": 2, "claude_code": section}).to_string(),
             )
             .unwrap();
-            configured(root.path())
-                .expect("a plugin problem leaves the configuration loadable")
+            crate::config::tests::at(root.path())
+                .claude_code
+                .clone()
                 .expect("the section is read")
         };
         let problem = |plugin: Option<&str>| load(plugin).plugin_problem();
-        assert!(!load(None).fork_tools);
+        assert!(load(None).fork_tools);
         assert!(problem(None)
             .unwrap()
             .contains("claude_code.plugin isn't set"));

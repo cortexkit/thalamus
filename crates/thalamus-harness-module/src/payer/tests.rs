@@ -838,7 +838,7 @@ async fn the_sweep_asks_astrocyte_and_keeps_live_sessions() {
         high_water,
         Some(astrocyte.clone()),
         Box::new(|| 0),
-        Settings::default().declare,
+        [CLAUDE_CODE].into(),
     );
     let live = json!({"harness": "opencode2", "host": {"native_id": "ses_live"},
         "owner": {"principal": "direct"}});
@@ -873,40 +873,29 @@ async fn the_sweep_asks_astrocyte_and_keeps_live_sessions() {
     assert_eq!(left, ["ses_live"]);
 }
 
-/// `payer.declare` in the module's configuration: Claude Code alone by default (a missing
-/// file, section or member), exactly the feed names listed otherwise, and a name that
-/// isn't a feed name or a field this build doesn't know refused by name.
 #[test]
-fn the_declared_hosts_come_from_the_configuration() {
+fn declaring_pi_only_does_not_declare_claude_code_or_rename_its_feed() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.json");
-    let read = |text: &str| {
-        std::fs::write(&path, text).unwrap();
-        Settings::read_file(&path).map(|settings| settings.declare.into_iter().collect::<Vec<_>>())
-    };
-    assert_eq!(
-        Settings::read_file(&dir.path().join("missing.json"))
-            .unwrap()
+    let path = dir.path().join("user.jsonc");
+    std::fs::write(&path, r#"{"payer":{"declare":["pi"]}}"#).unwrap();
+    let settings = crate::settings::read(&path).unwrap();
+    let payer = Payer::open_declaring(
+        dir.path(),
+        None,
+        settings
+            .payer
             .declare
             .into_iter()
-            .collect::<Vec<_>>(),
-        ["claude-code"]
-    );
-    assert_eq!(read(r#"{"pi": {}}"#).unwrap(), ["claude-code"]);
-    assert_eq!(read(r#"{"payer": {}}"#).unwrap(), ["claude-code"]);
-    assert_eq!(
-        read(r#"{"payer": {"declare": ["claude-code", "opencode", "pi"]}}"#).unwrap(),
-        ["claude-code", "opencode", "pi"]
-    );
-    assert_eq!(
-        read(r#"{"payer": {"declare": []}}"#).unwrap(),
-        Vec::<&str>::new(),
-        "an empty list declares nothing"
-    );
-    let wrong = read(r#"{"payer": {"declare": ["opencode2"]}}"#).unwrap_err();
-    assert!(wrong.to_string().contains("\"opencode2\""), "{wrong}");
-    let unknown = read(r#"{"payer": {"declared": ["pi"]}}"#).unwrap_err();
-    assert!(unknown.to_string().contains("declared"), "{unknown}");
+            .map(|host| host.feed())
+            .collect(),
+    )
+    .unwrap();
+    let record = |harness| json!({"harness":harness,"host":{"native_id":"native"},"owner":{"principal":"direct"}});
+    payer.observe("claude-session", &record("claude-code"));
+    payer.observe("pi-session", &record("pi"));
+    assert!(!payer.declared("claude-code", "native"));
+    assert!(payer.declared("pi", "native"));
+    assert_eq!(feed_name("claude-code"), Some("claude-code"));
 }
 
 #[test]

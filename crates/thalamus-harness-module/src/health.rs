@@ -29,6 +29,9 @@ struct Readiness {
     /// resumes on its own.
     scan_cache: Option<String>,
     lease: Option<String>,
+    settings: Option<String>,
+    settings_warnings: Vec<String>,
+    vault_relay: Option<String>,
     migration: Option<String>,
     host: Option<String>,
     bridge: Option<String>,
@@ -39,9 +42,6 @@ struct Readiness {
     /// because routing's answer couldn't be read, and the oldest one's event id. Cleared
     /// once none is parked.
     routing_outbox: Option<String>,
-    /// Which agent streams stopped and on what code, e.g. `agent stream stopped:
-    /// <session_ref>: lease_held_elsewhere`. Cleared once none is stopped.
-    agent_streams: Option<String>,
     /// The held hosts this start adopted although they run settings this build wouldn't
     /// launch them with, each with what differs (`crate::holder::compat::Verdict`). Reported
     /// beside the other components but kept out of the aggregate verdict: each host is
@@ -80,13 +80,15 @@ impl Default for Health {
                 catalog: None,
                 scan_cache: None,
                 lease: Some("writer lease not acquired".into()),
+                settings: None,
+                settings_warnings: Vec::new(),
+                vault_relay: None,
                 migration: Some("ledger migrations not ready".into()),
                 host: None,
                 bridge: None,
                 observation: None,
                 preflight: None,
                 routing_outbox: None,
-                agent_streams: None,
                 held_settings: None,
                 host_errors: Default::default(),
                 bridge_errors: Default::default(),
@@ -307,12 +309,18 @@ impl Health {
         log_error_change("routing_outbox", &r.routing_outbox, &error);
         r.routing_outbox = error;
     }
-    /// Record the agent streams that stopped (`Some` naming the session and code) or that
-    /// none is stopped (`None`).
-    pub(crate) fn agent_streams(&self, error: Option<String>) {
+    pub(crate) fn settings(&self, error: Option<String>, warnings: Vec<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        log_error_change("agent_streams", &r.agent_streams, &error);
-        r.agent_streams = error;
+        log_error_change("settings", &r.settings, &error);
+        r.settings = error;
+        r.settings_warnings = warnings;
+    }
+
+    pub(crate) fn vault_relay_unavailable(&self) {
+        self.readiness
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .vault_relay = Some("vault relay unavailable".into());
     }
     /// Record the held hosts adopted with settings this build wouldn't launch them with
     /// (`Some` naming each and what differs), or that there is none (`None`).
@@ -381,6 +389,8 @@ impl Health {
             .upgrade()
             .and_then(|host| host.moved_rows_health_reason());
         let detail = [
+            // The store and lease stay unopened when settings are refused.
+            &r.settings,
             &r.preflight,
             &r.store,
             &r.lease,
@@ -396,7 +406,6 @@ impl Health {
             &sign_in,
             &loader_failure,
             &r.routing_outbox,
-            &r.agent_streams,
             &refusing_steps,
         ]
         .into_iter()
@@ -410,7 +419,9 @@ impl Health {
         // Report the reason separately from the aggregate so operators can see
         // which independent component needs repair without expanding every metric.
         let mut metrics = json!({"reason":detail,"components":{
-            "store":component(&r.store),"lease":component(&r.lease),"migration":component(&r.migration),
+            "store":component(&r.store),"lease":component(&r.lease),
+            "settings":{"ready":r.settings.is_none(),"reason":r.settings,"warnings":r.settings_warnings},
+            "migration":component(&r.migration),
             "preflight":component(&r.preflight),
             "engram_catalog":component(&r.catalog),
             "scan_cache":component(&r.scan_cache),
@@ -419,7 +430,7 @@ impl Health {
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),
             "routing_outbox":component(&r.routing_outbox),
-            "agent_streams":component(&r.agent_streams),
+            "vault_relay":component(&r.vault_relay),
             "held_settings":component(&r.held_settings),
             "opencode_billing":component(&billing),
             "held_runs":component(&held_runs),
@@ -734,24 +745,24 @@ mod tests {
         assert_eq!(health.report().0, HealthStatus::Ok);
     }
 
-    /// A stopped agent stream degrades the module, naming the session and the code, and
-    /// the module is healthy again once none is stopped.
     #[test]
-    fn a_stopped_agent_stream_degrades_naming_its_session_and_code() {
+    fn settings_warnings_and_unavailable_vault_are_visible_without_degrading() {
         let health = Health::default();
         health.storage(None);
         health.connected(true);
-        let stopped = "agent stream stopped: s1: lease_held_elsewhere";
-        health.agent_streams(Some(stopped.into()));
-        let (status, reason, metrics) = health.report();
-        assert_eq!(status, HealthStatus::Degraded);
-        assert_eq!(reason.as_deref(), Some(stopped));
-        assert_eq!(
-            metrics["components"]["agent_streams"],
-            json!({"ready":false,"reason":stopped})
+        health.settings(
+            None,
+            vec!["/pi/env/SHARED_DIR: user variable unused".into()],
         );
-        health.agent_streams(None);
-        assert_eq!(health.report().0, HealthStatus::Ok);
+        health.vault_relay_unavailable();
+        let (status, _, metrics) = health.report();
+        assert_eq!(status, HealthStatus::Ok);
+        assert_eq!(
+            metrics["components"]["settings"]["warnings"],
+            json!(["/pi/env/SHARED_DIR: user variable unused"])
+        );
+        assert_eq!(metrics["components"]["vault_relay"]["ready"], false);
+        assert!(metrics["components"].get("agent_streams").is_none());
     }
 
     /// Stamp `epoch` into the store's writer fence from a second connection, as a newer

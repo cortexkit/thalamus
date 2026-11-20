@@ -117,7 +117,7 @@ fn decide(decision: Decision) -> Decision {
 /// Print a placement decision without opening a store, contacting a holder or launching a
 /// host. Exit 1 means the candidate can't measure what it would place on, 2 that the held
 /// records can't be read; both restart and terminal decisions exit 0.
-pub fn run(args: Vec<std::ffi::OsString>) -> i32 {
+pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
     let [holders_flag, holders, data_flag, data] = args.as_slice() else {
         eprintln!(
             "usage: stage-compatibility --holders <folder> --data <candidate configuration folder>"
@@ -127,13 +127,23 @@ pub fn run(args: Vec<std::ffi::OsString>) -> i32 {
     if holders_flag != "--holders" || data_flag != "--data" {
         return 2;
     }
-    let mut compat = Compat::this_build();
-    compat.digests = crate::holder::digest::expectations(Path::new(data));
+    let root = Path::new(data);
+    let config =
+        match crate::config::LaunchConfig::read(&crate::config::config_path(root), user_path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("refusing: {error}");
+                return 1;
+            }
+        };
+    let mut compat = crate::wire::start_compat(root, std::sync::Arc::new(config));
     // A sign-in plugin update is applied in place on a server whose launch facts the
     // module recorded beside its holder record, as at a real start (`wire::start_compat`):
     // the facts come from the candidate configuration, the record from the held hosts'
     // data folder.
-    compat.opencode2_launch = crate::opencode2::auth_plugins::expectation(Path::new(data))
+    compat.opencode2_launch = compat
+        .opencode2_launch
+        .take()
         .and_then(|(_, facts)| Some((Path::new(holders).parent()?.to_owned(), facts)));
     match check(Path::new(holders), &compat) {
         Ok(decision) => {

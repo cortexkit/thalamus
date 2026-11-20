@@ -114,29 +114,37 @@ fn walk(
 /// head's. A configured host whose digests can't both be computed now (its executable
 /// missing, no extension placed for this build) is left out; [`expectations`] keeps it,
 /// with the reason.
-pub fn expected(root: &Path) -> BTreeMap<String, Digests> {
-    measured(expectations(root))
+pub(crate) fn expected(
+    root: &Path,
+    config: std::sync::Arc<crate::config::LaunchConfig>,
+) -> BTreeMap<String, Digests> {
+    measured(expectations(&source(root, config)))
 }
 
 /// Where this build measures the expectations of the hosts in the module data folder
 /// `root`: the person's home folder its hosted heads run in (`HOME`, as the daemon started
 /// the module), and this build's commit.
-pub fn source(root: &Path) -> Source {
+pub(crate) fn source(root: &Path, config: std::sync::Arc<crate::config::LaunchConfig>) -> Source {
     Source {
         root: root.to_owned(),
         home: std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
             .map(PathBuf::from),
         commit: crate::pi_hosted::build_commit(),
+        config,
     }
 }
 
 /// What this build's configuration in the module data folder `root` expects of each host it
 /// would hold, by host id ([`Expectation`]): each digest, or why it can't be computed. A
 /// host the configuration doesn't name is left out.
-pub fn expectations(root: &Path) -> BTreeMap<String, Expectation> {
-    let source = source(root);
-    expectations_with(root, source.home.as_deref(), source.commit.as_deref())
+pub(crate) fn expectations(source: &Source) -> BTreeMap<String, Expectation> {
+    expectations_with(
+        &source.root,
+        &source.config,
+        source.home.as_deref(),
+        source.commit.as_deref(),
+    )
 }
 
 /// The hosts of `expectations` whose two digests could both be computed.
@@ -149,29 +157,38 @@ fn measured(expectations: BTreeMap<String, Expectation>) -> BTreeMap<String, Dig
 
 /// [`expected`] for the hosted heads of a person whose home folder is `home`, run by a
 /// build of `commit`.
-pub fn expected_with(
+#[cfg(test)]
+pub(crate) fn expected_with(
     root: &Path,
+    config: &crate::config::LaunchConfig,
     home: Option<&Path>,
     commit: Option<&str>,
 ) -> BTreeMap<String, Digests> {
-    measured(expectations_with(root, home, commit))
+    measured(expectations_with(root, config, home, commit))
 }
 
 /// [`expectations`] for the hosted heads of a person whose home folder is `home`, run by a
 /// build of `commit`. A configuration that can't be read leaves it unknown whether the
 /// host is configured, so it counts as configured with neither digest measurable.
-pub fn expectations_with(
+fn expectations_with(
     root: &Path,
+    config: &crate::config::LaunchConfig,
     home: Option<&Path>,
     commit: Option<&str>,
 ) -> BTreeMap<String, Expectation> {
-    let relay = relay(root);
     let mut expectations = BTreeMap::new();
-    if let Some(expectation) = opencode2_expectation(root, relay) {
-        expectations.insert(crate::opencode2::held::HOST_ID.to_owned(), expectation);
+    if let Some(opencode2) = &config.opencode2 {
+        expectations.insert(
+            crate::opencode2::held::HOST_ID.to_owned(),
+            opencode2_expectation(opencode2),
+        );
     }
     expectations.extend(crate::pi_hosted::launch_digests(
-        root, relay, home, commit, None,
+        root,
+        config.pi.as_ref().and_then(|pi| pi.hosted_heads.as_ref()),
+        home,
+        commit,
+        None,
     ));
     expectations
 }
@@ -179,13 +196,16 @@ pub fn expectations_with(
 /// The expectation of the one host `host` that `source` names, measured now; `None` when
 /// the configuration doesn't name it.
 pub fn expectation_of(source: &Source, host: &str) -> Option<Expectation> {
-    let relay = relay(&source.root);
     if host == crate::opencode2::held::HOST_ID {
-        return opencode2_expectation(&source.root, relay);
+        return source.config.opencode2.as_ref().map(opencode2_expectation);
     }
     crate::pi_hosted::launch_digests(
         &source.root,
-        relay,
+        source
+            .config
+            .pi
+            .as_ref()
+            .and_then(|pi| pi.hosted_heads.as_ref()),
         source.home.as_deref(),
         source.commit.as_deref(),
         Some(host),
@@ -193,26 +213,9 @@ pub fn expectation_of(source: &Source, host: &str) -> Option<Expectation> {
     .remove(host)
 }
 
-fn relay(root: &Path) -> bool {
-    crate::config::VaultRelayConfig::read(root)
-        .map(|config| config.enabled)
-        .unwrap_or(false)
-}
-
-/// What the configuration in `root` expects of the shared OpenCode 2 server, each digest
-/// measured on its own; `None` when it configures none.
-fn opencode2_expectation(root: &Path, relay: bool) -> Option<Expectation> {
-    let config = match crate::opencode2::configured(root) {
-        Ok(Some(config)) => config,
-        Ok(None) => return None,
-        Err(error) => {
-            tracing::warn!(target: "lifecycle", %error, "the OpenCode 2 configuration can't be read for its digests");
-            return Some(Expectation::unmeasurable(format!(
-                "the OpenCode 2 configuration can't be read: {error}"
-            )));
-        }
-    };
-    let launch = crate::opencode2::launch_facts(&config, relay)
+/// Measure the shared OpenCode 2 server's launch and plugin independently.
+fn opencode2_expectation(config: &crate::opencode2::Config) -> Expectation {
+    let launch = crate::opencode2::launch_facts(config, true)
         .map(|facts| launch_digest(&facts))
         .map_err(|error| format!("the OpenCode 2 server's launch can't be read: {error}"));
     let plugin = content_digest(config.loaded_plugin()).map_err(|error| {
@@ -221,12 +224,12 @@ fn opencode2_expectation(root: &Path, relay: bool) -> Option<Expectation> {
             config.loaded_plugin().display()
         )
     });
-    Some(Expectation {
+    Expectation {
         algorithm: ALGORITHM.into(),
         launch,
         plugin,
-        replace_changed_launch: config.loader.is_some(),
-    })
+        replace_changed_launch: true,
+    }
 }
 
 /// The held hosts in `root` this build must not keep across a restart into itself: only
@@ -243,8 +246,7 @@ fn opencode2_expectation(root: &Path, relay: bool) -> Option<Expectation> {
 ///
 /// Records proven Gone, and records that can't be read, don't count.
 pub fn not_adoptable(root: &Path) -> Vec<String> {
-    let mut compat = super::compat::Compat::this_build();
-    compat.digests = expectations(root);
+    let compat = super::compat::Compat::this_build();
     let dir = super::holders_dir(root);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -295,7 +297,11 @@ pub const NEXT_BUILD_CHECK_BOUND: std::time::Duration = std::time::Duration::fro
 ///   answer within `bound` stops them.
 ///
 /// The hashing runs on the blocking pool, never on the task that polls the control loop.
-pub async fn next_instance_adopts(root: &Path, bound: std::time::Duration) -> Result<(), String> {
+pub(crate) async fn next_instance_adopts(
+    root: &Path,
+    bound: std::time::Duration,
+    config: std::sync::Arc<crate::config::LaunchConfig>,
+) -> Result<(), String> {
     let placed = PLACED_IMAGE
         .get()
         .cloned()
@@ -303,22 +309,23 @@ pub async fn next_instance_adopts(root: &Path, bound: std::time::Duration) -> Re
         .ok_or("the path this module was launched from isn't known")?;
     let running = thalamus_host_supervisor::self_executable()
         .map_err(|error| format!("this instance's own image can't be found: {error}"))?;
-    next_instance_adopts_with(root, &placed, &running, bound).await
+    next_instance_adopts_with(root, &placed, &running, bound, config).await
 }
 
 /// [`next_instance_adopts`] with the next instance launched from `placed` and this instance
 /// running `running`. What becomes of each held host is logged, one line per host
 /// ([`restart_plan`]), whichever way the answer goes.
-pub async fn next_instance_adopts_with(
+pub(crate) async fn next_instance_adopts_with(
     root: &Path,
     placed: &Path,
     running: &Path,
     bound: std::time::Duration,
+    config: std::sync::Arc<crate::config::LaunchConfig>,
 ) -> Result<(), String> {
     let (answer, decision) = next_instance_answer(root, placed, running, bound).await;
     let plan = {
         let (root, answer, decision) = (root.to_owned(), answer.clone(), decision.clone());
-        tokio::task::spawn_blocking(move || restart_plan(&root, &answer, decision.as_ref()))
+        tokio::task::spawn_blocking(move || restart_plan(&root, &answer, decision.as_ref(), config))
             .await
             .unwrap_or_default()
     };
@@ -434,10 +441,11 @@ pub struct HostAtRestart {
 /// another build gave one; without it (the next instance is this build) each host is
 /// judged as this build's own start would judge it. A restart that stops the hosts stops
 /// every one, each named with its own reason when it has one and the restart's otherwise.
-pub fn restart_plan(
+pub(crate) fn restart_plan(
     root: &Path,
     answer: &Result<(), String>,
     decision: Option<&serde_json::Value>,
+    config: std::sync::Arc<crate::config::LaunchConfig>,
 ) -> Vec<HostAtRestart> {
     let Ok(entries) = std::fs::read_dir(super::holders_dir(root)) else {
         return Vec::new();
@@ -468,7 +476,9 @@ pub fn restart_plan(
         }
     }
     held.sort_by(|a, b| a.host_id.cmp(&b.host_id));
-    let compat = decision.is_none().then(|| crate::wire::start_compat(root));
+    let compat = decision
+        .is_none()
+        .then(|| crate::wire::start_compat(root, config));
     // The next build's reasons that name `host`, from its decision's list `member`.
     let named = |host: &str, member: &str| -> Option<String> {
         let prefix = format!("{host}:");
@@ -563,8 +573,8 @@ fn same_image(placed: &Path, running: &Path) -> Result<bool, String> {
 
 /// What `launch-digests --data <module data folder>` prints: the algorithm and each host's
 /// digests, as JSON.
-pub fn report(root: &Path) -> serde_json::Value {
-    report_of(expected(root))
+fn report(root: &Path, config: crate::config::LaunchConfig) -> serde_json::Value {
+    report_of(expected(root, std::sync::Arc::new(config)))
 }
 
 /// The report of `digests`, by host id.
@@ -583,7 +593,7 @@ pub fn report_of(digests: BTreeMap<String, Digests>) -> serde_json::Value {
 
 /// Run `launch-digests` with `args`, the arguments after the subcommand. Launches nothing
 /// and writes nothing.
-pub fn run(args: Vec<std::ffi::OsString>) -> i32 {
+pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
     let mut args = args.into_iter();
     let root = match (args.next(), args.next(), args.next()) {
         (Some(flag), Some(root), None) if flag == "--data" => PathBuf::from(root),
@@ -592,7 +602,15 @@ pub fn run(args: Vec<std::ffi::OsString>) -> i32 {
             return 2;
         }
     };
-    println!("{}", report(&root));
+    let config =
+        match crate::config::LaunchConfig::read(&crate::config::config_path(&root), user_path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("refusing: {error}");
+                return 1;
+            }
+        };
+    println!("{}", report(&root, config));
     0
 }
 

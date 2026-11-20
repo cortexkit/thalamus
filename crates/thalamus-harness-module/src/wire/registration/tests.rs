@@ -309,8 +309,11 @@ async fn supervised_start() {
     let Some(path) = std::env::var_os("THALAMUS_TEST_REGISTRATION_CONNECTION") else {
         return;
     };
+    let dir = tempfile::tempdir().unwrap();
     assert!(
-        crate::wire::run(path.into()).await.is_err(),
+        crate::wire::run(path.into(), dir.path().join("user.jsonc"))
+            .await
+            .is_err(),
         "unrequested registration loss must fail after the shutdown drain"
     );
 }

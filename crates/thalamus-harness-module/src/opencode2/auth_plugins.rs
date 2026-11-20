@@ -88,16 +88,9 @@ pub(crate) fn read(root: &Path, record: &HolderRecord) -> Option<Facts> {
     Some(facts)
 }
 
-pub(crate) fn expectation(root: &Path) -> Option<(PathBuf, Value)> {
-    let config = match configured(root) {
-        Ok(Some(config)) => config,
-        Ok(None) => return unavailable(root, "opencode2_not_configured"),
-        Err(_) => return unavailable(root, "opencode2_config_unreadable"),
-    };
-    let Ok(relay) = crate::config::VaultRelayConfig::read(root) else {
-        return unavailable(root, "vault_relay_config_unreadable");
-    };
-    let Ok(facts) = launch_facts(&config, relay.enabled) else {
+pub(crate) fn expectation(root: &Path, config: Option<&Config>) -> Option<(PathBuf, Value)> {
+    let config = config?;
+    let Ok(facts) = launch_facts(config, true) else {
         return unavailable(root, "launch_facts_unmeasurable");
     };
     Some((root.to_owned(), facts))

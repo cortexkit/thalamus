@@ -49,8 +49,7 @@ impl Route for ReadOnlyRoute {
 }
 
 fn tools_fixture() -> Fixture {
-    let config: crate::config::PiConfig =
-        serde_json::from_value(json!({"fork_tools": true})).unwrap();
+    let config: crate::config::PiConfig = crate::config::PiConfig::default();
     let f = fixture_with(|provider| Arc::new(ReadOnlyProvider(provider)));
     f.endpoint.runner.set_fork_tools_on("pi", config.fork_tools);
     f.provider.tool_replies.lock().unwrap().insert(
