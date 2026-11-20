@@ -778,6 +778,146 @@ async fn real_pi_a_call_closed_without_a_result_is_served_as_an_error_and_can_be
     }
 }
 
+/// An extension aborts the first tool's pre-call hook. Neither tool runs, but Pi
+/// stores the error results for both, and the next request replays them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_an_aborted_tool_batch_keeps_every_error_result() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let extra = tempfile::tempdir().unwrap();
+    let abort = extra.path().join("abort.mjs");
+    std::fs::write(
+        &abort,
+        r#"export default function(pi) {
+  pi.on("tool_call", (event, ctx) => {
+    if (event.toolCallId === "call_batch_first") ctx.abort();
+    if (event.toolCallId === "call_batch_second") return { block: true, reason: "second hook ran" };
+  });
+}
+"#,
+    )
+    .unwrap();
+    let mut pi = start_real_pi_with(&f, &["--extension".into(), abort.into()]).await;
+    let runner = runner(&f);
+    let core = head_binding(&pi.session, "prefrontal-core");
+    let plan = head_plan(true, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap();
+
+    let turn = went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "batch", "prompt": "ABORT_TOOL_BATCH"}),
+    )
+    .await;
+    let status = run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["final_step_finish_reason"], "aborted", "{status}");
+    let calls = ["call_batch_first", "call_batch_second"];
+    let rows: Vec<Value> = std::fs::read_to_string(session_file(pi.root.path()))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let result_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row["message"]["role"] == "toolResult")
+        .collect();
+    let stored_ids: Vec<_> = result_rows
+        .iter()
+        .map(|row| row["message"]["toolCallId"].as_str().unwrap())
+        .collect();
+    assert_eq!(stored_ids, calls, "Pi left calls without stored results");
+    assert!(result_rows
+        .iter()
+        .all(|row| row["message"]["isError"] == true
+            && row["message"]["content"][0]["text"] == "Operation aborted"));
+    assert!(!provider(&f)
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, body)| body["name"] == "bash"));
+
+    core_turn(&runner, &core, &mut pi, "after-batch", "AFTER_BATCH_ABORT").await;
+    let captures = captures(pi.port);
+    let messages = captures.last().unwrap()["body"]["messages"]
+        .as_array()
+        .unwrap();
+    let replayed: Vec<_> = messages
+        .iter()
+        .filter(|entry| entry["role"] == "tool")
+        .map(|entry| {
+            (
+                entry["tool_call_id"].as_str().unwrap(),
+                entry["content"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        replayed,
+        [
+            (calls[0], "§2§ Operation aborted"),
+            (calls[1], "§3§ Operation aborted"),
+        ],
+        "{messages:?}"
+    );
+
+    let mut provider = core.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".into(),
+        "v1".into(),
+    )]));
+    let page = call_as(
+        &runner,
+        &provider,
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await
+    .unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    let reply = entries
+        .iter()
+        .find(|entry| {
+            calls
+                .iter()
+                .all(|id| entry["parts"].to_string().contains(id))
+        })
+        .expect("both calls are in the same reply");
+    let reply_ordinal = reply["ordinal"].as_u64().unwrap();
+    for (i, row) in result_rows.iter().enumerate() {
+        let entry = entries
+            .iter()
+            .find(|entry| entry["mid"] == row["id"])
+            .unwrap_or_else(|| panic!("missing result entry {row}: {page}"));
+        assert_eq!(entry["ordinal"], reply_ordinal + 1 + i as u64, "{entry}");
+        assert_eq!(entry["parts"], json!([]), "{entry}");
+    }
+    let parts = reply["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "{reply}");
+    for part in parts {
+        let part = part.to_string();
+        assert!(
+            part.contains("\"error\"") && part.contains("Operation aborted"),
+            "{part}"
+        );
+    }
+}
+
 /// A step's confirmation names its model request. A retry of the same request (its first
 /// attempt committed, and the module stopped before keeping its answer) records nothing
 /// again, while a new request over the same entries, or a confirmation that names no

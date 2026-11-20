@@ -171,6 +171,13 @@ class Mock(BaseHTTPRequestHandler):
                 "index": 0, "id": "call_edit_%d" % len(Mock.requests), "type": "function",
                 "function": {"name": "edit", "arguments": json.dumps(arguments)}}]}
             finish = "tool_calls"
+        if "ABORT_TOOL_BATCH" in newest_user and messages[-1].get("role") == "user":
+            delta = {"role": "assistant", "content": None, "tool_calls": [
+                {"index": i, "id": call_id, "type": "function",
+                 "function": {"name": "bash", "arguments": json.dumps({"command": "echo NEVER_RUN"})}}
+                for i, call_id in enumerate(("call_batch_first", "call_batch_second"))
+            ]}
+            finish = "tool_calls"
         fork = _fork_probe(messages)
         if fork:
             step, text, calls = fork
