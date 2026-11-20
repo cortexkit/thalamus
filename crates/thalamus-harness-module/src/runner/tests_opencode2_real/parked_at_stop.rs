@@ -461,3 +461,50 @@ async fn real_opencode2_a_restart_keeping_the_server_leaves_a_parked_steer_to_it
     assert_eq!(runs(&rig, &binding), 2, "a run no send owns appeared");
     rig.running.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_the_watcher_retries_an_ending_on_the_attached_replacement() {
+    let mut rig = Rig::start("real-opencode2-parked-retry").await;
+    let binding = rig.binding("ses_parked_retry");
+    let (native, _, pause) = park_prompt(&rig, &binding, "Parked prompt.").await;
+    stop_ending_hosts(&rig).await;
+    let holders = crate::holder::holders_dir(&rig.root);
+    crate::opencode2::Opencode2Host::fail_endings_for_test(&holders, true);
+    rig.generation += 1;
+    let (_runner, running, watcher) = Rig::open_with_watcher(
+        &rig.store,
+        &rig.ledger,
+        &rig.config,
+        &rig.root,
+        &rig.provider,
+        rig.mc.as_ref(),
+        rig.generation,
+        None,
+        rig.vault.as_ref(),
+        &rig.secrets,
+        false,
+    )
+    .await;
+    assert!(watcher.is_none(), "only the host watcher should run");
+    let pid = running.server_pid().await.expect("the replacement is attached");
+    assert!(ending_recorded(&rig), "the first ending attempt was not held");
+    crate::opencode2::Opencode2Host::fail_endings_for_test(&holders, false);
+
+    // No send, runner watcher, or explicit host reach retries the failed ending.
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while crate::opencode2::server_endpoint(&rig.root.join("opencode2-server").to_string_lossy())
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let parked = ended.is_ok().then(|| inbox(&rig, &native));
+    let after = running.server_pid().await;
+    running.shutdown().await;
+    pause.go.notify_one();
+    assert!(ended.is_ok(), "the host watcher never retried the ending");
+    assert_eq!(parked, Some(Vec::new()), "the ending left a parked prompt");
+    assert_eq!(after, Some(pid), "the watcher replaced a healthy server");
+}

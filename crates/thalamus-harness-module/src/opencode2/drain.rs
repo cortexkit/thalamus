@@ -45,7 +45,10 @@ impl Opencode2Host {
         };
         let (holder, attachment) = {
             let guard = self.server.lock().await;
-            let Some(current) = guard.as_ref().filter(|s| s.held.ended().is_none()) else {
+            let Some(current) = guard
+                .as_ref()
+                .filter(|s| s.ready && s.held.ended().is_none())
+            else {
                 // Normal reach handles an old server that exited on its own.
                 return false;
             };

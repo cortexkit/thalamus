@@ -150,25 +150,52 @@ impl Opencode2Host {
         })
     }
 
-    /// Name the running server to content reads and wake the runner for it: once its
-    /// holder is attached, or, after an ending, once that ending's runs have ended
-    /// ([`Self::hand_out`]).
-    pub(super) async fn announce(&self) {
-        let server = self.server.lock().await;
-        let Some(current) = server
-            .as_ref()
-            .filter(|current| current.held.ended().is_none())
-        else {
-            return;
+    /// Clear the ending and publish the replacement together under the server lock.
+    /// A task cancelled while acquiring the lock leaves the ending for the next attempt.
+    pub(super) async fn finish_ending(
+        &self,
+        holder: thalamus_harness::process_identity::ProcessIdentity,
+        client: &Arc<Client>,
+    ) -> Result<(), Value> {
+        let mut server = self.server.lock().await;
+        ending::clear(&self.ending_path(), &holder).map_err(|error| {
+            tracing::warn!(target: "opencode2", %error, "the ended server's runs ended, but their record couldn't be removed");
+            refusal(
+                "host_unavailable",
+                format!("the ended OpenCode 2 server's record couldn't be removed: {error}"),
+            )
+        })?;
+        *self.runs_ended_for.lock().unwrap() = Some(holder);
+        let Some(current) = server.as_mut().filter(|current| {
+            Arc::ptr_eq(&current.held.client, client) && current.held.ended().is_none()
+        }) else {
+            return Ok(());
         };
+        self.publish_ready(current);
+        drop(server);
+        self.wake_after_ending();
+        Ok(())
+    }
+
+    /// Publish the now-ready attachment while it is still current.
+    pub(super) fn publish_ready(&self, current: &mut Server) {
+        current.ready = true;
         publish_endpoint(
             &self.server_key(),
             Some(Reach::Held(current.held.endpoint.clone())),
         );
-        drop(server);
+        self.mark_known();
+    }
+
+    pub(super) fn wake_after_ending(&self) {
         self.finish_drain();
         if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
             runner.host_ready();
+        }
+        if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
+            for native in self.catch_up_sessions() {
+                driver.wake(&native);
+            }
         }
     }
 

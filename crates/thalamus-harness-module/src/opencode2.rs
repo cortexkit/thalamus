@@ -423,6 +423,7 @@ enum Adoption {
 
 struct Server {
     held: held::Held,
+    ready: bool,
 }
 
 /// What reaching the server found ([`Opencode2Host::client`]).
@@ -629,6 +630,8 @@ enum Seen {
     Unwanted,
     /// One is wanted, and none runs: it exited, or the last start failed.
     Gone,
+    /// The replacement is alive but must settle the previous server's runs first.
+    Ending,
     /// One runs, reached through this client.
     Running(Arc<Client>),
 }
@@ -663,7 +666,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
                 (liveness, retry, probed) = Default::default();
                 continue;
             }
-            Seen::Gone => {
+            seen @ (Seen::Gone | Seen::Ending) => {
                 (liveness, probed) = Default::default();
                 if !retry.due(now) {
                     continue;
@@ -675,7 +678,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
                     }
                     Err(error) => {
                         // An Unknown server's holder is asked again at its own interval.
-                        let wait = if host.unknown().is_some() {
+                        let wait = if matches!(seen, Seen::Gone) && host.unknown().is_some() {
                             let reask = host.waits().1;
                             retry.next = Some(tokio::time::Instant::now() + reask);
                             reask
@@ -2014,17 +2017,7 @@ impl Opencode2Host {
                     // A failure drops the claim with the runs not recorded ended and their
                     // ending still on disk, so the next caller claims the ending again.
                     self.end_runs(&reason, &client).await?;
-                    ending::clear(&self.ending_path(), &holder).map_err(|error| {
-                        tracing::warn!(target: "opencode2", %error, "the ended server's runs ended, but their record couldn't be removed");
-                        refusal(
-                            "host_unavailable",
-                            format!("the ended OpenCode 2 server's record couldn't be removed: {error}"),
-                        )
-                    })?;
-                    // Recorded before the claim is dropped: a caller the claim kept waiting
-                    // then finds the runs ended and goes on to the server.
-                    *self.runs_ended_for.lock().unwrap() = Some(holder);
-                    self.announce().await;
+                    self.finish_ending(holder, &client).await?;
                     drop(claim);
                     return Ok(client);
                 }
@@ -2063,7 +2056,15 @@ impl Opencode2Host {
             match current.held.ended() {
                 None => {
                     let client = current.held.client.clone();
-                    return self.hand_out(client);
+                    let reached = self.hand_out(client)?;
+                    if matches!(reached, Reached::Client(_)) && !current.ready {
+                        // Removing the ending can succeed even when its directory sync
+                        // fails. On retry, publish the now-unblocked server as usual.
+                        self.publish_ready(server.as_mut().expect("the server is attached"));
+                        drop(server);
+                        self.wake_after_ending();
+                    }
+                    return Ok(reached);
                 }
                 Some(end) => {
                     let record = current.held.record.clone();
@@ -2126,6 +2127,7 @@ impl Opencode2Host {
             return Seen::Unwanted;
         }
         match server.as_ref() {
+            Some(current) if current.held.ended().is_none() && !current.ready => Seen::Ending,
             Some(current) if current.held.ended().is_none() => {
                 Seen::Running(current.held.client.clone())
             }
@@ -2311,7 +2313,7 @@ impl Opencode2Host {
         // Inputs earlier instances sent whose outcome the holder couldn't confirm: until
         // each is resolved, the holder refuses its session's next inputs.
         let handed = held.attachment().handed_ops.clone();
-        *server = Some(Server { held });
+        *server = Some(Server { held, ready: !ending });
         self.note_handed(&handed);
         // The sign-ins of the server's last launch, which its holder kept; a launch that
         // follows sets its own. Health reads them without waiting on the server's lock.
@@ -2662,7 +2664,7 @@ impl Opencode2Host {
             .lock()
             .await
             .as_ref()
-            .filter(|server| server.held.ended().is_none())
+            .filter(|server| server.ready && server.held.ended().is_none())
             .map(|server| server.held.client.clone())
     }
 

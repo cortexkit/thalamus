@@ -90,6 +90,7 @@ LOCAL_HOST_BINARY = {
     # is withdrawn through the next server and runs once, in order; a module dying in
     # between leaves the old runs to the next instance; a kept server drains its inbox.
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_prompt_parked_at_a_server_stop_runs_once_in_order",
+    "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_the_watcher_retries_an_ending_on_the_attached_replacement",
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to_the_next",
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run",
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_restart_keeping_the_server_leaves_a_parked_steer_to_it",
