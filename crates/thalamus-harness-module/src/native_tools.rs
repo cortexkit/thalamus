@@ -1312,10 +1312,17 @@ impl StreamHealth {
         {
             Ok(_) => self.set_ack(None),
             Err(error) => {
+                // A provider that restarted since the cursor was committed answers with its
+                // new incarnation. Nothing is left to acknowledge: its old entries come back
+                // on the next pull, which starts over from the new incarnation. So this is
+                // routine after every provider restart, not a failure worth a warning.
                 if error.code
                     == cortexkit_role_tool_provider::late_results::CURSOR_INCARNATION_CHANGED
                 {
                     self.set_ack(None);
+                    tracing::info!(target: "native_tools", provider,
+                        "a provider restarted before acknowledging; its next pull starts over");
+                    return;
                 }
                 if error.code != "lease_invalidated" {
                     self.ack_failed(provider, &error);
