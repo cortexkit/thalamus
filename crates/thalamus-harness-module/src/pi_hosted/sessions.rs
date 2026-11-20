@@ -1,0 +1,167 @@
+//! Files and holder names reserved for Pi sessions started by the runner.
+
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+const AGENT: &str = "pi-sessions-agent";
+const STAGING: &str = ".pi-sessions-agent-stage-";
+const AGENT_INVALID: &str = "pi_sessions_agent_invalid";
+
+/// An on-demand Pi's holder id and its two separate disk paths.
+#[derive(Debug)]
+pub struct SessionPaths {
+    pub host_id: String,
+    pub session_file: PathBuf,
+    pub launch_dir: PathBuf,
+}
+
+/// Choose the path for a new session. Pi alone creates the file; the caller can persist
+/// its parent and reuse it for later launches instead of hashing the key again.
+pub fn choose_paths(data: &Path, key: &str) -> io::Result<SessionPaths> {
+    let data = fs::canonicalize(data)?;
+    let hash = crate::pi_head::launch_hash(key);
+    let tree = super::session_tree(&data);
+    let dir = tree.join(&hash);
+    let launch_tree = data.join("pi-session-launch");
+    for parent in [&tree, &dir, &launch_tree] {
+        match DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        if !fs::symlink_metadata(parent)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} is not a real directory", parent.display()),
+            ));
+        }
+    }
+    let dir = fs::canonicalize(dir)?;
+    Ok(SessionPaths {
+        host_id: format!("pi-session.{hash}"),
+        session_file: dir.join("session.jsonl"),
+        launch_dir: launch_tree.join(hash),
+    })
+}
+
+fn existing_agent(path: &Path) -> Result<Option<PathBuf>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            super::check_agent(path)?;
+            fs::canonicalize(path)
+                .map(Some)
+                .map_err(|error| error.to_string())
+        }
+        Ok(_) => Err(format!("{} is not a real directory", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("reading {}: {error}", path.display())),
+    }
+}
+
+fn report_agent(health: Option<&crate::health::Health>, error: Option<&str>) {
+    if let Some(health) = health {
+        health.host_for(
+            AGENT,
+            error.map(|error| format!("{AGENT_INVALID}: {error}")),
+        );
+    }
+}
+
+/// Remove interrupted builds, then check any already installed agent folder. No agent is
+/// created at startup, and an invalid agent does not prevent any other host from starting.
+pub(crate) fn check_at_start(data: &Path, health: &crate::health::Health) {
+    for entry in fs::read_dir(data).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(STAGING))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            if let Err(error) = fs::remove_dir_all(entry.path()) {
+                tracing::warn!(target: "pi_hosted", %error, path = %entry.path().display(),
+                    "could not remove an unfinished Pi agent folder");
+            }
+        }
+    }
+    report_agent(
+        Some(health),
+        existing_agent(&data.join(AGENT)).err().as_deref(),
+    );
+}
+
+/// Resolve the shared agent on each launch, reporting an operator fault if it cannot be
+/// used. An existing folder is checked, never repaired in place.
+pub fn prepare_agent(
+    data: &Path,
+    health: Option<&crate::health::Health>,
+) -> Result<PathBuf, Value> {
+    let result = ensure_agent(data, || {});
+    report_agent(health, result.as_ref().err().map(String::as_str));
+    result.map_err(|error| json!({"ok":false, "error":AGENT_INVALID, "message":error}))
+}
+
+fn ensure_agent(data: &Path, before_publish: impl FnOnce()) -> Result<PathBuf, String> {
+    let path = data.join(AGENT);
+    if let Some(agent) = existing_agent(&path)? {
+        return Ok(agent);
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(STAGING)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(data)
+        .map_err(|error| format!("staging {}: {error}", path.display()))?;
+    for (name, bytes) in [
+        (
+            "settings.json",
+            r#"{"compaction":{"enabled":false},"cacheWarming":"off"}"#,
+        ),
+        (
+            "auth.json",
+            r#"{"anthropic":{"type":"api_key","key":"common-auth-placeholder-anthropic"}}"#,
+        ),
+    ] {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(stage.path().join(name))
+            .and_then(|mut out| {
+                out.write_all(bytes.as_bytes())
+                    .and_then(|()| out.sync_all())
+            })
+            .map_err(|error| format!("writing {name} for {}: {error}", path.display()))?;
+    }
+    super::check_agent(stage.path())?;
+    before_publish();
+    // Ordinary rename can replace an empty directory that appeared after the first check.
+    // The filesystem must arbitrate this race so even an invalid winner stays untouched.
+    match publish_agent(stage.path(), &path) {
+        Ok(()) => {
+            let _ = stage.keep();
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => drop(stage),
+        Err(error) => return Err(format!("installing {}: {error}", path.display())),
+    }
+    existing_agent(&path)?.ok_or_else(|| format!("{} disappeared", path.display()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_agent(stage: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    renameat_with(CWD, stage, CWD, path, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn publish_agent(_stage: &Path, _path: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "exclusive directory rename is unavailable",
+    ))
+}
+
+#[cfg(test)]
+mod tests;

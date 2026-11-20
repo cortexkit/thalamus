@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn pi_on_demand_limits_are_optional_positive_settings() {
+    let defaults = parse(r#"{"pi":{}}"#).unwrap().pi;
+    assert_eq!((defaults.sessions_max, defaults.idle_stop_minutes), (6, 2));
+    let override_both = parse(r#"{"pi":{"sessions_max":1,"idle_stop_minutes":1}}"#)
+        .unwrap()
+        .pi;
+    assert_eq!(
+        (override_both.sessions_max, override_both.idle_stop_minutes),
+        (1, 1)
+    );
+    for field in ["sessions_max", "idle_stop_minutes"] {
+        let error = parse(&format!(r#"{{"pi":{{"{field}":0}}}}"#)).unwrap_err();
+        assert_eq!(
+            error,
+            Problem::new(format!("/pi/{field}"), "does not match the settings schema")
+        );
+    }
+}
+
+#[test]
 fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     let generated = schema();
     let committed: Value =

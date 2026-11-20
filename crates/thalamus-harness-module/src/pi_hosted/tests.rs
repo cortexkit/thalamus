@@ -100,6 +100,24 @@ impl Layout {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn pi_on_demand_cli_refuses_a_reserved_journal_even_through_a_symlink() {
+    let layout = Layout::new("session-x");
+    let reserved = layout.data.join("pi-sessions/old/session.jsonl");
+    Layout::write_session(&reserved, &layout.root.join("work"));
+    let alias = layout.root.join("linked.jsonl");
+    std::os::unix::fs::symlink(&reserved, &alias).unwrap();
+    for path in [&reserved, &alias] {
+        assert!(check(&layout.data, "session-x", path)
+            .unwrap_err()
+            .contains("reserved for on-demand Pi sessions"));
+        assert_eq!(layout.add("session-x", path), 2);
+    }
+    assert!(read_records(&folder(&layout.data)).0.is_empty());
+    assert_eq!(layout.add("session-x", &layout.session_file), 0);
+}
+
 /// A head name is also a folder and a file name: lowercase letters, digits, - and _.
 #[test]
 fn head_names_are_safe_folder_and_file_names() {
@@ -778,6 +796,7 @@ async fn a_catch_up_reads_pis_state_again() {
 
 mod supervised {
     use super::*;
+    use std::sync::Arc;
     use thalamus_harness::process_identity::read_identity;
 
     /// A stand-in for Pi: notes its PID, asks the person a question the way an extension
@@ -995,7 +1014,11 @@ done
 
     /// Lay out a head whose Pi is `script`, listed on the layout's session file.
     fn head_with(script: &str) -> (Layout, PathBuf, tempfile::TempDir, PathBuf) {
-        let layout = Layout::new("demo");
+        head_named("demo", script)
+    }
+
+    fn head_named(name: &str, script: &str) -> (Layout, PathBuf, tempfile::TempDir, PathBuf) {
+        let layout = Layout::new(name);
         let bin = layout.root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         thalamus_harness::test_support::write_executable(&bin.join("pi"), script.as_bytes())
@@ -1005,7 +1028,7 @@ done
         let extension = layout.data.join("pi-extension-012345678");
         std::fs::create_dir_all(&extension).unwrap();
         std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
-        assert_eq!(layout.add("demo", &layout.session_file), 0);
+        assert_eq!(layout.add(name, &layout.session_file), 0);
         (layout, bin, home_dir, home)
     }
 
@@ -1017,6 +1040,151 @@ done
         ))
         .unwrap()
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pi_on_demand_holder_namespace_does_not_claim_a_listed_session_x() {
+        let (layout, bin, _home_dir, home) = head_named("session-x", SERVING_PI);
+        fs::write(bin.join("serve"), "").unwrap();
+        let health = crate::health::Health::default();
+        let bad_agent = layout.data.join("pi-sessions-agent");
+        fs::create_dir(&bad_agent).unwrap();
+        crate::pi_hosted::sessions::check_at_start(&layout.data, &health);
+        assert!(crate::pi_hosted::sessions::prepare_agent(&layout.data, Some(&health)).is_err());
+        let first = start_held(settings(&layout, &home, Some("012345678")));
+        until("the listed session-x Pi", || pids(&bin).len() == 1).await;
+        let pid = pids(&bin)[0];
+        let held = holder_of_pi(&layout.data, "session-x", pid).await;
+        first.release().await;
+
+        let paths = crate::pi_hosted::sessions::choose_paths(&layout.data, "runner:worker:lineage")
+            .unwrap();
+        let dir = crate::holder::holders_dir(&layout.data);
+        let worker_path = crate::holder::record::record_path(&dir, &paths.host_id);
+        // Stand in for an on-demand record in the same inventory: a listed-head scan
+        // must not even read it, whether it is complete or corrupt.
+        fs::write(&worker_path, "unreadable on-demand record").unwrap();
+        let (heads, unreadable) = super::super::supervise::held_pi_records(&dir);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(
+            heads
+                .into_iter()
+                .map(|found| found.host_id)
+                .collect::<Vec<_>>(),
+            ["pi-session-x"]
+        );
+
+        let mut second = settings(&layout, &home, Some("012345678"));
+        second.generation = 2;
+        recovering(&layout.data, &second.host);
+        let adopted = start_held(second);
+        until("the listed holder's adoption", || {
+            holder_of(&layout.data, "session-x").highest_generation == 2
+        })
+        .await;
+        assert_eq!(
+            holder_of(&layout.data, "session-x").holder.identity,
+            held.holder.identity
+        );
+        assert_eq!(pids(&bin), [pid]);
+        assert!(alive(pid));
+        adopted.shutdown().await;
+        assert!(!alive(pid));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pi_on_demand_supervisor_skips_a_reserved_record_without_blocking_other_heads() {
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        let journal = layout.data.join("pi-sessions/old/session.jsonl");
+        Layout::write_session(&journal, &layout.root.join("work"));
+        let forbidden = HeadRecord {
+            name: "older".into(),
+            session_file: journal,
+            agent_dir: layout.agent("demo"),
+        };
+        put(&folder(&layout.data), &forbidden).unwrap();
+        let mut second = settings(&layout, &home, Some("012345678"));
+        let health = Arc::new(crate::health::Health::default());
+        second.health = Some(health.clone());
+        let (attempted, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        second.test_hook = Some(Arc::new(move |point| {
+            if point == super::super::supervise::HookPoint::Launch("older".into()) {
+                let _ = attempted.send(());
+                return Err("the forbidden record was considered for launch".into());
+            }
+            Ok(())
+        }));
+        let hosted = start_held(second);
+        until("the unrelated listed head to start", || {
+            pids(&bin).len() == 1
+        })
+        .await;
+        assert!(health.report().2["host_errors"]["pi-head-listing"]
+            .as_str()
+            .unwrap()
+            .contains("listed Pi head older"));
+        hosted.shutdown().await;
+        assert!(
+            attempts.try_recv().is_err(),
+            "the reserved record reached launch"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pi_on_demand_reserved_listed_holder_stops_and_its_runs_are_ended() {
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        fs::write(bin.join("serve"), "").unwrap();
+        let first = start_held(settings(&layout, &home, Some("012345678")));
+        until("the listed Pi", || pids(&bin).len() == 1).await;
+        let pid = pids(&bin)[0];
+        let held = holder_of_pi(&layout.data, "demo", pid).await;
+        first.release().await;
+        assert!(alive(pid));
+        // The older module listed and launched from this alias; now it resolves to the
+        // reserved tree. The existing record must not be adopted or rewritten.
+        let reserved = layout.data.join("pi-sessions/old/session.jsonl");
+        fs::create_dir_all(reserved.parent().unwrap()).unwrap();
+        fs::rename(&layout.session_file, &reserved).unwrap();
+        std::os::unix::fs::symlink(&reserved, &layout.session_file).unwrap();
+        let record_path = folder(&layout.data).join("demo.json");
+        let saved = fs::read(&record_path).unwrap();
+
+        let mut second = settings(&layout, &home, Some("012345678"));
+        second.generation = 2;
+        let health = Arc::new(crate::health::Health::default());
+        second.health = Some(health.clone());
+        let (ended, mut runs) = tokio::sync::mpsc::unbounded_channel();
+        second.end_runs = Some(Arc::new(move |file, reason| {
+            let ended = ended.clone();
+            Box::pin(async move {
+                ended.send((file, reason)).unwrap();
+                true
+            })
+        }));
+        recovering(&layout.data, &second.host);
+        let restarted = start_held(second);
+        let (file, reason) = tokio::time::timeout(Duration::from_secs(15), runs.recv())
+            .await
+            .expect("the supervisor must settle the stopped holder's runs")
+            .unwrap();
+        assert_eq!(file, layout.session_file);
+        assert_eq!(
+            reason,
+            crate::runner::held_ends::reason_of(Some(crate::holder::record::ExitReason::Stopped))
+        );
+        assert_eq!(
+            crate::holder::record::absence(&held),
+            crate::holder::record::Absence::Gone
+        );
+        assert_eq!(pids(&bin), [pid], "a reserved head must not restart");
+        let metrics = health.report().2;
+        let problem = metrics["host_errors"]["pi-head-listing"].as_str().unwrap();
+        assert!(
+            problem.contains("listed Pi head demo") && problem.contains("pi-sessions"),
+            "{problem}"
+        );
+        assert_eq!(fs::read(record_path).unwrap(), saved);
+        restarted.shutdown().await;
     }
 
     /// What `launch-digests` prints for a module data folder equals what a launch of its

@@ -211,6 +211,28 @@
           "x-ck-layers": [
             "user"
           ]
+        },
+        "idle_stop_minutes": {
+          "default": 2,
+          "description": "Minutes before stopping an on-demand Pi with no active run or waiting message.",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
+        "sessions_max": {
+          "default": 6,
+          "description": "Maximum number of on-demand Pi processes at once.",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
         }
       },
       "type": "object",

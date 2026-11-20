@@ -25,12 +25,15 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod rpc;
+#[cfg(unix)]
+pub mod sessions;
 #[cfg(unix)]
 mod supervise;
 #[cfg(test)]
@@ -63,6 +66,19 @@ pub fn inventory(data: &Path) -> PathBuf {
 /// A head's own Pi agent folder.
 pub fn agent_folder(data: &Path, name: &str) -> PathBuf {
     data.join("pi-heads").join(name).join("agent")
+}
+
+fn session_tree(data: &Path) -> PathBuf {
+    data.join("pi-sessions")
+}
+
+/// Both the record and the reserved tree can be reached by a symlink. Also recognize
+/// an already-canonical record if its file has since been removed.
+fn under_session_tree(data: &Path, file: &Path) -> bool {
+    let tree = session_tree(data);
+    let file = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    fs::canonicalize(&tree).is_ok_and(|tree| file.starts_with(tree))
+        || fs::canonicalize(data).is_ok_and(|data| file.starts_with(session_tree(&data)))
 }
 
 /// One listed head.
@@ -163,6 +179,12 @@ pub fn check(data: &Path, name: &str, session_file: &Path) -> Result<HeadRecord,
     record_path(&folder(data), name)?;
     let file = std::fs::canonicalize(session_file)
         .map_err(|error| format!("no session file at {}: {error}", session_file.display()))?;
+    if under_session_tree(data, &file) {
+        return Err(format!(
+            "{} is reserved for on-demand Pi sessions and cannot be listed as a head",
+            file.display()
+        ));
+    }
     if !std::fs::metadata(&file).is_ok_and(|metadata| metadata.is_file()) {
         return Err(format!("{} isn't a file", file.display()));
     }
@@ -233,6 +255,39 @@ pub fn read_records(folder: &Path) -> (BTreeMap<String, HeadRecord>, Vec<String>
         }
     }
     (records, problems)
+}
+
+/// Names and paths of listed records that would give a head ownership of an on-demand
+/// journal. Keep them in the on-disk listing so an operator can remove or fix them.
+pub(crate) fn reserved_records<'a>(
+    data: &Path,
+    records: impl Iterator<Item = &'a HeadRecord>,
+) -> BTreeMap<String, PathBuf> {
+    records
+        .filter(|head| under_session_tree(data, &head.session_file))
+        .map(|head| (head.name.clone(), head.session_file.clone()))
+        .collect()
+}
+
+pub(crate) fn report_reserved(
+    health: &crate::health::Health,
+    reserved: &BTreeMap<String, PathBuf>,
+) {
+    health.host_for(
+        "pi-head-listing",
+        (!reserved.is_empty()).then(|| {
+            reserved
+                .iter()
+                .map(|(name, file)| {
+                    format!(
+                        "listed Pi head {name} uses the reserved pi-sessions path {}",
+                        file.display()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        }),
+    );
 }
 
 /// The listing folder's lock file. Its name starts with a dot, so [`read_records`] never

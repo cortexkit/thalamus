@@ -1241,6 +1241,8 @@ async fn run_inner(
                     )?;
                     runner.set_carry_containment(carry_containment);
                     observe(events.clone());
+                    #[cfg(unix)]
+                    crate::pi_hosted::sessions::check_at_start(&root, &health);
                     disabled_hosts::stop(
                         &root,
                         &config,

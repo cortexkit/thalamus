@@ -674,18 +674,7 @@ pub async fn prepare_held_head(launch: HeadLaunch) -> Result<HeldHeadLaunch, Hos
     .await
     .map_err(|_| HostError::StartupTimeout)?
     .map_err(|e| HostError::Worker(e.to_string()))??;
-    let env = prepared
-        .env
-        .into_iter()
-        .map(
-            |(name, value)| match (name.into_string(), value.into_string()) {
-                (Ok(name), Ok(value)) => Ok((name, value)),
-                _ => Err(HostError::InvalidLaunch(
-                    "a held head's variables must be UTF-8".into(),
-                )),
-            },
-        )
-        .collect::<Result<Vec<_>, _>>()?;
+    let env = held_env(prepared.env)?;
     let session_file = prepared
         .arguments
         .get(3)
@@ -721,24 +710,145 @@ pub async fn prepare_held_head(launch: HeadLaunch) -> Result<HeldHeadLaunch, Hos
     })
 }
 
+/// A Pi whose session file is selected by the module, not by a listed head's header.
+#[derive(Clone, Debug)]
+pub struct SessionLaunch {
+    pub executable: PathBuf,
+    pub node_dir: PathBuf,
+    pub home: PathBuf,
+    pub session_file: PathBuf,
+    pub extensions: Vec<PathBuf>,
+    pub env: Vec<(String, OsString)>,
+}
+
+/// The holder's command for an on-demand Pi. Only the holder records its process; the
+/// native session id is not known until Pi attaches.
+#[derive(Clone, Debug)]
+pub struct HeldSessionLaunch {
+    pub executable: PathBuf,
+    pub arguments: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub working_dir: PathBuf,
+    pub session_file: PathBuf,
+    pub stderr_log: PathBuf,
+    pub stderr_limit: usize,
+}
+
+/// Prepare a held Pi to open the exact chosen path, even before there is a session file.
+/// The caller has already checked the shared agent folder and selected a per-key launch
+/// folder outside the journal tree, so stderr rotation cannot touch the journal folder.
+pub async fn prepare_held_session(
+    launch: SessionLaunch,
+    working_dir: PathBuf,
+    agent_dir: PathBuf,
+    launch_dir: PathBuf,
+) -> Result<HeldSessionLaunch, HostError> {
+    validate_head_inputs(
+        [
+            &launch.executable,
+            &launch.node_dir,
+            &launch.home,
+            &launch.session_file,
+            &working_dir,
+            &agent_dir,
+            &launch_dir,
+        ]
+        .into_iter()
+        .chain(&launch.extensions),
+        &launch.env,
+    )?;
+    tokio::time::timeout(
+        STARTUP_BUDGET,
+        tokio::task::spawn_blocking(move || {
+            let (executable, node_dir) = head_program(&launch.executable, &launch.node_dir)?;
+            let session_dir = launch
+                .session_file
+                .parent()
+                .ok_or_else(|| HostError::InvalidLaunch("session file has no folder".into()))?;
+            require_canonical_dir(session_dir)?;
+            require_canonical_dir(&working_dir)?;
+            require_canonical_dir(&agent_dir)?;
+            let launch_parent = launch_dir
+                .parent()
+                .ok_or_else(|| HostError::InvalidLaunch("launch folder has no parent".into()))?;
+            require_canonical_dir(launch_parent)?;
+            if launch_dir.starts_with(session_dir) {
+                return Err(HostError::InvalidLaunch(
+                    "the launch folder overlaps the session folder".into(),
+                ));
+            }
+            private_dir(&launch_dir)?;
+            let launch_dir = fs::canonicalize(&launch_dir)?;
+            let arguments = head_arguments(&launch.session_file, &launch.extensions)?;
+            let env = held_env(head_env(&node_dir, launch.home, &agent_dir, launch.env)?)?;
+            let stderr_log = launch_dir.join("stderr.log");
+            rotate_stderr(&stderr_log, &launch_dir.join("stderr.previous.log"))?;
+            Ok(HeldSessionLaunch {
+                executable,
+                arguments,
+                env,
+                working_dir,
+                session_file: launch.session_file,
+                stderr_log,
+                stderr_limit: STDERR_LOG_LIMIT,
+            })
+        }),
+    )
+    .await
+    .map_err(|_| HostError::StartupTimeout)?
+    .map_err(|e| HostError::Worker(e.to_string()))?
+}
+
+fn require_canonical_dir(dir: &Path) -> Result<(), HostError> {
+    if fs::canonicalize(dir)?.as_os_str() != dir.as_os_str() || !fs::metadata(dir)?.is_dir() {
+        return Err(HostError::InvalidLaunch(format!(
+            "{} is not a canonical directory",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn held_env(env: Vec<(OsString, OsString)>) -> Result<Vec<(String, String)>, HostError> {
+    env.into_iter()
+        .map(
+            |(name, value)| match (name.into_string(), value.into_string()) {
+                (Ok(name), Ok(value)) => Ok((name, value)),
+                _ => Err(HostError::InvalidLaunch(
+                    "a held head's variables must be UTF-8".into(),
+                )),
+            },
+        )
+        .collect()
+}
+
 fn validate_head(launch: &HeadLaunch) -> Result<(), HostError> {
+    validate_head_inputs(
+        [
+            &launch.executable,
+            &launch.node_dir,
+            &launch.home,
+            &launch.head_dir,
+            &launch.session_file,
+            &launch.inventory_dir,
+        ]
+        .into_iter()
+        .chain(&launch.extensions),
+        &launch.env,
+    )
+}
+
+fn validate_head_inputs<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    env: &[(String, OsString)],
+) -> Result<(), HostError> {
     let invalid = |what: String| Err(HostError::InvalidLaunch(what));
-    for path in [
-        &launch.executable,
-        &launch.node_dir,
-        &launch.home,
-        &launch.head_dir,
-        &launch.session_file,
-        &launch.inventory_dir,
-    ]
-    .into_iter()
-    .chain(&launch.extensions)
-    {
+    for path in paths {
         if !path.is_absolute() {
             return invalid("launch paths must be absolute".into());
         }
     }
-    for (name, _) in &launch.env {
+    for (name, _) in env {
         if name.is_empty() || name.contains(['=', '\0']) {
             return invalid(format!("{name:?} is not a variable name"));
         }
@@ -766,18 +876,7 @@ fn prepare_head(launch: HeadLaunch) -> Result<Prepared, HostError> {
     private_dir(&launch.inventory_dir)?;
     sweep_sync(&launch.inventory_dir)?;
     let inventory_dir = fs::canonicalize(&launch.inventory_dir)?;
-    let executable = fs::canonicalize(&launch.executable)?;
-    if !fs::metadata(&executable)?.is_file() {
-        return Err(HostError::InvalidLaunch(
-            "Pi executable is not a file".into(),
-        ));
-    }
-    let node_dir = fs::canonicalize(&launch.node_dir)?;
-    if !fs::metadata(&node_dir)?.is_dir() {
-        return Err(HostError::InvalidLaunch(
-            "the Node folder is not a directory".into(),
-        ));
-    }
+    let (executable, node_dir) = head_program(&launch.executable, &launch.node_dir)?;
     let gone = || HostError::SessionGone(launch.session_file.display().to_string());
     let session_file = fs::canonicalize(&launch.session_file).map_err(|_| gone())?;
     if !fs::metadata(&session_file).map_err(|_| gone())?.is_file() {
@@ -812,45 +911,12 @@ fn prepare_head(launch: HeadLaunch) -> Result<Prepared, HostError> {
             "the head has no agent folder".into(),
         ));
     }
-    let utf8 = |path: &Path| {
-        path.to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| HostError::InvalidLaunch("launch paths must be UTF-8".into()))
-    };
-    let mut arguments: Vec<String> = ["--mode", "rpc", "--session"].map(str::to_owned).to_vec();
-    arguments.push(utf8(&session_file)?);
-    arguments.push("--no-extensions".into());
-    for extension in &launch.extensions {
-        arguments.push("-e".into());
-        arguments.push(utf8(&fs::canonicalize(extension)?)?);
-    }
-    let mut path = node_dir.as_os_str().to_owned();
-    if path.to_string_lossy().contains(':') {
-        return Err(HostError::InvalidLaunch(
-            "Node directory must not contain ':'".into(),
-        ));
-    }
-    path.push(":/usr/bin:/bin");
-    let mut env: Vec<(OsString, OsString)> = vec![
-        ("PATH".into(), path),
-        ("HOME".into(), launch.home.into_os_string()),
-        (
-            "PI_CODING_AGENT_DIR".into(),
-            agent_dir.clone().into_os_string(),
-        ),
-    ];
-    env.extend(
-        launch
-            .env
-            .into_iter()
-            .map(|(name, value)| (OsString::from(name), value)),
-    );
-    let log = launch_dir.join(STDERR_LOG_FILE);
-    match fs::rename(&log, launch_dir.join(PREVIOUS_STDERR_LOG_FILE)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    let arguments = head_arguments(&session_file, &launch.extensions)?;
+    let env = head_env(&node_dir, launch.home, &agent_dir, launch.env)?;
+    rotate_stderr(
+        &launch_dir.join(STDERR_LOG_FILE),
+        &launch_dir.join(PREVIOUS_STDERR_LOG_FILE),
+    )?;
     Ok(Prepared {
         owner,
         executable,
@@ -866,6 +932,71 @@ fn prepare_head(launch: HeadLaunch) -> Result<Prepared, HostError> {
         node_binary: None,
         ownership: None,
     })
+}
+
+fn head_program(executable: &Path, node_dir: &Path) -> Result<(PathBuf, PathBuf), HostError> {
+    let executable = fs::canonicalize(executable)?;
+    if !fs::metadata(&executable)?.is_file() {
+        return Err(HostError::InvalidLaunch(
+            "Pi executable is not a file".into(),
+        ));
+    }
+    let node_dir = fs::canonicalize(node_dir)?;
+    if !fs::metadata(&node_dir)?.is_dir() {
+        return Err(HostError::InvalidLaunch(
+            "the Node folder is not a directory".into(),
+        ));
+    }
+    Ok((executable, node_dir))
+}
+
+fn head_arguments(session_file: &Path, extensions: &[PathBuf]) -> Result<Vec<String>, HostError> {
+    let utf8 = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| HostError::InvalidLaunch("launch paths must be UTF-8".into()))
+    };
+    let mut arguments: Vec<String> = ["--mode", "rpc", "--session"].map(str::to_owned).to_vec();
+    arguments.push(utf8(session_file)?);
+    arguments.push("--no-extensions".into());
+    for extension in extensions {
+        arguments.push("-e".into());
+        arguments.push(utf8(&fs::canonicalize(extension)?)?);
+    }
+    Ok(arguments)
+}
+
+fn head_env(
+    node_dir: &Path,
+    home: PathBuf,
+    agent_dir: &Path,
+    extra: Vec<(String, OsString)>,
+) -> Result<Vec<(OsString, OsString)>, HostError> {
+    let mut path = node_dir.as_os_str().to_owned();
+    if path.to_string_lossy().contains(':') {
+        return Err(HostError::InvalidLaunch(
+            "Node directory must not contain ':'".into(),
+        ));
+    }
+    path.push(":/usr/bin:/bin");
+    let mut env: Vec<(OsString, OsString)> = vec![
+        ("PATH".into(), path),
+        ("HOME".into(), home.into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            agent_dir.as_os_str().to_owned(),
+        ),
+    ];
+    env.extend(extra.into_iter().map(|(name, value)| (name.into(), value)));
+    Ok(env)
+}
+
+fn rotate_stderr(log: &Path, previous: &Path) -> Result<(), HostError> {
+    match fs::rename(log, previous) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn validate(

@@ -43,6 +43,7 @@ pub(super) fn begin_listed(settings: &super::Settings) {
     for listed in super::read_records(&super::folder(&settings.data))
         .0
         .values()
+        .filter(|listed| !super::super::under_session_tree(&settings.data, &listed.session_file))
     {
         if let Ok(Some(found)) =
             record::read_record(&record::record_path(&dir, &host_id(&listed.name)))

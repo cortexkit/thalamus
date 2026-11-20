@@ -26,14 +26,24 @@ pub(crate) async fn stop(
             Some(HeldHost::Opencode2),
         ));
     }
-    if config.pi.is_none() {
+    if config
+        .pi
+        .as_ref()
+        .is_none_or(|pi| pi.hosted_heads.is_none())
+    {
+        // With no listed-head supervisor, startup must still retire any previously
+        // listed Pi that uses the module's on-demand journal tree.
+        let (listed, _) = crate::pi_hosted::read_records(&crate::pi_hosted::folder(root));
+        let reserved = crate::pi_hosted::reserved_records(root, listed.values());
+        crate::pi_hosted::report_reserved(health, &reserved);
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            let Some(id) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|id| id.starts_with("pi-"))
-            else {
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()).filter(|id| {
+                id.strip_prefix("pi-").is_some_and(|name| {
+                    crate::pi_hosted::valid_name(name)
+                        && (config.pi.is_none() || reserved.contains_key(name))
+                })
+            }) else {
                 continue;
             };
             if path.extension().is_none_or(|ext| ext != "json") {

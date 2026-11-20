@@ -27,14 +27,19 @@ pub struct PiConfig {
     pub fork_tools: bool,
     pub hosted_heads: Option<HostedHeadsConfig>,
     pub drain_max_minutes: u32,
+    pub sessions_max: u32,
+    pub idle_stop_minutes: u32,
 }
 
 impl Default for PiConfig {
     fn default() -> Self {
+        let settings = crate::settings::Pi::default();
         Self {
-            fork_tools: true,
+            fork_tools: settings.fork_tools,
             hosted_heads: None,
-            drain_max_minutes: default_drain_max_minutes(),
+            drain_max_minutes: settings.drain_max_minutes,
+            sessions_max: settings.sessions_max,
+            idle_stop_minutes: settings.idle_stop_minutes,
         }
     }
 }
@@ -352,6 +357,8 @@ impl LaunchConfig {
             .map(|config| PiConfig {
                 fork_tools: settings.pi.fork_tools,
                 drain_max_minutes: settings.pi.drain_max_minutes,
+                sessions_max: settings.pi.sessions_max,
+                idle_stop_minutes: settings.pi.idle_stop_minutes,
                 hosted_heads: config.hosted_heads.map(|mut hosted| {
                     hosted.env = join_env("/pi/env", &settings.pi.env, hosted.env, &mut warnings);
                     hosted

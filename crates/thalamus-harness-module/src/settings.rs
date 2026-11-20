@@ -123,6 +123,8 @@ settings_object!(Pi {
     enabled: bool = true => |value| boolean(value, "Run Pi when installed."),
     fork_tools: bool = true => fork_tools,
     drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => drain,
+    sessions_max: u32 = 6 => |value| positive(value, "Maximum number of on-demand Pi processes at once."),
+    idle_stop_minutes: u32 = 2 => |value| positive(value, "Minutes before stopping an on-demand Pi with no active run or waiting message."),
     env: Env = Env::new() => env,
 });
 settings_object!(ClaudeCode {
@@ -177,6 +179,13 @@ fn drain(value: &u32) -> Value {
     field(
         json!({"type": "integer", "minimum": 0, "maximum": 60, "default": value}),
         "Minutes a held host may drain before a planned replacement; zero replaces immediately.",
+    )
+}
+
+fn positive(value: &u32, description: &str) -> Value {
+    field(
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX, "default": value}),
+        description,
     )
 }
 

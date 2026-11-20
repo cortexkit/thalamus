@@ -564,6 +564,7 @@ fn bootstrap(object: &Map<String, Value>) -> Result<Bootstrap, Refusal> {
 /// configuration, a host version or platform it can't run on, or its executable gone.
 /// Retrying can't clear any of them.
 pub(super) const OPERATOR_FAULTS: &[&str] = &[
+    "pi_sessions_agent_invalid",
     "host_configuration_invalid",
     "host_version_unsupported",
     "host_platform_unsupported",
@@ -4001,6 +4002,17 @@ mod launch_refusal_tests {
             assert!(refusal.message.contains("the host says no"), "{refusal:?}");
             assert!(!is_retryable(&refusal.code));
         }
+    }
+
+    #[test]
+    fn pi_on_demand_invalid_agent_is_a_nonretryable_operator_fault() {
+        let refusal = refused("pi_sessions_agent_invalid");
+        assert_eq!(refusal.code, errors::HOST_UNAVAILABLE);
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"host_error":"pi_sessions_agent_invalid"}))
+        );
+        assert!(!is_retryable(&refusal.code));
     }
 
     /// A host that couldn't start or be reached for now, or a Pi head whose Pi hasn't

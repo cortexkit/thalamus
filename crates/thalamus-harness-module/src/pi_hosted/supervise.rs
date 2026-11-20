@@ -27,7 +27,9 @@ use thalamus_harness_pi::host::{self, HeadLaunch};
 use tokio::sync::watch;
 
 use super::rpc::PiRpc;
-use super::{folder, inventory, read_records, HeadRecord, LAUNCH_ENV};
+use super::{
+    folder, inventory, read_records, report_reserved, reserved_records, HeadRecord, LAUNCH_ENV,
+};
 use crate::config::HostedHeadsConfig;
 use crate::holder::{
     attached::{Attached, End, HeldEvent, MutateError, PluginAnswerer},
@@ -680,6 +682,7 @@ pub(super) fn held_pi_records(dir: &Path) -> (Vec<HolderRecord>, Vec<(String, St
         let Some(head) = name
             .strip_prefix("pi-")
             .and_then(|rest| rest.strip_suffix(".json"))
+            .filter(|head| super::valid_name(head))
         else {
             continue;
         };
@@ -738,7 +741,8 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) 
     let mut reported = BTreeSet::new();
     // Heads an earlier instance left held and that are no longer listed: stopped through
     // their holders, as a removed head is.
-    let (listed, _) = read_records(&records);
+    let (mut listed, _) = read_records(&records);
+    let reserved = exclude_reserved(&settings, &mut listed);
     let (listed, _) = one_per_session_file(listed);
     let mut retiring = Vec::new();
     let (held, unreadable) = held_pi_records(&crate::holder::holders_dir(&settings.data));
@@ -757,12 +761,19 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) 
             .as_ref()
             .map(|pi| pi.head.clone())
             .unwrap_or_default();
-        if !listed.contains_key(&name) {
+        if reserved.contains_key(&name) {
+            retiring.push(tokio::spawn(retire_reserved(
+                found,
+                settings.clone(),
+                stopped.clone(),
+            )));
+        } else if !listed.contains_key(&name) {
             retiring.push(tokio::spawn(retire(found, settings.clone())));
         }
     }
     loop {
-        let (listed, mut problems) = read_records(&records);
+        let (mut listed, mut problems) = read_records(&records);
+        exclude_reserved(&settings, &mut listed);
         let (listed, left_out) = one_per_session_file(listed);
         problems.extend(left_out);
         // A record that can't be read, or a head left out, is named once, not on every
@@ -809,6 +820,18 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) 
     for task in retiring {
         let _ = task.await;
     }
+}
+
+fn exclude_reserved(
+    settings: &Settings,
+    listed: &mut BTreeMap<String, HeadRecord>,
+) -> BTreeMap<String, PathBuf> {
+    let reserved = reserved_records(&settings.data, listed.values());
+    listed.retain(|name, _| !reserved.contains_key(name));
+    if let Some(health) = &settings.health {
+        report_reserved(health, &reserved);
+    }
+    reserved
 }
 
 /// How one run of a held head ended, as its task saw it.
@@ -1320,6 +1343,68 @@ async fn retire(found: HolderRecord, settings: Arc<Settings>) {
                 "a held Pi head that is no longer listed can't be reached through its holder; it is left running");
         }
     }
+}
+
+/// Stop a held Pi on a reserved file without serving its extension. Keep the launch
+/// token registered as recovering until the holder, keeper and Pi are proven gone and
+/// the runner has ended the runs on that Pi.
+async fn retire_reserved(
+    found: HolderRecord,
+    settings: Arc<Settings>,
+    mut stop: watch::Receiver<Halt>,
+) {
+    let Some(pi) = found.pi.as_ref() else { return };
+    let (events, _discard) = tokio::sync::mpsc::unbounded_channel();
+    let attached = if crate::holder::client::to_replace(&settings.compat, &found).is_some() {
+        Attached::attach_to_replace(
+            &settings.secrets,
+            &found,
+            settings.generation,
+            settings.hello_wait,
+            &settings.compat,
+        )
+        .await
+    } else {
+        Attached::attach(
+            &settings.secrets,
+            &found,
+            settings.generation,
+            settings.hello_wait,
+            events,
+            None,
+            &settings.compat,
+        )
+        .await
+    };
+    let reason = match attached {
+        Ok(attached) if stop_held(&attached, "reserved_session_path", &settings.secrets).await => {
+            match attached.ended() {
+                Some(End::Exit(notice)) => crate::runner::held_ends::reason_of(Some(notice.reason)),
+                _ => crate::runner::held_ends::HOST_GONE_AT_START,
+            }
+        }
+        _ if record::absence(&found) == Absence::Gone => {
+            crate::runner::held_ends::reason_of(found.exit_reason)
+        }
+        outcome => {
+            let why = outcome.err().unwrap_or_else(|| {
+                "the stopped holder and its processes are not proven gone".to_owned()
+            });
+            settings.host.pi_adoption_unknown(&pi.launch_token_hash);
+            unknown(
+                &settings,
+                &pi.head,
+                Some(format!("its Pi could not be retired: {why}")),
+            );
+            return;
+        }
+    };
+    while !end_runs(&settings, &pi.session_file, reason).await {
+        if !pause(settings.reask, &mut stop).await {
+            return;
+        }
+    }
+    settings.host.release_pi_hashed(&pi.launch_token_hash);
 }
 
 /// Another head's holder, not proven gone, on `record`'s session file. Another head's
