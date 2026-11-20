@@ -2889,9 +2889,13 @@ fn advertised(groups: &[&str]) -> BTreeSet<Capability> {
 }
 
 #[test]
-fn advertised_host_includes_fork_effort_and_only_opencode_structured_output() {
+fn advertised_host_includes_fork_effort_and_follows_the_runner_structured_output() {
     use cortexkit_role_llm_runner::capabilities as groups;
-    for host in [Host::OpenCode2, Host::ClaudeCode] {
+    use thalamus_harness_module::runner::{GROUPS_CLAUDE_CODE, GROUPS_OPENCODE2};
+    for (host, runner_groups) in [
+        (Host::OpenCode2, GROUPS_OPENCODE2),
+        (Host::ClaudeCode, GROUPS_CLAUDE_CODE),
+    ] {
         let declared = advertised_host(host);
         let contains = |group| {
             declared
@@ -2899,14 +2903,20 @@ fn advertised_host_includes_fork_effort_and_only_opencode_structured_output() {
                 .any(|capability| capability.group() == Some(group))
         };
         assert!(contains(groups::FORK_EFFORT));
-        assert_eq!(contains(groups::STRUCTURED_OUTPUT), host == Host::OpenCode2);
+        // Both hosts declare structured results; the kit's adapter must say what the
+        // runner serves, never a list of its own.
+        assert!(contains(groups::STRUCTURED_OUTPUT));
+        assert_eq!(
+            contains(groups::STRUCTURED_OUTPUT),
+            runner_groups.contains(&groups::STRUCTURED_OUTPUT)
+        );
         // The kit reads this modifier from the live description; it is not a
         // separate Capability in the adapter API.
         let description =
             cortexkit_role_llm_runner::describe::check_describe(&host_description(host)).unwrap();
         assert_eq!(
             description.declares(groups::SUBMIT_STREAMED_SIBLINGS),
-            host == Host::OpenCode2
+            runner_groups.contains(&groups::SUBMIT_STREAMED_SIBLINGS)
         );
     }
 }
