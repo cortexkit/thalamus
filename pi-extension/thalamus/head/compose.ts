@@ -321,9 +321,11 @@ export function registerManagedHead(pi: ExtensionAPI, {
 
   // Stops this version's watches and closes its connections, once a newer version serves
   // its sessions. The newer version's hooks run from now on; this one's are no longer
-  // called.
-  function retire() {
+  // called. A fork this version is still asking (head/forks.ts) keeps the connection it
+  // was asked on until its answer went to the module, so the connections close after.
+  async function retire() {
     for (const window of [...windows]) window.close();
+    await forks.settled();
     head.close();
   }
 

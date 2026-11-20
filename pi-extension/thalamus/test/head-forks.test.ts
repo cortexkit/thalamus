@@ -159,3 +159,83 @@ test("the declarations in force replay each system message's removals, then its 
     system({ toolsRemoved: [{ name: "a" }], toolsAdded: [{ name: "c" }, { name: "b", v: 2 }], timestamp: 9 }),
   ]), { toolsAdded: [{ name: "b", v: 2 }, { name: "c" }], timestamp: 7 });
 });
+
+// The loader switches versions at a run's start, and a fork the earlier version started
+// may still wait on the model then. The newer version's stop command and routing accessor
+// find that fork, and the earlier version keeps its connection until the fork's answer
+// went to the module.
+test("a fork asked across a version switch keeps its connection, route and stop", async () => {
+  const take: ForkTake = {
+    fork_id: "fork_swap", attempt: 1, session: "pi-fork-swap", head: "ses", based_at_ms: 150, at: "u1",
+    model: { provider: MODEL.provider, id: MODEL.id }, question: "what now?", branch: [],
+  };
+  // One version: its stand-in Pi, its connection, and the model calls its forks make,
+  // each left waiting until the test answers it.
+  function version(name: string) {
+    const pi = fakePi();
+    Object.assign(pi, { getThinkingLevel: () => "high", getSettings: () => ({}) });
+    const answers: ForkAnswerBody[] = [];
+    let closed = false;
+    const connection = fake<HeadConnection>({
+      forkTake: async () => take,
+      forkAnswer: async (body: ForkAnswerBody) => {
+        if (closed) throw Object.assign(new Error("closed"), { code: "closed" });
+        answers.push(body);
+        return {};
+      },
+    });
+    const forks = registerForks(pi, {
+      connection: (id) => (id === "ses" ? connection : undefined),
+      systemText: () => undefined,
+      turnNotes: () => [],
+      kept: createKeptRequests(),
+      convertToLlm: async () => (messages) => messages,
+      now: () => 100,
+    });
+    const calls: { signal: AbortSignal; answer: (text: string) => void }[] = [];
+    const ctx = {
+      sessionManager: new FakeSessionManager([message("u1")], "ses"), model: MODEL,
+      modelRegistry: {
+        streamSimple(_model: unknown, _context: unknown, options: { signal: AbortSignal }) {
+          let answer!: (text: string) => void;
+          const result = new Promise((resolve, reject) => {
+            answer = (text) => resolve({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
+            options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+          });
+          calls.push({ signal: options.signal, answer });
+          return { result: () => result };
+        },
+      },
+    };
+    // A retired version closes its connection once its forks settled, as compose's
+    // `retire` does.
+    const retire = async () => { await forks.settled(); closed = true; };
+    return { name, pi, connection, forks, answers, calls, ctx, retire };
+  }
+  const old = version("old");
+  await old.pi.emit("context_with_system", { type: "context_with_system", messages: [msg("user", "u1")] }, old.ctx);
+  await old.pi.commands.get("thalamus-fork")!.handler("fork_swap 1", old.ctx);
+  for (let tries = 0; old.calls.length === 0 && tries < 100; tries += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(old.calls.length, 1, "the fork asked the model");
+
+  // The switch: the newer version's commands and routing accessor replace the earlier's.
+  const next = version("next");
+  assert.equal(next.forks.route("pi-fork-swap")?.connection, old.connection,
+    "the newer version's routing accessor relays the fork on the connection it was asked on");
+  const retired = old.retire();
+  old.calls[0]!.answer("the fork's answer");
+  await retired;
+  assert.equal(old.answers.length, 1, "the fork's answer reached the module before the connection closed");
+  assert.deepEqual((old.answers[0] as { message: { content: unknown } }).message.content, [{ type: "text", text: "the fork's answer" }]);
+
+  // A second attempt of the same fork, asked by the newer version, is stopped by the
+  // newer version's stop command; so is one the earlier version still asks.
+  const again = version("again");
+  await again.pi.emit("context_with_system", { type: "context_with_system", messages: [msg("user", "u1")] }, again.ctx);
+  await again.pi.commands.get("thalamus-fork")!.handler("fork_swap 1", again.ctx);
+  for (let tries = 0; again.calls.length === 0 && tries < 100; tries += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  const newest = version("newest");
+  await newest.pi.commands.get("thalamus-fork-stop")!.handler("fork_swap 1", newest.ctx);
+  assert.equal(again.calls[0]!.signal.aborted, true, "the newer version's stop reached the earlier version's fork");
+  await again.retire();
+});

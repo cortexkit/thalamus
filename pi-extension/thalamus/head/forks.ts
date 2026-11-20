@@ -136,13 +136,30 @@ export type ForkDeps = {
 
 const refused = (code: string, message: string) => ({ refused: { code, message } });
 
+// A fork being asked: its attempt, its stop, and what the routing accessor relays.
+type Flight = { attempt: number; stop: AbortController; session: string; route: ForkRoute };
+// The forks being asked in this Pi, by fork, shared by every version of this extension
+// the loader runs in the process (loader/index.ts). The loader can switch versions while a
+// fork an earlier version started still waits on the model: the stop command and the
+// routing accessor are then the new version's, and find that fork here, while the fork
+// keeps the connection it was asked on. The version that starts a fork removes its entry
+// once the fork settles. A later version reads the entries an earlier one made, so their
+// shape keeps every member it has: a newer build may add members, never drop one.
+const FLIGHTS = Symbol.for("thalamus.pi.fork-flights.v1");
+function sharedFlights(): Map<string, Flight> {
+  const shared = globalThis as { [FLIGHTS]?: Map<string, Flight> };
+  return (shared[FLIGHTS] ??= new Map());
+}
+
 export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
   const { connection, systemText, turnNotes, kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
   // The fork's questions and answers as they went out, by fork, so the next question
   // repeats them byte for byte. Rebuilt from the module's text after a restart.
   const branches = new Map<string, AgentMessage[]>();
-  // The attempt being asked, by fork: its stop, and what the routing accessor relays.
-  const flights = new Map<string, { attempt: number; stop: AbortController; session: string; route: ForkRoute }>();
+  const flights = sharedFlights();
+  // The questions this version is asking, each until its answer went to the module: a
+  // retired version keeps its connections open until these settle.
+  const running = new Set<Promise<unknown>>();
 
   // A fork's session while its question is asked, for the routing accessor.
   function route(session: string): ForkRoute | undefined {
@@ -296,7 +313,9 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       if (!forkId || !Number.isSafeInteger(attempt) || !connection(head)) return;
       // The work runs on its own: Pi's prompt for this command answers at once, and the
       // head's own turn is never held by a fork.
-      void ask(head, ctx, forkId, attempt, runId).catch(onError);
+      const task = ask(head, ctx, forkId, attempt, runId).catch(onError);
+      running.add(task);
+      void task.finally(() => running.delete(task));
     },
   });
   pi.registerCommand("thalamus-fork-stop", {
@@ -308,7 +327,15 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     },
   });
 
-  return { route, forget: (forkId: string) => branches.delete(forkId) };
+  return {
+    route,
+    forget: (forkId: string) => branches.delete(forkId),
+    // Settles once every question this version started has been answered to the module
+    // (or has failed), those started while it waits included.
+    async settled() {
+      while (running.size > 0) await Promise.all([...running]);
+    },
+  };
 }
 
 // The tool declarations a transcript's system messages leave in force, and the first

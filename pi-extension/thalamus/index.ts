@@ -70,7 +70,7 @@ export function instance(pi: ExtensionAPI, host: VersionHost, { env = process.en
       managed.activate();
     },
     async retire() {
-      managed.retire();
+      await managed.retire();
     },
   };
 }
