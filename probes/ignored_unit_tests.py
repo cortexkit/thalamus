@@ -261,6 +261,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_a_turn_end_steer_starts_its_own_run_without_another_send",
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_two_untaken_steers_at_stop_start_one_ordered_run",
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_a_taken_steer_stays_with_the_ending_run",
+    "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_extension_abort_does_not_end_its_process",  # Needs real Pi, Node, and Python.
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_a_queued_send_still_waits_for_the_ending_run",
     # The same setup with the module's vault relay and a stand-in vault behind it: the
     # head's stand-in auth plugin reads its share through the accessor the extension

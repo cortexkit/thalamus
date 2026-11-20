@@ -100,7 +100,26 @@ impl PiHeadHost {
             .unwrap()
             .values()
             .filter_map(Weak::upgrade)
-            .find(|g| g.request.key == key && g.native_id().as_deref() == Some(&session.0))
+            .find(|g| g.request.key == key && g.bound_id().as_deref() == Some(&session.0))
+    }
+
+    pub(crate) fn unlanded_generation(
+        &self,
+        key: &str,
+        generation: &str,
+    ) -> std::collections::BTreeSet<String> {
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|bound| {
+                bound
+                    .rpc
+                    .as_ref()
+                    .is_some_and(|(hash, _)| hash == generation)
+            })
+            .map(|bound| bound.handed.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub(crate) fn forget_on_demand_binding(&self, generation: &Generation) {

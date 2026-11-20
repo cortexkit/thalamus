@@ -533,12 +533,14 @@ pub(crate) const STOP_BOUND: Duration = Duration::from_secs(20);
 /// own digest), the launch token, the holder's endpoint and the relay's address and token.
 /// Pi's executable is covered by its content and the `package.json` of the package it
 /// belongs to, so a Pi release whose entry point didn't change still counts as a change.
-pub(crate) fn launch_facts(
-    record: &HeadRecord,
-    hosted: &HostedHeadsConfig,
-    home: &Path,
-    relay: bool,
-) -> Result<Value, String> {
+fn program_revision(settings: &Settings) -> Result<String, String> {
+    Ok(crate::holder::digest::launch_digest(&program_facts(
+        &settings.hosted,
+        &settings.home,
+    )?))
+}
+
+fn program_facts(hosted: &HostedHeadsConfig, home: &Path) -> Result<Value, String> {
     use crate::holder::digest::{content_digest, file_digest};
     let pi = std::fs::canonicalize(&hosted.pi)
         .map_err(|error| format!("Pi's executable {}: {error}", hosted.pi.display()))?;
@@ -551,9 +553,25 @@ pub(crate) fn launch_facts(
         .transpose()?;
     let auth = anthropic_auth_package(home)?;
     Ok(serde_json::json!({
-        "kind": "pi",
         "executable": file_digest(&pi).map_err(|error| format!("Pi's executable: {error}"))?,
         "package": package,
+        "auth_package": {
+            "path": auth,
+            "content": content_digest(&auth).map_err(|error| format!("anthropic-auth: {error}"))?,
+        },
+    }))
+}
+
+pub(crate) fn launch_facts(
+    record: &HeadRecord,
+    hosted: &HostedHeadsConfig,
+    home: &Path,
+    relay: bool,
+) -> Result<Value, String> {
+    use crate::holder::digest::file_digest;
+    let mut facts = program_facts(hosted, home)?;
+    let rest = serde_json::json!({
+        "kind": "pi",
         // A head whose Pi runs without Node (a test's stand-in) has none to cover.
         "node": file_digest(&hosted.node.join("node")).ok(),
         "session_file": record.session_file,
@@ -564,11 +582,12 @@ pub(crate) fn launch_facts(
         ),
         "home": home,
         "auth_file": home.join(".pi/agent/anthropic-auth.json"),
-        "auth_package": {
-            "path": auth,
-            "content": content_digest(&auth).map_err(|error| format!("anthropic-auth: {error}"))?,
-        },
-    }))
+    });
+    facts
+        .as_object_mut()
+        .unwrap()
+        .extend(rest.as_object().unwrap().clone());
+    Ok(facts)
 }
 
 /// The digests a launch of `record`'s head records, and a start expects of it held: its
@@ -765,6 +784,7 @@ async fn supervise(
     mut stopped: watch::Receiver<Halt>,
     sessions: Arc<on_demand::Supervisor>,
 ) {
+    let maintenance = tokio::spawn(sessions.clone().maintain());
     let records = folder(&settings.data);
     let mut running: BTreeMap<String, Running> = BTreeMap::new();
     let mut reported = BTreeSet::new();
@@ -860,6 +880,7 @@ async fn supervise(
     };
     futures_util::future::join_all(running.into_values().map(|head| head.halt(how))).await;
     let _ = startup.await;
+    let _ = maintenance.await;
     sessions.settled().await;
 }
 

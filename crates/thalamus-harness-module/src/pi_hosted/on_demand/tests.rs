@@ -622,6 +622,7 @@ async fn pi_session_a_ready_but_uncommitted_launch_is_not_a_room_victim() {
     assert!(a.report_order("credential", &order()));
     pending.ready().await.unwrap();
     // The stored session looks idle, but this launch's caller hasn't committed.
+    rig.supervisor.park_idle(Duration::ZERO).await;
     refused(
         rig.supervisor.start(rig.request("beta"), || 1).await,
         "pi_sessions_full",

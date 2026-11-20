@@ -2815,6 +2815,23 @@ fn pi_aborted(id: &str, after_ms: u64) -> Value {
     )
 }
 
+#[tokio::test]
+async fn pi_a_live_turn_abort_is_host_interrupted() {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let runner = runner(&f);
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    store_entries(&f, &handed.key, &[pi_user("user", 10, "hello")]).await;
+    store_entries(&f, &handed.key, &[pi_aborted("aborted", 20)]).await;
+    f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
+    f.pi.until_busy(Some(false)).await;
+    runner.host_reported(&handed.key).await;
+    let end = run_end(&runner, &handed.core, &json!(handed.run)).await;
+    assert_eq!(end["state"], "interrupted", "{end}");
+    assert_eq!(end["reason"], "host_interrupted", "{end}");
+}
+
 /// Pi stores the journal `entries`, each as the child of the journal's newest entry,
 /// and the module takes them in from the journal, as it does when a turn ends. A
 /// delivery among them lands before the runner stores them.

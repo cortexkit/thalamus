@@ -2990,7 +2990,17 @@ impl Runner {
                         && reply_outcome
                             .as_ref()
                             .is_some_and(|(state, _)| state == "error");
-                    match reply_outcome.filter(|_| !failed_reply_waits) {
+                    match reply_outcome.filter(|(outcome, _)| {
+                        !failed_reply_waits
+                            && !(outcome == "interrupted"
+                                && matches!(
+                                    host_endings.get(&run.run_id),
+                                    Some(host::TurnEnding::Interrupted)
+                                )
+                                && refusal_error
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| *id == run.run_id))
+                    }) {
                         Some(found) if state == host::HostState::Idle || later_started => {
                             Some(found)
                         }
@@ -3038,7 +3048,7 @@ impl Runner {
                         None if (state == host::HostState::Idle
                             || matches!(
                                 host_endings.get(&run.run_id),
-                                Some(host::TurnEnding::Failed(_))
+                                Some(host::TurnEnding::Failed(_) | host::TurnEnding::Interrupted)
                             ))
                             && refusal_error
                                 .as_ref()
@@ -4088,7 +4098,12 @@ impl Runner {
         // `park_if_idle` stops an idle private host once the session has been quiet for
         // the idle wait; a host event since moves that time on, and an early visit only
         // finds it again. Past it, the host wasn't idle yet: ask again each tick.
-        if !session.parked() && !session.head() && live && session.host.is_some() {
+        if !session.parked()
+            && !session.head()
+            && live
+            && session.host.is_some()
+            && !self.supervises_idle_parking(&session.harness)
+        {
             #[cfg(test)]
             super::tests_sweep_cost::count(
                 "now/idle_wait",

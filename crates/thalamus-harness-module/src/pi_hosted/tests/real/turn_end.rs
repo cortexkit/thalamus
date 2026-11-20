@@ -1,5 +1,53 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_extension_abort_does_not_end_its_process() {
+    let rig = rig().await;
+    let auth = rig
+        .home
+        .join("auth/node_modules/@cortexkit/pi-anthropic-auth/index.js");
+    std::fs::write(
+        auth,
+        r#"export default function (pi) {
+  pi.on("message_start", (event, ctx) => {
+    if (event.message.role === "user" && JSON.stringify(event.message).includes("LOCAL_ABORT")) {
+      ctx.abort();
+    }
+  });
+}"#,
+    )
+    .unwrap();
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let pid = running_pid(&rig.data).unwrap();
+    let first = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id":"abort","prompt":"LOCAL_ABORT"}),
+    )
+    .await;
+    let end = ended(&runner, &core, &first["run_id"], 30).await;
+    assert_eq!(end["state"], "interrupted", "{end}");
+    assert_eq!(end["reason"], "host_interrupted", "{end}");
+
+    let next = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id":"next","prompt":"AFTER_LOCAL_STOP"}),
+    )
+    .await;
+    rig.requested("AFTER_LOCAL_STOP").await;
+    assert_eq!(
+        ended(&runner, &core, &next["run_id"], 30).await["state"],
+        "completed"
+    );
+    assert_eq!(running_pid(&rig.data), Some(pid));
+    hosted.shutdown().await;
+}
+
 pub(super) async fn delivered_turn(
     _rig: &Rig,
     runner: &crate::runner::Runner,

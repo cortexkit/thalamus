@@ -170,109 +170,168 @@ impl Runner {
                 continue;
             };
             let _guard = self.lock(&session_ref).await;
-            let stopping_for_update =
-                self.host_drain_phase(&read) == Some(super::host_drain::Phase::Stopping);
             let withdrawn = match next {
                 Some(next) => self.withdraw_unstored(&session_ref, &read, next).await?,
                 None => BTreeSet::new(),
             };
-            let unknown = self.settle_handed(&session_ref, &withdrawn)?;
-            let now = self.now();
-            // Taken before the store's writer, as every ledger change takes it, and only
-            // when this write changes receipts.
-            let ledger = if withdrawn.is_empty() {
-                None
-            } else {
-                Some(self.ledger.lock().map_err(|_| "ledger mutex poisoned")?)
-            };
-            let mut notices = Vec::new();
-            // An empty patch: the runs change inside the write, the record not at all.
-            let written = self.write_patch(
+            ended.extend(self.end_held_session(
                 &session_ref,
-                &record_patch::RecordPatch::between(&read, &read),
-                |tx, session| {
-                    let mut ended = Vec::new();
-                    if !host.runs(session) {
-                        return Ok(ended);
-                    }
-                    let mut proven = BTreeSet::new();
-                    if let Some(ledger) = &ledger {
-                        for id in &withdrawn {
-                            if let Some(notice) = tx.never_forwarded(ledger, id, now)? {
-                                notices.push(notice);
-                                proven.insert(id.clone());
-                            }
-                        }
-                    }
-                    let mut sends: Vec<SendRecord> = tx.sends()?;
-                    let mut runs: Vec<RunRecord> = tx.runs()?;
-                    for run in runs.iter_mut() {
-                        if run.lineage != session.lineage || run.terminal() {
-                            continue;
-                        }
-                        if run.state == "pending" {
-                            // Only a run whose prompt went to the ended host: one still
-                            // waiting in the ledger lands on the next host.
-                            let Some(send) = sends.iter_mut().find(|send| {
-                                send.run_id == run.run_id
-                                    && send.send_id == run.send_id
-                                    && unknown.contains(&send.delivery_id)
-                            }) else {
-                                continue;
-                            };
-                            if send.delivered.is_none() {
-                                send.delivered = Some(Delivered::new("unknown"));
-                                tx.put_send(&send.send_id, send)?;
-                                tx.event(json!({"event": "delivered",
-                                    "send_id": send.send_id, "as": "unknown"}));
-                            }
-                        }
-                        run.state = "interrupted".into();
-                        run.reason = Some(reason.to_owned());
-                        run.ended_at = Some(now);
-                        tx.put_run(&run.run_id, &*run)?;
-                        tx.event(json!({"event": "run_ended", "run_id": run.run_id,
-                            "state": run.state, "reason": run.reason}));
-                        ended.push(run.run_id.clone());
-                    }
-                    for send in sends.iter_mut().filter(|send| {
-                        send.lineage == session.lineage && send.state == SendState::Accepted
-                    }) {
-                        // A steer accepted just before the stop fence could still be
-                        // waiting for its first hand-over. The dead turn cannot take it.
-                        let never_handed = stopping_for_update
-                            && send.delivery == "steer"
-                            && send.prompt.is_some()
-                            && tx.delivery_receipt(&send.delivery_id)?.is_none();
-                        if proven.contains(&send.delivery_id) || never_handed {
-                            hand_over_withdrawn(
-                                tx,
-                                &session_ref,
-                                session,
-                                send,
-                                &mut runs,
-                                now,
-                                never_handed,
-                            )?;
-                        }
-                    }
-                    Ok(ended)
-                },
-            )?;
-            drop(ledger);
-            if let Some((_, runs)) = written {
-                for notice in notices {
-                    notice.publish();
-                }
-                if !runs.is_empty() {
-                    self.dispatched_calls.forget(&session_ref);
-                    tracing::warn!(target: "runner", session_ref, reason, runs = ?runs,
-                        "the runs on an ended held host end interrupted");
-                }
-                ended.extend(runs);
-            }
+                &read,
+                reason,
+                &withdrawn,
+                Some(host),
+            )?);
         }
         Ok(ended)
+    }
+
+    /// The holder has proved its private host gone. Unlike a requested park, this
+    /// transition must also settle a busy session. Match the stored host identity,
+    /// not the native session id (which the replacement can reuse).
+    pub(crate) async fn park_exited_generation(
+        &self,
+        reference: &str,
+        key: &str,
+        generation: &str,
+        reason: &str,
+        unlanded: &BTreeSet<String>,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(reference).await;
+        let Some(session) = self
+            .store
+            .snapshot(reference, |tx| tx.session::<SessionRecord>())?
+            .filter(|session| {
+                session.key == key
+                    && !session.parked
+                    && session.ended_reason.is_none()
+                    && session.expired_at.is_none()
+                    && session
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| host.host.id.0 == generation)
+            })
+        else {
+            return Ok(());
+        };
+        self.end_held_session(reference, &session, reason, unlanded, None)?;
+        self.forget_host_activity(reference);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    // The caller holds the session guard. For a private process, the parked flag,
+    // cleared handle and settled runs must become visible in the same write.
+    fn end_held_session(
+        &self,
+        session_ref: &str,
+        read: &SessionRecord,
+        reason: &str,
+        withdrawn: &BTreeSet<String>,
+        shared: Option<&HeldHost>,
+    ) -> Result<Vec<String>, Error> {
+        let stopping_for_update =
+            self.host_drain_phase(read) == Some(super::host_drain::Phase::Stopping);
+        let unknown = self.settle_handed(session_ref, withdrawn)?;
+        let now = self.now();
+        // Taken before the store's writer, as every ledger change takes it, and only
+        // when this write changes receipts.
+        let ledger = if withdrawn.is_empty() {
+            None
+        } else {
+            Some(self.ledger.lock().map_err(|_| "ledger mutex poisoned")?)
+        };
+        let mut notices = Vec::new();
+        let mut after = read.clone();
+        if shared.is_none() {
+            after.host = None;
+            after.parked = true;
+            after.parked_recovery = false;
+        }
+        let written = self.write_patch(
+            session_ref,
+            &record_patch::RecordPatch::between(read, &after),
+            |tx, session| {
+                let mut ended = Vec::new();
+                if shared.is_some_and(|host| !host.runs(session)) {
+                    return Ok(ended);
+                }
+                let mut proven = BTreeSet::new();
+                if let Some(ledger) = &ledger {
+                    for id in withdrawn {
+                        if let Some(notice) = tx.never_forwarded(ledger, id, now)? {
+                            notices.push(notice);
+                            proven.insert(id.clone());
+                        }
+                    }
+                }
+                let mut sends: Vec<SendRecord> = tx.sends()?;
+                let mut runs: Vec<RunRecord> = tx.runs()?;
+                for run in runs.iter_mut() {
+                    if run.lineage != session.lineage || run.terminal() {
+                        continue;
+                    }
+                    if run.state == "pending" {
+                        // Only a run whose prompt went to the ended host: one still
+                        // waiting in the ledger lands on the next host.
+                        let Some(send) = sends.iter_mut().find(|send| {
+                            send.run_id == run.run_id
+                                && send.send_id == run.send_id
+                                && unknown.contains(&send.delivery_id)
+                        }) else {
+                            continue;
+                        };
+                        if send.delivered.is_none() {
+                            send.delivered = Some(Delivered::new("unknown"));
+                            tx.put_send(&send.send_id, send)?;
+                            tx.event(json!({"event": "delivered",
+                                    "send_id": send.send_id, "as": "unknown"}));
+                        }
+                    }
+                    run.state = "interrupted".into();
+                    run.reason = Some(reason.to_owned());
+                    run.ended_at = Some(now);
+                    tx.put_run(&run.run_id, &*run)?;
+                    tx.event(json!({"event": "run_ended", "run_id": run.run_id,
+                            "state": run.state, "reason": run.reason}));
+                    ended.push(run.run_id.clone());
+                }
+                for send in sends.iter_mut().filter(|send| {
+                    send.lineage == session.lineage && send.state == SendState::Accepted
+                }) {
+                    // A steer accepted just before the stop fence could still be
+                    // waiting for its first hand-over. The dead turn cannot take it.
+                    let never_handed = stopping_for_update
+                        && send.delivery == "steer"
+                        && send.prompt.is_some()
+                        && tx.delivery_receipt(&send.delivery_id)?.is_none();
+                    if proven.contains(&send.delivery_id) || never_handed {
+                        hand_over_withdrawn(
+                            tx,
+                            session_ref,
+                            session,
+                            send,
+                            &mut runs,
+                            now,
+                            never_handed,
+                        )?;
+                    }
+                }
+                Ok(ended)
+            },
+        )?;
+        drop(ledger);
+        if let Some((_, runs)) = written {
+            for notice in notices {
+                notice.publish();
+            }
+            if !runs.is_empty() {
+                self.dispatched_calls.forget(session_ref);
+                tracing::warn!(target: "runner", session_ref, reason, runs = ?runs,
+                        "the runs on an ended held host end interrupted");
+            }
+            return Ok(runs);
+        }
+        Ok(Vec::new())
     }
 
     /// The deliveries of `session_ref`'s sends still handed to the ended host, or given an

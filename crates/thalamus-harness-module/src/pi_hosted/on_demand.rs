@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::{record, Attached, Halt, HolderRecord, Settings};
+use super::{program_revision, record, Attached, Halt, HolderRecord, Settings};
 use crate::pi_hosted::rpc::PiRpc;
 use crate::pi_hosted::sessions::SessionPaths;
 use crate::runner::{host::Launch, Runner};
@@ -73,12 +73,14 @@ pub struct Generation {
     hash: String,
     state: watch::Sender<State>,
     holder: OnceLock<HolderRecord>,
+    program_revision: OnceLock<String>,
     rpc: OnceLock<Arc<PiRpc>>,
     pub(crate) open_metadata: OnceLock<OpenMetadata>,
     pub(crate) opening_credential: OnceLock<String>,
     first_watch: std::sync::atomic::AtomicBool,
     pub(crate) empty_outbox_drained: std::sync::atomic::AtomicBool,
     stopped: watch::Sender<Option<bool>>,
+    recorded: watch::Sender<Option<bool>>,
     cleaned: watch::Sender<bool>,
 }
 
@@ -97,12 +99,14 @@ impl Generation {
                 refusal: false,
             }),
             holder: OnceLock::new(),
+            program_revision: OnceLock::new(),
             rpc: OnceLock::new(),
             open_metadata: OnceLock::new(),
             opening_credential: OnceLock::new(),
             first_watch: true.into(),
             empty_outbox_drained: false.into(),
             stopped: watch::Sender::new(None),
+            recorded: watch::Sender::new(None),
             cleaned: watch::Sender::new(false),
         }
     }
@@ -150,6 +154,14 @@ impl Generation {
         let state = self.state.borrow();
         (state.phase != Phase::Retired).then_some(())?;
         state.opened.as_ref().map(|open| open.id.clone())
+    }
+
+    pub(crate) fn bound_id(&self) -> Option<String> {
+        self.state
+            .borrow()
+            .opened
+            .as_ref()
+            .map(|open| open.id.clone())
     }
 
     pub(crate) fn take_first_watch(&self) -> bool {
@@ -264,8 +276,17 @@ impl Generation {
         if !self.retire("parked", false) {
             return Ok(false);
         }
+        self.prove_stopped().await.map(|()| true)
+    }
+
+    pub(crate) async fn stop_owned(&self) -> Result<(), crate::Error> {
+        self.retire("session_stopped", false);
+        self.prove_stopped().await
+    }
+
+    async fn prove_stopped(&self) -> Result<(), crate::Error> {
         if self.wait_stopped().await {
-            Ok(true)
+            Ok(())
         } else {
             Err("the holder and its Pi are not proven gone".into())
         }
@@ -363,6 +384,8 @@ impl PendingLaunch {
         flush_order: impl Future<Output = ()> + Send + 'static,
         activated: impl FnOnce() + Send + 'static,
     ) -> bool {
+        self.committed = true;
+        self.generation.recorded.send_replace(Some(true));
         if !self.generation.state.send_if_modified(|state| {
             if state.phase != Phase::Reserved || state.order.is_none() {
                 return false;
@@ -372,7 +395,6 @@ impl PendingLaunch {
         }) {
             return false;
         }
-        self.committed = true;
         let generation = self.generation.clone();
         tokio::spawn(async move {
             flush_order.await;
@@ -394,6 +416,7 @@ impl Drop for PendingLaunch {
     fn drop(&mut self) {
         if !self.committed {
             self.generation.retire("launch_abandoned", false);
+            self.generation.recorded.send_replace(Some(false));
         }
     }
 }
@@ -702,6 +725,69 @@ impl Supervisor {
         }
     }
 
+    pub(super) async fn maintain(self: Arc<Self>) {
+        let mut halt = self.halt.clone();
+        loop {
+            let minutes = crate::settings::read(&crate::settings::user_path())
+                .unwrap_or_default()
+                .pi
+                .idle_stop_minutes;
+            tokio::select! {
+                _ = halt.wait_for(|halt| *halt != Halt::Run) => break,
+                _ = self.park_idle(Duration::from_secs(u64::from(minutes) * 60)) => {},
+            }
+            tokio::select! {
+                _ = halt.wait_for(|halt| *halt != Halt::Run) => break,
+                _ = tokio::time::sleep(self.settings.poll) => {},
+            }
+        }
+    }
+
+    async fn park_idle(&self, idle: Duration) {
+        let Some(runner) = self.runner() else { return };
+        let candidates: Vec<_> = self
+            .room
+            .lock()
+            .unwrap()
+            .slots
+            .values()
+            .filter(|slot| !slot.claimed && slot.generation.is_active())
+            .map(|slot| slot.generation.clone())
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        // Both inputs are shared by every launch. Measure once per pass, not
+        // once per session, and keep the listed heads' drain independent.
+        let settings = self.settings.clone();
+        let revision = tokio::task::spawn_blocking(move || program_revision(&settings))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let due = runner.now().saturating_sub(idle.as_millis() as u64);
+        for candidate in candidates {
+            let request = &candidate.request;
+            let reference = &request.launch.session_ref;
+            let id = candidate.id();
+            let Some(since) = runner.room_idle_since(reference, &request.key, id) else {
+                continue;
+            };
+            let outdated = revision
+                .as_ref()
+                .zip(candidate.program_revision.get())
+                .is_some_and(|(now, then)| now != then);
+            if outdated || since <= due {
+                let cutoff = (!outdated).then_some(due);
+                if let Err(error) = runner
+                    .park_idle_host_generation(reference, &request.key, id, cutoff)
+                    .await
+                {
+                    tracing::warn!(target: "pi_hosted", key = %request.key, %error, "idle Pi could not be parked");
+                }
+            }
+        }
+    }
+
     fn forget(&self, generation: &Arc<Generation>, clean_secret: bool) {
         self.settings.host.forget_on_demand_binding(generation);
         self.settings
@@ -813,31 +899,101 @@ impl Supervisor {
             Some(found) => self.wait_gone(found, super::STOP_BOUND).await,
         };
         if gone {
-            self.forget(&generation, found.is_some());
-        }
-        generation.stopped.send_replace(Some(gone));
-        if gone {
-            if found.is_some() {
-                // Stop has already answered; no session guard awaits this call.
-                self.clean_secret(&generation).await;
-            } else {
-                generation.cleaned.send_replace(true);
-            }
-        }
-        // A failed stop keeps counting, but an eventual exit frees the slot.
-        // There's no restart loop, even when a holder unexpectedly exits.
-        if !gone {
+            self.finish_gone(&generation, attached.as_deref(), found, &reason)
+                .await;
+        } else {
+            generation.stopped.send_replace(Some(false));
+            // A failed stop keeps counting until the holder is proven gone.
             let found = found.expect("only a spawned holder can remain");
             loop {
                 if *halt.borrow() != Halt::Run {
                     break;
                 }
                 if self.wait_gone(found, Duration::from_secs(1)).await {
-                    self.forget(&generation, true);
-                    self.clean_secret(&generation).await;
+                    self.finish_gone(&generation, attached.as_deref(), Some(found), &reason)
+                        .await;
                     break;
                 }
             }
+        }
+    }
+
+    async fn finish_gone(
+        &self,
+        generation: &Arc<Generation>,
+        attached: Option<&Attached>,
+        found: Option<&HolderRecord>,
+        stop: &str,
+    ) {
+        let running = *self.halt.borrow() == Halt::Run;
+        let reference = &generation.request.launch.session_ref;
+        let key = &generation.request.key;
+        let unexpected = !matches!(stop, "parked" | "session_stopped" | "module_stopping");
+        let mut unlanded = BTreeSet::new();
+        if running && unexpected && *generation.recorded.borrow() == Some(true) {
+            if let Some(endpoint) = self.endpoint().and_then(|endpoint| endpoint.upgrade()) {
+                // No more journal writes are possible. Use the normal landing check
+                // before we discard this generation's in-memory handoffs.
+                if endpoint.take_in(reference, false).await.is_ok() {
+                    unlanded = self.host().unlanded_generation(key, generation.id());
+                }
+            }
+        }
+        let recorded = *generation.recorded.borrow();
+        let reason = exit_reason(attached);
+        if running && unexpected && recorded == Some(true) {
+            // Finish the runner transition before removing the binding. Until then,
+            // an observer must still see a holder-managed session, not a missing host.
+            self.settle_exit(generation, reason, &unlanded).await;
+        }
+        self.forget(generation, found.is_some());
+        generation.stopped.send_replace(Some(true));
+        if found.is_some() {
+            self.clean_secret(generation).await;
+        } else {
+            generation.cleaned.send_replace(true);
+        }
+        if !running || stop == "session_stopped" || (unexpected && recorded == Some(true)) {
+            return;
+        }
+        // A record write can have been in flight when Pi exited. Unlike readiness,
+        // settling its exit must wait for the store's commit or the lease's drop.
+        if !*generation
+            .recorded
+            .subscribe()
+            .wait_for(Option::is_some)
+            .await
+            .expect("generation owns the sender")
+            .as_ref()
+            .expect("disposition ready")
+        {
+            return;
+        }
+        self.settle_exit(generation, reason, &unlanded).await;
+    }
+
+    async fn settle_exit(
+        &self,
+        generation: &Generation,
+        reason: &str,
+        unlanded: &BTreeSet<String>,
+    ) {
+        let reference = &generation.request.launch.session_ref;
+        let key = &generation.request.key;
+        while let Some(runner) = self.runner() {
+            match runner
+                .park_exited_generation(reference, key, generation.id(), reason, unlanded)
+                .await
+            {
+                Ok(()) => break,
+                Err(error) => {
+                    tracing::warn!(target: "pi_hosted", %key, %error, "could not settle the ended Pi generation; retrying")
+                }
+            }
+            if *self.halt.borrow() != Halt::Run {
+                break;
+            }
+            tokio::time::sleep(self.settings.reask).await;
         }
     }
 
@@ -866,10 +1022,20 @@ impl Supervisor {
     }
 }
 
+fn exit_reason(attached: Option<&Attached>) -> &'static str {
+    use crate::runner::held_ends;
+    match attached.and_then(Attached::ended) {
+        Some(super::End::Exit(exit)) => held_ends::reason_of(Some(exit.reason)),
+        Some(super::End::Lost(_)) => held_ends::HOLDER_LOST,
+        None => held_ends::reason_of(None),
+    }
+}
+
 impl Supervisor {
     async fn spawn(&self, generation: &Generation, token: &str) -> Result<Arc<Attached>, String> {
         let settings = &self.settings;
         let request = &generation.request;
+        let _ = generation.program_revision.set(program_revision(settings)?);
         let input = super::session_launch_for(&request.paths.session_file, settings, token)?;
         let held = thalamus_harness_pi::host::prepare_held_session(
             input,

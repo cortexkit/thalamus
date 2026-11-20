@@ -484,7 +484,11 @@ impl Runner {
                     self.relaunch_failed(reference, &mut current, &failure.reason, None)?;
                     return Ok(Some(current));
                 }
-                return Err(Refusal::transient("parked host could not be resumed"));
+                return Err(Refusal::new(
+                    cortexkit_role_llm_runner::errors::TRANSIENT,
+                    "parked host could not be resumed",
+                    Some(json!({"host_error": failure.reason})),
+                ));
             }
             session.relaunch_failure = None;
             session.parked = false;
@@ -532,7 +536,11 @@ impl Runner {
                     return Ok(Some(session));
                 }
                 self.host_waiting(reference, Some("host_start_failed"))?;
-                return Err(Refusal::transient("parked host could not be resumed"));
+                return Err(Refusal::new(
+                    cortexkit_role_llm_runner::errors::TRANSIENT,
+                    "parked host could not be resumed",
+                    Some(json!({"host_error": failure.reason})),
+                ));
             }
             session.relaunch_failure = None;
             session.parked = false;
@@ -705,6 +713,12 @@ impl Runner {
     /// `None` once its idle wait has passed, else the time of the runner's clock at which
     /// it passes. A host event since moves that time on, so it is a lower bound.
     pub(super) fn idle_wait_ends(&self, reference: &str, last_activity: u64) -> Option<u64> {
+        let quiet_since = self.quiet_since(reference, last_activity);
+        (self.now().saturating_sub(quiet_since) < self.lifecycle.idle_ms)
+            .then(|| quiet_since.saturating_add(self.lifecycle.idle_ms))
+    }
+
+    fn quiet_since(&self, reference: &str, last_activity: u64) -> u64 {
         let event_at = self
             .lifecycle
             .sessions
@@ -712,10 +726,7 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .get(reference)
             .map_or(0, |activity| activity.event_at);
-        let quiet_since = last_activity.max(event_at);
-        // The same comparison `park_if_idle` makes.
-        (self.now().saturating_sub(quiet_since) < self.lifecycle.idle_ms)
-            .then(|| quiet_since.saturating_add(self.lifecycle.idle_ms))
+        last_activity.max(event_at)
     }
 
     /// Whether a cut's marker is still to be written for the session, which holds its
@@ -749,17 +760,14 @@ impl Runner {
         if session.key != key
             || session.head
             || session.parked
+            || session.ended_reason.is_some()
+            || session.expired_at.is_some()
             || !self.serves_generation(&session, generation)
             || !self.quiescent(reference)
         {
             return None;
         }
-        let activity = self.lifecycle.sessions.lock().unwrap();
-        Some(
-            session
-                .last_activity
-                .max(activity.get(reference).map_or(0, |a| a.event_at)),
-        )
+        Some(self.quiet_since(reference, session.last_activity))
     }
 
     fn serves_generation(&self, session: &SessionRecord, generation: &str) -> bool {
@@ -777,11 +785,28 @@ impl Runner {
         key: &str,
         generation: &str,
     ) -> Result<bool, Error> {
+        self.park_idle_host_generation(reference, key, generation, None)
+            .await
+    }
+
+    pub(crate) async fn park_idle_host_generation(
+        &self,
+        reference: &str,
+        key: &str,
+        generation: &str,
+        quiet_at_or_before: Option<u64>,
+    ) -> Result<bool, Error> {
         let mut guard = Some(self.lock(reference).await);
         let Some(mut session) = self.session(reference).map_err(|error| error.message)? else {
             return Ok(false);
         };
-        if session.key != key || !self.serves_generation(&session, generation) {
+        if session.key != key
+            || session.ended_reason.is_some()
+            || session.expired_at.is_some()
+            || !self.serves_generation(&session, generation)
+            || quiet_at_or_before
+                .is_some_and(|due| self.quiet_since(reference, session.last_activity) > due)
+        {
             return Ok(false);
         }
         self.park_quiescent_bound(reference, &mut session, &mut guard, false, Some(generation))
@@ -972,6 +997,7 @@ impl Runner {
             || session.head()
             || session.ended_reason.is_some()
             || session.host.is_none()
+            || self.supervises_idle_parking(&session.harness)
         {
             return Ok(updated);
         }
@@ -1017,6 +1043,12 @@ impl Runner {
                 .await?;
         }
         Ok(Some(super::sweep::SweepSession::from(&full)))
+    }
+
+    pub(super) fn supervises_idle_parking(&self, harness: &str) -> bool {
+        self.hosts
+            .get(harness)
+            .is_some_and(|host| host.supervises_idle_parking())
     }
 }
 

@@ -171,12 +171,18 @@ impl SessionRig {
         opened: &Value,
         credential: &Value,
     ) -> (u16, Value) {
+        let names: Vec<_> = opened["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| &tool["name"])
+            .collect();
         self.exchange(
             generation,
             id,
             WATCH,
             json!({"after_seq":0, "session_token":credential,
-            "tool_order":{"generation":opened["surface_generation"],"names":[]}}),
+                "tool_order":{"generation":opened["surface_generation"],"names":names}}),
         )
         .await
     }
@@ -192,6 +198,437 @@ impl SessionRig {
             .await
             .unwrap();
     }
+
+    async fn attach_send(
+        &self,
+        mut send: tokio::task::JoinHandle<Result<String, Refusal>>,
+        old: Option<&str>,
+    ) -> (Arc<Generation>, u32, String) {
+        let (generation, pid, token) = self.await_spawn(old, &mut send).await;
+        let (status, opened) = self.open(&generation, &token, "native-id").await;
+        assert_eq!(status, 200, "{opened}");
+        assert_eq!(
+            self.exchange(&generation, "native-id", PI_OUTBOX, json!({"entries":[]}))
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            self.order(&generation, "native-id", &opened, &opened["session_token"])
+                .await
+                .0,
+            503
+        );
+        tokio::time::timeout(WAIT, send)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        until(|| generation.is_active().then_some(())).await;
+        (generation, pid, token)
+    }
+
+    async fn first_prompt(&self) -> (Arc<Generation>, u32, String) {
+        let launched = self
+            .attach_send(
+                self.send(
+                    json!({"send_id":"first", "prompt":"first prompt", "tools":[]}),
+                    None,
+                ),
+                None,
+            )
+            .await;
+        let (generation, pid, _) = &launched;
+        tokio::time::timeout(WAIT, async {
+            while !self.rpc(generation, *pid).contains("\"type\":\"prompt\"") {
+                self.runner.host_reported(&self.reference).await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        launched
+    }
+
+    async fn journal_prompt(&self, generation: &Generation, finished: bool) {
+        let header =
+            json!({"type":"session", "version":3, "id":"native-id", "cwd":generation.working_dir});
+        let at = crate::now().0;
+        let timestamp = crate::runner::store::entry_codec::pi::timestamp(at);
+        let user = json!({"type":"message", "id":"user", "parentId":null, "timestamp":timestamp,
+            "message":{"role":"user", "content":[{"type":"text", "text":"first prompt"}], "timestamp":at}});
+        let reply = json!({"type":"message", "id":"reply", "parentId":"user", "timestamp":timestamp,
+            "message":{"role":"assistant", "content":[{"type":"text", "text":"done"}], "timestamp":at,
+                "stopReason":"stop", "provider":"mock", "model":"stand-in"}});
+        let mut rows = format!("{header}\n{user}\n");
+        if finished {
+            rows.push_str(&format!("{reply}\n"));
+        }
+        std::fs::write(&generation.request.paths.session_file, rows).unwrap();
+        self.fixture
+            .endpoint
+            .take_in(&self.reference, false)
+            .await
+            .unwrap();
+        self.runner.host_reported(&self.reference).await;
+    }
+
+    async fn status(&self, id: &str) -> Value {
+        open_tests::call_as(
+            &self.runner,
+            &self.binding,
+            "session.send_status",
+            json!({"send_id":id}),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn pi_session_idle_stop_keeps_busy_holders_and_wakes_on_its_same_file() {
+    let rig = SessionRig::new();
+    let (first, pid, _) = rig.first_prompt().await;
+    // A held prompt and an active run are both reasons not to stop this process.
+    rig.supervisor.park_idle(Duration::ZERO).await;
+    assert!(alive(pid));
+    rig.journal_prompt(&first, false).await;
+    let run = rig.status("first").await["run_id"].clone();
+    assert_eq!(
+        rig.runner
+            .run_origin(&rig.reference, run.as_str().unwrap())
+            .unwrap()
+            .1,
+        "active"
+    );
+    rig.supervisor.park_idle(Duration::ZERO).await;
+    assert!(alive(pid));
+
+    rig.journal_prompt(&first, true).await;
+    let end = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    rig.supervisor.park_idle(Duration::from_secs(60)).await;
+    assert!(alive(pid), "Pi stopped before the idle delay");
+    rig.supervisor.park_idle(Duration::ZERO).await;
+    assert!(!alive(pid));
+    assert!(rig.runner.session(&rig.reference).unwrap().unwrap().parked);
+    let (second, pid, _) = rig
+        .attach_send(
+            rig.send(json!({"send_id":"next", "prompt":"wake"}), None),
+            Some(first.id()),
+        )
+        .await;
+    assert_eq!(
+        second.request.paths.session_file,
+        first.request.paths.session_file
+    );
+    assert!(alive(pid));
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn pi_session_program_update_parks_at_next_idle_and_uses_new_program() {
+    let rig = SessionRig::new();
+    let (first, pid, _) = rig.first_prompt().await;
+    let program = &rig.supervisor.settings.hosted.pi;
+    let replacement = program.with_file_name("new-pi");
+    let source = RESPONDING_PI.replace(
+        "while IFS",
+        "printf updated > \"$PWD/updated-$$\"\nwhile IFS",
+    );
+    thalamus_harness::test_support::write_executable(&replacement, source.as_bytes()).unwrap();
+    std::fs::rename(replacement, program).unwrap();
+    rig.supervisor.park_idle(Duration::from_secs(3600)).await;
+    assert!(alive(pid), "a program update interrupted a held delivery");
+    rig.journal_prompt(&first, true).await;
+    rig.supervisor.park_idle(Duration::from_secs(3600)).await;
+    assert!(!alive(pid), "the idle holder outlived a program update");
+    let (second, pid, _) = rig
+        .attach_send(
+            rig.send(json!({"send_id":"next", "prompt":"wake"}), None),
+            Some(first.id()),
+        )
+        .await;
+    assert!(second.working_dir.join(format!("updated-{pid}")).is_file());
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn pi_session_unexpected_exit_parks_but_an_old_notice_cannot_park_its_replacement() {
+    let rig = SessionRig::new();
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    let run = rig.status("first").await["run_id"].clone();
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(pid as i32).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+    until(|| {
+        rig.runner
+            .session(&rig.reference)
+            .unwrap()
+            .filter(|record| record.parked && record.host.is_none())
+    })
+    .await;
+    let ended = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
+    assert_eq!(ended["state"], "interrupted", "{ended}");
+    assert_eq!(ended["reason"], "host_exited", "{ended}");
+    let (next, pid, _) = rig
+        .attach_send(
+            rig.send(json!({"send_id":"next", "prompt":"wake"}), None),
+            Some(first.id()),
+        )
+        .await;
+    rig.runner
+        .park_exited_generation(
+            &rig.reference,
+            &first.request.key,
+            first.id(),
+            "host_exited",
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+    let record = rig.runner.session(&rig.reference).unwrap().unwrap();
+    assert!(!record.parked);
+    assert_eq!(record.host.unwrap().host.id.0, next.id());
+    assert!(alive(pid));
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn pi_session_unlanded_prompt_wakes_after_its_holder_exits() {
+    let rig = SessionRig::new();
+    let (first, pid, _) = rig.first_prompt().await;
+    assert!(!first.request.paths.session_file.exists());
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(pid as i32).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+    until(|| {
+        rig.runner
+            .session(&rig.reference)
+            .unwrap()
+            .filter(|record| record.parked)
+    })
+    .await;
+
+    let max = crate::settings::read(&crate::settings::user_path())
+        .unwrap_or_default()
+        .pi
+        .sessions_max;
+    let mut reservations = Vec::new();
+    for index in 0..max {
+        let key = format!("runner:room-reservation:{index}");
+        let mut launch = first.request.launch.clone();
+        launch.private_host_paths = None;
+        let request = SessionLaunch {
+            paths: choose_paths(&rig.layout.data, &key).unwrap(),
+            key,
+            launch,
+            surface: first.request.surface.clone(),
+        };
+        let Started::Pending(pending) = rig.supervisor.start(request, || max).await.unwrap() else {
+            panic!("unexpected existing Pi for reservation");
+        };
+        reservations.push(pending);
+    }
+    let refused = rig
+        .send(json!({"send_id":"no-room", "prompt":"no room"}), None)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, "transient");
+    assert_eq!(refused.detail.unwrap()["host_error"], "pi_sessions_full");
+    assert!(open_tests::call_as(
+        &rig.runner,
+        &rig.binding,
+        "session.send_status",
+        json!({"send_id":"no-room"})
+    )
+    .await
+    .is_err());
+    assert!(rig.runner.session(&rig.reference).unwrap().unwrap().parked);
+    let stopping: Vec<_> = reservations
+        .iter()
+        .map(|pending| pending.generation().clone())
+        .collect();
+    drop(reservations);
+    for generation in stopping {
+        assert!(generation.wait_stopped().await);
+        generation
+            .cleaned
+            .subscribe()
+            .wait_for(|done| *done)
+            .await
+            .unwrap();
+    }
+
+    // The watcher, not another send, wakes the private host for the queued delivery.
+    let watcher = rig.runner.spawn_watcher();
+    let (next, pid, token) = rig.spawned(Some(first.id())).await;
+    let (status, opened) = rig.open(&next, &token, "native-id").await;
+    assert_eq!(status, 200, "{opened}");
+    rig.exchange(&next, "native-id", PI_OUTBOX, json!({"entries":[]}))
+        .await;
+    assert_eq!(
+        rig.order(&next, "native-id", &opened, &opened["session_token"])
+            .await
+            .0,
+        503
+    );
+    until(|| rig.rpc(&next, pid).contains("first prompt").then_some(())).await;
+    assert_eq!(
+        next.request.paths.session_file,
+        first.request.paths.session_file
+    );
+    rig.journal_prompt(&next, true).await;
+    let status = rig.status("first").await;
+    assert_eq!(status["delivered"]["as"], "turn", "{status}");
+    assert_eq!(rig.rpc(&next, pid).matches("first prompt").count(), 1);
+    watcher.abort();
+    assert!(watcher.await.unwrap_err().is_cancelled());
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn pi_session_expiry_stops_the_holder_without_a_wake() {
+    let rig = SessionRig::new();
+    let (generation, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&generation, true).await;
+    let store = crate::runner::store::Store::open(open_tests::sqlite(&rig.fixture)).unwrap();
+    let mut session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    session.retention = Some(1);
+    session.last_activity = rig.runner.now().saturating_sub(2_000);
+    store
+        .write(&rig.reference, |tx| {
+            tx.put_session(&session, rig.runner.now())
+        })
+        .unwrap();
+    rig.runner.sweep().await;
+    assert!(!alive(pid));
+    assert!(rig
+        .runner
+        .session(&rig.reference)
+        .unwrap()
+        .unwrap()
+        .expired_at
+        .is_some());
+    assert!(rig.supervisor.room.lock().unwrap().slots.is_empty());
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn pi_session_lost_journal_fails_the_run_without_starting_a_holder() {
+    let rig = SessionRig::new();
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, true).await;
+    rig.supervisor.park_idle(Duration::ZERO).await;
+    assert!(!alive(pid));
+    std::fs::remove_file(&first.request.paths.session_file).unwrap();
+    open_tests::call_as(
+        &rig.runner,
+        &rig.binding,
+        "session.send",
+        json!({"send_id":"lost", "prompt":"must not run"}),
+    )
+    .await
+    .unwrap();
+    let status = rig.status("lost").await;
+    let end = open_tests::run_end(&rig.runner, &rig.binding, &status["run_id"]).await;
+    assert_eq!(end["state"], "error", "{end}");
+    assert_eq!(end["error"]["class"], "host_relaunch_failed", "{end}");
+    assert_eq!(
+        rig.runner
+            .session(&rig.reference)
+            .unwrap()
+            .unwrap()
+            .relaunch_failure
+            .as_deref(),
+        Some("pi_session_file_lost")
+    );
+    assert!(rig.supervisor.room.lock().unwrap().slots.is_empty());
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn pi_session_reopen_uses_applied_tool_free_plan_on_the_same_pi() {
+    use crate::bridge::shim_v4::{PI_SURFACE, PI_SURFACE_CONFIRM};
+    let rig = SessionRig::new();
+    let plan = open_tests::head_plan(false, false, false);
+    let (generation, pid, token) = rig
+        .attach_send(
+            rig.send(
+                json!({"send_id":"first", "prompt":"first prompt", "plan":plan}),
+                None,
+            ),
+            None,
+        )
+        .await;
+    rig.runner.handover_finished_for_test(&rig.reference).await;
+    rig.journal_prompt(&generation, true).await;
+    let (status, opened) = rig.open(&generation, &token, "native-id").await;
+    assert_eq!(status, 200, "{opened}");
+    assert_ne!(opened["accepted"], false, "{opened}");
+    assert!(
+        opened["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()),
+        "{opened}"
+    );
+    let mut changed = plan;
+    for provider in changed["composition"]["providers"].as_array_mut().unwrap() {
+        if provider.get("tools").is_some() {
+            provider["tools"] = json!([]);
+        }
+    }
+    changed["composition_digest"] = json!(
+        cortexkit_role_tool_provider::catalog::composition_digest(&changed["composition"]).unwrap()
+    );
+    let refresh = open_tests::call_as(
+        &rig.runner,
+        &rig.binding,
+        "session.refresh",
+        json!({"plan":changed,"policy":"immediately","generation":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refresh["accepted_generation"], 1, "{refresh}");
+    let credential = &opened["session_token"];
+    let (status, surface) = rig
+        .exchange(
+            &generation,
+            "native-id",
+            PI_SURFACE,
+            json!({"session_token":credential,"provider":"mock","model":"stand-in"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{surface}");
+    assert_eq!(surface["tools"], json!([]), "{surface}");
+    let (status, applied) = rig
+        .exchange(
+            &generation,
+            "native-id",
+            PI_SURFACE_CONFIRM,
+            json!({"session_token":credential,"generation":1,"verified":true,"tool_order":[]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{applied}");
+    let before =
+        serde_json::to_value(rig.runner.session(&rig.reference).unwrap().unwrap()).unwrap();
+    let (status, reopened) = rig.open(&generation, &token, "native-id").await;
+    assert_eq!(status, 200, "{reopened}");
+    assert_eq!(reopened["surface_generation"], 1, "{reopened}");
+    assert_eq!(reopened["tools"], json!([]), "{reopened}");
+    assert_eq!(
+        serde_json::to_value(rig.runner.session(&rig.reference).unwrap().unwrap()).unwrap(),
+        before
+    );
+    assert_eq!(open_tests::listed_plan_calls(&rig.fixture), 0);
+    assert!(alive(pid));
+    rig.close().await;
 }
 
 #[tokio::test]

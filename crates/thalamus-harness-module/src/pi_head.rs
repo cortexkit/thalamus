@@ -13,6 +13,7 @@ use crate::{
         export::ExportFile,
         host::{
             ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, ModelsUnknown,
+            TurnEnding,
         },
         store::{harness_content::ContentLocator, Store},
     },
@@ -2240,6 +2241,10 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    fn supervises_idle_parking(&self) -> bool {
+        true
+    }
+
     #[cfg(unix)]
     fn session_run_limit_support(
         &self,
@@ -2782,6 +2787,44 @@ impl Host for PiHeadHost {
         Ok((current.state(), None))
     }
 
+    fn reports_turn_endings(&self) -> bool {
+        true
+    }
+
+    async fn turn_ending(
+        &self,
+        key: &str,
+        session: &SessionId,
+        _deliveries: &[DeliveryId],
+        latest_user: Option<&str>,
+    ) -> Option<TurnEnding> {
+        let latest_user = latest_user?.to_owned();
+        let (_, rpc) = self.bound(key, session)?;
+        let rpc = rpc?;
+        let file = self.session_files.lock().unwrap().get(key)?.clone();
+        // A journal's aborted reply describes a turn, not the end of its Pi.
+        // Only read after the run's prompt, and don't use a later turn's reply.
+        rpc.busy()?;
+        let native = session.0.clone();
+        let aborted = tokio::task::spawn_blocking(move || {
+            thalamus_harness_pi::content::Journal::new(&file, &native)
+                .path_after(Some(&latest_user))
+                .ok()
+                .flatten()?
+                .into_iter()
+                .filter(|row| row.entry["type"] == "message")
+                .take_while(|row| row.entry["message"]["role"] != "user")
+                .filter(|row| row.entry["message"]["role"] == "assistant")
+                .last()
+                .map(|row| row.entry["message"]["stopReason"] == "aborted")
+        })
+        .await
+        .ok()??;
+        let (_, current) = self.bound(key, session)?;
+        (aborted && rpc.busy().is_some() && Arc::ptr_eq(&rpc, &current?))
+            .then_some(TurnEnding::Interrupted)
+    }
+
     fn accepts_upload(&self, mime: &str) -> bool {
         IMAGE_MIME_TYPES.contains(&mime)
     }
@@ -2899,7 +2942,7 @@ impl Host for PiHeadHost {
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
         #[cfg(unix)]
         if let Some(generation) = self.on_demand_for(key, session) {
-            generation.stop().await?;
+            return generation.stop_owned().await;
         }
         self.detach(key, session);
         Ok(())

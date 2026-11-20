@@ -296,6 +296,11 @@ pub enum ExportError {
 pub struct ModelsUnknown;
 #[async_trait]
 pub trait Host: Send + Sync {
+    /// A private process supervisor can own idle parking instead of the runner's timer.
+    fn supervises_idle_parking(&self) -> bool {
+        false
+    }
+
     /// A cold private host may need to start before it can validate a named model.
     fn checks_launch_model(&self, _reference: &str) -> bool {
         false

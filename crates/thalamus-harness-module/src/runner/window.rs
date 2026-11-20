@@ -361,7 +361,14 @@ impl Runner {
                 fields.insert("seq".into(), json!(seq));
             }
             if let Some(after) = view_after {
-                if let Some(view) = tx.view_for_send(&session.lineage, after)? {
+                let view = if !persist && after.is_none() {
+                    // A reconnect can precede the first watch's prepared view.
+                    // Answer the stored window without creating a view from open.
+                    tx.stored_view(&session.lineage)?
+                } else {
+                    tx.view_for_send(&session.lineage, after)?
+                };
+                if let Some(view) = view {
                     fields.insert("view".into(), view);
                     fields.insert(
                         "owned_ranges".into(),
