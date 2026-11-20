@@ -81,9 +81,8 @@ pub struct Driver {
     /// stores, so it reads each of these again by id for the host's kept transcript.
     rewritten: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
     named_rows: Mutex<HashMap<String, std::collections::HashSet<String>>>,
-    /// Per session, the newest durable sequence of its events the stream delivered: where
-    /// a read of the session's log starts after the stream drops ([`Self::connected`]).
-    seqs: Mutex<HashMap<String, u64>>,
+    /// The durable log cursor and any gap after it, by session.
+    seqs: Mutex<HashMap<String, Sequence>>,
     /// Per session, the moved rows file a pass refused ([`moved`]), until a later check
     /// passes or the file is gone.
     refused: Mutex<HashMap<String, moved::Refused>>,
@@ -106,6 +105,23 @@ pub struct Driver {
 struct Handed {
     hashes: HashMap<String, u64>,
     launched_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct Sequence {
+    through: u64,
+    /// The newest event seen past a hole. Keep the cursor before the hole until a log
+    /// accounts for it, even if later notifications arrive out of order.
+    dirty_through: Option<u64>,
+}
+
+impl From<u64> for Sequence {
+    fn from(through: u64) -> Self {
+        Self {
+            through,
+            dirty_through: None,
+        }
+    }
 }
 
 impl Driver {
@@ -231,8 +247,15 @@ impl Driver {
             .filter(|_| durable["aggregateID"].as_str() == Some(native))
         {
             let mut seqs = self.seqs.lock().unwrap();
-            let seen = seqs.entry(native.to_owned()).or_default();
-            *seen = (*seen).max(seq);
+            let seen = seqs.entry(native.to_owned()).or_insert_with(|| seq.into());
+            if seq > seen.through {
+                if seen.dirty_through.is_none() && seq == seen.through + 1 {
+                    seen.through = seq;
+                } else {
+                    seen.dirty_through =
+                        Some(seen.dirty_through.map_or(seq, |dirty| dirty.max(seq)));
+                }
+            }
         }
     }
 
@@ -293,20 +316,12 @@ impl Driver {
     /// Reconcile the lost events of one session. Only a complete durable log can
     /// preserve its kept transcript; logged rewrites still need a reread at the next pass.
     async fn reconcile(&self, client: &Client, native: &str) -> bool {
-        let Some(after) = self.seqs.lock().unwrap().get(native).copied() else {
+        let Some(sequence) = self.seqs.lock().unwrap().get(native).copied() else {
             return false;
         };
+        let after = sequence.through;
         match client.session_log(native, after).await {
             Ok(log) => {
-                if let Some(synced) = log.synced {
-                    // The log was read through `synced`, and the event stream brings
-                    // every change after it: a transcript read from now on is
-                    // current through `synced`, so a later reconnect reads the log
-                    // from there.
-                    let mut seqs = self.seqs.lock().unwrap();
-                    let seen = seqs.entry(native.to_owned()).or_default();
-                    *seen = (*seen).max(synced);
-                }
                 // The log accounts for what the stream missed only when it lists
                 // every event from `after` through the sequence it was read to.
                 // OpenCode 2.2.3 keeps each session's sequence but not always the
@@ -319,6 +334,7 @@ impl Driver {
                     .collect();
                 let whole = log.synced.is_some_and(|synced| {
                     synced >= after
+                        && sequence.dirty_through.is_none_or(|dirty| synced >= dirty)
                         && listed.len() == log.events.len()
                         && listed.iter().copied().eq(after + 1..=synced)
                 });
@@ -344,6 +360,15 @@ impl Driver {
                         .entry(native.to_owned())
                         .or_default()
                         .extend(rewritten);
+                }
+                if let Some(synced) = log.synced {
+                    let mut seqs = self.seqs.lock().unwrap();
+                    if let Some(seen) = seqs.get_mut(native) {
+                        seen.through = seen.through.max(synced);
+                        if seen.dirty_through.is_some_and(|dirty| dirty <= synced) {
+                            seen.dirty_through = None;
+                        }
+                    }
                 }
                 return true;
             }
@@ -2570,7 +2595,7 @@ mod tests {
         let crate::holder::protocol::FromHolder::CatchUp { session_id, .. } = message else {
             panic!("the oversized event was not replaced by a catch-up");
         };
-        driver.seqs.lock().unwrap().insert("ses_a".into(), 5);
+        driver.seqs.lock().unwrap().insert("ses_a".into(), 5.into());
         driver
             .catch_up(&answering(log_reply(&[], 6)).await, session_id.as_deref())
             .await;
@@ -2603,7 +2628,7 @@ mod tests {
         assert!(transcripts.held.contains_key("ses_b"));
         assert!(transcripts.held.contains_key("ses_c"));
         drop(transcripts);
-        assert_eq!(driver.seqs.lock().unwrap()["ses_a"], 6);
+        assert_eq!(driver.seqs.lock().unwrap()["ses_a"].through, 5);
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(1), queues[0].take())
                 .await
@@ -2648,7 +2673,7 @@ mod tests {
             let driver = catch_up_driver("opencode2-scoped-log");
             keep_test_transcripts(&driver).await;
             if known {
-                driver.seqs.lock().unwrap().insert("ses_a".into(), 5);
+                driver.seqs.lock().unwrap().insert("ses_a".into(), 5.into());
             }
             driver.catch_up(&answering(reply).await, Some("ses_a")).await;
             let transcripts = driver.host.transcripts.lock().await;
@@ -2658,6 +2683,29 @@ mod tests {
             assert!(transcripts.held.contains_key("ses_c"));
             assert_eq!(driver.rewritten.lock().unwrap().get("ses_a").is_some_and(|ids| ids.contains("msg_1")), rewritten);
         }
+    }
+
+    #[tokio::test]
+    async fn a_sequence_jump_does_not_skip_a_missing_rewrite_on_reconnect() {
+        let driver = catch_up_driver("opencode2-missed-rewrite");
+        keep_test_transcripts(&driver).await;
+        driver.seqs.lock().unwrap().insert("ses_a".into(), 5.into());
+        let rewrite = json!({"type": "session.message.content.updated",
+            "durable": {"aggregateID": "ses_a", "seq": 6, "version": 1},
+            "data": {"sessionID": "ses_a", "messageID": "msg_1"}});
+        let later = json!({"type": "session.usage.updated",
+            "durable": {"aggregateID": "ses_a", "seq": 7, "version": 1},
+            "data": {"sessionID": "ses_a"}});
+        driver.event("ses_a", &later);
+        assert_eq!(
+            driver.seqs.lock().unwrap()["ses_a"].through,
+            5,
+            "a later event skipped the missing rewrite"
+        );
+        let client = answering(log_reply(&[rewrite, later], 7)).await;
+        assert!(driver.reconcile(&client, "ses_a").await);
+        assert!(driver.rewritten.lock().unwrap()["ses_a"].contains("msg_1"));
+        assert_eq!(driver.seqs.lock().unwrap()["ses_a"].through, 7);
     }
 
     #[tokio::test]
@@ -2744,7 +2792,7 @@ mod tests {
                     .epoch = epoch;
             }
             // The stream delivered `ses_a`'s events through sequence 5, none of `ses_b`'s.
-            driver.seqs.lock().unwrap().insert("ses_a".into(), 5);
+            driver.seqs.lock().unwrap().insert("ses_a".into(), 5.into());
             driver.rewritten.lock().unwrap().clear();
             driver.connected(&answering(reply).await).await;
             let transcripts = host.transcripts.lock().await;
