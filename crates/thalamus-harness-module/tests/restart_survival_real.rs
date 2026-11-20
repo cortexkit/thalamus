@@ -176,8 +176,8 @@ fn staged_module_exe() -> PathBuf {
 
 impl Rig {
     /// Start the pinned daemon in a fresh data folder, running the module with
-    /// `module_config` as its configuration plus `carry_containment: true`, and wait until
-    /// the module has completed its handshake with the daemon.
+    /// the legacy combined config plus `carry_containment: true`. The current module
+    /// converts it at startup, using the rig's private config home for the user file.
     async fn start(label: &str, module_config: Value) -> Self {
         Self::start_with_env(label, module_config, json!({})).await
     }
@@ -271,6 +271,7 @@ impl Rig {
         };
         env.insert("THALAMUS_HARNESS_CONFIG".into(), json!(harness_config));
         env.insert("HOME".into(), json!(root.join("home")));
+        env.insert("XDG_CONFIG_HOME".into(), json!(root.join("config")));
         env.insert("PATH".into(), json!(std::env::var("PATH").unwrap()));
         std::fs::write(
             root.join("config/cortexkit/subc.jsonc"),
@@ -681,9 +682,28 @@ async fn the_module_runs_under_the_pinned_daemon_which_carries_its_containment()
     for host in [opencode2, claude_code, pi] {
         assert!(!host.starts_with(&rig.root), "{}", host.display());
     }
-    let config: Value =
+    let data = rig.module_data().await;
+    let deployment: Value =
         serde_json::from_slice(&std::fs::read(rig.root.join("harness.json")).unwrap()).unwrap();
-    assert_eq!(config["carry_containment"], true, "{config}");
+    assert_eq!(deployment, json!({"format": 2}));
+    let user: Value = serde_json::from_slice(
+        &std::fs::read(rig.root.join("config/cortexkit/thalamus-harness.jsonc")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        user,
+        json!({
+            "carry_containment": true,
+            "payer": {"declare": ["claude_code"]},
+            "opencode2": {"enabled": false},
+            "pi": {"enabled": false},
+            "claude_code": {"enabled": false}
+        })
+    );
+    let backup: Value =
+        serde_json::from_slice(&std::fs::read(data.join("config.json.pre-settings")).unwrap())
+            .unwrap();
+    assert_eq!(backup, json!({"carry_containment": true}));
 
     let module = rig.module().await;
     assert!(rig.module_exe.starts_with(&rig.root));

@@ -213,7 +213,7 @@ pub(crate) fn read(path: &Path) -> Result<Settings, FileProblem> {
     result.map_err(|problem| FileProblem::new(path, problem))
 }
 
-fn parse(text: &str) -> Result<Settings, Problem> {
+pub(crate) fn parse(text: &str) -> Result<Settings, Problem> {
     let json = subc_jsonc::jsonc_to_json(text).map_err(|_| Problem::new("", "invalid JSONC"))?;
     let value: Value =
         serde_json::from_str(&json).map_err(|_| Problem::new("", "invalid JSONC"))?;

@@ -204,6 +204,7 @@ async fn staging_routes_protocol_skew_terminally_and_restarts_on_a_launch_or_plu
             .arg(holders_dir(&data))
             .arg("--data")
             .arg(&data)
+            .env("XDG_CONFIG_HOME", rig.root.join("config"))
             .env("THALAMUS_HARNESS_CONFIG", path);
         if skew {
             command.env(

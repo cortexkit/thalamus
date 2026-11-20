@@ -279,15 +279,41 @@ async fn fleet_terminal_upgrade_and_rollback_seal_turns_and_a_later_restart_keep
         Some(old.clone()),
     )
     .await;
-    let old_config = std::fs::read(rig.root.join("harness.json")).unwrap();
+    let config_path = rig.root.join("harness.json");
+    let old_config = std::fs::read(&config_path).unwrap();
     let first = active(&rig, &mock, "opencode2", "crossing", "before-upgrade").await;
+    let catalog = find_file(&rig.root.join("data"), "engram-catalog.json", 5).unwrap();
+    let backup = catalog.parent().unwrap().join("config.json.pre-settings");
     let paused = PausedModel::new(&mock);
     crossing(&rig, &current);
     let new_plugin = rig.root.join("holder-era-plugin");
     copy_tree(&repo().join("opencode2-plugin/thalamus"), &new_plugin);
+    // The card crosses both the config split and a plugin change. Stage the split
+    // explicitly so its new plugin is not written into the rollback backup.
+    let mut configuration: Value = serde_json::from_slice(&old_config).unwrap();
+    let card = configuration.as_object_mut().unwrap();
+    let carry = card.remove("carry_containment").unwrap();
+    card.insert("format".into(), json!(2));
+    let enabled_providers = card.get_mut("opencode2").unwrap()["providers"]
+        .as_object_mut()
+        .unwrap()
+        .remove("enabled_providers")
+        .unwrap();
     configuration["opencode2"]["plugin"] = json!(new_plugin);
-    configuration["carry_containment"] = json!(true);
-    std::fs::write(rig.root.join("harness.json"), configuration.to_string()).unwrap();
+    std::fs::write(&backup, &old_config).unwrap();
+    std::fs::write(
+        rig.root.join("config/cortexkit/thalamus-harness.jsonc"),
+        json!({
+            "carry_containment": carry,
+            "payer": {"declare": ["claude_code"]},
+            "opencode2": {"enabled": true, "enabled_providers": enabled_providers},
+            "pi": {"enabled": true},
+            "claude_code": {"enabled": false}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(&config_path, configuration.to_string()).unwrap();
     rig.fleet_place(&current, "upgrade", "thalamus-holder/1", "terminal")
         .await;
     drop(paused);
@@ -319,7 +345,8 @@ async fn fleet_terminal_upgrade_and_rollback_seal_turns_and_a_later_restart_keep
         "active"
     );
     crossing(&rig, &old);
-    std::fs::write(rig.root.join("harness.json"), old_config).unwrap();
+    std::fs::copy(&backup, &config_path).unwrap();
+    assert_eq!(std::fs::read(&config_path).unwrap(), old_config);
     rig.fleet_place(&old, "rollback", "none", "terminal").await;
     shutdown_result(&rig, "opencode2", "crossing", &later).await;
     for identity in held_processes(&pi)
@@ -410,12 +437,12 @@ async fn fleet_changed_opencode_plugin_replaces_only_the_server_and_a_pi_turn_go
     let mut startup = config(&mock);
     startup["pi"] = pi_config()["pi"].clone();
     let rig = Rig::start_binary("fleet-oc-plugin", startup, json!({}), Some(current)).await;
+    prime_opencode(&rig, "plugin-change").await;
     // The configuration as the rig placed it: on macOS the module can read only the rig's
     // private copies of the plugin and Node, so the next build's configuration starts from
     // this one and changes only the plugin or extension under test.
     let mut configuration: Value =
         serde_json::from_slice(&std::fs::read(rig.root.join("harness.json")).unwrap()).unwrap();
-    prime_opencode(&rig, "plugin-change").await;
     let (data, before) = rig.opencode_record().await;
     let (head, pi, session) = cases::hosted_pi(&rig, &mock, "demo").await;
     let oc_run = active(&rig, &mock, "opencode2", "plugin-change", "old-plugin").await;
@@ -438,7 +465,6 @@ async fn fleet_changed_opencode_plugin_replaces_only_the_server_and_a_pi_turn_go
     // the restart, so a wrong decision shows first in what it does to the turns.
     let decision = rig.digest_decision(&next, &data, &configuration);
     assert_eq!(rig.opencode_record().await.1, before);
-    configuration["carry_containment"] = json!(true);
     std::fs::write(rig.root.join("harness.json"), configuration.to_string()).unwrap();
     rig.fleet_place(&next, "changed-oc-plugin", "none", "restart")
         .await;
@@ -509,12 +535,12 @@ async fn fleet_changed_pi_extension_replaces_only_the_pi_and_an_opencode_turn_go
     let mut startup = config(&mock);
     startup["pi"] = pi_config()["pi"].clone();
     let rig = Rig::start_binary("fleet-pi-plugin", startup, json!({}), Some(current)).await;
+    prime_opencode(&rig, "extension-change").await;
     // The configuration as the rig placed it: on macOS the module can read only the rig's
     // private copies of the plugin and Node, so the next build's configuration starts from
     // this one and changes only the plugin or extension under test.
-    let mut configuration: Value =
+    let configuration: Value =
         serde_json::from_slice(&std::fs::read(rig.root.join("harness.json")).unwrap()).unwrap();
-    prime_opencode(&rig, "extension-change").await;
     let (data, server) = rig.opencode_record().await;
     let (head, before, session) = cases::hosted_pi(&rig, &mock, "demo").await;
     let pi_run = active(&rig, &mock, "pi", &session, "old-extension").await;
@@ -533,7 +559,6 @@ async fn fleet_changed_pi_extension_replaces_only_the_pi_and_an_opencode_turn_go
     // the restart, so a wrong decision shows first in what it does to the turns.
     let decision = rig.digest_decision(&next, &data, &configuration);
     assert_eq!(head.record().unwrap(), before);
-    configuration["carry_containment"] = json!(true);
     std::fs::write(rig.root.join("harness.json"), configuration.to_string()).unwrap();
     rig.fleet_place(&next, "changed-pi-extension", "none", "restart")
         .await;

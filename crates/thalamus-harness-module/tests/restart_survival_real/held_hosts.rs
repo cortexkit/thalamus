@@ -16,11 +16,34 @@ pub(super) async fn active(
     if harness == "opencode2" {
         params["plan"] = no_tools_plan();
     }
-    let sent = rig
+    let mut sent = rig
         .session_call_for(harness, session, "session.send", params)
         .await;
-    let run = sent["run_id"].as_str().expect("a run started").to_owned();
     let deadline = Instant::now() + MODULE_START;
+    // Ordered delivery may accept the send before it creates the run. Follow that
+    // send's receipt without submitting it again or extending the readiness bound.
+    let run = loop {
+        if let Some(run) = sent["run_id"].as_str() {
+            break run.to_owned();
+        }
+        assert!(
+            sent["state"] == "pending" && Instant::now() < deadline,
+            "{harness} send {send_id} did not start a run: {sent}\n{}",
+            logs(&rig.root)
+        );
+        sleep(Duration::from_millis(100)).await;
+        sent = timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            rig.session_call_for(
+                harness,
+                session,
+                "session.send_status",
+                json!({"send_id":send_id}),
+            ),
+        )
+        .await
+        .expect("send status exceeded its readiness bound");
+    };
     loop {
         let capture = Command::new("/usr/bin/curl")
             .args(["-fsS", &format!("http://127.0.0.1:{}/", mock.1)])
