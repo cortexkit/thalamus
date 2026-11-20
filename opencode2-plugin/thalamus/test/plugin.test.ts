@@ -975,3 +975,40 @@ test("under the loader every module request names the loader and version, and ev
   assert.equal(sent[0]!.authorization, "Bearer t");
   assert.deepEqual(seen, [{ plugin: { version: "v2", entry: "/v/2" } }]);
 });
+
+test("an already aborted tool is never posted to the module", async () => {
+  const ctx = context();
+  const endpoint = module({
+    "/oc2/surface": plan,
+    "/oc2/tools/execute": { result: { outcome: "completed", result: "ran" } },
+  });
+  await createThalamus({ call: endpoint.call }).prompt(ctx, delivered());
+  const signal = AbortSignal.abort();
+  const tool = ctx.registered.get("board")!;
+  const outcome = await tool.execute({}, { sessionID: "ses_1", messageID: "msg_1", id: "aborted", signal }).catch((error) => error.code);
+  assert.deepEqual(endpoint.calls.filter(({ path }) => path === "/oc2/tools/execute"), [], "posted an already aborted tool");
+  assert.equal(outcome, "cancelled");
+});
+
+test("a tool aborted while waiting behind submit_result is never posted", async () => {
+  const ctx = context();
+  const reply = { result: { outcome: "completed", result: "ran" } };
+  let answerSubmit!: (value: typeof reply) => void;
+  const submitted = new Promise<typeof reply>((resolve) => { answerSubmit = resolve; });
+  const endpoint = module({
+    "/oc2/surface": { ...plan, tools: [...plan.tools, { ...plan.tools[0]!, name: "submit_result" }] },
+    "/oc2/tools/execute": (body: Record<string, unknown>) => body.tool === "submit_result" ? submitted : reply,
+    "/oc2/tools/cancel": { accepted: true },
+  });
+  await createThalamus({ call: endpoint.call }).prompt(ctx, delivered());
+  const at = { sessionID: "ses_1", messageID: "msg_1" };
+  const submit = ctx.registered.get("submit_result")!.execute({}, { ...at, id: "submit" });
+  const abort = new AbortController();
+  const waiting = ctx.registered.get("board")!.execute({}, { ...at, id: "waiting", signal: abort.signal }).catch((error) => error.code);
+  abort.abort();
+  answerSubmit(reply);
+  await submit;
+  const outcome = await waiting;
+  assert.deepEqual(endpoint.calls.filter(({ path }) => path === "/oc2/tools/execute").map(({ body }) => body.tool), ["submit_result"], "posted a tool aborted before dispatch");
+  assert.equal(outcome, "cancelled");
+});

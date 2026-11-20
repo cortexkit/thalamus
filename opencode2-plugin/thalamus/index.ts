@@ -698,6 +698,7 @@ export function createThalamus({
       input: inputSchema(tool) as Executable["input"],
       options: toolPermission === undefined ? { ...TOOL_OPTIONS } : { ...TOOL_OPTIONS, permission: toolPermission },
       async execute(input: unknown, context: ToolContext | undefined) {
+        if (context?.signal?.aborted) throw failure("cancelled");
         const session_id = context?.sessionID;
         const call_id = context?.id;
         const fork = session_id === undefined ? undefined : forkRuns.get(session_id);
@@ -713,7 +714,10 @@ export function createThalamus({
         // may reuse a call id in a later step, so the key names the assistant message too.
         // The module derives the same key from the stored message.
         const call_key = context?.messageID && call_id ? `${context.messageID}/${call_id}` : undefined;
-        const cancel = () => { void call("/oc2/tools/cancel", { session_id, call_id, call_key }).catch(onError); };
+        let posted = false;
+        const cancel = () => {
+          if (posted) void call("/oc2/tools/cancel", { session_id, call_id, call_key }).catch(onError);
+        };
         context?.signal?.addEventListener?.("abort", cancel, { once: true });
         // The auth plugins read the running call through the routing accessor's
         // `tool_wait()`, to keep the session's cache warm while it waits.
@@ -732,6 +736,7 @@ export function createThalamus({
         }
         try {
           if (before) await before;
+          if (context?.signal?.aborted) throw failure("cancelled");
           // The reply limit is the one the call's own session's plan declares; the
           // registered definition stands in only for a session no request was seen of.
           const own = (session_id === undefined ? undefined : allowed.get(session_id)?.get(tool.name)) ?? tool;
@@ -739,6 +744,7 @@ export function createThalamus({
           // the call waits through doesn't use it up.
           const until = now() + deadline(own, input);
           const away = call.outageMs?.() ?? 0;
+          posted = true;
           let reply = await call("/oc2/tools/execute",
             { session_id, call_id, call_key, tool: tool.name, args: input ?? {} }, TOOL_REQUEST_MS);
           // The call still runs in the module (a provider may hold it until a person
@@ -769,7 +775,7 @@ export function createThalamus({
         } finally {
           // A call whose answer never came (a deadline, a cancel, the module away) may
           // have left something waiting that nobody said.
-          if (!settled && session_id !== undefined) asks.toolSettled(session_id, "tool_answer_unknown");
+          if (posted && !settled && session_id !== undefined) asks.toolSettled(session_id, "tool_answer_unknown");
           submitted?.();
           finished();
           context?.signal?.removeEventListener?.("abort", cancel);
