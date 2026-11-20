@@ -1992,12 +1992,24 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
                     protocol: chosen.clone(),
                     record: Box::new(offered_record(&holder)),
                 };
-                if protocol::send(&mut write, &offered).await.is_err() {
+                if let Err(error) = protocol::send(&mut write, &offered).await {
+                    log_attachment_close(
+                        &holder.host_id,
+                        generation,
+                        None,
+                        AttachmentEnd::Write("offered", error),
+                    );
                     return;
                 }
-                match protocol::receive::<_, ToHolder>(&mut reader).await {
-                    Ok(Some(ToHolder::Confirm)) => {}
-                    _ => return,
+                let end = match protocol::receive::<_, ToHolder>(&mut reader).await {
+                    Ok(Some(ToHolder::Confirm)) => None,
+                    Ok(Some(_)) => Some(AttachmentEnd::Reason("expected_confirm")),
+                    Ok(None) => Some(AttachmentEnd::Reason("peer_eof_before_confirm")),
+                    Err(error) => Some(AttachmentEnd::Read("confirm", error)),
+                };
+                if let Some(end) = end {
+                    log_attachment_close(&holder.host_id, generation, None, end);
+                    return;
                 }
             }
             attach(holder, chosen, instance, generation, reader, write).await
@@ -2283,6 +2295,81 @@ fn stop(holder: &Arc<Holder>, id: Option<u64>, reason: &str, generation: u64) ->
     }
 }
 
+enum AttachmentEnd {
+    Reason(&'static str),
+    Replaced(u64),
+    Read(&'static str, io::Error),
+    Write(&'static str, io::Error),
+}
+
+impl std::fmt::Display for AttachmentEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reason(reason) => f.write_str(reason),
+            Self::Replaced(generation) => write!(f, "revoked replacement_generation={generation}"),
+            Self::Read(stage, error) => {
+                // Serde's error text can quote the message; keep only its classification.
+                if let Some(cause) = error.get_ref() {
+                    if cause.is::<protocol::ControlLineTooLong>() {
+                        return write!(f, "line_too_long stage={stage}");
+                    }
+                    if let Some(json) = cause.downcast_ref::<serde_json::Error>() {
+                        return write!(
+                            f,
+                            "invalid_control_message stage={stage} category={:?} line={} column={}",
+                            json.classify(),
+                            json.line(),
+                            json.column()
+                        );
+                    }
+                }
+                write!(
+                    f,
+                    "read_failed stage={stage} kind={:?} errno={:?}",
+                    error.kind(),
+                    error.raw_os_error()
+                )
+            }
+            Self::Write(stage, error) => write!(
+                f,
+                "write_failed stage={stage} kind={:?} errno={:?}",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        }
+    }
+}
+
+fn log_attachment_close(
+    host_id: &str,
+    generation: u64,
+    connection: Option<u64>,
+    end: AttachmentEnd,
+) {
+    log_line!("holder_attachment_closed: host={host_id} generation={generation} connection={connection:?} reason={end}");
+}
+
+struct AttachmentLog<'a> {
+    host_id: &'a str,
+    generation: u64,
+    connection: u64,
+    end: Option<AttachmentEnd>,
+}
+
+impl Drop for AttachmentLog<'_> {
+    fn drop(&mut self) {
+        // Runtime shutdown drops attachment tasks after the host has ended.
+        let end = self.end.take().unwrap_or_else(|| {
+            AttachmentEnd::Reason(if std::thread::panicking() {
+                "attachment_task_panicked"
+            } else {
+                "holder_shutdown"
+            })
+        });
+        log_attachment_close(self.host_id, self.generation, Some(self.connection), end);
+    }
+}
+
 async fn attach(
     holder: Arc<Holder>,
     chosen: String,
@@ -2300,6 +2387,12 @@ async fn attach(
             && record.instance.as_deref() == Some(instance.as_str());
         if generation <= record.highest_generation && !reconnect {
             drop(state);
+            log_attachment_close(
+                &holder.host_id,
+                generation,
+                None,
+                AttachmentEnd::Reason("stale_generation"),
+            );
             answer_and_close(
                 &mut write,
                 refused(
@@ -2322,7 +2415,14 @@ async fn attach(
             Ok(record) => record,
             Err(error) => {
                 drop(state);
-                answer_and_close(&mut write, refused(code::BAD_REQUEST, error.to_string())).await;
+                let answer = refused(code::BAD_REQUEST, error.to_string());
+                log_attachment_close(
+                    &holder.host_id,
+                    generation,
+                    None,
+                    AttachmentEnd::Write("record", error),
+                );
+                answer_and_close(&mut write, answer).await;
                 return;
             }
         };
@@ -2370,8 +2470,15 @@ async fn attach(
             },
         )
     };
+    let mut log = AttachmentLog {
+        host_id: &holder.host_id,
+        generation,
+        connection,
+        end: None,
+    };
     let delivers_exit = matches!(&welcome, FromHolder::Welcome { exit: Some(_), .. });
-    if protocol::send(&mut write, &welcome).await.is_err() {
+    if let Err(error) = protocol::send(&mut write, &welcome).await {
+        log.end = Some(AttachmentEnd::Write("welcome", error));
         detach(&holder, connection);
         return;
     }
@@ -2383,45 +2490,55 @@ async fn attach(
     // instance is ready first, often while only part of the instance's next line has
     // arrived. Its reader keeps that part for the next turn of the loop.
     let mut lines = protocol::LineReader::default();
-    loop {
+    let end = loop {
         tokio::select! {
             message = event_outbox.recv(), if holder.control.is_some() => {
-                let Some(message) = message else { break };
-                if protocol::send(&mut write, &message).await.is_err() {
-                    break;
+                let Some(message) = message else { break AttachmentEnd::Reason("event_outbox_closed") };
+                if let Err(error) = protocol::send(&mut write, &message).await {
+                    break AttachmentEnd::Write("event", error);
                 }
             }
             message = outbox.recv() => {
-                let Some(message) = message else { break };
-                let revoked = matches!(message, FromHolder::Revoked { .. });
+                let Some(message) = message else { break AttachmentEnd::Reason("outbox_closed") };
+                let replacement = match &message {
+                    FromHolder::Revoked { generation } => Some(*generation),
+                    _ => None,
+                };
                 let exit = matches!(message, FromHolder::Exit(_));
-                let sent = protocol::send(&mut write, &message).await;
-                // Not written, the end stays in the holder's state for the next `hello`.
-                if exit && sent.is_ok() {
+                // If writing the exit notice fails, the next `hello` can still read it from the holder's state.
+                if let Err(error) = protocol::send(&mut write, &message).await {
+                    let stage = if replacement.is_some() { "revoked" } else if exit { "exit" } else { "outbox" };
+                    break AttachmentEnd::Write(stage, error);
+                }
+                if exit {
                     holder.done.notify_one();
                 }
-                if sent.is_err() || revoked {
-                    break;
+                if let Some(generation) = replacement {
+                    break AttachmentEnd::Replaced(generation);
                 }
             }
             request = lines.receive::<_, ToHolder>(&mut reader) => {
                 let request = match request {
                     Ok(Some(request)) => request,
-                    Ok(None) | Err(_) => {
-                        // A test can hold the holder here, with the connection closed and
-                        // anything already queued for it unsent.
-                        tokio::task::block_in_place(|| overrides::pause("holder:attachment_closing"));
-                        break;
-                    }
+                    Ok(None) => break AttachmentEnd::Reason("peer_eof"),
+                    Err(error) => break AttachmentEnd::Read("request", error),
                 };
                 if let Some(answer) = on_attachment(&holder, connection, request, &sender) {
-                    if protocol::send(&mut write, &answer).await.is_err() {
-                        break;
+                    if let Err(error) = protocol::send(&mut write, &answer).await {
+                        break AttachmentEnd::Write("reply", error);
                     }
                 }
             }
         }
+    };
+    if matches!(
+        &end,
+        AttachmentEnd::Reason("peer_eof") | AttachmentEnd::Read("request", _)
+    ) {
+        // A test can hold the holder here without writing any queued replies.
+        tokio::task::block_in_place(|| overrides::pause("holder:attachment_closing"));
     }
+    log.end = Some(end);
     detach(&holder, connection);
 }
 
@@ -2453,6 +2570,32 @@ mod event_buffer_tests;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn attachment_close_reasons_distinguish_bad_messages_without_logging_their_contents() {
+        use super::{protocol, AttachmentEnd, ToHolder};
+
+        let error = protocol::LineReader::default()
+            .receive::<_, ToHolder>(&mut b"{\"type\":\"do_not_log_this\"}\n".as_slice())
+            .await
+            .unwrap_err();
+        let diagnostic = AttachmentEnd::Read("request", error).to_string();
+        assert!(diagnostic.starts_with("invalid_control_message stage=request category=Data "));
+        assert!(!diagnostic.contains("do_not_log_this"));
+
+        let error = protocol::LineReader::new(3)
+            .receive::<_, ToHolder>(&mut b"1234\n".as_slice())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            AttachmentEnd::Read("request", error).to_string(),
+            "line_too_long stage=request"
+        );
+        assert_eq!(
+            AttachmentEnd::Replaced(8).to_string(),
+            "revoked replacement_generation=8"
+        );
+    }
+
     /// The production orphan bound is 15 minutes, and the holder looks at its keeper often
     /// enough to act on a keeper's death well within the notice margin.
     #[test]

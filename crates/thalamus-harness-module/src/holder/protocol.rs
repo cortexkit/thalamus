@@ -453,13 +453,24 @@ pub async fn receive_limited<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::D
     if line.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "control line too long",
+            ControlLineTooLong,
         ));
     }
     serde_json::from_slice(&line)
         .map(Some)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
+
+#[derive(Debug)]
+pub(super) struct ControlLineTooLong;
+
+impl std::fmt::Display for ControlLineTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("control line too long")
+    }
+}
+
+impl std::error::Error for ControlLineTooLong {}
 
 /// A reader of whole lines that keeps a partly read line between calls, so its
 /// [`Self::receive`] can be a `select!` branch that loses to another one.
@@ -512,7 +523,7 @@ impl LineReader {
         if line.len() > self.limit {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "control line too long",
+                ControlLineTooLong,
             ));
         }
         serde_json::from_slice(&line)
@@ -538,6 +549,29 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test]
+    async fn an_outbound_message_cannot_discard_a_partial_control_request() {
+        let (mut module, holder) = tokio::io::duplex(128);
+        let mut holder = tokio::io::BufReader::new(holder);
+        let mut lines = LineReader::default();
+
+        module.write_all(b"{\"type\":\"subscr").await.unwrap();
+        tokio::select! {
+            biased;
+            request = lines.receive::<_, ToHolder>(&mut holder) => {
+                panic!("a partial request was returned: {request:?}");
+            }
+            // Poll the read first, then let an available outbound message cancel it.
+            () = std::future::ready(()) => {}
+        }
+        module.write_all(b"ibe\",\"from\":12}\n").await.unwrap();
+
+        assert_eq!(
+            lines.receive::<_, ToHolder>(&mut holder).await.unwrap(),
+            Some(ToHolder::Subscribe { from: Some(12) })
+        );
+    }
 
     /// The wire names other builds read: a message's `type` and each field's name.
     #[test]
