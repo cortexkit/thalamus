@@ -258,7 +258,7 @@ pub struct Running {
 
 impl Running {
     /// The host this module start brought up.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn host(&self) -> &Arc<Opencode2Host> {
         &self.host
     }
