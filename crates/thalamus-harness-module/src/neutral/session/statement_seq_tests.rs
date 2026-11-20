@@ -172,6 +172,23 @@ async fn an_unstamped_foreground_ride_refusal_does_not_clear_a_newer_setup() {
     late_ride_refusal_keeps_new_setup_ready(false, true).await;
 }
 
+#[tokio::test]
+async fn setup_only_advertises_detectable_ride_causes() {
+    let (_dir, store) = store();
+    let compaction = started(&store);
+    let provider = Recorder::declaring(false);
+    step(&compaction, &provider, &entries(), false).await;
+    let body = &provider.bodies()[0].1;
+    println!("SETUP_BODY {body}");
+    let recorded = include_str!("../../../test-vectors/setup-detects-v1/after.json");
+    assert_eq!(body, recorded.trim_end());
+    let wire: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        wire["params"]["detects"],
+        json!(["model_change", "surface_change", "over_limit"])
+    );
+}
+
 fn entries() -> Vec<Entry> {
     let messages = vec![
         json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "hello"}),

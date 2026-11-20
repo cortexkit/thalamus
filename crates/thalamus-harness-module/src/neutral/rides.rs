@@ -25,8 +25,7 @@ pub const REFUSAL_DEADLINE_MS: u64 = 30_000;
 /// The causes our runners can always detect, which every session's compaction Setup
 /// lists. The compaction contract has a runner list only causes it detects, and a provider
 /// treat any other cause as unknown, never as "didn't happen". Our runners see every
-/// request they send, its model, its system text and tools and its size, and the routing
-/// relay sees the account an auth plugin asked for. They leave out:
+/// request they send, its model, its system text and tools and its size. They leave out:
 /// - `cache_expired`, except where [`detects`] adds it: the auth plugin, not the runner,
 ///   decides how long a prompt cache lives and may keep it warm, so only the plugin's own
 ///   reports say when it's gone. Where the plugin reads the session's cache policy and
@@ -36,9 +35,10 @@ pub const REFUSAL_DEADLINE_MS: u64 = 30_000;
 ///   would otherwise keep cached.
 /// - `chain_reset`: the runner can't see an auth plugin restart an OpenAI request chain.
 /// - `tier_change`: the runner doesn't set a service tier.
-pub const DETECTS: [RideCause; 4] = [
+/// - `account_change`: the runner does not know the account that will serve a request
+///   when it plans that request's history.
+pub const DETECTS: [RideCause; 3] = [
     RideCause::ModelChange,
-    RideCause::AccountChange,
     RideCause::SurfaceChange,
     RideCause::OverLimit,
 ];
