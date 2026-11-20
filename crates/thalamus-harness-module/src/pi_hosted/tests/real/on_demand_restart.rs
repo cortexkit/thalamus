@@ -117,6 +117,19 @@ async fn real_pi_session_turn_survives_module_restart() {
     hosted.shutdown().await;
 }
 
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
@@ -232,6 +245,7 @@ async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
                 1,
                 "only on-demand Pi is declared"
             );
+            let raw = document.clone();
             let root = &mut document["roots"][0];
             let paths = record.launch.private_host_paths.as_ref().unwrap();
             assert_eq!(root["path"], json!(paths.session_dir));
@@ -249,6 +263,16 @@ async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
                 let folder = PathBuf::from(folder);
                 std::fs::create_dir_all(&folder).unwrap();
                 std::fs::write(folder.join("roots.json"), &sample).unwrap();
+                // The billing reader's end-to-end check also needs the session folder as
+                // Pi left it, under the roots file whose ids match its journal header. The
+                // turns ran against a stand-in model, so they hold no real conversation.
+                let unedited = folder.join("unedited");
+                copy_tree(Path::new(&paths.session_dir), &unedited.join("session"));
+                std::fs::write(
+                    unedited.join("roots.json"),
+                    format!("{}\n", serde_json::to_string_pretty(&raw).unwrap()),
+                )
+                .unwrap();
             }
             assert_eq!(
                 sample,
