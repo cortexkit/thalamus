@@ -595,9 +595,10 @@ async fn a_withdrawn_delivery_never_reaches_pi() {
     assert!(given(&f).is_empty());
 }
 
-/// A runner launch never starts a Pi: a relaunch resumes the session's attached Pi, and
+/// A runner launch never starts a Pi here: a relaunch resumes the session's attached Pi, and
 /// without one it is refused for good, so restart recovery parks the session instead of
-/// retrying a launch that can't happen while every operation on it waits.
+/// retrying a launch that can't happen while every operation on it waits. This fixture
+/// hosts no on-demand Pi sessions, so the refusal names that.
 #[tokio::test]
 async fn launch_resumes_an_attached_pi_and_refuses_a_detached_one() {
     let f = fixture().await;
@@ -629,7 +630,8 @@ async fn launch_resumes_an_attached_pi_and_refuses_a_detached_one() {
         .await
         .unwrap_err();
     assert_eq!(refusal["ok"], false);
-    assert_eq!(refusal["error"], "resume_unsupported");
+    assert_eq!(refusal["error"], "pi_sessions_not_configured");
+    assert!(crate::runner::recovery_refusal_is_permanent(&refusal));
 }
 
 #[tokio::test]

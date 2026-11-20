@@ -24,35 +24,35 @@ impl Failure {
             .as_str()
             .or_else(|| reply["ended"].as_str())
             .unwrap_or("resume_unavailable");
-        let permanent = matches!(
-            reason,
-            "plan_stale"
-                | "session_closed"
-                | "session_gone"
-                | "closed"
-                | "invalid_inventory"
-                | "invalid_open_reply"
-                | "host_configuration_invalid"
-                | "host_version_unsupported"
-                | "host_executable_missing"
-                | "host_platform_unsupported"
-                | "model_required"
-                | "project_root_not_allowed"
-                | "project_root_missing"
-                | "project_root_not_applied"
-                | "project_root_mismatch"
-                | "bootstrap_invalid"
-                | "bootstrap_unsupported"
-                | "unsupported_policy"
-                | "resume_unsupported"
-                | "pi_session_file_lost"
-                | "pi_session_path_taken"
-                | "pi_owner_session_taken"
-                | "no_adapter"
-                | "native_preset_invalid"
-                | "native_tool_name_collision"
-                | "scope_not_carrier"
-        );
+        // Every operator fault a host launch can answer is permanent here too, so a code
+        // added to that list can't leave a restart retrying a relaunch that can't succeed.
+        let permanent = super::send::OPERATOR_FAULTS.contains(&reason)
+            || matches!(
+                reason,
+                "plan_stale"
+                    | "session_closed"
+                    | "session_gone"
+                    | "closed"
+                    | "invalid_inventory"
+                    | "invalid_open_reply"
+                    | "model_required"
+                    | "project_root_not_allowed"
+                    | "project_root_missing"
+                    | "project_root_not_applied"
+                    | "project_root_mismatch"
+                    | "bootstrap_invalid"
+                    | "bootstrap_unsupported"
+                    | "unsupported_policy"
+                    | "resume_unsupported"
+                    // A send that would start a Pi session can be retried once the
+                    // deployment hosts Pi sessions, but a restart can't make that happen.
+                    | "pi_sessions_not_configured"
+                    | "pi_session_file_lost"
+                    | "no_adapter"
+                    | "native_preset_invalid"
+                    | "native_tool_name_collision"
+                    | "scope_not_carrier"
+            );
         Self {
             reason: reason.into(),
             permanent,

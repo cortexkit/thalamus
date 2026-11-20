@@ -57,6 +57,12 @@ pub(crate) mod provisional_reply;
 pub(crate) mod read;
 mod record_patch;
 mod recovery;
+/// Whether restart recovery parks a session whose relaunch got `reply` instead of
+/// retrying it, for host tests that check a refusal is final.
+#[cfg(test)]
+pub(crate) fn recovery_refusal_is_permanent(reply: &serde_json::Value) -> bool {
+    recovery::Failure::refusal(reply).permanent
+}
 mod recovery_reads;
 pub(crate) mod request_rides;
 pub(crate) mod restored;
