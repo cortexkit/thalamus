@@ -274,10 +274,11 @@ async fn a_delivery_goes_to_pi_over_rpc_and_lands_when_pi_stores_it() {
     // An entry the runner already held, or one that isn't a user message, lands nothing.
     let reply = json!({"type": "message", "id": "r1", "parentId": null,
         "message": {"role": "assistant", "content": []}});
-    assert!(!f.host.land_stored(KEY, &f.session, &[reply]));
+    assert!(!f.host.land_stored(KEY, &f.session, &[reply]).unwrap());
     assert!(f
         .host
-        .land_stored(KEY, &f.session, &[user_entry("e1", &queued.text)]));
+        .land_stored(KEY, &f.session, &[user_entry("e1", &queued.text)])
+        .unwrap());
     let landed = receipt(&f, "one");
     assert!(
         matches!(landed.state, ReceiptState::Landed { .. }),
@@ -336,7 +337,8 @@ async fn a_message_pi_would_take_for_a_command_goes_with_the_mark_and_lands() {
     let mut stored = user_entry("e1", &marked);
     assert!(f
         .host
-        .land_stored(KEY, &f.session, std::slice::from_ref(&stored)));
+        .land_stored(KEY, &f.session, std::slice::from_ref(&stored))
+        .unwrap());
     assert!(unmark_entry(&mut stored));
     assert_eq!(stored["message"]["content"][0]["text"], sent);
     for (text, given) in [
@@ -427,10 +429,12 @@ async fn deliveries_go_one_at_a_time_and_land_in_the_order_given() {
     // A user message that isn't the delivery given longest ago lands nothing.
     assert!(!f
         .host
-        .land_stored(KEY, &f.session, &[user_entry("stray", "typed by someone")]));
+        .land_stored(KEY, &f.session, &[user_entry("stray", "typed by someone")])
+        .unwrap());
     assert!(f
         .host
-        .land_stored(KEY, &f.session, &[user_entry("e1", &queued("first").text)]));
+        .land_stored(KEY, &f.session, &[user_entry("e1", &queued("first").text)])
+        .unwrap());
     // Pi stored the first (the pipe counts the message Pi stored), so the second goes.
     f.pi.emit(json!({"type": "message_end", "message": {"role": "user", "content": []}}));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -443,7 +447,8 @@ async fn deliveries_go_one_at_a_time_and_land_in_the_order_given() {
     until_given(&f, 2).await;
     assert!(f
         .host
-        .land_stored(KEY, &f.session, &[user_entry("e2", &queued("second").text)]));
+        .land_stored(KEY, &f.session, &[user_entry("e2", &queued("second").text)])
+        .unwrap());
     assert_eq!(
         receipt(&f, "second").host_metadata.unwrap().message_id.0,
         "e2"
@@ -481,7 +486,8 @@ async fn a_photo_note_or_an_unmatched_message_holds_up_no_landing() {
     );
     assert!(f
         .host
-        .land_stored(KEY, &f.session, &[user_entry("e1", &noted)]));
+        .land_stored(KEY, &f.session, &[user_entry("e1", &noted)])
+        .unwrap());
     assert_eq!(
         receipt(&f, "photo").host_metadata.unwrap().message_id.0,
         "e1"
@@ -493,19 +499,67 @@ async fn a_photo_note_or_an_unmatched_message_holds_up_no_landing() {
     until_given(&f, 2).await;
     assert!(!f
         .host
-        .land_stored(KEY, &f.session, &[user_entry("e2", "not what was given")]));
+        .land_stored(KEY, &f.session, &[user_entry("e2", "not what was given")])
+        .unwrap());
     stored(2).await;
     let after = f.host.deliver(KEY, queued("after")).await.unwrap();
     assert_eq!(after.state, ReceiptState::HandedToHost);
     until_given(&f, 3).await;
     assert!(f
         .host
-        .land_stored(KEY, &f.session, &[user_entry("e3", &queued("after").text)]));
+        .land_stored(KEY, &f.session, &[user_entry("e3", &queued("after").text)])
+        .unwrap());
     assert_eq!(
         receipt(&f, "after").host_metadata.unwrap().message_id.0,
         "e3"
     );
     assert_eq!(receipt(&f, "missed").state, ReceiptState::HandedToHost);
+}
+
+/// A landing whose receipt the ledger fails to write keeps its delivery handed, and the
+/// intake that read the entry is refused, so nothing past the landing is stored. When the
+/// entry is read again it lands under its own id, once.
+#[tokio::test]
+async fn a_landing_the_ledger_fails_to_record_lands_when_the_entry_is_read_again() {
+    let f = fixture().await;
+    let queued = DeliveryRequest {
+        class: DeliveryClass::Queue,
+        ..request(&f.session, "first")
+    };
+    f.host.deliver(KEY, queued.clone()).await.unwrap();
+    until_given(&f, 1).await;
+    until_handed(&f).await;
+    let store = rusqlite::Connection::open(f.dir.path().join("store.db")).unwrap();
+    store
+        .execute_batch(
+            "CREATE TRIGGER refuse_landing BEFORE UPDATE ON harness_delivery
+             BEGIN SELECT RAISE(ABORT, 'injected landing failure'); END;",
+        )
+        .unwrap();
+    let entry = user_entry("e1", &queued.text);
+    let refused = f
+        .host
+        .land_stored(KEY, &f.session, std::slice::from_ref(&entry));
+    assert!(
+        refused.is_err(),
+        "an unrecorded landing was answered {refused:?}"
+    );
+    assert_eq!(receipt(&f, "first").state, ReceiptState::HandedToHost);
+    store.execute_batch("DROP TRIGGER refuse_landing").unwrap();
+    assert!(f
+        .host
+        .land_stored(KEY, &f.session, std::slice::from_ref(&entry))
+        .unwrap());
+    let landed = receipt(&f, "first");
+    assert!(
+        matches!(landed.state, ReceiptState::Landed { .. }),
+        "{landed:?}"
+    );
+    assert_eq!(landed.host_metadata.unwrap().message_id.0, "e1");
+    assert!(
+        !f.host.land_stored(KEY, &f.session, &[entry]).unwrap(),
+        "the same entry landed a delivery again"
+    );
 }
 
 /// A delivery the runner withdrew before it was given to Pi never reaches Pi.
@@ -710,7 +764,8 @@ async fn a_stop_preserves_what_pi_never_took_into_the_cancelled_turn() {
     // The stored one lands as usual; a second stop still preserves the untaken steer.
     assert!(f
         .host
-        .land_stored(KEY, &f.session, &[user_entry("entry-1", &stored.text)]));
+        .land_stored(KEY, &f.session, &[user_entry("entry-1", &stored.text)])
+        .unwrap());
     f.host.interrupt(KEY, &f.session).await.unwrap();
     assert!(matches!(
         receipt(&f, "stored").state,

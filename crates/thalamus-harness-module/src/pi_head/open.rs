@@ -1073,7 +1073,9 @@ impl Endpoint {
     }
 
     /// The deliveries among `fresh`, a batch's user messages the runner doesn't hold yet,
-    /// land ([`PiHeadHost::land_stored`]). Answers whether any did.
+    /// land ([`PiHeadHost::land_stored`]). Answers whether any did. A landing the ledger
+    /// couldn't record refuses the batch as the store being busy: nothing of it is stored,
+    /// so intake reads the entry again and lands it then.
     pub(crate) fn land(
         &self,
         reference: &str,
@@ -1088,9 +1090,9 @@ impl Endpoint {
             .session(reference)
             .map_err(|_| "shim_unavailable")?
             .ok_or("session_missing")?;
-        Ok(self
-            .host
-            .land_stored(&record.key, &SessionId(session.into()), fresh))
+        self.host
+            .land_stored(&record.key, &SessionId(session.into()), fresh)
+            .map_err(|_| crate::bridge::shim_v4::STORE_BUSY)
     }
 
     /// After the runner stored a batch of Pi's entries, it looks at the session's runs

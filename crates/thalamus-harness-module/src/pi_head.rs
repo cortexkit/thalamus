@@ -1269,8 +1269,13 @@ impl PiHeadHost {
     /// which it stores after the next run's own message ([`next_stored`]). Its receipt
     /// lands under the entry's id, which the runner then finds as the message it sent. A
     /// user message whose text isn't that delivery's lands nothing, and is logged.
-    /// Answers whether any delivery landed.
-    pub fn land_stored(&self, key: &str, session: &SessionId, entries: &[Value]) -> bool {
+    /// Answers whether any delivery landed, or why a landing couldn't be recorded.
+    pub fn land_stored(
+        &self,
+        key: &str,
+        session: &SessionId,
+        entries: &[Value],
+    ) -> Result<bool, String> {
         let mut landed = Vec::new();
         {
             let mut attached = self.attached.lock().unwrap();
@@ -1278,7 +1283,7 @@ impl PiHeadHost {
                 .get_mut(key)
                 .filter(|current| &current.session == session)
             else {
-                return false;
+                return Ok(false);
             };
             for entry in entries {
                 if entry["type"] != "message" || entry["message"]["role"] != "user" {
@@ -1331,23 +1336,47 @@ impl PiHeadHost {
                         None => continue,
                     }
                 };
-                current.handed.remove(&id);
-                landed.push((id, entry_id.to_owned(), current.reference.clone()));
+                let handed = current.handed.remove(&id);
+                landed.push((id, entry_id.to_owned(), current.reference.clone(), handed));
             }
         }
-        let mut ledger = self.ledger.lock().unwrap();
-        for (id, entry_id, reference) in &landed {
-            let metadata = HostDeliveryMetadata {
-                encoding: PI_ENTRY_ENCODING.into(),
-                message_id: MessageId(entry_id.clone()),
-                part_id: String::new(),
-            };
-            if let Err(error) = ledger.land_named(&DeliveryId(id.clone()), metadata, crate::now()) {
-                tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
-                    "a delivery Pi stored could not be recorded as landed");
+        // A landing whose receipt write fails is put back among the handoffs, and the
+        // intake that read the entry is refused: the entry isn't stored, so the next read
+        // finds it new again and lands it then. Writing the same landing again is
+        // idempotent, so a write that did commit can't land twice.
+        let mut any = false;
+        let mut failed = Vec::new();
+        let mut error = None;
+        {
+            let mut ledger = self.ledger.lock().unwrap();
+            for (id, entry_id, reference, handed) in landed {
+                let metadata = HostDeliveryMetadata {
+                    encoding: PI_ENTRY_ENCODING.into(),
+                    message_id: MessageId(entry_id),
+                    part_id: String::new(),
+                };
+                match ledger.land_named(&DeliveryId(id.clone()), metadata, crate::now()) {
+                    Ok(_) => any = true,
+                    Err(refused) => {
+                        tracing::warn!(target: "pi_head", session = %reference, delivery = %id, error = %refused,
+                            "a delivery Pi stored could not be recorded as landed; it lands when the entry is read again");
+                        error.get_or_insert_with(|| refused.to_string());
+                        failed.extend(handed.map(|handed| (id, handed)));
+                    }
+                }
             }
         }
-        !landed.is_empty()
+        if let Some(error) = error {
+            let mut attached = self.attached.lock().unwrap();
+            if let Some(current) = attached
+                .get_mut(key)
+                .filter(|current| &current.session == session)
+            {
+                current.handed.extend(failed);
+            }
+            return Err(error);
+        }
+        Ok(any)
     }
 
     /// Settle handoffs from the earlier module using Pi's own ordered journal tail.
