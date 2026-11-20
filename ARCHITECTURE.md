@@ -19,14 +19,15 @@ calls and compaction state.
 
 One binary, `ck-thalamus-harness` (crate `thalamus-harness-module`), runs as one
 module, `thalamus-harness`, under the subconscious daemon (`ck-subc`), started as
-`ck-thalamus-harness --subc <connection file>`. It hosts every harness, each session
-served by the host its harness names:
+`ck-thalamus-harness --subc <connection file>`. A host runs only when it is enabled in
+the user settings and installed by the corresponding section of the deployment
+`config.json`. Each session is served by the host its harness names:
 
-| Harness | Hosts | Started when |
+| Harness | Hosts | Settings and deployment section |
 |---|---|---|
-| `opencode2` | OpenCode 2 sessions, all on one shared OpenCode 2 server that the module starts. | The configuration has an `opencode2` section. |
-| `pi` | Pi heads: Pi sessions the module runs headless, each listed with `ck-thalamus-harness pi-head add`. | The configuration has a `pi` section. |
-| `claude-code` | Claude Code sessions (below). | The configuration has a `claude_code` section. |
+| `opencode2` | OpenCode 2 sessions, all on one shared OpenCode 2 server that the module starts. | `opencode2` |
+| `pi` | Pi heads: Pi sessions the module runs headless, each listed with `ck-thalamus-harness pi-head add`. | `pi` |
+| `claude-code` | Claude Code sessions (below). | `claude_code` |
 
 The module has one daemon identity, data folder
 (`<data home>/cortexkit/thalamus-harness/`), store and logs, shared by every host. What
@@ -54,8 +55,8 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   Claude Code adds to each request.
 - **Vault relay** (`src/vault_relay.rs`, `src/vault_relay/`): gives the auth plugins
   inside a host the vault accounts they may use, through the module's own vault grant,
-  over a socket only this user can open. Off unless the configuration's `vault_relay`
-  section switches it on.
+  over a socket only this user can open. It always runs; if it cannot open, hosts
+  start without relay access to the vault, and health reports the relay unavailable.
 - **Compaction** (`src/neutral/`, `src/runner/compaction.rs`): the runner's side of the
   compaction contract.
 - **Tool lane** (`src/head_tools.rs`, `src/native_tools.rs`): runs plan tool calls
@@ -323,13 +324,15 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 
 ## Lifecycle
 
-- **Start.** Handshake with the daemon; open the store (replaying the removals journal,
-  checking high-water, then opening the ledger); pin the executable for host launches;
-  write the backup catalog; open the runner, session events, routing and compaction
+- **Start.** Handshake with the daemon and read the deployment and user settings files.
+  Invalid settings leave the module answering with `Degraded` health, refusing
+  runner requests and starting no hosts. With valid settings, open the store (replaying
+  the removals journal, checking high-water, then opening the ledger); pin the executable
+  for host launches; write the backup catalog; open the runner, session events, routing and compaction
   (sessions a restore affected start a new history line, so no cursor or number handed
-  out before the restore is used again); open the vault relay when configured; start
-  the hosts: the Pi attach endpoint, after registering every hosted Pi head an earlier
-  instance left under its holder as recovering (its attach waits, `503 recovering`,
+  out before the restore is used again); open the vault relay; start the enabled,
+  installed hosts: the Pi attach endpoint, after registering every hosted Pi head an
+  earlier instance left under its holder as recovering (its attach waits, `503 recovering`,
   until its holder is adopted), then OpenCode 2, whose server is adopted from its holder
   when one was left, then Claude Code's MCP server and gateway. An OpenCode 2 server
   found ended (a stop that ended the hosts, a crash, a lost holder) has its end recorded
@@ -349,7 +352,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   health, never signalled, no second host, and asked again every 30 s. If Claude Code's
   servers can't start, only Claude Code sessions are refused. A store that can't open
   leaves the module answering with `Degraded` health and no runner.
-- **Hosts.** The OpenCode 2 server starts when a session needs it, or at start when
+- **Hosts.** A host disabled since the last start is stopped through its holder if
+  it was carried across the restart; its runs end `interrupted`/`runner_shutdown`.
+  An enabled carried host whose launch settings changed is drained and replaced.
+  The OpenCode 2 server starts when a session needs it, or at start when
   live sessions are recorded, under a holder (`<data>/holders/opencode2.json`): the
   module reaches it only through the holder's host-call listener and never learns its
   address or password, and a later module instance adopts the holder. A watcher starts
@@ -372,13 +378,13 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   session (its rows on the OpenCode 2 server, or its Claude Code folder) is erased only
   once Astrocyte, which reads it for billing, reports that it has read past the
   session's end. Heads are never erased.
-- **Stop.** The daemon's drain notice says why the module stops. A `restart`, while the
-  configuration's `carry_containment` says the daemon keeps the module's containment for
-  the next instance, keeps the hosts: Claude Code's active runs end
-  `interrupted`/`runner_shutdown` and each `claude` is stopped, every other session's runs
-  stay open, and the OpenCode 2 server and the hosted Pi heads are let go to their
-  holders, for the next instance to adopt with their turns in flight. Any other reason,
-  a reason this build doesn't know, or no notice ends the hosts: the Pi heads are closed
+- **Stop.** The daemon's drain notice says why the module stops. On a `restart`, the
+  user setting `carry_containment` tells the module to keep its held hosts for the next
+  instance. The daemon must also be configured to keep the containment. Claude Code's
+  active runs end `interrupted`/`runner_shutdown` and each `claude` is stopped; every other
+  session's runs stay open, and the OpenCode 2 server and the hosted Pi heads are let go
+  to their holders for the next instance to adopt with their turns in flight. Any other
+  reason, a reason this build doesn't know, or no notice ends the hosts: the Pi heads are closed
   to new runs and dispatch, every active run ends `interrupted`/`runner_shutdown` (the
   seal takes at most 5 s), and only then is each host stopped, for a held host through
   a stop its holder accepts only from the newest module instance; a run the seal didn't reach ends `runner_shutdown` at the
