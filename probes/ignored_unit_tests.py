@@ -49,6 +49,12 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # absent, so none can pass without the evidence it claims to check.
 CORPUS_REPLAYS: set[str] = set()
 
+# This writes a private store read by a test executable built from a pinned runner.
+LOCAL_ROLLBACK_PROBES = {
+    # Run crates/thalamus-harness-module/tests/tool_version_downgrade/run.sh.
+    "thalamus-harness-module head_tools::tests::tool_version_tests::write_store_for_tool_version_downgrade",
+}
+
 # Ignored lib tests that drive a real third-party program CI doesn't install. Each reads
 # the program's path from an environment variable and fails when it is absent; they are
 # run by hand on a machine that has the program, and their fake-backed siblings are the
@@ -1127,7 +1133,7 @@ LOCAL_STRESS = {
 
 
 REGISTERED = (
-    CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
+    CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
 )
 
 # Test modules that compile only on Linux (`#![cfg(target_os = "linux")]`): they start and

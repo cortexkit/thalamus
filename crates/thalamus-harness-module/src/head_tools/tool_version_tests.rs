@@ -1232,3 +1232,64 @@ fn a_major_refusal_is_done_and_never_resent_after_the_store_reopens() {
         );
     });
 }
+
+#[tokio::test]
+#[ignore = "writes the private fixture for tests/tool_version_downgrade/run.sh"]
+async fn write_store_for_tool_version_downgrade() {
+    let out = std::path::PathBuf::from(
+        std::env::var_os("THALAMUS_TOOL_VERSION_DOWNGRADE_DIR")
+            .expect("run tests/tool_version_downgrade/run.sh to set up the private fixture"),
+    );
+    let hosted = versioned_bash().await;
+    bind_and_start_run(&hosted).await;
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+
+    const LEGACY_KEY: &str = "msg_1/read";
+    hosted.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "read".into()),
+        json!({"content": [{"type": "text", "text": "RAN"}]}),
+    );
+    let legacy = hosted
+        .execute(json!({"call_id": "read", "call_key": LEGACY_KEY, "tool": "read", "args": {}}))
+        .await
+        .unwrap();
+    let legacy_pin = format!("tp1:read:{}:1", "a".repeat(64));
+    assert_eq!(legacy["result"]["outcome"], "completed", "{legacy}");
+    assert_pin(&hosted, LEGACY_KEY, &legacy_pin);
+
+    let detail = bump_bash(&hosted);
+    let refused = hosted
+        .execute(bash("incompatible", json!({"command": "true"})))
+        .await
+        .unwrap();
+    refusal_is_done(&hosted, &refused, &detail);
+    assert_eq!(tool_changes(&hosted.store), 1);
+
+    let session = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+    let store = Store::open(hosted.store.clone()).unwrap();
+    let catalogs = store
+        .read(&hosted.reference, |tx| {
+            tx.tool_catalogs(session.baseline.applied_generation)
+        })
+        .unwrap();
+    assert!(
+        catalogs
+            .iter()
+            .any(|c| c.provider == "aft" && !c.digest.is_empty()),
+        "the copied store must contain the session's tool catalog baseline"
+    );
+
+    // Snapshot the committed rows, including anything still in the SQLite WAL.
+    rusqlite::Connection::open(hosted._dir.path().join("store.db"))
+        .unwrap()
+        .execute("VACUUM INTO ?1", [out.join("store.db").to_str().unwrap()])
+        .unwrap();
+    let expected = json!({
+        "session_ref": hosted.reference, "run_id": RUN, "lineage": session.lineage,
+        "legacy": {"key": LEGACY_KEY, "pin": legacy_pin, "result": legacy["result"]},
+        "refused": {"key": REFUSED_KEY, "pin": detail["expected"], "result": refused["result"]},
+    });
+    std::fs::write(out.join("expected.json"), expected.to_string()).unwrap();
+}
