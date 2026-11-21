@@ -182,6 +182,8 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_run", SessionRef),
         ("harness_runner_adopt", SessionRef),
         ("harness_runner_event", SessionRef),
+        // Tool major-change rows in the same cursor order as the event log above.
+        ("harness_runner_tool_change", SessionRef),
         ("harness_runner_tombstone", SessionRef),
         ("harness_runner_system", SessionRef),
         ("harness_runner_lineage", SessionRef),
