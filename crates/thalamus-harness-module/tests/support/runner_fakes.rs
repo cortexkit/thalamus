@@ -85,6 +85,8 @@ pub struct FakeProvider {
     /// Per module, a suffix on its catalog digest: a provider whose digest covers the
     /// composition moves it for a plan change that leaves every tool definition alone.
     pub catalog_salt: Mutex<BTreeMap<String, String>>,
+    /// A failed full catalog read, while a digest probe still succeeds.
+    pub full_catalog_down: Mutex<BTreeSet<String>>,
     /// While set, requests and route opens are answered but not kept in `requests` and
     /// `opened`, so a long measurement's memory counts the runner, not this log.
     pub unrecorded: std::sync::atomic::AtomicBool,
@@ -413,6 +415,21 @@ impl Route for FakeRoute {
             .unwrap_or_default();
         let mut answer = json!({"generation": "fake",
             "catalog_digest": format!("catalog-{}{salt}", self.module)});
+        if arguments["digest_only"] == true {
+            return Ok(answer);
+        }
+        if self
+            .provider
+            .full_catalog_down
+            .lock()
+            .unwrap()
+            .contains(&self.module)
+        {
+            return Err(Outcome::ProviderUnavailable {
+                provider: self.module.clone(),
+                message: "full catalog unavailable".into(),
+            });
+        }
         if self
             .provider
             .late_results

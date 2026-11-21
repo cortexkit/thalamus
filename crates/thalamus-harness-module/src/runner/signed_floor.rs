@@ -127,6 +127,13 @@ pub(crate) fn change_moves(
     let Some(definitions) = pending.tool_definitions.as_deref() else {
         return pending.tools_changed;
     };
+    definitions_move(session, definitions)
+}
+
+pub(super) fn definitions_move(session: &super::SessionRecord, definitions: &Value) -> bool {
+    if !binds(session_model(session).as_deref()) {
+        return false;
+    }
     let after = if session.launch.no_tools {
         ToolSet::default()
     } else {
@@ -574,7 +581,18 @@ impl super::Runner {
             .pending
             .as_ref()
             .filter(|pending| offered.is_some() && Some(pending.generation) == offered);
-        let Some(pending) = pending.filter(|pending| change_moves(session, pending)) else {
+        let candidate = self.offered_catalog(session_ref, session, offered)?;
+        let tools = if let Some(candidate) = candidate {
+            if !definitions_move(session, &candidate.tools) {
+                return Ok(stored);
+            }
+            ToolSet::of_plan(&candidate.tools)
+        } else if let Some(pending) = pending.filter(|pending| change_moves(session, pending)) {
+            match (&pending.tool_definitions, session.launch.no_tools) {
+                (Some(definitions), false) => ToolSet::of_plan(definitions),
+                _ => offered_tools(session),
+            }
+        } else {
             return Ok(stored);
         };
         let newest = self.store.snapshot(session_ref, |tx| {
@@ -582,10 +600,6 @@ impl super::Runner {
         })?;
         let Some((through_mid, through_ordinal)) = newest else {
             return Ok(stored);
-        };
-        let tools = match (&pending.tool_definitions, session.launch.no_tools) {
-            (Some(definitions), false) => ToolSet::of_plan(definitions),
-            _ => offered_tools(session),
         };
         Ok(Some(Floor {
             through_mid,

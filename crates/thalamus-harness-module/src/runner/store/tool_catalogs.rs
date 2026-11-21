@@ -1,0 +1,113 @@
+//! Reconcile discovery state is separate from the owner-visible plan baseline.
+
+use super::*;
+use cortexkit_role_tool_provider::catalog::CatalogRequest;
+
+use crate::runner::tool_discovery::{Candidate, Catalog};
+
+pub(crate) const NAMESPACE: &str = "runner_tool_catalogs";
+pub(crate) const VERSION: u32 = 1;
+const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: VERSION,
+    statements: include_str!("tool_catalogs.sql"),
+}];
+
+pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("runner tool catalogs schema ahead".into());
+    }
+    Ok(())
+}
+
+impl Tx<'_> {
+    pub(crate) fn tool_catalogs(&self, generation: u64) -> rusqlite::Result<Vec<Catalog>> {
+        let mut rows = self.tx.prepare(
+            "SELECT provider,request,digest FROM harness_runner_tool_catalog \
+             WHERE session_ref=?1 AND generation=?2 ORDER BY provider",
+        )?;
+        let mapped = rows.query_map(params![self.session_ref, generation], |row| {
+            Ok(Catalog {
+                provider: row.get(0)?,
+                request: decode::<CatalogRequest>(&row.get::<_, String>(1)?)?,
+                digest: row.get(2)?,
+            })
+        })?;
+        mapped.collect()
+    }
+
+    pub(crate) fn save_tool_catalogs(
+        &self,
+        harness: &str,
+        applied: u64,
+        generation: u64,
+        catalogs: &[Catalog],
+    ) -> rusqlite::Result<()> {
+        if !super::super::tool_discovery::supports_install(harness) {
+            return Ok(());
+        }
+        self.tx.execute(
+            "DELETE FROM harness_runner_tool_catalog WHERE session_ref=?1 \
+             AND (generation<>?2 OR generation=?3)",
+            params![self.session_ref, applied, generation],
+        )?;
+        for catalog in catalogs {
+            self.tx.execute(
+                "INSERT INTO harness_runner_tool_catalog(session_ref,generation,provider,request,digest) \
+                 VALUES (?1,?2,?3,?4,?5)",
+                params![self.session_ref, generation, catalog.provider, encode(&catalog.request)?, catalog.digest],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn put_tool_catalog_digest(
+        &self,
+        generation: u64,
+        provider: &str,
+        digest: &str,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_tool_catalog SET digest=?4 \
+             WHERE session_ref=?1 AND generation=?2 AND provider=?3",
+            params![self.session_ref, generation, provider, digest],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn tool_catalog_candidate(&self) -> rusqlite::Result<Option<Candidate>> {
+        self.tx
+            .query_row(
+                "SELECT candidate FROM harness_runner_tool_catalog_install WHERE session_ref=?1",
+                [self.session_ref],
+                |row| decode(&row.get::<_, String>(0)?),
+            )
+            .optional()
+    }
+
+    pub(crate) fn has_tool_catalog_candidate(&self) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_tool_catalog_install WHERE session_ref=?1)",
+            [self.session_ref],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn stage_tool_catalog_candidate(
+        &self,
+        candidate: &Candidate,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR REPLACE INTO harness_runner_tool_catalog_install(session_ref,candidate) VALUES (?1,?2)",
+            params![self.session_ref, encode(candidate)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_tool_catalog_candidate(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_tool_catalog_install WHERE session_ref=?1",
+            [self.session_ref],
+        )?;
+        Ok(())
+    }
+}

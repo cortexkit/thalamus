@@ -3426,7 +3426,17 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
+    use cortexkit_role_tool_provider::catalog::ToolVersion;
+
     let rig = Rig::start_claude("real-opencode2-plan-notes-route").await;
+    rig.runner
+        .enable_tool_versions_for_test(crate::opencode2::HARNESS);
+    let edit = ("aft".into(), "edit".into());
+    rig.provider
+        .tool_versions
+        .lock()
+        .unwrap()
+        .insert(edit.clone(), ToolVersion::new(2, 1, 0));
     let binding = rig.binding("ses_noteroute");
     let status = rig
         .turn(
@@ -3446,6 +3456,21 @@ async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
         )
         .await;
     assert_eq!(reply["applies_from_next_run"], false, "{reply}");
+    rig.provider
+        .tool_versions
+        .lock()
+        .unwrap()
+        .insert(edit.clone(), ToolVersion::new(2, 2, 0));
+    rig.provider
+        .tool_descriptions
+        .lock()
+        .unwrap()
+        .insert(edit, "Compatible OpenCode tool".into());
+    rig.provider
+        .catalog_salt
+        .lock()
+        .unwrap()
+        .insert("aft".into(), "-minor".into());
     let status = rig
         .turn(
             &binding,
@@ -3459,6 +3484,12 @@ async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
         .rfind(|request| request.to_string().contains("Second turn."))
         .unwrap();
     assert_eq!(second["model"], "claude-sonnet-4-6", "{second}");
+    assert!(
+        second["tools"]
+            .to_string()
+            .contains("Compatible OpenCode tool"),
+        "{second}"
+    );
     assert!(
         !claude_tools(&second).contains(&"bash".to_owned()),
         "{second}"

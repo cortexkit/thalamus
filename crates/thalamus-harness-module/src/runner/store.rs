@@ -184,6 +184,7 @@ pub(crate) mod signed_floor;
 pub(crate) mod step_refusals;
 pub(crate) mod stop_all_replies;
 pub(crate) mod tool_call_records;
+pub(crate) mod tool_catalogs;
 pub(crate) mod tool_changes;
 pub(crate) mod transcript;
 pub(crate) mod truncate;
@@ -1393,6 +1394,7 @@ impl Store {
         thalamus_harness::ledger::llm_runner::enable_window(&store)?;
         super::send_events::enable(&store)?;
         tool_changes::enable(&store)?;
+        tool_catalogs::enable(&store)?;
         if store
             .migrate(EVENT_LINEAGE_NAMESPACE, EVENT_LINEAGE_MIGRATIONS)?
             .store_ahead()

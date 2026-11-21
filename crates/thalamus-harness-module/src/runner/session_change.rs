@@ -418,6 +418,14 @@ pub(super) fn ready(session: &SessionRecord, pending: &PendingPlan, now: u64) ->
         || super::plan_notes::aged(&session.change, now)
 }
 
+pub(super) fn due_in_place(session: &SessionRecord, now: u64) -> Option<&PendingPlan> {
+    session
+        .change
+        .pending
+        .as_ref()
+        .filter(|pending| !pending.surfaces().is_empty() && ready(session, pending, now))
+}
+
 /// The surfaces a fetched plan changes against the plan in effect.
 fn changes(session: &SessionRecord, admitted: &plan::Admitted) -> (bool, bool) {
     // A tool item's frozen digest is its provider's catalog digest, so a changed
@@ -698,7 +706,15 @@ impl Runner {
         self.write_patch(
             &session_ref,
             &RecordPatch::between(&read, &session),
-            |tx, _| tx.put_output_ref_catalog(&catalog, &admitted.reference_slots),
+            |tx, session| {
+                tx.save_tool_catalogs(
+                    &session.harness,
+                    session.baseline.applied_generation,
+                    request.generation,
+                    &admitted.tool_catalogs,
+                )?;
+                tx.put_output_ref_catalog(&catalog, &admitted.reference_slots)
+            },
         )?
         .ok_or_else(|| Refusal::transient("session vanished while a plan change was fetched"))?;
         // Who may read the session changed with this write: an open subscription is woken
@@ -866,6 +882,13 @@ impl Runner {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
+        if session.change.pending.is_none()
+            && session.change.flush_requested
+            && self.discovers_tools(&session)
+        {
+            // Keep an explicit flush until the request that actually rebuilds the prefix.
+            return Ok(false);
+        }
         // Unchanged model input needs no idle-boundary work. Its generation advances
         // only when a run starts, not when a refresh or the idle sweep visits it.
         if session
@@ -1004,6 +1027,7 @@ impl Runner {
             run_id,
             None,
             declared_before,
+            None,
         )?;
         self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
@@ -1045,6 +1069,7 @@ impl Runner {
         run_id: Option<String>,
         answer: Option<&Value>,
         declared_before: billing::DeclaredPart,
+        catalog: Option<&super::tool_discovery::Candidate>,
     ) -> Result<(), crate::Error> {
         let system_changed = session.launch.bootstrap.system.as_deref()
             != pending.system.as_deref().map(String::as_str);
@@ -1156,6 +1181,9 @@ impl Runner {
                 super::signed_floor::keep_digest(tx, tools_digest.clone())?;
             }
             tx.put_session(&session, now)?;
+            if let Some(catalog) = catalog {
+                catalog.commit(tx)?;
+            }
             tx.event(
                 json!({"event": "plan_applied", "generation": pending.generation,
                 "restarted": restarted, "reason": reason, "run_id": run_id}),
@@ -1230,6 +1258,7 @@ impl Runner {
             run_id,
             None,
             declared_before,
+            None,
         )
         .map_err(|error| Refusal::transient(&error.to_string()))?;
         Ok(())
@@ -1246,9 +1275,7 @@ impl Runner {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
-        let due = session.change.pending.as_ref().filter(|pending| {
-            !pending.surfaces().is_empty() && ready(&session, pending, self.now())
-        });
+        let due = due_in_place(&session, self.now());
         let value = match due {
             Some(pending) => {
                 tracing::info!(target: "runner", session = %session_ref,
@@ -1258,6 +1285,27 @@ impl Runner {
             None => surface(&session),
         };
         self.run_surface_for_start(session_ref, &session, value, true)
+    }
+
+    /// Offer a catalog install only on the host's first, full request at a reconcile point.
+    /// The host sends the same confirmation it sends for an owner plan install.
+    pub(crate) async fn discover_run_start_surface(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<Value>, Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let due = due_in_place(&session, self.now());
+        let Some(catalog) = self.discover_tools(session_ref, &session, due).await? else {
+            return Ok(None);
+        };
+        let mut value = due.map_or_else(|| surface(&session), |plan| install_offer(&session, plan));
+        value["tools"] = catalog.tools;
+        value["install"] = json!(true);
+        self.run_surface_for_start(session_ref, &session, value, true)
+            .map(Some)
     }
 
     // Pi may start a queued prompt before the previous turn's end arrives. Its
@@ -1432,27 +1480,62 @@ impl Runner {
         let mut session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let catalog = self.offered_catalog(session_ref, &session, Some(generation))?;
+        if let Some(catalog) = &catalog {
+            if !verified {
+                self.store
+                    .write(session_ref, |tx| tx.clear_tool_catalog_candidate())?;
+                self.store.step_causes.forget(session_ref);
+            }
+            if due_in_place(&session, self.now()).is_none() {
+                if verified {
+                    let moves_floor =
+                        super::signed_floor::definitions_move(&session, &catalog.tools);
+                    session
+                        .frozen
+                        .make_mut()
+                        .insert(HOST_TOOLS.into(), catalog.tools.clone());
+                    session.change.tools_digest = Some(catalog.tools_digest.clone());
+                    session.change.ride_due = true;
+                    session.change.flush_requested = false;
+                    let digest = super::signed_floor::offered_tools(&session).digest();
+                    self.store.write(session_ref, |tx| {
+                        tx.drop_system_prefix()?;
+                        if !moves_floor
+                            || !super::signed_floor::record(tx, &session, digest.clone())?
+                        {
+                            super::signed_floor::keep_digest(tx, digest)?;
+                        }
+                        tx.put_session(&session, self.now())?;
+                        catalog.commit(tx)
+                    })?;
+                    self.store.window_changed(session_ref);
+                }
+                // For a same-generation offer, Pi still reports the actual tool order.
+                return self.confirmed_surface(
+                    session_ref,
+                    &session,
+                    generation,
+                    verified,
+                    pi_names,
+                );
+            }
+        }
         let declared_before = billing::declared_part(&session);
-        let Some(pending) = session.change.pending.clone().filter(|pending| {
+        let Some(mut pending) = session.change.pending.clone().filter(|pending| {
             pending.generation == generation && ready(&session, pending, self.now())
         }) else {
             // A newer change replaced it, or it already applied: install what is current.
-            if verified && session.baseline.applied_generation == generation {
-                // A retried Pi confirmation can be the first report after a module restart.
-                if let Some(names) = pi_names {
-                    self.pi_tool_orders.lock().unwrap().insert(
-                        session_ref.to_owned(),
-                        super::plan_view::PiToolOrder { generation, names },
-                    );
-                }
-            }
             tracing::info!(target: "runner", session = %session_ref, generation,
                 "an install report named no pending change; answered the surface in effect");
-            return self.run_surface_for_start(session_ref, &session, surface(&session), false);
+            return self.confirmed_surface(session_ref, &session, generation, verified, pi_names);
         };
         tracing::info!(target: "runner", session = %session_ref, generation, verified,
             "the host reported installing a plan change in place");
         if verified {
+            if let Some(catalog) = &catalog {
+                catalog.merge(&mut pending);
+            }
             let applied = {
                 let mut applied = session.clone();
                 applied.baseline.applied_generation = pending.generation;
@@ -1496,6 +1579,7 @@ impl Runner {
                 run_id,
                 Some(&applied),
                 declared_before,
+                catalog.as_ref(),
             )
             .map_err(|error| Refusal::transient(&error.to_string()))?;
             if let Some(names) = pi_names {
@@ -1538,6 +1622,26 @@ impl Runner {
         .await
         .map_err(|error| Refusal::transient(&error.to_string()))?;
         Ok(answer)
+    }
+
+    fn confirmed_surface(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        generation: u64,
+        verified: bool,
+        pi_names: Option<Vec<String>>,
+    ) -> Result<Value, Refusal> {
+        if verified && session.baseline.applied_generation == generation {
+            // A retried Pi confirmation can be the first report after a module restart.
+            if let Some(names) = pi_names {
+                self.pi_tool_orders.lock().unwrap().insert(
+                    session_ref.to_owned(),
+                    super::plan_view::PiToolOrder { generation, names },
+                );
+            }
+        }
+        self.run_surface_for_start(session_ref, session, surface(session), false)
     }
 
     /// Restart the session's host on the pending plan, keeping its native session.

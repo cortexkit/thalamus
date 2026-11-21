@@ -99,6 +99,10 @@ const FROZEN_FIELDS: &[&str] = &[
     "permissions",
     "disabled_builtins",
 ];
+type AdmissionCatalogs = (
+    super::output_refs::Catalog,
+    Vec<super::tool_discovery::Catalog>,
+);
 /// How long a queued send may wait behind a running turn before the host gives it up:
 /// 7 days. A queued send is meant to wait for the turn to end, and a turn can run for
 /// hours, so the limit sits far beyond any real turn instead of a few minutes.
@@ -1946,6 +1950,10 @@ impl Runner {
             .as_ref()
             .map(|admitted| admitted.reference_slots.clone())
             .unwrap_or_default();
+        let tool_catalogs = admitted
+            .as_ref()
+            .map(|admitted| admitted.tool_catalogs.clone())
+            .unwrap_or_default();
         let tools_digest = admitted
             .as_ref()
             .map(|admitted| admitted.tools_digest.clone());
@@ -2098,6 +2106,12 @@ impl Runner {
             let written = self.store.write(session_ref, |tx| {
                 tx.activate_setup_lifetime(&session.lineage)?;
                 tx.put_session(&session, now)?;
+                tx.save_tool_catalogs(
+                    &session.harness,
+                    session.baseline.applied_generation,
+                    session.baseline.applied_generation,
+                    &tool_catalogs,
+                )?;
                 tx.put_output_ref_catalog(
                     session.plan_identity.as_deref().unwrap_or_default(),
                     &reference_slots,
@@ -2154,7 +2168,7 @@ impl Runner {
             first_model,
             structured,
             Some(interactive),
-            Some(reference_slots),
+            Some((reference_slots, tool_catalogs)),
             super::attachments::upload_ids(&object)?,
             message_marks(
                 binding,
@@ -2409,7 +2423,7 @@ impl Runner {
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
         interactive: Option<bool>,
-        reference_slots: Option<super::output_refs::Catalog>,
+        plan_catalogs: Option<AdmissionCatalogs>,
         uploads: Vec<String>,
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
         guard: &'a mut Option<super::session_lock::SessionGuard>,
@@ -2431,7 +2445,7 @@ impl Runner {
             send_model,
             structured_request,
             interactive,
-            reference_slots,
+            plan_catalogs,
             uploads,
             marks,
             guard,
@@ -2460,7 +2474,7 @@ impl Runner {
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
         interactive: Option<bool>,
-        reference_slots: Option<super::output_refs::Catalog>,
+        plan_catalogs: Option<AdmissionCatalogs>,
         uploads: Vec<String>,
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
         guard: &mut Option<super::session_lock::SessionGuard>,
@@ -2779,7 +2793,13 @@ impl Runner {
                 if let Some(interactive) = interactive {
                     tx.reset_user_commands(interactive)?;
                 }
-                if let Some(catalog) = &reference_slots {
+                if let Some((catalog, requests)) = &plan_catalogs {
+                    tx.save_tool_catalogs(
+                        &session.harness,
+                        session.baseline.applied_generation,
+                        session.baseline.applied_generation,
+                        requests,
+                    )?;
                     tx.put_output_ref_catalog(
                         session.plan_identity.as_deref().unwrap_or_default(),
                         catalog,

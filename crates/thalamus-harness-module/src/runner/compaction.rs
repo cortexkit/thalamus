@@ -1837,12 +1837,17 @@ impl Runner {
             }
             // No compaction provider means a known zero view, not an unknown view.
             // Only read the existing floor here: telemetry must not add request writes.
+            let catalog_moves_floor = self
+                .offered_catalog(session_ref, &session, offered)?
+                .is_some_and(|catalog| {
+                    super::signed_floor::definitions_move(&session, &catalog.tools)
+                });
             if let Ok(floor) = self.store.snapshot(session_ref, |tx| {
                 let moves_floor = session.change.pending.as_ref().is_some_and(|pending| {
                     Some(pending.generation) == offered
                         && super::signed_floor::change_moves(&session, pending)
                 });
-                if moves_floor {
+                if moves_floor || catalog_moves_floor {
                     if let Some((mid, _)) = tx.newest_assistant_entry(&session.lineage, None)? {
                         return Ok(Some(mid));
                     }

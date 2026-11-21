@@ -57,6 +57,7 @@ pub(crate) mod provisional_reply;
 pub(crate) mod read;
 mod record_patch;
 mod recovery;
+mod tool_discovery;
 /// Whether restart recovery parks a session whose relaunch got `reply` instead of
 /// retrying it, for host tests that check a refusal is final.
 #[cfg(test)]

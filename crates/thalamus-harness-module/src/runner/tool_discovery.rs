@@ -1,0 +1,405 @@
+//! Catalog changes can ride a run's existing reconcile point, not a tool dispatch.
+
+use cortexkit_role_tool_provider::catalog::{
+    composition_digest, CatalogRequest, CatalogTool, ToolVersion,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::native_tools::{fetch_plan_catalog, probe_plan_catalog};
+
+use super::session_change::{due_in_place, PendingPlan, HOST_TOOLS};
+use super::{Refusal, Runner, SessionRecord, Shared};
+
+#[derive(Clone, Debug)]
+pub(crate) struct Catalog {
+    pub provider: String,
+    pub request: CatalogRequest,
+    pub digest: String,
+}
+
+/// The definitions offered by the install handshake, not yet in effect. Keep them
+/// across module restart so a host can confirm the same offer after reconnecting.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Candidate {
+    incarnation: String,
+    applied_generation: u64,
+    pub generation: u64,
+    owner_install: bool,
+    pub tools: Value,
+    pub tools_digest: String,
+    digests: Vec<(String, String)>,
+}
+
+impl Candidate {
+    pub(super) fn matches(&self, session: &SessionRecord, pending: Option<&PendingPlan>) -> bool {
+        self.incarnation == session.incarnation
+            && self.applied_generation == session.baseline.applied_generation
+            && match pending {
+                Some(pending) => self.owner_install && pending.generation == self.generation,
+                None => !self.owner_install && self.applied_generation == self.generation,
+            }
+    }
+
+    pub(super) fn merge(&self, pending: &mut PendingPlan) {
+        pending.tool_definitions = Some(Shared::new(self.tools.clone()));
+        pending.tools_digest = Some(self.tools_digest.clone());
+        pending.tools_changed = true;
+    }
+
+    pub(super) fn commit(&self, tx: &super::store::Tx<'_>) -> rusqlite::Result<()> {
+        for (provider, digest) in &self.digests {
+            tx.put_tool_catalog_digest(self.generation, provider, digest)?;
+        }
+        tx.clear_tool_catalog_candidate()
+    }
+}
+
+/// Claude Code's process has already built the request by the time its gateway
+/// finds a reconcile point. Discovery needs an install path for that very request.
+pub(super) fn supports_install(harness: &str) -> bool {
+    matches!(harness, crate::opencode2::HARNESS | crate::pi_head::HARNESS)
+}
+
+fn replace_compatible(
+    definitions: &mut [Value],
+    provider_names: &[String],
+    fresh: &[CatalogTool],
+) -> bool {
+    let mut changed = false;
+    for definition in definitions {
+        let Some(name) = definition["name"].as_str() else {
+            continue;
+        };
+        if !provider_names.iter().any(|item| item == name) {
+            continue;
+        }
+        let Some(current) = definition["version"]
+            .as_str()
+            .and_then(|s| s.parse::<ToolVersion>().ok())
+        else {
+            continue;
+        };
+        let Some(tool) = fresh.iter().find(|tool| tool.name == name) else {
+            continue;
+        };
+        if tool
+            .version
+            .is_some_and(|newer| newer.major == current.major && newer > current)
+        {
+            *definition = serde_json::to_value(tool).expect("a catalog tool is JSON");
+            changed = true;
+        }
+    }
+    changed
+}
+
+impl Runner {
+    pub(super) fn discovers_tools(&self, session: &SessionRecord) -> bool {
+        supports_install(&session.harness) && self.tool_versions_on(&session.harness)
+    }
+
+    /// Called under the session lock, once on a run boundary that already rebuilds
+    /// the prefix. This traffic neither opens a tool lane nor changes its cache.
+    pub(super) async fn discover_tools(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        pending: Option<&PendingPlan>,
+    ) -> Result<Option<Candidate>, Refusal> {
+        if !self.discovers_tools(session) {
+            return Ok(None);
+        }
+        let (Some(provider), Some(scope)) = (self.plan_provider(), session.launch.scope.as_ref())
+        else {
+            return Ok(None);
+        };
+        let generation = pending.map_or(session.baseline.applied_generation, |p| p.generation);
+        let catalogs = self
+            .store
+            .snapshot(reference, |tx| tx.tool_catalogs(generation))?;
+        if catalogs.is_empty() {
+            return Ok(None);
+        }
+        let tools = if session.launch.no_tools {
+            None
+        } else {
+            pending
+                .and_then(|p| p.tool_definitions.as_deref())
+                .or_else(|| session.frozen.get(HOST_TOOLS))
+        };
+        let mut definitions = tools.and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut without_install = Vec::new();
+        let mut with_install = Vec::new();
+        let deadline = tokio::time::Instant::now() + super::plan::ADMISSION_DEADLINE;
+        let answers = futures_util::future::join_all(catalogs.into_iter().map(|catalog| {
+            let provider = &provider;
+            async move {
+                let id = &catalog.provider;
+                let evaluated = async {
+                    let probe = probe_plan_catalog(provider, id, scope, catalog.request.clone()).await?;
+                    if probe == catalog.digest {
+                        return Ok(None);
+                    }
+                    fetch_plan_catalog(provider, id, scope, catalog.request.clone())
+                        .await
+                        .map(|answer| Some(answer.catalog))
+                };
+                let answer = match tokio::time::timeout_at(deadline, evaluated).await {
+                    Ok(Ok(answer)) => answer,
+                    failure => {
+                        tracing::warn!(target: "runner", session = reference, provider = id, ?failure,
+                            "tool catalog discovery failed; the next reconcile point will retry");
+                        None
+                    }
+                };
+                (catalog.provider, answer)
+            }
+        })).await;
+        for (module, answer) in answers {
+            let Some(answer) = answer else { continue };
+            let names = match pending {
+                Some(pending) => pending
+                    .tools
+                    .iter()
+                    .find(|(id, _)| id == &module)
+                    .map(|(_, names)| names),
+                None => session
+                    .registrations
+                    .iter()
+                    .find(|reg| reg.module_id == module)
+                    .map(|reg| &reg.names),
+            };
+            if names.is_some_and(|names| replace_compatible(&mut definitions, names, &answer.tools))
+            {
+                with_install.push((module, answer.catalog_digest));
+            } else {
+                without_install.push((module, answer.catalog_digest));
+            }
+        }
+        let candidate = if with_install.is_empty() {
+            None
+        } else {
+            let tools = Value::Array(definitions);
+            let tools_digest = composition_digest(&tools)
+                .map_err(|error| Refusal::transient(&error.to_string()))?;
+            Some(Candidate {
+                incarnation: session.incarnation.clone(),
+                applied_generation: session.baseline.applied_generation,
+                generation,
+                owner_install: pending.is_some(),
+                tools,
+                tools_digest,
+                digests: with_install,
+            })
+        };
+        if candidate.is_some() || !without_install.is_empty() {
+            self.store.write(reference, |tx| {
+                for (provider, digest) in &without_install {
+                    tx.put_tool_catalog_digest(generation, provider, digest)?;
+                }
+                if let Some(candidate) = &candidate {
+                    tx.stage_tool_catalog_candidate(candidate)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(candidate)
+    }
+
+    pub(super) fn offered_catalog(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        offered: Option<u64>,
+    ) -> Result<Option<Candidate>, Refusal> {
+        let Some(generation) = offered else {
+            return Ok(None);
+        };
+        if !self.discovers_tools(session) {
+            return Ok(None);
+        }
+        let candidate = self
+            .store
+            .snapshot(reference, |tx| tx.tool_catalog_candidate())?;
+        let candidate = candidate.filter(|candidate| candidate.generation == generation);
+        if candidate
+            .as_ref()
+            .is_some_and(|candidate| !candidate.matches(session, due_in_place(session, self.now())))
+        {
+            // The host already rendered the offer. Do not acknowledge a different
+            // surface under the same generation if an owner change overtook it.
+            return Err(Refusal::transient(
+                "the tool install offer is no longer current",
+            ));
+        }
+        Ok(candidate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool(name: &str, version: Option<(u64, u64, u64)>) -> CatalogTool {
+        let mut tool = CatalogTool::new(name, "a".repeat(64), 1, json!({"type":"object"}));
+        tool.version = version.map(|(major, minor, patch)| ToolVersion::new(major, minor, patch));
+        tool
+    }
+
+    #[test]
+    fn reconcile_discovery_replaces_only_same_major_increases() {
+        let original = [
+            tool("newer", Some((3, 1, 0))),
+            tool("patch", Some((3, 1, 0))),
+            tool("rollback", Some((3, 1, 0))),
+            tool("major", Some((3, 1, 0))),
+            tool("gain_version", None),
+            tool("lose_version", Some((3, 1, 0))),
+            tool("removed", Some((3, 1, 0))),
+            tool("another_provider", Some((3, 1, 0))),
+        ];
+        let names = original
+            .iter()
+            .take(7)
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        let json = |entries: &[CatalogTool]| {
+            entries
+                .iter()
+                .map(|tool| serde_json::to_value(tool).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut definitions = json(&original);
+        let fresh = [
+            tool("newer", Some((3, 2, 0))),
+            tool("patch", Some((3, 1, 1))),
+            tool("rollback", Some((3, 0, 0))),
+            tool("major", Some((4, 0, 0))),
+            tool("gain_version", Some((3, 1, 0))),
+            tool("lose_version", None),
+            tool("added", Some((3, 1, 0))),
+            tool("another_provider", Some((3, 2, 0))),
+        ];
+        assert!(replace_compatible(&mut definitions, &names, &fresh));
+        assert_eq!(definitions[..2], json(&fresh[..2]));
+        assert_eq!(definitions[2..], json(&original[2..]));
+        assert!(!replace_compatible(&mut definitions, &names, &fresh));
+    }
+
+    #[tokio::test]
+    async fn reconcile_discovery_uses_the_confirmed_tool_digest_for_step_causes() {
+        use super::super::{
+            stand_in::{fixture, owner},
+            step_events::causes::digests,
+            tests::{send, worker_plan},
+        };
+        use std::sync::atomic::Ordering;
+
+        let f = fixture();
+        f.host.in_place.store(true, Ordering::SeqCst);
+        let bash = ("aft".into(), "bash".into());
+        f.provider
+            .tool_versions
+            .lock()
+            .unwrap()
+            .insert(bash.clone(), ToolVersion::new(2, 1, 0));
+        let mut request = send("hello", "first");
+        request["plan"] = worker_plan();
+        let sent = f.call(&owner(), "session.send", request).await.unwrap();
+        let reference = owner().session_ref().unwrap();
+        let run = sent["run_id"].as_str().unwrap();
+        let old = f.runner.session(&reference).unwrap().unwrap();
+        let current = f.runner.surface_on_record(&reference).unwrap();
+        let old_digest = digests("", &current["tools"]).0;
+
+        f.runner
+            .enable_tool_versions_for_test(crate::opencode2::HARNESS);
+        f.provider
+            .tool_versions
+            .lock()
+            .unwrap()
+            .insert(bash.clone(), ToolVersion::new(2, 2, 0));
+        f.provider
+            .tool_descriptions
+            .lock()
+            .unwrap()
+            .insert(bash, "new tool input guidance".into());
+        f.provider
+            .catalog_salt
+            .lock()
+            .unwrap()
+            .insert("aft".into(), "-new".into());
+        use super::super::plan_notes::RunStart;
+        assert!(!f
+            .runner
+            .run_start_reconcile(&reference, Some("provider/one"), None, RunStart::Runner)
+            .await
+            .unwrap());
+        assert!(f
+            .runner
+            .run_start_reconcile(&reference, Some("provider/two"), None, RunStart::Runner)
+            .await
+            .unwrap());
+        let offer = f
+            .runner
+            .discover_run_start_surface(&reference)
+            .await
+            .unwrap()
+            .unwrap();
+        let new_digest = digests("", &offer["tools"]).0;
+        assert_ne!(new_digest, old_digest);
+        let generation = offer["generation"].as_u64().unwrap();
+        assert_eq!(
+            f.runner
+                .session(&reference)
+                .unwrap()
+                .unwrap()
+                .change
+                .tools_digest,
+            old.change.tools_digest
+        );
+
+        let applied = f
+            .runner
+            .confirm_surface(&reference, generation, true, "")
+            .await
+            .unwrap();
+        assert_eq!(new_digest, digests("", &applied["tools"]).0);
+        // The stand-in doesn't report the prompt until asked. Record the active run
+        // that would have been reported before the host renders its model request.
+        let active: super::super::RunRecord = serde_json::from_value(json!({
+            "run_id": run, "lineage": old.lineage, "send_id": "first", "state": "active",
+            "start_message": "prompt", "started_at": crate::now().0,
+        }))
+        .unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                tx.put_run(run, &active)?;
+                tx.event(json!({"event":"run_started", "run_id": run}));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(f.runner.active_run_id(&reference).as_deref(), Some(run));
+        let installed = f.runner.surface_on_record(&reference).unwrap();
+        f.runner
+            .compaction_step(
+                &reference,
+                "rendered",
+                Some(("", &installed["tools"])),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let causes = f
+            .runner
+            .store
+            .step_causes
+            .of(&reference, run, &old.lineage, u64::MAX)
+            .unwrap();
+        assert_eq!(causes.tools_digest.as_deref(), Some(new_digest.as_str()));
+    }
+}

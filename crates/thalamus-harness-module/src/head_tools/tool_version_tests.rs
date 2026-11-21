@@ -191,6 +191,260 @@ async fn the_pin_changes_when_the_host_confirms_the_new_surface() {
     assert_pin(&hosted, "msg_1/before", &format!("tp2:bash:{offered}:2"));
 }
 
+use crate::runner::plan_notes::{forms, First, RunStart};
+
+fn plan_reads(hosted: &Hosted) -> Vec<(String, Value)> {
+    hosted
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, request)| {
+            request["name"] == "tool.catalog" && request["arguments"]["composition"].is_object()
+        })
+        .map(|(provider, request)| (provider.clone(), request["arguments"].clone()))
+        .collect()
+}
+
+async fn route_point(hosted: &Hosted, model: &str) -> bool {
+    hosted
+        .runner
+        .run_start_reconcile(
+            &hosted.reference,
+            Some(model),
+            Some(forms::SYSTEM),
+            RunStart::Runner,
+        )
+        .await
+        .unwrap()
+}
+
+fn advance_catalog(hosted: &Hosted) -> String {
+    version(&hosted.provider, "bash", 2, 4);
+    hosted
+        .provider
+        .catalog_salt
+        .lock()
+        .unwrap()
+        .insert("aft".into(), "-next".into());
+    schema_digest(&bash_schema(&hosted.provider, "fold_option")).unwrap()
+}
+
+#[tokio::test]
+async fn reconcile_discovery_reads_only_at_points_and_commits_pins_only_on_confirmation() {
+    let hosted = versioned_bash().await;
+    let admission = plan_reads(&hosted);
+    let old_pin = format!("tp2:bash:{}:2", offered_bash_digest(&hosted));
+    let original = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+    let new_schema = advance_catalog(&hosted);
+    let new_pin = format!("tp2:bash:{new_schema}:2");
+
+    assert!(!route_point(&hosted, "p/first").await);
+    assert!(!route_point(&hosted, "p/disabled").await);
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    assert!(!route_point(&hosted, "p/disabled").await);
+    assert_eq!(plan_reads(&hosted), admission);
+
+    let offer = |hosted: &Hosted| {
+        let runner = hosted.runner.clone();
+        let reference = hosted.reference.clone();
+        async move { runner.discover_run_start_surface(&reference).await.unwrap() }
+    };
+    hosted
+        .provider
+        .full_catalog_down
+        .lock()
+        .unwrap()
+        .insert("aft".into());
+    assert!(route_point(&hosted, "p/unavailable").await);
+    assert!(offer(&hosted).await.is_none());
+    let reads = plan_reads(&hosted);
+    let reads = &reads[admission.len()..];
+    assert_eq!(
+        reads.len(),
+        3,
+        "two provider probes, one changed full read: {reads:?}"
+    );
+    for provider in ["aft", "prefrontal-core"] {
+        let initial = admission.iter().find(|(id, _)| id == provider).unwrap();
+        let mut probe = reads
+            .iter()
+            .find(|(id, req)| id == provider && req["digest_only"] == true)
+            .unwrap()
+            .1
+            .clone();
+        probe.as_object_mut().unwrap().remove("digest_only");
+        assert_eq!(
+            probe, initial.1,
+            "probe must be the admitted catalog request"
+        );
+    }
+    let aft_full = &reads
+        .iter()
+        .find(|(id, req)| id == "aft" && req["digest_only"].is_null())
+        .unwrap()
+        .1;
+    assert_eq!(
+        aft_full,
+        &admission.iter().find(|(id, _)| id == "aft").unwrap().1
+    );
+
+    hosted.provider.full_catalog_down.lock().unwrap().clear();
+    assert!(route_point(&hosted, "p/failed_install").await);
+    let offered = offer(&hosted)
+        .await
+        .expect("the same digest must be retried");
+    let generation = original.baseline.applied_generation;
+    assert_eq!(offered["generation"], generation);
+    assert_eq!(offered["install"], true);
+    assert_eq!(definition(&offered, "bash")["schema_digest"], new_schema);
+    let current = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+    assert_eq!(current.change.tools_digest, original.change.tools_digest);
+    hosted
+        .execute(bash("unconfirmed", json!({"command":"true"})))
+        .await
+        .unwrap();
+    assert_pin(&hosted, "msg_1/unconfirmed", &old_pin);
+
+    let backed_out = hosted
+        .runner
+        .confirm_surface(&hosted.reference, generation, false, "not installed")
+        .await
+        .unwrap();
+    assert_eq!(
+        definition(&backed_out, "bash")["schema_digest"],
+        offered_bash_digest(&hosted)
+    );
+    hosted
+        .execute(bash("backed-out", json!({"command":"true"})))
+        .await
+        .unwrap();
+    assert_pin(&hosted, "msg_1/backed-out", &old_pin);
+    assert!(route_point(&hosted, "p/confirmed").await);
+    assert!(
+        offer(&hosted).await.is_some(),
+        "failed install must not advance the baseline"
+    );
+    let applied = hosted
+        .runner
+        .confirm_surface(&hosted.reference, generation, true, "")
+        .await
+        .unwrap();
+    assert_eq!(definition(&applied, "bash")["schema_digest"], new_schema);
+    hosted
+        .execute(bash("new", json!({"command":"true"})))
+        .await
+        .unwrap();
+    assert_pin(&hosted, "msg_1/new", &new_pin);
+    assert_pin(&hosted, "msg_1/unconfirmed", &old_pin);
+    let current = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+    assert_eq!(
+        current.baseline, original.baseline,
+        "discovery must spend no owner generation"
+    );
+    assert_ne!(current.change.tools_digest, original.change.tools_digest);
+
+    let before = plan_reads(&hosted).len();
+    assert!(route_point(&hosted, "p/unchanged").await);
+    assert!(offer(&hosted).await.is_none());
+    let unchanged = plan_reads(&hosted);
+    assert_eq!(unchanged.len(), before + 2);
+    assert!(unchanged[before..]
+        .iter()
+        .all(|(_, read)| read["digest_only"] == true));
+}
+
+#[tokio::test]
+async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
+    let hosted = versioned_bash().await;
+    bind_and_start_run(&hosted).await;
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    route_point(&hosted, "p/original").await;
+    let first = |mid: &str| First::Transcript {
+        mid: Some(mid.into()),
+    };
+    hosted
+        .runner
+        .record_request_first(&hosted.reference, first("first"))
+        .await
+        .unwrap();
+    advance_catalog(&hosted);
+    let before = plan_reads(&hosted);
+    assert!(!route_point(&hosted, "p/mid_run").await);
+    assert!(!hosted
+        .runner
+        .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Runner)
+        .await
+        .unwrap());
+    assert_eq!(plan_reads(&hosted), before);
+
+    let store = Store::open(hosted.store.clone()).unwrap();
+    let mut session = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+    let generation = session.baseline.applied_generation;
+    store
+        .write(&hosted.reference, |tx| {
+            tx.save_tool_catalogs(crate::pi_head::HARNESS, generation, generation, &[])
+        })
+        .unwrap();
+    assert!(hosted
+        .runner
+        .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Host)
+        .await
+        .unwrap());
+    assert!(hosted
+        .runner
+        .discover_run_start_surface(&hosted.reference)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        plan_reads(&hosted),
+        before,
+        "cannot guess the admitted request"
+    );
+
+    session.harness = crate::claude_code::HARNESS.to_owned();
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::claude_code::HARNESS);
+    store
+        .write(&hosted.reference, |tx| {
+            tx.put_session(&session, crate::now().0)
+        })
+        .unwrap();
+    let surface = hosted.runner.surface_on_record(&hosted.reference).unwrap();
+    assert!(!hosted
+        .runner
+        .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Host)
+        .await
+        .unwrap());
+    assert!(hosted
+        .runner
+        .discover_run_start_surface(&hosted.reference)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        hosted.runner.surface_on_record(&hosted.reference).unwrap(),
+        surface
+    );
+    assert_eq!(plan_reads(&hosted), before);
+    let rows = store
+        .snapshot(&hosted.reference, |tx| {
+            Ok((
+                tx.tool_catalogs(generation)?.len(),
+                tx.has_tool_catalog_candidate()?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(rows, (0, false));
+}
+
 const REFUSED_KEY: &str = "msg_1/incompatible";
 const RUN: &str = "test-run";
 

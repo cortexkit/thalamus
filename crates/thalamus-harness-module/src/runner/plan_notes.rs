@@ -550,20 +550,38 @@ impl Runner {
     /// system text and the route has no note form. Either is recorded, and the change is
     /// then offered with the surface. `route` is `provider/model`; `form` the note form
     /// the route takes ([`note_form`]). The route is kept for the next run's comparison.
-    /// `start` says who knows that this is a run's start ([`RunStart`]).
+    /// `start` says who knows that this is a run's start ([`RunStart`]). Returns whether
+    /// this boundary can also carry catalog discovery, before the surface is chosen.
     pub(crate) async fn run_start_reconcile(
         &self,
         session_ref: &str,
         route: Option<&str>,
         form: Option<&str>,
         start: RunStart,
-    ) -> Result<(), Refusal> {
+    ) -> Result<bool, Refusal> {
         let _guard = self.lock(session_ref).await;
         let Some(mut session) = self.session(session_ref)? else {
-            return Ok(());
+            return Ok(false);
         };
         let requested =
             start == RunStart::Runner && self.run_requested(session_ref, &session.change);
+        let discovers = !requested && self.discovers_tools(&session);
+        if discovers
+            && self
+                .store
+                .snapshot(session_ref, |tx| tx.has_tool_catalog_candidate())?
+        {
+            // A previous run never confirmed its offer. It can't install on this run.
+            self.store
+                .write(session_ref, |tx| tx.clear_tool_catalog_candidate())?;
+        }
+        let now = self.now();
+        let forced = session.change.flush_requested
+            || aged(&session.change, now)
+            || session.change.pending.as_ref().is_some_and(|pending| {
+                pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
+                    && !pending.surfaces().is_empty()
+            });
         if !requested
             && session
                 .change
@@ -592,13 +610,14 @@ impl Runner {
             .last_request
             .as_ref()
             .and_then(|mark| mark.route.clone());
+        let route_changed = previous.is_some() && route.is_some() && previous.as_deref() != route;
         let reason = match &session.change.pending {
             Some(pending)
                 if !requested
                     && pending.policy != cortexkit_role_llm_runner::rungs::IMMEDIATELY
                     && session.change.reconcile.is_none() =>
             {
-                if previous.is_some() && route.is_some() && previous.as_deref() != route {
+                if route_changed {
                     Some(reasons::ROUTE_CHANGED)
                 } else if pending.policy == NOTES_UNTIL_REBUILD
                     && pending.system_changed
@@ -611,7 +630,6 @@ impl Runner {
             }
             _ => None,
         };
-        let now = self.now();
         if let Some(reason) = reason {
             tracing::info!(target: "runner", session = %session_ref, %reason, ?previous, ?route,
                 "a run's start reached the pending plan change's reconcile point");
@@ -637,10 +655,18 @@ impl Runner {
             && route
                 .and_then(|route| route.split_once('/'))
                 .is_some_and(|(_, model)| super::signed_floor::binds(Some(model)));
+        let standalone_flush =
+            discovers && session.change.flush_requested && session.change.pending.is_none();
+        if standalone_flush {
+            session.change.flush_requested = false;
+        }
         if session.change != before {
             let digest = super::signed_floor::offered_tools(&session).digest();
             let floored = self.store.write(session_ref, |tx| {
                 let floored = switched && super::signed_floor::record(tx, &session, digest)?;
+                if standalone_flush {
+                    tx.drop_system_prefix()?;
+                }
                 tx.put_session(&session, now)?;
                 Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
             })?;
@@ -671,13 +697,14 @@ impl Runner {
                 note,
             );
         }
-        Ok(())
+        Ok(discovers && (forced || route_changed))
     }
 
     /// At a run's first model request, once the history it renders is known: a pending
     /// change that hasn't reached its reconcile point does now when the request differs
-    /// from the session's previous one at or before its first history message. Answers
-    /// whether it did, so the caller offers the change with this request's surface.
+    /// from the session's previous one at or before its first history message. Returns
+    /// whether the caller should reconsider the surface for an owner change or catalog
+    /// discovery at this point.
     /// `start` says who knows that this is a run's start ([`RunStart`]).
     pub(crate) async fn reconcile_on_first_change(
         &self,
@@ -689,20 +716,24 @@ impl Runner {
         let Some(mut session) = self.session(session_ref)? else {
             return Ok(false);
         };
-        let Some(pending) = &session.change.pending else {
-            return Ok(false);
-        };
         let previous = session
             .change
             .last_request
             .as_ref()
             .and_then(|mark| mark.first.as_ref());
-        if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
-            || session.change.reconcile.is_some()
-            || (start == RunStart::Runner && self.run_requested(session_ref, &session.change))
+        if (start == RunStart::Runner && self.run_requested(session_ref, &session.change))
             || !previous.is_some_and(|previous| first.rewrites_from(previous))
         {
             return Ok(false);
+        }
+        let discovers = self.discovers_tools(&session);
+        let Some(pending) = &session.change.pending else {
+            return Ok(discovers);
+        };
+        if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
+            || session.change.reconcile.is_some()
+        {
+            return Ok(discovers);
         }
         let now = self.now();
         tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,

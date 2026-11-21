@@ -154,6 +154,7 @@ fn version_and_migration_chains_are_offline() {
                 ("runner_request_answers", 1_u32),
                 ("runner_step_refusals", 1_u32),
                 ("runner_tool_changes", 1_u32),
+                ("runner_tool_catalogs", 1_u32),
                 ("runner_run_request_facts", 1_u32),
                 ("runner_report_acks", 1_u32),
                 ("runner_restore_calls", 1_u32),

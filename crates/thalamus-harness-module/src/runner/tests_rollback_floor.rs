@@ -58,3 +58,47 @@ async fn a_store_holding_a_signed_floor_is_opened_and_its_session_served() {
         .unwrap();
     assert_eq!(kept, 1);
 }
+
+/// Apply the `runner_tool_catalogs` migration directly so the same test compiles
+/// on an older runner that lacks the catalog discovery store helpers.
+#[tokio::test]
+async fn reconcile_discovery_namespace_is_ignored_by_an_older_runner() {
+    let mut f = fixture();
+    let mut params = send("hello", "first");
+    params["plan"] = worker_plan();
+    f.call(&owner(), "session.send", params).await.unwrap();
+    f.host.answer(&f.host.only(), "answer");
+    let reference = owner().session_ref().unwrap();
+    f.observe(&reference).await;
+    f.store
+        .migrate(
+            "runner_tool_catalogs",
+            &[cortexkit_store::Migration {
+                version: 1,
+                statements: include_str!("store/tool_catalogs.sql"),
+            }],
+        )
+        .unwrap();
+    f.store.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO harness_runner_tool_catalog VALUES (?1,'aft',0,?2,'new-digest')",
+            rusqlite::params![reference, r#"{"params":{},"composition":{}}"#],
+        )
+    }).unwrap();
+    f.restart();
+    let baseline = f
+        .call(&owner(), "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert!(baseline["baseline"].is_object(), "{baseline}");
+    f.call(&owner(), "session.send", send("again", "second"))
+        .await
+        .unwrap();
+    let digest: String = f.store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT digest FROM harness_runner_tool_catalog WHERE session_ref=?1 AND provider='aft'",
+            [&reference], |row| row.get(0),
+        )
+    }).unwrap();
+    assert_eq!(digest, "new-digest");
+}

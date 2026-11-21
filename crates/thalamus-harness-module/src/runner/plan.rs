@@ -115,6 +115,7 @@ pub struct PlanSpec {
 #[derive(Clone, Debug)]
 pub struct Admitted {
     pub(crate) reference_slots: super::output_refs::Catalog,
+    pub(crate) tool_catalogs: Vec<super::tool_discovery::Catalog>,
     pub system: Option<String>,
     pub selections: Vec<Selection>,
     /// Tool names per provider, in model-facing order, as the fetch answered them.
@@ -561,6 +562,7 @@ pub async fn fetch(
     };
     let mut tools: Vec<(String, Vec<String>)> = Vec::new();
     let mut tool_definitions = Vec::new();
+    let mut tool_catalogs = Vec::new();
     let mut reference_slots = super::output_refs::Catalog::new();
     let mut items = Vec::new();
     let mut absent = Vec::new();
@@ -604,9 +606,14 @@ pub async fn fetch(
             }
             None => request,
         };
-        let fetched = get(item.provider.clone(), request)
+        let fetched = get(item.provider.clone(), request.clone())
             .await
             .map_err(|(reason, code)| fetch_unavailable(&item.provider, reason, code.as_deref()))?;
+        tool_catalogs.push(super::tool_discovery::Catalog {
+            provider: item.provider.clone(),
+            request,
+            digest: fetched.catalog.catalog_digest.clone(),
+        });
         for command in fetched.user_commands {
             command_providers
                 .entry(command.name.clone())
@@ -808,6 +815,7 @@ pub async fn fetch(
     }
     Ok(Admitted {
         reference_slots,
+        tool_catalogs,
         system: (!texts.is_empty()).then(|| texts.join(SYSTEM_JOIN)),
         selections: plan
             .tool_items

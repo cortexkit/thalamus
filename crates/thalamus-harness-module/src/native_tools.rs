@@ -796,6 +796,27 @@ pub(crate) struct PlanCatalogAnswer {
     pub user_commands: Vec<cortexkit_role_llm_runner::user_commands::UserCommand>,
 }
 
+pub(crate) async fn probe_plan_catalog(
+    provider: &Arc<dyn Provider>,
+    module_id: &str,
+    scope: &crate::management::SessionScope,
+    request: CatalogRequest,
+) -> Result<String, OpenSessionError> {
+    #[derive(Deserialize)]
+    struct DigestOnly {
+        catalog_digest: String,
+    }
+    let answer: DigestOnly = fetch_catalog_inner(
+        provider,
+        module_id,
+        scope,
+        request.with_digest_only(true),
+        true,
+    )
+    .await?;
+    Ok(answer.catalog_digest)
+}
+
 async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
     provider: &Arc<dyn Provider>,
     module_id: &str,

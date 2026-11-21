@@ -4739,7 +4739,18 @@ async fn failed_required_install_under(policy: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
+    use cortexkit_role_tool_provider::catalog::ToolVersion;
+
     let f = fixture();
+    f.endpoint
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    let bash = ("aft".into(), "bash".into());
+    f.provider
+        .tool_versions
+        .lock()
+        .unwrap()
+        .insert(bash.clone(), ToolVersion::new(2, 1, 0));
     let mut pi = start_real_pi(&f).await;
     let port = pi.port;
     let session = pi.session.clone();
@@ -4807,6 +4818,21 @@ async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
     )
     .await;
     assert_eq!(accepted["applies_from_next_run"], false, "{accepted}");
+    f.provider
+        .tool_versions
+        .lock()
+        .unwrap()
+        .insert(bash.clone(), ToolVersion::new(2, 2, 0));
+    f.provider
+        .tool_descriptions
+        .lock()
+        .unwrap()
+        .insert(bash, "Compatible Pi tool".into());
+    f.provider
+        .catalog_salt
+        .lock()
+        .unwrap()
+        .insert("aft".into(), "-minor".into());
 
     // The same model: the change waits, and the request keeps the old surface.
     let mark = pi.events.len();
@@ -4847,6 +4873,12 @@ async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
     turn(&mut pi, "the third turn", mark);
     let third = captures(port).last().cloned().unwrap();
     assert_eq!(third["body"]["model"], "probe-b", "{third}");
+    assert!(
+        third["body"]["tools"]
+            .to_string()
+            .contains("Compatible Pi tool"),
+        "{third}"
+    );
     assert!(
         third["body"].to_string().contains("Changed Pi system")
             && !third["body"]["tools"].to_string().contains("knowhow"),

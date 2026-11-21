@@ -665,13 +665,15 @@ impl Endpoint {
                     .zip(value["model"].as_str())
                     .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
                     .map(|(provider, model)| format!("{provider}/{model}"));
-                self.runner
+                let mut discover = self
+                    .runner
                     .run_start_reconcile(reference, route.as_deref(), None, RunStart::Host)
                     .await
                     .map_err(|_| "shim_unavailable")?;
                 match self.runner.predicted_first(reference).await {
                     Ok(first) => {
-                        self.runner
+                        discover |= self
+                            .runner
                             .reconcile_on_first_change(reference, &first, RunStart::Host)
                             .await
                             .map_err(|_| "shim_unavailable")?;
@@ -689,32 +691,39 @@ impl Endpoint {
                             "a run's first request couldn't be predicted for the reconcile point");
                     }
                 }
-                return self
-                    .runner
-                    .run_start_surface(reference)
-                    .await
-                    .map(|mut surface| {
-                        // Whether the run's first request has anything to ask the module
-                        // for (`Runner::run_start_asks`); the extension reports what it
-                        // would have done, and still asks.
-                        surface["run_start"] =
-                            json!({"asks": self.runner.run_start_asks(reference)});
-                        surface
-                    })
-                    .map_err(|_| "shim_unavailable")
-                    .and_then(|mut surface| {
-                        // The run's cache policy, which a first request that goes out
-                        // without asking renders under.
-                        self.runner
-                            .answer_cache(
-                                reference,
-                                crate::pi_head::HARNESS,
-                                value["provider"].as_str(),
-                                &mut surface,
-                            )
-                            .map_err(|_| "shim_unavailable")?;
-                        Ok(surface)
-                    });
+                let offered = if discover {
+                    self.runner
+                        .discover_run_start_surface(reference)
+                        .await
+                        .map_err(|_| "shim_unavailable")?
+                } else {
+                    None
+                };
+                return match offered {
+                    Some(surface) => Ok(surface),
+                    None => self.runner.run_start_surface(reference).await,
+                }
+                .map(|mut surface| {
+                    // Whether the run's first request has anything to ask the module
+                    // for (`Runner::run_start_asks`); the extension reports what it
+                    // would have done, and still asks.
+                    surface["run_start"] = json!({"asks": self.runner.run_start_asks(reference)});
+                    surface
+                })
+                .map_err(|_| "shim_unavailable")
+                .and_then(|mut surface| {
+                    // The run's cache policy, which a first request that goes out
+                    // without asking renders under.
+                    self.runner
+                        .answer_cache(
+                            reference,
+                            crate::pi_head::HARNESS,
+                            value["provider"].as_str(),
+                            &mut surface,
+                        )
+                        .map_err(|_| "shim_unavailable")?;
+                    Ok(surface)
+                });
             }
             shim_v4::PI_SURFACE_CONFIRM => {
                 return self.confirm_surface(reference, session, &value).await

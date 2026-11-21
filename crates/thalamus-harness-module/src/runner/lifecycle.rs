@@ -384,6 +384,12 @@ impl Runner {
                 self.store.write(&reference, |tx| {
                     tx.activate_setup_lifetime(&record.lineage)?;
                     tx.put_session(&record, self.now())?;
+                    tx.save_tool_catalogs(
+                        &record.harness,
+                        record.baseline.applied_generation,
+                        record.baseline.applied_generation,
+                        &admitted.tool_catalogs,
+                    )?;
                     tx.put_output_ref_catalog(
                         record.plan_identity.as_deref().unwrap_or_default(),
                         &admitted.reference_slots,

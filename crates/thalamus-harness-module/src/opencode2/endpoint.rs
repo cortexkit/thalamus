@@ -828,7 +828,7 @@ impl Endpoint {
                 // At a run's first request, a pending change whose reconcile point a route
                 // change (or a route without a note form) reaches is offered with the
                 // surface below.
-                if step && first {
+                let discover_at_start = if step && first {
                     self.runner
                         .run_start_reconcile(
                             reference,
@@ -837,10 +837,23 @@ impl Endpoint {
                             crate::runner::plan_notes::RunStart::Runner,
                         )
                         .await
-                        .map_err(|_| "shim_unavailable")?;
-                }
+                        .map_err(|_| "shim_unavailable")?
+                } else {
+                    false
+                };
                 let surface = if first {
-                    self.runner.run_start_surface(reference).await
+                    let discovered = if discover_at_start {
+                        self.runner
+                            .discover_run_start_surface(reference)
+                            .await
+                            .map_err(|_| "shim_unavailable")?
+                    } else {
+                        None
+                    };
+                    match discovered {
+                        Some(surface) => Ok(surface),
+                        None => self.runner.run_start_surface(reference).await,
+                    }
                 } else {
                     self.runner.surface_in_effect(reference).await
                 };
@@ -901,10 +914,9 @@ impl Endpoint {
                     // message is the pending change's reconcile point: it is offered with
                     // this request, and the compaction step runs again on the new surface,
                     // which rides with `surface_change` before the request goes out.
-                    if first && surface["install"] != true {
+                    let history_rewritten = if first && surface["install"] != true {
                         let rendered = self.first_of(reference, plan_of(&planned))?;
-                        if self
-                            .runner
+                        self.runner
                             .reconcile_on_first_change(
                                 reference,
                                 &rendered,
@@ -912,12 +924,28 @@ impl Endpoint {
                             )
                             .await
                             .map_err(|_| "shim_unavailable")?
-                        {
-                            surface = self
+                    } else {
+                        false
+                    };
+                    if history_rewritten {
+                        let offered = if discover_at_start {
+                            None
+                        } else {
+                            self.runner
+                                .discover_run_start_surface(reference)
+                                .await
+                                .map_err(|_| "shim_unavailable")?
+                        };
+                        let next = match offered {
+                            Some(surface) => surface,
+                            None => self
                                 .runner
                                 .run_start_surface(reference)
                                 .await
-                                .map_err(|_| "shim_unavailable")?;
+                                .map_err(|_| "shim_unavailable")?,
+                        };
+                        if next["install"] == true {
+                            surface = next;
                             surface["managed"] = json!(true);
                             let again = self
                                 .step_plan(reference, session, &mut surface, &value)
@@ -1004,7 +1032,8 @@ impl Endpoint {
                         &self.runner,
                         reference,
                         &mut surface,
-                        value["held"].is_object().then_some(&value["held"]),
+                        (!(discover_at_start || history_rewritten) && value["held"].is_object())
+                            .then_some(&value["held"]),
                         plan_of(&planned),
                         model,
                     ) {
