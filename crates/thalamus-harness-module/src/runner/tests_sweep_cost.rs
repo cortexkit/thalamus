@@ -124,11 +124,17 @@ fn large_plan(rig: &stand_in::Fixture) -> Value {
     plan
 }
 
+/// Give `session` a plan-change state as large as the largest live ones were: about
+/// 80 KB plus 12 KB per `n`. Live records once carried that much as the last request's
+/// first item (a view's summary); they now keep only its digest, so the bulk rides in
+/// the plan note's texts here, which are inline in the record as that item was.
 pub(super) fn large_change(session: &mut SessionRecord, n: usize) {
+    let bulk = "The earlier conversation established the following project context. "
+        .repeat((80_000 + n * 12_300) / 68);
     let first: cortexkit_compaction_view::render::PlanItem = serde_json::from_value(json!({
-        "item": "insert", "id": "summary", "role": "user",
-        "texts": ["The earlier conversation established the following project context. ".repeat((80_000 + n * 12_300) / 68)]
-    })).unwrap();
+        "item": "insert", "id": "summary", "role": "user", "texts": [bulk.clone()]
+    }))
+    .unwrap();
     session.change.last_request = Some(super::plan_notes::RequestMark {
         route: Some("provider/model".into()),
         first: Some(super::plan_notes::First::Plan {
@@ -152,7 +158,10 @@ pub(super) fn large_change(session: &mut SessionRecord, n: usize) {
         generation: 11,
         run_id: "prior-run".into(),
         after: "prior-prompt".into(),
-        texts: vec!["The owner's pending plan change is described here. ".repeat(100)],
+        texts: vec![
+            "The owner's pending plan change is described here. ".repeat(100),
+            bulk,
+        ],
         form: "system".into(),
         route: "provider/model".into(),
         at_ms: session.last_activity,
