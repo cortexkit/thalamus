@@ -388,6 +388,46 @@ async fn first_fill_and_steady_windows_hold_and_a_first_fill_covers_once() {
     assert_eq!(rig.door.calls("session.cover"), 2);
 }
 
+/// On a computer without cloud backup Engram keeps the stream locally only, and its
+/// `cloudOffset` stays at zero. The stream still goes out whole: it paces against the
+/// local end instead of a cloud that never catches up, and a snapshot's checkpoint
+/// refused `cloud_backup_off` drops that snapshot's retention without stopping it.
+#[tokio::test]
+async fn without_cloud_backup_the_stream_goes_out_whole_and_skips_retention() {
+    let rig = rig(StandInDoor::without_backup());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    let line = "x".repeat(99);
+    for _ in 0..100 {
+        append(&path, &[&line]);
+    }
+    let windows = Pacing {
+        steady_window: 1_000,
+        steady_total: 1_500,
+        first_fill_window: 4_000,
+        first_fill_total: 6_000,
+        pass_budget: 300,
+        ..pacing()
+    };
+    let frame = 300 + frame::HEADER_LEN as u64;
+    let mut driver = rig.driver(windows.clone(), false);
+    driver.settle().await;
+    assert!(driver.stopped("s1").is_none(), "{:?}", driver.stopped("s1"));
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+    let stored = rig.stored("s1");
+    assert!(
+        stored.end - stored.cloud <= windows.steady_window + frame,
+        "{} ahead of what Engram holds",
+        stored.end - stored.cloud
+    );
+    std::fs::write(&path, b"{\"rewritten\":true}\n").unwrap();
+    driver.settle().await;
+    assert!(driver.stopped("s1").is_none(), "{:?}", driver.stopped("s1"));
+    assert_eq!(rig.door.calls("session.checkpoint"), 1);
+    assert_eq!(rig.door.calls("session.trim"), 0);
+    assert_eq!(rig.stored("s1").retention, None);
+    assert_eq!(rig.replay("s1").file, b"{\"rewritten\":true}\n");
+}
+
 /// A first fill whose session is smaller than its window covers when it is fully
 /// admitted, once; later lines go out under the steady window without another cover.
 #[tokio::test]

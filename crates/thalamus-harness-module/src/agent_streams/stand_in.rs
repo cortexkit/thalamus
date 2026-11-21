@@ -53,6 +53,10 @@ struct Inner {
     calls: Vec<String>,
     /// Upload every admit to the cloud at once.
     instant_cloud: bool,
+    /// This computer has no cloud backup: nothing uploads, `session.offsets` and
+    /// `session.cover` say `cloudBackup: false`, and retention calls are refused
+    /// `cloud_backup_off`.
+    backup_off: bool,
 }
 
 #[derive(Default)]
@@ -69,6 +73,13 @@ impl StandInDoor {
     pub fn uploading() -> Self {
         let door = Self::default();
         door.lock().instant_cloud = true;
+        door
+    }
+
+    /// A door on a computer without cloud backup.
+    pub fn without_backup() -> Self {
+        let door = Self::default();
+        door.lock().backup_off = true;
         door
     }
 
@@ -164,6 +175,7 @@ impl StandInDoor {
             .ok_or_else(|| refusal("invalid_request", json!({"field": "sessionRef"})))?
             .to_owned();
         let instant_cloud = inner.instant_cloud;
+        let backup_off = inner.backup_off;
         let c = inner.containers.entry(container).or_default();
         let number = |field: &str| {
             params[field]
@@ -200,6 +212,15 @@ impl StandInDoor {
                     c.cloud = end;
                 }
                 Ok(json!({"durableOffset": end, "cloudOffset": c.cloud}))
+            }
+            "session.offsets" if backup_off => {
+                Ok(json!({"durableOffset": c.end(), "cloudOffset": 0, "cloudBackup": false}))
+            }
+            "session.cover" if backup_off => {
+                Ok(json!({"durableOffset": c.end(), "cloudOffset": 0, "cloudBackup": false}))
+            }
+            "session.checkpoint" | "session.trim" if backup_off => {
+                Err(refusal("cloud_backup_off", Value::Null))
             }
             "session.offsets" => Ok(json!({"durableOffset": c.end(), "cloudOffset": c.cloud})),
             "session.cover" => {

@@ -63,12 +63,46 @@ impl std::fmt::Display for DoorError {
 
 impl std::error::Error for DoorError {}
 
-/// `{durableOffset, cloudOffset}` for our stream in one container.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+/// `{durableOffset, cloudOffset, cloudBackup}` for our stream in one container.
+/// `session.admit` and older Engram builds send no `cloudBackup`; it then reads as true.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Offsets {
     pub durable_offset: u64,
     pub cloud_offset: u64,
+    /// False while this computer has no cloud backup (unenrolled or purged): Engram then
+    /// keeps the stream locally only, and `cloudOffset` stays at zero.
+    #[serde(default = "backed_up")]
+    pub cloud_backup: bool,
+}
+
+fn backed_up() -> bool {
+    true
+}
+
+impl Default for Offsets {
+    fn default() -> Self {
+        Self {
+            durable_offset: 0,
+            cloud_offset: 0,
+            cloud_backup: true,
+        }
+    }
+}
+
+impl Offsets {
+    /// How far Engram holds the stream for good: the cloud's end when this computer
+    /// backs up, and the local end when it doesn't. Without a cloud copy, admitted bytes
+    /// have nowhere further to reach, so pacing and the frames awaiting confirmation
+    /// follow the local end; following the cloud's zero instead would stall the stream
+    /// at its first window.
+    pub fn covered(&self) -> u64 {
+        if self.cloud_backup {
+            self.cloud_offset
+        } else {
+            self.durable_offset
+        }
+    }
 }
 
 /// `session.digest`'s answer: SHA-256 over `[0, end)`, and the committed trim floor with

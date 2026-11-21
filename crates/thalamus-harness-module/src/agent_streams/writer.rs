@@ -269,7 +269,7 @@ impl<T: Transport + ?Sized> Writer<T> {
         let mut next = cursor.clone();
         next.end = end;
         next.hash = hash::save(&state);
-        next.cloud = next.cloud.max(offsets.cloud_offset);
+        next.cloud = next.cloud.max(offsets.covered());
         let ids = match completes {
             Some((position, ids)) => {
                 next.position = position;
@@ -423,9 +423,9 @@ impl<T: Transport + ?Sized> Writer<T> {
         if offsets.durable_offset < cursor.end {
             return self.rewind(cursor, offsets.durable_offset).await;
         }
-        if offsets.cloud_offset > cursor.cloud {
+        if offsets.covered() > cursor.cloud {
             let mut next = cursor.clone();
-            next.cloud = offsets.cloud_offset;
+            next.cloud = offsets.covered();
             prune(&mut next);
             if let Err(error) = self.cursors.confirmed(&next) {
                 return Outcome::Retry(DoorError::new(

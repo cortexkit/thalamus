@@ -7,7 +7,9 @@
 //! admit's new end. It also lists every frame end admitted but not yet confirmed in the
 //! cloud, with the hash state and producer position there: Engram can lose admitted bytes
 //! its cloud copy doesn't hold yet, and the list lets the producer check Engram's end and
-//! resend from it. Entries leave once Engram's `cloudOffset` passes them.
+//! resend from it. Entries leave once Engram holds them for good: once its `cloudOffset`
+//! passes them, or at once on a computer without cloud backup, where the local copy is
+//! the only one.
 //!
 //! A second table lists the record ids an OpenCode 2 stream holds, so a removal can be
 //! found by comparing them with OpenCode's own. It changes in the same transactions as the
@@ -139,7 +141,7 @@ pub(crate) struct Cursor {
     pub hash: String,
     pub position: Position,
     pub unconfirmed: Vec<Unconfirmed>,
-    /// The highest `cloudOffset` Engram reported.
+    /// The highest end Engram reported holding for good ([`super::door::Offsets::covered`]).
     pub cloud: u64,
     /// Whether the stream's first fill has been covered, so it paces with the steady
     /// window from now on.

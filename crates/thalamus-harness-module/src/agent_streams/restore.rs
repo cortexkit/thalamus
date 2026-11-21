@@ -311,7 +311,7 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
         hash: next.hash.clone(),
         position,
     }];
-    next.cloud = offsets.cloud_offset.min(read.end);
+    next.cloud = offsets.covered().min(read.end);
     next.partial = None;
     next.retention = None;
     if let Err(error) = writer.cursors.reset(&next, &puts) {

@@ -21,11 +21,12 @@ const ADMIT: &str = "session.admit";
 const COVER: &str = "session.cover";
 const READ: &str = "session.read";
 const OFFSETS: &str = "session.offsets";
+const OFFSETS_WATCH: &str = "session.offsets_watch";
 const CHECKPOINT: &str = "session.checkpoint";
 const TRIM: &str = "session.trim";
 const RELEASE: &str = "cut.release";
 const DIGEST: &str = "session.digest";
-const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS];
+const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS, OFFSETS_WATCH];
 
 /// One row of Engram's table: a code, the methods that can return it, and what to do.
 pub struct Row {
@@ -93,7 +94,7 @@ pub const STREAM_REFUSALS: &[Row] = &[
     },
     Row {
         code: "container_handed_off",
-        methods: &[ADMIT],
+        methods: &[ADMIT, OFFSETS_WATCH],
         next: Next::Stop,
     },
     Row {
@@ -117,7 +118,17 @@ pub const STREAM_REFUSALS: &[Row] = &[
         next: Next::Stop,
     },
     Row {
-        code: "not_found",
+        code: "cut_import_pending",
+        methods: &[READ],
+        next: Next::Retry,
+    },
+    Row {
+        code: "cut_takeover_closed",
+        methods: &[READ],
+        next: Next::Stop,
+    },
+    Row {
+        code: "cut_range_not_local",
         methods: &[READ],
         next: Next::Stop,
     },
@@ -154,6 +165,11 @@ pub const RETENTION_REFUSALS: &[Row] = &[
         code: "unavailable",
         methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
         next: Next::Retry,
+    },
+    Row {
+        code: "cloud_backup_off",
+        methods: &[CHECKPOINT, TRIM],
+        next: Next::NoOp,
     },
     Row {
         code: "offset_out_of_range",
@@ -246,8 +262,9 @@ pub fn next(method: &str, code: &str) -> Next {
 mod tests {
     use super::*;
 
-    /// The tables as Engram's contract states them today. When Engram adds or reclassifies
-    /// a code, this pin is where the change shows up; update it from the contract.
+    /// The tables as Engram's `SESSION_WRITER_CONTRACT.md` states them. When Engram adds
+    /// or reclassifies a code, this pin is where the change shows up; update it from the
+    /// contract.
     #[test]
     fn the_tables_match_engrams_contract() {
         let render = |table: &[Row]| {
@@ -259,23 +276,25 @@ mod tests {
         assert_eq!(
             render(STREAM_REFUSALS),
             [
-                "invalid_request Stop session.admit,session.cover,session.read,session.offsets",
-                "caller_forbidden Stop session.admit,session.cover,session.read,session.offsets",
-                "stream_label_too_long Stop session.admit,session.cover,session.read,session.offsets",
-                "unavailable Retry session.admit,session.cover,session.read,session.offsets",
+                "invalid_request Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
+                "caller_forbidden Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
+                "stream_label_too_long Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
+                "unavailable Retry session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "record_too_large Stop session.admit,session.read",
-                "response_too_large Stop session.admit,session.cover,session.read,session.offsets",
+                "response_too_large Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "offset_mismatch Stop session.admit",
                 "lease_acquiring Retry session.admit",
                 "lease_unavailable Retry session.admit,session.cover,session.read",
                 "lease_held_elsewhere Stop session.admit",
                 "lease_not_writable Stop session.admit",
-                "container_handed_off Stop session.admit",
+                "container_handed_off Stop session.admit,session.offsets_watch",
                 "cut_pending_handoff Stop session.admit",
                 "offset_out_of_range Stop session.read",
                 "below_floor Stop session.read",
                 "cut_not_published Stop session.read",
-                "not_found Stop session.read",
+                "cut_import_pending Retry session.read",
+                "cut_takeover_closed Stop session.read",
+                "cut_range_not_local Stop session.read",
                 "verify_failed Stop session.read",
                 "cut_item_missing Stop session.read",
             ]
@@ -287,6 +306,7 @@ mod tests {
                 "caller_forbidden Stop session.checkpoint,session.trim,cut.release,session.digest",
                 "stream_label_too_long Stop session.checkpoint,session.trim,session.digest",
                 "unavailable Retry session.checkpoint,session.trim,cut.release,session.digest",
+                "cloud_backup_off NoOp session.checkpoint,session.trim",
                 "offset_out_of_range Stop session.digest",
                 "below_floor Stop session.digest",
                 "digest_unindexed Stop session.digest",
