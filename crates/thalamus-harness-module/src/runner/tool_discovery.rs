@@ -98,8 +98,9 @@ fn compatible(current: Option<ToolVersion>, fresh: Option<ToolVersion>) -> bool 
         .is_some_and(|(current, fresh)| fresh.major == current.major && fresh > current)
 }
 
-/// Refreshing the effective plan keeps each installed definition unless the new
-/// version is compatible or the provider appears in the request's `refetch` list.
+/// On a refresh of the effective plan, compare versions only when both definitions
+/// are versioned and the provider is not named in `refetch`. Otherwise take the
+/// fresh definition, including when it repairs an unversioned tool's schema.
 pub(super) fn retain_incompatible(
     session: &SessionRecord,
     refetch: &[String],
@@ -124,7 +125,13 @@ pub(super) fn retain_incompatible(
             else {
                 continue;
             };
-            if current == fresh || compatible(version(current), version(fresh)) {
+            let current_version = version(current);
+            let fresh_version = version(fresh);
+            if current == fresh
+                || current_version.is_none()
+                || fresh_version.is_none()
+                || compatible(current_version, fresh_version)
+            {
                 continue;
             }
             if let Some(slots) = admitted.reference_slots.get_mut(name) {

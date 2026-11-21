@@ -391,6 +391,54 @@ async fn refresh_refetch_reports_a_failed_named_optional_catalog() {
 }
 
 #[tokio::test]
+async fn refresh_refetch_switch_preserves_legacy_schema_refresh() {
+    let hosted = hosted_with_catalog(
+        |provider| Arc::new(Slow(provider)),
+        |provider| {
+            bash_schema(provider, "old_option");
+        },
+    )
+    .await;
+    let (owner, plan) = refresh_owner(&hosted).await;
+    let original = definition(&hosted.surface, "bash");
+    assert!(original["version"].is_null());
+    let fresh_schema = bash_schema(&hosted.provider, "new_option");
+    assert_ne!(original["input_schema"], fresh_schema);
+    let mut expected_tools = hosted.surface["tools"].clone();
+    expected_tools
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap()["input_schema"] = fresh_schema.clone();
+    let expected_digest =
+        cortexkit_role_tool_provider::catalog::composition_digest(&expected_tools).unwrap();
+
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    let reply = call_as(
+        &hosted.runner,
+        &owner,
+        "session.refresh",
+        json!({"generation": 1, "policy": "on_prefix_rebuild", "plan": plan}),
+    )
+    .await
+    .unwrap();
+
+    let session = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+    let pending = session.change.pending.unwrap();
+    let tools = pending.tool_definitions.as_deref().unwrap();
+    let offered = json!({"tools": tools});
+    let bash = definition(&offered, "bash");
+    assert_eq!(bash["input_schema"], fresh_schema);
+    assert!(bash["version"].is_null());
+    assert_eq!(pending.tools_digest.unwrap(), expected_digest);
+    assert!(pending.tools_changed);
+    assert_eq!(reply["applies_from_next_run"], false);
+}
+
+#[tokio::test]
 async fn refresh_refetch_takes_the_named_major_only_at_the_requested_rung() {
     let hosted = hosted_with_catalog(
         |provider| Arc::new(Slow(provider)),
