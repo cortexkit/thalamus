@@ -34,7 +34,7 @@
 //! as the plan owner's words, not the person's. When the route has none, a change to the
 //! system text applies in full at that run's start instead (reason `no_note_form`), and a
 //! change to tools alone keeps waiting, its removals refused at the per-call gate.
-use cortexkit_compaction_view::render::{first_change, PlanItem, RenderPlan};
+use cortexkit_compaction_view::render::PlanItem;
 use cortexkit_role_llm_runner::plan_notes::{tool_removal, NOTES_UNTIL_REBUILD};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -100,14 +100,17 @@ pub(crate) struct Reconcile {
 }
 
 /// What a model request renders first after its system text and tools.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", from = "StoredFirst")]
 pub(crate) enum First {
-    /// A request rendered from a compaction view's render plan: the plan's first item,
-    /// none when it lists none.
+    /// A request rendered from a compaction view's render plan, named by the digest of
+    /// the plan's first item ([`item_digest`]), none when it lists none. Only the digest
+    /// is kept: the first item is often a view's inserted summary, hundreds of kilobytes
+    /// that the session record would otherwise carry and rewrite on every save, and the
+    /// comparisons below need only whether two first items are the same.
     Plan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        item: Option<PlanItem>,
+        digest: Option<String>,
     },
     /// A session without a compaction provider: its host sends the stored history from
     /// its first message, named here by id.
@@ -117,43 +120,105 @@ pub(crate) enum First {
     },
 }
 
+/// A [`First`] as the store holds it. Builds before the digest kept a render plan's first
+/// item itself; such a record is read by taking its item's digest, so it compares as the
+/// same first item it was. An older build reading a record this build wrote finds no item
+/// and takes it for a request before its prompt was stored ([`First::known`]), which is
+/// never a reconcile point: a pending change then waits for another trigger.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum StoredFirst {
+    Plan {
+        #[serde(default)]
+        digest: Option<String>,
+        #[serde(default)]
+        item: Option<PlanItem>,
+    },
+    Transcript {
+        #[serde(default)]
+        mid: Option<String>,
+    },
+}
+
+impl From<StoredFirst> for First {
+    fn from(stored: StoredFirst) -> Self {
+        match stored {
+            StoredFirst::Plan { digest, item } => First::Plan {
+                digest: digest.or_else(|| item.as_ref().map(item_digest)),
+            },
+            StoredFirst::Transcript { mid } => First::Transcript { mid },
+        }
+    }
+}
+
+/// SHA-256, hex, of `item`'s JSON with every object's keys sorted, so the same item gives
+/// the same digest however its replaced field values were ordered when they were read.
+pub(crate) fn item_digest(item: &PlanItem) -> String {
+    fn write(value: &Value, out: &mut String) {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (index, key) in keys.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(key.clone()).to_string());
+                    out.push(':');
+                    write(&map[key], out);
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write(item, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let value = serde_json::to_value(item).expect("a plan item is JSON");
+    let mut canonical = String::new();
+    write(&value, &mut canonical);
+    crate::agent_streams::hash::digest_hex(canonical.as_bytes())
+}
+
 impl First {
     /// Whether it names a first item. The Pi host chooses a run's tools and system text
     /// before Pi stores the run's prompt, so on a new session it can find no history yet.
     pub(crate) fn known(&self) -> bool {
         match self {
-            First::Plan { item } => item.is_some(),
+            First::Plan { digest } => digest.is_some(),
             First::Transcript { mid } => mid.is_some(),
         }
     }
 
     pub(crate) fn of_plan(plan: &crate::neutral::plan::HostPlan) -> Self {
         First::Plan {
-            item: plan.items.first().cloned(),
+            digest: plan.items.first().map(item_digest),
         }
     }
 
     /// Whether a request starting with `self` differs from one that started with
     /// `before` at or before its first history message. For render plans this is the
-    /// view library's `first_change` over the two plans' first items: whatever follows
-    /// the first item cannot move the first difference to item 0, so comparing the first
-    /// items alone gives `from_first_message` exactly. Either side naming no first item
-    /// says nothing: a model request always carries at least its prompt, so such a record
-    /// was taken before the prompt was stored ([`First::known`]).
+    /// view library's `first_change(...).from_first_message()` over the two plans: what
+    /// follows the first item cannot move the first difference to item 0, so two one-item
+    /// plans answer the same, and for those it is true exactly when the items differ,
+    /// which their digests tell. Either side naming no first item says nothing: a model
+    /// request always carries at least its prompt, so such a record was taken before the
+    /// prompt was stored ([`First::known`]).
     pub(crate) fn rewrites_from(&self, before: &First) -> bool {
         if !self.known() || !before.known() {
             return false;
         }
         match (before, self) {
-            (First::Plan { item: before }, First::Plan { item: after }) => first_change(
-                &RenderPlan {
-                    items: before.iter().cloned().collect(),
-                },
-                &RenderPlan {
-                    items: after.iter().cloned().collect(),
-                },
-            )
-            .from_first_message(),
+            (First::Plan { digest: before }, First::Plan { digest: after }) => before != after,
             (First::Transcript { mid: before }, First::Transcript { mid: after }) => {
                 before != after
             }

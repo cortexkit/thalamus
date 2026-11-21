@@ -131,7 +131,9 @@ pub(super) fn large_change(session: &mut SessionRecord, n: usize) {
     })).unwrap();
     session.change.last_request = Some(super::plan_notes::RequestMark {
         route: Some("provider/model".into()),
-        first: Some(super::plan_notes::First::Plan { item: Some(first) }),
+        first: Some(super::plan_notes::First::Plan {
+            digest: Some(super::plan_notes::item_digest(&first)),
+        }),
         run_id: Some("prior-run".into()),
     });
     session.change.refreshes = (0..10).map(|generation| super::session_change::AcceptedRefresh {

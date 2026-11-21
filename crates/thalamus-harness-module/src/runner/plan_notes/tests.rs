@@ -12,7 +12,7 @@ fn entry(ordinal: u64, mid: &str, tag: u64) -> PlanItem {
 
 fn plan_first(items: &[PlanItem]) -> First {
     First::Plan {
-        item: items.first().cloned(),
+        digest: items.first().map(item_digest),
     }
 }
 
@@ -60,12 +60,60 @@ fn a_request_changing_the_first_message_is_a_reconcile_point() {
 #[test]
 fn a_record_without_a_first_item_is_no_reconcile_point() {
     let known = plan_first(&[entry(1, "m1", 1)]);
-    assert!(!known.rewrites_from(&First::Plan { item: None }));
-    assert!(!First::Plan { item: None }.rewrites_from(&known));
+    assert!(!known.rewrites_from(&First::Plan { digest: None }));
+    assert!(!First::Plan { digest: None }.rewrites_from(&known));
     assert!(!First::Transcript {
         mid: Some("m1".into())
     }
     .rewrites_from(&First::Transcript { mid: None }));
+}
+
+/// A kept request mark holds a digest of the first item, never the item: a view's inserted
+/// summary would otherwise sit in the session record. A mark an older build wrote with the
+/// item itself reads as that item's digest, so it still compares as the same first item.
+#[test]
+fn a_kept_first_item_is_stored_as_its_digest_and_old_marks_read_the_same() {
+    let summary: PlanItem = serde_json::from_value(json!({"item": "insert", "id": "m0",
+        "role": "user", "texts": ["A long summary of the earlier conversation. ".repeat(4000)]}))
+    .unwrap();
+    let first = plan_first(&[summary.clone(), entry(2, "m2", 2)]);
+    let stored = serde_json::to_string(&first).unwrap();
+    assert!(
+        stored.len() < 200,
+        "the kept mark carries the item: {} bytes",
+        stored.len()
+    );
+    assert!(!stored.contains("summary of the earlier"), "{stored}");
+    assert_eq!(serde_json::from_str::<First>(&stored).unwrap(), first);
+
+    let old = json!({"kind": "plan", "item": summary}).to_string();
+    let read: First = serde_json::from_str(&old).unwrap();
+    assert_eq!(
+        read, first,
+        "an older build's mark no longer matches its item"
+    );
+    assert!(!first.rewrites_from(&read));
+    assert!(plan_first(&[entry(2, "m2", 2)]).rewrites_from(&read));
+}
+
+/// A first item's digest doesn't depend on the order its replaced values' keys were read in.
+#[test]
+fn a_first_items_digest_ignores_key_order() {
+    let item = |value: &str| -> PlanItem {
+        serde_json::from_str(&format!(
+            r#"{{"item":"entry","ordinal":1,"mid":"m1","parts":[{{"id":"0","prefix":false,
+            "replace":[{{"field":"input","value":{value}}}]}}]}}"#
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        item_digest(&item(r#"{"a":1,"b":[{"c":2,"d":3}]}"#)),
+        item_digest(&item(r#"{"b":[{"d":3,"c":2}],"a":1}"#))
+    );
+    assert_ne!(
+        item_digest(&item(r#"{"a":1}"#)),
+        item_digest(&item(r#"{"a":2}"#))
+    );
 }
 
 /// The comparison of first items gives the view library's own answer over whole plans.
@@ -85,10 +133,10 @@ fn first_items_agree_with_first_change_over_whole_plans() {
     ];
     for (before, after) in cases {
         let whole = cortexkit_compaction_view::render::first_change(
-            &RenderPlan {
+            &cortexkit_compaction_view::render::RenderPlan {
                 items: before.clone(),
             },
-            &RenderPlan {
+            &cortexkit_compaction_view::render::RenderPlan {
                 items: after.clone(),
             },
         )
