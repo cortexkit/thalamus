@@ -117,7 +117,8 @@ impl Runner {
     /// Whether a pending plan change has work at a run's first request: it applies there
     /// (`immediately`, a flush, a reconcile point already reached, or six hours pending),
     /// or a note telling of it is owed (`notes_until_rebuild`, no note for this change in
-    /// place). A change pending without either does nothing at a run's start that the
+    /// place), or it changes nothing but applying it stops listing a note the session
+    /// lists. A change pending without any of these does nothing at a run's start that the
     /// request wouldn't ask for by itself: a request to another model asks (`model`),
     /// and a rewrite of the history's first message comes with a new view or an undo,
     /// which make the request ask too. So such a run's first request goes out unasked, as
@@ -128,13 +129,19 @@ impl Runner {
         change: &super::session_change::ChangeState,
     ) -> bool {
         // A metadata-only change is committed by run-start bookkeeping, without
-        // changing anything the first model request needs from the module.
+        // changing anything the first model request needs from the module, unless the
+        // session lists a plan note. Applying any change stops listing every note, and a
+        // note can outlive the change it told of: a later refresh that replaces that change
+        // with one changing nothing still applies here. The request must then ask, so it
+        // goes out without the note from this run's start. Unasked, the plugin would keep
+        // listing the note from its kept request, until some later request that asks is
+        // answered without it: a rewrite of the prompt cache from the note on, mid-run.
         if change
             .pending
             .as_ref()
             .is_some_and(|pending| pending.surfaces().is_empty())
         {
-            return change.flush_requested;
+            return change.flush_requested || !super::plan_notes::listed(change).is_empty();
         }
         if change.flush_requested || change.reconcile.is_some() {
             return true;
@@ -344,6 +351,44 @@ mod tests {
             rig.advance(super::super::plan_notes::PENDING_CEILING_MS);
             assert_eq!(rig.runner.run_start_asks(&rig.key), None, "{policy}");
         }
+    }
+
+    /// A change that changes nothing still makes the first request ask while the session
+    /// lists a note: the note told of a change this one replaced, and applying it stops
+    /// listing the note. A note the host already reported lost is not listed.
+    #[tokio::test]
+    async fn a_no_surface_change_asks_while_a_note_of_the_change_it_replaced_is_listed() {
+        let shape = Shape::Opencode2;
+        let (system, tools) = surface();
+        let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+        rig.index();
+        rig.step(&system, &tools).await;
+        let set = |lost: Option<u64>| {
+            rig.runner
+                .store
+                .write(&rig.key, |tx| {
+                    let mut session: SessionRecord = tx.session()?.unwrap();
+                    let mut change =
+                        pending(cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD);
+                    change.generation = 3;
+                    change.tools_changed = false;
+                    change.system_changed = false;
+                    change.removed.clear();
+                    change.system_note = None;
+                    session.change.pending = Some(change);
+                    session.change.notes = vec![serde_json::from_value(serde_json::json!({
+                        "generation": 2, "run_id": "earlier-run", "after": "msg_a",
+                        "texts": ["Answer in French from now on."], "form": "system",
+                        "route": "anthropic/claude-opus-5-5", "at_ms": 1, "lost_at_ms": lost}))
+                    .unwrap()];
+                    tx.put_session(&session, 1)
+                })
+                .unwrap();
+        };
+        set(None);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
+        set(Some(2));
+        assert_eq!(rig.runner.run_start_asks(&rig.key), None);
     }
 
     /// A pending change under `policy`, generation 2, changing the system text with a note
