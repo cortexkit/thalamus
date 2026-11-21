@@ -207,6 +207,302 @@ fn plan_reads(hosted: &Hosted) -> Vec<(String, Value)> {
         .collect()
 }
 
+async fn refresh_owner(hosted: &Hosted) -> (Binding, Value) {
+    let plan = head_plan(false, false, false);
+    let mut binding = head_binding(SESSION, "prefrontal-core");
+    binding.stamp.as_mut().unwrap().scope_ref = "head-tools-test".into();
+    call_as(
+        &hosted.runner,
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": plan}),
+    )
+    .await
+    .unwrap();
+    (binding, plan)
+}
+
+fn remove_aft_tool_item(plan: &mut Value, keep_provider: bool) {
+    plan["tool_items"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| item["provider"] != "aft");
+    let providers = plan["composition"]["providers"].as_array_mut().unwrap();
+    if keep_provider {
+        let aft = providers
+            .iter_mut()
+            .find(|item| item["provider"] == "aft")
+            .unwrap();
+        aft["tools"] = json!([]);
+    } else {
+        providers.retain(|item| item["provider"] != "aft");
+    }
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+}
+
+#[tokio::test]
+async fn refresh_refetch_validates_the_switch_and_the_replacement_plan() {
+    let hosted = versioned_bash().await;
+    let (owner, plan) = refresh_owner(&hosted).await;
+    let refresh = |params| call_as(&hosted.runner, &owner, "session.refresh", params);
+    let mut request = json!({"generation": 1, "policy": "immediately", "plan": plan});
+    let before = plan_reads(&hosted);
+
+    for invalid in [json!(["aft"]), json!(null), json!("aft")] {
+        request["refetch"] = invalid;
+        let refused = refresh(request.clone()).await.unwrap_err();
+        assert_eq!(refused.code, "invalid_params");
+        assert_eq!(refused.detail, Some(json!({"field": "refetch"})));
+    }
+    assert_eq!(plan_reads(&hosted), before);
+
+    request["refetch"] = json!([]);
+    let accepted = refresh(request.clone()).await.unwrap();
+    let before = plan_reads(&hosted);
+    request.as_object_mut().unwrap().remove("refetch");
+    assert_eq!(refresh(request).await.unwrap(), accepted);
+    assert_eq!(plan_reads(&hosted), before);
+
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    let mut replacement = plan;
+    remove_aft_tool_item(&mut replacement, false);
+    replacement["system_text_items"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| item["provider"] != "aft");
+    let request = json!({"generation": 2, "policy": "immediately", "plan": replacement,
+        "refetch": ["aft"]});
+    let refused = refresh(request.clone()).await.unwrap_err();
+    assert_eq!(refused.code, "invalid_params");
+    assert_eq!(refused.detail, Some(json!({"field": "refetch"})));
+    assert_eq!(plan_reads(&hosted), before);
+    let mut request = request;
+    request["refetch"] = json!(["prefrontal-core"]);
+    assert_eq!(refresh(request).await.unwrap()["accepted_generation"], 2);
+}
+
+#[tokio::test]
+async fn refresh_refetch_reads_each_item_once_and_repeats_only_the_same_request() {
+    let hosted = versioned_bash().await;
+    let (owner, plan) = refresh_owner(&hosted).await;
+    let admission = plan_reads(&hosted);
+    let admission = &admission[admission.len() - 2..];
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    hosted
+        .runner
+        .warm_tool_catalogs_for_test(&hosted.reference, hosted.runner.now())
+        .await;
+    let before = plan_reads(&hosted).len();
+    let refresh = |params| call_as(&hosted.runner, &owner, "session.refresh", params);
+    let mut request = json!({"generation": 1, "policy": "immediately", "plan": plan,
+        "refetch": ["aft"]});
+    let accepted = refresh(request.clone()).await.unwrap();
+    assert_eq!(accepted["applies_from_next_run"], true);
+    assert_eq!(&plan_reads(&hosted)[before..], admission);
+
+    assert_eq!(refresh(request.clone()).await.unwrap(), accepted);
+    request["refetch"] = json!(["prefrontal-core"]);
+    let refused = refresh(request).await.unwrap_err();
+    assert_eq!(refused.code, "generation_stale");
+    assert_eq!(&plan_reads(&hosted)[before..], admission);
+}
+
+#[tokio::test]
+async fn refresh_refetch_keeps_the_pending_surface_when_a_named_read_fails() {
+    let hosted = versioned_bash().await;
+    let (owner, plan) = refresh_owner(&hosted).await;
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    let refresh = |params| call_as(&hosted.runner, &owner, "session.refresh", params);
+    version(&hosted.provider, "bash", 3, 0);
+    let mut request = json!({"generation": 1, "policy": "on_prefix_rebuild", "plan": plan,
+        "refetch": ["aft"]});
+    refresh(request.clone()).await.unwrap();
+    let before = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+
+    version(&hosted.provider, "bash", 4, 0);
+    hosted
+        .provider
+        .full_catalog_down
+        .lock()
+        .unwrap()
+        .insert("aft".into());
+    request["generation"] = json!(2);
+    let refused = refresh(request.clone()).await.unwrap_err();
+    assert_eq!(refused.code, "fetch_unavailable");
+    assert_eq!(refused.detail.unwrap()["provider"], "aft");
+    let after = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+    assert_eq!(after.baseline, before.baseline);
+    assert_eq!(after.change, before.change);
+    assert_eq!(
+        offered_bash_digest(&hosted),
+        definition(
+            &hosted
+                .runner
+                .surface_in_effect(&hosted.reference)
+                .await
+                .unwrap(),
+            "bash"
+        )["schema_digest"]
+    );
+
+    hosted.provider.full_catalog_down.lock().unwrap().clear();
+    assert_eq!(refresh(request).await.unwrap()["accepted_generation"], 2);
+}
+
+#[tokio::test]
+async fn refresh_refetch_reports_a_failed_named_optional_catalog() {
+    let hosted = versioned_bash().await;
+    let (owner, mut plan) = refresh_owner(&hosted).await;
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    remove_aft_tool_item(&mut plan, true);
+    let aft = plan["system_text_items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|item| item["provider"] == "aft")
+        .unwrap();
+    aft["optional"] = json!(true);
+    hosted
+        .provider
+        .full_catalog_down
+        .lock()
+        .unwrap()
+        .insert("aft".into());
+
+    let mut request = json!({"generation": 1, "policy": "immediately", "plan": plan,
+        "refetch": ["aft"]});
+    let refresh = |params| call_as(&hosted.runner, &owner, "session.refresh", params);
+    let refused = refresh(request.clone()).await.unwrap_err();
+    assert_eq!(refused.code, "fetch_unavailable");
+    assert_eq!(refused.detail.unwrap()["provider"], "aft");
+    request.as_object_mut().unwrap().remove("refetch");
+    assert_eq!(refresh(request).await.unwrap()["accepted_generation"], 1);
+}
+
+#[tokio::test]
+async fn refresh_refetch_takes_the_named_major_only_at_the_requested_rung() {
+    let hosted = hosted_with_catalog(
+        |provider| Arc::new(Slow(provider)),
+        |provider| {
+            version(provider, "bash", 2, 3);
+            version(provider, "read", 2, 1);
+            bash_schema(provider, "offered_option");
+            for name in ["ask", "knowhow"] {
+                provider.tool_versions.lock().unwrap().insert(
+                    ("prefrontal-core".into(), name.into()),
+                    ToolVersion::new(1, 0, 0),
+                );
+            }
+        },
+    )
+    .await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let (owner, plan) = refresh_owner(&hosted).await;
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+
+    version(&hosted.provider, "bash", 3, 0);
+    version(&hosted.provider, "edit", 1, 0);
+    hosted
+        .provider
+        .tool_versions
+        .lock()
+        .unwrap()
+        .remove(&("aft".into(), "read".into()));
+    let accepted_schema =
+        schema_digest(&bash_schema(&hosted.provider, "owner_authorized")).unwrap();
+    for (name, major) in [("ask", 2), ("knowhow", 1)] {
+        hosted.provider.tool_versions.lock().unwrap().insert(
+            ("prefrontal-core".into(), name.into()),
+            ToolVersion::new(major, 1, 0),
+        );
+    }
+
+    let reply = call_as(
+        &hosted.runner,
+        &owner,
+        "session.refresh",
+        json!({"generation": 1, "policy": "on_prefix_rebuild", "plan": plan, "refetch": ["aft"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["applies_from_next_run"], false);
+    let surface = || hosted.runner.run_start_surface(&hosted.reference);
+    let waiting = surface().await.unwrap();
+    assert!(waiting.get("install").is_none());
+    assert_eq!(definition(&waiting, "bash")["version"], "2.3.0");
+
+    version(&hosted.provider, "bash", 3, 1);
+    bash_schema(&hosted.provider, "later_option");
+    hosted
+        .provider
+        .catalog_salt
+        .lock()
+        .unwrap()
+        .insert("aft".into(), "-later".into());
+    let before = plan_reads(&hosted).len();
+    hosted
+        .runner
+        .warm_tool_catalogs_for_test(&hosted.reference, hosted.runner.now())
+        .await;
+    let reads = plan_reads(&hosted);
+    assert_eq!(reads.len(), before + 1);
+    assert_eq!(reads[before].0, "prefrontal-core");
+    assert_eq!(reads[before].1["digest_only"], true);
+    call_as(
+        &hosted.runner,
+        &owner,
+        "session.flush_prefix",
+        json!({"send_id": "apply-refetch"}),
+    )
+    .await
+    .unwrap();
+    assert!(hosted
+        .runner
+        .discover_run_start_surface(&hosted.reference)
+        .await
+        .unwrap()
+        .is_none());
+    let offered = surface().await.unwrap();
+    assert_eq!(offered["install"], true);
+    assert_eq!(definition(&offered, "bash")["version"], "3.0.0");
+    assert_eq!(
+        definition(&offered, "bash")["schema_digest"],
+        accepted_schema
+    );
+    assert_eq!(definition(&offered, "edit")["version"], "1.0.0");
+    assert!(definition(&offered, "read")["version"].is_null());
+    assert_eq!(definition(&offered, "ask")["version"], "1.0.0");
+    assert_eq!(definition(&offered, "knowhow")["version"], "1.1.0");
+
+    hosted
+        .runner
+        .confirm_surface(&hosted.reference, 1, true, "")
+        .await
+        .unwrap();
+    hosted
+        .execute(bash("refetched", json!({"command": "true"})))
+        .await
+        .unwrap();
+    assert_pin(
+        &hosted,
+        "msg_1/refetched",
+        &format!("tp2:bash:{accepted_schema}:3"),
+    );
+}
+
 async fn route_point(hosted: &Hosted, model: &str) -> bool {
     hosted
         .runner

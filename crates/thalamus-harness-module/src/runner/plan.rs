@@ -526,6 +526,15 @@ pub async fn fetch(
     provider: &Arc<dyn Provider>,
     scope: &crate::management::SessionScope,
 ) -> Result<Admitted, Refusal> {
+    fetch_with_refetch(plan, provider, scope, &[]).await
+}
+
+pub(super) async fn fetch_with_refetch(
+    plan: &PlanSpec,
+    provider: &Arc<dyn Provider>,
+    scope: &crate::management::SessionScope,
+    refetch: &[String],
+) -> Result<Admitted, Refusal> {
     let deadline = tokio::time::Instant::now() + ADMISSION_DEADLINE;
     preset_less_system_text_checked(plan, provider).await?;
     // A catalog that can't be read confirms no module, so each tool item is then refused
@@ -722,7 +731,7 @@ pub async fn fetch(
                 };
                 match answer {
                     Ok(answer) => answer.catalog.system_text,
-                    Err((reason, code)) if item.optional => {
+                    Err((reason, code)) if item.optional && !refetch.contains(&item.provider) => {
                         // Keep an absent identity too: a duplicate optional item must
                         // not make the other answer look unambiguous for stamp updates.
                         rich_ui_answers.push(super::rich_ui::Answer::new(item, None, None));

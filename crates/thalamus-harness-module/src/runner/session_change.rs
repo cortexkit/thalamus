@@ -29,9 +29,9 @@ use cortexkit_role_llm_runner::{
     delivery_order::PlanSender,
     rungs,
     session_change::{
-        refresh_order, AlreadyAppliedDetail, FlushPrefixReply, FlushPrefixRequest,
-        GenerationStaleDetail, PendingSupersededDetail, RefreshOrder, RefreshPolicyReply,
-        RefreshPolicyRequest, RefreshReply, RelaunchRefreshRequest,
+        check_refetch, refresh_order_with_refetch, AlreadyAppliedDetail, FlushPrefixReply,
+        FlushPrefixRequest, GenerationStaleDetail, PendingSupersededDetail, RefreshOrder,
+        RefreshPolicyReply, RefreshPolicyRequest, RefreshReply, RelaunchRefreshRequest,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -317,6 +317,8 @@ pub(crate) struct AcceptedRefresh {
     /// Its `system_note`: an identical repeat carries the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refetch: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -352,12 +354,17 @@ fn standing(
         .iter()
         .find(|refresh| refresh.generation == request.generation);
     let accepted = session.baseline.accepted_generation;
-    match refresh_order(
+    match refresh_order_with_refetch(
         accepted,
         request.generation,
-        identity,
-        &request.policy,
-        earlier.map(|e| (e.plan_identity.as_str(), e.policy.as_str())),
+        (identity, &request.policy, request.refetch.as_deref()),
+        earlier.map(|e| {
+            (
+                e.plan_identity.as_str(),
+                e.policy.as_str(),
+                e.refetch.as_deref(),
+            )
+        }),
     ) {
         // An identical repeat also has the same `required` marker and `system_note`. The
         // marker decides what a failed restart does to sends, and the note what the model
@@ -384,6 +391,9 @@ fn standing(
 fn decode<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, Refusal> {
     serde_json::from_value(params.clone()).map_err(|error| {
         let text = error.to_string();
+        if text.starts_with("invalid refetch:") {
+            return Refusal::invalid("refetch");
+        }
         let field = text
             .split('`')
             .nth(1)
@@ -461,25 +471,38 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         // A runner declaring `refresh_relaunch` takes the optional `required` marker, and
         // one declaring `plan_notes` the optional `system_note`.
-        let request: RelaunchRefreshRequest = decode(params)?;
+        let mut request: RelaunchRefreshRequest = decode(params)?;
+        request.refetch = request.refetch.filter(|providers| !providers.is_empty());
         let session_ref = binding.session_ref()?;
         let mut guard = Some(self.lock(&session_ref).await);
         let Some(session) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
         };
         let groups = super::groups_for_harness(&session.harness);
+        let tool_versions = self.tool_versions_on(&session.harness);
+        check_refetch(request.refetch.as_deref(), tool_versions).map_err(Refusal::invalid)?;
         super::plan_notes::check_refresh_policy(&request, groups).map_err(Refusal::invalid)?;
         self.live_session(&session_ref, &session)?;
         let identity = plan::identity(&request.plan)?;
-        if let Some(answer) = standing(&session, &request, &identity)? {
-            return Ok(answer);
-        }
         let spec = plan::PlanSpec::decode_with(
             &request.plan,
             self.implements_compaction_for(&session.harness),
             super::groups_for_harness(&session.harness),
             self.declares_cache_policy(&session.harness),
         )?;
+        let refetch = request.refetch.as_deref().unwrap_or_default();
+        if refetch.iter().any(|provider| {
+            !spec
+                .tool_items
+                .iter()
+                .chain(&spec.system_text_items)
+                .any(|item| &item.provider == provider)
+        }) {
+            return Err(Refusal::invalid("refetch"));
+        }
+        if let Some(answer) = standing(&session, &request, &identity)? {
+            return Ok(answer);
+        }
         // Only the scope owner's own sender entry may carry `yields` (`notice_yield`),
         // refused before the plan is fetched or stored.
         super::delivery::check_yields_owner(
@@ -529,11 +552,11 @@ impl Runner {
                 Some(json!({"provider": "", "reason": "unknown_module"})),
             )
         })?;
-        let admitted = self
+        let mut admitted = self
             .session_io_host(
                 &session_ref,
                 &mut guard,
-                plan::fetch(&spec, &provider, &scope),
+                plan::fetch_with_refetch(&spec, &provider, &scope, refetch),
             )
             .await??;
         self.session_io_host(
@@ -566,6 +589,9 @@ impl Runner {
         let read = Box::new(read);
         let mut session = (*read).clone();
         session.observe_head_scope(binding.stamp.as_ref());
+        if tool_versions && session.plan_identity.as_deref() == Some(identity.as_str()) {
+            super::tool_discovery::retain_incompatible(&session, refetch, &mut admitted)?;
+        }
         if let Some(structured) = session
             .frozen
             .get(cortexkit_role_llm_runner::structured_output::FIELD)
@@ -694,6 +720,7 @@ impl Runner {
                 answer: answer.clone(),
                 required: request.required(),
                 system_note: request.system_note.clone(),
+                refetch: request.refetch.clone(),
             },
         );
         let catalog = session

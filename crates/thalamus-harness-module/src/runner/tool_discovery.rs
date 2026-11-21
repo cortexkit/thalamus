@@ -88,6 +88,64 @@ pub(super) fn supports_install(harness: &str) -> bool {
     matches!(harness, crate::opencode2::HARNESS | crate::pi_head::HARNESS)
 }
 
+fn version(definition: &Value) -> Option<ToolVersion> {
+    definition["version"].as_str()?.parse().ok()
+}
+
+fn compatible(current: Option<ToolVersion>, fresh: Option<ToolVersion>) -> bool {
+    current
+        .zip(fresh)
+        .is_some_and(|(current, fresh)| fresh.major == current.major && fresh > current)
+}
+
+/// Refreshing the effective plan keeps each installed definition unless the new
+/// version is compatible or the provider appears in the request's `refetch` list.
+pub(super) fn retain_incompatible(
+    session: &SessionRecord,
+    refetch: &[String],
+    admitted: &mut super::plan::Admitted,
+) -> Result<(), Refusal> {
+    let Some(installed) = session.frozen.get(HOST_TOOLS).and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut retained = false;
+    for (provider, names) in &admitted.tools {
+        if refetch.contains(provider) {
+            continue;
+        }
+        for name in names {
+            let Some(current) = installed.iter().find(|tool| tool["name"] == *name) else {
+                continue;
+            };
+            let Some(fresh) = admitted
+                .tool_definitions
+                .iter_mut()
+                .find(|tool| tool["name"] == *name)
+            else {
+                continue;
+            };
+            if current == fresh || compatible(version(current), version(fresh)) {
+                continue;
+            }
+            if let Some(slots) = admitted.reference_slots.get_mut(name) {
+                *slots = match current.get("reference_slots") {
+                    Some(slots) => serde_json::from_value(slots.clone())
+                        .map_err(|error| Refusal::transient(&error.to_string()))?,
+                    None => Vec::new(),
+                };
+            }
+            *fresh = current.clone();
+            retained = true;
+        }
+    }
+    if retained {
+        admitted.tools_digest =
+            composition_digest(&Value::Array(admitted.tool_definitions.clone()))
+                .map_err(|error| Refusal::transient(&error.to_string()))?;
+    }
+    Ok(())
+}
+
 fn replace_compatible(
     definitions: &mut [Value],
     provider_names: &[String],
@@ -101,19 +159,10 @@ fn replace_compatible(
         if !provider_names.iter().any(|item| item == name) {
             continue;
         }
-        let Some(current) = definition["version"]
-            .as_str()
-            .and_then(|s| s.parse::<ToolVersion>().ok())
-        else {
-            continue;
-        };
         let Some(tool) = fresh.iter().find(|tool| tool.name == name) else {
             continue;
         };
-        if tool
-            .version
-            .is_some_and(|newer| newer.major == current.major && newer > current)
-        {
+        if compatible(version(definition), tool.version) {
             *definition = serde_json::to_value(tool).expect("a catalog tool is JSON");
             changed = true;
         }
@@ -175,6 +224,18 @@ impl Runner {
         let mut catalogs = self
             .store
             .snapshot(reference, |tx| tx.due_tool_catalogs(key.generation, now))?;
+        // The refresh already fetched the catalogs it named. Keep those definitions
+        // until the pending change is installed or superseded.
+        if let Some(refetched) = pending.and_then(|pending| {
+            session
+                .change
+                .refreshes
+                .iter()
+                .find(|refresh| refresh.generation == pending.generation)
+                .and_then(|refresh| refresh.refetch.as_deref())
+        }) {
+            catalogs.retain(|catalog| !refetched.contains(&catalog.provider));
+        }
         if catalogs.is_empty() {
             return Ok(());
         }
