@@ -1345,9 +1345,7 @@ impl Tx<'_> {
                 .query_map(params![self.session_ref,run], |r| r.get::<_,String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?);
         }
-        for id in sends {
-            super::send_events::record(&self, &id)?;
-        }
+        super::send_events::record_all(&self, sends.iter().map(String::as_str))?;
         for event in std::mem::take(&mut self.events) {
             if event["event"] == "message" {
                 super::subscribe::record_legacy_message(&mut self, event)?;

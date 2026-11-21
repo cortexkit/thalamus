@@ -195,6 +195,54 @@ async fn send_state_sequence_is_shared_by_sends_and_survives_pruning() {
     );
 }
 
+/// A run that changes marks every send it carries, and building their notices reads the
+/// session's record once, not once per send: a long turn's run carries hundreds of
+/// sends, and the record of a session with a plan change pending is hundreds of
+/// kilobytes.
+#[tokio::test]
+async fn send_state_a_run_change_reads_the_session_once_for_all_its_sends() {
+    use crate::runner::tests_sweep_cost::{decoded_bytes, large_change};
+    let mut s = seed("aft", "first", "pending", false).await;
+    s.f.runner
+        .store
+        .write(&s.session, |tx| {
+            let mut session: SessionRecord = tx.session()?.unwrap();
+            large_change(&mut session, 0);
+            tx.put_session(&session, session.last_activity)?;
+            let mut extra = s.send.clone();
+            for n in 0..30 {
+                extra.send_id = json!(["aft", format!("extra{n}")]).to_string();
+                tx.put_send(&extra.send_id, &extra)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (_, one) = decoded_bytes(|| {
+        s.f.runner
+            .store
+            .read(&s.session, |tx| tx.session::<SessionRecord>())
+            .unwrap()
+    });
+    assert!(one > 100_000, "the session record is large: {one} bytes");
+    let before = pending(&s.f).len();
+    s.run.state = "active".into();
+    let (_, decoded) = decoded_bytes(|| {
+        s.f.runner
+            .store
+            .write(&s.session, |tx| tx.put_run(&s.run.run_id, &s.run))
+            .unwrap()
+    });
+    assert_eq!(
+        pending(&s.f).len() - before,
+        31,
+        "every send of the run has its notice"
+    );
+    assert!(
+        decoded < 3 * one,
+        "the write decoded {decoded} bytes for a {one}-byte session record"
+    );
+}
+
 #[tokio::test]
 async fn send_state_oversized_body_is_refused_and_counted_without_truncation() {
     let mut s = seed("aft", &"é".repeat(300), "pending", false).await;

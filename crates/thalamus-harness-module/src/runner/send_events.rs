@@ -6,6 +6,7 @@ use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use thalamus_harness::ledger::{Receipt, ReceiptState};
 
 pub(crate) const NAMESPACE: &str = "runner_send_events";
@@ -46,7 +47,31 @@ fn wire_id(send: &SendRecord) -> String {
         .unwrap_or_else(|| send.send_id.clone())
 }
 
-pub(super) fn record(tx: &Tx<'_>, id: &str) -> rusqlite::Result<()> {
+/// What every send of one session reads alike to build its notice: the session's record
+/// and each send's run, each read once for a whole batch. A run that changes marks all of
+/// its sends (`Tx::flush`), and a long turn's run carries hundreds of sends (tool results
+/// they rode), so reading the session record per send made every write to such a run
+/// decode a record of several hundred kilobytes that many times, holding the store's
+/// writer for a quarter of a second.
+#[derive(Default)]
+struct Shared {
+    session: Option<Option<SessionRecord>>,
+    runs: HashMap<String, Option<RunRecord>>,
+}
+
+/// Record the notices of `ids`, sends of the transaction's session, in that order.
+pub(super) fn record_all<'i>(
+    tx: &Tx<'_>,
+    ids: impl IntoIterator<Item = &'i str>,
+) -> rusqlite::Result<()> {
+    let mut shared = Shared::default();
+    for id in ids {
+        record(tx, id, &mut shared)?;
+    }
+    Ok(())
+}
+
+fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
     let sender: Option<String> = tx.tx.query_row("SELECT json_extract(record,'$.sender') FROM harness_runner_send WHERE session_ref=?1 AND send_id=?2",
         params![tx.session_ref,id], |r| r.get(0)).optional()?.flatten();
     let Some(sender) = sender else {
@@ -69,10 +94,17 @@ pub(super) fn record(tx: &Tx<'_>, id: &str) -> rusqlite::Result<()> {
     if retired {
         return Ok(());
     }
-    let Some(session) = tx.session::<SessionRecord>()? else {
+    if shared.session.is_none() {
+        shared.session = Some(tx.session::<SessionRecord>()?);
+    }
+    let Some(Some(session)) = &shared.session else {
         return Ok(());
     };
-    let run: Option<RunRecord> = tx.run(&send.run_id)?;
+    if !shared.runs.contains_key(&send.run_id) {
+        let run = tx.run(&send.run_id)?;
+        shared.runs.insert(send.run_id.clone(), run);
+    }
+    let run = shared.runs[&send.run_id].as_ref();
     let receipt = tx.delivery_receipt(&send.delivery_id)?;
     let handed = receipt.as_ref().is_some_and(|r| {
         matches!(
@@ -84,7 +116,7 @@ pub(super) fn record(tx: &Tx<'_>, id: &str) -> rusqlite::Result<()> {
     let reply = if send.state == SendState::Retracted {
         json!({"state":"retracted"})
     } else {
-        send::reply_for(&session, &send, run.as_ref(), handed)
+        send::reply_for(session, &send, run, handed)
     };
     // The ledger can change before the runner reconciles delivery into send status.
     // These are useful wakeups too, without changing when send_status exposes delivery.
@@ -142,8 +174,12 @@ pub(crate) fn receipt_changed(tx: &Transaction<'_>, receipt: &Receipt) -> rusqli
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut by_session: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (session, id) in sends {
-        record(&Tx::detached(tx, &session), &id)?;
+        by_session.entry(session).or_default().push(id);
+    }
+    for (session, ids) in &by_session {
+        record_all(&Tx::detached(tx, session), ids.iter().map(String::as_str))?;
     }
     Ok(())
 }
