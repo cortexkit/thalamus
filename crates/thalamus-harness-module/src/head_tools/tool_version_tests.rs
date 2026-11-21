@@ -1,5 +1,9 @@
 use super::*;
 use crate::pi_head::open::tests::{call_as, head_binding, head_plan};
+use crate::runner::{
+    store::{tool_call_records::ToolCallRecord, Store},
+    Binding, RunRecord,
+};
 use cortexkit_role_tool_provider::catalog::{schema_digest, ToolVersion};
 
 fn version(provider: &FakeProvider, tool: &str, major: u64, minor: u64) {
@@ -187,38 +191,257 @@ async fn the_pin_changes_when_the_host_confirms_the_new_surface() {
     assert_pin(&hosted, "msg_1/before", &format!("tp2:bash:{offered}:2"));
 }
 
+const REFUSED_KEY: &str = "msg_1/incompatible";
+const RUN: &str = "test-run";
+
+async fn bind_and_start_run(hosted: &Hosted) -> Binding {
+    let mut binding = head_binding(SESSION, "prefrontal-core");
+    binding.stamp.as_mut().unwrap().scope_ref = "head-tools-test".into();
+    call_as(
+        &hosted.runner,
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": head_plan(false, false, false)}),
+    )
+    .await
+    .unwrap();
+    // The stand-in drives the tool hook, not Pi's process. Start the run at the point
+    // where the user's prompt has already landed and the tool can be called.
+    let session = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+    let run: RunRecord = serde_json::from_value(json!({
+        "run_id": RUN, "lineage": session.lineage, "send_id": "prompt", "state": "active",
+        "start_message": "msg_user", "started_at": crate::now().0,
+    }))
+    .unwrap();
+    Store::open(hosted.store.clone())
+        .unwrap()
+        .write(&hosted.reference, |tx| {
+            tx.put_run(RUN, &run)?;
+            tx.event(json!({"event": "run_started", "run_id": RUN}));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        hosted.runner.active_run_id(&hosted.reference).as_deref(),
+        Some(RUN)
+    );
+    binding
+}
+
+fn bump_bash(hosted: &Hosted) -> Value {
+    let expected = format!("tp2:bash:{}:2", offered_bash_digest(hosted));
+    version(&hosted.provider, "bash", 3, 0);
+    let digest = schema_digest(&bash_schema(&hosted.provider, "major_three_option")).unwrap();
+    let current = format!("tp2:bash:{digest}:3");
+    json!({"tool": "bash", "expected": expected, "current": current})
+}
+
+fn refusal_is_done(hosted: &Hosted, reply: &Value, detail: &Value) {
+    assert_eq!(reply["result"]["outcome"], "provider_error", "{reply}");
+    assert_eq!(reply["result"]["code"], "tool_major_changed", "{reply}");
+    assert_eq!(reply["result"]["detail"], *detail);
+    assert_pin(hosted, REFUSED_KEY, detail["expected"].as_str().unwrap());
+    let record = hosted.record(REFUSED_KEY).unwrap();
+    assert_eq!(record.dispatches, 1);
+    assert_eq!(record.outcome.as_ref(), reply.get("result"));
+}
+
+fn tool_changes(store: &cortexkit_store::SqliteStore) -> u64 {
+    store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM harness_runner_tool_change",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+fn expected_change(detail: &Value) -> Value {
+    json!({"type": "tool_changed", "provider": "aft", "tool": "bash",
+        "expected": detail["expected"], "current": detail["current"]})
+}
+
+fn changes(frames: Vec<Value>) -> Vec<Value> {
+    frames
+        .into_iter()
+        .filter(|frame| frame["event"]["type"] == "tool_changed")
+        .collect()
+}
+
+#[tokio::test]
+async fn a_failed_tool_changed_insert_rolls_back_the_call_outcome() {
+    let hosted = versioned_bash().await;
+    bind_and_start_run(&hosted).await;
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    let detail = bump_bash(&hosted);
+    let record = ToolCallRecord {
+        call_key: REFUSED_KEY.into(),
+        tool_call_id: "incompatible".into(),
+        incarnation: "test-instance".into(),
+        provider: "aft".into(),
+        tool: "bash".into(),
+        schema_pin: detail["expected"].as_str().unwrap().into(),
+        args_digest: "args".into(),
+        args: None,
+        execution_mode: None,
+        scope: "{}".into(),
+        deadline_at: crate::now().0 + 60_000,
+        state: CallState::Dispatched,
+        outcome: None,
+        provider_key: REFUSED_KEY.into(),
+        dispatches: 1,
+        withdrawal: None,
+    };
+    assert!(hosted
+        .runner
+        .record_tool_call(&hosted.reference, &record)
+        .unwrap());
+    hosted
+        .store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER reject_tool_changed BEFORE INSERT ON harness_runner_tool_change \
+         BEGIN SELECT RAISE(ABORT,'injected tool_changed failure'); END",
+            )
+        })
+        .unwrap();
+    let outcome =
+        json!({"outcome": "provider_error", "code": "tool_major_changed", "detail": detail});
+    let settle = || {
+        hosted.runner.settle_tool_call(
+            &hosted.reference,
+            REFUSED_KEY,
+            &record.incarnation,
+            1,
+            &outcome,
+        )
+    };
+    let error = settle().expect_err("the event insert must belong to the outcome transaction");
+    assert!(
+        error.to_string().contains("injected tool_changed failure"),
+        "{error}"
+    );
+    assert_eq!(hosted.record(REFUSED_KEY).unwrap(), record);
+    assert_eq!(tool_changes(&hosted.store), 0);
+    hosted
+        .store
+        .with_conn_fenced(|tx| tx.execute_batch("DROP TRIGGER reject_tool_changed"))
+        .unwrap();
+    assert!(settle().unwrap());
+    assert!(!settle().unwrap());
+    let settled = hosted.record(REFUSED_KEY).unwrap();
+    assert_eq!(settled.state, CallState::Done);
+    assert_eq!(settled.outcome, Some(outcome));
+    assert_eq!(tool_changes(&hosted.store), 1);
+}
+
+#[tokio::test]
+async fn a_major_refusal_wakes_a_live_subscriber_with_one_tool_changed() {
+    let hosted = versioned_bash().await;
+    let binding = bind_and_start_run(&hosted).await;
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    let detail = bump_bash(&hosted);
+    let mut live = hosted.runner.subscribe(&binding, &json!({})).await.unwrap();
+    let receive = async {
+        loop {
+            let frames = changes(hosted.runner.next_events(&mut live).await.unwrap());
+            if !frames.is_empty() {
+                return frames;
+            }
+        }
+    };
+    let call = bash("incompatible", json!({"command": "true"}));
+    let (frames, first) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), receive),
+        hosted.execute(call.clone()),
+    );
+    let first = first.unwrap();
+    refusal_is_done(&hosted, &first, &detail);
+    let frames = frames.expect("a committed tool_changed must wake the live subscription");
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["kind"], "control");
+    assert_eq!(frames[0]["event"], expected_change(&detail));
+    assert!(frames[0]["cursor"].is_object());
+    assert_eq!(hosted.execute(call).await.unwrap(), first);
+    assert_eq!(hosted.runs("bash"), 1);
+    assert_eq!(tool_changes(&hosted.store), 1);
+    assert!(changes(hosted.runner.poll(&mut live).unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn with_tool_versions_off_a_major_refusal_has_no_tool_changed() {
+    let hosted = versioned_bash().await;
+    let binding = bind_and_start_run(&hosted).await;
+    for harness in [
+        crate::pi_head::HARNESS,
+        crate::opencode2::HARNESS,
+        crate::claude_code::HARNESS,
+    ] {
+        assert!(!hosted.runner.tool_versions_on(harness));
+    }
+    let detail = bump_bash(&hosted);
+    let mut live = hosted.runner.subscribe(&binding, &json!({})).await.unwrap();
+    let cursor = live.after.as_ref().unwrap().to_head();
+    let call = bash("incompatible", json!({"command": "true"}));
+    let first = hosted.execute(call.clone()).await.unwrap();
+    refusal_is_done(&hosted, &first, &detail);
+    assert_eq!(hosted.execute(call).await.unwrap(), first);
+    assert_eq!(hosted.runs("bash"), 1);
+    assert_eq!(tool_changes(&hosted.store), 0);
+    assert!(changes(hosted.runner.poll(&mut live).unwrap()).is_empty());
+    let mut replay = hosted
+        .runner
+        .subscribe(&binding, &json!({"from": cursor}))
+        .await
+        .unwrap();
+    assert!(changes(hosted.runner.poll(&mut replay).unwrap()).is_empty());
+}
+
 #[test]
 fn a_major_refusal_is_done_and_never_resent_after_the_store_reopens() {
     let call = bash("incompatible", json!({"command": "true"}));
-    let (dir, provider, reference, first) = {
+    let (dir, provider, reference, binding, cursor, first) = {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
             let hosted = versioned_bash().await;
+            let binding = bind_and_start_run(&hosted).await;
+            hosted
+                .runner
+                .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+            let cursor = hosted
+                .runner
+                .subscribe(&binding, &json!({}))
+                .await
+                .unwrap()
+                .after
+                .unwrap()
+                .to_head();
             // Recovery is allowed to resend lost pure calls, but not a recorded refusal.
             hosted.bash_is(ExecutionMode::Pure);
-            let offered = offered_bash_digest(&hosted);
-            let expected = format!("tp2:bash:{offered}:2");
-            version(&hosted.provider, "bash", 3, 0);
-            let digest =
-                schema_digest(&bash_schema(&hosted.provider, "major_three_option")).unwrap();
-            let current = format!("tp2:bash:{digest}:3");
+            let detail = bump_bash(&hosted);
             let first = hosted.execute(call.clone()).await.unwrap();
-            assert_eq!(first["result"]["outcome"], "provider_error", "{first}");
-            assert_eq!(first["result"]["code"], "tool_major_changed", "{first}");
-            assert_eq!(
-                first["result"]["detail"],
-                json!({"tool": "bash", "expected": expected, "current": current})
-            );
-            let key = "msg_1/incompatible";
-            assert_pin(&hosted, key, &expected);
-            let record = hosted.record(key).unwrap();
+            refusal_is_done(&hosted, &first, &detail);
+            let record = hosted.record(REFUSED_KEY).unwrap();
             assert_eq!(record.execution_mode.as_deref(), Some("pure"));
-            assert_eq!(record.outcome.as_ref(), first.get("result"));
             assert_eq!(hosted.execute(call.clone()).await.unwrap(), first);
-            (hosted._dir, hosted.provider, hosted.reference, first)
+            // Nobody polled a subscription before this module stopped.
+            (
+                hosted._dir,
+                hosted.provider,
+                hosted.reference,
+                binding,
+                cursor,
+                first,
+            )
         })
     };
 
@@ -242,6 +465,8 @@ fn a_major_refusal_is_done_and_never_resent_after_the_store_reopens() {
         let transport = Arc::new(Transport::default());
         transport.set_ingest(runner.clone());
         let tools = HeadTools::new(runner.clone(), transport, ledger, Some(host));
+        assert_eq!(runner.active_run_id(&reference).as_deref(), Some(RUN));
+        tools.resume();
         for op in [ToolOp::Wait, ToolOp::Execute] {
             let reply = tools
                 .call(
@@ -256,7 +481,7 @@ fn a_major_refusal_is_done_and_never_resent_after_the_store_reopens() {
             assert_eq!(reply, first);
         }
         let record = runner
-            .tool_call_record(&reference, "msg_1/incompatible")
+            .tool_call_record(&reference, REFUSED_KEY)
             .unwrap()
             .unwrap();
         assert_eq!(record.state, CallState::Done);
@@ -265,6 +490,36 @@ fn a_major_refusal_is_done_and_never_resent_after_the_store_reopens() {
             first["result"]["detail"]["expected"].as_str().unwrap()
         );
         assert_eq!(record.dispatches, 1);
+        assert_eq!(tool_changes(&store), 1);
+        let mut off = runner.subscribe(&binding, &json!({"from": cursor})).await.unwrap();
+        assert!(changes(runner.poll(&mut off).unwrap()).is_empty());
+        runner.enable_tool_versions_for_test(crate::pi_head::HARNESS);
+        let mut replayed = None;
+        for _ in 0..2 {
+            let mut replay = runner.subscribe(&binding, &json!({"from": cursor})).await.unwrap();
+            let frames = changes(runner.poll(&mut replay).unwrap());
+            assert_eq!(frames.len(), 1, "one durable tool_changed must replay: {frames:?}");
+            assert_eq!(frames[0]["event"], expected_change(&first["result"]["detail"]));
+            assert!(changes(runner.poll(&mut replay).unwrap()).is_empty());
+            if let Some(previous) = &replayed {
+                assert_eq!(&frames, previous);
+            }
+            replayed = Some(frames);
+        }
+        assert_eq!(tool_changes(&store), 1);
+        // Simulate a downgraded writer, which only allocates against the old log.
+        // A client resuming from the tool change must still see that writer's event.
+        store.with_conn_fenced(|tx| tx.execute(
+            "INSERT INTO harness_runner_event (session_ref,wal_seq,sub_index,event) \
+             VALUES (?1,(SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event \
+             WHERE session_ref=?1),0,'{\"event\":{\"type\":\"message_finished\",\"mid\":\"older-writer\"}}')",
+            [&reference],
+        )).unwrap();
+        let change_cursor = replayed.unwrap()[0]["cursor"].clone();
+        let mut after_change = runner.subscribe(&binding, &json!({"from": change_cursor})).await.unwrap();
+        let frames = runner.poll(&mut after_change).unwrap();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0]["event"], json!({"type":"message_finished","mid":"older-writer"}));
         let requests = provider.requests.lock().unwrap();
         assert_eq!(
             requests

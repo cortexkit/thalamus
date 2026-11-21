@@ -502,6 +502,7 @@ impl Runner {
             keys,
         } = page;
         let mut result = Vec::new();
+        let tool_versions = self.tool_versions_on(&harness);
         let replaying = subscription.replay_through.as_ref().is_some_and(|through| {
             subscription
                 .after
@@ -518,6 +519,9 @@ impl Runner {
                 break;
             }
             subscription.after = Some(cursor.clone());
+            if !tool_versions && event["event"]["type"] == "tool_changed" {
+                continue;
+            }
             if !event["event"].is_object() {
                 let legacy = event
                     .as_object_mut()

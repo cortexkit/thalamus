@@ -120,8 +120,24 @@ impl Runner {
         outcome: &Value,
     ) -> Result<bool, Error> {
         self.store.write(session_ref, |tx| {
-            tx.settle_tool_call(key, incarnation, dispatches, outcome, crate::now().0)
+            self.settle_call_in(tx, key, incarnation, dispatches, outcome, crate::now().0)
         })
+    }
+
+    fn settle_call_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let settled = tx.settle_tool_call(key, incarnation, dispatches, outcome, now)?;
+        if settled {
+            tx.record_tool_change(key, outcome, |harness| self.tool_versions_on(harness))?;
+        }
+        Ok(settled)
     }
 
     /// The provider answered call `key`'s withdrawal ([`store::Tx::record_withdrawal`]).
@@ -154,7 +170,7 @@ impl Runner {
             if !tx.record_withdrawal(key, incarnation, dispatches, answer, now)? {
                 return Ok(false);
             }
-            tx.settle_tool_call(key, incarnation, dispatches, outcome, now)
+            self.settle_call_in(tx, key, incarnation, dispatches, outcome, now)
         })
     }
 

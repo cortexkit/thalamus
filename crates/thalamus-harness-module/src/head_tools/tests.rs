@@ -134,6 +134,7 @@ impl Provider for Slow {
 /// A session the module hosts, and the tool calls of the host serving it.
 struct Hosted {
     _dir: tempfile::TempDir,
+    store: Arc<cortexkit_store::SqliteStore>,
     provider: Arc<FakeProvider>,
     tools: Arc<HeadTools>,
     host: Arc<dyn crate::runner::host::Host>,
@@ -186,6 +187,7 @@ async fn hosted_with_catalog(
     let host = host as Arc<dyn crate::runner::host::Host>;
     Hosted {
         _dir: dir,
+        store,
         provider,
         tools: HeadTools::new(
             runner.clone(),

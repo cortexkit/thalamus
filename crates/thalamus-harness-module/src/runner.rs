@@ -325,6 +325,10 @@ pub const OPS: &[&str] = &[
     ops::SESSION_FLUSH_PREFIX,
 ];
 
+// Keep tool version controls off until clients can read them and hosts can serve
+// the tool_versions group. Dispatch and refusal recording are always on.
+const TOOL_VERSIONS_PI: bool = false;
+
 /// Pi's optional groups, each declared once both its host and extension halves serve
 /// it on real Pi. Core adopts a person-started head with the plan it answered at attach
 /// and sends it turns in the default queue delivery; `plans` and `adopt` are what core
@@ -590,6 +594,8 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_FORK_END,
 ];
 
+const TOOL_VERSIONS_OPENCODE2: bool = false;
+
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
 /// for a session on the shared OpenCode 2 server. A group joins this list only once its
 /// OpenCode 2 path is built: held calls and structured output read OpenCode 1's message
@@ -793,6 +799,8 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_FORK_ASK,
     ops::SESSION_FORK_END,
 ];
+
+const TOOL_VERSIONS_CLAUDE_CODE: bool = false;
 
 /// Claude Code's groups: what its host serves end to end for a session it starts as its
 /// own headless `claude` process. Plan tools run through the module's MCP server and the
@@ -1922,6 +1930,8 @@ pub struct Runner {
     /// [`HOST_PARTS`] as this runner applies it ([`host_parts_switch`]), unless a unit
     /// test set it otherwise (`Runner::set_host_parts`).
     host_parts: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    tool_versions_for_test: Mutex<std::collections::BTreeSet<String>>,
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
@@ -2313,6 +2323,8 @@ impl Runner {
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
+            #[cfg(test)]
+            tool_versions_for_test: Mutex::default(),
             submitted: Mutex::default(),
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
@@ -2430,6 +2442,32 @@ impl Runner {
     /// Whether this runner's reads carry host facts ([`HOST_PARTS`]).
     pub(crate) fn host_parts_on(&self) -> bool {
         self.host_parts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn tool_versions_on(&self, harness: &str) -> bool {
+        #[cfg(test)]
+        if self
+            .tool_versions_for_test
+            .lock()
+            .unwrap()
+            .contains(harness)
+        {
+            return true;
+        }
+        match harness {
+            crate::pi_head::HARNESS => TOOL_VERSIONS_PI,
+            crate::opencode2::HARNESS => TOOL_VERSIONS_OPENCODE2,
+            crate::claude_code::HARNESS => TOOL_VERSIONS_CLAUDE_CODE,
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_tool_versions_for_test(&self, harness: &str) {
+        self.tool_versions_for_test
+            .lock()
+            .unwrap()
+            .insert(harness.into());
     }
 
     /// Turns [`HOST_PARTS`] on or off for this runner alone, so one test build can check

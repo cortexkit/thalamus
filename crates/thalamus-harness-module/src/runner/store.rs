@@ -184,6 +184,7 @@ pub(crate) mod signed_floor;
 pub(crate) mod step_refusals;
 pub(crate) mod stop_all_replies;
 pub(crate) mod tool_call_records;
+pub(crate) mod tool_changes;
 pub(crate) mod transcript;
 pub(crate) mod truncate;
 pub(crate) mod unread_rows;
@@ -433,6 +434,7 @@ pub(crate) struct Tx<'a> {
     pub(super) tx: &'a Transaction<'a>,
     pub(super) session_ref: &'a str,
     events: Vec<Value>,
+    extra_control_appended: bool,
     notice_sends: std::cell::RefCell<std::collections::BTreeSet<String>>,
     notice_runs: std::cell::RefCell<std::collections::BTreeSet<String>>,
     step_hints: Option<super::step_events::HintQueue>,
@@ -522,6 +524,7 @@ impl<'a> Tx<'a> {
             tx,
             session_ref,
             events: Vec::new(),
+            extra_control_appended: false,
             notice_sends: Default::default(),
             notice_runs: Default::default(),
             step_hints: None,
@@ -1356,13 +1359,16 @@ impl Tx<'_> {
             }
             self.events.push(event);
         }
-        if self.events.is_empty() {
+        if self.events.is_empty() && !self.extra_control_appended {
             return Ok(false);
         }
         if let Some(handle) = self.high_water {
             handle
                 .admit(self.tx, crate::high_water::EVENT_LOG.name, 1)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        }
+        if self.events.is_empty() {
+            return Ok(true);
         }
         let wal_seq: i64 = self.tx.query_row(
             "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
@@ -1386,6 +1392,7 @@ impl Store {
         thalamus_harness::ledger::llm_runner::enable(&store)?;
         thalamus_harness::ledger::llm_runner::enable_window(&store)?;
         super::send_events::enable(&store)?;
+        tool_changes::enable(&store)?;
         if store
             .migrate(EVENT_LINEAGE_NAMESPACE, EVENT_LINEAGE_MIGRATIONS)?
             .store_ahead()
@@ -1430,6 +1437,7 @@ impl Store {
                     tx,
                     session_ref: &session_ref,
                     events: Vec::new(),
+                    extra_control_appended: false,
                     notice_sends: Default::default(),
                     notice_runs: Default::default(),
                     step_hints: None,
@@ -1651,6 +1659,7 @@ impl Store {
                     tx,
                     session_ref,
                     events: Vec::new(),
+                    extra_control_appended: false,
                     notice_sends: Default::default(),
                     notice_runs: Default::default(),
                     step_hints: publisher.as_ref().map(|_| super::step_events::HintQueue {
@@ -1813,6 +1822,7 @@ impl Store {
                     tx,
                     session_ref,
                     events: Vec::new(),
+                    extra_control_appended: false,
                     notice_sends: Default::default(),
                     notice_runs: Default::default(),
                     step_hints: None,
@@ -2145,6 +2155,7 @@ impl Store {
             tx,
             session_ref,
             events: Vec::new(),
+            extra_control_appended: false,
             notice_sends: Default::default(),
             notice_runs: Default::default(),
             step_hints: None,
@@ -2185,7 +2196,7 @@ impl Store {
     pub fn last_cursor(&self, session_ref: &str) -> Result<Option<Cursor>, Error> {
         Ok(self.db.with_read(|c| {
             c.query_row(
-                "SELECT wal_seq, sub_index FROM harness_runner_event WHERE session_ref=?1 ORDER BY wal_seq DESC, sub_index DESC LIMIT 1",
+                "SELECT wal_seq, sub_index FROM harness_runner_subscribe_event WHERE session_ref=?1 ORDER BY wal_seq DESC, sub_index DESC LIMIT 1",
                 [session_ref],
                 |r| Ok(Cursor { epoch: self.epoch(), wal_seq: r.get::<_, i64>(0)? as u64, sub_index: r.get::<_, i64>(1)? as u64, session: Some(Cursor::session_of(session_ref)) }),
             )
@@ -2224,7 +2235,7 @@ impl Store {
         };
         Ok(self.db.with_read(|c| {
             c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM harness_runner_event WHERE session_ref=?1 AND wal_seq=?2 AND sub_index=?3)",
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_subscribe_event WHERE session_ref=?1 AND wal_seq=?2 AND sub_index=?3)",
                 params![session_ref, wal_seq, sub_index],
                 |row| row.get(0),
             )
@@ -2243,7 +2254,7 @@ impl Store {
         let session = Some(Cursor::session_of(session_ref));
         let rows = self.db.with_read(|c| {
             let mut query = c.prepare(
-                "SELECT wal_seq, sub_index, event FROM harness_runner_event WHERE session_ref=?1 AND (wal_seq > ?2 OR (wal_seq = ?2 AND sub_index > ?3)) ORDER BY wal_seq, sub_index LIMIT ?4",
+                "SELECT wal_seq, sub_index, event FROM harness_runner_subscribe_event WHERE session_ref=?1 AND (wal_seq, sub_index) > (?2, ?3) ORDER BY wal_seq, sub_index LIMIT ?4",
             )?;
             let rows = query
                 .query_map(params![session_ref, wal, sub, limit as i64], |r| {

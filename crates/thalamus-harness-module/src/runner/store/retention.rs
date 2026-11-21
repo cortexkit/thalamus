@@ -35,6 +35,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_system",
     "harness_runner_run",
     "harness_runner_event",
+    "harness_runner_tool_change",
     "harness_runner_adopt",
     "harness_runner_entry",
     "harness_runner_entry_media",

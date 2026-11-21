@@ -273,6 +273,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::EVENT_LINEAGE_VERSION,
         ),
         (
+            crate::runner::store::tool_changes::NAMESPACE,
+            crate::runner::store::tool_changes::VERSION,
+        ),
+        (
             crate::runner::store::ENTRY_INDEXES_NAMESPACE,
             crate::runner::store::ENTRY_INDEXES_VERSION,
         ),
@@ -524,6 +528,7 @@ mod tests {
                     ("runner_request_answers", 1_u32),
                     ("runner_run_request_facts", 1_u32),
                     ("runner_step_refusals", 1_u32),
+                    ("runner_tool_changes", 1_u32),
                     ("runner_report_acks", 1_u32),
                     ("runner_restore_calls", 1_u32),
                     ("runner_retention", 1_u32),
