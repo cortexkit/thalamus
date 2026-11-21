@@ -2753,7 +2753,7 @@ mod tests {
     async fn keep_test_transcripts(driver: &Driver) {
         let mut transcripts = driver.host.transcripts.lock().await;
         for native in ["ses_a", "ses_b", "ses_c"] {
-            let mut held = super::super::Held::new(vec![json!({"id": "msg_1"})], true);
+            let mut held = super::super::Held::new(vec![json!({"id": "msg_1"})], true, None);
             held.epoch = transcripts.epoch;
             transcripts.keep(native, held);
         }
@@ -2960,7 +2960,7 @@ mod tests {
                 host.transcripts
                     .lock()
                     .await
-                    .keep(native, super::super::Held::new(rows, false));
+                    .keep(native, super::super::Held::new(rows, false, None));
                 let epoch = host.transcripts.lock().await.epoch;
                 host.transcripts
                     .lock()

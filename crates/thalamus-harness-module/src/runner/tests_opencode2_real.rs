@@ -22,6 +22,7 @@ mod host_unavailable;
 mod host_update_drain;
 mod length_refusal;
 mod long_session_cost;
+mod marker_after_cut_reply;
 mod marker_unseen;
 mod moved_rows;
 mod moved_script_marker;

@@ -975,10 +975,13 @@ struct Held {
     whole: bool,
     /// The event stream's connection it was read under ([`Transcripts::epoch`]).
     epoch: u64,
+    /// When the server it was read from was launched: a reply created before then was
+    /// cut off by an earlier server and is never being written ([`writing`]).
+    launched_at_ms: Option<u64>,
 }
 
 impl Held {
-    fn new(rows: Vec<Value>, whole: bool) -> Self {
+    fn new(rows: Vec<Value>, whole: bool, launched_at_ms: Option<u64>) -> Self {
         let mut held = Self {
             rows: Vec::with_capacity(rows.len()),
             sizes: Vec::with_capacity(rows.len()),
@@ -986,6 +989,7 @@ impl Held {
             heap: 0,
             whole,
             epoch: 0,
+            launched_at_ms,
         };
         held.extend(rows);
         held
@@ -1044,7 +1048,11 @@ impl Held {
             self.heap -= heap;
         }
         self.rows.truncate(at + 1);
-        let end = fresh.iter().position(writing).unwrap_or(fresh.len());
+        let launched = self.launched_at_ms;
+        let end = fresh
+            .iter()
+            .position(|row| writing(row, launched))
+            .unwrap_or(fresh.len());
         self.extend(fresh[..end].to_vec());
         true
     }
@@ -1061,7 +1069,7 @@ impl Held {
         else {
             return true;
         };
-        let Some(row) = row.filter(|row| !writing(row)) else {
+        let Some(row) = row.filter(|row| !writing(row, self.launched_at_ms)) else {
             return false;
         };
         let size = (json_size(row), kept_row_heap(row));
@@ -1169,14 +1177,29 @@ impl Transcripts {
 
 /// The finished prefix of `rows`, the session's messages oldest first: everything before
 /// the first assistant message still being written, as the runner stores them.
-fn finished(rows: Vec<Value>) -> Vec<Value> {
-    let end = rows.iter().position(writing).unwrap_or(rows.len());
+fn finished(rows: Vec<Value>, launched_at_ms: Option<u64>) -> Vec<Value> {
+    let end = rows
+        .iter()
+        .position(|row| writing(row, launched_at_ms))
+        .unwrap_or(rows.len());
     rows.into_iter().take(end).collect()
 }
 
-/// Whether `row` is an assistant message the server is still writing.
-fn writing(row: &Value) -> bool {
-    row["type"] == "assistant" && !row["time"]["completed"].is_number()
+/// Whether `row` is an assistant message the server is still writing. A reply created
+/// before the server was launched (`launched_at_ms`) is not, finished or not: only the
+/// server that streamed it could finish it, and that server is gone. Intake stores such
+/// a reply as abandoned by the same rule (`driver::store_rows`). Without it, the window
+/// would stop at the cut-off reply for good, and a compaction marker written after it
+/// would never be in the window, so every step asking for the rows below that marker
+/// would be refused.
+fn writing(row: &Value, launched_at_ms: Option<u64>) -> bool {
+    row["type"] == "assistant"
+        && !row["time"]["completed"].is_number()
+        && !launched_at_ms.is_some_and(|launched| {
+            row["time"]["created"]
+                .as_u64()
+                .is_some_and(|created| created < launched)
+        })
 }
 
 /// For tests: how each holder this process launched exited, by its pid.
@@ -1532,6 +1555,7 @@ impl Opencode2Host {
             .client()
             .await
             .map_err(|_| ReadError::TransportUnavailable)?;
+        let launched = self.launched_at_ms(&client).await;
         let mut fresh = Vec::new();
         let mut cursor: Option<String> = None;
         let mut found = None;
@@ -1566,19 +1590,19 @@ impl Opencode2Host {
             cursor = Some(next.to_owned());
         }
         let held = match (after, found) {
-            (None, _) => Held::new(finished(fresh), true),
+            (None, _) => Held::new(finished(fresh, launched), true, launched),
             (Some(_), Some(row)) => {
                 fresh.reverse();
                 let mut rows = vec![row];
-                rows.extend(finished(fresh));
-                Held::new(rows, false)
+                rows.extend(finished(fresh, launched));
+                Held::new(rows, false, launched)
             }
             // The anchor is missing from the session's list though the check by id found
             // it: it was removed after that check, or the list leaves it out. What was read
             // is the whole session.
             (Some(_), None) => {
                 fresh.reverse();
-                Held::new(finished(fresh), true)
+                Held::new(finished(fresh, launched), true, launched)
             }
         };
         Ok((Some(held), requests))

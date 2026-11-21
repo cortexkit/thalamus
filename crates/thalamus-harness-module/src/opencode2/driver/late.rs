@@ -76,7 +76,7 @@ impl Driver {
                 .message(native, mid)
                 .await
                 .map_err(read)?
-                .is_some_and(|row| model_role(&row).is_some() && !super::super::writing(&row))
+                .is_some_and(|row| model_role(&row).is_some() && !super::super::writing(&row, None))
             {
                 seek.insert(mid.as_str());
             }
@@ -86,7 +86,10 @@ impl Driver {
             for row in older {
                 if let Some(mid) = row["id"].as_str() {
                     seek.remove(mid);
-                    if model_role(&row).is_some() && !super::super::writing(&row) && !stored(mid)? {
+                    if model_role(&row).is_some()
+                        && !super::super::writing(&row, None)
+                        && !stored(mid)?
+                    {
                         late.push(row);
                     }
                 }

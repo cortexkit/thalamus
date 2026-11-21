@@ -479,7 +479,7 @@ fn kept_transcripts_stay_within_their_budgets() {
             .map(|n| row(&format!("msg_{session}{n:02}"), &"x".repeat(80)))
             .collect::<Vec<_>>()
     };
-    transcripts.keep("ses_a", Held::new(rows("a", 6), true));
+    transcripts.keep("ses_a", Held::new(rows("a", 6), true, None));
     let held = transcripts.take("ses_a").unwrap();
     let ids: Vec<&str> = held.rows.iter().filter_map(|r| r["id"].as_str()).collect();
     assert_eq!(ids, ["msg_a02", "msg_a03", "msg_a04", "msg_a05"]);
@@ -490,11 +490,11 @@ fn kept_transcripts_stay_within_their_budgets() {
     assert_eq!(held.bytes, size * 4);
     assert_eq!(held.heap, heap * 4);
     transcripts.keep("ses_a", held);
-    transcripts.keep("ses_b", Held::new(rows("b", 4), false));
+    transcripts.keep("ses_b", Held::new(rows("b", 4), false, None));
     // Reading `ses_a` again makes `ses_b` the one kept longest ago.
     let held = transcripts.take("ses_a").unwrap();
     transcripts.keep("ses_a", held);
-    transcripts.keep("ses_c", Held::new(rows("c", 4), false));
+    transcripts.keep("ses_c", Held::new(rows("c", 4), false, None));
     assert!(transcripts.held.contains_key("ses_a"));
     assert!(!transcripts.held.contains_key("ses_b"));
     assert!(transcripts.held.contains_key("ses_c"));
@@ -581,6 +581,7 @@ fn a_kept_transcript_takes_what_a_pass_read() {
         Held::new(
             (0..4).map(|n| row(&format!("msg_{n}"), "text")).collect(),
             false,
+            None,
         )
     };
     let ids = |held: &Held| -> Vec<String> {
@@ -668,6 +669,7 @@ async fn a_reconnected_event_stream_keeps_only_the_transcripts_whose_missed_chan
         Held::new(
             (0..3).map(|n| row(&format!("msg_{n}"), "text")).collect(),
             false,
+            None,
         )
     };
     host.transcripts.lock().await.keep("ses_a", kept());
@@ -811,7 +813,7 @@ async fn a_stopped_or_deleted_session_leaves_no_kept_transcript() {
         host.transcripts
             .lock()
             .await
-            .keep(native, Held::new(vec![row("msg_1", "hello")], true));
+            .keep(native, Held::new(vec![row("msg_1", "hello")], true, None));
     }
     Host::stop(&host, "key_stop", &SessionId("ses_stopped".into()))
         .await
@@ -1055,7 +1057,7 @@ fn kept_transcript_memory_per_json_byte() {
         let reply: Value = serde_json::from_str(&page).unwrap();
         let rows = reply["data"].as_array().cloned().unwrap();
         drop(reply);
-        let kept = Held::new(rows, false);
+        let kept = Held::new(rows, false, None);
         counted += kept.bytes;
         estimated += kept.heap;
         held.push(kept);

@@ -27,7 +27,7 @@ impl Opencode2Host {
             .map(|row| Value::clone(row))
             .collect();
         let dropped = rows.len() < held.rows.len();
-        let mut kept = Held::new(rows, held.whole);
+        let mut kept = Held::new(rows, held.whole, held.launched_at_ms);
         kept.epoch = held.epoch;
         transcripts.keep(native, kept);
         dropped
