@@ -232,16 +232,101 @@ fn advance_catalog(hosted: &Hosted) -> String {
 }
 
 #[tokio::test]
-async fn reconcile_discovery_reads_only_at_points_and_commits_pins_only_on_confirmation() {
+async fn reconcile_run_start_consumes_no_provider_traffic() {
+    let hosted = versioned_bash().await;
+    advance_catalog(&hosted);
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    assert!(!route_point(&hosted, "p/first").await);
+    assert!(route_point(&hosted, "p/second").await);
+    let before = plan_reads(&hosted);
+    let offered = hosted
+        .runner
+        .discover_run_start_surface(&hosted.reference)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan_reads(&hosted),
+        before,
+        "the first request must not call a tool provider"
+    );
+    assert!(
+        offered.is_none(),
+        "a run without a ready evaluation keeps its surface"
+    );
+}
+
+#[tokio::test]
+async fn reconcile_discovery_a_hung_provider_does_not_delay_the_first_request() {
+    use std::sync::atomic::Ordering;
+
+    let hosted = versioned_bash().await;
+    advance_catalog(&hosted);
+    hosted
+        .runner
+        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *hosted.provider.catalog_gate.lock().unwrap() = Some(gate.clone());
+    let runner = hosted.runner.clone();
+    let reference = hosted.reference.clone();
+    let warm = tokio::spawn(async move {
+        runner
+            .warm_tool_catalogs_for_test(&reference, runner.now())
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while hosted.provider.catalog_waits.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the background catalog is waiting for its provider");
+
+    let surface = tokio::time::timeout(Duration::from_millis(500), async {
+        assert!(!route_point(&hosted, "p/first").await);
+        assert!(route_point(&hosted, "p/second").await);
+        assert!(hosted
+            .runner
+            .discover_run_start_surface(&hosted.reference)
+            .await
+            .unwrap()
+            .is_none());
+        hosted
+            .runner
+            .run_start_surface(&hosted.reference)
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("run-start bookkeeping and the surface answer need no provider I/O");
+    assert_eq!(
+        definition(&surface, "bash")["schema_digest"],
+        offered_bash_digest(&hosted)
+    );
+    assert!(!warm.is_finished(), "the provider still hasn't answered");
+    gate.add_permits(3);
+    warm.await.unwrap();
+}
+
+#[tokio::test]
+async fn reconcile_discovery_uses_exact_requests_and_commits_pins_only_on_confirmation() {
     let hosted = versioned_bash().await;
     let admission = plan_reads(&hosted);
     let old_pin = format!("tp2:bash:{}:2", offered_bash_digest(&hosted));
     let original = hosted.runner.session(&hosted.reference).unwrap().unwrap();
     let new_schema = advance_catalog(&hosted);
     let new_pin = format!("tp2:bash:{new_schema}:2");
+    let now = hosted.runner.now();
+    let warm = |minutes: u64| {
+        hosted
+            .runner
+            .warm_tool_catalogs_for_test(&hosted.reference, now + minutes * 60_000)
+    };
 
     assert!(!route_point(&hosted, "p/first").await);
     assert!(!route_point(&hosted, "p/disabled").await);
+    warm(0).await;
     hosted
         .runner
         .enable_tool_versions_for_test(crate::pi_head::HARNESS);
@@ -259,6 +344,7 @@ async fn reconcile_discovery_reads_only_at_points_and_commits_pins_only_on_confi
         .lock()
         .unwrap()
         .insert("aft".into());
+    warm(0).await;
     assert!(route_point(&hosted, "p/unavailable").await);
     assert!(offer(&hosted).await.is_none());
     let reads = plan_reads(&hosted);
@@ -293,6 +379,14 @@ async fn reconcile_discovery_reads_only_at_points_and_commits_pins_only_on_confi
     );
 
     hosted.provider.full_catalog_down.lock().unwrap().clear();
+    let before = plan_reads(&hosted).len();
+    warm(9).await;
+    assert_eq!(
+        plan_reads(&hosted).len(),
+        before,
+        "failed reads also use the ten-minute probe allowance"
+    );
+    warm(10).await;
     assert!(route_point(&hosted, "p/failed_install").await);
     let offered = offer(&hosted)
         .await
@@ -323,6 +417,7 @@ async fn reconcile_discovery_reads_only_at_points_and_commits_pins_only_on_confi
         .await
         .unwrap();
     assert_pin(&hosted, "msg_1/backed-out", &old_pin);
+    warm(20).await;
     assert!(route_point(&hosted, "p/confirmed").await);
     assert!(
         offer(&hosted).await.is_some(),
@@ -348,6 +443,7 @@ async fn reconcile_discovery_reads_only_at_points_and_commits_pins_only_on_confi
     assert_ne!(current.change.tools_digest, original.change.tools_digest);
 
     let before = plan_reads(&hosted).len();
+    warm(30).await;
     assert!(route_point(&hosted, "p/unchanged").await);
     assert!(offer(&hosted).await.is_none());
     let unchanged = plan_reads(&hosted);
@@ -396,6 +492,10 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
         .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Host)
         .await
         .unwrap());
+    hosted
+        .runner
+        .warm_tool_catalogs_for_test(&hosted.reference, hosted.runner.now())
+        .await;
     assert!(hosted
         .runner
         .discover_run_start_surface(&hosted.reference)
@@ -418,6 +518,10 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
         })
         .unwrap();
     let surface = hosted.runner.surface_on_record(&hosted.reference).unwrap();
+    hosted
+        .runner
+        .warm_tool_catalogs_for_test(&hosted.reference, hosted.runner.now())
+        .await;
     assert!(!hosted
         .runner
         .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Host)

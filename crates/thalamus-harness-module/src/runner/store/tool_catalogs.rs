@@ -3,7 +3,7 @@
 use super::*;
 use cortexkit_role_tool_provider::catalog::CatalogRequest;
 
-use crate::runner::tool_discovery::{Candidate, Catalog};
+use crate::runner::tool_discovery::{Candidate, Catalog, Evaluation, PROBE_INTERVAL_MS};
 
 pub(crate) const NAMESPACE: &str = "runner_tool_catalogs";
 pub(crate) const VERSION: u32 = 1;
@@ -20,19 +20,87 @@ pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
 }
 
 impl Tx<'_> {
+    #[cfg(test)]
     pub(crate) fn tool_catalogs(&self, generation: u64) -> rusqlite::Result<Vec<Catalog>> {
+        self.read_tool_catalogs(generation, None)
+    }
+
+    pub(in crate::runner) fn due_tool_catalogs(
+        &self,
+        generation: u64,
+        now: u64,
+    ) -> rusqlite::Result<Vec<Catalog>> {
+        self.read_tool_catalogs(generation, Some(now))
+    }
+
+    fn read_tool_catalogs(
+        &self,
+        generation: u64,
+        now: Option<u64>,
+    ) -> rusqlite::Result<Vec<Catalog>> {
         let mut rows = self.tx.prepare(
-            "SELECT provider,request,digest FROM harness_runner_tool_catalog \
-             WHERE session_ref=?1 AND generation=?2 ORDER BY provider",
+            "SELECT c.provider,c.request,c.digest FROM harness_runner_tool_catalog AS c \
+             LEFT JOIN harness_runner_tool_catalog_probe AS p USING(session_ref,provider) \
+             WHERE c.session_ref=?1 AND c.generation=?2 \
+             AND (?3 IS NULL OR p.attempted_at_ms IS NULL OR p.attempted_at_ms+?4<=?3) \
+             ORDER BY c.provider",
         )?;
-        let mapped = rows.query_map(params![self.session_ref, generation], |row| {
-            Ok(Catalog {
-                provider: row.get(0)?,
-                request: decode::<CatalogRequest>(&row.get::<_, String>(1)?)?,
-                digest: row.get(2)?,
-            })
-        })?;
+        let mapped = rows.query_map(
+            params![self.session_ref, generation, now, PROBE_INTERVAL_MS],
+            |row| {
+                Ok(Catalog {
+                    provider: row.get(0)?,
+                    request: decode::<CatalogRequest>(&row.get::<_, String>(1)?)?,
+                    digest: row.get(2)?,
+                })
+            },
+        )?;
         mapped.collect()
+    }
+
+    /// Reserve before contacting a provider, including on attempts that will fail.
+    pub(in crate::runner) fn reserve_catalog_probe(
+        &self,
+        provider: &str,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        Ok(self.tx.execute(
+            "INSERT INTO harness_runner_tool_catalog_probe(session_ref,provider,attempted_at_ms) \
+             VALUES (?1,?2,?3) ON CONFLICT(session_ref,provider) DO UPDATE SET attempted_at_ms=?3 \
+             WHERE attempted_at_ms+?4<=?3",
+            params![self.session_ref, provider, now, PROBE_INTERVAL_MS],
+        )? != 0)
+    }
+
+    pub(in crate::runner) fn ready_catalog_evaluation(
+        &self,
+    ) -> rusqlite::Result<Option<Evaluation>> {
+        self.tx
+            .query_row(
+                "SELECT evaluation FROM harness_runner_tool_catalog_ready WHERE session_ref=?1",
+                [self.session_ref],
+                |row| decode(&row.get::<_, String>(0)?),
+            )
+            .optional()
+    }
+
+    pub(in crate::runner) fn put_catalog_evaluation(
+        &self,
+        evaluation: &Evaluation,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR REPLACE INTO harness_runner_tool_catalog_ready(session_ref,evaluation) VALUES (?1,?2)",
+            params![self.session_ref, encode(evaluation)?],
+        )?;
+        Ok(())
+    }
+
+    pub(in crate::runner) fn clear_catalog_evaluation(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_tool_catalog_ready WHERE session_ref=?1",
+            [self.session_ref],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn save_tool_catalogs(

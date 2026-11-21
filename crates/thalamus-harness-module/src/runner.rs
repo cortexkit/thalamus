@@ -2280,7 +2280,7 @@ impl Runner {
         let lifecycle = lifecycle::Lifecycle::from_env()?;
         Ok(Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
-            store,
+            store: store.with_discovery_runner(weak.clone()),
             ledger,
             receipts,
             hosts,

@@ -3471,6 +3471,9 @@ async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
         .lock()
         .unwrap()
         .insert("aft".into(), "-minor".into());
+    rig.runner
+        .warm_tool_catalogs_for_test(&binding.session_ref().unwrap(), rig.runner.now() + 600_000)
+        .await;
     let status = rig
         .turn(
             &binding,

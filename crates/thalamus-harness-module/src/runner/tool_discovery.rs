@@ -11,6 +11,8 @@ use crate::native_tools::{fetch_plan_catalog, probe_plan_catalog};
 use super::session_change::{due_in_place, PendingPlan, HOST_TOOLS};
 use super::{Refusal, Runner, SessionRecord, Shared};
 
+pub(super) const PROBE_INTERVAL_MS: u64 = 10 * 60 * 1000;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
     pub provider: String,
@@ -22,23 +24,48 @@ pub(crate) struct Catalog {
 /// across module restart so a host can confirm the same offer after reconnecting.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Candidate {
-    incarnation: String,
-    applied_generation: u64,
-    pub generation: u64,
-    owner_install: bool,
+    key: Key,
     pub tools: Value,
     pub tools_digest: String,
     digests: Vec<(String, String)>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Key {
+    incarnation: String,
+    applied_generation: u64,
+    generation: u64,
+    owner_install: bool,
+    frozen_digest: String,
+}
+
+impl Key {
+    fn of(session: &SessionRecord, pending: Option<&PendingPlan>) -> Self {
+        let applied_generation = session.baseline.applied_generation;
+        Self {
+            incarnation: session.incarnation(),
+            applied_generation,
+            generation: pending.map_or(applied_generation, |p| p.generation),
+            owner_install: pending.is_some(),
+            frozen_digest: composition_digest(
+                session.frozen.get(HOST_TOOLS).unwrap_or(&Value::Null),
+            )
+            .expect("frozen tool definitions are JSON"),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Evaluation {
+    key: Key,
+    started_at_ms: u64,
+    candidate: Option<Candidate>,
+    without_install: Vec<(String, String)>,
+}
+
 impl Candidate {
     pub(super) fn matches(&self, session: &SessionRecord, pending: Option<&PendingPlan>) -> bool {
-        self.incarnation == session.incarnation
-            && self.applied_generation == session.baseline.applied_generation
-            && match pending {
-                Some(pending) => self.owner_install && pending.generation == self.generation,
-                None => !self.owner_install && self.applied_generation == self.generation,
-            }
+        self.key == Key::of(session, pending)
     }
 
     pub(super) fn merge(&self, pending: &mut PendingPlan) {
@@ -49,7 +76,7 @@ impl Candidate {
 
     pub(super) fn commit(&self, tx: &super::store::Tx<'_>) -> rusqlite::Result<()> {
         for (provider, digest) in &self.digests {
-            tx.put_tool_catalog_digest(self.generation, provider, digest)?;
+            tx.put_tool_catalog_digest(self.key.generation, provider, digest)?;
         }
         tx.clear_tool_catalog_candidate()
     }
@@ -99,28 +126,111 @@ impl Runner {
         supports_install(&session.harness) && self.tool_versions_on(&session.harness)
     }
 
-    /// Called under the session lock, once on a run boundary that already rebuilds
-    /// the prefix. This traffic neither opens a tool lane nor changes its cache.
-    pub(super) async fn discover_tools(
-        &self,
-        reference: &str,
-        session: &SessionRecord,
-        pending: Option<&PendingPlan>,
-    ) -> Result<Option<Candidate>, Refusal> {
-        if !self.discovers_tools(session) {
-            return Ok(None);
+    /// Queue a background read for a future fold. No caller waits for this task, and no
+    /// session guard is passed to it.
+    pub(super) fn queue_tool_discovery(&self, reference: &str) {
+        if !self.tool_versions_on(crate::opencode2::HARNESS)
+            && !self.tool_versions_on(crate::pi_head::HARNESS)
+        {
+            return;
+        }
+        let Some(runner) = self.self_ref.upgrade() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let reference = reference.to_owned();
+        runtime.spawn(async move {
+            if let Err(error) = runner.warm_catalogs(&reference, runner.now()).await {
+                tracing::warn!(target: "runner", session = reference, code = %error.code,
+                    "could not prepare tool catalogs for a later reconcile point");
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn warm_tool_catalogs_for_test(&self, reference: &str, now: u64) {
+        self.warm_catalogs(reference, now).await.unwrap();
+    }
+
+    async fn warm_catalogs(&self, reference: &str, now: u64) -> Result<(), Refusal> {
+        let Some(session) = self.session(reference)? else {
+            return Ok(());
+        };
+        if !self.discovers_tools(&session)
+            || session.expired_at.is_some()
+            || session.ended_reason.is_some()
+        {
+            return Ok(());
         }
         let (Some(provider), Some(scope)) = (self.plan_provider(), session.launch.scope.as_ref())
         else {
-            return Ok(None);
+            return Ok(());
         };
-        let generation = pending.map_or(session.baseline.applied_generation, |p| p.generation);
-        let catalogs = self
+        // A fold applies the pending surface if there is one. Read its exact request, not
+        // the currently applied plan's variant, even while the pending plan waits to apply.
+        let pending = next_fold_plan(&session);
+        let key = Key::of(&session, pending);
+        let mut catalogs = self
             .store
-            .snapshot(reference, |tx| tx.tool_catalogs(generation))?;
+            .snapshot(reference, |tx| tx.due_tool_catalogs(key.generation, now))?;
         if catalogs.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
+        self.store.write(reference, |tx| {
+            let reserved = catalogs
+                .drain(..)
+                .filter_map(|catalog| {
+                    tx.reserve_catalog_probe(&catalog.provider, now)
+                        .map(|yes| yes.then_some(catalog))
+                        .transpose()
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            catalogs = reserved;
+            Ok(())
+        })?;
+        if catalogs.is_empty() {
+            return Ok(());
+        }
+        let evaluation = Self::evaluate_catalogs(
+            reference, &session, pending, catalogs, &provider, scope, key, now,
+        )
+        .await?;
+
+        let _guard = self.lock(reference).await;
+        let Some(current) = self.session(reference)? else {
+            return Ok(());
+        };
+        if current.expired_at.is_some()
+            || current.ended_reason.is_some()
+            || evaluation.key != Key::of(&current, next_fold_plan(&current))
+        {
+            return Ok(());
+        }
+        self.store.write(reference, |tx| {
+            if tx
+                .ready_catalog_evaluation()?
+                .is_none_or(|ready| ready.started_at_ms <= now)
+            {
+                tx.put_catalog_evaluation(&evaluation)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_catalogs(
+        reference: &str,
+        session: &SessionRecord,
+        pending: Option<&PendingPlan>,
+        catalogs: Vec<Catalog>,
+        provider: &std::sync::Arc<dyn crate::native_tools::Provider>,
+        scope: &crate::management::SessionScope,
+        key: Key,
+        now: u64,
+    ) -> Result<Evaluation, Refusal> {
         let tools = if session.launch.no_tools {
             None
         } else {
@@ -133,7 +243,6 @@ impl Runner {
         let mut with_install = Vec::new();
         let deadline = tokio::time::Instant::now() + super::plan::ADMISSION_DEADLINE;
         let answers = futures_util::future::join_all(catalogs.into_iter().map(|catalog| {
-            let provider = &provider;
             async move {
                 let id = &catalog.provider;
                 let evaluated = async {
@@ -149,7 +258,7 @@ impl Runner {
                     Ok(Ok(answer)) => answer,
                     failure => {
                         tracing::warn!(target: "runner", session = reference, provider = id, ?failure,
-                            "tool catalog discovery failed; the next reconcile point will retry");
+                            "tool catalog discovery failed; its baseline was not advanced");
                         None
                     }
                 };
@@ -184,27 +293,50 @@ impl Runner {
             let tools_digest = composition_digest(&tools)
                 .map_err(|error| Refusal::transient(&error.to_string()))?;
             Some(Candidate {
-                incarnation: session.incarnation.clone(),
-                applied_generation: session.baseline.applied_generation,
-                generation,
-                owner_install: pending.is_some(),
+                key: key.clone(),
                 tools,
                 tools_digest,
                 digests: with_install,
             })
         };
-        if candidate.is_some() || !without_install.is_empty() {
-            self.store.write(reference, |tx| {
-                for (provider, digest) in &without_install {
-                    tx.put_tool_catalog_digest(generation, provider, digest)?;
+        Ok(Evaluation {
+            key,
+            started_at_ms: now,
+            candidate,
+            without_install,
+        })
+    }
+
+    /// Consume only local, completed work. A miss leaves this run on its ordinary surface.
+    pub(super) fn take_ready_catalogs(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        pending: Option<&PendingPlan>,
+    ) -> Result<Option<Candidate>, Refusal> {
+        if !self.discovers_tools(session) {
+            return Ok(None);
+        }
+        let Some(evaluation) = self
+            .store
+            .snapshot(reference, |tx| tx.ready_catalog_evaluation())?
+        else {
+            return Ok(None);
+        };
+        let valid = evaluation.key == Key::of(session, pending);
+        self.store.write(reference, |tx| {
+            tx.clear_catalog_evaluation()?;
+            if valid {
+                for (provider, digest) in &evaluation.without_install {
+                    tx.put_tool_catalog_digest(evaluation.key.generation, provider, digest)?;
                 }
-                if let Some(candidate) = &candidate {
+                if let Some(candidate) = &evaluation.candidate {
                     tx.stage_tool_catalog_candidate(candidate)?;
                 }
-                Ok(())
-            })?;
-        }
-        Ok(candidate)
+            }
+            Ok(())
+        })?;
+        Ok(valid.then_some(evaluation.candidate).flatten())
     }
 
     pub(super) fn offered_catalog(
@@ -222,7 +354,7 @@ impl Runner {
         let candidate = self
             .store
             .snapshot(reference, |tx| tx.tool_catalog_candidate())?;
-        let candidate = candidate.filter(|candidate| candidate.generation == generation);
+        let candidate = candidate.filter(|candidate| candidate.key.generation == generation);
         if candidate
             .as_ref()
             .is_some_and(|candidate| !candidate.matches(session, due_in_place(session, self.now())))
@@ -235,6 +367,14 @@ impl Runner {
         }
         Ok(candidate)
     }
+}
+
+fn next_fold_plan(session: &SessionRecord) -> Option<&PendingPlan> {
+    session
+        .change
+        .pending
+        .as_ref()
+        .filter(|pending| !pending.surfaces().is_empty())
 }
 
 #[cfg(test)]
@@ -331,6 +471,9 @@ mod tests {
             .lock()
             .unwrap()
             .insert("aft".into(), "-new".into());
+        f.runner
+            .warm_tool_catalogs_for_test(&reference, f.runner.now())
+            .await;
         use super::super::plan_notes::RunStart;
         assert!(!f
             .runner
@@ -401,5 +544,74 @@ mod tests {
             .of(&reference, run, &old.lineage, u64::MAX)
             .unwrap();
         assert_eq!(causes.tools_digest.as_deref(), Some(new_digest.as_str()));
+    }
+
+    #[tokio::test]
+    async fn reconcile_discovery_warms_after_a_run_ends_and_leaves_the_surface_alone() {
+        use super::super::{
+            stand_in::{fixture, owner},
+            tests::{send, worker_plan},
+        };
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let f = fixture();
+        f.host.in_place.store(true, Ordering::SeqCst);
+        let bash = ("aft".into(), "bash".into());
+        f.provider
+            .tool_versions
+            .lock()
+            .unwrap()
+            .insert(bash.clone(), ToolVersion::new(2, 1, 0));
+        let mut request = send("hello", "first");
+        request["plan"] = worker_plan();
+        let sent = f.call(&owner(), "session.send", request).await.unwrap();
+        let run_id = sent["run_id"].as_str().unwrap();
+        let reference = owner().session_ref().unwrap();
+        let surface = f.runner.surface_on_record(&reference).unwrap();
+        f.runner
+            .enable_tool_versions_for_test(crate::opencode2::HARNESS);
+        f.provider
+            .tool_versions
+            .lock()
+            .unwrap()
+            .insert(bash, ToolVersion::new(2, 2, 0));
+        f.provider
+            .catalog_salt
+            .lock()
+            .unwrap()
+            .insert("aft".into(), "-new".into());
+        // Commit an ending directly so the test depends only on the post-commit hook,
+        // not on when the stand-in reports its reply to the observer.
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut run = tx.run_state::<super::super::RunRecord>(run_id)?.unwrap();
+                run.state = "completed".into();
+                run.ended_at = Some(f.runner.now());
+                tx.put_run_state(run_id, &run)
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ready = f
+                    .runner
+                    .store
+                    .snapshot(&reference, |tx| tx.ready_catalog_evaluation())
+                    .unwrap();
+                if let Some(ready) = ready {
+                    assert!(ready.candidate.is_some());
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a durable run ending should queue discovery");
+        assert_eq!(
+            f.runner.run_start_surface(&reference).await.unwrap(),
+            surface,
+            "warming alone does not change the next ordinary request"
+        );
     }
 }

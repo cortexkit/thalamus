@@ -38,6 +38,8 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_tool_change",
     "harness_runner_tool_catalog",
     "harness_runner_tool_catalog_install",
+    "harness_runner_tool_catalog_ready",
+    "harness_runner_tool_catalog_probe",
     "harness_runner_adopt",
     "harness_runner_entry",
     "harness_runner_entry_media",

@@ -697,6 +697,9 @@ impl Runner {
                 note,
             );
         }
+        if discovers && reason.is_some() {
+            self.queue_tool_discovery(session_ref);
+        }
         Ok(discovers && (forced || route_changed))
     }
 
@@ -744,6 +747,9 @@ impl Runner {
         });
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))?;
+        if discovers {
+            self.queue_tool_discovery(session_ref);
+        }
         Ok(true)
     }
 

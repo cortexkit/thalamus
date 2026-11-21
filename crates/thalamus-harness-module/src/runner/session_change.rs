@@ -1298,7 +1298,7 @@ impl Runner {
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
         let due = due_in_place(&session, self.now());
-        let Some(catalog) = self.discover_tools(session_ref, &session, due).await? else {
+        let Some(catalog) = self.take_ready_catalogs(session_ref, &session, due)? else {
             return Ok(None);
         };
         let mut value = due.map_or_else(|| surface(&session), |plan| install_offer(&session, plan));

@@ -397,6 +397,7 @@ const LINE_CHANGED_FROM: &str = "SELECT MIN(ordinal) FROM (
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
     pub(crate) routing: Arc<std::sync::RwLock<Option<Arc<crate::routing::Relay>>>>,
+    discovery_runner: std::sync::Weak<super::Runner>,
     /// The payer store, once the module opened it (`Runner::enable_payer`).
     pub(crate) payer: Arc<std::sync::RwLock<Option<Arc<crate::payer::Payer>>>>,
     pub(super) step_publisher:
@@ -1387,6 +1388,11 @@ impl Tx<'_> {
 }
 
 impl Store {
+    pub(super) fn with_discovery_runner(mut self, runner: std::sync::Weak<super::Runner>) -> Self {
+        self.discovery_runner = runner;
+        self
+    }
+
     #[track_caller]
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         let _timing = WriterTiming::at_open();
@@ -1517,6 +1523,7 @@ impl Store {
             refusal_health,
             session_facts: Default::default(),
             routing: Arc::default(),
+            discovery_runner: std::sync::Weak::new(),
             payer: Arc::default(),
             step_publisher: Arc::default(),
             step_causes: Arc::default(),
@@ -1731,7 +1738,7 @@ impl Store {
                 Ok((
                     value,
                     appended || lifetime,
-                    (answered, finished),
+                    (answered, finished, !ending_ids.is_empty()),
                     hints,
                     turns,
                     native,
@@ -1741,8 +1748,16 @@ impl Store {
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error));
         drop(timing);
-        let (value, appended, (answered, finished), hints, turns, native, refusal, session_records) =
-            result?;
+        let (
+            value,
+            appended,
+            (answered, finished, ended),
+            hints,
+            turns,
+            native,
+            refusal,
+            session_records,
+        ) = result?;
         if let Some(committed) = session_records {
             committed.publish();
         }
@@ -1775,6 +1790,7 @@ impl Store {
             }
         }
         self.finish_routing(session_ref, answered, finished);
+        self.prepare_next_fold(session_ref, ended);
         if let Some(payer) = &payer {
             payer.committed();
         }
@@ -1871,7 +1887,7 @@ impl Store {
                 out = Some((
                     value,
                     appended,
-                    (answered, finished),
+                    (answered, finished, !ending_ids.is_empty()),
                     native,
                     refusal,
                     session_records,
@@ -1888,7 +1904,7 @@ impl Store {
         let (
             value,
             appended,
-            (answered, finished),
+            (answered, finished, ended),
             native,
             (mut refusal_index, refusal),
             session_records,
@@ -1902,6 +1918,7 @@ impl Store {
         refusal_index.update(session_ref, refusal);
         drop(refusal_index);
         self.finish_routing(session_ref, answered, finished);
+        self.prepare_next_fold(session_ref, ended);
         if let Some(payer) = &payer {
             payer.committed();
         }
@@ -2191,6 +2208,14 @@ impl Store {
             }
             for (run, end) in finished {
                 relay.run_ended(session, &run, &end);
+            }
+        }
+    }
+
+    fn prepare_next_fold(&self, session: &str, ended: bool) {
+        if ended {
+            if let Some(runner) = self.discovery_runner.upgrade() {
+                runner.queue_tool_discovery(session);
             }
         }
     }
