@@ -2,7 +2,6 @@
 use crate::management::SharedLedger;
 use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
-    call::SchemaPin,
     catalog::{check_reply, reply_deadline_ms, CatalogAnswer, CatalogRequest, CatalogTool},
     errors::{is_transient, withdraw_retry_delay_ms, WITHDRAW_PENDING},
     result::ResultFormat,
@@ -2201,6 +2200,15 @@ struct OwnerLane {
     late_results: bool,
 }
 
+/// The tools already offered by the host, grouped by the provider that supplied them.
+pub(crate) type OfferedTools = HashMap<String, Vec<CatalogTool>>;
+
+pub(crate) struct LanePlan<'a> {
+    pub selections: &'a [Selection],
+    /// `None` for sessions that don't have a stored tool surface.
+    pub offered: Option<&'a OfferedTools>,
+}
+
 /// A lane's route to one module, as its slot holds it.
 #[derive(Clone)]
 struct SlotRoute {
@@ -2244,7 +2252,10 @@ impl Lane {
             provider,
             ledger,
             scope,
-            selections,
+            LanePlan {
+                selections,
+                offered: None,
+            },
             bind,
             (Arc::default(), None),
         )
@@ -2256,7 +2267,7 @@ impl Lane {
         provider: Arc<dyn Provider>,
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
-        selections: &[Selection],
+        plan: LanePlan<'_>,
         bind: SessionBind,
         away: Arc<crate::absent::AwayClock>,
         session: &str,
@@ -2266,7 +2277,7 @@ impl Lane {
             provider,
             ledger,
             scope,
-            selections,
+            plan,
             Some(bind),
             (away, Some(session)),
         )
@@ -2278,7 +2289,7 @@ impl Lane {
         provider: Arc<dyn Provider>,
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
-        selections: &[Selection],
+        plan: LanePlan<'_>,
         bind: Option<SessionBind>,
         recovery: (Arc<crate::absent::AwayClock>, Option<&str>),
     ) -> Result<Arc<Self>, FreezeError> {
@@ -2299,7 +2310,7 @@ impl Lane {
             closed: closed.clone(),
             carrier: carrier.to_owned(),
         };
-        for selection in selections {
+        for selection in plan.selections {
             let module_id = selection.module_id.clone();
             let catalog = cached_catalog(
                 &provider,
@@ -2320,9 +2331,16 @@ impl Lane {
                 }
             }
             let catalog = catalog?;
-            let entry =
-                OwnerLane::freeze(owner_context.clone(), module_id.clone(), selection, catalog)
-                    .await?;
+            let offered = plan
+                .offered
+                .map(|offered| offered.get(&module_id).map(Vec::as_slice).unwrap_or(&[]));
+            let entry = OwnerLane::freeze(
+                owner_context.clone(),
+                module_id.clone(),
+                selection,
+                &catalog,
+                offered,
+            )?;
             let selected: Vec<_> = entry.tools.iter().map(|t| t.name.clone()).collect();
             for name in &selected {
                 if !names.insert(name.clone()) {
@@ -2402,9 +2420,7 @@ impl Lane {
             let tool = entry.tools.iter().find(|tool| tool.name == name)?;
             Some(DispatchFacts {
                 module_id: entry.module_id.clone(),
-                schema_pin: SchemaPin::new(name, &tool.schema_digest, tool.semantics)
-                    .encode()
-                    .ok()?,
+                schema_pin: tool.schema_pin().encode().ok()?,
                 deadline_ms: OwnerLane::deadline(tool, args),
                 scope: entry.scope.clone(),
             })
@@ -2560,17 +2576,18 @@ impl OwnerLane {
             waiter.woken().await;
         }
     }
-    async fn freeze(
+    fn freeze(
         context: OwnerContext,
         module_id: String,
         selection: &Selection,
-        catalog: Arc<CatalogAnswer>,
+        catalog: &CatalogAnswer,
+        offered: Option<&[CatalogTool]>,
     ) -> Result<Arc<Self>, OpenSessionError> {
         let unavailable = || OpenSessionError::NativeCatalogUnavailable {
             module_id: module_id.clone(),
         };
-        let tools: Vec<_> = catalog
-            .tools
+        let mut tools: Vec<_> = offered
+            .unwrap_or(&catalog.tools)
             .iter()
             .filter(|tool| {
                 // The entry takes every tool the module answered under its preset and
@@ -2583,16 +2600,22 @@ impl OwnerLane {
             .cloned()
             .collect();
         let mut names = HashSet::new();
-        for tool in &tools {
+        for tool in &mut tools {
+            // Membership and pins come from the committed surface; the route's catalog
+            // still tells us how to wait for and interpret the provider's replies.
+            if let Some(live) =
+                offered.and_then(|_| catalog.tools.iter().find(|live| live.name == tool.name))
+            {
+                tool.reply.clone_from(&live.reply);
+                tool.result_format.clone_from(&live.result_format);
+            }
             if !names.insert(&tool.name)
                 || tool.name.is_empty()
                 || tool.description.is_none()
                 || tool.input_schema["type"] != "object"
                 || !tool.input_schema["properties"].is_object()
                 || check_reply(tool).is_err()
-                || SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
-                    .encode()
-                    .is_err()
+                || tool.schema_pin().encode().is_err()
             {
                 return Err(unavailable());
             }
@@ -2752,9 +2775,7 @@ impl OwnerLane {
         let outcome = if recorded.is_err() {
             Outcome::Cancelled
         } else {
-            let pin = SchemaPin::new(name, &tool.schema_digest, tool.semantics)
-                .encode()
-                .expect("validated frozen pin");
+            let pin = tool.schema_pin().encode().expect("validated frozen pin");
             let budget = Duration::from_millis(Self::deadline(tool, &args));
             if identity
                 .record

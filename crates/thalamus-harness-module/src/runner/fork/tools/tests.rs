@@ -494,6 +494,27 @@ async fn frozen_catalog_controls_dispatch_and_leaves_the_head_untouched() {
 }
 
 #[tokio::test]
+async fn a_fork_keeps_its_versioned_pin_after_the_head_changes() {
+    let rig = Rig::new(false).await;
+    let mut head = rig.head();
+    let definitions = head.frozen.make_mut().get_mut(HOST_TOOLS).unwrap();
+    definitions[0]["version"] = json!("9.2.1");
+    rig.write_head(&head);
+
+    let (_claim, flight) = rig.with_tools("run-a");
+    rig.freeze(&flight, Some(GENERATION));
+    rig.set_generation(GENERATION + 1, "new-provider", false);
+    assert_eq!(rig.step(&flight).await["step"], 1);
+    assert_eq!(
+        rig.call(&flight, 1, "read", json!({})).await,
+        completed("snapshot read")
+    );
+    let requests = rig.probe.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["schema_pin"], format!("tp2:read:{DIGEST}:9"));
+}
+
+#[tokio::test]
 async fn routing_argument_is_refused_even_when_null_and_not_forwarded() {
     let rig = Rig::new(false).await;
     let (_claim, flight) = rig.with_tools("run-a");

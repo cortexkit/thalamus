@@ -38,7 +38,7 @@ use crate::native_tools::{self, OpenedRoute, Outcome, Provider, Route};
 use crate::payer::report::Row;
 use cortexkit_role_llm_runner::run::StepUsage;
 use cortexkit_role_tool_provider::{
-    call::SchemaPin, catalog::CatalogTool, result::ResultFormat, withdraw::WithdrawArguments,
+    catalog::CatalogTool, result::ResultFormat, withdraw::WithdrawArguments,
 };
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
@@ -207,9 +207,7 @@ impl FrozenCatalog {
                 .registrations
                 .iter()
                 .find(|entry| entry.names.contains(&tool.name))?;
-            let schema_pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
-                .encode()
-                .ok()?;
+            let schema_pin = tool.schema_pin().encode().ok()?;
             let tool_facts = FrozenTool {
                 provider: registration.module_id.clone(),
                 preset: registration.preset.clone(),

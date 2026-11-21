@@ -10,6 +10,11 @@ use super::hm::{
     native_tools::{OpenedRoute, Outcome, Provider, Route},
 };
 use async_trait::async_trait;
+use cortexkit_role_tool_provider::{
+    call::ToolMajorPin,
+    catalog::{schema_digest, ToolVersion},
+    errors::tool_major_changed,
+};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -50,6 +55,8 @@ pub struct FakeProvider {
     pub tool_descriptions: Mutex<BTreeMap<(String, String), String>>,
     /// Per module and tool, a replacement catalog input schema.
     pub tool_schemas: Mutex<BTreeMap<(String, String), Value>>,
+    /// Per module and tool, the version its catalog and call admission use.
+    pub tool_versions: Mutex<BTreeMap<(String, String), ToolVersion>>,
     /// Catalog entries declared read-only for fork dispatch.
     pub read_only_tools: Mutex<BTreeSet<(String, String)>>,
     /// Per module and tool, the result format its catalog entry declares
@@ -182,6 +189,32 @@ struct FakeRoute {
 
 fn digest(value: &Value) -> String {
     cortexkit_role_tool_provider::catalog::composition_digest(value).unwrap()
+}
+
+fn default_tool_schema() -> Value {
+    json!({"type": "object", "properties": {}})
+}
+
+impl FakeRoute {
+    fn major_refusal(&self, body: &Value) -> Option<Outcome> {
+        let key = (self.module.clone(), body["name"].as_str()?.to_owned());
+        let version = *self.provider.tool_versions.lock().unwrap().get(&key)?;
+        let expected = body["schema_pin"].as_str()?;
+        if ToolMajorPin::parse(expected).ok()?.major == version.major {
+            return None;
+        }
+        let schema = self.provider.tool_schemas.lock().unwrap();
+        let digest = schema_digest(schema.get(&key).unwrap_or(&default_tool_schema())).unwrap();
+        let current = ToolMajorPin::new(&key.1, digest, version.major)
+            .encode()
+            .unwrap();
+        let error = tool_major_changed(&key.1, expected, &current);
+        Some(Outcome::ProviderError {
+            code: error.code,
+            message: error.message,
+            detail: error.detail.unwrap_or(Value::Null),
+        })
+    }
 }
 
 #[async_trait]
@@ -322,6 +355,9 @@ impl Route for FakeRoute {
                 .get(&(self.module.clone(), name.to_owned()))
                 .cloned()
         }) {
+            if let Some(refusal) = self.major_refusal(&body) {
+                return Err(refusal);
+            }
             let handed_back = body["name"].as_str().and_then(|name| {
                 self.provider
                     .yield_replies
@@ -448,7 +484,7 @@ impl Route for FakeRoute {
                         "semantics": 1,
                         "capabilities": capabilities,
                         "description": format!("{name} from {}", self.module),
-                        "input_schema": {"type": "object", "properties": {}},
+                        "input_schema": default_tool_schema(),
                     });
                     if let Some(description) = self
                         .provider
@@ -467,6 +503,17 @@ impl Route for FakeRoute {
                         .get(&(self.module.clone(), name.clone()))
                     {
                         tool["input_schema"] = schema.clone();
+                    }
+                    if let Some(version) = self
+                        .provider
+                        .tool_versions
+                        .lock()
+                        .unwrap()
+                        .get(&(self.module.clone(), name.clone()))
+                    {
+                        tool["version"] = json!(version);
+                        tool["schema_digest"] =
+                            json!(schema_digest(&tool["input_schema"]).unwrap());
                     }
                     if let Some(format) = formats.get(&(self.module.clone(), name.clone())) {
                         tool["result_format"] = json!(format);

@@ -5,8 +5,9 @@
 //! serves them, under the session's scope.
 use crate::bridge::shim_v4::Transport;
 use crate::management::SharedLedger;
-use crate::native_tools::{CallIdentity, Lane, NoticeTarget, Outcome};
-use crate::runner::Runner;
+use crate::native_tools::{CallIdentity, Lane, LanePlan, NoticeTarget, OfferedTools, Outcome};
+use crate::runner::{Runner, SessionRecord, HOST_TOOLS};
+use cortexkit_role_tool_provider::catalog::CatalogTool;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -61,7 +62,35 @@ const LET_GO_EVERY: Duration = Duration::from_secs(60);
 struct Frozen {
     reference: String,
     scope: crate::management::SessionScope,
+    generation: u64,
+    definitions: Option<Value>,
     lane: Arc<Lane>,
+}
+
+impl Frozen {
+    fn matches(&self, reference: &str, record: &SessionRecord) -> bool {
+        self.reference == reference
+            && Some(&self.scope) == record.launch.scope.as_ref()
+            && self.generation == record.baseline.applied_generation
+            && self.definitions.as_ref() == record.frozen.get(HOST_TOOLS)
+    }
+}
+
+/// The committed surface has one registration for the provider of each offered tool.
+fn offered_tools(record: &SessionRecord, definitions: &Value) -> Option<OfferedTools> {
+    let mut offered = OfferedTools::new();
+    for definition in definitions.as_array()? {
+        let tool: CatalogTool = serde_json::from_value(definition.clone()).ok()?;
+        let registration = record
+            .registrations
+            .iter()
+            .find(|entry| entry.names.contains(&tool.name))?;
+        offered
+            .entry(registration.module_id.clone())
+            .or_default()
+            .push(tool);
+    }
+    Some(offered)
 }
 
 /// A call's place in [`CallLanes`], taken when the call is sent and given up when its
@@ -271,8 +300,8 @@ impl HeadTools {
             .is_some_and(|key| matches!(self.runner.tool_call_record(reference, key), Ok(Some(_))))
     }
 
-    /// The session's tool lane, frozen on first use from the plan its record holds, and
-    /// again when the runner moved the session's scope since ([`Runner::rescope_lane`]).
+    /// The session's tool lane, frozen from its committed tool surface. A change to
+    /// that surface or the session's scope replaces the lane for new calls only.
     async fn lane(&self, reference: &str, session: &str) -> Result<Arc<Lane>, &'static str> {
         let read = || {
             self.runner
@@ -289,35 +318,48 @@ impl HeadTools {
                     self.modes.lock().unwrap().remove(session);
                 }
                 let record = read()?;
-                if let Some(frozen) = lanes.get(session).filter(|frozen| {
-                    frozen.reference == reference
-                        && Some(&frozen.scope) == record.launch.scope.as_ref()
-                }) {
+                if let Some(frozen) = lanes
+                    .get(session)
+                    .filter(|frozen| frozen.matches(reference, &record))
+                {
                     return Ok(frozen.lane.clone());
                 }
                 record
             };
             let provider = self.runner.plan_provider().ok_or("lane_disabled")?;
             let scope = record.launch.scope.clone().ok_or("lane_disabled")?;
+            let definitions = record.frozen.get(HOST_TOOLS);
+            let offered = definitions
+                .map(|definitions| {
+                    offered_tools(&record, definitions).ok_or("tool_catalog_unavailable")
+                })
+                .transpose()?;
             let frozen = Lane::freeze_recovering(
                 provider,
                 self.ledger.clone(),
                 scope.clone(),
-                &record.launch.selections,
+                LanePlan {
+                    selections: &record.launch.selections,
+                    offered: offered.as_ref(),
+                },
                 record.session_bind(),
                 self.away.clone(),
                 session,
             )
             .await;
             let mut lanes = self.lanes.lock().unwrap();
-            // Another request may already be freezing the new scope. Neither request may
-            // publish a lane for a scope that no longer matches the committed session.
-            if read()?.launch.scope.as_ref() != Some(&scope) {
+            // The host may have installed a different surface while the lane opened.
+            // Don't publish the lane unless it still matches the committed session.
+            let current = read()?;
+            if current.launch.scope.as_ref() != Some(&scope)
+                || current.baseline.applied_generation != record.baseline.applied_generation
+                || current.frozen.get(HOST_TOOLS) != definitions
+            {
                 continue;
             }
             if let Some(current) = lanes
                 .get(session)
-                .filter(|current| current.reference == reference && current.scope == scope)
+                .filter(|frozen| frozen.matches(reference, &current))
             {
                 return Ok(current.lane.clone());
             }
@@ -327,14 +369,19 @@ impl HeadTools {
                 }
                 _ => "tool_catalog_unavailable",
             })?;
-            lanes.insert(
+            let previous = lanes.insert(
                 session.into(),
                 Frozen {
                     reference: reference.to_owned(),
                     scope,
+                    generation: record.baseline.applied_generation,
+                    definitions: definitions.cloned(),
                     lane: lane.clone(),
                 },
             );
+            if previous.is_some() {
+                self.modes.lock().unwrap().remove(session);
+            }
             return Ok(lane);
         }
     }

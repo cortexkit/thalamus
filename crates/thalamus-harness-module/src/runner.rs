@@ -77,6 +77,7 @@ mod send;
 pub(crate) use send::SEND_RECORDED_BARRIER;
 pub(crate) mod send_events;
 mod session_change;
+pub(crate) use session_change::HOST_TOOLS;
 mod session_lock;
 pub mod signed_floor;
 mod steer_rows;

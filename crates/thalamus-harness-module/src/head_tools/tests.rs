@@ -12,6 +12,8 @@ use subc_protocol::manifest::ExecutionMode;
 mod away_tests;
 #[path = "resume_withdraw_tests.rs"]
 mod resume_withdraw_tests;
+#[path = "tool_version_tests.rs"]
+mod tool_version_tests;
 
 /// The plan every session here is opened with: the Broca worker fixture, whose `bash`
 /// tool the `aft` module serves.
@@ -136,6 +138,7 @@ struct Hosted {
     tools: Arc<HeadTools>,
     host: Arc<dyn crate::runner::host::Host>,
     pi_host: Arc<crate::pi_head::PiHeadHost>,
+    surface: Value,
     key: String,
     reference: String,
     runner: Arc<Runner>,
@@ -150,10 +153,18 @@ async fn hosted() -> Hosted {
 }
 
 async fn hosted_with(serve: impl FnOnce(ProviderHandle) -> Arc<dyn Provider>) -> Hosted {
+    hosted_with_catalog(serve, |_| {}).await
+}
+
+async fn hosted_with_catalog(
+    serve: impl FnOnce(ProviderHandle) -> Arc<dyn Provider>,
+    setup: impl FnOnce(&FakeProvider),
+) -> Hosted {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
     let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
+    setup(&provider);
     let runner = Runner::pi_heads_with(
         store.clone(),
         crate::high_water::test_handle(&store),
@@ -167,7 +178,7 @@ async fn hosted_with(serve: impl FnOnce(ProviderHandle) -> Arc<dyn Provider>) ->
         "cwd": "/project", "pi_version": "1.4.0",
         "model": {"provider": "test", "id": "test-model", "context_window": 1000, "max_output_tokens": 200}}))
     .unwrap();
-    let (reference, _) = runner.open_pi_head(&host, &Source, &request).await.unwrap();
+    let (reference, surface) = runner.open_pi_head(&host, &Source, &request).await.unwrap();
     let key = runner.session(&reference).unwrap().unwrap().key;
     let transport = Arc::new(Transport::default());
     transport.set_ingest(runner.clone());
@@ -184,6 +195,7 @@ async fn hosted_with(serve: impl FnOnce(ProviderHandle) -> Arc<dyn Provider>) ->
         ),
         host,
         pi_host,
+        surface,
         key,
         reference,
         runner,

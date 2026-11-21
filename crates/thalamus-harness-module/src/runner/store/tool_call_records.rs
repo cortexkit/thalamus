@@ -83,6 +83,7 @@ pub(crate) struct ToolCallRecord {
     /// The module that serves the tool.
     pub provider: String,
     pub tool: String,
+    /// The exact schema pin sent to the provider.
     pub schema_pin: String,
     /// The digest of the call's arguments (`head_tools::args_digest`).
     pub args_digest: String,
