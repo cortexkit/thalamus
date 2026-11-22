@@ -213,7 +213,7 @@ Tests marked `#[ignore]` that name `THALAMUS_OPENCODE2_BIN`, `PI_BIN` or
 `THALAMUS_CLAUDE_CODE_BIN` drive a real OpenCode 2, Pi or Claude Code with a loopback
 stand-in model. Each needs its pinned version:
 
-- **OpenCode 2.3.0:** `probes/opencode-linux/fetch.sh <folder>` fetches the Linux build
+- **OpenCode 2.3.2:** `probes/opencode-linux/fetch.sh <folder>` fetches the Linux build
   and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`.
 - **Pi 1.6.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`.
