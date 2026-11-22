@@ -40,6 +40,7 @@ mod steer_before_start;
 mod structured_output;
 mod subscribe_replay_reach;
 mod tool_result_views;
+mod tool_versions;
 #[path = "fork/opencode2/tools_tests.rs"]
 mod tools_tests;
 

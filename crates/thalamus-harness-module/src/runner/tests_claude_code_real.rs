@@ -48,6 +48,7 @@ mod stop_all;
 mod structured_output;
 mod structured_output_probe;
 mod tool_input_delta;
+mod tool_versions;
 mod tools;
 mod turn_end_steers;
 mod whole_reply;

@@ -191,6 +191,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::aft_notices::real_pi_head_aft_notice_expired_reminder_never_delivered",
     "thalamus-harness-module pi_head::open::tests::aft_notices::real_pi_head_aft_notice_delivered_reminder_is_not_replaced",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_lists_a_runs_tool_calls",
+    "thalamus-harness-module pi_head::open::tests::tool_versions::real_pi_head_tool_versions",
     # The same Pi: a live attach while a call runs first replays the running step's
     # controls (the reply's start and the call's start) before the display snapshot, and
     # a live attach with the run over replays nothing.
@@ -494,6 +495,7 @@ LOCAL_HOST_BINARY = {
     # and a run lists its tool calls from its stored replies.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_runs_tool_calls_are_listed",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_versions::real_opencode2_tool_versions",
     "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_structured_output_freezes_tools_and_records_the_submit_lane",
     # Each tag a user row shows names the row's own text by its place in the contract's
     # OpenCode 2 projection (skill text first, then the row's text, then files), for
@@ -767,6 +769,7 @@ LOCAL_HOST_BINARY = {
     # Claude Code recorded with the step's answer, in session usage and the run's usage.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_reports_each_steps_model_and_usage",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_lists_a_runs_tool_calls_with_their_keys_and_pins",
+    "thalamus-harness-module runner::tests_claude_code_real::tool_versions::real_claude_code_tool_versions",
     # The first rig: a session's roots.json entry for Astrocyte (active, its exact config
     # folder, its owner) was written before the stand-in model received any request.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_declares_its_session_to_astrocyte_before_its_first_request",
