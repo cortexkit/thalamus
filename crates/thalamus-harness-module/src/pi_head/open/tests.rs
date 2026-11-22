@@ -4833,7 +4833,7 @@ async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
         .insert("aft".into(), "-minor".into());
     let runner = &f.endpoint.runner;
     runner
-        .warm_tool_catalogs_for_test(&reference(&session), runner.now() + 600_000)
+        .warm_tool_catalogs_after_probe_interval_for_test(&reference(&session))
         .await;
 
     // The same model: the change waits, and the request keeps the old surface.

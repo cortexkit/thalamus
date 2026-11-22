@@ -1035,17 +1035,24 @@ async fn real_pi_fork_tool_call_ends_the_fork() {
     let runner = f.endpoint.runner.clone();
     core_turn(&runner, &core, &mut pi, "plain", "PLAIN_TURN").await;
     let fork_id = prepare(&f, &core).await.unwrap();
-    let tools = f.provider.requests.lock().unwrap().len();
+    // The head's finished turn can still be probing catalogs while the fork answers.
+    // Count tool dispatches, not those background reads.
+    let tool_calls = || {
+        f.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["tool_call_id"].is_string())
+            .count()
+    };
+    let tools = tool_calls();
     let reply = real_ask(&f, &core, &fork_id, "q1", "TOOL_TURN from the fork")
         .await
         .unwrap();
     assert_eq!(reply["finish"], "tool_call_refused", "{reply}");
     assert_eq!(reply["answer"], "", "{reply}");
-    assert_eq!(
-        f.provider.requests.lock().unwrap().len(),
-        tools,
-        "no tool ran"
-    );
+    assert_eq!(tool_calls(), tools, "the fork dispatched a tool");
     let ended = real_ask(&f, &core, &fork_id, "q2", "Again").await;
     assert_eq!(ended.unwrap_err().code, errors::FORK_ENDED);
 }

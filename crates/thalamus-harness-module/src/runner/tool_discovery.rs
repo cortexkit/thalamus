@@ -210,6 +210,13 @@ impl Runner {
         self.warm_catalogs(reference, now).await.unwrap();
     }
 
+    /// Let real-host tests await a fresh read even if the previous run already probed.
+    #[cfg(test)]
+    pub(crate) async fn warm_tool_catalogs_after_probe_interval_for_test(&self, reference: &str) {
+        self.warm_tool_catalogs_for_test(reference, self.now() + PROBE_INTERVAL_MS)
+            .await;
+    }
+
     async fn warm_catalogs(&self, reference: &str, now: u64) -> Result<(), Refusal> {
         let Some(session) = self.session(reference)? else {
             return Ok(());

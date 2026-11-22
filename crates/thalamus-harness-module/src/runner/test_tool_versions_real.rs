@@ -147,7 +147,7 @@ impl Scenario<'_> {
         // point. Run start must still install and confirm the result through the real host.
         let probes = self.digest_probes();
         self.runner
-            .warm_tool_catalogs_for_test(&reference, self.runner.now() + 600_000)
+            .warm_tool_catalogs_after_probe_interval_for_test(&reference)
             .await;
         self.call(
             json!({"method": "session.flush_prefix", "params": {"send_id": "version-flush"}}),
