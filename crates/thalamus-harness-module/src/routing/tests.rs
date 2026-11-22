@@ -368,10 +368,12 @@ async fn routing_capacity_wait_repeats_the_question_at_reset_or_stops() {
             }
             _ => {
                 assert_eq!(asks.len(), 1);
-                assert!(
-                    matches!(answer.admission, Admission::NoRun),
-                    "{answer:?}",
-                    answer = answer.admission
+                // The request was held for capacity, so it must stay refused: a `NoRun`
+                // answer would let the Claude Code gateway send it on its own account.
+                assert_eq!(
+                    answer.admission,
+                    Admission::Unavailable(super::CAPACITY_WAIT_ENDED),
+                    "{end}"
                 );
             }
         }

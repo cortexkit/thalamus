@@ -24,6 +24,11 @@ pub(crate) use outbox::ParkedSink;
 use outbox::{Next, Pushed};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Why a request routing held for capacity got no account: its run ended, its client
+/// went away, or the module stopped before routing had room for it.
+pub(crate) const CAPACITY_WAIT_ENDED: &str =
+    "the request's run ended while it waited for routing capacity";
 const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
 const PRIOR_OBSERVATION_WAIT: Duration = Duration::from_millis(200);
 
@@ -1037,6 +1042,10 @@ impl Relay {
     /// Waits out capacity for the Claude Code gateway's one model request. It owns no
     /// session lock: the request's abort or module stop can end the sleep, and the
     /// caller checks that the same run is still active before each bounded ask.
+    /// A wait that ends without an account after routing paused it answers
+    /// [`CAPACITY_WAIT_ENDED`], never `NoRun`: the gateway sends a `NoRun` request on an
+    /// account of its own choosing, and this request was held because routing had no
+    /// capacity for it.
     pub(crate) async fn wait_for_capacity<F: Future<Output = Selection>>(
         &self,
         session: &str,
@@ -1051,27 +1060,36 @@ impl Relay {
             let _ = stopping.wait_for(Option::is_some).await;
         };
         tokio::pin!(abort, stopped);
+        let mut paused = false;
+        let ended = |paused: bool| {
+            Selection::of(if paused {
+                Admission::Unavailable(CAPACITY_WAIT_ENDED)
+            } else {
+                Admission::NoRun
+            })
+        };
         loop {
             if !still_active() {
-                return Selection::of(Admission::NoRun);
+                return ended(paused);
             }
             let selection = tokio::select! {
                 biased;
-                _ = &mut abort => return Selection::of(Admission::NoRun),
-                _ = &mut stopped => return Selection::of(Admission::NoRun),
+                _ = &mut abort => return ended(paused),
+                _ = &mut stopped => return ended(paused),
                 selection = ask() => selection,
             };
             let Some(pause) = selection.capacity_pause() else {
                 return selection;
             };
+            paused = true;
             self.note_selection(session, run, &selection, true, true);
             let sleep = tokio::time::sleep(Duration::from_millis(
                 pause.resets_at_ms.saturating_sub(now()),
             ));
             tokio::select! {
                 biased;
-                _ = &mut abort => return Selection::of(Admission::NoRun),
-                _ = &mut stopped => return Selection::of(Admission::NoRun),
+                _ = &mut abort => return ended(paused),
+                _ = &mut stopped => return ended(paused),
                 _ = sleep => {}
             }
         }

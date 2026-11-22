@@ -163,7 +163,9 @@ impl Runner {
     /// asked under an admission id made from it ([`crate::routing::admission_id`]).
     /// `withholds` says whether the caller sends nothing when the answer gives it no
     /// account: the relay keeps it with the answer, since only a refusal that kept the
-    /// request from being sent can explain how the run ends.
+    /// request from being sent can explain how the run ends. Tests only: the gateway,
+    /// the one in-module caller, asks through [`Self::admit_account_until_capacity`].
+    #[cfg(test)]
     pub(crate) async fn admit_account(
         &self,
         session: &str,
@@ -190,9 +192,11 @@ impl Runner {
     }
 
     /// The Claude Code gateway's account question for one model request. A capacity
-    /// refusal holds that request on its original run until routing's reset time,
-    /// unless the gateway client disconnects or the module stops first.
-    #[allow(dead_code)] // The gateway calls this once its request path opts in to waiting.
+    /// refusal holds that request on its original run until routing's reset time, then
+    /// asks the same question again, unless the gateway client disconnects or the module
+    /// stops first. Without a `request_id` each ask is a fresh routing question. A
+    /// refused ask holds no place at routing, so nothing is lost by that, and the request
+    /// writes no kept admission answer to the store.
     pub(crate) async fn admit_account_until_capacity(
         &self,
         session: &str,
@@ -202,15 +206,6 @@ impl Runner {
         request_id: Option<&str>,
         abort: impl Future<Output = ()> + Send,
     ) -> Admission {
-        // Even an unkeyed caller must repeat the same routing admission question.
-        let generated;
-        let request_id = match request_id {
-            Some(id) => id,
-            None => {
-                generated = uuid::Uuid::new_v4().to_string();
-                &generated
-            }
-        };
         self.admit_selection(
             session,
             provider,
@@ -218,7 +213,7 @@ impl Runner {
             hold_wait_max_s,
             None,
             None,
-            Some(request_id),
+            request_id,
             true,
             Some(abort),
             |_| true,
@@ -373,6 +368,15 @@ impl Runner {
             .snapshot(session, |tx| tx.run::<RunRecord>(&run.run_id))
         {
             Ok(Some(current)) if !current.terminal() => selection,
+            // A request routing held for capacity stays refused when its run ends: `NoRun`
+            // would let the gateway send it on an account of its own choosing.
+            Ok(_)
+                if selection.admission
+                    == Admission::Unavailable(crate::routing::CAPACITY_WAIT_ENDED) =>
+            {
+                relay.run_finished(session, &run.run_id);
+                selection
+            }
             Ok(_) => {
                 relay.run_finished(session, &run.run_id);
                 Selection::of(Admission::NoRun)

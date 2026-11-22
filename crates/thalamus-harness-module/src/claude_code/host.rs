@@ -3304,15 +3304,18 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             Some(runner) => {
                 // The gateway forwards nothing when routing gives it no account: it
                 // answers Claude Code itself (`gateway::credential`), so a refusal here
-                // kept the request from being sent.
+                // kept the request from being sent. A capacity refusal holds the request
+                // until routing's reset and asks again. Hyper drops this future when
+                // Claude Code gives up on the request, which ends the wait with it, so
+                // nothing else needs to abort it.
                 runner
-                    .admit_account(
+                    .admit_account_until_capacity(
                         session_ref,
                         provider,
                         model,
                         Some(hold_wait_max_s),
                         None,
-                        true,
+                        std::future::pending::<()>(),
                     )
                     .await
             }

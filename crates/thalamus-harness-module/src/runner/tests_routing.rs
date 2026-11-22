@@ -646,6 +646,48 @@ async fn routing_capacity_request_failure_keeps_the_wait_error() {
     assert_eq!(result["error"], status["error"]);
 }
 
+/// The Claude Code gateway waits in the module. When its run is cancelled during the
+/// wait, the request stays refused: a `NoRun` answer would let the gateway send it on an
+/// account of its own choosing, past the capacity routing refused.
+#[tokio::test]
+async fn routing_capacity_gateway_wait_stays_refused_when_its_run_ends() {
+    let (f, binding, session, fake) = started(false).await;
+    let sample = crate::routing::tests::capacity_refusal_sample();
+    let reset = sample["detail"]["reset_at_ms"].as_u64().unwrap();
+    f.clock.store(reset - 300, SeqCst);
+    *fake.answer.lock().unwrap() = Err(sample);
+    let run = f.runner.active_run_id(&session).unwrap();
+    let relay = f.runner.store.routing.read().unwrap().clone().unwrap();
+    let wait = f.runner.admit_account_until_capacity(
+        &session,
+        "anthropic",
+        "opus",
+        None,
+        None,
+        std::future::pending::<()>(),
+    );
+    let cancel = async {
+        let paused = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while relay.capacity_pause(&session, &run).is_none() {
+            assert!(
+                tokio::time::Instant::now() < paused,
+                "the gateway never paused"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let reply = f
+            .call(&binding, "run.cancel", json!({"run_id":run}))
+            .await
+            .unwrap();
+        assert_eq!(reply, "ack");
+    };
+    let (admission, ()) = tokio::join!(wait, cancel);
+    assert_eq!(
+        admission,
+        Admission::Unavailable(crate::routing::CAPACITY_WAIT_ENDED)
+    );
+}
+
 #[tokio::test]
 async fn routing_capacity_explicit_run_stop_does_not_invite_a_retry() {
     for state in ["cancelled", "interrupted"] {
