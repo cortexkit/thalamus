@@ -284,7 +284,7 @@ export type MarkerAnswer = {
 // `fork_session` names a fork of the head (head/forks.ts) the question or report is for:
 // the module then answers from the fork's own admission, the head's account frozen when
 // the fork was prepared.
-export type RoutingBody = ({ op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; candidates?: unknown; refusals?: true }
+export type RoutingBody = ({ op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; candidates?: unknown; refusals?: true; waits_for_capacity?: true }
   | { op: "report"; sequence: number; report: unknown }) & { fork_session?: string; run_id?: string };
 
 // POST /pi/fork/take: what the module asks of one attempt of a fork's question

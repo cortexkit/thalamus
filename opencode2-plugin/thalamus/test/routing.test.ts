@@ -106,6 +106,23 @@ test("a plugin that asks for refusals is told of one, and no other plugin is", a
   assert.equal(await handle.accountFor({ ...request, refusals: true }), null);
 });
 
+test("a plugin that waits out a capacity cap says so, and is told the cap is full with when to ask again", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const full = { choice: null, refused: { code: "concurrency_full", routing_code: "no_route", resets_at_ms: 1_800_000_060_000 } };
+  installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => { bodies.push(body); return full; }));
+  const handle = handleFor("ses_a");
+  const request = { provider: "anthropic", modelId: "m", refusals: true };
+  assert.deepEqual(await handle.accountFor({ ...request, waits_for_capacity: true, request_id: "req_1" } as typeof request), {
+    refused: { code: "concurrency_full", routing_code: "no_route", resets_at_ms: 1_800_000_060_000 },
+  });
+  // The flag goes to the module; the plugin's own request id does not, so each ask is a
+  // new question for routing.
+  assert.deepEqual(bodies[0], { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true });
+  // Only exactly `true` says the plugin waits.
+  await handle.accountFor({ ...request, waits_for_capacity: "yes" as unknown as boolean } as typeof request);
+  assert.equal("waits_for_capacity" in bodies[1]!, false);
+});
+
 test("reports are numbered per session in the order they were made", async () => {
   const bodies: Record<string, unknown>[] = [];
   installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => { bodies.push(body); return {}; }));

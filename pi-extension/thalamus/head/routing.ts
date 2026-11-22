@@ -29,7 +29,12 @@ export const MAX_DEADLINE_MS = 2000;
 // request goes to.
 // The warm credential avoids an account switch that would rewrite the conversation's prompt cache.
 // It is spelled `warm_credential`, as common-auth's routing helper puts it on the request.
-export type AccountRequest = { provider?: string; modelId?: string; warm_credential?: string; candidates?: unknown; refusals?: boolean };
+// A plugin that waits out a full routing capacity cap itself marks its asks
+// `waits_for_capacity: true`, as common-auth's `askRoutingUntilCapacity` does, and asks
+// again at the time the refusal names; each ask reaches routing as a new question. Only
+// such an ask is told `concurrency_full`; any other gets the final refusal, so a plugin
+// that would read an unknown code as silence never sends past the cap.
+export type AccountRequest = { provider?: string; modelId?: string; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -59,10 +64,11 @@ function valid(choice: RoutingChoice | null | undefined): choice is RoutingChoic
 export type RoutingRefusal = {
   refused: { code: string; routing_code?: string; reason?: string; retry_after_secs?: number; resets_at_ms?: number };
 };
-const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "account_selection_final"];
+const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "account_selection_final", "concurrency_full"];
 
 // The module's `refused` answer as the plugin gets it: only the members above, each
-// checked, and nothing at all unless it names one of the three codes.
+// checked, and nothing at all unless it names one of the codes above. `concurrency_full`
+// (routing's capacity cap is full) always carries `resets_at_ms`, when to ask again.
 function refusal(refused: unknown): RoutingRefusal | null {
   if (typeof refused !== "object" || refused === null) return null;
   const { code, routing_code, reason, retry_after_secs, resets_at_ms } = refused as Record<string, unknown>;
@@ -152,6 +158,7 @@ export function installRouting({ session, turnNotes = () => [], cache = () => un
             { op: "account_for", provider: request?.provider, model: request?.modelId, ...(asks ? { refusals: true as const } : {}),
               ...(typeof request?.warm_credential === "string" && request.warm_credential ? { warm_credential: request.warm_credential } : {}),
               ...(request?.candidates === undefined ? {} : { candidates: request.candidates }),
+              ...(request?.waits_for_capacity === true ? { waits_for_capacity: true as const } : {}),
               ...named },
             wait,
           );

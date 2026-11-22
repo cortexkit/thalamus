@@ -102,6 +102,20 @@ test("a_plugin_that_asks_for_refusals_is_told_of_one_and_no_other_plugin_is", as
   assert.equal(await handle.accountFor({ ...request, refusals: true }), null);
 });
 
+test("a_plugin_that_waits_out_a_capacity_cap_says_so_and_is_told_when_to_ask_again", async () => {
+  const refused = { code: "concurrency_full", routing_code: "no_route", resets_at_ms: 1_800_000_060_000 };
+  const r = rig(() => ({ choice: null, refused }));
+  const handle = routing("attached")!;
+  const request = { provider: "anthropic", modelId: "m", refusals: true };
+  assert.deepEqual(await handle.accountFor({ ...request, waits_for_capacity: true, request_id: "req_1" } as typeof request), { refused });
+  // The flag goes to the module; the plugin's own request id does not, so each ask is a
+  // new question for routing.
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true });
+  // Only exactly `true` says the plugin waits.
+  await handle.accountFor({ ...request, waits_for_capacity: "yes" as unknown as boolean } as typeof request);
+  assert.deepEqual(r.requests[1].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true });
+});
+
 test("an_unattached_session_gets_no_handle_and_a_bad_or_failed_answer_is_null", async () => {
   rig(() => ({ choice: { account_id: 7 } }));
   assert.equal(routing("elsewhere"), null);

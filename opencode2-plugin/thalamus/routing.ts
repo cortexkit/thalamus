@@ -23,7 +23,12 @@ const ROUTING = "/oc2/routing";
 // request goes to, and how long it can wait out a held account.
 // The warm credential avoids an account switch that would rewrite the conversation's prompt cache.
 // It is spelled `warm_credential`, as common-auth's routing helper puts it on the request.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean };
+// A plugin that waits out a full routing capacity cap itself marks its asks
+// `waits_for_capacity: true`, as common-auth's `askRoutingUntilCapacity` does, and asks
+// again at the time the refusal names; each ask reaches routing as a new question. Only
+// such an ask is told `concurrency_full`; any other gets the final refusal, so a plugin
+// that would read an unknown code as silence never sends past the cap.
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -160,10 +165,11 @@ function valid(choice: RoutingChoice | null | undefined): choice is RoutingChoic
 export type RoutingRefusal = {
   refused: { code: string; routing_code?: string; reason?: string; retry_after_secs?: number; resets_at_ms?: number };
 };
-const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "account_selection_final"];
+const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "account_selection_final", "concurrency_full"];
 
 // The module's `refused` answer as the plugin gets it: only the members above, each
-// checked, and nothing at all unless it names one of the three codes.
+// checked, and nothing at all unless it names one of the codes above. `concurrency_full`
+// (routing's capacity cap is full) always carries `resets_at_ms`, when to ask again.
 function refusal(refused: unknown): RoutingRefusal | null {
   if (typeof refused !== "object" || refused === null) return null;
   const { code, routing_code, reason, retry_after_secs, resets_at_ms } = refused as Record<string, unknown>;
@@ -215,6 +221,7 @@ export function installRouting(call: ModuleCall) {
           if (request?.candidates !== undefined) body.candidates = request.candidates;
           const asks = request?.refusals === true;
           if (asks) body.refusals = true;
+          if (request?.waits_for_capacity === true) body.waits_for_capacity = true;
           const reply = await call(ROUTING, body, deadline(options));
           if (valid(reply?.choice)) return reply.choice;
           return asks ? refusal(reply?.refused) : null;
