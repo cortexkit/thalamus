@@ -7,7 +7,6 @@ async fn real_pi_head_tool_versions() {
     let f = fixture();
     let runner = &f.endpoint.runner;
     let harness = crate::pi_head::HARNESS;
-    runner.enable_tool_versions_for_test(harness);
     let tools = Tools {
         provider: "aft",
         versioned: "bash",

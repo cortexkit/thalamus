@@ -328,10 +328,6 @@ pub const OPS: &[&str] = &[
     ops::SESSION_FLUSH_PREFIX,
 ];
 
-// Keep tool version controls off until clients can read them and hosts can serve
-// the tool_versions group. Dispatch and refusal recording are always on.
-const TOOL_VERSIONS_PI: bool = false;
-
 /// Pi's optional groups, each declared once both its host and extension halves serve
 /// it on real Pi. Core adopts a person-started head with the plan it answered at attach
 /// and sends it turns in the default queue delivery; `plans` and `adopt` are what core
@@ -413,6 +409,7 @@ pub const GROUPS_PI: &[&str] = &[
     // in effect and records `pending_failure`, and a failed `required` change stops the
     // starting run, which ends `error` with `host_relaunch_failed`.
     groups::SESSION_CHANGE,
+    groups::TOOL_VERSIONS,
     groups::REFRESH_RELAUNCH,
     // Each tool call's key is `<assistant entry id>/<call id>`, as on OpenCode 2, since a
     // model may reuse a call id in a later step. The extension sends that key when it runs
@@ -597,8 +594,6 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_FORK_END,
 ];
 
-const TOOL_VERSIONS_OPENCODE2: bool = false;
-
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
 /// for a session on the shared OpenCode 2 server. A group joins this list only once its
 /// OpenCode 2 path is built: held calls and structured output read OpenCode 1's message
@@ -697,6 +692,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // can't install stays pending, and a failed `required` one stops the run with
     // `host_relaunch_failed`.
     groups::SESSION_CHANGE,
+    groups::TOOL_VERSIONS,
     groups::REFRESH_RELAUNCH,
     // A change under `notes_until_rebuild` keeps each request's system text and tools as
     // they were, so the prompt cache holds, and the plugin places a plan note after the
@@ -803,6 +799,8 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_FORK_END,
 ];
 
+// Keep this off until the Claude Code gateway can install a newer minor tool definition
+// before the first model request at a boundary that would apply a deferred plan change.
 const TOOL_VERSIONS_CLAUDE_CODE: bool = false;
 
 /// Claude Code's groups: what its host serves end to end for a session it starts as its
@@ -1934,7 +1932,7 @@ pub struct Runner {
     /// test set it otherwise (`Runner::set_host_parts`).
     host_parts: std::sync::atomic::AtomicBool,
     #[cfg(test)]
-    tool_versions_for_test: Mutex<std::collections::BTreeSet<String>>,
+    claude_code_tool_versions_for_test: std::sync::atomic::AtomicBool,
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
@@ -2327,7 +2325,7 @@ impl Runner {
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
             #[cfg(test)]
-            tool_versions_for_test: Mutex::default(),
+            claude_code_tool_versions_for_test: Default::default(),
             submitted: Mutex::default(),
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
@@ -2448,29 +2446,26 @@ impl Runner {
     }
 
     pub(crate) fn tool_versions_on(&self, harness: &str) -> bool {
-        #[cfg(test)]
-        if self
-            .tool_versions_for_test
-            .lock()
-            .unwrap()
-            .contains(harness)
-        {
-            return true;
-        }
         match harness {
-            crate::pi_head::HARNESS => TOOL_VERSIONS_PI,
-            crate::opencode2::HARNESS => TOOL_VERSIONS_OPENCODE2,
-            crate::claude_code::HARNESS => TOOL_VERSIONS_CLAUDE_CODE,
+            crate::pi_head::HARNESS | crate::opencode2::HARNESS => true,
+            crate::claude_code::HARNESS => {
+                #[cfg(test)]
+                if self
+                    .claude_code_tool_versions_for_test
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return true;
+                }
+                TOOL_VERSIONS_CLAUDE_CODE
+            }
             _ => false,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn enable_tool_versions_for_test(&self, harness: &str) {
-        self.tool_versions_for_test
-            .lock()
-            .unwrap()
-            .insert(harness.into());
+    pub(crate) fn enable_claude_code_tool_versions_for_test(&self) {
+        self.claude_code_tool_versions_for_test
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Turns [`HOST_PARTS`] on or off for this runner alone, so one test build can check

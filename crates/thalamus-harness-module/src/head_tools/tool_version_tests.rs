@@ -244,14 +244,14 @@ fn remove_aft_tool_item(plan: &mut Value, keep_provider: bool) {
 }
 
 #[tokio::test]
-async fn refresh_refetch_validates_the_switch_and_the_replacement_plan() {
+async fn refresh_refetch_validates_its_shape_and_the_replacement_plan() {
     let hosted = versioned_bash().await;
     let (owner, plan) = refresh_owner(&hosted).await;
     let refresh = |params| call_as(&hosted.runner, &owner, "session.refresh", params);
     let mut request = json!({"generation": 1, "policy": "immediately", "plan": plan});
     let before = plan_reads(&hosted);
 
-    for invalid in [json!(["aft"]), json!(null), json!("aft")] {
+    for invalid in [json!(["outside-the-plan"]), json!(null), json!("aft")] {
         request["refetch"] = invalid;
         let refused = refresh(request.clone()).await.unwrap_err();
         assert_eq!(refused.code, "invalid_params");
@@ -266,9 +266,6 @@ async fn refresh_refetch_validates_the_switch_and_the_replacement_plan() {
     assert_eq!(refresh(request).await.unwrap(), accepted);
     assert_eq!(plan_reads(&hosted), before);
 
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     let mut replacement = plan;
     remove_aft_tool_item(&mut replacement, false);
     replacement["system_text_items"]
@@ -294,9 +291,6 @@ async fn refresh_refetch_reads_each_item_once_and_repeats_only_the_same_request(
     let admission = &admission[admission.len() - 2..];
     hosted
         .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
-    hosted
-        .runner
         .warm_tool_catalogs_for_test(&hosted.reference, hosted.runner.now())
         .await;
     let before = plan_reads(&hosted).len();
@@ -318,9 +312,6 @@ async fn refresh_refetch_reads_each_item_once_and_repeats_only_the_same_request(
 async fn refresh_refetch_keeps_the_pending_surface_when_a_named_read_fails() {
     let hosted = versioned_bash().await;
     let (owner, plan) = refresh_owner(&hosted).await;
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     let refresh = |params| call_as(&hosted.runner, &owner, "session.refresh", params);
     version(&hosted.provider, "bash", 3, 0);
     let mut request = json!({"generation": 1, "policy": "on_prefix_rebuild", "plan": plan,
@@ -362,9 +353,6 @@ async fn refresh_refetch_keeps_the_pending_surface_when_a_named_read_fails() {
 async fn refresh_refetch_reports_a_failed_named_optional_catalog() {
     let hosted = versioned_bash().await;
     let (owner, mut plan) = refresh_owner(&hosted).await;
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     remove_aft_tool_item(&mut plan, true);
     let aft = plan["system_text_items"]
         .as_array_mut()
@@ -391,7 +379,7 @@ async fn refresh_refetch_reports_a_failed_named_optional_catalog() {
 }
 
 #[tokio::test]
-async fn refresh_refetch_switch_preserves_legacy_schema_refresh() {
+async fn tool_versions_preserves_legacy_schema_refresh() {
     let hosted = hosted_with_catalog(
         |provider| Arc::new(Slow(provider)),
         |provider| {
@@ -414,9 +402,6 @@ async fn refresh_refetch_switch_preserves_legacy_schema_refresh() {
     let expected_digest =
         cortexkit_role_tool_provider::catalog::composition_digest(&expected_tools).unwrap();
 
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     let reply = call_as(
         &hosted.runner,
         &owner,
@@ -457,9 +442,6 @@ async fn refresh_refetch_takes_the_named_major_only_at_the_requested_rung() {
     .await;
     hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
     let (owner, plan) = refresh_owner(&hosted).await;
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
 
     version(&hosted.provider, "bash", 3, 0);
     version(&hosted.provider, "edit", 1, 0);
@@ -579,9 +561,6 @@ fn advance_catalog(hosted: &Hosted) -> String {
 async fn reconcile_run_start_consumes_no_provider_traffic() {
     let hosted = versioned_bash().await;
     advance_catalog(&hosted);
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     assert!(!route_point(&hosted, "p/first").await);
     assert!(route_point(&hosted, "p/second").await);
     let before = plan_reads(&hosted);
@@ -607,9 +586,6 @@ async fn reconcile_discovery_a_hung_provider_does_not_delay_the_first_request() 
 
     let hosted = versioned_bash().await;
     advance_catalog(&hosted);
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     *hosted.provider.catalog_gate.lock().unwrap() = Some(gate.clone());
     let runner = hosted.runner.clone();
@@ -669,12 +645,7 @@ async fn reconcile_discovery_uses_exact_requests_and_commits_pins_only_on_confir
     };
 
     assert!(!route_point(&hosted, "p/first").await);
-    assert!(!route_point(&hosted, "p/disabled").await);
-    warm(0).await;
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
-    assert!(!route_point(&hosted, "p/disabled").await);
+    assert!(!route_point(&hosted, "p/first").await);
     assert_eq!(plan_reads(&hosted), admission);
 
     let offer = |hosted: &Hosted| {
@@ -801,9 +772,6 @@ async fn reconcile_discovery_uses_exact_requests_and_commits_pins_only_on_confir
 async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
     let hosted = versioned_bash().await;
     bind_and_start_run(&hosted).await;
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     route_point(&hosted, "p/original").await;
     let first = |mid: &str| First::Transcript {
         mid: Some(mid.into()),
@@ -853,9 +821,7 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
     );
 
     session.harness = crate::claude_code::HARNESS.to_owned();
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::claude_code::HARNESS);
+    hosted.runner.enable_claude_code_tool_versions_for_test();
     store
         .write(&hosted.reference, |tx| {
             tx.put_session(&session, crate::now().0)
@@ -976,9 +942,6 @@ fn changes(frames: Vec<Value>) -> Vec<Value> {
 async fn a_failed_tool_changed_insert_rolls_back_the_call_outcome() {
     let hosted = versioned_bash().await;
     bind_and_start_run(&hosted).await;
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     let detail = bump_bash(&hosted);
     let record = ToolCallRecord {
         call_key: REFUSED_KEY.into(),
@@ -1045,9 +1008,6 @@ async fn a_failed_tool_changed_insert_rolls_back_the_call_outcome() {
 async fn a_major_refusal_wakes_a_live_subscriber_with_one_tool_changed() {
     let hosted = versioned_bash().await;
     let binding = bind_and_start_run(&hosted).await;
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     let detail = bump_bash(&hosted);
     let mut live = hosted.runner.subscribe(&binding, &json!({})).await.unwrap();
     let receive = async {
@@ -1077,16 +1037,33 @@ async fn a_major_refusal_wakes_a_live_subscriber_with_one_tool_changed() {
 }
 
 #[tokio::test]
-async fn with_tool_versions_off_a_major_refusal_has_no_tool_changed() {
+async fn claude_code_without_tool_versions_refuses_refetch_and_keeps_major_refusals_private() {
     let hosted = versioned_bash().await;
     let binding = bind_and_start_run(&hosted).await;
-    for harness in [
-        crate::pi_head::HARNESS,
-        crate::opencode2::HARNESS,
-        crate::claude_code::HARNESS,
-    ] {
-        assert!(!hosted.runner.tool_versions_on(harness));
-    }
+    // Reuse the stand-in tool dispatch while exercising the shared runner's decisions
+    // for a stored Claude Code session.
+    let mut session = hosted.runner.session(&hosted.reference).unwrap().unwrap();
+    session.harness = crate::claude_code::HARNESS.to_owned();
+    Store::open(hosted.store.clone())
+        .unwrap()
+        .write(&hosted.reference, |tx| {
+            tx.put_session(&session, crate::now().0)
+        })
+        .unwrap();
+    let before = plan_reads(&hosted);
+    let refused = call_as(
+        &hosted.runner,
+        &binding,
+        "session.refresh",
+        json!({"generation": 1, "policy": "immediately", "plan": head_plan(false, false, false),
+            "refetch": ["aft"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "invalid_params");
+    assert_eq!(refused.detail, Some(json!({"field": "refetch"})));
+    assert_eq!(plan_reads(&hosted), before);
+
     let detail = bump_bash(&hosted);
     let mut live = hosted.runner.subscribe(&binding, &json!({})).await.unwrap();
     let cursor = live.after.as_ref().unwrap().to_head();
@@ -1116,9 +1093,6 @@ fn a_major_refusal_is_done_and_never_resent_after_the_store_reopens() {
         runtime.block_on(async {
             let hosted = versioned_bash().await;
             let binding = bind_and_start_run(&hosted).await;
-            hosted
-                .runner
-                .enable_tool_versions_for_test(crate::pi_head::HARNESS);
             let cursor = hosted
                 .runner
                 .subscribe(&binding, &json!({}))
@@ -1193,9 +1167,6 @@ fn a_major_refusal_is_done_and_never_resent_after_the_store_reopens() {
         );
         assert_eq!(record.dispatches, 1);
         assert_eq!(tool_changes(&store), 1);
-        let mut off = runner.subscribe(&binding, &json!({"from": cursor})).await.unwrap();
-        assert!(changes(runner.poll(&mut off).unwrap()).is_empty());
-        runner.enable_tool_versions_for_test(crate::pi_head::HARNESS);
         let mut replayed = None;
         for _ in 0..2 {
             let mut replay = runner.subscribe(&binding, &json!({"from": cursor})).await.unwrap();
@@ -1242,9 +1213,6 @@ async fn write_store_for_tool_version_downgrade() {
     );
     let hosted = versioned_bash().await;
     bind_and_start_run(&hosted).await;
-    hosted
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
 
     const LEGACY_KEY: &str = "msg_1/read";
     hosted.provider.tool_replies.lock().unwrap().insert(

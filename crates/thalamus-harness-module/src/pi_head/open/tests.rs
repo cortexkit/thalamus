@@ -4743,9 +4743,6 @@ async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
     use cortexkit_role_tool_provider::catalog::ToolVersion;
 
     let f = fixture();
-    f.endpoint
-        .runner
-        .enable_tool_versions_for_test(crate::pi_head::HARNESS);
     let bash = ("aft".into(), "bash".into());
     f.provider
         .tool_versions

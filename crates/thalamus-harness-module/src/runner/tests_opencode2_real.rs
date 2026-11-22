@@ -3430,8 +3430,6 @@ async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
     use cortexkit_role_tool_provider::catalog::ToolVersion;
 
     let rig = Rig::start_claude("real-opencode2-plan-notes-route").await;
-    rig.runner
-        .enable_tool_versions_for_test(crate::opencode2::HARNESS);
     let edit = ("aft".into(), "edit".into());
     rig.provider
         .tool_versions

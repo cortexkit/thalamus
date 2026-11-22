@@ -80,6 +80,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "delivery_order",
         "template_datetime",
         "session_change",
+        "tool_versions",
         "refresh_relaunch",
         "call_identity",
         "run_tool_calls",

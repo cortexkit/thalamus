@@ -17,9 +17,7 @@ fn start(send_id: &str) -> Value {
         "model": {"provider": "anthropic", "model": "claude-opus-5-5"}})
 }
 
-/// Each `role.describe` as this module served it before `extensions` and `step_hooks`
-/// became members of the contract's own description (llm-runner 0.8.31), recorded from
-/// the build before that change with the module's version written as `<v>`.
+/// Each `role.describe` byte fixture, with the module's version written as `<v>`.
 fn recorded(name: &str) -> &'static str {
     match name {
         "opencode2-served" => include_str!("fixtures/describe/opencode2-served.json"),
@@ -45,12 +43,10 @@ fn unversioned(text: &str) -> String {
     )
 }
 
-/// Moving `extensions` and `step_hooks` into the contract's typed description changes
-/// no byte any host's `role.describe` serves, with turn notes named either way. The
-/// dispatched recording was made with the note switch off, so the runner serving it here
-/// has the switch off; the switch-on bytes are the `-cleared` recordings.
+/// Pin the wire bytes with turn notes named either way. The dispatched fixture uses
+/// the note switch off; the switch-on bytes are the `-cleared` fixtures.
 #[tokio::test]
-async fn every_role_describe_serves_the_bytes_it_served_before_its_extensions_were_typed() {
+async fn every_role_describe_matches_the_pinned_wire_bytes() {
     let f = fixture();
     f.runner.set_turn_system_cleared(false);
     let served = f
@@ -96,6 +92,31 @@ async fn every_role_describe_serves_the_bytes_it_served_before_its_extensions_we
         ("fallback-all-limits", describe_with(all_limits).to_string()),
     ] {
         assert_eq!(unversioned(&now), recorded(name), "{name}");
+    }
+}
+
+#[test]
+fn tool_versions_is_declared_with_session_change_and_live_events_on_supported_hosts() {
+    use cortexkit_role_llm_runner::describe::RoleDescribe;
+
+    for (harness, description, expected) in [
+        (crate::opencode2::HARNESS, describe_opencode2(), true),
+        (crate::pi_head::HARNESS, describe_pi(), true),
+        (crate::claude_code::HARNESS, describe_claude_code(), false),
+        ("fallback", describe(), false),
+    ] {
+        check_describe(&description).expect("the describe fails the consumer check");
+        let description: RoleDescribe = serde_json::from_value(description).unwrap();
+        assert_eq!(
+            description.declares(groups::TOOL_VERSIONS),
+            expected,
+            "{harness}"
+        );
+        if expected {
+            for required in [groups::SESSION_CHANGE, groups::LIVE_EVENTS] {
+                assert!(description.declares(required), "{harness} needs {required}");
+            }
+        }
     }
 }
 

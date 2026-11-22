@@ -7,7 +7,6 @@ async fn real_opencode2_tool_versions() {
     let rig = Rig::start_claude("real-opencode2-tool-versions").await;
     let binding = rig.binding("ses_toolversions");
     let harness = crate::opencode2::HARNESS;
-    rig.runner.enable_tool_versions_for_test(harness);
     let tools = Tools {
         provider: "aft",
         versioned: "bash",

@@ -166,12 +166,29 @@ fn module_tools(f: &Fixture) -> Arc<HeadTools> {
     )
 }
 
-/// Recorded sessions do not need provider routes until a call or a late-results read
-/// uses one. Daemon-ended scopes may still belong to locally live session records.
+/// Recorded sessions alone do not open provider routes at startup. Daemon-ended scopes
+/// may still belong to locally live session records.
 #[tokio::test(start_paused = true)]
 async fn module_start_with_many_recorded_sessions_opens_no_provider_routes_until_use() {
     let (f, provider) = notifying_fixture();
     let (reference, bound) = idle_session(&f).await;
+    // The turn that created the fixture queues catalog discovery when it ends. Let that
+    // work finish before measuring routes opened by startup alone.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let ready = f
+                .runner
+                .store
+                .snapshot(&reference, |tx| tx.ready_catalog_evaluation())
+                .unwrap();
+            if ready.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the setup run's catalog discovery must finish");
     let original = f.runner.session(&reference).unwrap().unwrap();
     for index in 1..32 {
         let mut record = original.clone();
@@ -204,7 +221,7 @@ async fn module_start_with_many_recorded_sessions_opens_no_provider_routes_until
     assert_eq!(
         provider.route_opens.lock().unwrap().len(),
         0,
-        "module start opened provider routes without a call or a late-results read"
+        "module start opened provider routes for idle recorded sessions"
     );
     f.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),

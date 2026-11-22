@@ -190,11 +190,6 @@ impl Runner {
     /// Queue a background read for a future fold. No caller waits for this task, and no
     /// session guard is passed to it.
     pub(super) fn queue_tool_discovery(&self, reference: &str) {
-        if !self.tool_versions_on(crate::opencode2::HARNESS)
-            && !self.tool_versions_on(crate::pi_head::HARNESS)
-        {
-            return;
-        }
         let Some(runner) = self.self_ref.upgrade() else {
             return;
         };
@@ -527,8 +522,6 @@ mod tests {
         let current = f.runner.surface_on_record(&reference).unwrap();
         let old_digest = digests("", &current["tools"]).0;
 
-        f.runner
-            .enable_tool_versions_for_test(crate::opencode2::HARNESS);
         f.provider
             .tool_versions
             .lock()
@@ -642,8 +635,6 @@ mod tests {
         let run_id = sent["run_id"].as_str().unwrap();
         let reference = owner().session_ref().unwrap();
         let surface = f.runner.surface_on_record(&reference).unwrap();
-        f.runner
-            .enable_tool_versions_for_test(crate::opencode2::HARNESS);
         f.provider
             .tool_versions
             .lock()

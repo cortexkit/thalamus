@@ -16,6 +16,7 @@ fn routing_capabilities_follow_role_describe_groups() {
         (groups::MAX_OUTPUT_TOKENS, &[OutputCap][..]),
         (groups::NO_TOOLS, &[OneOff][..]),
         (groups::SUBMIT_STREAMED_SIBLINGS, &[][..]),
+        (groups::TOOL_VERSIONS, &[][..]),
     ] {
         assert_eq!(routing_capabilities(&[group], true), expected, "{group}");
     }
