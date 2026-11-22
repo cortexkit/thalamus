@@ -11,7 +11,12 @@ use crate::native_tools::{fetch_plan_catalog, probe_plan_catalog};
 use super::session_change::{due_in_place, PendingPlan, HOST_TOOLS};
 use super::{Refusal, Runner, SessionRecord, Shared};
 
-pub(super) const PROBE_INTERVAL_MS: u64 = 10 * 60 * 1000;
+// Each probe opens and closes its own provider route, because catalog reads are scoped to
+// the session. Once an hour keeps that to a few route opens per provider per session a
+// day. A tool's new compatible minor version isn't urgent: every `session.refresh` from
+// the session's owner reads its providers' catalogs in full and takes such a version
+// anyway.
+pub(super) const PROBE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {

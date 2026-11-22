@@ -724,13 +724,13 @@ async fn reconcile_discovery_uses_exact_requests_and_commits_pins_only_on_confir
 
     hosted.provider.full_catalog_down.lock().unwrap().clear();
     let before = plan_reads(&hosted).len();
-    warm(9).await;
+    warm(59).await;
     assert_eq!(
         plan_reads(&hosted).len(),
         before,
-        "failed reads also use the ten-minute probe allowance"
+        "failed reads also use the hourly probe allowance"
     );
-    warm(10).await;
+    warm(60).await;
     assert!(route_point(&hosted, "p/failed_install").await);
     let offered = offer(&hosted)
         .await
@@ -761,7 +761,7 @@ async fn reconcile_discovery_uses_exact_requests_and_commits_pins_only_on_confir
         .await
         .unwrap();
     assert_pin(&hosted, "msg_1/backed-out", &old_pin);
-    warm(20).await;
+    warm(120).await;
     assert!(route_point(&hosted, "p/confirmed").await);
     assert!(
         offer(&hosted).await.is_some(),
@@ -787,7 +787,7 @@ async fn reconcile_discovery_uses_exact_requests_and_commits_pins_only_on_confir
     assert_ne!(current.change.tools_digest, original.change.tools_digest);
 
     let before = plan_reads(&hosted).len();
-    warm(30).await;
+    warm(180).await;
     assert!(route_point(&hosted, "p/unchanged").await);
     assert!(offer(&hosted).await.is_none());
     let unchanged = plan_reads(&hosted);
