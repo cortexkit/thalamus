@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 use super::hm::{
     management::{OpenModel, SessionScope},
-    native_tools::{OpenedRoute, Outcome, Provider, Route},
+    native_tools::{OpenedRoute, Outcome, Provider, Route, RouteOpenError},
 };
 use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
@@ -71,6 +71,7 @@ pub struct FakeProvider {
     pub invocation_log: Mutex<Option<std::path::PathBuf>>,
     pub pull_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
     pub late: Mutex<Vec<Value>>,
+    /// Route opens, with the session recorded for dispatch routes only.
     pub opened: Mutex<Vec<(String, Option<String>, SessionScope)>>,
     /// Every project root a session's tools were asked to be served for.
     /// Per module, a tool its default variant leaves out: a request naming no `preset`
@@ -598,14 +599,37 @@ impl Provider for ProviderHandle {
         scope: Option<&SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
         let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
+        self.open_route(module_id, bind.map(|bind| bind.session.as_str()), scope)
+            .await
+    }
+
+    async fn open_catalog(
+        &self,
+        module_id: &str,
+        _bind: &subc_protocol::BindIdentity,
+        scope: &SessionScope,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        self.open_route(module_id, None, scope)
+            .await
+            .map_err(Into::into)
+    }
+}
+
+impl ProviderHandle {
+    async fn open_route(
+        &self,
+        module_id: &str,
+        dispatch_session: Option<&str>,
+        scope: &SessionScope,
+    ) -> Result<OpenedRoute, Outcome> {
         if !self.0.unrecorded.load(std::sync::atomic::Ordering::Relaxed) {
             self.0.opened.lock().unwrap().push((
                 module_id.into(),
-                bind.map(|bind| bind.session.clone()),
+                dispatch_session.map(str::to_owned),
                 scope.clone(),
             ));
         }
-        if bind.is_some() {
+        if dispatch_session.is_some() {
             let gate = self.0.command_open_gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 let _permit = gate.acquire().await.unwrap();

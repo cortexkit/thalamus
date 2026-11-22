@@ -129,6 +129,16 @@ impl Provider for Slow {
         tokio::time::sleep(Duration::from_millis(20)).await;
         self.0.open(module_id, bind, scope).await
     }
+
+    async fn open_catalog(
+        &self,
+        module_id: &str,
+        bind: &subc_protocol::BindIdentity,
+        scope: &crate::management::SessionScope,
+    ) -> Result<OpenedRoute, crate::native_tools::RouteOpenError> {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.0.open_catalog(module_id, bind, scope).await
+    }
 }
 
 /// A session the module hosts, and the tool calls of the host serving it.

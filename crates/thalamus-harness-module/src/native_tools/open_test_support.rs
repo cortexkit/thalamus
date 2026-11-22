@@ -63,15 +63,7 @@ impl Provider for Opening {
         bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, RouteOpenError> {
-        let refusal = if bind.is_none() {
-            self.1
-                .catalog
-                .lock()
-                .unwrap()
-                .as_ref()
-                .filter(|(target, _)| target == module)
-                .map(|(_, refusal)| refusal.clone())
-        } else if module == "aft" {
+        let refusal = if module == "aft" {
             self.1
                 .attempts
                 .lock()
@@ -93,11 +85,30 @@ impl Provider for Opening {
                 refusal: Some(Box::new(refusal)),
             });
         }
-        let mut opened = self
-            .0
-            .open(module, bind, scope)
-            .await
-            .map_err(RouteOpenError::from)?;
+        self.0.open_detailed(module, bind, scope).await
+    }
+
+    async fn open_catalog(
+        &self,
+        module: &str,
+        bind: &subc_protocol::BindIdentity,
+        scope: &crate::management::SessionScope,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        let refusal = self
+            .1
+            .catalog
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(target, _)| target == module)
+            .map(|(_, refusal)| refusal.clone());
+        if let Some(refusal) = refusal {
+            return Err(RouteOpenError {
+                outcome: Outcome::unavailable_for(module),
+                refusal: Some(Box::new(refusal)),
+            });
+        }
+        let mut opened = self.0.open_catalog(module, bind, scope).await?;
         if let Some(error) = self.1.catalog_error.lock().unwrap().clone() {
             opened.route = Arc::new(RefusedCatalog(opened.route, error));
         }

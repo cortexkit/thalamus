@@ -2114,9 +2114,7 @@ impl SessionRecord {
     /// its harness and session id, as its compaction route binds
     /// ([`crate::native_tools::tool_bind`]).
     pub(crate) fn session_bind(&self) -> crate::native_tools::SessionBind {
-        crate::native_tools::SessionBind {
-            identity: subc_protocol::BindIdentity::new(&self.harness, &self.session),
-        }
+        crate::native_tools::SessionBind::new(&self.harness, &self.session)
     }
 
     /// Whether this session's model replies are served cleaned of the tag notation the

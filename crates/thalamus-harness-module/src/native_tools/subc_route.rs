@@ -293,6 +293,7 @@ pub(super) async fn open(
     consumer_capabilities: &[&str],
 ) -> Result<OpenedRoute, super::RouteOpenError> {
     let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
+    let bind = bind.ok_or_else(|| Outcome::unavailable_for(module_id))?;
     let result = timeout(Duration::from_millis(DISCOVERY_MS), async {
         let consumer = Arc::new(
             subc_client_rs::SubcConsumer::connect(connection, Default::default())
@@ -317,9 +318,7 @@ pub(super) async fn open(
                 RouteTarget::ToolProvider {
                     module_id: module_id.into(),
                 },
-                bind.cloned().unwrap_or_else(|| {
-                    BindIdentity::new(super::tool_harness(), "catalog-preflight")
-                }),
+                bind.clone(),
                 scope.selector(),
                 options,
             )

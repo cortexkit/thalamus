@@ -44,10 +44,17 @@ impl Provider for ReadOnlyEcho {
         bind: Option<&BindIdentity>,
         scope: Option<&SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
-        let mut opened = self.0.open(module, bind, scope).await?;
-        if bind.is_none() {
-            opened.route = Arc::new(ReadOnlyCatalog(opened.route));
-        }
+        self.0.open(module, bind, scope).await
+    }
+
+    async fn open_catalog(
+        &self,
+        module: &str,
+        bind: &BindIdentity,
+        scope: &crate::management::SessionScope,
+    ) -> Result<OpenedRoute, crate::native_tools::RouteOpenError> {
+        let mut opened = self.0.open_catalog(module, bind, scope).await?;
+        opened.route = Arc::new(ReadOnlyCatalog(opened.route));
         Ok(opened)
     }
 }

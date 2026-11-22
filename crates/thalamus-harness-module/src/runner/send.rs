@@ -1736,8 +1736,16 @@ impl Runner {
                         Some(json!({"provider": provider, "reason": "unknown_module"})),
                     )
                 })?;
+                let bind = crate::native_tools::SessionBind::new(
+                    binding.harness(),
+                    &binding.identity.session,
+                );
                 let admitted = self
-                    .session_io(session_ref, guard, plan::fetch(&spec, &provider, scope))
+                    .session_io(
+                        session_ref,
+                        guard,
+                        plan::fetch(&spec, &provider, &bind.identity, scope),
+                    )
                     .await??;
                 self.session_io(
                     session_ref,

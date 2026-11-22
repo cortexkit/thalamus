@@ -247,7 +247,12 @@ impl Runner {
                             None,
                         )
                     })?;
-                    let admitted = plan::fetch(&spec, &provider, &selected.scope).await?;
+                    let bind = crate::native_tools::SessionBind::new(
+                        crate::pi_head::HARNESS,
+                        &request.session_id,
+                    );
+                    let admitted =
+                        plan::fetch(&spec, &provider, &bind.identity, &selected.scope).await?;
                     self.admit_step_items(&spec, &request.cwd, None).await?;
                     Ok::<_, Refusal>((selected, spec, admitted))
                 };

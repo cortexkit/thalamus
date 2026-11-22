@@ -47,7 +47,7 @@ async fn applying_each_late_kind_drops_the_held_call() {
             ledger,
             tests::scope(),
             &tests::selections(),
-            None,
+            SessionBind::new(tool_harness(), "s1"),
         )
         .await
         .unwrap();
@@ -149,7 +149,7 @@ async fn a_page_holding_another_sessions_result_is_stored_and_then_acknowledged(
         ledger.clone(),
         tests::scope(),
         &tests::selections(),
-        None,
+        SessionBind::new(tool_harness(), "s1"),
     )
     .await
     .unwrap();
@@ -1082,7 +1082,7 @@ async fn held_calls_share_one_paced_reader_that_wakes_each_on_its_entry() {
         ledger.clone(),
         tests::scope(),
         &tests::selections(),
-        None,
+        SessionBind::new(tool_harness(), "s1"),
     )
     .await
     .unwrap();
@@ -1263,7 +1263,7 @@ async fn a_cancel_while_the_route_opens_stops_the_call() {
         ledger.clone(),
         tests::scope(),
         &tests::selections(),
-        None,
+        SessionBind::new(tool_harness(), "s1"),
     )
     .await
     .unwrap();
@@ -1338,7 +1338,7 @@ async fn a_held_call_takes_the_late_result_in_its_own_modules_custody() {
             ledger,
             tests::scope(),
             &tests::selections(),
-            None,
+            SessionBind::new(tool_harness(), "native"),
         )
         .await
         .unwrap();

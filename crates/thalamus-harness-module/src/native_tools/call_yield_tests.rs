@@ -228,7 +228,7 @@ async fn rig(yielding: Arc<Yielding>) -> Rig {
         ledger.clone(),
         tests::scope(),
         &selections,
-        None,
+        SessionBind::new(tool_harness(), "ses_native"),
     )
     .await
     .unwrap();

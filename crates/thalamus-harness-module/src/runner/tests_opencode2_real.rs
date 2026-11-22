@@ -191,6 +191,15 @@ impl crate::native_tools::Provider for Pushing {
         }
         Ok(opened)
     }
+
+    async fn open_catalog(
+        &self,
+        module_id: &str,
+        bind: &BindIdentity,
+        scope: &crate::management::SessionScope,
+    ) -> Result<crate::native_tools::OpenedRoute, crate::native_tools::RouteOpenError> {
+        self.inner.open_catalog(module_id, bind, scope).await
+    }
 }
 
 impl Rig {

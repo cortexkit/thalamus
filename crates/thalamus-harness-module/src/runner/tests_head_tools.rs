@@ -47,15 +47,7 @@ impl Provider for Notifying {
         bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
-        self.route_opens.lock().unwrap().push(module_id.into());
-        if scope.is_some_and(|scope| self.ended_scopes.lock().unwrap().contains(&scope.scope_ref)) {
-            return Err(Outcome::ProviderError {
-                code: "scope_ended".into(),
-                message: "the daemon ended this scope".into(),
-                detail: Value::Null,
-            });
-        }
-        // A catalog read binds no session.
+        self.record_attempt(module_id, scope)?;
         let (Some(bind), Some(scope)) = (bind, scope) else {
             return self.inner.open(module_id, bind, scope).await;
         };
@@ -67,9 +59,35 @@ impl Provider for Notifying {
         });
         Ok(opened)
     }
+
+    async fn open_catalog(
+        &self,
+        module_id: &str,
+        bind: &subc_protocol::BindIdentity,
+        scope: &crate::management::SessionScope,
+    ) -> Result<OpenedRoute, crate::native_tools::RouteOpenError> {
+        self.record_attempt(module_id, Some(scope))?;
+        self.inner.open_catalog(module_id, bind, scope).await
+    }
 }
 
 impl Notifying {
+    fn record_attempt(
+        &self,
+        module_id: &str,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<(), Outcome> {
+        self.route_opens.lock().unwrap().push(module_id.into());
+        if scope.is_some_and(|scope| self.ended_scopes.lock().unwrap().contains(&scope.scope_ref)) {
+            return Err(Outcome::ProviderError {
+                code: "scope_ended".into(),
+                message: "the daemon ended this scope".into(),
+                detail: Value::Null,
+            });
+        }
+        Ok(())
+    }
+
     /// How many routes to `module` were opened for bound session `session`.
     fn routes(&self, module: &str, session: &str) -> usize {
         let opened = self.opened.lock().unwrap();

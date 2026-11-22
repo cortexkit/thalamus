@@ -516,7 +516,7 @@ fn stale(differences: Vec<Value>) -> Refusal {
     )
 }
 
-/// Fetch every plan item from its provider under the session's scope, within
+/// Fetch every plan item under the session's tool route identity and scope, within
 /// [`ADMISSION_DEADLINE`], and check what came back against the composition. A provider's
 /// system text item rides the same request as its tool item, so the text's `tool_names`
 /// name exactly the tools that reply serves; a text item whose provider has no tool item
@@ -524,14 +524,16 @@ fn stale(differences: Vec<Value>) -> Refusal {
 pub async fn fetch(
     plan: &PlanSpec,
     provider: &Arc<dyn Provider>,
+    bind: &subc_protocol::BindIdentity,
     scope: &crate::management::SessionScope,
 ) -> Result<Admitted, Refusal> {
-    fetch_with_refetch(plan, provider, scope, &[]).await
+    fetch_with_refetch(plan, provider, bind, scope, &[]).await
 }
 
 pub(super) async fn fetch_with_refetch(
     plan: &PlanSpec,
     provider: &Arc<dyn Provider>,
+    bind: &subc_protocol::BindIdentity,
     scope: &crate::management::SessionScope,
     refetch: &[String],
 ) -> Result<Admitted, Refusal> {
@@ -552,7 +554,7 @@ pub(super) async fn fetch_with_refetch(
         async move {
             match tokio::time::timeout_at(
                 deadline,
-                fetch_catalog(&provider, &module, &scope, request),
+                fetch_catalog(&provider, &module, bind, &scope, request),
             )
             .await
             {

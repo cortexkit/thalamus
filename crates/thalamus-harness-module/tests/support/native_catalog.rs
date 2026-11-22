@@ -81,7 +81,7 @@ impl Provider for Providers {
         bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
-        assert!(bind.is_none());
+        assert!(bind.is_some());
         assert!(scope.is_some());
         if let Some(error) = self.open_errors.get(module_id) {
             return Err(error.clone());

@@ -237,7 +237,7 @@ pub trait Provider: Send + Sync {
         Ok(Vec::new())
     }
     /// Open a route to tool module `module_id` under `scope`, bound for one session as
-    /// `bind` says ([`tool_bind`]), or for no session (a catalog read) when it's `None`.
+    /// `bind` says ([`tool_bind`]). Daemon-backed routes require a bind identity.
     async fn open(
         &self,
         module_id: &str,
@@ -256,6 +256,17 @@ pub trait Provider: Send + Sync {
         self.open(module_id, bind, scope).await.map_err(Into::into)
     }
 
+    /// Open a catalog route as the session's own route. A provider stand-in can
+    /// distinguish catalog opens from dispatch opens here, not by their bind identity.
+    async fn open_catalog(
+        &self,
+        module_id: &str,
+        bind: &subc_protocol::BindIdentity,
+        scope: &crate::management::SessionScope,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        self.open_detailed(module_id, Some(bind), Some(scope)).await
+    }
+
     /// Open a fork route, which cannot accept held or yielded replies. The default
     /// is for stand-ins that advertise no opt-ins. A daemon-backed provider must
     /// override it so the route-open request does not advertise support for held
@@ -270,10 +281,10 @@ pub trait Provider: Send + Sync {
     }
 }
 
-/// The harness name a tool route binds with when it is for no hosted session (a plan's
-/// catalog read) or its session's identity isn't recorded: OpenCode 2, the module's
-/// default harness. A tool module may trust a (module, harness) pair, and every session
-/// with a recorded identity binds its own harness instead ([`tool_bind`]).
+/// The harness name a tool route binds with when its session's identity isn't recorded:
+/// OpenCode 2, the module's default harness. A tool module may trust a (module, harness)
+/// pair, and every session with a recorded identity binds its own harness instead
+/// ([`tool_bind`]).
 pub(crate) fn tool_harness() -> &'static str {
     crate::opencode2::HARNESS
 }
@@ -283,6 +294,14 @@ pub(crate) fn tool_harness() -> &'static str {
 #[derive(Clone, Debug)]
 pub struct SessionBind {
     pub identity: subc_protocol::BindIdentity,
+}
+
+impl SessionBind {
+    pub(crate) fn new(harness: &str, session: &str) -> Self {
+        Self {
+            identity: subc_protocol::BindIdentity::new(harness, session),
+        }
+    }
 }
 
 /// The identity a session's tool and command routes bind with, to every module: the
@@ -748,12 +767,13 @@ fn catalog_cache_key(module_id: &str, request: &CatalogRequest) -> CatalogCacheK
 pub(crate) async fn fetch_plan_catalog(
     provider: &Arc<dyn Provider>,
     module_id: &str,
+    bind: &subc_protocol::BindIdentity,
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
 ) -> Result<PlanCatalogAnswer, OpenSessionError> {
     // Plan admission reports the catalog's refusal by name; legacy discovery
     // keeps its existing unavailable/refused distinction.
-    let wire: Value = fetch_catalog_inner(provider, module_id, scope, request, true).await?;
+    let wire: Value = fetch_catalog_inner(provider, module_id, bind, scope, request, true).await?;
     let invalid = |field: &str| OpenSessionError::NativeCatalogRefused {
         module_id: module_id.into(),
         code: field.into(),
@@ -799,6 +819,7 @@ pub(crate) struct PlanCatalogAnswer {
 pub(crate) async fn probe_plan_catalog(
     provider: &Arc<dyn Provider>,
     module_id: &str,
+    bind: &subc_protocol::BindIdentity,
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
 ) -> Result<String, OpenSessionError> {
@@ -809,6 +830,7 @@ pub(crate) async fn probe_plan_catalog(
     let answer: DigestOnly = fetch_catalog_inner(
         provider,
         module_id,
+        bind,
         scope,
         request.with_digest_only(true),
         true,
@@ -820,6 +842,7 @@ pub(crate) async fn probe_plan_catalog(
 async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
     provider: &Arc<dyn Provider>,
     module_id: &str,
+    bind: &subc_protocol::BindIdentity,
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
     preserve_refusal: bool,
@@ -828,22 +851,21 @@ async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
         module_id: module_id.into(),
     };
     // Discovery routes never execute a tool and are closed before a host launches.
-    let opened =
-        provider
-            .open(module_id, None, Some(scope))
-            .await
-            .map_err(|outcome| match outcome {
-                Outcome::ProviderError { code, .. } if code == "scope_not_carrier" => {
-                    OpenSessionError::ScopeNotCarrier
+    let opened = provider
+        .open_catalog(module_id, bind, scope)
+        .await
+        .map_err(|error| match error.outcome {
+            Outcome::ProviderError { code, .. } if code == "scope_not_carrier" => {
+                OpenSessionError::ScopeNotCarrier
+            }
+            Outcome::ProviderError { code, .. } if preserve_refusal => {
+                OpenSessionError::NativeCatalogRefused {
+                    module_id: module_id.into(),
+                    code,
                 }
-                Outcome::ProviderError { code, .. } if preserve_refusal => {
-                    OpenSessionError::NativeCatalogRefused {
-                        module_id: module_id.into(),
-                        code,
-                    }
-                }
-                _ => unavailable(),
-            })?;
+            }
+            _ => unavailable(),
+        })?;
     fetch_catalog_answer(opened, module_id, request, preserve_refusal).await
 }
 
@@ -890,6 +912,7 @@ async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
 async fn cached_catalog(
     provider: &Arc<dyn Provider>,
     module_id: &str,
+    bind: &subc_protocol::BindIdentity,
     scope: &crate::management::SessionScope,
     request: CatalogRequest,
     cache: &mut HashMap<CatalogCacheKey, Result<Arc<CatalogAnswer>, FreezeError>>,
@@ -898,7 +921,7 @@ async fn cached_catalog(
     if let Some(answer) = cache.get(&key) {
         return answer.clone();
     }
-    let answer = match provider.open_detailed(module_id, None, Some(scope)).await {
+    let answer = match provider.open_catalog(module_id, bind, scope).await {
         Ok(opened) => fetch_catalog_answer(opened, module_id, request, false)
             .await
             .map(Arc::new)
@@ -921,7 +944,7 @@ struct OwnerContext {
     provider: Arc<dyn Provider>,
     ledger: SharedLedger,
     scope: crate::management::SessionScope,
-    bind: Option<SessionBind>,
+    bind: SessionBind,
     calls: Calls,
     closed: Arc<std::sync::atomic::AtomicBool>,
     /// The module that carries the session's calls to their providers ([`Lane::freeze`]).
@@ -2213,7 +2236,7 @@ struct OwnerLane {
     closed: Arc<std::sync::atomic::AtomicBool>,
     scope: crate::management::SessionScope,
     /// The session's own identity, which this module's routes bind with ([`tool_bind`]).
-    bind: Option<SessionBind>,
+    bind: SessionBind,
     /// The module that carries this lane's calls ([`OwnerContext::carrier`]).
     carrier: String,
     /// Whether the module's catalog declares `late_results`: it may settle a call later,
@@ -2253,7 +2276,7 @@ impl Lane {
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
         selections: &[Selection],
-        bind: Option<SessionBind>,
+        bind: SessionBind,
     ) -> Result<Arc<Self>, OpenSessionError> {
         // The module this process runs as is the one its routes attest, so providers name
         // it as the custodian of the late results of the calls it sends.
@@ -2266,7 +2289,7 @@ impl Lane {
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
         selections: &[Selection],
-        bind: Option<SessionBind>,
+        bind: SessionBind,
     ) -> Result<Arc<Self>, OpenSessionError> {
         Self::freeze_inner(
             carrier,
@@ -2299,7 +2322,7 @@ impl Lane {
             ledger,
             scope,
             plan,
-            Some(bind),
+            bind,
             (away, Some(session)),
         )
         .await
@@ -2311,7 +2334,7 @@ impl Lane {
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
         plan: LanePlan<'_>,
-        bind: Option<SessionBind>,
+        bind: SessionBind,
         recovery: (Arc<crate::absent::AwayClock>, Option<&str>),
     ) -> Result<Arc<Self>, FreezeError> {
         let (away, session) = recovery;
@@ -2336,6 +2359,7 @@ impl Lane {
             let catalog = cached_catalog(
                 &provider,
                 &module_id,
+                &owner_context.bind.identity,
                 &scope,
                 catalog_request(selection),
                 &mut catalog_cache,
@@ -2575,7 +2599,7 @@ impl OwnerLane {
                 route: Some(route.clone()),
                 provider: self.provider.clone(),
                 module_id: self.module_id.clone(),
-                bind: tool_bind(&session.native_id.0, self.bind.as_ref()),
+                bind: tool_bind(&session.native_id.0, Some(&self.bind)),
                 scope: self.scope.clone(),
             }),
         );
@@ -2663,7 +2687,7 @@ impl OwnerLane {
 
     /// Reopen the original scope and bind, retaining typed refusals for withdrawal.
     async fn open_for(&self, session: &SessionHandle) -> Result<OpenedRoute, Outcome> {
-        let bind = tool_bind(&session.native_id.0, self.bind.as_ref());
+        let bind = tool_bind(&session.native_id.0, Some(&self.bind));
         self.provider
             .open_detailed(&self.module_id, Some(&bind), Some(&self.scope))
             .await
@@ -2721,7 +2745,7 @@ impl OwnerLane {
                 return Ok(open.clone());
             }
         }
-        let bind = tool_bind(&session.native_id.0, self.bind.as_ref());
+        let bind = tool_bind(&session.native_id.0, Some(&self.bind));
         let opened = self
             .provider
             .open_detailed(&self.module_id, Some(&bind), Some(&self.scope))
@@ -2984,7 +3008,7 @@ impl OwnerLane {
             route: Some(route.clone()),
             provider: self.provider.clone(),
             module_id: self.module_id.clone(),
-            bind: tool_bind(&session.native_id.0, self.bind.as_ref()),
+            bind: tool_bind(&session.native_id.0, Some(&self.bind)),
             scope: self.scope.clone(),
         });
         let ledger = self.ledger.clone();

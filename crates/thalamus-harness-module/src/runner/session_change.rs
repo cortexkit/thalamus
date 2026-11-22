@@ -552,11 +552,12 @@ impl Runner {
                 Some(json!({"provider": "", "reason": "unknown_module"})),
             )
         })?;
+        let bind = session.session_bind();
         let mut admitted = self
             .session_io_host(
                 &session_ref,
                 &mut guard,
-                plan::fetch_with_refetch(&spec, &provider, &scope, refetch),
+                plan::fetch_with_refetch(&spec, &provider, &bind.identity, &scope, refetch),
             )
             .await??;
         self.session_io_host(

@@ -310,15 +310,16 @@ impl Runner {
         let mut without_install = Vec::new();
         let mut with_install = Vec::new();
         let deadline = tokio::time::Instant::now() + super::plan::ADMISSION_DEADLINE;
+        let bind = &session.session_bind().identity;
         let answers = futures_util::future::join_all(catalogs.into_iter().map(|catalog| {
             async move {
                 let id = &catalog.provider;
                 let evaluated = async {
-                    let probe = probe_plan_catalog(provider, id, scope, catalog.request.clone()).await?;
+                    let probe = probe_plan_catalog(provider, id, bind, scope, catalog.request.clone()).await?;
                     if probe == catalog.digest {
                         return Ok(None);
                     }
-                    fetch_plan_catalog(provider, id, scope, catalog.request.clone())
+                    fetch_plan_catalog(provider, id, bind, scope, catalog.request.clone())
                         .await
                         .map(|answer| Some(answer.catalog))
                 };
