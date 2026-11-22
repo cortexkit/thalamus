@@ -12,6 +12,7 @@
 //! the limit run's `session.head`, `run.status` and `session.send_status` are written
 //! there for the apps' sample set, with the test's scratch folder replaced by `/scratch`.
 use super::*;
+use std::time::Duration;
 
 /// The stand-in auth plugin, loaded into the shared server the way the real auth plugins
 /// are. Before each primary request of the probe provider it asks the routing accessor
@@ -25,6 +26,7 @@ const AUTH_STAND_IN: &str = r#"import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 
 const folder = process.env.THALAMUS_TEST_ACCOUNT_WAIT;
+const waits = process.env.THALAMUS_TEST_CAPACITY_WAIT === "1";
 const handleFor = (session) => globalThis[Symbol.for("cortexkit.routing")]?.(session);
 const chosen = new Map();
 const log = (line) => appendFileSync(join(folder, "seen.jsonl"), `${JSON.stringify(line)}\n`);
@@ -39,11 +41,16 @@ export default {
       if (!handle) return;
       const request = { provider: draft.model.providerID, modelId: draft.model.id };
       if (process.env.THALAMUS_TEST_ASKS_REFUSALS) request.refusals = true;
-      const choice = await handle.accountFor(request);
-      if (choice?.refused) {
+      if (waits) request.waits_for_capacity = true;
+      let choice;
+      while ((choice = await handle.accountFor(request))?.refused) {
         log({ session: draft.sessionID, kind: "refused", refused: choice.refused });
-        throw new Error(`ROUTING_REFUSED ${choice.refused.code}`);
+        if (!waits || choice.refused.code !== "concurrency_full") {
+          throw new Error(`ROUTING_REFUSED ${choice.refused.code}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, Math.max(0, choice.refused.resets_at_ms - Date.now())));
       }
+      if (waits && choice) draft.request.headers.set("x-probe-account", choice.account_id);
       chosen.set(draft.sessionID, choice);
       log({ session: draft.sessionID, kind: "choice", choice });
     }, { providerID: "probe" });
@@ -70,13 +77,14 @@ const RESETS_AT: u64 = 4_102_444_800_000;
 /// A rig whose server loads [`AUTH_STAND_IN`], with a stand-in router answering
 /// `route.account_for`.
 async fn routed_rig(label: &str) -> (Rig, Arc<crate::routing::tests::Fake>, std::path::PathBuf) {
-    routed_rig_asking(label, false).await
+    routed_rig_asking(label, false, false).await
 }
 
 /// [`routed_rig`], where `refusals` has the stand-in plugin ask to be told of a refusal.
 async fn routed_rig_asking(
     label: &str,
     refusals: bool,
+    waits: bool,
 ) -> (Rig, Arc<crate::routing::tests::Fake>, std::path::PathBuf) {
     let folder = crate::tests::scratch::scratch(&format!("{label}-auth"));
     let plugin = folder.join("plugin");
@@ -96,6 +104,9 @@ async fn routed_rig_asking(
     ]);
     if refusals {
         env.insert("THALAMUS_TEST_ASKS_REFUSALS".to_owned(), "1".to_owned());
+    }
+    if waits {
+        env.insert("THALAMUS_TEST_CAPACITY_WAIT".to_owned(), "1".to_owned());
     }
     let hosts = crate::opencode2::Hosts {
         plugins: vec![plugin],
@@ -217,7 +228,7 @@ async fn real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_an_account_wait() {
-    let (rig, fake, folder) = routed_rig_asking("real-opencode2-refusal-told", true).await;
+    let (rig, fake, folder) = routed_rig_asking("real-opencode2-refusal-told", true, false).await;
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
         "detail": {"reset_at_ms": RESETS_AT}}));
     let binding = rig.binding("ses_waitrefused01");
@@ -325,5 +336,198 @@ async fn real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait()
         "opencode2-limit-with-reset-session-send-status",
         &send_status,
     );
+    rig.running.shutdown().await;
+}
+
+/// The fixture's fixed replay clock is not the real host's clock. Keep the refusal
+/// unchanged except for the reset instant, set when routing actually refuses the ask.
+fn capacity_refusal_in(delay_ms: u64) -> Value {
+    let mut sample = crate::routing::tests::capacity_refusal_sample();
+    sample["detail"]["reset_at_ms"] = json!(crate::now().0 + delay_ms);
+    sample
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.3.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_routing_capacity_wait_resumes_the_same_run_on_its_account() {
+    let recording = crate::opencode2::retry_observation::start().await;
+    let (rig, fake, folder) = routed_rig_asking("real-opencode2-capacity-wait", true, true).await;
+    let account =
+        json!({"account":{"account_id":"probe-account","credential_id":"probe-credential"}});
+    let initial = account.clone();
+    *fake.answer.lock().unwrap() = Ok(account);
+    fake.account_script.lock().unwrap().extend([
+        Box::new(move || Ok(initial)) as crate::routing::tests::AccountAnswer,
+        Box::new(|| Err(capacity_refusal_in(6_000))),
+    ]);
+    let binding = rig.binding("ses_capacity_wait");
+    let send = send(
+        "TOOL_TURN then SLOW_STREAM the answer.",
+        "capacity-wait",
+        true,
+    );
+    let run = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let reply = rig.call(&binding, "session.send", send.clone()).await;
+            if let Some(run) = reply.get("run_id").filter(|run| run.is_string()) {
+                break run.clone();
+            }
+            assert_eq!(reply["state"], "pending", "{reply}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the run started");
+    let paused = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let status = rig
+                .call(&binding, "run.status", json!({"run_id":run}))
+                .await;
+            if status["state"] == "paused" {
+                break status;
+            }
+            assert_eq!(
+                status["state"], "active",
+                "the run ended instead of waiting: {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the run reported its capacity pause");
+    let reset = paused["awaits"]["next_ms"]
+        .as_u64()
+        .expect("a future reset time");
+    assert_eq!(paused["reason"], "concurrency_full", "{paused}");
+    assert_eq!(paused["awaits"]["party"], "runner", "{paused}");
+    let model_requests = || {
+        rig.captures()
+            .into_iter()
+            .filter(|request| {
+                request["body"]
+                    .to_string()
+                    .contains("TOOL_TURN then SLOW_STREAM")
+                    && request["headers"]["x-probe-account"] == "probe-account"
+            })
+            .count()
+    };
+    assert_eq!(
+        model_requests(),
+        1,
+        "the second provider request is held until the reset"
+    );
+
+    let resumed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if model_requests() == 2 {
+                break rig
+                    .call(&binding, "run.status", json!({"run_id":run}))
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the same run reached the model a second time on the held account");
+    assert_eq!(resumed["state"], "active", "{resumed}");
+    assert!(resumed.get("awaits").is_none(), "{resumed}");
+    let finished = settle(&rig.runner, &binding, &run, 30).await;
+    assert_eq!(finished["state"], "completed", "{finished}");
+
+    let events = seen(&folder);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["choice", "refused", "choice"],
+        "{events:?}"
+    );
+    assert_eq!(events[0]["choice"], events[2]["choice"], "{events:?}");
+    assert_eq!(
+        events[1]["refused"],
+        json!({"code":"concurrency_full","routing_code":"no_route","resets_at_ms":reset})
+    );
+    let native = native_of(&rig, &binding);
+    let rows = recording.rows(&native);
+    let bodies = |kind| {
+        rows.iter()
+            .filter(|row| row["kind"] == kind)
+            .collect::<Vec<_>>()
+    };
+    let asks = bodies("routing_ask");
+    let replies = bodies("routing_reply");
+    assert_eq!(asks.len(), 3, "{rows:?}");
+    assert_eq!(replies.len(), 3, "{rows:?}");
+    assert_eq!(asks[1]["body"]["waits_for_capacity"], true);
+    assert_ne!(asks[1]["body"]["request_id"], asks[2]["body"]["request_id"]);
+    assert!(
+        asks[2]["at_ms"].as_u64().unwrap() >= reset,
+        "the plugin re-asked too soon: {rows:?}"
+    );
+    let routing_questions: Vec<_> = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, method, _)| method == "route.account_for")
+        .map(|(_, _, body)| body.clone())
+        .collect();
+    assert_eq!(routing_questions.len(), 3);
+    let mut first = routing_questions[1].clone();
+    let mut repeated = routing_questions[2].clone();
+    let first_admission = first["admission_id"].take();
+    let new_admission = repeated["admission_id"].take();
+    assert_ne!(first_admission, new_admission);
+    assert_eq!(
+        first, repeated,
+        "a new admission asks for the same model request"
+    );
+    if std::env::var_os("THALAMUS_ROUTING_CAPACITY_RECORD").is_some() {
+        for (name, body) in [
+            ("accessor.request", &asks[1]["body"]),
+            ("accessor.reply", &replies[1]["body"]),
+            ("route.account_for.request", &routing_questions[1]),
+            ("route.account_for.re-ask", &routing_questions[2]),
+            ("run.status.paused", &paused),
+        ] {
+            let text = body.to_string();
+            for private in ["/home/", "/Users/", "@", "Bearer ", "api_key"] {
+                assert!(!text.contains(private), "{name} holds {private}");
+            }
+            println!("ROUTING_CAPACITY_SAMPLE {name} {text}");
+        }
+    }
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.3.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_routing_capacity_without_opt_in_still_ends_final() {
+    let (rig, fake, folder) =
+        routed_rig_asking("real-opencode2-capacity-legacy", true, false).await;
+    *fake.answer.lock().unwrap() = Err(capacity_refusal_in(60_000));
+    let binding = rig.binding("ses_capacity_legacy");
+    let status = rig
+        .turn_within(
+            &binding,
+            send("WITHHELD_CAPACITY_TURN now.", "capacity-legacy", true),
+            30,
+        )
+        .await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(
+        status["error"]["provider_code"], "account_selection_final",
+        "{status}"
+    );
+    let events = seen(&folder);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0]["refused"]["code"], "account_selection_final",
+        "{events:?}"
+    );
+    assert!(!rig.captures().iter().any(|request| request["body"]
+        .to_string()
+        .contains("WITHHELD_CAPACITY_TURN")));
     rig.running.shutdown().await;
 }

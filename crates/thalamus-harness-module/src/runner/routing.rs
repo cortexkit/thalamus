@@ -1,5 +1,6 @@
 use super::*;
 use crate::routing::Admission;
+use std::future::Future;
 use thalamus_harness::ledger::ReceiptState;
 
 /// How often one account request asks routing: under its admission's attempt, and once
@@ -25,6 +26,7 @@ impl Runner {
     }
 
     pub(crate) fn set_routing(&self, relay: Arc<crate::routing::Relay>) {
+        relay.attach_runner(self.self_ref.clone());
         *self
             .store
             .routing
@@ -76,6 +78,7 @@ impl Runner {
                 // sends on an account of its own choosing, as it does when routing
                 // couldn't be asked at all.
                 let refusals = value["refusals"] == json!(true);
+                let waits_for_capacity = refusals && value["waits_for_capacity"] == json!(true);
                 let selection = self
                     .admit_selection(
                         session,
@@ -85,11 +88,13 @@ impl Runner {
                         value.get("warm_credential"),
                         value.get("candidates"),
                         super::answers::request_id(value),
-                        |selection| refusals && selection.refusal().is_some(),
+                        waits_for_capacity,
+                        None::<std::future::Pending<()>>,
+                        |selection| refusals && selection.refusal(waits_for_capacity).is_some(),
                     )
                     .await;
                 let mut reply = json!({"choice": selection.admission.choice()});
-                if let Some(refused) = selection.refusal().filter(|_| refusals) {
+                if let Some(refused) = selection.refusal(waits_for_capacity).filter(|_| refusals) {
                     reply["refused"] = refused;
                 }
                 return reply;
@@ -176,7 +181,47 @@ impl Runner {
             None,
             None,
             request_id,
+            false,
+            None::<std::future::Pending<()>>,
             |_| withholds,
+        )
+        .await
+        .admission
+    }
+
+    /// The Claude Code gateway's account question for one model request. A capacity
+    /// refusal holds that request on its original run until routing's reset time,
+    /// unless the gateway client disconnects or the module stops first.
+    #[allow(dead_code)] // The gateway calls this once its request path opts in to waiting.
+    pub(crate) async fn admit_account_until_capacity(
+        &self,
+        session: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        request_id: Option<&str>,
+        abort: impl Future<Output = ()> + Send,
+    ) -> Admission {
+        // Even an unkeyed caller must repeat the same routing admission question.
+        let generated;
+        let request_id = match request_id {
+            Some(id) => id,
+            None => {
+                generated = uuid::Uuid::new_v4().to_string();
+                &generated
+            }
+        };
+        self.admit_selection(
+            session,
+            provider,
+            model,
+            hold_wait_max_s,
+            None,
+            None,
+            Some(request_id),
+            true,
+            Some(abort),
+            |_| true,
         )
         .await
         .admission
@@ -195,6 +240,8 @@ impl Runner {
         warm_credential: Option<&Value>,
         candidates: Option<&Value>,
         request_id: Option<&str>,
+        waits_for_capacity: bool,
+        abort: Option<impl Future<Output = ()> + Send>,
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
     ) -> crate::routing::Selection {
         use crate::routing::Selection;
@@ -251,53 +298,74 @@ impl Runner {
         } else {
             None
         };
-        let selection = match (reused, request_id) {
-            (Some(choice), _) => Selection::of(Admission::Chosen(choice)),
-            (None, Some(request_id)) if crate::routing::DERIVED_ADMISSION_IDS => {
-                self.select_derived(
-                    &relay,
-                    session,
-                    &run,
-                    provider,
-                    model,
-                    hold_wait_max_s,
-                    warm_credential,
-                    candidates,
-                    request_id,
-                    head_scope,
-                    deadline,
-                )
-                .await
-            }
-            (None, _) => {
-                let hint = relay
-                    .warm_hint_until(
-                        crate::routing::warm_credential(session, warm_credential),
-                        deadline,
-                    )
-                    .await;
-                relay
-                    .select_with_hint_until(
+        let (relay, run, reused) = (&relay, &run, &reused);
+        let ask = |deadline| async move {
+            match (reused, request_id) {
+                (Some(choice), _) => Selection::of(Admission::Chosen(choice.clone())),
+                (None, Some(request_id)) if crate::routing::DERIVED_ADMISSION_IDS => {
+                    self.select_derived(
+                        relay,
                         session,
-                        &run.run_id,
+                        run,
                         provider,
                         model,
                         hold_wait_max_s,
-                        hint.as_deref(),
+                        warm_credential,
                         candidates,
-                        run.route_decision_id.as_deref(),
-                        None,
+                        request_id,
                         head_scope,
                         deadline,
-                        || self.now(),
                     )
                     .await
+                }
+                (None, _) => {
+                    let hint = relay
+                        .warm_hint_until(
+                            crate::routing::warm_credential(session, warm_credential),
+                            deadline,
+                        )
+                        .await;
+                    relay
+                        .select_with_hint_until(
+                            session,
+                            &run.run_id,
+                            provider,
+                            model,
+                            hold_wait_max_s,
+                            hint.as_deref(),
+                            candidates,
+                            run.route_decision_id.as_deref(),
+                            None,
+                            head_scope,
+                            deadline,
+                            || self.now(),
+                        )
+                        .await
+                }
             }
+        };
+        let selection = if let Some(abort) = abort {
+            relay.wait_for_capacity(
+                session,
+                &run.run_id,
+                || ask(tokio::time::Instant::now() + crate::routing::TIMEOUT),
+                abort,
+                || matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run.run_id && !current.cancel_requested),
+                || self.now(),
+            ).await
+        } else {
+            ask(deadline).await
         };
         // Noted before the run is read again below: a run that ended meanwhile is
         // released there, which drops the note with it.
         let withheld = withholds(&selection);
-        relay.note_selection(session, &run.run_id, &selection, withheld);
+        relay.note_selection(
+            session,
+            &run.run_id,
+            &selection,
+            withheld,
+            waits_for_capacity,
+        );
         // A run may end while the provider answers. Never leave that late admission
         // pinned, or offer it to a host whose run has ended.
         match self
@@ -315,6 +383,19 @@ impl Runner {
                 Selection::of(Admission::Unavailable("store"))
             }
         }
+    }
+
+    pub(super) fn capacity_pause(
+        &self,
+        session: &str,
+        run: &str,
+    ) -> Option<crate::routing::CapacityPause> {
+        self.store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()?
+            .capacity_pause(session, run)
     }
     /// Routing's answer for plugin request `request_id`, asked under the admission id
     /// derived from it ([`crate::routing::admission_id`]): first under the request's attempt

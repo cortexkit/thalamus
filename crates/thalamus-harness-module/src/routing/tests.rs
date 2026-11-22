@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 
 mod fork_of;
 
+pub(crate) type AccountAnswer = Box<dyn FnOnce() -> Result<Value, Value> + Send>;
+
 /// A store of its own for a test's routing outbox, in a fresh scratch folder.
 pub(crate) fn scratch_store(label: &str) -> Arc<cortexkit_store::SqliteStore> {
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
@@ -23,6 +25,7 @@ pub(crate) fn scratch_store(label: &str) -> Arc<cortexkit_store::SqliteStore> {
 pub(crate) struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
     pub answer: Mutex<Result<Value, Value>>,
+    pub(crate) account_script: Mutex<VecDeque<AccountAnswer>>,
     pub module: Mutex<Option<String>>,
     pub capabilities: Mutex<Option<BTreeSet<String>>>,
     /// Discovery fails as when the daemon can't be reached.
@@ -45,6 +48,7 @@ impl Fake {
             answer: Mutex::new(Ok(
                 json!({"account":{"account_id":"a","credential_id":"c"}}),
             )),
+            account_script: Mutex::new(VecDeque::new()),
             module: Mutex::new(Some("router".into())),
             capabilities: Mutex::new(Some(BTreeSet::from(["account_warm_credential".into()]))),
             unreachable: std::sync::atomic::AtomicBool::new(false),
@@ -120,13 +124,256 @@ impl Provider for Fake {
                 return Err(CallFailure::Daemon(json!({"code": code, "detail": null})));
             }
             // A stored refusal naming a code is routing's; null is a call nothing answered.
-            self.answer.lock().unwrap().clone().map_err(|refusal| {
+            let scripted = self.account_script.lock().unwrap().pop_front();
+            let answer = match scripted {
+                Some(answer) => answer(),
+                None => self.answer.lock().unwrap().clone(),
+            };
+            answer.map_err(|refusal| {
                 if refusal["code"].is_string() {
                     CallFailure::Refused(refusal)
                 } else {
                     CallFailure::Unreachable
                 }
             })
+        }
+    }
+}
+
+pub(crate) fn capacity_refusal_sample() -> Value {
+    serde_json::from_str(include_str!(
+        "../../test-vectors/striatum-route-concurrency-full-v1.2/account-for.reply.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn routing_capacity_sample_checksums_match_the_upstream_manifest() {
+    use sha2::{Digest, Sha256};
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/striatum-route-concurrency-full-v1.2");
+    let manifest = std::fs::read_to_string(folder.join("SHA256SUMS")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&manifest)),
+        "2d0278c678c9e1a75c7463a4dbbcc653ce7f77c203a3c3f60444a87b12efb5d1"
+    );
+    for entry in manifest.lines() {
+        let (expected, name) = entry.split_once("  ").unwrap();
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(std::fs::read(folder.join(name)).unwrap())
+            ),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn routing_capacity_refusal_names_only_the_absolute_reset_for_waiting_callers() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    let sample = capacity_refusal_sample();
+    let reset = sample["detail"]["reset_at_ms"].as_u64().unwrap();
+    let ask = async |refusal| {
+        *fake.answer.lock().unwrap() = Err(refusal);
+        relay
+            .select("s", "r", "anthropic", "opus", None, None, None, || {
+                reset - 12_000
+            })
+            .await
+    };
+    let selection = ask(sample.clone()).await;
+    assert_eq!(
+        selection.refusal(true),
+        Some(json!({"code":"concurrency_full", "routing_code":"no_route", "resets_at_ms":reset}))
+    );
+    assert_eq!(
+        selection.refusal(false),
+        Some(
+            json!({"code":"account_selection_final", "routing_code":"no_route", "reason":"concurrency_full", "resets_at_ms":reset})
+        )
+    );
+
+    // Derive a refusal with both hints to prove the seconds never reach the run error.
+    let mut extra_hint = sample.clone();
+    extra_hint["detail"]["retry_after_s"] = json!(900);
+    let selection = ask(extra_hint).await;
+    relay.note_selection("s", "r", &selection, true, true);
+    let error = relay.account_wait("s", "r").unwrap().run_error();
+    assert_eq!(error.provider_code, "concurrency_full");
+    assert_eq!(error.routing_code.as_deref(), Some("no_route"));
+    assert_eq!(error.resets_at_ms, Some(reset));
+    assert_eq!(error.retry_after_secs, None);
+
+    // Derive a malformed capacity refusal and a non-capacity refusal from the sample.
+    let mut missing = sample.clone();
+    missing["detail"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reset_at_ms");
+    let mut other = sample;
+    other["detail"]["reason"] = json!("no_eligible_account");
+    for (refusal, code) in [
+        (missing, "account_selection_refused"),
+        (other, "account_selection_final"),
+    ] {
+        let selection = ask(refusal).await;
+        assert_eq!(selection.refusal(true).unwrap()["code"], code);
+        relay.note_selection("s", "r", &selection, true, true);
+        assert_eq!(
+            relay
+                .account_wait("s", "r")
+                .unwrap()
+                .run_error()
+                .provider_code,
+            code
+        );
+        assert!(relay.capacity_pause("s", "r").is_none());
+    }
+}
+
+#[tokio::test]
+async fn routing_capacity_pause_is_cleared_by_a_served_report_or_finished_step() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    let sample = capacity_refusal_sample();
+    let reset = sample["detail"]["reset_at_ms"].as_u64().unwrap();
+    *fake.answer.lock().unwrap() = Err(sample);
+    let selection = relay
+        .select("s", "r", "anthropic", "opus", None, None, None, || {
+            reset - 12_000
+        })
+        .await;
+    relay.note_selection("s", "r", &selection, true, false);
+    assert!(relay.capacity_pause("s", "r").is_none());
+    assert_eq!(
+        relay
+            .account_wait("s", "r")
+            .unwrap()
+            .run_error()
+            .provider_code,
+        "account_selection_final"
+    );
+    for clear in ["served", "step"] {
+        relay.note_selection("s", "r", &selection, true, true);
+        assert!(relay.capacity_pause("s", "r").is_some());
+        if clear == "served" {
+            relay.report("s", 1, &json!({"account_id":"own", "outcome":"served"}));
+        } else {
+            relay.answered("s", "r");
+        }
+        assert!(relay.capacity_pause("s", "r").is_none());
+        assert!(relay.account_wait("s", "r").is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_capacity_wait_repeats_the_question_at_reset_or_stops() {
+    use std::{
+        cell::Cell,
+        task::{Context, Poll, Waker},
+    };
+    let sample = capacity_refusal_sample();
+    let reset = sample["detail"]["reset_at_ms"].as_u64().unwrap();
+    let before = reset - 1_000;
+    for end in ["admit", "abort", "inactive", "module_stopped", "refuse"] {
+        let fake = Fake::new();
+        let relay = Relay::new(fake.clone());
+        *fake.answer.lock().unwrap() = Err(sample.clone());
+        let active = Cell::new(true);
+        let clock = Cell::new(before);
+        let abort = tokio::sync::Notify::new();
+        let mut wait = std::pin::pin!(relay.wait_for_capacity(
+            "s",
+            "r",
+            || relay.select_with_hint_until(
+                "s",
+                "r",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                None,
+                None,
+                Some(super::admission_id("s", "request", 0)),
+                false,
+                tokio::time::Instant::now() + TIMEOUT,
+                || clock.get(),
+            ),
+            abort.notified(),
+            || active.get(),
+            || clock.get(),
+        ));
+        let context = &mut Context::from_waker(Waker::noop());
+        assert!(
+            matches!(wait.as_mut().poll(context), Poll::Pending),
+            "{end}"
+        );
+        assert_eq!(
+            relay.capacity_pause("s", "r"),
+            Some(CapacityPause {
+                since_ms: before,
+                resets_at_ms: reset
+            })
+        );
+        *fake.answer.lock().unwrap() = if end == "refuse" {
+            Err(json!({"code":"account_not_authorized"}))
+        } else {
+            Ok(json!({"account":{"account_id":"a","credential_id":"c"}}))
+        };
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert!(
+            matches!(wait.as_mut().poll(context), Poll::Pending),
+            "{end}"
+        );
+        match end {
+            "abort" => abort.notify_one(),
+            "module_stopped" => {
+                relay
+                    .stopping
+                    .send_replace(Some(tokio::time::Instant::now()));
+            }
+            "inactive" => active.set(false),
+            _ => {}
+        }
+        if !matches!(end, "abort" | "module_stopped") {
+            clock.set(reset);
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        let answer = tokio::time::timeout(Duration::ZERO, wait)
+            .await
+            .expect("the wait is ready");
+        let calls = fake.calls.lock().unwrap();
+        let asks: Vec<_> = calls
+            .iter()
+            .filter(|(_, method, _)| method == "route.account_for")
+            .collect();
+        match end {
+            "admit" | "refuse" => {
+                assert_eq!(asks.len(), 2);
+                assert_eq!(
+                    asks[0], asks[1],
+                    "the relay must repeat the same routing question"
+                );
+                assert_eq!(
+                    matches!(answer.admission, Admission::Chosen(_)),
+                    end == "admit"
+                );
+                assert_eq!(
+                    answer.refused.as_deref(),
+                    (end == "refuse").then_some("account_not_authorized")
+                );
+            }
+            _ => {
+                assert_eq!(asks.len(), 1);
+                assert!(
+                    matches!(answer.admission, Admission::NoRun),
+                    "{answer:?}",
+                    answer = answer.admission
+                );
+            }
         }
     }
 }
@@ -349,7 +596,7 @@ async fn a_daemon_refusal_of_the_account_call_is_routing_away_never_a_refusal() 
             "{code}"
         );
         assert_eq!(selection.refused, None, "{code}");
-        assert_eq!(selection.refusal(), None, "{code}");
+        assert_eq!(selection.refusal(false), None, "{code}");
         assert_eq!(selection.admission.choice(), Value::Null, "{code}");
     }
     // Routing's own refusal is still one, once it answers again.
@@ -359,7 +606,7 @@ async fn a_daemon_refusal_of_the_account_call_is_routing_away_never_a_refusal() 
         .select("s", "r", "anthropic", "opus", None, None, None, || 100)
         .await;
     assert_eq!(selection.refused.as_deref(), Some("account_pool_exhausted"));
-    assert!(selection.refusal().is_some());
+    assert!(selection.refusal(false).is_some());
 }
 
 #[tokio::test(start_paused = true)]
@@ -3633,6 +3880,7 @@ fn each_account_event_builds_its_run_error() {
     assert_eq!(
         error(AccountEvent::Refused {
             code: "account_pool_exhausted".into(),
+            provider_code: "account_limit_exhausted",
             retry_after_secs: Some(120.0),
             resets_at_ms: Some(4_102_444_800_000),
             withheld: true,
@@ -3645,6 +3893,7 @@ fn each_account_event_builds_its_run_error() {
     assert_eq!(
         error(AccountEvent::Refused {
             code: "account_selection_unavailable".into(),
+            provider_code: "account_selection_refused",
             retry_after_secs: Some(30.0),
             resets_at_ms: None,
             withheld: true,
@@ -3657,6 +3906,7 @@ fn each_account_event_builds_its_run_error() {
     assert_eq!(
         error(AccountEvent::Refused {
             code: "route_state_unavailable".into(),
+            provider_code: "account_selection_final",
             retry_after_secs: Some(60.0),
             resets_at_ms: None,
             withheld: true,
@@ -3760,7 +4010,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             let selection = relay
                 .select("s", "r", "anthropic", "opus", None, None, None, || 100)
                 .await;
-            relay.note_selection("s", "r", &selection, withheld);
+            relay.note_selection("s", "r", &selection, withheld, false);
             selection.admission
         }
     };
@@ -3778,6 +4028,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
         relay.account_wait("s", "r"),
         Some(AccountEvent::Refused {
             code: "account_pool_exhausted".into(),
+            provider_code: "account_limit_exhausted",
             retry_after_secs: Some(30.0),
             resets_at_ms: Some(9_000),
             withheld: true,
@@ -3792,6 +4043,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
         relay.account_wait("s", "r"),
         Some(AccountEvent::Refused {
             code: "account_hold".into(),
+            provider_code: "account_limit_exhausted",
             retry_after_secs: Some(5.0),
             resets_at_ms: None,
             withheld: true,

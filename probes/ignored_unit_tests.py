@@ -534,6 +534,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_an_account_wait",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_routing_capacity_wait_resumes_the_same_run_on_its_account",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_routing_capacity_without_opt_in_still_ends_final",
     # The same server started with the module's vault relay switched on and a stand-in vault
     # behind it: a stand-in auth plugin reads its share through the accessor the bridge
     # plugin installs, gets the vault's receipt field for field and not_found outside it.

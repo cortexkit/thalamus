@@ -579,6 +579,15 @@ impl Endpoint {
         // id is optional here.
         let model_step = path == SURFACE && value["step"] == true;
         #[cfg(test)]
+        let routing_ask = path == ROUTING && value["op"] == "account_for";
+        #[cfg(test)]
+        if routing_ask {
+            super::retry_observation::record(
+                &session,
+                || json!({"kind":"routing_ask", "body":value}),
+            );
+        }
+        #[cfg(test)]
         if path == SURFACE {
             super::retry_observation::record(
                 &session,
@@ -649,6 +658,15 @@ impl Endpoint {
         }
         if let Err(reason) = &result {
             tracing::warn!(target: "opencode2", %session, %path, %reason, "OpenCode 2 plugin request refused");
+        }
+        #[cfg(test)]
+        if routing_ask {
+            if let Ok(answer) = &result {
+                super::retry_observation::record(
+                    &session,
+                    || json!({"kind":"routing_reply", "body":answer}),
+                );
+            }
         }
         #[cfg(test)]
         if path == SURFACE {

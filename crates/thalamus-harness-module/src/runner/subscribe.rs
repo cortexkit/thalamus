@@ -1798,6 +1798,28 @@ fn anthropic_live_outcome(
 }
 
 impl Runner {
+    pub(crate) fn publish_capacity_status(
+        &self,
+        session: &str,
+        pause: Option<crate::routing::CapacityPause>,
+    ) {
+        // `session.head` carries the current run status. Wake existing subscribers
+        // to re-read it without writing the in-memory wait to the durable event log.
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = states.get_mut(session) {
+            let order = state.next_order();
+            let status = cortexkit_role_llm_runner::live::RunStatus::new(
+                pause.map(|pause| pause.awaits(self.now())),
+            );
+            let mut event = serde_json::to_value(
+                cortexkit_role_llm_runner::live::LiveEvent::RunStatus(status),
+            )
+            .expect("a live run status is JSON");
+            event["_order"] = json!(order);
+            let _ = state.sender.send(event);
+        }
+    }
+
     pub(super) fn forget_display(&self, session: &str) {
         self.live_events
             .lock()

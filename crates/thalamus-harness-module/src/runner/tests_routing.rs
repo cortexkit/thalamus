@@ -541,6 +541,138 @@ fn question(refusals: bool) -> Value {
     question
 }
 
+fn capacity_question(request_id: &str) -> Value {
+    let mut ask = question(true);
+    ask["request_id"] = json!(request_id);
+    ask["waits_for_capacity"] = json!(true);
+    ask
+}
+
+#[tokio::test]
+async fn routing_capacity_pause_is_visible_until_a_new_admission() {
+    let (f, binding, session, fake) = started(false).await;
+    let sample = crate::routing::tests::capacity_refusal_sample();
+    let reset = sample["detail"]["reset_at_ms"].as_u64().unwrap();
+    let started_at = reset - 12_000;
+    f.clock.store(started_at, SeqCst);
+    let run = f.runner.active_run_id(&session).unwrap();
+    let mut live = f.runner.subscribe(&binding, &json!({})).await.unwrap();
+    *fake.answer.lock().unwrap() = Err(sample);
+    let ask = async |id| {
+        let body = capacity_question(id);
+        f.runner
+            .answer_once(&session, "/oc2/routing", id, || async {
+                Ok::<_, ()>(f.runner.route_account_reply(&session, &body).await)
+            })
+            .await
+            .unwrap()
+    };
+    let _ = ask("first-call").await;
+    let (paused, head) = read_end(&f, &binding, &run).await;
+    let wait =
+        json!({"party":"runner","reason":"concurrency_full","since_ms":started_at,"next_ms":reset});
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["reason"], "concurrency_full", "{paused}");
+    assert_eq!(paused["awaits"], wait, "{paused}");
+    assert_eq!(head["last_run_state"]["state"], "paused", "{head}");
+    assert_eq!(head["last_run_state"]["awaits"], wait, "{head}");
+    let events = f.runner.poll(&mut live).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|frame| frame["event"] == json!({"type":"run_status", "awaits":wait})),
+        "{events:?}"
+    );
+
+    f.clock.store(reset + 1, SeqCst);
+    let (overdue, _) = read_end(&f, &binding, &run).await;
+    assert_eq!(
+        overdue["state"], "paused",
+        "a past reset does not itself clear the pause"
+    );
+    assert!(overdue["awaits"].get("next_ms").is_none(), "{overdue}");
+    *fake.answer.lock().unwrap() = chosen("a");
+    assert_eq!(ask("second-call").await["choice"]["account_id"], "a");
+    let (active, head) = read_end(&f, &binding, &run).await;
+    assert_eq!(active["state"], "active", "{active}");
+    assert!(active.get("awaits").is_none(), "{active}");
+    assert_eq!(head["last_run_state"]["state"], "active", "{head}");
+    let events = f.runner.poll(&mut live).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|frame| frame["event"] == json!({"type":"run_status"})),
+        "{events:?}"
+    );
+    let calls = fake.calls.lock().unwrap();
+    let asks: Vec<_> = calls
+        .iter()
+        .filter(|(_, method, _)| method == "route.account_for")
+        .collect();
+    assert_eq!(asks.len(), 2, "a re-ask must not replay the first refusal");
+    assert_ne!(asks[0].2["admission_id"], asks[1].2["admission_id"]);
+}
+
+#[tokio::test]
+async fn routing_capacity_request_failure_keeps_the_wait_error() {
+    let (f, binding, session, fake) = started(false).await;
+    let sample = crate::routing::tests::capacity_refusal_sample();
+    let reset = sample["detail"]["reset_at_ms"].as_u64().unwrap();
+    *fake.answer.lock().unwrap() = Err(sample);
+    f.runner
+        .route_account_reply(&session, &capacity_question("capacity-call"))
+        .await;
+    let ended = fail(&f, &session, cut_stream()).await;
+    let (status, head) = read_end(&f, &binding, &ended.run_id).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(
+        status["error"]["provider_code"], "concurrency_full",
+        "{status}"
+    );
+    assert_eq!(status["error"]["resets_at_ms"], reset, "{status}");
+    assert!(
+        status["error"].get("retry_after_secs").is_none(),
+        "{status}"
+    );
+    assert!(status.get("awaits").is_none(), "{status}");
+    assert_eq!(
+        head["last_run_error"]["provider_code"], "concurrency_full",
+        "{head}"
+    );
+    let result = f
+        .call(&binding, "run.result", json!({"run_id":ended.run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["error"], status["error"]);
+}
+
+#[tokio::test]
+async fn routing_capacity_explicit_run_stop_does_not_invite_a_retry() {
+    for state in ["cancelled", "interrupted"] {
+        let (f, binding, session, fake) = started(false).await;
+        *fake.answer.lock().unwrap() = Err(crate::routing::tests::capacity_refusal_sample());
+        let run = f.runner.active_run_id(&session).unwrap();
+        let _ = f
+            .runner
+            .route_account_reply(&session, &capacity_question("capacity-call"))
+            .await;
+        if state == "cancelled" {
+            let reply = f
+                .call(&binding, "run.cancel", json!({"run_id":run}))
+                .await
+                .unwrap();
+            assert_eq!(reply, "ack");
+        } else {
+            f.runner.shutdown().await.unwrap();
+        }
+        let (status, head) = read_end(&f, &binding, &run).await;
+        assert_eq!(status["state"], state, "{status}");
+        assert!(status.get("error").is_none(), "{status}");
+        assert!(status.get("awaits").is_none(), "{status}");
+        assert!(head.get("last_run_error").is_none(), "{head}");
+    }
+}
+
 /// An auth plugin that asks with `refusals: true` is told routing's refusal beside the
 /// null choice: the contract's code, routing's own code and the times it named. It sends
 /// nothing then, so the run it fails for want of an account ends on routing's answer.

@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -502,6 +503,7 @@ pub(crate) struct Selection {
     pub admission: Admission,
     pub refused: Option<String>,
     refusal_reason: Option<String>,
+    capacity: Option<CapacityRefusal>,
     /// Routing answered with an admission it had committed under this admission id
     /// earlier, which expired before it started ([`admission_id`]).
     pub expired: bool,
@@ -509,13 +511,35 @@ pub(crate) struct Selection {
     /// same as a float, `retry_after_secs`), else a hold's `until_ms` counted from the
     /// answer.
     pub retry_after_secs: Option<f64>,
-    /// When the refused account's own usage limit resets, in Unix milliseconds: routing's
-    /// `reset_at_ms` (also read as `resets_at_ms`), and nothing else.
+    /// Routing's absolute reset in Unix milliseconds: `reset_at_ms` (also read as
+    /// `resets_at_ms`) and nothing synthesized by the relay.
     pub resets_at_ms: Option<u64>,
     /// Routing refused the request because it doesn't know the provider id it was asked
     /// about (`invalid_request` naming `provider`): it weighed no account at all. An
     /// auth plugin is told no refusal for it ([`Self::refusal`]).
     pub unknown_provider: bool,
+}
+
+#[derive(Clone, Copy)]
+enum CapacityRefusal {
+    Full(CapacityPause),
+    MissingReset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CapacityPause {
+    pub since_ms: u64,
+    pub resets_at_ms: u64,
+}
+
+impl CapacityPause {
+    pub(crate) fn awaits(self, now_ms: u64) -> cortexkit_role_llm_runner::awaits::RunAwaits {
+        use cortexkit_role_llm_runner::{awaits, run::RunReason};
+        let mut wait = awaits::RunAwaits::new(awaits::AwaitParty::Runner, self.since_ms);
+        wait.reason = Some(RunReason::ConcurrencyFull);
+        wait.next_ms = (self.resets_at_ms > now_ms).then_some(self.resets_at_ms);
+        wait
+    }
 }
 
 /// Whether an account request that carries a plugin's request id asks routing under an
@@ -568,6 +592,7 @@ impl Selection {
             admission,
             refused: None,
             refusal_reason: None,
+            capacity: None,
             retry_after_secs: None,
             resets_at_ms: None,
             unknown_provider: false,
@@ -575,11 +600,26 @@ impl Selection {
         }
     }
 
+    pub(crate) fn capacity_pause(&self) -> Option<CapacityPause> {
+        match self.capacity {
+            Some(CapacityRefusal::Full(pause)) => Some(pause),
+            _ => None,
+        }
+    }
+
+    fn provider_code(&self, code: &str, waits_for_capacity: bool) -> &'static str {
+        if waits_for_capacity && matches!(self.capacity, Some(CapacityRefusal::MissingReset)) {
+            cortexkit_role_llm_runner::errors::ACCOUNT_SELECTION_REFUSED
+        } else {
+            run_error_code(code)
+        }
+    }
+
     /// Routing's refusal of the request, for an auth plugin that asked to be told of one
     /// (the shared `askRouting` helper's `refusals: true`): `{code, routing_code,
-    /// reason?, retry_after_secs?, resets_at_ms?}`. `code` is one of the runner contract's three
-    /// account codes ([`run_error_code`]), `routing_code` is routing's own code verbatim,
-    /// and the times are the run error's, except that a named reset replaces the seconds.
+    /// reason?, retry_after_secs?, resets_at_ms?}`. Only a plugin that waits for capacity
+    /// gets a capacity wait code. Older plugins must see a refusal they recognize so they
+    /// withhold the request. A named reset replaces the seconds in the plugin's answer.
     ///
     /// None when routing gave the plugin something to act on (an account, or a hold on
     /// the account it runs on), when routing wasn't reached or its answer couldn't be
@@ -590,7 +630,7 @@ impl Selection {
     /// those does the relay keep a refusal the request was withheld for
     /// ([`Relay::note_selection`]), so a plugin is told of a refusal exactly when the run
     /// can end on it.
-    pub(crate) fn refusal(&self) -> Option<Value> {
+    pub(crate) fn refusal(&self, waits_for_capacity: bool) -> Option<Value> {
         if self.unknown_provider {
             return None;
         }
@@ -602,19 +642,36 @@ impl Selection {
             Admission::Refused(_) | Admission::Hold { account: None, .. } => {}
             _ => return None,
         }
-        let mut refused = json!({"code": run_error_code(code), "routing_code": code});
+        if waits_for_capacity {
+            if let Some(pause) = self.capacity_pause() {
+                return Some(json!({
+                    "code": cortexkit_role_llm_runner::errors::CONCURRENCY_FULL,
+                    "routing_code": code, "resets_at_ms": pause.resets_at_ms,
+                }));
+            }
+        }
+        let mut refused =
+            json!({"code": self.provider_code(code, waits_for_capacity), "routing_code": code});
         if let Some(reason) = &self.refusal_reason {
             refused["reason"] = json!(reason);
         }
         // Routing's `reset_at_ms` is its time to ask again, and a `retry_after_s` beside it
         // is only a hint that can be later. A plugin turns these into one Retry-After and
         // prefers the seconds, so when a reset is named the seconds are left out.
-        match (self.resets_at_ms, self.retry_after_secs) {
-            (Some(at_ms), _) => refused["resets_at_ms"] = json!(at_ms),
-            (None, Some(secs)) => refused["retry_after_secs"] = json!(secs),
+        match self.refusal_times(waits_for_capacity) {
+            (_, Some(at_ms)) => refused["resets_at_ms"] = json!(at_ms),
+            (Some(secs), None) => refused["retry_after_secs"] = json!(secs),
             (None, None) => {}
         }
         Some(refused)
+    }
+
+    fn refusal_times(&self, waits_for_capacity: bool) -> (Option<f64>, Option<u64>) {
+        if waits_for_capacity && matches!(self.capacity, Some(CapacityRefusal::MissingReset)) {
+            (None, None)
+        } else {
+            (self.retry_after_secs, self.resets_at_ms)
+        }
     }
 }
 
@@ -659,6 +716,7 @@ pub(crate) enum AccountEvent {
     /// its refusal named.
     Refused {
         code: String,
+        provider_code: &'static str,
         retry_after_secs: Option<f64>,
         resets_at_ms: Option<u64>,
         /// The module kept the request from being sent. When it didn't (a host plugin
@@ -666,6 +724,8 @@ pub(crate) enum AccountEvent {
         /// afterwards is not this refusal's doing.
         withheld: bool,
     },
+    /// The caller is holding the request and will ask for capacity again at the reset.
+    Capacity(CapacityPause),
     /// Routing couldn't be reached, didn't answer in time, or answered something the
     /// relay can't read, so the request got no account.
     Unreachable { withheld: bool },
@@ -701,10 +761,17 @@ pub(crate) fn run_error_code(code: &str) -> &'static str {
 }
 
 impl AccountEvent {
+    fn capacity_pause(&self) -> Option<CapacityPause> {
+        match self {
+            Self::Capacity(pause) => Some(*pause),
+            _ => None,
+        }
+    }
+
     /// The run error a run that ended on this event reads. Its words are ours, one
     /// sentence per code, never the host's or a plugin's text. The classes are the ones
-    /// the contract's shared account-selection detail names for these codes: the two
-    /// account waits are `transient` (they clear at the named time), the final refusal
+    /// the contract names for these codes: capacity and account waits are `transient`
+    /// (they can clear at the named time), and the final refusal
     /// is `permanent`. An unreachable router is cured by waiting, so it reads as a
     /// selection refused, never as final.
     pub(crate) fn run_error(&self) -> cortexkit_role_llm_runner::run::RunError {
@@ -713,14 +780,22 @@ impl AccountEvent {
         let (provider_code, routing_code, retry_after_secs, resets_at_ms, status) = match self {
             Self::Refused {
                 code,
+                provider_code,
                 retry_after_secs,
                 resets_at_ms,
                 ..
             } => (
-                run_error_code(code),
+                *provider_code,
                 Some(code.clone()),
                 *retry_after_secs,
                 *resets_at_ms,
+                None,
+            ),
+            Self::Capacity(pause) => (
+                codes::CONCURRENCY_FULL,
+                Some("no_route".into()),
+                None,
+                Some(pause.resets_at_ms),
                 None,
             ),
             Self::Unreachable { .. } => (codes::ACCOUNT_SELECTION_REFUSED, None, None, None, None),
@@ -736,6 +811,10 @@ impl AccountEvent {
             ),
         };
         let (class, message) = match provider_code {
+            codes::CONCURRENCY_FULL => (
+                "transient",
+                "routing has no capacity for the run's model request; continue the work once capacity may be available",
+            ),
             codes::ACCOUNT_LIMIT_EXHAUSTED => (
                 "transient",
                 "the account's usage limit is reached; continue the work once it resets",
@@ -776,6 +855,7 @@ type DrainDeadline = Option<tokio::time::Instant>;
 
 pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
+    runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
     latest: Mutex<BTreeMap<String, Admitted>>,
     admissions: Mutex<BTreeMap<(String, String), Vec<Admitted>>>,
     /// Held across every outbox push, so observations are stored in the order they
@@ -813,6 +893,10 @@ pub(crate) struct Relay {
 }
 
 impl Relay {
+    pub(crate) fn attach_runner(&self, runner: std::sync::Weak<crate::runner::Runner>) {
+        let _ = self.runner.set(runner);
+    }
+
     pub(crate) fn attach_events(&self, publisher: &Arc<crate::fact_events::Publisher>) {
         self.outbox.attach_events(publisher);
     }
@@ -866,6 +950,7 @@ impl Relay {
         });
         Ok(Arc::new(Self {
             provider,
+            runner: Default::default(),
             latest: Mutex::new(BTreeMap::new()),
             admissions: Mutex::new(BTreeMap::new()),
             order: Mutex::new(()),
@@ -949,6 +1034,49 @@ impl Relay {
         .choice()
     }
 
+    /// Waits out capacity for the Claude Code gateway's one model request. It owns no
+    /// session lock: the request's abort or module stop can end the sleep, and the
+    /// caller checks that the same run is still active before each bounded ask.
+    pub(crate) async fn wait_for_capacity<F: Future<Output = Selection>>(
+        &self,
+        session: &str,
+        run: &str,
+        mut ask: impl FnMut() -> F,
+        abort: impl Future<Output = ()>,
+        still_active: impl Fn() -> bool,
+        now: impl Fn() -> u64,
+    ) -> Selection {
+        let mut stopping = self.stopping.subscribe();
+        let stopped = async {
+            let _ = stopping.wait_for(Option::is_some).await;
+        };
+        tokio::pin!(abort, stopped);
+        loop {
+            if !still_active() {
+                return Selection::of(Admission::NoRun);
+            }
+            let selection = tokio::select! {
+                biased;
+                _ = &mut abort => return Selection::of(Admission::NoRun),
+                _ = &mut stopped => return Selection::of(Admission::NoRun),
+                selection = ask() => selection,
+            };
+            let Some(pause) = selection.capacity_pause() else {
+                return selection;
+            };
+            self.note_selection(session, run, &selection, true, true);
+            let sleep = tokio::time::sleep(Duration::from_millis(
+                pause.resets_at_ms.saturating_sub(now()),
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut abort => return Selection::of(Admission::NoRun),
+                _ = &mut stopped => return Selection::of(Admission::NoRun),
+                _ = sleep => {}
+            }
+        }
+    }
+
     /// The account routing last admitted for `run` on `provider` and `model`, while the
     /// run lasts. An answer is reused only for the route it was given for.
     pub(crate) fn run_choice(
@@ -981,18 +1109,29 @@ impl Relay {
         run: &str,
         selection: &Selection,
         withheld: bool,
+        waits_for_capacity: bool,
     ) {
         let event = match (&selection.admission, &selection.refused) {
             (Admission::Chosen(_), _) => None,
             (Admission::Hold { .. } | Admission::Refused(_), Some(code))
                 if code != "auth_required" =>
             {
-                Some(AccountEvent::Refused {
-                    code: code.clone(),
-                    retry_after_secs: selection.retry_after_secs,
-                    resets_at_ms: selection.resets_at_ms,
-                    withheld,
-                })
+                if let Some(pause) = selection
+                    .capacity_pause()
+                    .filter(|_| withheld && waits_for_capacity)
+                {
+                    Some(AccountEvent::Capacity(pause))
+                } else {
+                    let (retry_after_secs, resets_at_ms) =
+                        selection.refusal_times(waits_for_capacity);
+                    Some(AccountEvent::Refused {
+                        code: code.clone(),
+                        provider_code: selection.provider_code(code, waits_for_capacity),
+                        retry_after_secs,
+                        resets_at_ms,
+                        withheld,
+                    })
+                }
             }
             (Admission::Hold { .. } | Admission::Refused(_), _) => None,
             (Admission::Unavailable(_), _) => Some(AccountEvent::Unreachable { withheld }),
@@ -1022,8 +1161,16 @@ impl Relay {
             AccountEvent::Refused { withheld, .. } | AccountEvent::Unreachable { withheld } => {
                 withheld.then_some(event)
             }
-            AccountEvent::Limit { .. } => Some(event),
+            AccountEvent::Capacity(_) | AccountEvent::Limit { .. } => Some(event),
         }
+    }
+
+    pub(crate) fn capacity_pause(&self, session: &str, run: &str) -> Option<CapacityPause> {
+        self.account_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))?
+            .capacity_pause()
     }
 
     fn set_account_event(&self, session: &str, run: &str, event: Option<AccountEvent>) {
@@ -1032,13 +1179,19 @@ impl Relay {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let key = (session.to_owned(), run.to_owned());
-        match event {
-            Some(event) => {
-                events.insert(key, event);
-            }
-            None => {
-                events.remove(&key);
-            }
+        let next = event.as_ref().and_then(AccountEvent::capacity_pause);
+        let previous = match event {
+            Some(event) => events.insert(key, event),
+            None => events.remove(&key),
+        };
+        if next != previous.as_ref().and_then(AccountEvent::capacity_pause) {
+            self.publish_capacity_status(session, next);
+        }
+    }
+
+    fn publish_capacity_status(&self, session: &str, pause: Option<CapacityPause>) {
+        if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
+            runner.publish_capacity_status(session, pause);
         }
     }
 
@@ -1260,9 +1413,22 @@ impl Relay {
                 routing_said = said,
                 "routing doesn't know the provider id it was asked about; no account was weighed, and the plugin is told no refusal");
         }
+        let mut capacity = None;
         let (retry_after_secs, resets_at_ms) = match &result {
             Ok(Err(AccountForError::Refused(error))) if refused.is_some() => {
-                refusal_timing(&error["detail"], now())
+                let now_ms = now();
+                let detail = &error["detail"];
+                if refused.as_deref() == Some("no_route") && detail["reason"] == "concurrency_full"
+                {
+                    capacity = Some(match detail["reset_at_ms"].as_u64() {
+                        Some(resets_at_ms) => CapacityRefusal::Full(CapacityPause {
+                            since_ms: now_ms,
+                            resets_at_ms,
+                        }),
+                        None => CapacityRefusal::MissingReset,
+                    });
+                }
+                refusal_timing(detail, now_ms)
             }
             _ => (None, None),
         };
@@ -1453,6 +1619,7 @@ impl Relay {
             admission,
             refused,
             refusal_reason,
+            capacity,
             retry_after_secs,
             resets_at_ms,
             unknown_provider,
@@ -1649,10 +1816,21 @@ impl Relay {
         // matches no admission. Either way the session's runs went on after anything the
         // relay learned of their accounts before.
         if outcome == "served" {
-            self.account_events
+            let mut events = self
+                .account_events
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .retain(|(of, _), _| of != session);
+                .unwrap_or_else(|p| p.into_inner());
+            let mut paused = false;
+            events.retain(|(of, _), event| {
+                if of != session {
+                    return true;
+                }
+                paused |= matches!(event, AccountEvent::Capacity(_));
+                false
+            });
+            if paused {
+                self.publish_capacity_status(session, None);
+            }
         }
         let Some(admission) = self
             .latest

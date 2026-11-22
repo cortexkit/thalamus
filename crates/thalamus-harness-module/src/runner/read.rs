@@ -2138,14 +2138,26 @@ impl Runner {
             } else {
                 run.state.clone()
             };
+            let wait = (!run.terminal())
+                .then(|| self.capacity_pause(&session_ref, &run.run_id))
+                .flatten()
+                .map(|pause| pause.awaits(self.now()));
             meta = meta.with_last_run_state(LastRunState {
                 run_id: run.run_id.clone(),
-                state,
-                reason: run.reason.clone(),
+                state: if wait.is_some() {
+                    "paused".to_owned()
+                } else {
+                    state
+                },
+                reason: wait
+                    .as_ref()
+                    .and_then(|wait| wait.reason.clone())
+                    .map(String::from)
+                    .or_else(|| run.reason.clone()),
                 // Only a run paused for an account limit has one, and this runner
                 // never pauses for that: such a run ends with an account wait.
                 resume_not_before_ms: None,
-                awaits: None,
+                awaits: wait,
             });
             if let Some(error) = last_run_error(&run) {
                 meta = meta.with_last_run_error(error);
@@ -2306,6 +2318,14 @@ impl Runner {
         status = status.with_held_calls(run.held_calls.clone());
         if let Some(reason) = &run.reason {
             status = status.with_reason(RunReason::from(reason.clone()));
+        }
+        if !run.terminal() {
+            if let Some(pause) = self.capacity_pause(session_ref, &run.run_id) {
+                status.state = "paused".into();
+                status = status
+                    .with_reason(RunReason::ConcurrencyFull)
+                    .with_awaits(pause.awaits(self.now()));
+            }
         }
         if let Some(error) = run
             .error
