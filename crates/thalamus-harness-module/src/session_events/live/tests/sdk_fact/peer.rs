@@ -99,9 +99,15 @@ async fn serve(
                 let body = bytes[header_bytes..total].to_vec();
                 let subject = words[1];
                 if subject.starts_with("$JS.API.CONSUMER.INFO.") {
+                    // The stream is the one the client asked about: the reader checks that a
+                    // delivery's ack names its own stream and durable.
+                    let stream = subject.split('.').nth(4).unwrap();
+                    // The durable reports its filters as ck-bus creates them, one exact subject
+                    // per provider in `filter_subjects`: the reader drops any delivery whose
+                    // subject falls outside the filters the server names.
                     let reply_body = serde_json::to_vec(&json!({
-                        "stream_name":"EVENTS", "name":crate::native_tools::late_events::DURABLE,
-                        "created":"2026-01-01T00:00:00Z", "config":{"durable_name":crate::native_tools::late_events::DURABLE,"ack_policy":"explicit","deliver_policy":"all"},
+                        "stream_name":stream, "name":crate::native_tools::late_events::DURABLE,
+                        "created":"2026-01-01T00:00:00Z", "config":{"durable_name":crate::native_tools::late_events::DURABLE,"ack_policy":"explicit","deliver_policy":"all","filter_subjects":["ck.acct1.event.aft.late_result_ready.v1.thalamus-harness","ck.acct1.event.cerebellum.late_result_ready.v1.thalamus-harness","ck.acct1.event.basal.late_result_ready.v1.thalamus-harness","ck.acct1.event.prefrontal.late_result_ready.v1.thalamus-harness"]},
                         "delivered":{"consumer_seq":0,"stream_seq":0}, "ack_floor":{"consumer_seq":0,"stream_seq":0},
                         "num_ack_pending":0,"num_redelivered":0,"num_waiting":0,"num_pending":1
                     })).unwrap();
@@ -116,7 +122,11 @@ async fn serve(
                     }
                     header.push_str("\r\n");
                     let total = header.len() + record.body.len();
-                    let ack = "$JS.ACK.EVENTS.m_thalamus-harness_late_results.1.1.1.1.0";
+                    let ack = format!(
+                        "$JS.ACK.{}.{}.1.1.1.1.0",
+                        subject.split('.').nth(5).unwrap(),
+                        crate::native_tools::late_events::DURABLE
+                    );
                     write
                         .write_all(
                             format!(

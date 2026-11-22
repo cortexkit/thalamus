@@ -69,9 +69,9 @@ cortexkit-role-tool-provider = { workspace = true }
 cortexkit-role-step-transform-provider = { workspace = true }
 cortexkit-paths = { workspace = true }
 # Inline events retain the content digest required by routing's durable reader.
-cortexkit-bus-client = "=0.1.10"
+cortexkit-bus-client = "=0.1.15"
 cortexkit-bus-naming = "=0.4.7"
-cortexkit-bus-nats = "=0.5.5"
+cortexkit-bus-nats = "=0.5.7"
 async-nats = "=0.50.0"
 futures-util = "0.3"
 base64 = "0.22"
