@@ -20,6 +20,8 @@ struct Notifying {
     route_opens: Mutex<Vec<String>>,
     ended_scopes: Mutex<std::collections::HashSet<String>>,
     opened: Mutex<Vec<Opened>>,
+    // The scope of every catalog read, in order.
+    catalog_scopes: Mutex<Vec<crate::management::SessionScope>>,
 }
 
 #[async_trait::async_trait]
@@ -67,6 +69,7 @@ impl Provider for Notifying {
         scope: &crate::management::SessionScope,
     ) -> Result<OpenedRoute, crate::native_tools::RouteOpenError> {
         self.record_attempt(module_id, Some(scope))?;
+        self.catalog_scopes.lock().unwrap().push(scope.clone());
         self.inner.open_catalog(module_id, bind, scope).await
     }
 }
@@ -110,6 +113,7 @@ fn notifying_fixture() -> (Fixture, Arc<Notifying>) {
         route_opens: Mutex::default(),
         ended_scopes: Mutex::default(),
         opened: Mutex::default(),
+        catalog_scopes: Mutex::default(),
     });
     let tick = clock.clone();
     let runner = Runner::with_hosts_and_clock(
@@ -419,4 +423,46 @@ async fn a_lane_frozen_across_a_scope_move_cannot_win_publication() {
         expected.epoch,
         "the published lane kept the old epoch"
     );
+}
+
+/// A plan change on the owner's newer epoch of the session's scope (a head whose scope
+/// was registered again after the old epoch ended, say) fetches the plan's catalogs under
+/// that epoch, as a send would, and the session keeps it. Under the ended epoch the
+/// daemon refuses every route, so the change could never apply.
+#[tokio::test]
+async fn a_refresh_on_a_newer_epoch_fetches_under_it_and_keeps_it() {
+    let (f, provider) = notifying_fixture();
+    let (reference, _) = idle_session(&f).await;
+    let before = f
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .launch
+        .scope
+        .unwrap()
+        .epoch;
+    provider.catalog_scopes.lock().unwrap().clear();
+    let mut binding = owner();
+    binding.stamp.as_mut().unwrap().scope_epoch = before + 1;
+    let mut plan = super::tests::worker_plan();
+    plan["senders"] = json!([{"module": "aft"}]);
+    f.call(
+        &binding,
+        "session.refresh",
+        json!({"plan": plan, "policy": "immediately", "generation": 2}),
+    )
+    .await
+    .unwrap();
+    let fetched: Vec<u64> = provider
+        .catalog_scopes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|scope| scope.epoch)
+        .collect();
+    assert!(!fetched.is_empty(), "the change fetched no catalog");
+    assert!(fetched.iter().all(|&epoch| epoch == before + 1), "{fetched:?}");
+    let recorded = f.runner.session(&reference).unwrap().unwrap().launch.scope;
+    assert_eq!(recorded.map(|scope| scope.epoch), Some(before + 1));
 }

@@ -2363,30 +2363,8 @@ impl Runner {
                 binding.stamp.as_ref(),
             );
         }
-        // The owner can publish its scope again at a new epoch (to give it a project id,
-        // say). The runner opens every route for the session under the recorded scope, so
-        // it follows the owner's newer epoch of the same scope, never another scope or an
-        // older epoch.
-        let rescoped = session
-            .owner
-            .admits(binding)
-            .then(|| newer_scope(session.launch.scope.as_ref(), binding.stamp.as_ref()))
-            .flatten();
-        if let Some(scope) = &rescoped {
-            tracing::info!(target: "runner", session_ref, epoch = scope.epoch,
-                project_id = scope.project_id.as_deref().unwrap_or(""), "session follows its scope's new epoch");
-            session.launch.scope = Some(scope.clone());
-            if let Some(host) = session.host.clone() {
-                if let Ok(selected) = self.host_for(&session) {
-                    let key = session.key.clone();
-                    let scope = scope.clone();
-                    self.session_io(session_ref, guard, async move {
-                        selected.rescope(&key, &host.id, &scope).await;
-                    })
-                    .await?;
-                }
-            }
-        }
+        self.follow_scope(session_ref, guard, &mut session, binding)
+            .await?;
         let structured = self.structured_admit(binding, &object, Some(&session))?;
         self.accept_boxed(
             session_ref,
@@ -3733,7 +3711,53 @@ fn newer_scope(
 /// Routing's refusal of a caller's decision it doesn't know, expired decisions included.
 const UNKNOWN_DECISION: &str = "unknown_decision";
 
+/// The scope a call on `binding` moves `session` to, if any: the owner can publish its
+/// scope again at a new epoch (to give it a project id, say, or after re-registering a
+/// head whose scope ended), and the runner opens every route for the session under the
+/// recorded scope, so it follows the owner's newer epoch of the same scope, never another
+/// scope or an older epoch.
+pub(super) fn scope_to_follow(
+    session: &SessionRecord,
+    binding: &Binding,
+) -> Option<crate::management::SessionScope> {
+    session
+        .owner
+        .admits(binding)
+        .then(|| newer_scope(session.launch.scope.as_ref(), binding.stamp.as_ref()))
+        .flatten()
+}
+
 impl Runner {
+    /// Moves `session` to its scope's newer epoch when the owner's call on `binding` names
+    /// one (`scope_to_follow`), and tells its host, whose routes for the session open
+    /// under it. The record is changed in memory only; the caller stores it with the rest
+    /// of its change. Answers the scope it moved to.
+    pub(super) async fn follow_scope(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        session: &mut SessionRecord,
+        binding: &Binding,
+    ) -> Result<Option<crate::management::SessionScope>, Refusal> {
+        let Some(scope) = scope_to_follow(session, binding) else {
+            return Ok(None);
+        };
+        tracing::info!(target: "runner", session_ref, epoch = scope.epoch,
+            project_id = scope.project_id.as_deref().unwrap_or(""), "session follows its scope's new epoch");
+        session.launch.scope = Some(scope.clone());
+        if let Some(host) = session.host.clone() {
+            if let Ok(selected) = self.host_for(session) {
+                let key = session.key.clone();
+                let moved = scope.clone();
+                self.session_io(session_ref, guard, async move {
+                    selected.rescope(&key, &host.id, &moved).await;
+                })
+                .await?;
+            }
+        }
+        Ok(Some(scope))
+    }
+
     /// Only the send that starts a run asks routing before handing over. A concurrent
     /// observation must wait for that result, not offer the prompt on its own.
     pub(super) async fn run_start_preflight(

@@ -487,7 +487,7 @@ impl Runner {
         request.refetch = request.refetch.filter(|providers| !providers.is_empty());
         let session_ref = binding.session_ref()?;
         let mut guard = Some(self.lock(&session_ref).await);
-        let Some(session) = self.owned(binding)? else {
+        let Some(mut session) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
         };
         let groups = super::groups_for_harness(&session.harness);
@@ -597,6 +597,13 @@ impl Runner {
                 Some(json!({"field": "plan", "problem": "fixed_member_changed"})),
             ));
         }
+        // A refresh on the owner's newer epoch of the session's scope moves the session to
+        // it first, as a send does: the plan is fetched under the scope the owner holds now,
+        // since the daemon refuses a route under an epoch that has ended (a head whose
+        // scope was registered again after it ended). The host is told now; the record
+        // keeps the new epoch only if the change is accepted.
+        self.follow_scope(&session_ref, &mut guard, &mut session, binding)
+            .await?;
         let scope = session.launch.scope.clone().ok_or_else(|| {
             Refusal::new(
                 errors::INVALID_PARAMS,
@@ -649,6 +656,9 @@ impl Runner {
         let read = Box::new(read);
         let mut session = (*read).clone();
         session.observe_head_scope(binding.stamp.as_ref());
+        if let Some(scope) = super::send::scope_to_follow(&session, binding) {
+            session.launch.scope = Some(scope);
+        }
         if tool_versions && session.plan_identity.as_deref() == Some(identity.as_str()) {
             super::tool_discovery::retain_incompatible(&session, refetch, &mut admitted)?;
         }
