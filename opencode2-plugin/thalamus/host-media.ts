@@ -36,20 +36,25 @@ function isClassInstance(value: unknown): value is Record<string, unknown> {
 }
 
 let rememberedAssetClass: AssetClass | undefined;
-let rememberedMessageClass: SchemaInternals;
+// The request message classes seen, each once. OpenCode 2.3 puts its system text in a
+// message of its own class, whose content has no media member, ahead of the user and
+// assistant messages; so the class that can decode media is found among them when it
+// is needed, not taken from whichever message came first.
+const rememberedMessageClasses: SchemaInternals[] = [];
 
-/** Learn OpenCode's message class and, when present, its `Media.Asset` class from a request's messages. */
+/** Learn OpenCode's message classes and, when present, its `Media.Asset` class from a request's messages. */
 export function rememberHostMedia(messages: readonly RequestMessage[] | undefined) {
   for (const message of messages ?? []) {
     if (!isClassInstance(message)) continue;
-    rememberedMessageClass ??= Object.getPrototypeOf(message).constructor;
-    if (rememberedAssetClass) return;
+    const messageClass = Object.getPrototypeOf(message).constructor;
+    if (!rememberedMessageClasses.includes(messageClass)) rememberedMessageClasses.push(messageClass);
+    if (rememberedAssetClass) continue;
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content as unknown[]) {
       if (!isRecord(part) || part.type !== "media") continue;
       if (isClassInstance(part.media) && isRecord(part.media.source)) {
         rememberedAssetClass = Object.getPrototypeOf(part.media).constructor;
-        return;
+        break;
       }
     }
   }
@@ -58,15 +63,20 @@ export function rememberHostMedia(messages: readonly RequestMessage[] | undefine
 /** Forget what earlier requests taught this process (tests only). */
 export function resetHostMediaForTests() {
   rememberedAssetClass = undefined;
-  rememberedMessageClass = undefined;
+  rememberedMessageClasses.length = 0;
+}
+
+// The media member of a message class's content union, if its content has one.
+function mediaMember(messageClass: SchemaInternals): SchemaInternals {
+  const members: SchemaInternals = messageClass?.fields?.content?.value?.members;
+  if (!Array.isArray(members)) return undefined;
+  return members.find((member: SchemaInternals) => member?.fields?.type?.ast?.literal === "media");
 }
 
 function decodeThroughHostSchema(encoded: EncodedAsset): MediaAsset | string {
-  const messageClass: SchemaInternals = rememberedMessageClass;
-  if (!messageClass) return "no host message class seen";
-  const members: SchemaInternals = messageClass.fields?.content?.value?.members;
-  if (!Array.isArray(members)) return "host content schema has no union members";
-  const mediaPart: SchemaInternals = members.find((member: SchemaInternals) => member?.fields?.type?.ast?.literal === "media");
+  if (rememberedMessageClasses.length === 0) return "no host message class seen";
+  const mediaPart: SchemaInternals = rememberedMessageClasses.map(mediaMember).find((member) => member);
+  if (!mediaPart) return "no host message class seen has a media member";
   const encoding: SchemaInternals = mediaPart?.fields?.media?.ast?.encoding;
   const decode: SchemaInternals = Array.isArray(encoding) ? encoding[0]?.transformation?.decode : undefined;
   // The decode step is OpenCode's `new Asset(encoded)`. Effect's getter for it is called
