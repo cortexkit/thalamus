@@ -143,16 +143,51 @@ impl Runner {
         floor: Option<String>,
     ) {
         // Only Claude Code's gateway sees every request as sent. Its request facts
-        // must be recorded there, never inferred from this frozen-plan boundary.
+        // must be recorded there ([`Self::remember_sent_request`]), never inferred from
+        // this frozen-plan boundary: a step it plans may still be held, and requests it
+        // never plans (one left as Claude Code wrote it) would go unrecorded.
         if session.harness == crate::claude_code::HARNESS {
             return;
         }
+        self.record_request_causes(reference, session, surface, view, |_| Ok(floor));
+    }
+
+    /// Record the cause facts of a request Claude Code's gateway is forwarding now,
+    /// rendered under the plan surface `system` and `tools` and compaction view `view`.
+    /// `None` means no view applies yet, recorded as view 0, as the other hosts record a
+    /// session without one. The signed floor names the newest reply whose signed reasoning
+    /// the gateway leaves out of requests, read as it forwards.
+    pub(crate) fn remember_sent_request(
+        &self,
+        reference: &str,
+        system: &str,
+        tools: &Value,
+        view: Option<u64>,
+    ) {
+        let Ok(Some(session)) = self.session(reference) else {
+            self.store.step_causes.forget(reference);
+            return;
+        };
+        self.record_request_causes(reference, &session, Some((system, tools)), view, |tx| {
+            Ok(tx.signed_floor()?.map(|floor| floor.through_mid))
+        });
+    }
+
+    fn record_request_causes(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        surface: Option<(&str, &Value)>,
+        view: Option<u64>,
+        floor: impl FnOnce(&super::super::store::Tx<'_>) -> rusqlite::Result<Option<String>>,
+    ) {
         let Some(run) = self.active_run_id(reference) else {
             return;
         };
-        let Ok(after) = self.store.snapshot(reference, |tx| {
+        let Ok((after, floor)) = self.store.snapshot(reference, |tx| {
             let catalog = tx.entry_catalog(&session.lineage)?;
-            Ok(catalog.last_mid.and_then(|_| catalog.end.checked_sub(1)))
+            let after = catalog.last_mid.and_then(|_| catalog.end.checked_sub(1));
+            Ok((after, floor(tx)?))
         }) else {
             self.store.step_causes.forget(reference);
             return;

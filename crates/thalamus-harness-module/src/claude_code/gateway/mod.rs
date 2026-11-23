@@ -450,6 +450,12 @@ pub trait GatewaySessions: Send + Sync {
     /// being forwarded to the provider now.
     fn forwarded(&self, _session_ref: &str, _generation: u64) {}
 
+    /// A main-thread request of the session rendered under the plan surface `system` and
+    /// `tools`, from compaction view `view` (`None` before the session's first view), is
+    /// being forwarded now. When its step writes the provider's prompt cache again instead
+    /// of reading it, these facts let a reader tell which of them changed.
+    fn sent_causes(&self, _session_ref: &str, _system: &str, _tools: &Value, _view: Option<u64>) {}
+
     /// Timing of a request as it passes, without waiting for publication. A provider
     /// refusal has no message id; the host joins it to Claude Code's API-error row.
     fn model_step(
@@ -873,6 +879,9 @@ async fn serve(
     // The plan generation the request was rendered from, noted as handed over once the
     // request is forwarded.
     let mut handed = None;
+    // The plan surface and compaction view the request was rendered under, recorded as
+    // its cause facts once it is forwarded.
+    let mut causes = None;
     let sent = match plan {
         RenderPlan::AsWritten => request.body,
         RenderPlan::Render(rendering) => {
@@ -915,6 +924,13 @@ async fn serve(
                 None => (request.body.as_slice(), rendering),
             };
             spent.view = Spent::lap(&mut mark);
+            causes = Some((
+                top.system.clone(),
+                Value::Array(top.tools.clone()),
+                compacted
+                    .as_ref()
+                    .and_then(|compacted| compacted.view_version),
+            ));
             let rendered = render::render(input, &value, &top);
             spent.render = Spent::lap(&mut mark);
             match rendered {
@@ -1048,6 +1064,11 @@ async fn serve(
     let started_at_ms = step_now_ms();
     if let Some(generation) = handed {
         state.sessions.forwarded(&hosted.session_ref, generation);
+    }
+    if let Some((system, tools, view)) = &causes {
+        state
+            .sessions
+            .sent_causes(&hosted.session_ref, system, tools, *view);
     }
     // A live test's gateway sends the request with Claude Code's own credential, read from
     // no vault and chosen by no routing; the checks above have run all the same.

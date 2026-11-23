@@ -94,15 +94,21 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
     assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
     let transcript = session_rows(&rig, &binding);
     for (hint, mid) in hints.iter().zip(["msg_hint_call", "msg_hint_final"]) {
-        assert_eq!(hint.view_version, None, "{hint:?}");
+        // The gateway records each request's cause facts as it forwards it: no view
+        // applies (a known zero view), and both steps went out under one plan surface.
+        assert_eq!(hint.view_version, Some(0), "{hint:?}");
         assert_eq!(hint.signed_floor, None, "{hint:?}");
         assert!(
             hint.account_ref.is_some(),
             "routing admitted the request: {hint:?}"
         );
+        assert!(
+            hint.tools_digest.is_some() && hint.system_digest.is_some(),
+            "{hint:?}"
+        );
         assert_eq!(
-            (hint.tools_digest.as_ref(), hint.system_digest.as_ref()),
-            (None, None)
+            (&hint.tools_digest, &hint.system_digest),
+            (&hints[0].tools_digest, &hints[0].system_digest)
         );
         assert_eq!(hint.runner, crate::MODULE_ID);
         assert_eq!(hint.session_ref, binding.session_ref().unwrap());

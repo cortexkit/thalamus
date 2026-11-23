@@ -98,6 +98,9 @@ pub(super) struct Compacted {
     pub missing: Vec<String>,
     /// The call key of every turn note whose call's result the request doesn't carry.
     pub unplaced: Vec<String>,
+    /// The compaction view the request was rendered from, `None` before the session's
+    /// first view applies.
+    pub view_version: Option<u64>,
     /// Where the time went.
     pub spent: ViewSpent,
 }
@@ -515,6 +518,7 @@ fn render_once(
         body,
         missing,
         unplaced,
+        view_version: ready.view_version,
         spent: ViewSpent {
             render: lap(&mut mark),
             ..ready.spent

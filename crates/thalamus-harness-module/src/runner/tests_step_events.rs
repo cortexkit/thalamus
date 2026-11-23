@@ -1408,6 +1408,22 @@ async fn cause_request_capture_is_host_specific_and_missing_after_restart() {
         );
         assert_eq!(causes.tools_digest.is_some(), harness != "claude-code");
         assert_eq!(causes.system_digest.is_some(), harness != "claude-code");
+        if harness == "claude-code" {
+            // Claude Code's are recorded where its gateway forwards the request.
+            f.runner
+                .remember_sent_request(&key, "system", &json!([]), Some(4));
+            let sent = f
+                .runner
+                .store
+                .step_causes
+                .of(&key, &run, &session.lineage, u64::MAX)
+                .unwrap();
+            assert_eq!(sent.view_version, Some(4));
+            let (tools, system) = super::causes::digests("system", &json!([]));
+            assert_eq!(sent.tools_digest, Some(tools));
+            assert_eq!(sent.system_digest, Some(system));
+            f.runner.store.step_causes.forget(&key);
+        }
         let notice = super::notice_with_switches(
             &session,
             None,
@@ -1507,6 +1523,53 @@ async fn cause_reader_vectors_match_each_hosts_exact_body() {
             expected
         );
     }
+}
+
+/// Claude Code's step body once its gateway records a request's cause facts: the same
+/// members the other hosts' bodies carry, for Astrocyte to decode before it ships.
+#[tokio::test]
+async fn claude_code_cause_reader_vector_matches_its_exact_body() {
+    let tools = json!([{"name": "read", "description": "Read a synthetic entry", "input_schema": {"type": "object"}}]);
+    let (tools_digest, system_digest) = super::causes::digests("Synthetic system", &tools);
+    let (_f, session, row, mut facts) = fixed_step("claude-code").await;
+    facts.host_message_id = Some("reply".into());
+    let cause = super::causes::Facts {
+        account_ref: Some(cortexkit_role_llm_runner::step_events::account_ref(
+            "synthetic-account",
+            "synthetic-credential",
+        )),
+        view_version: Some(7),
+        tools_digest: Some(tools_digest),
+        system_digest: Some(system_digest),
+        signed_floor: Some("previous-reply".into()),
+    };
+    let notice = super::notice_with_switches(
+        &session,
+        None,
+        &super::RecordedStep {
+            lineage: "lineage",
+            ordinal: 1,
+            mid: "reply",
+            run_id: "run-1",
+            row: &row,
+            facts: &facts,
+        },
+        None,
+        true,
+        true,
+        cause,
+    )
+    .unwrap();
+    let vector = include_str!("../../test-vectors/step-cause-claude-code-v1/claude-code.json");
+    assert_eq!(format!("{}\n", notice.body), vector);
+    let sums = include_str!("../../test-vectors/step-cause-claude-code-v1/SHA256SUMS");
+    assert_eq!(
+        sums,
+        format!(
+            "{}  claude-code.json\n",
+            cortexkit_role_llm_runner::content_digest::sha256_hex(vector.as_bytes())
+        )
+    );
 }
 
 #[tokio::test]

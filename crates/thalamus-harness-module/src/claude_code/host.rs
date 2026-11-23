@@ -3736,6 +3736,12 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    fn sent_causes(&self, session_ref: &str, system: &str, tools: &Value, view: Option<u64>) {
+        if let Some(runner) = self.runner() {
+            runner.remember_sent_request(session_ref, system, tools, view);
+        }
+    }
+
     fn model_step(
         &self,
         session_ref: &str,
