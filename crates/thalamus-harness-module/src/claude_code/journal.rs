@@ -1404,7 +1404,12 @@ impl Journal {
         // ([`Journal::host_blocks`]).
         if role == "user" {
             self.user_stretch.push(span);
-            let host = host_parts::host_row(entry);
+            // A safety-stop note counts only on the row the refusal tracking above took as
+            // the refused answer's companion: its `refusedMessageId` names that answer.
+            let host = host_parts::host_row(entry).filter(|code| {
+                *code != cortexkit_role_llm_runner::display::host_codes::SAFETY_STOP_NOTE
+                    || self.continuation_rows.contains(&span.offset)
+            });
             if let Some(code) = host {
                 self.host_rows.insert(span.offset, code);
             }

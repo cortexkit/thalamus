@@ -22,9 +22,11 @@
 //!   with no `promptSource`, whose content is exactly those words ([`host_row`]), and
 //!   leaves the answer of reasoning alone out of every later request, so its words merge
 //!   into the user message before that answer.
-//! - The safety-stop note Claude Code writes after a refusal. Its journal row must
-//!   carry both `turnCompanion: true` and a nonempty `refusedMessageId` so a person's
-//!   prompt of the same words is not mistaken for the note.
+//! - The safety-stop note Claude Code writes after a refusal, whose four texts the
+//!   contract pins (`host_codes::SAFETY_STOP_NOTE_TEXTS`, llm-runner §4.7). Its row must
+//!   carry `isMeta`, `turnCompanion` and a `refusedMessageId` naming the refused answer
+//!   just before it in the same session, so a person's prompt of the same words is
+//!   never mistaken for the note.
 //!
 //! Claude Code sends consecutive user messages as one message, merged as [`merged`]
 //! describes: a text block followed by the next message's text gets a line feed, and tool
@@ -66,25 +68,6 @@ pub const NO_VISIBLE_OUTPUT: &str = "[Your previous response had no visible outp
 /// vocabulary open, and names only the interrupt markers' codes.
 pub const NO_VISIBLE_OUTPUT_CODE: &str = "no_visible_output";
 
-/// The read/display code for Claude Code's own note after a safety stop.
-pub(crate) const SAFETY_STOP_NOTE_CODE: &str = "safety_stop_note";
-
-// Claude Code 2.1.330's four whole-row strings, from the checksummed Linux bundle.
-// The tool exception and the acknowledgement instructions are independent additions.
-macro_rules! safety_stop_note {
-    ($($suffix:literal),* $(,)?) => {
-        concat!("Your response above was stopped by a safety classifier — this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded." $(, $suffix)*)
-    };
-}
-
-const SAFETY_STOP_NOTES: [&str; 4] = [
-    safety_stop_note!(),
-    safety_stop_note!(r#" Exception: a tool call whose result reads "Interrupted" was already running when the response was stopped; it may have partially or fully completed."#),
-    safety_stop_note!(" Assume the stop was right. Tell the person that an automated safety check stopped the response and don't guess why it happened."),
-    safety_stop_note!(r#" Exception: a tool call whose result reads "Interrupted" was already running when the response was stopped; it may have partially or fully completed."#,
-        " Assume the stop was right. Tell the person that an automated safety check stopped the response and don't guess why it happened. You can still check how far the interrupted call got."),
-];
-
 /// One block a reader keeps that the host wrote: its position in the message as it is
 /// served, and the contract's code for it (`display::host_codes`) when it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +88,9 @@ fn marker_code(text: &str, merged: bool) -> Option<&'static str> {
         INTERRUPTED_MARKER => Some(host_codes::INTERRUPTED),
         INTERRUPTED_FOR_TOOL_USE_MARKER => Some(host_codes::INTERRUPTED_FOR_TOOL_USE),
         NO_VISIBLE_OUTPUT => Some(NO_VISIBLE_OUTPUT_CODE),
-        text if SAFETY_STOP_NOTES.contains(&text) => Some(SAFETY_STOP_NOTE_CODE),
+        text if host_codes::SAFETY_STOP_NOTE_TEXTS.contains(&text) => {
+            Some(host_codes::SAFETY_STOP_NOTE)
+        }
         _ => None,
     }
 }
@@ -155,13 +140,16 @@ pub fn host_row(entry: &Value) -> Option<&'static str> {
         },
         _ => None,
     };
-    if entry["turnCompanion"] == true
+    // The journal also requires `refusedMessageId` to name the refused answer just
+    // before this row (llm-runner §4.7); a row alone can't show that.
+    if entry["isMeta"] == true
+        && entry["turnCompanion"] == true
         && entry["refusedMessageId"]
             .as_str()
             .is_some_and(|id| !id.is_empty())
-        && whole_text.is_some_and(|text| SAFETY_STOP_NOTES.contains(&text))
+        && whole_text.is_some_and(|text| host_codes::SAFETY_STOP_NOTE_TEXTS.contains(&text))
     {
-        return Some(SAFETY_STOP_NOTE_CODE);
+        return Some(host_codes::SAFETY_STOP_NOTE);
     }
     if entry["isMeta"] == true {
         return (content.as_str() == Some(NO_VISIBLE_OUTPUT)).then_some(NO_VISIBLE_OUTPUT_CODE);

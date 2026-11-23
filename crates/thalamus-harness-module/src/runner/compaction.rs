@@ -1184,7 +1184,7 @@ impl Runner {
             known.host_parts.retain(|_, parts| {
                 parts.retain(|part| {
                     part.host_code.as_deref()
-                        != Some(crate::claude_code::journal::host_parts::SAFETY_STOP_NOTE_CODE)
+                        != Some(cortexkit_role_llm_runner::display::host_codes::SAFETY_STOP_NOTE)
                 });
                 !parts.is_empty()
             });

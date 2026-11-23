@@ -75,17 +75,45 @@ fn coded(index: usize, code: &'static str) -> HostBlock {
 
 fn safety_companion(said: &str) -> Value {
     json!({"type": "user", "uuid": "n1", "timestamp": "2026-11-06T00:14:51.000Z",
-        "isMeta": true, "turnCompanion": true, "refusedMessageId": "msg_refused",
-        "message": user(json!(said))})
+        "isSidechain": false, "isMeta": true, "turnCompanion": true,
+        "refusedMessageId": "msg_refused", "message": user(json!(said))})
+}
+
+/// The main-thread answer a safety classifier stopped, which [`safety_companion`] names:
+/// reasoning alone, so Claude Code leaves it out of later requests and the note merges
+/// with the user rows around it, as the blob cases below need.
+fn refused_answer() -> Value {
+    json!({"type": "assistant", "uuid": "a-refused", "isSidechain": false,
+        "message": {"id": "msg_refused", "role": "assistant", "model": "claude-haiku-5-5",
+            "stop_reason": "refusal",
+            "content": [{"type": "thinking", "thinking": "", "signature": "s"}]}})
+}
+
+/// The note counts only on the row whose `refusedMessageId` names the refused answer just
+/// before it (llm-runner §4.7): the same row naming any other answer is no note.
+#[test]
+fn a_safety_stop_note_names_the_refused_answer_before_it() {
+    let companion = safety_companion(host_codes::SAFETY_STOP_NOTE_TEXT);
+    let codes = |companion: &Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = [prompt("p", "go"), refused_answer(), companion.clone()];
+        let (journal, _) = journal(&dir, &lines, 0);
+        journal.host_rows.values().copied().collect::<Vec<_>>()
+    };
+    assert_eq!(codes(&companion), [host_codes::SAFETY_STOP_NOTE]);
+    let mut other = companion.clone();
+    other["refusedMessageId"] = json!("msg_other");
+    assert!(codes(&other).is_empty());
 }
 
 #[test]
 fn a_safety_stop_note_needs_exact_whole_text_and_native_companion_fields() {
-    for note in SAFETY_STOP_NOTES {
+    for note in host_codes::SAFETY_STOP_NOTE_TEXTS {
         let row = safety_companion(note);
         assert_eq!(host_row(&row), Some("safety_stop_note"));
         assert_eq!(host_row(&prompt("p", note)), None);
         for (field, value) in [
+            ("isMeta", json!(false)),
             ("turnCompanion", json!(false)),
             ("refusedMessageId", Value::Null),
             ("refusedMessageId", json!("")),
@@ -114,10 +142,14 @@ fn a_safety_stop_note_retains_its_origin_through_rows_blobs_and_trimmed_blobs() 
     use super::super::{compaction_tests as fixture, marker, unhex, Source};
 
     let dir = tempfile::tempdir().unwrap();
-    let note = SAFETY_STOP_NOTES[0];
+    let note = host_codes::SAFETY_STOP_NOTE_TEXT;
     let direct = user(json!(note));
     let row = safety_companion(note);
-    let (read, mids) = journal(&dir, &[row.clone(), request("r1", &[&direct])], 0);
+    let (read, mids) = journal(
+        &dir,
+        &[refused_answer(), row.clone(), request("r1", &[&direct])],
+        0,
+    );
     assert_eq!(
         read.host_blocks(&mids[0]).unwrap(),
         [coded(0, "safety_stop_note")]
@@ -130,6 +162,7 @@ fn a_safety_stop_note_retains_its_origin_through_rows_blobs_and_trimmed_blobs() 
     ]));
     let mut lines = vec![
         prompt("p1", "before"),
+        refused_answer(),
         row.clone(),
         prompt("p2", "after"),
         blob(&merged),
@@ -164,6 +197,7 @@ fn a_safety_stop_note_retains_its_origin_through_rows_blobs_and_trimmed_blobs() 
         prompt("m3", &marker::command_record(fixture::MARKER)),
         prompt("m4", marker::COMPACTED),
         prompt("p", "after the marker"),
+        refused_answer(),
         row,
         blob(&with_marker),
         request("r1", &[&trimmed]),
