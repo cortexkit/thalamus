@@ -265,6 +265,16 @@ impl Runner {
         &self,
         session: &SessionRecord,
     ) -> Result<Option<Facts>, Refusal> {
+        Ok(self
+            .compaction_facts_with_effort(session)
+            .await?
+            .map(|(facts, _)| facts))
+    }
+
+    async fn compaction_facts_with_effort(
+        &self,
+        session: &SessionRecord,
+    ) -> Result<Option<(Facts, Option<bool>)>, Refusal> {
         let Some(item) = &session.compaction else {
             return Ok(None);
         };
@@ -274,8 +284,10 @@ impl Runner {
                 harness: &session.harness,
                 session: &session.session,
             });
-        let model = self
-            .request_model(&reference, session)
+        // Get the model and its fact from the same run, before asking the host for
+        // limits. A run ending during that wait must not give this step another fact.
+        let (model, effort_change_cache) = self
+            .request_model_and_effort(&reference, session)
             .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
         // The floor the session's views are checked under, and the one Setup names, which
         // is that floor only while the history holds its entry
@@ -318,24 +330,27 @@ impl Runner {
         // clock that can prove the cache expired (`cache_policy`).
         let detects_cache_expiry = self.lists_cache_provider(&session.harness, &model.provider);
         let child_harness = self.child_harness(&session.harness).map(str::to_owned);
-        Ok(Some(Facts {
-            harness: session.harness.clone(),
-            child_sessions_available: self.host_for(session)?.starts_sessions()
-                || child_harness.is_some(),
-            provider: item.provider.clone(),
-            preset: item.preset.clone(),
-            model,
-            context_window,
-            output_reserve,
-            surface: None,
-            notes_tokens: None,
-            fills: Default::default(),
-            detects_cache_expiry,
-            child_harness,
-            signed_floor,
-            reported_floor,
-            unknown_through,
-        }))
+        Ok(Some((
+            Facts {
+                harness: session.harness.clone(),
+                child_sessions_available: self.host_for(session)?.starts_sessions()
+                    || child_harness.is_some(),
+                provider: item.provider.clone(),
+                preset: item.preset.clone(),
+                model,
+                context_window,
+                output_reserve,
+                surface: None,
+                notes_tokens: None,
+                fills: Default::default(),
+                detects_cache_expiry,
+                child_harness,
+                signed_floor,
+                reported_floor,
+                unknown_through,
+            },
+            effort_change_cache,
+        )))
     }
 
     /// The session's contract entries, numbered, and how they were read, as the session's
@@ -1819,6 +1834,28 @@ impl Runner {
         rendered_at_ms: Option<u64>,
         offered: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
+        self.compaction_step_with_thinking_mode(
+            session_ref,
+            surface,
+            surface_text,
+            rendered_at_ms,
+            offered,
+            None,
+        )
+        .await
+    }
+
+    /// Like `compaction_step`, with the thinking mode from a host that can inspect
+    /// the actual request rather than infer the mode from its selected effort.
+    pub(crate) async fn compaction_step_with_thinking_mode(
+        &self,
+        session_ref: &str,
+        surface: &str,
+        surface_text: Option<(&str, &Value)>,
+        rendered_at_ms: Option<u64>,
+        offered: Option<u64>,
+        thinking: Option<super::ThinkingMode>,
+    ) -> Result<Option<StepPlan>, Refusal> {
         let preview = self.take_plan_note_preview(session_ref);
         // Whatever an earlier step left in the session's slot isn't this step's.
         self.forget_step_waits(session_ref);
@@ -1838,9 +1875,9 @@ impl Runner {
         }
         let facts = {
             let _span = span("facts");
-            self.compaction_facts(&session).await?
+            self.compaction_facts_with_effort(&session).await?
         };
-        let Some(mut facts) = facts else {
+        let Some((mut facts, effort_change_cache)) = facts else {
             if session.harness == crate::claude_code::HARNESS {
                 return Ok(None);
             }
@@ -1932,6 +1969,16 @@ impl Runner {
             offered.is_some(),
         )?;
         let now = self.now();
+        let selection = super::plan_notes::RequestSelection::new(
+            &session.harness,
+            facts.model.clone(),
+            thinking,
+        );
+        let previous_selection = session
+            .change
+            .last_request
+            .as_ref()
+            .and_then(|mark| mark.selection.as_ref());
         let last = compaction
             .last_requests
             .0
@@ -1958,7 +2005,19 @@ impl Runner {
             // Proven only where Setup lists `cache_expired`.
             cache_expired: facts.detects_cache_expiry && self.cache_expired(session_ref, now),
             model: &facts.model,
-            previous_model: last.as_ref().map(|last| &last.model),
+            // On restart retain the comparison for effort on the same model. The
+            // usual model/surface comparison still uses the in-memory request.
+            previous_model: last.as_ref().map(|last| &last.model).or_else(|| {
+                previous_selection
+                    .filter(|previous| {
+                        previous.model.provider == selection.model.provider
+                            && previous.model.model == selection.model.model
+                    })
+                    .map(|previous| &previous.model)
+            }),
+            thinking_modes: previous_selection
+                .and_then(|previous| previous.thinking.zip(selection.thinking)),
+            effort_change_cache,
             surface,
             previous_surface: last.as_ref().map(|last| last.surface.as_str()),
             account_changed: false,
@@ -2101,6 +2160,22 @@ impl Runner {
                 self,
                 unavailable(format!("{} manages no view of the session", facts.provider)),
             ));
+        }
+        if previous_selection != Some(&selection) {
+            self.store.write(session_ref, |tx| {
+                if let Some(mut current) = tx
+                    .session::<SessionRecord>()?
+                    .filter(|current| current.lineage == session.lineage)
+                {
+                    current
+                        .change
+                        .last_request
+                        .get_or_insert_with(Default::default)
+                        .selection = Some(selection);
+                    tx.put_session(&current, now)?;
+                }
+                Ok(())
+            })?;
         }
         compaction
             .last_requests

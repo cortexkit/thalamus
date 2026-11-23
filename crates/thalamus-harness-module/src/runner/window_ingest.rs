@@ -216,7 +216,7 @@ impl Runner {
             Some((rewrite, force_copy)) => {
                 // Settle a previously unowned turn on the line where it was stored,
                 // before the cut removes entries or the copy moves to another line.
-                self.settle_deferred_turns(session_ref, &session)
+                self.settle_deferred_turns(session_ref, &session, guard)
                     .await
                     .map_err(unreadable!())?;
                 let moving = self
@@ -334,7 +334,7 @@ impl Runner {
         // A turn stored earlier without an owner may have one by now. Settle it first, so
         // the entries below follow its run (a rewrite settled it before planning its cut or copy).
         if moving.is_none() {
-            self.settle_deferred_turns(session_ref, &session)
+            self.settle_deferred_turns(session_ref, &session, guard)
                 .await
                 .map_err(unreadable!())?;
         }
@@ -589,6 +589,13 @@ impl Runner {
             .as_ref()
             .map(|pending| pending.generation);
         let mut started_person = None;
+        let person_effort_fact = if person_runs.is_empty() {
+            None
+        } else {
+            self.person_effort_fact(session_ref, guard, &session)
+                .await
+                .map_err(unreadable!())?
+        };
         let (assigned, commit_seq, cut_ready) = self
             .store
             .write(session_ref, |tx| {
@@ -621,7 +628,10 @@ impl Runner {
                     if tx.run_state::<super::RunRecord>(run_id)?.is_none() {
                         started_person = Some(run_id.clone());
                         super::rich_ui::record_start(tx, &mut session, now)?;
-                        tx.put_run(run_id, &person_run(&session, run_id, mid, now))?;
+                        tx.put_run(
+                            run_id,
+                            &person_run(&session, run_id, mid, now, person_effort_fact),
+                        )?;
                         tx.event(super::rich_ui::run_started(
                             run_id,
                             super::rich_ui::of_frozen(&session.frozen).as_ref(),
@@ -961,6 +971,7 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &super::SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), super::Error> {
         let deferred = self.store.snapshot(session_ref, |tx| {
             Ok(tx.transport()?.1[DEFERRED_TURNS]
@@ -971,6 +982,10 @@ impl Runner {
         if deferred.is_empty() {
             return Ok(());
         }
+        let person_effort_fact = self
+            .person_effort_fact(session_ref, guard, session)
+            .await
+            .map_err(|refusal| refusal.message)?;
         let codec = store::entry_codec::for_session(session)?;
         let now = self.now();
         let start_generation = session
@@ -1019,7 +1034,10 @@ impl Runner {
                         if started && tx.run_state::<super::RunRecord>(&run_id)?.is_none() {
                             started_person = Some(run_id.clone());
                             super::rich_ui::record_start(tx, &mut session, now)?;
-                            tx.put_run(&run_id, &person_run(&session, &run_id, mid, now))?;
+                            tx.put_run(
+                                &run_id,
+                                &person_run(&session, &run_id, mid, now, person_effort_fact),
+                            )?;
                             tx.event(super::rich_ui::run_started(
                                 &run_id,
                                 super::rich_ui::of_frozen(&session.frozen).as_ref(),
@@ -1096,6 +1114,7 @@ fn person_run(
     run_id: &str,
     mid: &str,
     now: u64,
+    effort_change_cache: Option<bool>,
 ) -> super::RunRecord {
     super::RunRecord {
         held_calls: Vec::new(),
@@ -1125,6 +1144,7 @@ fn person_run(
         // whatever model the host has in use.
         route_decision_id: None,
         model: None,
+        effort_change_cache,
         // It starts now, under the session's latest accepted cache policy.
         cache: super::cache_policy::of_frozen(&session.frozen),
     }

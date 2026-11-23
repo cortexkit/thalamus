@@ -1,7 +1,7 @@
 use cortexkit_role_compaction::ride::RideCause;
 use cortexkit_role_compaction::setup::ModelRef;
 
-use super::{ride, Before, Refused, Ride, DEADLINE_MS};
+use super::{ride, Before, Refused, Ride, ThinkingMode, DEADLINE_MS};
 
 const MINUTE: u64 = 60_000;
 
@@ -16,6 +16,8 @@ fn warm<'a>(now: &'a ModelRef, previous: &'a ModelRef) -> Before<'a> {
         cache_expired: false,
         model: now,
         previous_model: Some(previous),
+        thinking_modes: None,
+        effort_change_cache: None,
         surface: "s1",
         previous_surface: Some("s1"),
         account_changed: false,
@@ -24,6 +26,59 @@ fn warm<'a>(now: &'a ModelRef, previous: &'a ModelRef) -> Before<'a> {
         refused: None,
         replanned: false,
     }
+}
+
+fn effort(cache: Option<bool>) -> Option<Ride> {
+    let mut previous = model("claude-opus-5-5");
+    previous.variant = Some("low".into());
+    let mut next = previous.clone();
+    next.variant = Some("high".into());
+    ride(&Before {
+        effort_change_cache: cache,
+        thinking_modes: Some((ThinkingMode::On, ThinkingMode::On)),
+        ..warm(&next, &previous)
+    })
+}
+
+#[test]
+fn effort_change_rides_when_the_fact_is_false() {
+    assert_eq!(
+        effort(Some(false)).unwrap().causes,
+        [RideCause::EffortChange]
+    );
+}
+
+#[test]
+fn effort_change_rides_when_the_fact_is_absent() {
+    assert_eq!(effort(None).unwrap().causes, [RideCause::EffortChange]);
+}
+
+#[test]
+fn effort_change_keeps_the_cache_when_the_fact_is_true() {
+    assert_eq!(effort(Some(true)), None);
+}
+
+#[test]
+fn a_thinking_mode_change_loses_the_cache_even_without_an_effort_change() {
+    let model = model("claude-opus-5-5");
+    let before = Before {
+        effort_change_cache: Some(true),
+        thinking_modes: Some((ThinkingMode::Enabled, ThinkingMode::Adaptive)),
+        ..warm(&model, &model)
+    };
+    assert_eq!(ride(&before).unwrap().causes, [RideCause::EffortChange]);
+}
+
+#[test]
+fn switching_models_with_a_new_effort_still_rides_only_model_change() {
+    let mut previous = model("claude-opus-5-5");
+    previous.variant = Some("low".into());
+    let mut next = model("claude-sonnet-5-5");
+    next.variant = Some("high".into());
+    assert_eq!(
+        ride(&warm(&next, &previous)).unwrap().causes,
+        [RideCause::ModelChange]
+    );
 }
 
 #[test]

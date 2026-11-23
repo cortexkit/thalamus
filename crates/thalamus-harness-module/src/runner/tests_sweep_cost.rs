@@ -136,6 +136,7 @@ pub(super) fn large_change(session: &mut SessionRecord, n: usize) {
     }))
     .unwrap();
     session.change.last_request = Some(super::plan_notes::RequestMark {
+        selection: None,
         route: Some("provider/model".into()),
         first: Some(super::plan_notes::First::Plan {
             digest: Some(super::plan_notes::item_digest(&first)),

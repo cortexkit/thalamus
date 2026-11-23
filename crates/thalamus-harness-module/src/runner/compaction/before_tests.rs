@@ -1385,3 +1385,62 @@ async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
     assert!(model.contains("small"), "{model}");
     assert_eq!(window, 8_000, "the run's own model");
 }
+
+#[tokio::test]
+async fn effort_change_wire_setup_and_ride_report_the_run_variant() {
+    use super::rig::{Rig, Shape};
+    use crate::runner::{stand_in, RunRecord};
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+    let shape = Shape::Opencode2;
+    let mut rig = Rig::new(shape, shape.turns(1, 1, 1, 10_000_000)).await;
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    let f = stand_in::fixture();
+    let owner = stand_in::owner();
+    f.call(
+        &owner,
+        "session.send",
+        json!({"prompt":"start", "send_id":"first",
+        "model":{"provider":"anthropic", "model":"claude-opus-5", "variant":"low"}}),
+    )
+    .await
+    .unwrap();
+    let mut run = f
+        .runner
+        .store
+        .read(&owner.session_ref().unwrap(), |tx| {
+            Ok(tx.live_runs::<RunRecord>()?.remove(0))
+        })
+        .unwrap();
+    run.lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
+    run.effort_change_cache = Some(false);
+    rig.runner
+        .store
+        .write(&rig.key, |tx| tx.put_run(&run.run_id, &run))
+        .unwrap();
+    rig.set_up("Frozen system text.", "[]").await;
+    run.model.as_mut().unwrap().variant = Some("high".into());
+    rig.runner
+        .store
+        .write(&rig.key, |tx| tx.put_run(&run.run_id, &run))
+        .unwrap();
+    rig.advance(1);
+    assert_eq!(rig.runner.run_start_asks(&rig.key), Some("effort_change"));
+    rig.step("Frozen system text.", "[]").await;
+
+    let setup_bytes = rig.mc.setup_bodies.lock().unwrap().first().unwrap().clone();
+    let setup: Value = serde_json::from_slice(&setup_bytes).unwrap();
+    assert_eq!(setup["params"]["model"]["variant"], "low");
+    let calls = rig.mc.calls_to("compaction.ride");
+    assert_eq!(calls.len(), 1);
+    let params = &calls[0]["params"];
+    assert_eq!(params["causes"], json!(["effort_change"]));
+    assert_eq!(params["conditions"]["model"]["variant"], "high");
+    if std::env::var_os("THALAMUS_EFFORT_CHANGE_SAMPLES").is_some() {
+        println!("setup.json {}", String::from_utf8(setup_bytes).unwrap());
+        println!(
+            "ride.json {}",
+            json!({"method":"compaction.ride", "params":params})
+        );
+    }
+}

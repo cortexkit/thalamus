@@ -75,6 +75,8 @@ pub(crate) mod reasons {
     pub const HISTORY_REWRITTEN: &str = "history_rewritten";
     /// The request went to another model or route than the session's previous one.
     pub const ROUTE_CHANGED: &str = "route_changed";
+    /// A different effort or thinking mode invalidated the cached prefix.
+    pub const EFFORT_CHANGED: &str = "effort_change";
     /// The change touches the system text and the route has no form for a note.
     pub const NO_NOTE_FORM: &str = "no_note_form";
     /// The oldest pending change waited [`super::PENDING_CEILING_MS`].
@@ -242,6 +244,33 @@ pub(crate) struct RequestMark {
     /// restart its next request is not taken for its first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// The actual selection used for compaction; kept across runner restarts so
+    /// the first resumed request can still recognize an effort change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<RequestSelection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RequestSelection {
+    pub model: cortexkit_role_compaction::setup::ModelRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<super::ThinkingMode>,
+}
+
+impl RequestSelection {
+    pub(super) fn new(
+        harness: &str,
+        model: cortexkit_role_compaction::setup::ModelRef,
+        thinking: Option<super::ThinkingMode>,
+    ) -> Self {
+        let thinking = thinking.or_else(|| {
+            // Pi's surface request doesn't carry its thinking level; the runner's
+            // selection is the source of the level it gave Pi.
+            matches!(harness, crate::opencode2::HARNESS | crate::pi_head::HARNESS)
+                .then(|| super::ThinkingMode::from_level(model.variant.as_deref()))
+        });
+        Self { model, thinking }
+    }
 }
 
 /// A plan note: placed after the user message that started the run it was delivered in,
@@ -559,6 +588,20 @@ impl Runner {
         form: Option<&str>,
         start: RunStart,
     ) -> Result<bool, Refusal> {
+        self.run_start_reconcile_with_thinking_mode(session_ref, route, form, start, None)
+            .await
+    }
+
+    /// A host that knows its request's actual thinking mode passes it before choosing
+    /// the run's surface. An omitted mode uses the host's selection where possible.
+    pub(crate) async fn run_start_reconcile_with_thinking_mode(
+        &self,
+        session_ref: &str,
+        route: Option<&str>,
+        form: Option<&str>,
+        start: RunStart,
+        thinking: Option<super::ThinkingMode>,
+    ) -> Result<bool, Refusal> {
         let _guard = self.lock(session_ref).await;
         let Some(mut session) = self.session(session_ref)? else {
             return Ok(false);
@@ -611,6 +654,9 @@ impl Runner {
             .as_ref()
             .and_then(|mark| mark.route.clone());
         let route_changed = previous.is_some() && route.is_some() && previous.as_deref() != route;
+        let effort_rebuild = !requested
+            && !route_changed
+            && self.effort_rebuild_at_start(session_ref, &session, start, thinking)?;
         let reason = match &session.change.pending {
             Some(pending)
                 if !requested
@@ -619,6 +665,8 @@ impl Runner {
             {
                 if route_changed {
                     Some(reasons::ROUTE_CHANGED)
+                } else if effort_rebuild {
+                    Some(reasons::EFFORT_CHANGED)
                 } else if pending.policy == NOTES_UNTIL_REBUILD
                     && pending.system_changed
                     && form.is_none()
@@ -700,7 +748,54 @@ impl Runner {
         if discovers && reason.is_some() {
             self.queue_tool_discovery(session_ref);
         }
-        Ok(discovers && (forced || route_changed))
+        Ok(discovers && (forced || route_changed || effort_rebuild))
+    }
+
+    pub(super) fn effort_rebuild_at_start(
+        &self,
+        session_ref: &str,
+        session: &super::SessionRecord,
+        start: RunStart,
+        thinking: Option<super::ThinkingMode>,
+    ) -> Result<bool, Refusal> {
+        let Some(previous) = session
+            .change
+            .last_request
+            .as_ref()
+            .and_then(|mark| mark.selection.as_ref())
+        else {
+            return Ok(false);
+        };
+        // Pi may still have the previous run active as the host starts its next.
+        // Use the selection and fact from the new run whose prompt Pi already holds.
+        let starting = if start == RunStart::Host {
+            self.starting_run(session_ref)?
+        } else {
+            None
+        };
+        let run = match starting {
+            Some(id) => self
+                .store
+                .snapshot(session_ref, |tx| tx.run::<RunRecord>(&id))?,
+            None => self.request_run(session_ref, session)?,
+        };
+        let model = match run.as_ref().and_then(|run| run.model.as_ref()) {
+            Some(model) => {
+                let mut reference =
+                    cortexkit_role_compaction::setup::ModelRef::new(&model.provider, &model.model);
+                reference.variant.clone_from(&model.variant);
+                Some(reference)
+            }
+            None => self.request_model(session_ref, session)?,
+        };
+        let Some(model) = model else { return Ok(false) };
+        let next = RequestSelection::new(&session.harness, model, thinking);
+        Ok(crate::neutral::rides::selection_change(
+            &previous.model,
+            &next.model,
+            previous.thinking.zip(next.thinking),
+            run.and_then(|run| run.effort_change_cache),
+        ) == Some(cortexkit_role_compaction::ride::RideCause::EffortChange))
     }
 
     /// At a run's first model request, once the history it renders is known: a pending

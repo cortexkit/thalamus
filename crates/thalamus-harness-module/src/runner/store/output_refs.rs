@@ -273,6 +273,16 @@ impl Tx<'_> {
             .optional()
     }
 
+    pub(crate) fn copy_output_ref_catalog(&self, from: &str, to: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_output_ref_catalog \
+             SELECT session_ref,?3,catalog FROM harness_runner_output_ref_catalog \
+             WHERE session_ref=?1 AND plan_id=?2",
+            params![self.session_ref, from, to],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn put_output_ref_catalog<T: Serialize>(
         &self,
         plan_id: &str,

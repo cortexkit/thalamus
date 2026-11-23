@@ -1389,7 +1389,8 @@ impl Runner {
         // A user turn stored while a delivery was out with no entry named yet may now be
         // known as that delivery's, or, once none is out, as a person's: give it its run
         // before the runs below are read.
-        self.settle_deferred_turns(session_ref, &session).await?;
+        self.settle_deferred_turns(session_ref, &session, guard)
+            .await?;
         // A steer the host took in with a later run than its own belongs to that run.
         self.join_late_steers(session_ref, &session)?;
         let mut sends: Vec<SendRecord> = self
@@ -1743,6 +1744,7 @@ impl Runner {
                         rich_ui: super::rich_ui::for_start(&session),
                         route_decision_id: send.route_decision_id.clone(),
                         model: send.model.clone(),
+                        effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
                     });
@@ -3392,6 +3394,7 @@ impl Runner {
                 rich_ui: super::rich_ui::for_start(&session),
                 route_decision_id: send.route_decision_id.clone(),
                 model: send.model.clone(),
+                effort_change_cache: None,
                 cache: super::cache_policy::of_frozen(&session.frozen),
             });
             changed_runs.insert(send.run_id.clone());
@@ -4405,6 +4408,7 @@ impl Runner {
                         rich_ui: super::rich_ui::for_start(session),
                         route_decision_id: send.route_decision_id.clone(),
                         model: send.model.clone(),
+                        effort_change_cache: None,
                         cache: super::cache_policy::of_frozen(&session.frozen),
                     });
                     changed_runs.insert(send.run_id.clone());

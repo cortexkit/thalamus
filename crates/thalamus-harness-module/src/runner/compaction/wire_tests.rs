@@ -35,7 +35,7 @@ async fn pi_starting_sessions_does_not_change_setup_with_opencode2() {
     let pinned = concat!(
         r#"{"method":"compaction.setup","params":{"preset":"head","child_harness":"opencode2","model":{"provider":"anthropic","model":"claude-opus-5"},"view_anchor":true,"#,
         r#""limits":{"page":{"max_entries":512,"max_bytes":1048576}},"context_window":1000000,"output_reserve":32000,"#,
-        r#""rules":{"signed_parts":"none","history_edit_cost":"suffix"},"detects":["model_change","surface_change","over_limit"],"#,
+        r#""rules":{"signed_parts":"none","history_edit_cost":"suffix"},"detects":["model_change","effort_change","surface_change","over_limit"],"#,
         r#""newest":{"ordinal":6,"mid":"msg_00000005","digest":"4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363"},"now":1000000}}"#,
     );
     let body = first_setup_body(Shape::Pi, &hosts, true).await;

@@ -569,6 +569,7 @@ fn hand_over_withdrawn(
                     rich_ui: super::rich_ui::for_start(session),
                     route_decision_id: send.route_decision_id.clone(),
                     model: send.model.clone(),
+                    effort_change_cache: None,
                     cache: super::cache_policy::of_frozen(&session.frozen),
                 };
                 tx.put_run(&run.run_id, &run)?;

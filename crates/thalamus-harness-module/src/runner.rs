@@ -14,6 +14,8 @@
 mod attachments;
 mod billing;
 mod cache_policy;
+pub(crate) mod effort_catalog;
+pub(crate) use crate::neutral::rides::ThinkingMode;
 pub(crate) mod compaction;
 mod send_clock;
 // Test-only crash points for the conformance kit; see the module's doc.
@@ -1831,6 +1833,10 @@ pub(crate) struct RunRecord {
     /// fixed for the run: a send joining it may not name another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<thalamus_harness::ledger::RunModel>,
+    /// The catalog answer fixed before the run starts. A run written by an older
+    /// build has no answer, so an effort change rides rather than keeping the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_change_cache: Option<bool>,
     /// The session cache policy the run renders under ([`cache_policy`]): the session's
     /// latest accepted request as the run starts, fixed then, so a refresh reaches the
     /// next run and never this one. Absent when the run started without one.
@@ -1917,6 +1923,7 @@ pub struct Runner {
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     cache: cache_policy::State,
+    effort_catalog: std::sync::OnceLock<Arc<effort_catalog::Catalog>>,
     opencode2_fork_providers: std::sync::OnceLock<Vec<String>>,
     submitted: Mutex<BTreeMap<(String, String), structured::Submission>>,
     lifecycle: lifecycle::Lifecycle,
@@ -2314,6 +2321,7 @@ impl Runner {
             dispatched_calls: Default::default(),
             rescoped: Default::default(),
             cache: Default::default(),
+            effort_catalog: Default::default(),
             opencode2_fork_providers: Default::default(),
             lifecycle,
             pi_tool_orders: Mutex::default(),
@@ -3272,23 +3280,74 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
     ) -> Result<Option<cortexkit_role_compaction::setup::ModelRef>, Error> {
+        Ok(self.request_model_and_effort(session_ref, session)?.0)
+    }
+
+    fn request_model_and_effort(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<
+        (
+            Option<cortexkit_role_compaction::setup::ModelRef>,
+            Option<bool>,
+        ),
+        Error,
+    > {
         use cortexkit_role_compaction::setup::ModelRef;
-        let running = self.store.read(session_ref, |tx| {
-            Ok(tx
-                .live_runs::<RunRecord>()?
-                .into_iter()
-                .next()
-                .and_then(|run| run.model))
-        })?;
-        Ok(running
-            .map(|model| ModelRef::new(model.provider, model.model))
+        let run = self.request_run(session_ref, session)?;
+        let effort_change_cache = run.as_ref().and_then(|run| run.effort_change_cache);
+        let selection = run
+            .and_then(|run| run.model)
+            .map(|model| {
+                let mut reference = ModelRef::new(model.provider, model.model);
+                reference.variant = model.variant;
+                reference
+            })
             .or_else(|| {
                 session
                     .host_model
                     .as_ref()
                     .or(session.launch.model.as_ref())
-                    .map(|model| ModelRef::new(model.provider.clone(), model.id.clone()))
-            }))
+                    .map(|model| {
+                        let mut reference = ModelRef::new(model.provider.clone(), model.id.clone());
+                        reference.variant = session
+                            .change
+                            .last_request
+                            .as_ref()
+                            .and_then(|request| request.selection.as_ref())
+                            .filter(|selection| {
+                                selection.model.provider == model.provider
+                                    && selection.model.model == model.id
+                            })
+                            .map_or_else(
+                                || {
+                                    session
+                                        .launch
+                                        .model
+                                        .as_ref()
+                                        .filter(|launch| *launch == model)
+                                        .and(session.launch.variant.clone())
+                                },
+                                |selection| selection.model.variant.clone(),
+                            );
+                        reference
+                    })
+            });
+        Ok((selection, effort_change_cache))
+    }
+
+    fn request_run(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Option<RunRecord>, Error> {
+        self.store.read(session_ref, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .find(|run| run.lineage == session.lineage))
+        })
     }
 
     pub(crate) fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {

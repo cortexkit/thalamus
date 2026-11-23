@@ -76,7 +76,7 @@ pub(super) fn freeze_answers(
     }
 }
 
-fn answers(session: &SessionRecord) -> Option<Vec<Answer>> {
+pub(super) fn answers(session: &SessionRecord) -> Option<Vec<Answer>> {
     // An older build preserves unknown frozen keys when applying a plan, but cannot
     // replace this metadata. Bind it to the applied plan so that stale provenance is
     // never reused after a rollback and a later upgrade.

@@ -59,6 +59,10 @@ pub(super) fn supported_rungs() -> Rungs {
 /// before.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ChangeState {
+    /// The last accepted plan's identity without its effort. Unlike fetched bytes,
+    /// this distinguishes selecting an effort from asking for fresh text or tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_without_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingPlan>,
     /// Recent accepted refreshes, oldest first.
@@ -463,6 +467,14 @@ fn changes(session: &SessionRecord, admitted: &plan::Admitted) -> (bool, bool) {
     (tools, system)
 }
 
+pub(super) fn identity_without_effort(plan: &Map<String, Value>) -> Result<String, Refusal> {
+    let mut plan = plan.clone();
+    if let Some(Value::Object(model)) = plan.get_mut("model") {
+        model.remove("variant");
+    }
+    plan::identity(&plan)
+}
+
 impl Runner {
     pub(super) async fn refresh(
         &self,
@@ -484,6 +496,7 @@ impl Runner {
         super::plan_notes::check_refresh_policy(&request, groups).map_err(Refusal::invalid)?;
         self.live_session(&session_ref, &session)?;
         let identity = plan::identity(&request.plan)?;
+        let without_effort = identity_without_effort(&request.plan)?;
         let spec = plan::PlanSpec::decode_with(
             &request.plan,
             self.implements_compaction_for(&session.harness),
@@ -510,6 +523,52 @@ impl Runner {
             groups,
             session.launch.scope.as_ref().map(|scope| &scope.owner),
         )?;
+        // Compare with the latest accepted plan rather than the effective one: that
+        // plan already passed model admission, and its fetched surface may still wait.
+        // Only the new variant needs checking; even a fresh host model catalog read
+        // could fail a change that doesn't select a different model.
+        if refetch.is_empty()
+            && session.change.plan_without_effort.as_deref() == Some(&without_effort)
+        {
+            if let (Some(old), Some(raw)) = (
+                session.head_selection.plan.as_ref(),
+                request.plan.get("model"),
+            ) {
+                use cortexkit_role_llm_runner::head_selection::PlanModelProblem;
+                let mut model = old.clone();
+                model.variant = raw
+                    .get("variant")
+                    .cloned()
+                    .map_or(Ok(None), serde_json::from_value)
+                    .map_err(|_| {
+                        super::head_selection::plan_refusal(PlanModelProblem::Malformed)
+                    })?;
+                if model.variant != old.variant {
+                    let route = crate::management::OpenModel {
+                        provider: model.provider.clone(),
+                        id: model.model.clone(),
+                    };
+                    if model.variant.as_deref().is_some_and(|variant| {
+                        !self
+                            .host_for(&session)
+                            .is_ok_and(|host| host.selects_variant(&route, variant))
+                    }) {
+                        return Err(super::head_selection::plan_refusal(
+                            PlanModelProblem::UnsupportedModel,
+                        ));
+                    }
+                    return self.refresh_effort(
+                        &session_ref,
+                        binding,
+                        &session,
+                        &request,
+                        identity,
+                        model,
+                        &spec,
+                    );
+                }
+            }
+        }
         // The plan's model is checked before anything is accepted (`head_selection`).
         let plan_model = self
             .check_plan_model(
@@ -711,6 +770,7 @@ impl Runner {
         if session.change.pending.is_none() || session.change.pending_since_ms.is_none() {
             session.change.pending_since_ms = Some(self.now());
         }
+        session.change.plan_without_effort = Some(without_effort);
         session.change.pending = Some(pending);
         remember(
             &mut session.change.refreshes,
@@ -749,6 +809,125 @@ impl Runner {
         // to check its reader against the new plan, and one the plan dropped ends here.
         self.store.window_changed(&session_ref);
         Box::pin(self.apply_change(&session_ref, &mut guard)).await?;
+        Ok(answer)
+    }
+
+    /// Reuse the last accepted surface rather than fetching from providers whose
+    /// current answers can differ without any change to the plan's fetch items.
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_effort(
+        &self,
+        session_ref: &str,
+        binding: &Binding,
+        read: &SessionRecord,
+        request: &RelaunchRefreshRequest,
+        identity: String,
+        model: cortexkit_role_llm_runner::head_selection::PlanModel,
+        spec: &plan::PlanSpec,
+    ) -> Result<Value, Refusal> {
+        self.live_session(session_ref, read)?;
+        let old_catalog = read
+            .change
+            .pending
+            .as_ref()
+            .map(|pending| pending.plan_identity.as_str())
+            .or(read.plan_identity.as_deref());
+        let old_generation = read
+            .change
+            .pending
+            .as_ref()
+            .map_or(read.baseline.applied_generation, |pending| {
+                pending.generation
+            });
+        let mut session = read.clone();
+        session.observe_head_scope(binding.stamp.as_ref());
+        session
+            .head_selection
+            .plan_accepted(Some(model), self.now());
+        if self.declares_cache_policy(&session.harness) {
+            super::cache_policy::accept(session.frozen.make_mut(), spec.cache.as_ref());
+        }
+        let mut pending = session
+            .change
+            .pending
+            .take()
+            .unwrap_or_else(|| PendingPlan {
+                generation: request.generation,
+                policy: request.policy.clone(),
+                plan_identity: identity.clone(),
+                accepted_lineage: session.lineage.clone(),
+                system: session.launch.bootstrap.system.clone().map(Shared::new),
+                selections: session.launch.selections.clone(),
+                tools: session
+                    .registrations
+                    .iter()
+                    .map(|registration| {
+                        (registration.module_id.clone(), registration.names.clone())
+                    })
+                    .collect(),
+                baseline: session.baseline.clone(),
+                senders: session.senders.clone(),
+                readers: session.readers.clone(),
+                step_items: session.step_items.clone(),
+                tools_changed: false,
+                tools_digest: session.change.tools_digest.clone(),
+                failure: None,
+                required: false,
+                rich_ui: super::rich_ui::of_frozen(&session.frozen),
+                rich_ui_answers: super::rich_ui::answers(&session).unwrap_or_default(),
+                compaction_composition: None,
+                compaction_added: None,
+                tool_definitions: session.frozen.get(HOST_TOOLS).cloned().map(Shared::new),
+                system_note: None,
+                system_changed: false,
+                removed: Vec::new(),
+            });
+        pending.generation = request.generation;
+        pending.plan_identity.clone_from(&identity);
+        let state = PendingChange {
+            generation: request.generation,
+            policy: pending.policy.clone(),
+        };
+        let answer = json!(RefreshReply::new(
+            state.clone(),
+            !self.quiescent(session_ref),
+            ready(&session, &pending, self.now()),
+        ));
+        session.baseline.accepted_generation = request.generation;
+        session.baseline.pending = Some(state);
+        if read.change.pending.is_none() {
+            session.change.pending_since_ms = Some(self.now());
+        }
+        session.change.pending = Some(pending);
+        remember(
+            &mut session.change.refreshes,
+            AcceptedRefresh {
+                generation: request.generation,
+                plan_identity: identity.clone(),
+                policy: request.policy.clone(),
+                answer: answer.clone(),
+                required: request.required(),
+                system_note: request.system_note.clone(),
+                refetch: request.refetch.clone(),
+            },
+        );
+        self.write_patch(
+            session_ref,
+            &RecordPatch::between(read, &session),
+            |tx, _| {
+                tx.copy_tool_catalogs(
+                    old_generation,
+                    request.generation,
+                    read.baseline.applied_generation,
+                )?;
+                if let Some(old_catalog) = old_catalog {
+                    tx.copy_output_ref_catalog(old_catalog, &identity)?;
+                }
+                Ok(())
+            },
+        )?
+        .ok_or_else(|| Refusal::transient("session vanished while effort was selected"))?;
+        self.store.window_changed(session_ref);
         Ok(answer)
     }
 
@@ -1395,7 +1574,7 @@ impl Runner {
     /// The run a host is starting: the one pending run whose starting prompt the host
     /// already holds (handed over, or landed in a report the runner hasn't taken in yet).
     /// `None` when no pending run qualifies, or more than one does.
-    fn starting_run(&self, session_ref: &str) -> Result<Option<String>, crate::Error> {
+    pub(super) fn starting_run(&self, session_ref: &str) -> Result<Option<String>, crate::Error> {
         let pending = self.store.snapshot(session_ref, |tx| {
             let mut pending = Vec::new();
             for run in tx

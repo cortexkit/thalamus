@@ -37,8 +37,9 @@ pub const REFUSAL_DEADLINE_MS: u64 = 30_000;
 /// - `tier_change`: the runner doesn't set a service tier.
 /// - `account_change`: the runner does not know the account that will serve a request
 ///   when it plans that request's history.
-pub const DETECTS: [RideCause; 3] = [
+pub const DETECTS: [RideCause; 4] = [
     RideCause::ModelChange,
+    RideCause::EffortChange,
     RideCause::SurfaceChange,
     RideCause::OverLimit,
 ];
@@ -55,6 +56,26 @@ pub fn detects(cache_expiry: bool) -> Vec<RideCause> {
     causes
 }
 
+/// Request thinking mode, independent of the selected effort level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ThinkingMode {
+    None,
+    On,
+    Adaptive,
+    Enabled,
+    Disabled,
+}
+
+impl ThinkingMode {
+    pub(crate) fn from_level(level: Option<&str>) -> Self {
+        match level {
+            None | Some("off") => Self::None,
+            Some(_) => Self::On,
+        }
+    }
+}
+
 /// What the runner knows before a step's request.
 #[derive(Clone, Debug)]
 pub struct Before<'a> {
@@ -68,6 +89,10 @@ pub struct Before<'a> {
     /// The model of the previous request, `None` before the first. A one-step fallback
     /// to another model is not recorded here (RD6).
     pub previous_model: Option<&'a ModelRef>,
+    /// Only a known pair proves a thinking-mode change.
+    pub(crate) thinking_modes: Option<(ThinkingMode, ThinkingMode)>,
+    /// The catalog fact frozen for this request's run.
+    pub(crate) effort_change_cache: Option<bool>,
     /// Digests of the system text and tool definitions the request uses and the
     /// previous one used.
     pub surface: &'a str,
@@ -113,11 +138,15 @@ pub fn ride(before: &Before<'_>) -> Option<Ride> {
     if before.cache_expired {
         causes.push(RideCause::CacheExpired);
     }
-    if before
-        .previous_model
-        .is_some_and(|previous| !same_model(previous, before.model))
-    {
-        causes.push(RideCause::ModelChange);
+    if let Some(cause) = before.previous_model.and_then(|previous| {
+        selection_change(
+            previous,
+            before.model,
+            before.thinking_modes,
+            before.effort_change_cache,
+        )
+    }) {
+        causes.push(cause);
     }
     if before.account_changed {
         causes.push(RideCause::AccountChange);
@@ -141,10 +170,28 @@ pub fn ride(before: &Before<'_>) -> Option<Ride> {
     })
 }
 
-/// Whether two requests use the same model. A service tier is left out: our runners
-/// don't set one, and a change of it is `tier_change`, which they don't detect.
+/// The model or effort cause also decides whether a waiting plan can rebuild at the
+/// start of a run. A thinking-mode change loses the cache even without an effort change.
+pub(crate) fn selection_change(
+    previous: &ModelRef,
+    next: &ModelRef,
+    thinking_modes: Option<(ThinkingMode, ThinkingMode)>,
+    effort_change_cache: Option<bool>,
+) -> Option<RideCause> {
+    if !same_model(previous, next) {
+        Some(RideCause::ModelChange)
+    } else if thinking_modes.is_some_and(|(previous, next)| previous != next)
+        || (previous.variant != next.variant && effort_change_cache != Some(true))
+    {
+        Some(RideCause::EffortChange)
+    } else {
+        None
+    }
+}
+
+/// Effort and service tier can change without switching to another model.
 fn same_model(a: &ModelRef, b: &ModelRef) -> bool {
-    a.provider == b.provider && a.model == b.model && a.variant == b.variant
+    a.provider == b.provider && a.model == b.model
 }
 
 #[cfg(test)]

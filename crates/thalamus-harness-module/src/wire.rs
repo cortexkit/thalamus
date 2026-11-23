@@ -612,6 +612,11 @@ pub(crate) fn open_runner(
         connection_file_path.to_path_buf(),
         crate::MODULE_ID,
     );
+    let effort_catalog = crate::runner::effort_catalog::Catalog::new(
+        routes.shared_tool_transport(crate::runner::effort_catalog::MODULE),
+    );
+    effort_catalog.start();
+    runner.set_effort_catalog(effort_catalog);
     runner.enable_billing(
         root,
         // Astrocyte serves `watermark.get` on its management surface.

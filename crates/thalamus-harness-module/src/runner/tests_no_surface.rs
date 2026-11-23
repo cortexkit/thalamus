@@ -2,6 +2,212 @@ use super::*;
 use crate::runner::plan_notes::{self, RunStart, PENDING_CEILING_MS};
 use std::sync::atomic::Ordering;
 
+const EFFORT_ROUTE: &str = "anthropic/claude-opus-5-5";
+
+fn effort_plan(effort: &str) -> Value {
+    let mut plan = worker_plan();
+    plan["model"] = json!({"provider":"anthropic", "model":"claude-opus-5-5", "variant": effort});
+    plan
+}
+
+async fn effort_session(fact: bool) -> (Fixture, String) {
+    use super::effort_catalog::{tests::Fusiform, Catalog};
+    let f = fixture();
+    let fusiform = std::sync::Arc::new(Fusiform::default());
+    *fusiform.fact.lock().unwrap() = Some(fact);
+    f.runner.set_effort_catalog(Catalog::new(fusiform));
+    f.host.in_place.store(true, Ordering::SeqCst);
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Frozen system text.".into());
+    let reference = owner().session_ref().unwrap();
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt":"hello", "send_id":"first", "plan":effort_plan("low")}),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(&reference).await;
+    let mut session = record(&f, &reference);
+    let mut model = cortexkit_role_compaction::setup::ModelRef::new("anthropic", "claude-opus-5-5");
+    model.variant = Some("low".into());
+    session.change.last_request = Some(plan_notes::RequestMark {
+        route: Some(EFFORT_ROUTE.into()),
+        selection: Some(plan_notes::RequestSelection::new(
+            &session.harness,
+            model,
+            None,
+        )),
+        ..Default::default()
+    });
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    (f, reference)
+}
+
+#[tokio::test]
+async fn effort_change_antauth_refresh_never_fetches_and_keeps_the_frozen_surface() {
+    let (f, reference) = effort_session(true).await;
+    let before = crate::runner::session_change::surface(&record(&f, &reference));
+    assert_eq!(before["system_text"], "Frozen system text.");
+    let calls = f.provider.requests.lock().unwrap().len();
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Unrequested Persona edit.".into());
+    let reply = refresh(&f, effort_plan("high"), "on_prefix_rebuild", 39).await;
+    assert_eq!(reply["applies_from_next_run"], true);
+    assert_eq!(
+        f.provider.requests.lock().unwrap().len(),
+        calls,
+        "effort must not refetch the plan"
+    );
+    start(&f, &reference, "second").await;
+    let session = record(&f, &reference);
+    let after = crate::runner::session_change::surface(&session);
+    assert_eq!(session.baseline.applied_generation, 39);
+    assert_eq!(before["system_text"], after["system_text"]);
+    assert_eq!(before["tools"], after["tools"]);
+    assert_eq!(
+        f.runner
+            .request_model(&reference, &session)
+            .unwrap()
+            .unwrap()
+            .variant
+            .as_deref(),
+        Some("high")
+    );
+}
+
+async fn effort_change_with_waiting_text(fact: bool) -> (Fixture, String, Value) {
+    let (f, reference) = effort_session(fact).await;
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "A waiting system edit.".into());
+    refresh(&f, effort_plan("low"), "on_prefix_rebuild", 38).await;
+    let before = record(&f, &reference);
+    let calls = f.provider.requests.lock().unwrap().len();
+    let reply = refresh(&f, effort_plan("high"), "immediately", 39).await;
+    assert_eq!(
+        reply["pending"],
+        json!({"generation":39, "policy":"on_prefix_rebuild"})
+    );
+    assert_eq!(f.provider.requests.lock().unwrap().len(), calls);
+    let accepted = record(&f, &reference);
+    assert_eq!(accepted.baseline.accepted_generation, 39);
+    assert_eq!(
+        accepted.change.pending_since_ms,
+        before.change.pending_since_ms
+    );
+    assert_eq!(
+        accepted.change.pending.unwrap().system,
+        before.change.pending.unwrap().system
+    );
+    assert_eq!(
+        refresh(&f, effort_plan("high"), "immediately", 39).await,
+        reply
+    );
+    start(&f, &reference, "second").await;
+    let started = record(&f, &reference);
+    assert_eq!(
+        f.runner
+            .request_model(&reference, &started)
+            .unwrap()
+            .unwrap()
+            .variant
+            .as_deref(),
+        Some("high")
+    );
+    f.runner
+        .run_start_reconcile(
+            &reference,
+            Some(EFFORT_ROUTE),
+            Some("system"),
+            RunStart::Runner,
+        )
+        .await
+        .unwrap();
+    let offered = f.runner.run_start_surface(&reference).await.unwrap();
+    (f, reference, offered)
+}
+
+#[tokio::test]
+async fn effort_change_without_a_ride_keeps_the_older_text_edit_waiting() {
+    let (f, reference, offered) = effort_change_with_waiting_text(true).await;
+    assert_ne!(offered["install"], true);
+    assert_eq!(offered["system_text"], "Frozen system text.");
+    let session = record(&f, &reference);
+    assert_eq!(session.baseline.applied_generation, 0);
+    assert_eq!(session.change.pending.unwrap().generation, 39);
+    assert!(session.change.reconcile.is_none());
+}
+
+#[tokio::test]
+async fn effort_change_that_rides_rebuilds_with_the_waiting_text() {
+    let (f, reference, offered) = effort_change_with_waiting_text(false).await;
+    assert_eq!(offered["install"], true);
+    assert_eq!(offered["system_text"], "A waiting system edit.");
+    assert_eq!(
+        record(&f, &reference).change.reconcile.unwrap().reason,
+        "effort_change"
+    );
+    f.runner
+        .confirm_surface(&reference, 39, true, "installed")
+        .await
+        .unwrap();
+    assert_eq!(record(&f, &reference).baseline.applied_generation, 39);
+}
+
+#[tokio::test]
+async fn effort_change_without_a_stored_identity_fetches_as_before() {
+    let (f, reference) = effort_session(true).await;
+    let mut session = record(&f, &reference);
+    session.change.plan_without_effort = None;
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    let calls = f.provider.requests.lock().unwrap().len();
+    refresh(&f, effort_plan("high"), "on_prefix_rebuild", 39).await;
+    assert!(f.provider.requests.lock().unwrap().len() > calls);
+}
+
+#[tokio::test]
+async fn effort_change_with_explicit_refetch_reads_the_plan() {
+    let (f, _) = effort_session(true).await;
+    let calls = f.provider.requests.lock().unwrap().len();
+    f.call(
+        &owner(),
+        "session.refresh",
+        json!({"plan":effort_plan("high"),
+        "generation":39, "policy":"on_prefix_rebuild", "refetch":["prefrontal-core"]}),
+    )
+    .await
+    .unwrap();
+    assert!(f.provider.requests.lock().unwrap().len() > calls);
+}
+
+#[tokio::test]
+async fn effort_change_on_a_different_model_reads_the_plan() {
+    let (f, _) = effort_session(true).await;
+    let calls = f.provider.requests.lock().unwrap().len();
+    let mut plan = effort_plan("high");
+    plan["model"]["model"] = json!("claude-sonnet-5-5");
+    refresh(&f, plan, "on_prefix_rebuild", 39).await;
+    assert!(f.provider.requests.lock().unwrap().len() > calls);
+}
+
 async fn idle() -> (Fixture, String) {
     let f = fixture();
     f.host.in_place.store(true, Ordering::SeqCst);

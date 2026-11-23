@@ -1678,6 +1678,10 @@ impl Runner {
         } else {
             None
         };
+        let plan_without_effort = plan
+            .as_ref()
+            .map(super::session_change::identity_without_effort)
+            .transpose()?;
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
             Some(plan) => {
@@ -2070,6 +2074,7 @@ impl Runner {
             awaiting_adopt: head.is_some(),
             change: Box::new(super::session_change::ChangeState {
                 tools_digest,
+                plan_without_effort,
                 ..Default::default()
             }),
             step_items,
@@ -2884,6 +2889,7 @@ impl Runner {
                         rich_ui: None,
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
+                        effort_change_cache: None,
                         // The run never starts.
                         cache: None,
                     },
@@ -2921,6 +2927,7 @@ impl Runner {
                         rich_ui: super::rich_ui::for_start(session),
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
+                        effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
                     },
@@ -3736,6 +3743,12 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Refusal> {
+        if !self
+            .freeze_run_effort_fact(session_ref, guard, session, send)
+            .await?
+        {
+            return Ok(false);
+        }
         let Some(decision) = send.route_decision_id.as_deref() else {
             return Ok(true);
         };

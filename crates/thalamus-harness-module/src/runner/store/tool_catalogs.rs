@@ -103,6 +103,25 @@ impl Tx<'_> {
         Ok(())
     }
 
+    pub(crate) fn copy_tool_catalogs(
+        &self,
+        from: u64,
+        to: u64,
+        applied: u64,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT INTO harness_runner_tool_catalog(session_ref,generation,provider,request,digest) \
+             SELECT session_ref,?3,provider,request,digest FROM harness_runner_tool_catalog \
+             WHERE session_ref=?1 AND generation=?2",
+            params![self.session_ref, from, to],
+        )?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_tool_catalog WHERE session_ref=?1 AND generation NOT IN (?2,?3)",
+            params![self.session_ref, applied, to],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn save_tool_catalogs(
         &self,
         harness: &str,

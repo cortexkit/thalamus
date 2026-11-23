@@ -31,8 +31,8 @@ tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 
 [dev-dependencies]
-cortexkit-role-llm-runner-conformance = "=0.17.81"
-cortexkit-role-llm-runner = "=0.9.0"
+cortexkit-role-llm-runner-conformance = "=0.17.85"
+cortexkit-role-llm-runner = "=0.9.3"
 cortexkit-role-harness = "=0.1.0"
 thalamus-harness-opencode = { path = "../../crates/thalamus-harness-opencode" }
 cortexkit-test-support = "0.1.6"

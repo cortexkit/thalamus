@@ -181,11 +181,23 @@ async fn setup_only_advertises_detectable_ride_causes() {
     let body = &provider.bodies()[0].1;
     println!("SETUP_BODY {body}");
     let recorded = include_str!("../../../test-vectors/setup-detects-v1/after.json");
-    assert_eq!(body, recorded.trim_end());
+    // Keep the published sample unchanged; advertising the new cause is the only
+    // byte difference this runner should add to that Setup.
+    let expected = recorded.trim_end().replacen(
+        r#""model_change","surface_change""#,
+        r#""model_change","effort_change","surface_change""#,
+        1,
+    );
+    assert_eq!(body, &expected);
     let wire: Value = serde_json::from_str(body).unwrap();
     assert_eq!(
         wire["params"]["detects"],
-        json!(["model_change", "surface_change", "over_limit"])
+        json!([
+            "model_change",
+            "effort_change",
+            "surface_change",
+            "over_limit"
+        ])
     );
 }
 
@@ -231,6 +243,8 @@ fn before(model: &ModelRef, ride: bool) -> Before<'_> {
         cache_expired: false,
         model,
         previous_model: Some(model),
+        thinking_modes: None,
+        effort_change_cache: None,
         surface: "s",
         previous_surface: Some("s"),
         account_changed: ride,

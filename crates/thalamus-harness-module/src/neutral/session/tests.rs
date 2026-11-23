@@ -108,6 +108,8 @@ fn warm(model: &ModelRef) -> Before<'_> {
         cache_expired: false,
         model,
         previous_model: Some(model),
+        thinking_modes: None,
+        effort_change_cache: None,
         surface: "s",
         previous_surface: Some("s"),
         account_changed: false,

@@ -138,6 +138,17 @@ pub struct SubcRoutes {
     consumer: tokio::sync::OnceCell<Arc<SubcConsumer>>,
 }
 impl SubcRoutes {
+    /// An unscoped tool call to a module with no project-specific catalog.
+    pub(crate) fn shared_tool_transport(self: &Arc<Self>, module: &str) -> Arc<dyn Transport> {
+        Arc::new(LazyTransport {
+            routes: self.clone(),
+            provider: module.to_owned(),
+            surface: Surface::Provider,
+            scope: None,
+            role: None,
+        })
+    }
+
     /// A route to `module`'s management surface, for module-level queries.
     pub(crate) fn management_transport(self: &Arc<Self>, module: &str) -> Arc<dyn Transport> {
         Arc::new(LazyTransport {

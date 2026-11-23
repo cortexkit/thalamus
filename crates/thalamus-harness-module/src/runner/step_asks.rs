@@ -108,6 +108,20 @@ impl Runner {
                 if self.run_start_owes_plan(session_ref, &session.change) {
                     return Some("plan");
                 }
+                // Hosts can skip asking for an unchanged-model request. A new effort
+                // that loses its cache needs the module's ride before it can go out.
+                if session.compaction.is_some() {
+                    match self.effort_rebuild_at_start(
+                        session_ref,
+                        &session,
+                        super::plan_notes::RunStart::Host,
+                        None,
+                    ) {
+                        Ok(true) => return Some("effort_change"),
+                        Ok(false) => {}
+                        Err(_) => return Some("unknown"),
+                    }
+                }
             }
             Ok(None) | Err(_) => return Some("unknown"),
         }
