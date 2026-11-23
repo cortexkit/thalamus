@@ -70,6 +70,13 @@ export const RENDER_EPOCH_RESULT_EDITS = 3;
 // as OpenCode 2.3.0 converts it, as the rows above the marker are (restore.ts
 // `Conversion`). A view first served under an earlier epoch keeps OpenCode 2.2.3's form.
 export const RENDER_EPOCH_CUT_REPLIES = 4;
+// From this epoch on, OpenCode's effort marker for an effort change (a system message,
+// see `isEffortChange`) goes out with the turn it changes: right before that turn's
+// prompt when the plan keeps the prompt, as OpenCode itself sends it. Its model switch
+// row is no contract entry, so no plan item names it, and under an earlier epoch a
+// request rendered from a plan that covers the switch leaves it out: the model then runs
+// that turn at the session's earlier effort.
+export const RENDER_EPOCH_EFFORT_MARKERS = 5;
 
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
 export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };
@@ -630,7 +637,8 @@ export function withRides(
 // request was built from (OpenCode's session context), and `clean` removes from a reply
 // the `§N§` numbers the model wrote into it itself (the view library's `clean_reply`).
 // Rows up to `through` that no item names are left out; newer rows go out as OpenCode
-// built them. `epoch` is the render epoch of the plan's view (see
+// built them. From `RENDER_EPOCH_EFFORT_MARKERS` an effort marker follows the turn it
+// changes instead of its own row. `epoch` is the render epoch of the plan's view (see
 // `UNRECORDED_RENDER_EPOCH`).
 export function renderWithPlan(
   messages: readonly Message[],
@@ -648,6 +656,22 @@ export function renderWithPlan(
     if (!groups.has(entry.owner)) groups.set(entry.owner, []);
     groups.get(entry.owner)!.push(entry);
   }
+  // Each effort marker by the prompt row of the turn it changes: the first user row after
+  // its model switch row (agent switches and idle markers between them render nothing).
+  const markers = new Map<string, Traced[]>();
+  const turnAt = new Map<Traced, number>();
+  if (epoch >= RENDER_EPOCH_EFFORT_MARKERS) {
+    for (const entry of traced) {
+      if (entry.owner === null || !isEffortChange(entry.message)) continue;
+      const from = position.get(entry.owner)! + 1;
+      const offset = rows.slice(from).findIndex((row) => row.type === "user");
+      if (offset < 0) continue;
+      const turn = rows[from + offset]!;
+      turnAt.set(entry, from + offset);
+      if (!markers.has(turn.id)) markers.set(turn.id, []);
+      markers.get(turn.id)!.push(entry);
+    }
+  }
   const out: Message[] = [];
   for (const entry of groups.get(null) ?? []) out.push(entry.message);
   for (const item of plan.items) {
@@ -656,6 +680,7 @@ export function renderWithPlan(
       continue;
     }
     if (!position.has(item.mid)) throw stale(`the plan keeps ${item.mid}, which this request didn't load`);
+    for (const marker of markers.get(item.mid) ?? []) out.push(marker.message);
     const instructions = new Map(item.parts.map((part) => [part.id, part]));
     const dropped = new Set(plan.drop?.[item.mid] ?? []);
     for (const entry of groups.get(item.mid) ?? []) {
@@ -665,7 +690,10 @@ export function renderWithPlan(
   }
   for (const entry of traced) {
     if (entry.owner === null) continue;
-    const at = position.get(entry.owner);
+    // A marker placed by its turn goes out with that turn: after `through` with the rows
+    // OpenCode built, or above with the plan item that keeps the prompt.
+    const turn = turnAt.get(entry);
+    const at = turn ?? position.get(entry.owner);
     if (at !== undefined && at > through) out.push(entry.message);
   }
   return out;

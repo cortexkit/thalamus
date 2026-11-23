@@ -189,7 +189,7 @@ pub struct FallbackMove {
 pub const UNRECORDED_PLAN_VERSION: u32 = 2;
 
 /// The newest host render epoch, used for a view applied now.
-pub const RENDER_EPOCH: u32 = 4;
+pub const RENDER_EPOCH: u32 = 5;
 
 /// The epoch from which a view's output and attachment edits of one tool result apply
 /// together to the stored result, on all three hosts.
@@ -206,6 +206,14 @@ pub const RENDER_EPOCH_RESULT_EDITS: u32 = 3;
 /// such a reply keeps OpenCode 2.2.3's form (`opencode2-plugin/thalamus/restore.ts`).
 /// Pi and the Claude Code gateway render it as their newest rules.
 pub const RENDER_EPOCH_CUT_REPLIES: u32 = 4;
+
+/// The epoch from which OpenCode 2 sends its effort marker (the system message OpenCode
+/// writes for an effort change) with the turn it changes when a request is rendered from
+/// a plan that keeps that turn. Before it, such a request leaves the marker out, and the
+/// model runs that turn at the session's earlier effort
+/// (`opencode2-plugin/thalamus/render.ts`). Pi and the Claude Code gateway don't read this
+/// epoch.
+pub const RENDER_EPOCH_EFFORT_MARKERS: u32 = 5;
 
 /// The host lowering rules of a view applied by a build that didn't record them, and of
 /// a session with no applied view: the rules every request was served under before

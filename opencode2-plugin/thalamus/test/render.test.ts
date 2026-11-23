@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { StoredRow } from "../host.ts";
-import { RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
+import { RENDER_EPOCH_EFFORT_MARKERS, RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
 import type { Message, Part, ResultValue } from "../render.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import type { HostPlan, PlanItem, PlanPart, Ride } from "../wire.ts";
@@ -235,6 +235,39 @@ test("an effort marker goes with the model switch row it comes from", () => {
 
   // Without a model switch row to come from, it is refused.
   assert.throws(() => trace(request, rows), { code: "plan_stale" });
+});
+
+test("an effort marker goes out with the turn it changes when the plan keeps that turn", () => {
+  const switched = fake<StoredRow[]>([
+    ...rows.slice(0, 2),
+    { id: "as1", type: "agent-switched", agent: "build" },
+    { id: "ms1", type: "model-switched", model: { providerID: "anthropic", id: "opus", variant: "low" } },
+    rows[2],
+  ]);
+  const effort = fake<Message>({ role: "system", content: [{ type: "effort", effort: "low", previous: "high" }] });
+  const request = [...messages.slice(0, 3), effort, messages[3]];
+  const u2 = trace(request, switched)[4]!;
+  const plan: HostPlan = {
+    items: [
+      { item: "entry", mid: "a1", parts: [{ id: "0", prefix: false }, { id: "2", prefix: false }, { id: "3", prefix: false }] },
+      { item: "entry", mid: "u2", parts: u2.ids.filter((id) => id !== null).map((id) => ({ id: id!, prefix: false })) },
+    ],
+    drop: {},
+    through: "u2",
+    last_tag: 0,
+  };
+  // Under an earlier epoch the plan covers the switch row and names no item for it, so
+  // the marker is left out, as every request already sent under such a view left it.
+  const before = renderWithPlan(request, switched, plan, clean, RENDER_EPOCH_EFFORT_MARKERS - 1);
+  assert.deepEqual(before.map((message) => message.id ?? message.role), ["a1", "tool", "u2"]);
+  // From the marker epoch it goes right before the prompt of the turn it changes.
+  const after = renderWithPlan(request, switched, plan, clean, RENDER_EPOCH_EFFORT_MARKERS);
+  assert.deepEqual(after.map((message) => message.id ?? message.role), ["a1", "tool", "system", "u2"]);
+  assert.equal(after[2], effort);
+  // A plan that cuts the turn's prompt drops its marker with it.
+  const cut: HostPlan = { ...plan, items: [{ id: "head", item: "insert", role: "user", texts: ["What came before."] }] };
+  const summarized = renderWithPlan(request, switched, cut, clean, RENDER_EPOCH_EFFORT_MARKERS);
+  assert.ok(!summarized.includes(effort));
 });
 
 test("a request part no row accounts for is refused", () => {
