@@ -6225,15 +6225,28 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
         );
         assert!(hint.input_tokens.is_some_and(|n| n > 0), "{hint:?}");
         assert!(hint.output_tokens.is_some_and(|n| n > 0), "{hint:?}");
-        // The stand-in model reports no cache or reasoning counts, which Pi stores as
-        // zero: the hint leaves them out rather than send a zero nobody measured.
+        // The stand-in model reports no cache or reasoning counts. Pi stores zero for
+        // each, and the hint carries the counts Pi stored.
+        assert_eq!(
+            (
+                recorded.cache_read,
+                recorded.cache_write,
+                recorded.reasoning
+            ),
+            (Some(0), Some(0), Some(0)),
+            "{entry}"
+        );
         assert_eq!(
             (
                 hint.cached_input_tokens,
                 hint.cache_write_tokens,
                 hint.reasoning_tokens
             ),
-            (None, None, None),
+            (
+                recorded.cache_read,
+                recorded.cache_write,
+                recorded.reasoning
+            ),
             "{hint:?}"
         );
         assert!(

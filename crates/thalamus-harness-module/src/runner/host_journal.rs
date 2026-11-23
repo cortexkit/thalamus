@@ -78,8 +78,8 @@ impl Runner {
             .collect()
     }
 
-    /// The id of the line's entry `back` entries before its newest (its oldest entry when
-    /// the line is shorter), or `None` for an empty line.
+    /// The id of the host entry `back` host entries before the newest (the oldest host
+    /// entry if there are fewer), or `None` when the line holds no host entries.
     pub(crate) fn line_entry_back(
         &self,
         session_ref: &str,
@@ -92,33 +92,37 @@ impl Runner {
         self.store
             .snapshot(session_ref, |tx| {
                 let catalog = tx.entry_catalog(&session.lineage)?;
-                if catalog.end <= catalog.first_ordinal {
-                    return Ok(None);
-                }
-                let at = (catalog.end - 1)
-                    .saturating_sub(back)
-                    .max(catalog.first_ordinal);
-                tx.line_mid_at(&session.lineage, at)
+                let limit = usize::try_from(back.saturating_add(1)).unwrap_or(usize::MAX);
+                Ok(tx
+                    .host_entries_between(
+                        &session.lineage,
+                        catalog.first_ordinal,
+                        catalog.end,
+                        limit,
+                    )?
+                    .pop()
+                    .map(|entry| entry.mid))
             })
             .map_err(unreadable!())
     }
 
-    /// The id of the line's entry just before ordinal `end`, or `None` when the line
-    /// holds none there.
+    /// The id of the last host entry before ordinal `end`, or `None` when there is none.
     pub(crate) fn line_mid_before(
         &self,
         session_ref: &str,
         end: u64,
     ) -> Result<Option<String>, &'static str> {
-        let Some(at) = end.checked_sub(1) else {
-            return Ok(None);
-        };
         let session = self
             .session(session_ref)
             .map_err(unreadable!())?
             .ok_or("session_missing")?;
         self.store
-            .snapshot(session_ref, |tx| tx.line_mid_at(&session.lineage, at))
+            .snapshot(session_ref, |tx| {
+                Ok(tx
+                    .host_entries_between(&session.lineage, 0, end, 1)?
+                    .pop()
+                    .map(|entry| entry.mid))
+            })
             .map_err(unreadable!())
     }
 
@@ -144,10 +148,9 @@ impl Runner {
             .map_err(unreadable!())
     }
 
-    /// Cut `session_ref`'s current line in place so that it ends before ordinal
-    /// `keep_end`: the entries from there on are removed with everything stored only
-    /// about them, and the session's history version rises (`store::truncate`). The host
-    /// stores what its journal holds from there on afterwards, as new entries.
+    /// Cut `session_ref`'s current line at the first host entry at or after `keep_end`.
+    /// A runner-only suffix does not disagree with the journal. When a host entry is cut,
+    /// the entries from there on are removed and the history version rises.
     pub(crate) async fn cut_line_from(
         &self,
         session_ref: &str,
@@ -167,10 +170,13 @@ impl Runner {
                         return Ok(None);
                     };
                     let catalog = tx.entry_catalog(&session.lineage)?;
-                    let keep_end = keep_end.max(catalog.first_ordinal);
-                    if keep_end >= catalog.end {
+                    let Some(keep_end) = tx.first_host_ordinal_at_or_after(
+                        &session.lineage,
+                        keep_end.max(catalog.first_ordinal),
+                    )?
+                    else {
                         return Ok(None);
-                    }
+                    };
                     let cut = LineCut {
                         lineage: session.lineage,
                         end: catalog.end,

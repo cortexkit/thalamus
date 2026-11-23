@@ -212,6 +212,77 @@ fn line(f: &Fixture, key: &str) -> (String, u64, Vec<String>) {
     (record.lineage, record.history_version, mids)
 }
 
+#[tokio::test]
+async fn pi_intake_rechecks_the_journal_without_cutting_a_runner_only_answer() {
+    use crate::runner::{request_rides::RUNNER_ENTRY_KEY, store};
+
+    let f = fixture();
+    let (key, _) = head(&f, "runner-only-answer").await;
+    pi_writes(
+        &f,
+        &key,
+        &[user("u1", None, "first"), reply("a1", "u1", "one")],
+    );
+    f.endpoint.take_in(&key, false).await.unwrap();
+
+    let session = runner(&f).session(&key).unwrap().unwrap();
+    let mid = "thalamus-final-test";
+    let mut empty = reply(mid, "a1", "");
+    empty["parentId"] = Value::Null;
+    empty["message"]["content"] = json!([]);
+    empty[RUNNER_ENTRY_KEY] = json!(true);
+    let store = store::Store::open(f.store.clone())
+        .unwrap()
+        .with_high_water(crate::high_water::test_handle(&f.store));
+    store
+        .write(&key, |tx| {
+            tx.ingest_window(
+                &session,
+                &[store::window::WindowInput {
+                    entry: store::transcript::NewEntry {
+                        raw: &empty.to_string(),
+                        written_at: 1,
+                        run_id: None,
+                        delivered_as: None,
+                        tag_rendered: false,
+                    },
+                    tags: &[],
+                }],
+                None,
+            )
+        })
+        .unwrap();
+    let before = line(&f, &key);
+    assert_eq!(before.2, ["u1", "a1", mid]);
+
+    f.endpoint.intake.forget(&key);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert_eq!(
+        line(&f, &key),
+        before,
+        "Pi's unchanged path must not cut a runner-only suffix"
+    );
+    assert_eq!(
+        runner(&f).line_entry_back(&key, 0).unwrap().as_deref(),
+        Some("a1")
+    );
+    assert_eq!(
+        runner(&f).line_entry_back(&key, 1).unwrap().as_deref(),
+        Some("u1")
+    );
+
+    pi_writes(&f, &key, &[user("u2", Some("a1"), "second")]);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    assert_eq!(line(&f, &key).2, ["u1", "a1", mid, "u2"]);
+    // A real branch move cuts the old host suffix, but not the runner entry before it.
+    pi_writes(&f, &key, &[user("u3", Some("a1"), "another second")]);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    let (lineage, version, mids) = line(&f, &key);
+    assert_eq!(lineage, before.0);
+    assert_eq!(version, before.1 + 1);
+    assert_eq!(mids, ["u1", "a1", mid, "u3"]);
+}
+
 /// Everything `session.read` serves for the session, read cold from the journal.
 async fn served(f: &Fixture, key: &str, core: &crate::runner::Binding) -> String {
     f.endpoint.runner.forget_cached_bodies(key);

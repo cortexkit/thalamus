@@ -719,6 +719,79 @@ fn says(role: &str, text: &str) -> Value {
     json!({"role": role, "content": [{"type": "text", "text": text}]})
 }
 
+#[tokio::test]
+async fn claude_intake_ignores_runner_only_answers_when_comparing_the_journal() {
+    let first = says("user", "first prompt");
+    let mut rig = Rig::new(&format!(
+        "{}\n{}\n",
+        blob(&first),
+        request("first", None, 0, &[&first])
+    ))
+    .await;
+    rig.catch_up().await;
+    let reference = rig.reference();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let mid = "thalamus-final-test";
+    let marker = super::request_rides::RUNNER_ENTRY_KEY;
+    let empty = json!({"role":"assistant", "content":[], marker: true});
+    let codec = store::entry_codec::for_session(&session).unwrap();
+    let decoded = store::entry_codec::decode_with_id(codec, &empty, mid);
+    let input = store::window::WindowInput {
+        entry: store::transcript::NewEntry {
+            raw: &empty.to_string(),
+            written_at: 1,
+            run_id: None,
+            delivered_as: None,
+            tag_rendered: false,
+        },
+        tags: &[],
+    };
+    rig.runner
+        .store
+        .write(&reference, |tx| {
+            tx.ingest_decoded_window(&session, &[input], &[decoded], None)
+        })
+        .unwrap();
+
+    let second = says("user", "second prompt");
+    rig.append(&[
+        blob(&second),
+        request("extend", Some("first"), 1, &[&second]),
+    ]);
+    // The restarted intake has to compare the file against the whole stored index.
+    rig.restart().await;
+    rig.catch_up().await;
+    assert_eq!(
+        rig.history_version().await,
+        session.history_version,
+        "an append after a runner-only answer is not a history rewrite"
+    );
+    let read = rig
+        .call("session.read", json!({"from_ordinal": 1, "limit": 10}))
+        .await;
+    assert_eq!(read["messages"][1]["mid"], mid, "{read}");
+    assert_eq!(
+        read["messages"][2]["message"]["content"], "second prompt",
+        "{read}"
+    );
+
+    let changed = says("user", "rewritten second prompt");
+    rig.append(&[
+        blob(&changed),
+        request("rewrite", Some("first"), 1, &[&changed]),
+    ]);
+    rig.catch_up().await;
+    assert_eq!(rig.history_version().await, session.history_version + 1);
+    let rewritten = rig
+        .call("session.read", json!({"from_ordinal": 1, "limit": 10}))
+        .await;
+    assert_eq!(rewritten["messages"][1], read["messages"][1], "{rewritten}");
+    assert_eq!(
+        rewritten["messages"][2]["message"]["content"], "rewritten second prompt",
+        "{rewritten}"
+    );
+}
+
 /// An index row standing for the entry `mid` stored under `digest`, for the comparison of
 /// stored entries with the session file's.
 fn indexed_as(mid: &str, digest: String) -> store::entries::Entry {

@@ -196,15 +196,17 @@ impl Tx<'_> {
             .pop())
     }
 
-    /// The id of the entry at `ordinal` on `lineage`, if the line holds one there.
-    pub(crate) fn line_mid_at(
+    /// The first host entry at or after `ordinal`, if the line holds one there.
+    pub(crate) fn first_host_ordinal_at_or_after(
         &self,
         lineage: &str,
         ordinal: u64,
-    ) -> rusqlite::Result<Option<String>> {
+    ) -> rusqlite::Result<Option<u64>> {
         Ok(self
             .cut_query(
-                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                "SELECT ordinal FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 AND origin='host'
+                 ORDER BY ordinal LIMIT 1",
                 params![self.session_ref, lineage, ordinal],
                 |r| r.get(0),
             )?

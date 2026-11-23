@@ -2192,9 +2192,10 @@ impl ClaudeCodeHost {
         }
         // How much of the journal's history the runner holds. While the journal still
         // begins with what this host handed over and the runner's newest entry is still
-        // the last of that, the runner holds exactly that; otherwise (the first pass
-        // after a module restart, or Claude Code rewrote a message) the runner's whole
-        // entry index is read, which costs time in proportion to the history's length.
+        // the last of that, the runner holds exactly those host entries; otherwise (the
+        // first pass after a module restart, or Claude Code rewrote a message) the
+        // runner's whole entry index is read, which costs time in proportion to the
+        // history's length.
         let handed = session
             .handed
             .lock()
@@ -2206,20 +2207,24 @@ impl ClaudeCodeHost {
                     .newest_stored_mid(&session.reference)
                     .is_ok_and(|newest| newest == handed.newest)
             });
-        let (stored, common) = match handed {
-            Some(handed) => (handed.len, handed.len),
+        let (stored, common, rewrite) = match handed {
+            Some(handed) => (handed.len, handed.len, None),
             None => {
                 #[cfg(test)]
                 {
                     *INDEX_READS.lock().unwrap().entry(session.id).or_default() += 1;
                 }
-                let stored = match runner.stored_entry_index(&session.reference) {
+                let mut stored = match runner.stored_entry_index(&session.reference) {
                     Ok(stored) => stored,
                     Err(error) => {
                         tracing::warn!(target: "claude_code", session = %session.reference, %error, "the runner's entries couldn't be read");
                         return;
                     }
                 };
+                let first_ordinal = stored.first().map_or(0, |entry| entry.ordinal);
+                // Runner entries are readable in transcript order but have no position
+                // in Claude Code's journal. Only host entries can disagree with it.
+                stored.retain(|entry| entry.origin == "host");
                 let compared: Vec<_> = (0..stored.len().min(len))
                     .map(|at| named.mid(&history, at))
                     .collect();
@@ -2244,16 +2249,18 @@ impl ClaudeCodeHost {
                     &compared,
                     cleans_replies,
                 );
-                (stored.len(), common)
+                // Replace only when both host histories continue after the common
+                // prefix. The cut counts all physical entries before the first
+                // divergent host row, including any runner entries there.
+                let rewrite = (common < stored.len() && common < len)
+                    .then(|| (stored[common].ordinal - first_ordinal) as usize);
+                (stored.len(), common, rewrite)
             }
         };
-        // Replace only when both histories continue after their `common` matching
-        // entries. A handed fast-path match rewrites nothing; if the journal is only a
-        // shorter prefix, leave the runner's extra entries for a later pass. Divergence
-        // can be changed bytes under the same id, an interrupted prompt merged with its
-        // marker, or a stored content-hash answer now named by its provider message id.
-        let rewritten = common < stored && common < len;
-        let held = if rewritten { common } else { stored };
+        // If the journal is only a shorter prefix, leave the stored host entries for a
+        // later pass. A rewrite can be changed bytes under the same id, an interrupted
+        // prompt merged with its marker, or a content-hash answer named by its provider id.
+        let held = if rewrite.is_some() { common } else { stored };
         let fresh: Vec<super::journal::EntryRef> =
             (held..len).map(|at| named.entry(&history, at)).collect();
         let fresh: Vec<&super::journal::EntryRef> = fresh.iter().collect();
@@ -2318,12 +2325,11 @@ impl ClaudeCodeHost {
             taken: journal.latest_answered() == with_reply,
         };
         drop(journal);
-        if rewritten {
+        if rewrite.is_some() {
             tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
         }
         if !fresh.is_empty() {
             // A rewrite's survivors and the messages after them are taken in by one write.
-            let rewrite = rewritten.then_some(common);
             if let Err(error) = self
                 .hand_over(
                     &runner,

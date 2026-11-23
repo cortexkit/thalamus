@@ -1363,8 +1363,14 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
     let refused = turn("cc-400").await;
     assert_eq!(refused["state"], "error", "{refused}");
     assert_eq!(refused["error"]["class"], "permanent", "{refused}");
+    assert_eq!(refused["error"]["status"], 400, "{refused}");
+    // The CLI reports terminal_reason "api_error", with no finer code for this 400.
     assert_eq!(
-        refused["error"]["provider_code"], "invalid_request",
+        refused["error"]["provider_code"], "provider_error",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["error"]["provider_detail_code"], "api_error",
         "{refused}"
     );
 }
@@ -1373,6 +1379,18 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
 fn mids(page: &Value) -> Vec<Value> {
     entries(page)
         .iter()
+        .map(|entry| entry["mid"].clone())
+        .collect()
+}
+
+fn is_runner_entry(entry: &Value) -> bool {
+    entry["message"][super::request_rides::RUNNER_ENTRY_KEY] == true
+}
+
+fn host_mids(page: &Value) -> Vec<Value> {
+    entries(page)
+        .into_iter()
+        .filter(|entry| !is_runner_entry(entry))
         .map(|entry| entry["mid"].clone())
         .collect()
 }
@@ -1397,13 +1415,21 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
             .await
     };
     routed.answer([refusal(429, "rate_limit_error", &[("retry-after", "1")])]);
-    let limited = rig
-        .turn(
+    let first_run = rig
+        .start_run(
             &binding,
             json!({"prompt": "turn one", "send_id": "cc-1", "model": model(), "plan": plan()}),
         )
         .await;
+    let limited = settle(&rig.runner, &binding, &first_run, 120).await;
     assert_eq!(limited["state"], "error", "{limited}");
+    let dropped_result = rig
+        .call(&binding, "run.result", json!({"run_id": first_run}))
+        .await;
+    assert!(
+        dropped_result["final_message"].is_null(),
+        "{dropped_result}"
+    );
     let reference = binding.session_ref().unwrap();
     let Some(super::store::harness_content::ContentLocator::ClaudeCode { file, .. }) = rig
         .runner
@@ -1430,7 +1456,7 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
                 .map(|entry| entry.mid)
                 .collect();
             let shown = history().await;
-            if mids(&shown) == journalled || tokio::time::Instant::now() >= deadline {
+            if host_mids(&shown) == journalled || tokio::time::Instant::now() >= deadline {
                 return (journal, journalled, shown);
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1440,6 +1466,7 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
     let mut held = mids(&shown);
     assert_eq!(held, journalled, "the dropped turn: {shown}");
     let mut version = head().await["history_version"].as_u64().unwrap();
+    let mut placeholder = None;
     for (at, text) in ["turn two", "turn three", "turn four"]
         .into_iter()
         .enumerate()
@@ -1450,15 +1477,16 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
             .replace("msg_routed", &format!("msg_routed_{}", at + 2))
             .into_bytes();
         routed.answer([reply]);
-        let status = rig
-            .turn(
+        let run = rig
+            .start_run(
                 &binding,
                 json!({"prompt": text, "send_id": format!("cc-{}", at + 2), "model": model()}),
             )
             .await;
+        let status = settle(&rig.runner, &binding, &run, 120).await;
         assert_eq!(status["state"], "completed", "{text}: {status}");
         let (journal, journalled, shown) = caught_up().await;
-        let now = mids(&shown);
+        let now = host_mids(&shown);
         assert_eq!(now, journalled, "{text}: {shown}");
         let read = rig
             .call(
@@ -1467,15 +1495,46 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
                 json!({"from_ordinal": 1, "limit": 100}),
             )
             .await;
-        assert_eq!(mids(&read), now, "{text}: session.read");
+        assert_eq!(mids(&read), mids(&shown), "{text}: session.read");
         let wanted: Vec<&str> = journalled.iter().map(String::as_str).collect();
         let bodies = journal.bodies(&wanted).unwrap();
+        let mut runner_entries = Vec::new();
         for (position, entry) in entries(&read).iter().enumerate() {
             assert_eq!(entry["ordinal"], position as u64 + 1, "{text}");
+            if is_runner_entry(entry) {
+                runner_entries.push(entry.clone());
+                continue;
+            }
             assert_eq!(
-                entry["message"], bodies[&journalled[position]],
+                entry["message"],
+                bodies[entry["mid"].as_str().unwrap()],
                 "{text}: entry {position}"
             );
+        }
+        let [empty] = runner_entries.as_slice() else {
+            panic!("{text}: expected exactly one runner-only answer: {read}");
+        };
+        if at == 0 {
+            // The first run ended in error. Its successor completed, but the reply on
+            // Claude Code's merged turn was not attributed to the successor.
+            assert_eq!(empty["run"]["run_id"], run, "{read}");
+            assert_eq!(empty["run"]["final"], true, "{read}");
+            assert_eq!(empty["role"], "assistant", "{read}");
+            assert_eq!(empty["message"]["content"], json!([]), "{read}");
+            assert!(empty["mid"]
+                .as_str()
+                .unwrap()
+                .starts_with("thalamus-final-"));
+            let result = rig
+                .call(&binding, "run.result", json!({"run_id": run}))
+                .await;
+            assert_eq!(
+                result["final_message"],
+                json!({"mid": empty["mid"], "ordinal": empty["ordinal"], "text": ""})
+            );
+            placeholder = Some(empty.clone());
+        } else {
+            assert_eq!(Some(empty), placeholder.as_ref(), "{text}");
         }
         let shown = shown.to_string();
         for earlier in ["turn two", "turn three", "turn four"].iter().take(at + 1) {
