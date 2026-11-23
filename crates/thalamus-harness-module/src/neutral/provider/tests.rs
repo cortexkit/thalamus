@@ -73,6 +73,7 @@ async fn setup_goes_out_as_the_contracts_op_and_reports_each_outcome() {
         context_window: 1_000_000,
         output_reserve: 32_000,
         detects_cache_expiry: false,
+        detects_account_change: false,
         child_harness: None,
         signed_floor: None,
     };

@@ -111,6 +111,8 @@ struct Sessions {
     known: Mutex<HashMap<String, Vec<KnownMessage>>>,
     /// Every compaction step the gateway refused itself: its code and why.
     refused_steps: Mutex<Vec<(String, String)>>,
+    /// The account each compaction step was told the request goes out on.
+    step_accounts: Mutex<Vec<Option<String>>>,
     held_reasons: Mutex<Vec<String>>,
     credential_refusals: Mutex<Vec<(String, u64, crate::routing::GatewayCredentialRefused)>>,
 }
@@ -275,7 +277,12 @@ impl GatewaySessions for Sessions {
         _session_ref: &str,
         _at_ms: u64,
         _thinking: crate::runner::ThinkingMode,
+        account: Option<&str>,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
+        self.step_accounts
+            .lock()
+            .unwrap()
+            .push(account.map(str::to_owned));
         self.step
             .lock()
             .unwrap()
@@ -1787,6 +1794,7 @@ fn compacting(sessions: &Sessions, captured: &Captured) {
         generation: None,
         effort_keeps_cache: false,
         cache_ttl: None,
+        account: None,
     });
     let mut items = Vec::new();
     let mut known = sessions.known.lock().unwrap();
@@ -1879,6 +1887,28 @@ async fn a_compacted_request_keeps_claude_codes_system_and_tools_and_carries_the
     // the request's last.
     assert_eq!(marked, [(5, 0), (10, 0)]);
     assert!(rig.sessions.refused_steps.lock().unwrap().is_empty());
+}
+
+/// A compacted session's step is told the account its request goes out on, chosen before
+/// the step, so an account change can ride before the request loses its cache. A session
+/// that doesn't compact asks for none before it is rendered.
+#[tokio::test]
+async fn a_compacted_requests_step_knows_the_account_it_goes_out_on() {
+    let rig = rig().await;
+    let captured = &main_requests()[3];
+    compacting(&rig.sessions, captured);
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let stepped = rig.sessions.step_accounts.lock().unwrap().clone();
+    assert_eq!(stepped.len(), 1, "{stepped:?}");
+    let account = stepped[0].as_deref().expect("the step names the account");
+    assert!(
+        rig.vault
+            .rows
+            .iter()
+            .any(|row| row.account_id.as_deref() == Some(account)),
+        "{account} isn't one of the vault's accounts"
+    );
 }
 
 /// A compaction step that is refused, by the runner or by the gateway, is answered at
@@ -2140,7 +2170,7 @@ pub(crate) async fn measured_compaction_step(
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
     let (plan, render_epoch, _) = sessions
-        .compaction_step(session, at_ms, render::thinking_mode(body))
+        .compaction_step(session, at_ms, render::thinking_mode(body), None)
         .await
         .map_err(|code| format!("the runner refused the step: {code}"))?
         .ok_or("the session's plan names no compaction provider")?;
@@ -2192,6 +2222,7 @@ pub(crate) async fn compaction_step_body(
         generation: None,
         effort_keeps_cache: false,
         cache_ttl: None,
+        account: None,
     };
     compaction::messages(sessions, hosted, body, &rendering)
         .await

@@ -331,6 +331,7 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
             &reference,
             rig.runner.now(),
             crate::runner::ThinkingMode::Adaptive,
+            None,
         )
         .await
         .unwrap();
@@ -367,6 +368,7 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
             &reference,
             rig.runner.now(),
             crate::runner::ThinkingMode::Adaptive,
+            None,
         )
         .await
         .unwrap();

@@ -303,7 +303,7 @@ pub(super) async fn messages(
     rendering: &Rendering,
 ) -> Result<Option<Compacted>, Refused> {
     let session = hosted.session_ref.as_str();
-    match restored(sessions, hosted, body).await {
+    match restored(sessions, hosted, body, rendering.account.as_deref()).await {
         Ok(Some(ready)) => rendered(sessions, session, ready, rendering).await,
         Ok(None) => Ok(None),
         Err(Unrestored::Refused(refused)) => Err(refused),
@@ -347,6 +347,7 @@ async fn restored(
     sessions: &dyn GatewaySessions,
     hosted: &HostedSession,
     body: &[u8],
+    account: Option<&str>,
 ) -> Result<Option<Ready>, Unrestored> {
     let session = hosted.session_ref.as_str();
     let mut mark = Instant::now();
@@ -404,7 +405,7 @@ async fn restored(
     spent.prepare = lap(&mut mark);
     let thinking = super::render::thinking_mode(&body);
     let (plan, render_epoch, view_version) = match sessions
-        .compaction_step(session, now_ms(), thinking)
+        .compaction_step(session, now_ms(), thinking, account)
         .await
     {
         Ok(Some(plan)) => plan,
@@ -467,7 +468,12 @@ async fn rendered(
             return Err(refuse(sessions, session, failed.why).await);
         }
         match sessions
-            .compaction_step(session, now_ms(), super::render::thinking_mode(&ready.body))
+            .compaction_step(
+                session,
+                now_ms(),
+                super::render::thinking_mode(&ready.body),
+                rendering.account.as_deref(),
+            )
             .await
         {
             Ok(Some((plan, render_epoch, view_version))) => {

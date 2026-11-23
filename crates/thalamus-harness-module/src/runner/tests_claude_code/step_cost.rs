@@ -595,7 +595,12 @@ impl Measured {
         *mc.ride_view.lock().unwrap() = Some(json!(view_of(1)));
         let first = rig
             .host
-            .compaction_step(&reference, now_ms(), crate::runner::ThinkingMode::Adaptive)
+            .compaction_step(
+                &reference,
+                now_ms(),
+                crate::runner::ThinkingMode::Adaptive,
+                None,
+            )
             .await
             .unwrap_or_else(|code| panic!("{size} entries: Setup's step was refused: {code}"));
         assert!(first.is_some(), "{size} entries: the step has a plan");
@@ -614,7 +619,12 @@ impl Measured {
         .await;
         assert_eq!(accepted["answer"], "accepted", "{accepted}");
         rig.host
-            .compaction_step(&reference, now_ms(), crate::runner::ThinkingMode::Adaptive)
+            .compaction_step(
+                &reference,
+                now_ms(),
+                crate::runner::ThinkingMode::Adaptive,
+                None,
+            )
             .await
             .unwrap_or_else(|code| {
                 panic!("{size} entries: the step applying the view was refused: {code}")
@@ -1270,4 +1280,104 @@ fn the_measured_session_files_read_alike_through_the_journals_indexes() {
         "the history, and each step's message and answer"
     );
     eprintln!("{} reads compared", readers.compared);
+}
+
+/// Claude Code's gateway names each request's account before its step, so the session's
+/// Setup lists `account_change` (and `cache_expired`, the gateway reporting its cache
+/// touches), and a step on another account than the previous request's rides
+/// `account_change`; a step on the same account doesn't. With `THALAMUS_SAMPLES_OUT` set,
+/// the Setup and the ride are written there as Magic Context's reader samples.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_on_another_account_rides_account_change() {
+    let mut stamps = Stamps::default();
+    let mut history = History::journalled_every(8, 8);
+    let mut text = String::new();
+    while let Some(piece) = history.piece("", &mut stamps) {
+        text.push_str(&piece);
+    }
+    let rig = Rig::named(&text, Some("account-ride")).await;
+    rig.catch_up().await;
+    let reference = rig.reference();
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.compaction = Some(crate::neutral::session::Item {
+        provider: "magic-context".into(),
+        preset: "head".into(),
+        params: Default::default(),
+        composition: Default::default(),
+    });
+    session.launch.scope = Some(crate::management::SessionScope {
+        owner: subc_protocol::Principal::Reserved {
+            module_id: "prefrontal".into(),
+        },
+        scope_ref: "agent-scope".into(),
+        epoch: 1,
+        project_id: None,
+    });
+    rig.runner
+        .store
+        .write(&reference, |tx| {
+            tx.put_session(&session, 1_000_000)?;
+            Ok(())
+        })
+        .unwrap();
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&rig.runner, &rig._f.store, &mc);
+    let step = |account: &'static str| {
+        let host = rig.host.clone();
+        let reference = reference.clone();
+        async move {
+            host.compaction_step(
+                &reference,
+                now_ms(),
+                crate::runner::ThinkingMode::Adaptive,
+                Some(account),
+            )
+            .await
+            .unwrap_or_else(|code| panic!("the step on {account} was refused: {code}"))
+        }
+    };
+    step("acct-a").await;
+    let setups = mc.calls_to("compaction.setup");
+    assert_eq!(setups.len(), 1, "{setups:?}");
+    let detects = setups[0]["params"]["detects"].clone();
+    assert_eq!(
+        detects.as_array().unwrap().last(),
+        Some(&json!("account_change")),
+        "{detects}"
+    );
+    assert!(
+        detects
+            .as_array()
+            .unwrap()
+            .contains(&json!("cache_expired")),
+        "{detects}"
+    );
+    step("acct-a").await;
+    assert!(
+        mc.calls_to("compaction.ride").is_empty(),
+        "the same account rides nothing"
+    );
+    step("acct-b").await;
+    let rides = mc.calls_to("compaction.ride");
+    assert_eq!(rides.len(), 1, "{rides:?}");
+    assert_eq!(
+        rides[0]["params"]["causes"],
+        json!(["account_change"]),
+        "{}",
+        rides[0]
+    );
+    if let Ok(out) = std::env::var("THALAMUS_SAMPLES_OUT") {
+        let out = std::path::Path::new(&out);
+        std::fs::create_dir_all(out).unwrap();
+        for (name, body) in [
+            ("setup.json", &setups[0]["params"]),
+            ("ride.json", &rides[0]["params"]),
+        ] {
+            std::fs::write(
+                out.join(name),
+                serde_json::to_string_pretty(body).unwrap() + "\n",
+            )
+            .unwrap();
+        }
+    }
 }

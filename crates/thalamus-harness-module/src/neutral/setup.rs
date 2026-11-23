@@ -29,6 +29,9 @@ pub struct Session<'a> {
     /// Whether the runner can prove the session's prompt cache expired, so Setup lists
     /// `cache_expired` ([`super::rides::detects`]).
     pub detects_cache_expiry: bool,
+    /// Whether the host names each request's account before its step, so Setup lists
+    /// `account_change` ([`super::rides::detects`]).
+    pub detects_account_change: bool,
     /// The harness the provider binds for sessions it creates for this session's work,
     /// such as summarizer children (`child_harness`). Sent only when the session's
     /// own host can't create sessions; `None` leaves them on the session's own harness.
@@ -51,7 +54,7 @@ pub fn request(
         session.context_window,
         session.output_reserve,
         rules(session.model),
-        detects(session.detects_cache_expiry),
+        detects(session.detects_cache_expiry, session.detects_account_change),
         now_ms,
     );
     if let Some(view) = applied_view {

@@ -53,6 +53,18 @@ pub(crate) const COMPACTION_RUNNER_OPS: [&str; 3] = [
     "session.applied_view",
 ];
 
+/// What a host that sees the request itself tells the step about it
+/// ([`Runner::compaction_step_with_thinking_mode`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RequestFacts<'a> {
+    /// The thinking mode the request sends, rather than one inferred from the selected
+    /// effort.
+    pub thinking: Option<super::ThinkingMode>,
+    /// The account the request goes out on, where the host chooses it before the step
+    /// ([`super::host::Host::names_request_accounts`]).
+    pub account: Option<&'a str>,
+}
+
 /// What the runner remembers of a session's previous model request. Before each request
 /// it decides whether to ask the provider for a fresh view first (a ride): when the model
 /// or the tools and system text changed, or the request wouldn't fit. Memory only: after
@@ -67,6 +79,9 @@ struct LastRequest {
     /// so the next request handed the same ones takes their counts without counting
     /// again.
     counted: Option<[u8; 32]>,
+    /// The account it went out on, where the host names it before the step
+    /// ([`super::host::Host::names_request_accounts`]).
+    account: Option<String>,
 }
 
 /// What the runner remembers of each session's model requests ([`Requests`]), and what
@@ -329,6 +344,7 @@ impl Runner {
         // Only a provider whose auth plugin reports its cache touches gives the runner a
         // clock that can prove the cache expired (`cache_policy`).
         let detects_cache_expiry = self.lists_cache_provider(&session.harness, &model.provider);
+        let detects_account_change = self.host_for(session)?.names_request_accounts();
         let child_harness = self.child_harness(&session.harness).map(str::to_owned);
         Ok(Some((
             Facts {
@@ -344,6 +360,7 @@ impl Runner {
                 notes_tokens: None,
                 fills: Default::default(),
                 detects_cache_expiry,
+                detects_account_change,
                 child_harness,
                 signed_floor,
                 reported_floor,
@@ -1840,13 +1857,16 @@ impl Runner {
             surface_text,
             rendered_at_ms,
             offered,
-            None,
+            RequestFacts::default(),
         )
         .await
     }
 
     /// Like `compaction_step`, with the thinking mode from a host that can inspect
-    /// the actual request rather than infer the mode from its selected effort.
+    /// the actual request rather than infer the mode from its selected effort, and the
+    /// account the request goes out on from a host that knows it before the step
+    /// ([`super::host::Host::names_request_accounts`]): a step on a different account
+    /// than the previous request's rides `account_change`.
     pub(crate) async fn compaction_step_with_thinking_mode(
         &self,
         session_ref: &str,
@@ -1854,8 +1874,9 @@ impl Runner {
         surface_text: Option<(&str, &Value)>,
         rendered_at_ms: Option<u64>,
         offered: Option<u64>,
-        thinking: Option<super::ThinkingMode>,
+        request: RequestFacts<'_>,
     ) -> Result<Option<StepPlan>, Refusal> {
+        let RequestFacts { thinking, account } = request;
         let preview = self.take_plan_note_preview(session_ref);
         // Whatever an earlier step left in the session's slot isn't this step's.
         self.forget_step_waits(session_ref);
@@ -2020,7 +2041,13 @@ impl Runner {
             effort_change_cache,
             surface,
             previous_surface: last.as_ref().map(|last| last.surface.as_str()),
-            account_changed: false,
+            // Only a host that named both accounts can show a change: a request after a
+            // restart, or one whose account isn't known yet, compares with nothing.
+            account_changed: facts.detects_account_change
+                && matches!(
+                    (last.as_ref().and_then(|last| last.account.as_deref()), account),
+                    (Some(previous), Some(now)) if previous != now
+                ),
             request_tokens,
             usable_tokens: facts.context_window.saturating_sub(facts.output_reserve),
             // A length refusal kept for the session is read under its lock in
@@ -2189,6 +2216,7 @@ impl Runner {
             surface: surface.to_owned(),
             counts,
             counted,
+            account: account.map(str::to_owned),
         });
         self.remember_step_causes(
             session_ref,

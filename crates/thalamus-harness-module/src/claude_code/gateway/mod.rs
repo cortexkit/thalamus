@@ -522,6 +522,7 @@ pub trait GatewaySessions: Send + Sync {
         _session_ref: &str,
         _at_ms: u64,
         _thinking: crate::runner::ThinkingMode,
+        _account: Option<&str>,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         Ok(None)
     }
@@ -884,15 +885,38 @@ async fn serve(
     // The plan surface and compaction view the request was rendered under, recorded as
     // its cause facts once it is forwarded.
     let mut causes = None;
+    // A live test's gateway sends the request with Claude Code's own credential, read from
+    // no vault and chosen by no routing.
+    #[cfg(feature = "test-support")]
+    let passes_through = state.pass_through;
+    #[cfg(not(feature = "test-support"))]
+    let passes_through = false;
+    // The account a compacted session's request goes out on, chosen before its step, and
+    // the time choosing it took.
+    let mut early: Option<(credential::Picked, u64)> = None;
     let sent = match plan {
         RenderPlan::AsWritten => request.body,
-        RenderPlan::Render(rendering) => {
+        RenderPlan::Render(mut rendering) => {
             handed = rendering.generation;
+            let compacts = state.sessions.compacts(&hosted.session_ref).await;
+            // A compacted session's account is chosen before its step, so the step can
+            // ride `account_change` when it differs from the previous request's: a later
+            // ride would come after the request already lost its cache. Its token is read
+            // only once the request is ready to send. A request refused after this leaves
+            // its admission unstarted; routing frees it when the run ends, as for any
+            // admission whose request didn't go out.
+            if compacts && !passes_through {
+                let picked =
+                    credential::pick(&*state.sessions, &state.vault, &hosted.session_ref, model)
+                        .await?;
+                rendering.account = Some(picked.account.account_id.clone());
+                early = Some((picked, Spent::lap(&mut mark)));
+            }
             // A session whose plan names a compaction provider has its messages rendered
             // from its view first, from the request as Claude Code sent it; the rendering
             // below then places its plan text and output cap, and Claude Code's image notes
             // are already out.
-            let compacted = if state.sessions.compacts(&hosted.session_ref).await {
+            let compacted = if compacts {
                 compaction::messages(&*state.sessions, hosted, &body, &rendering)
                     .await
                     .map_err(|refused| Refusal::step(&refused))?
@@ -1075,7 +1099,7 @@ async fn serve(
     // A live test's gateway sends the request with Claude Code's own credential, read from
     // no vault and chosen by no routing; the checks above have run all the same.
     #[cfg(feature = "test-support")]
-    if state.pass_through {
+    if passes_through {
         spent.log(
             hosted,
             messages,
@@ -1096,9 +1120,15 @@ async fn serve(
             started_at_ms,
         );
     }
-    let mut chosen =
-        credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
-    let account = Spent::lap(&mut mark);
+    let (picked, picked_us) = match early {
+        Some(early) => early,
+        None => (
+            credential::pick(&*state.sessions, &state.vault, &hosted.session_ref, model).await?,
+            0,
+        ),
+    };
+    let mut chosen = picked.lease(&state.vault).await?;
+    let account = picked_us + Spent::lap(&mut mark);
     spent.log(
         hosted,
         messages,

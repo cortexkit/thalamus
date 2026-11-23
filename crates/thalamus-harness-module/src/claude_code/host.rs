@@ -1460,6 +1460,7 @@ impl ClaudeCodeHost {
         session_ref: &str,
         at_ms: u64,
         thinking: crate::runner::ThinkingMode,
+        account: Option<&str>,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         let runner = self.runner().ok_or("the runner isn't attached")?;
         let surface = runner
@@ -1482,7 +1483,10 @@ impl ClaudeCodeHost {
                 // A plan change goes in effect between runs on this host, never offered
                 // at a run's first request.
                 None,
-                Some(thinking),
+                crate::runner::compaction::RequestFacts {
+                    thinking: Some(thinking),
+                    account,
+                },
             )
             .await
         {
@@ -3578,6 +3582,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .ok()
                 .flatten()
                 .and_then(|cache| cache.ttl),
+            account: None,
         })
     }
 
@@ -3935,8 +3940,9 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         session_ref: &str,
         at_ms: u64,
         thinking: crate::runner::ThinkingMode,
+        account: Option<&str>,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
-        ClaudeCodeHost::compaction_step(self, session_ref, at_ms, thinking).await
+        ClaudeCodeHost::compaction_step(self, session_ref, at_ms, thinking, account).await
     }
 
     async fn render_failed(
@@ -4014,6 +4020,10 @@ impl Host for ClaudeCodeHost {
         true
     }
 
+    /// The gateway asks routing for a request's account before the step plans it.
+    fn names_request_accounts(&self) -> bool {
+        true
+    }
     /// The gateway answers forks of these sessions itself (`runner::fork::claude_code`).
     #[allow(private_interfaces)]
     fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {

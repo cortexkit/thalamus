@@ -117,6 +117,10 @@ pub struct Rendering {
     /// §9.3.5), which every cache marker of the request carries ([`apply_cache_ttl`]).
     /// `None` leaves Claude Code's own markers.
     pub cache_ttl: Option<cortexkit_role_llm_runner::cache::Ttl>,
+    /// The account the request goes out on (its `account_id`), set by the gateway once it
+    /// has chosen one, before a compacted session's step: the step rides `account_change`
+    /// when it differs from the previous request's. `None` from the host's plan.
+    pub account: Option<String>,
 }
 
 /// A rendered request.
@@ -980,6 +984,7 @@ mod tests {
             generation: None,
             effort_keeps_cache: false,
             cache_ttl: None,
+            account: None,
         }
     }
 
@@ -1148,6 +1153,7 @@ mod tests {
         let at = |ttl| {
             let rendering = Rendering {
                 cache_ttl: Some(ttl),
+                account: None,
                 ..rendering(LAUNCH, Vec::new())
             };
             rendered(&written, &rendering).unwrap().0

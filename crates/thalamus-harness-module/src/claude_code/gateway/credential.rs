@@ -416,13 +416,46 @@ impl ChosenBy {
     }
 }
 
-/// Choose the account for one model request of `session_ref`.
+/// The account one request goes out on, before its token is read.
+pub(super) struct Picked {
+    pub account: Account,
+    pub by: ChosenBy,
+}
+
+impl Picked {
+    /// Read the account's token: the request is about to be sent.
+    pub(super) async fn lease(self, vault: &Vault) -> Result<Chosen, Refusal> {
+        Ok(Chosen {
+            lease: vault.lease(&self.account, false).await?,
+            by: self.by,
+        })
+    }
+}
+
+/// Choose the account for one model request of `session_ref`, and read its token. The
+/// gateway itself picks first and reads the token later ([`pick`]); tests that need a
+/// lease at once use this.
+#[cfg(test)]
 pub(super) async fn choose(
     sessions: &dyn GatewaySessions,
     vault: &Vault,
     session_ref: &str,
     model: &str,
 ) -> Result<Chosen, Refusal> {
+    pick(sessions, vault, session_ref, model)
+        .await?
+        .lease(vault)
+        .await
+}
+
+/// Choose the account for one model request of `session_ref` without reading its token,
+/// which [`Picked::lease`] does once the request is ready to send.
+pub(super) async fn pick(
+    sessions: &dyn GatewaySessions,
+    vault: &Vault,
+    session_ref: &str,
+    model: &str,
+) -> Result<Picked, Refusal> {
     let held_until = tokio::time::Instant::now() + HOLD_WAIT_MAX;
     loop {
         let admission = sessions
@@ -430,9 +463,8 @@ pub(super) async fn choose(
             .await;
         match admission {
             Admission::Chosen(choice) => {
-                let account = routed_account(vault, choice).await?;
-                return Ok(Chosen {
-                    lease: vault.lease(&account, false).await?,
+                return Ok(Picked {
+                    account: routed_account(vault, choice).await?,
                     by: ChosenBy::Routing,
                 });
             }
@@ -491,7 +523,7 @@ async fn own(
     vault: &Vault,
     session_ref: &str,
     by: ChosenBy,
-) -> Result<Chosen, Refusal> {
+) -> Result<Picked, Refusal> {
     let roster = vault.roster().await?;
     let kept = {
         let mut own = vault.own.lock().unwrap_or_else(|p| p.into_inner());
@@ -510,10 +542,7 @@ async fn own(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(session_ref.to_owned(), account.credential_id.clone());
-    Ok(Chosen {
-        lease: vault.lease(&account, false).await?,
-        by,
-    })
+    Ok(Picked { account, by })
 }
 
 /// Routing refused the session an account, with its refusal code. The request is

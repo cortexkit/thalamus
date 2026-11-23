@@ -215,7 +215,19 @@ fn idle_time_and_restarts_are_never_a_ride_cause() {
     };
     assert_eq!(ride(&restarted), None);
     assert!(!super::DETECTS.contains(&RideCause::CacheExpired));
-    assert_eq!(super::detects(false), super::DETECTS);
+    assert_eq!(super::detects(false, false), super::DETECTS);
+}
+
+/// A host that names each request's account before its step (Claude Code's gateway) has
+/// Setup list `account_change`, after the causes every session lists; no other host does.
+#[test]
+fn only_a_host_naming_accounts_lists_account_change() {
+    assert!(!super::DETECTS.contains(&RideCause::AccountChange));
+    let mut listed = super::DETECTS.to_vec();
+    listed.push(RideCause::AccountChange);
+    assert_eq!(super::detects(false, true), listed);
+    listed.insert(0, RideCause::CacheExpired);
+    assert_eq!(super::detects(true, true), listed);
 }
 
 /// Where the runner's clock proves the cache expired, a step rides with `cache_expired`,
@@ -245,7 +257,7 @@ fn a_proven_expiry_rides_cache_expired() {
     );
     let mut listed = vec![RideCause::CacheExpired];
     listed.extend(super::DETECTS);
-    assert_eq!(super::detects(true), listed);
+    assert_eq!(super::detects(true, false), listed);
 }
 
 #[test]

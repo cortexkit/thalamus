@@ -140,6 +140,10 @@ pub struct Facts {
     /// whose clock can then prove the cache expired: Setup lists `cache_expired` only
     /// then (`super::rides::detects`).
     pub detects_cache_expiry: bool,
+    /// Whether the session's host names each request's account before the runner plans
+    /// it (Claude Code's gateway), so Setup lists `account_change` and a step whose
+    /// account differs from the previous request's rides.
+    pub detects_account_change: bool,
     /// The harness Setup names for the sessions the provider creates for this session's
     /// work (`child_harness`, W5.1), when the session's own host can't create them.
     pub child_harness: Option<String>,
@@ -343,6 +347,7 @@ impl Facts {
             context_window: self.context_window,
             output_reserve: self.output_reserve,
             detects_cache_expiry: self.detects_cache_expiry,
+            detects_account_change: self.detects_account_change,
             child_harness: self.child_harness.as_deref(),
             signed_floor: self
                 .reported_floor

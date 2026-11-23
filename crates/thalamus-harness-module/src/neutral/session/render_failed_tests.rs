@@ -91,6 +91,7 @@ fn facts() -> Facts {
         notes_tokens: None,
         fills: Default::default(),
         detects_cache_expiry: false,
+        detects_account_change: false,
         child_harness: None,
         signed_floor: None,
         reported_floor: None,

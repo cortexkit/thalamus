@@ -2260,7 +2260,7 @@ async fn a_plan_naming_a_compaction_provider_is_admitted_on_claude_code() {
     let session = compacted_session(&host, dir.path(), &file);
     assert!(!host.compacts("ref"));
     assert!(host
-        .compaction_step("ref", 1, crate::runner::ThinkingMode::Adaptive)
+        .compaction_step("ref", 1, crate::runner::ThinkingMode::Adaptive, None)
         .await
         .is_err());
     let marker = WrittenMarker {

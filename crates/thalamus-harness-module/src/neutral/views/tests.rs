@@ -490,6 +490,7 @@ fn a_view_sealed_for_this_runners_setup_keeps_its_anchor_and_applies() {
             context_window: 1_000_000,
             output_reserve: 32_000,
             detects_cache_expiry: false,
+            detects_account_change: false,
             child_harness: None,
             signed_floor: None,
         },

@@ -35,8 +35,9 @@ pub const REFUSAL_DEADLINE_MS: u64 = 30_000;
 ///   would otherwise keep cached.
 /// - `chain_reset`: the runner can't see an auth plugin restart an OpenAI request chain.
 /// - `tier_change`: the runner doesn't set a service tier.
-/// - `account_change`: the runner does not know the account that will serve a request
-///   when it plans that request's history.
+/// - `account_change`: on most hosts the runner doesn't know the account that will
+///   serve a request when it plans that request's history. Claude Code's gateway does:
+///   it asks routing for the account before the step, so its sessions list it.
 pub const DETECTS: [RideCause; 4] = [
     RideCause::ModelChange,
     RideCause::EffortChange,
@@ -44,15 +45,20 @@ pub const DETECTS: [RideCause; 4] = [
     RideCause::OverLimit,
 ];
 
-/// The causes a session's Setup lists: [`DETECTS`], and `cache_expired` first when
+/// The causes a session's Setup lists: [`DETECTS`], with `cache_expired` first when
 /// `cache_expiry` says the session's auth plugin reports its cache touches to the runner,
-/// so the runner's clock can prove expiry (RD5).
-pub fn detects(cache_expiry: bool) -> Vec<RideCause> {
-    let mut causes = Vec::with_capacity(DETECTS.len() + 1);
+/// so the runner's clock can prove expiry (the compaction contract's rule RD5), and
+/// `account_change` last when `account_change` says the host names each request's
+/// account before its step.
+pub fn detects(cache_expiry: bool, account_change: bool) -> Vec<RideCause> {
+    let mut causes = Vec::with_capacity(DETECTS.len() + 2);
     if cache_expiry {
         causes.push(RideCause::CacheExpired);
     }
     causes.extend(DETECTS);
+    if account_change {
+        causes.push(RideCause::AccountChange);
+    }
     causes
 }
 

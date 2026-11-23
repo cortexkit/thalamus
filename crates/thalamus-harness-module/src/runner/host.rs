@@ -460,6 +460,13 @@ pub trait Host: Send + Sync {
     ) -> Result<super::restored::HistoryPage, String> {
         Err("this host can't list a session's history".into())
     }
+    /// Whether this host names the account each model request goes out on before the
+    /// runner plans that request ([`super::Runner::compaction_step_with_thinking_mode`]'s
+    /// `account`), so the runner can ride `account_change`. Only Claude Code's gateway
+    /// does: on other hosts an auth plugin chooses the account after the step.
+    fn names_request_accounts(&self) -> bool {
+        false
+    }
     /// Whether this host renders each step from a compaction view's render plan, so a
     /// session whose plan names a compaction provider can run on it
     /// (`cortexkit-role-compaction`).

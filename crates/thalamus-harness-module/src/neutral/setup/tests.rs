@@ -47,6 +47,7 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
         context_window: 1_000_000,
         output_reserve: 32_000,
         detects_cache_expiry: false,
+        detects_account_change: false,
         child_harness: None,
         signed_floor: None,
     };
@@ -72,6 +73,7 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
     // A session whose clock can prove its cache expired lists `cache_expired` too.
     let proving = Session {
         detects_cache_expiry: true,
+        detects_account_change: false,
         ..session
     };
     let setup = request(&proving, None, None, 42);
@@ -91,6 +93,7 @@ fn setup_names_the_child_harness_only_when_it_has_one() {
         context_window: 1_000_000,
         output_reserve: 32_000,
         detects_cache_expiry: false,
+        detects_account_change: false,
         child_harness: None,
         signed_floor: None,
     };
