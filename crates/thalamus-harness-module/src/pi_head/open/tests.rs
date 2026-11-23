@@ -6622,6 +6622,115 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
     );
 }
 
+/// Real Pi with the auth-plugin stand-in (`tests/fixtures/turn-notes-auth-pi.mjs`), which
+/// reports that it places plan notes for the model and places each one the routing
+/// accessor's `plan_notes()` lists right after the user message its timestamp names. A
+/// plan change under `notes_until_rebuild` keeps the run's system text and tools in effect;
+/// the next run's first request carries the owner's note and the tool-removal sentence
+/// right after that run's prompt, and every later request, of that run and the next,
+/// carries them at the same place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), python3 and --features test-support"]
+async fn real_pi_head_a_waiting_plan_change_reaches_the_model_as_a_plan_note() {
+    let f = fixture();
+    let stand_in =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/turn-notes-auth-pi.mjs");
+    let mut pi = start_real_pi_with(&f, &["--extension".into(), stand_in.into()]).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    std::fs::write(
+        pi.root.path().join("work/supported.json"),
+        r#"{"probe": true}"#,
+    )
+    .unwrap();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let reference = core.session_ref().unwrap();
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan.clone()}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "first", "FIRST_TURN").await;
+    // The stand-in's report goes out without waiting, so it is polled for.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while runner
+        .reported_plan_note_form(&reference, Some("probe"))
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the stand-in never reported plan-note support"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Changed Pi system".into());
+    const NOTE: &str = "PLAN_NOTE: you now review code.";
+    let accepted = call_as(
+        &runner,
+        &core,
+        "session.refresh",
+        json!({"plan": changed_plan(plan), "policy": "notes_until_rebuild", "generation": 1,
+            "system_note": NOTE}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.refresh refused: {refusal:?}"));
+    assert_eq!(accepted["applies_from_next_run"], false, "{accepted}");
+
+    let before = captures(port).len();
+    core_turn(&runner, &core, &mut pi, "noted", "NOTED_TURN").await;
+    core_turn(&runner, &core, &mut pi, "after", "AFTER_TURN").await;
+    let removal = cortexkit_role_llm_runner::plan_notes::tool_removal("knowhow");
+    let requests: Vec<Value> = captures(port).split_off(before);
+    assert!(requests.len() >= 2, "{requests:?}");
+    for request in &requests {
+        let body = &request["body"];
+        let text = body.to_string();
+        assert!(
+            text.contains("Frozen Pi system") && !text.contains("Changed Pi system"),
+            "the change applied before its reconcile point: {body}"
+        );
+        let messages = body["messages"].as_array().unwrap();
+        let prompt = messages
+            .iter()
+            .position(|m| m["role"] == "user" && m["content"].to_string().contains("NOTED_TURN"))
+            .unwrap_or_else(|| panic!("the run's prompt is missing: {body}"));
+        assert_eq!(
+            messages[prompt + 1],
+            json!({"role": "system", "content": NOTE}),
+            "{body}"
+        );
+        assert_eq!(
+            messages[prompt + 2],
+            json!({"role": "system", "content": removal}),
+            "{body}"
+        );
+        let notes = messages
+            .iter()
+            .filter(|m| m["role"] == "system" && m["content"] == NOTE)
+            .count();
+        assert_eq!(
+            notes, 1,
+            "the note is placed once, after its run's prompt: {body}"
+        );
+    }
+    let baseline = call_as(&runner, &core, "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
+    assert_eq!(runner.listed_plan_notes(&reference).unwrap().len(), 1);
+}
+
 /// The time Pi wrote journal entry `entry`, in Unix milliseconds.
 fn pi_written_at(entry: &Value) -> u64 {
     let stamp = entry["timestamp"].as_str().unwrap();

@@ -10,6 +10,7 @@ import { activeRows, createStep, loadPiHelpers, servedEntry } from "../head/step
 import type { EntryReader, StepOptions } from "../head/step.ts";
 import { createMarker, MARKER_DETAIL } from "../head/marker.ts";
 import { renderWithPlan } from "../head/plan.ts";
+import { createPlanNotes } from "../head/plan-notes.ts";
 import type { ToMessages } from "../head/plan.ts";
 import type { BoundaryDraft, EntryOf, SessionEntry } from "../host.ts";
 import type { HostPlan, TurnNote } from "../wire.ts";
@@ -620,4 +621,28 @@ test("a step with a newer render epoch uses the newest known rules", async () =>
   const newest = await render(3);
   assert.notDeepEqual(newest, await render(2));
   assert.deepEqual(await render(4), newest);
+});
+
+// The plan notes a module answer lists, keyed by the Pi entry each one follows, are held
+// by that message's timestamp for the auth plugin. A request that leaves the anchor out,
+// or an anchor that names no stored user message, is reported as missing.
+test("a step holds its answer's plan notes by their anchor's timestamp and reports anchors a request leaves out", async () => {
+  const stamped = (id: string, parentId: string | null, role: string, text: string, timestamp: number): TestEntry =>
+    ({ type: "message", id, parentId, message: { role, content: [{ type: "text", text }], timestamp } });
+  const entries = [stamped("u1", null, "user", "first", 1001), stamped("a1", "u1", "assistant", "reply", 1002)];
+  const notes = createPlanNotes();
+  let answer: object = { per_request: true, plan_notes: [{ after: "u1", texts: ["Your tools changed."] }, { after: "gone", texts: ["x"] }] };
+  const module = connection({ answer: () => answer });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean, planNotes: notes });
+  const carrying = [{ role: "user", content: "first", timestamp: 1001 }];
+  const timing: { plan_notes_missing?: string[] } = {};
+  await step.render({ messages: carrying }, manager(entries), timing);
+  assert.deepEqual(notes.held(), [{ after: "u1", after_user_timestamp: 1001, texts: ["Your tools changed."] }]);
+  assert.deepEqual(timing.plan_notes_missing, ["gone"], "an anchor naming no stored entry is reported");
+  // The next request no longer carries the anchor message: the note ends and is reported.
+  answer = { per_request: true, plan_notes: [{ after: "u1", texts: ["Your tools changed."] }] };
+  const later: { plan_notes_missing?: string[] } = {};
+  await step.render({ messages: [{ role: "user", content: "summary", timestamp: 9 }] }, manager(entries), later);
+  assert.deepEqual(later.plan_notes_missing, ["u1"]);
+  assert.deepEqual(notes.held(), []);
 });

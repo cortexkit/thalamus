@@ -13,6 +13,7 @@ import { createJoiner, lastListed } from "./stitch.ts";
 import type { Joined, Prepared } from "./stitch.ts";
 import type { Asks } from "./asks.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
+import type { PlanNotes } from "./plan-notes.ts";
 import type { HostPlan, PlanItem, Ride, StepAnswer, StepHeld, TurnNote } from "../wire.ts";
 
 // The view library's `clean_reply`, which removes from a reply the numbers the model
@@ -29,7 +30,9 @@ export type PiHelpers = { toMessages: ToMessages; convertToLlm?: (messages: Agen
 // then the extension's own work: `rows` (walking Pi's entries the plan names), `plan`
 // (rendering them) and `rides` (placing messages delivered with a tool's result).
 export type Timing = { wait_ms?: number; view_version?: number | null; parts_us?: Record<string, number>;
-  asked?: { must?: string; bytes: number; unasked_at_ms?: number; generation?: number } };
+  asked?: { must?: string; bytes: number; unasked_at_ms?: number; generation?: number };
+  // The anchors of the plan notes this request couldn't carry (head/plan-notes.ts).
+  plan_notes_missing?: string[] };
 // The parts of a session manager the renderer reads.
 export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 
@@ -426,6 +429,9 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // is reported to it, so the run ends with its reason. `onTurnNotes(notes)` gets the
 // session's live turn notes from each answer, for the routing accessor's `turn_notes()`,
 // and `onCache(policy)` the run's cache policy from each answer, for its `cache()`.
+// `planNotes` holds the session's plan notes from each answer, for the accessor's
+// `plan_notes()`: a note whose anchor message a request doesn't carry is reported in its
+// `plan_notes_missing`.
 // With a `recorder` and the Pi `session` id, a render the recorder's switch asks for is
 // written to disk as a step record (head/record.ts); such a session's requests are always
 // rendered in full. With `asks` and the `session` id, each request works out whether it
@@ -439,6 +445,7 @@ export type StepOptions = {
   deadlineMs?: number;
   onTurnNotes?: (notes: TurnNote[] | undefined) => void;
   onCache?: (policy: unknown) => void;
+  planNotes?: PlanNotes;
   recorder?: Recorder;
   session?: string;
   asks?: Asks;
@@ -447,7 +454,7 @@ export type StepOptions = {
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
-  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, recorder, session, asks }: StepOptions) {
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, planNotes, recorder, session, asks }: StepOptions) {
   // The session's last request rendered from a plan, kept to join the next one from
   // (head/stitch.ts), and how the request now going out was built, for its report. A
   // session's requests come one at a time, so one of each is enough.
@@ -549,6 +556,8 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // appended to its tool result here; the auth plugin places them.
       onTurnNotes(answer?.turn_notes);
       onCache(answer?.cache);
+      const unmapped = planNotes?.answered(answer?.plan_notes, manager) ?? [];
+      if (unmapped.length > 0) timing.plan_notes_missing = unmapped;
       const generation = Number.isSafeInteger(answer?.generation) ? answer!.generation! : null;
       if (!answer?.plan && answer?.held?.same === true && !("not" in prepared)) {
         // The request the session holds still stands, and the answer leaves out the plan:
@@ -620,10 +629,17 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       return false;
     }
   }
+  // A plan note whose anchor message the request leaves out (a view dropped it, or the run
+  // moved to another branch) can't be placed, so it ends there.
+  function carried(messages: AgentMessage[] | undefined, event: StepEvent, timing: Timing) {
+    const lost = planNotes?.missing(messages ?? event?.messages ?? []) ?? [];
+    if (lost.length > 0) timing.plan_notes_missing = [...(timing.plan_notes_missing ?? []), ...lost];
+    return messages;
+  }
   return {
     render(event: StepEvent, manager: EntryReader, timing: Timing = {}, model: string | undefined = undefined) {
       const dir = recorder && session !== undefined ? recorder.wanted(session) : undefined;
-      if (dir === undefined) return step(event, manager, timing, model);
+      if (dir === undefined) return step(event, manager, timing, model).then((messages) => carried(messages, event, timing));
       // The request's messages become text before the render, which never changes them
       // but may answer the very same objects.
       const input = JSON.stringify(event?.messages ?? null);
@@ -635,7 +651,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
           input, output: messages === undefined ? null : JSON.stringify(messages),
           answer: gathered.answer, leaf: seen.leaf, entries: seen.entries,
         });
-        return messages;
+        return carried(messages, event, timing);
       });
     },
     // A rendered request's timing, for the module's log, with how it was built

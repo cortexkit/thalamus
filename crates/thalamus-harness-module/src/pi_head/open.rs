@@ -665,9 +665,15 @@ impl Endpoint {
                     .zip(value["model"].as_str())
                     .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
                     .map(|(provider, model)| format!("{provider}/{model}"));
+                // The plan-note form of the run's model: only the auth plugin can place a
+                // note where it belongs on Pi, so there is one only for a model it said it
+                // places them for (`turn_notes::Support::plan_note_form`).
+                let form = self
+                    .runner
+                    .reported_plan_note_form(reference, value["model"].as_str());
                 let mut discover = self
                     .runner
-                    .run_start_reconcile(reference, route.as_deref(), None, RunStart::Host)
+                    .run_start_reconcile(reference, route.as_deref(), form, RunStart::Host)
                     .await
                     .map_err(|_| "shim_unavailable")?;
                 match self.runner.predicted_first(reference).await {
@@ -679,11 +685,15 @@ impl Endpoint {
                             .map_err(|_| "shim_unavailable")?;
                         // Kept for the next run even when no model request asks the module
                         // first (a session that needn't): a request that does replaces it
-                        // with what it actually rendered.
-                        self.runner
-                            .record_request_first(reference, first)
-                            .await
-                            .map_err(|_| "shim_unavailable")?;
+                        // with what it actually rendered. Not while the run owes a plan
+                        // note: keeping a request for the run ends its owing, and the note
+                        // goes out with the run's first request, which asks for it.
+                        if !self.runner.owes_plan_note(reference, form) {
+                            self.runner
+                                .record_request_first(reference, first)
+                                .await
+                                .map_err(|_| "shim_unavailable")?;
+                        }
                     }
                     // Without a prediction the change keeps waiting for another point.
                     Err(refusal) => {
@@ -883,6 +893,15 @@ impl Endpoint {
                     }
                     self.read_later(reference);
                 }
+                // The plan notes whose anchor message the request no longer rendered.
+                let missing: Vec<String> = value["plan_notes_missing"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|after| after.as_str().map(str::to_owned))
+                    .take(64)
+                    .collect();
+                self.runner.plan_notes_lost(reference, &missing).await;
                 return Ok(json!({}));
             }
             // Pi is writing a compaction marker: its text and checkpoint, when the runner
@@ -988,6 +1007,28 @@ impl Endpoint {
             return Ok(json!({"refused": "tool_result_unrecorded"}));
         }
         phases.mark("rides");
+        // A run's first request that owes a plan note carries it: placed after the run's
+        // starting message, which the journal read above holds, and listed by every later
+        // request. Its run asked for this request (`run_start_asks`), and no request of the
+        // run is kept yet. Delivered before the compaction step keeps this one.
+        let form = self.runner.reported_plan_note_form(reference, model);
+        if form.is_some() && self.runner.run_first_request(reference).unwrap_or(false) {
+            let route = value["provider"]
+                .as_str()
+                .filter(|provider| !provider.is_empty())
+                .zip(model)
+                .map(|(provider, model)| format!("{provider}/{model}"));
+            if let Err(refusal) = self
+                .runner
+                .deliver_plan_note(reference, route.as_deref(), form)
+                .await
+            {
+                // Pi doesn't ask again: the run goes out without the note, and the change
+                // keeps waiting for the next run's start to tell of it.
+                tracing::warn!(target: "pi_head", session = %reference, code = %refusal.code,
+                    "a run's first request went out without the plan note it owed");
+            }
+        }
         // This instance now answers the session's model requests: a tool call's answer no
         // longer says `fresh` for it.
         self.answered
@@ -1077,6 +1118,12 @@ impl Endpoint {
         self.runner
             .answer_run_cache(reference, crate::pi_head::HARNESS, &mut answer)
             .map_err(|_| "shim_unavailable")?;
+        // The plan notes the auth plugin places after their runs' starting messages.
+        if let Err(error) = self.runner.answer_plan_notes(reference, &mut answer) {
+            tracing::warn!(target: "pi_head", session = %reference, %error,
+                "a model step was refused: its plan notes could not be read");
+            return Ok(json!({"refused": "plan_notes_unavailable"}));
+        }
         if let Some(held) = held_answer {
             crate::opencode2::short_answer::answer(&mut answer, held);
         }

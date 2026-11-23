@@ -1189,3 +1189,75 @@ async fn a_short_answer_lists_the_notes_of_the_whole_plan() {
     assert_eq!(short["turn_notes"], whole["turn_notes"]);
     assert_eq!(rides(&json!({"ride_plan": {"items": sent}})), ["ride-1"]);
 }
+
+/// The auth plugin's plan-note reports (Pi): `plan_notes_supported` sets the note form for
+/// that model, an unchanged answer writes nothing, `supported: false` ends the notes listed
+/// for requests to that model, and `plan_note_unanchored` ends the note after the entry it
+/// names.
+#[tokio::test]
+async fn the_plugins_plan_note_reports_set_the_form_and_end_notes_it_cannot_place() {
+    let rig = Rig::new().await;
+    let form = || {
+        rig.runner
+            .reported_plan_note_form(&rig.reference, Some(MODEL))
+    };
+    assert_eq!(
+        form(),
+        None,
+        "a model the plugin never reported takes no note"
+    );
+    let report = |supported: bool| json!({"kind": "plan_notes_supported", "model": MODEL, "supported": supported});
+    rig.report(report(true)).await;
+    assert_eq!(form(), Some(super::plan_notes::forms::SYSTEM));
+    let writes = rig.runner.store.write_sites();
+    rig.report(report(true)).await;
+    assert_eq!(
+        rig.runner.store.write_sites(),
+        writes,
+        "an unchanged answer wrote"
+    );
+
+    let note = |after: &str, route: &str| super::plan_notes::PlanNote {
+        generation: 1,
+        run_id: "run".into(),
+        after: after.into(),
+        texts: vec!["Note.".into()],
+        form: "system".into(),
+        route: route.into(),
+        at_ms: 1,
+        lost_at_ms: None,
+    };
+    let mut session = rig.runner.session(&rig.reference).unwrap().unwrap();
+    session
+        .change
+        .notes
+        .push(note("m1", &format!("anthropic/{MODEL}")));
+    session
+        .change
+        .notes
+        .push(note("m2", "anthropic/claude-sonnet-5-5"));
+    session
+        .change
+        .notes
+        .push(note("m3", "anthropic/claude-sonnet-5-5"));
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    let listed = || -> Vec<String> {
+        rig.runner
+            .listed_plan_notes(&rig.reference)
+            .unwrap()
+            .into_iter()
+            .map(|note| note.after)
+            .collect()
+    };
+    rig.report(report(false)).await;
+    assert_eq!(form(), None);
+    assert_eq!(listed(), ["m2", "m3"], "only the note to that model ended");
+    rig.report(json!({"kind": "plan_note_unanchored", "after": "m3"}))
+        .await;
+    assert_eq!(listed(), ["m2"]);
+    rig.report(json!({"kind": "plan_note_unanchored"})).await;
+    assert_eq!(listed(), ["m2"], "a report naming no anchor ends nothing");
+}

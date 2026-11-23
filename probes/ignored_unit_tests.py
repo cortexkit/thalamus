@@ -200,6 +200,7 @@ LOCAL_HOST_BINARY = {
     # listing turn_system first rides its tool result while the model takes no turn notes,
     # then lands as a note listed with the same anchor and text on every later request.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_waiting_plan_change_reaches_the_model_as_a_plan_note",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_billing_report_matches_its_row_by_response_id",
     # The same Pi: a plan tool call Pi would run on a coerced copy of its arguments (a
     # null for a required string) never reaches the provider and the model reads why; a

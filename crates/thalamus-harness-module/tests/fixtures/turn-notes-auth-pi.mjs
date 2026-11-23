@@ -9,6 +9,11 @@
 //   puts each one in the request body as a system message right after the tool result
 //   whose call it names; a note whose call isn't in the body is reported skipped, once
 //   per session and call;
+// - reports, with the same answer, whether it places plan notes for the model, and puts
+//   each text `plan_notes()` lists as a system message right after the user message the
+//   note's timestamp names (found by that stored message's text, since the provider body
+//   carries no timestamps); a note whose message isn't in the body is reported
+//   unanchored;
 // - logs what it was given, one JSON line per request, to `seen.jsonl` in that folder.
 //
 // The probe provider speaks the OpenAI chat format, so a tool result is a `tool` message
@@ -22,6 +27,12 @@ function takesNotes(folder, model) {
   } catch {
     return false;
   }
+}
+
+// A message's text: its string content, or its text blocks joined.
+function textOf(content) {
+  return typeof content === "string" ? content
+    : Array.isArray(content) ? content.filter((block) => block?.type === "text").map((block) => block.text).join("") : "";
 }
 
 export default function turnNotesAuthStandIn(pi) {
@@ -38,6 +49,7 @@ export default function turnNotesAuthStandIn(pi) {
     if (reported.get(key) !== supported) {
       reported.set(key, supported);
       handle.report({ kind: "turn_notes_supported", model, supported });
+      handle.report({ kind: "plan_notes_supported", model, supported });
     }
     const notes = typeof handle.turn_notes === "function" ? handle.turn_notes() : [];
     const body = structuredClone(event.payload);
@@ -58,8 +70,25 @@ export default function turnNotesAuthStandIn(pi) {
         placed.push(note.after_tool_use_id);
       }
     }
+    const planNotes = typeof handle.plan_notes === "function" ? handle.plan_notes() : [];
+    const planned = [];
+    if (supported && Array.isArray(body?.messages)) {
+      for (const note of planNotes) {
+        const stored = ctx.sessionManager.getEntries().find(
+          (entry) => entry.type === "message" && entry.message.role === "user" && entry.message.timestamp === note.after_user_timestamp);
+        const text = stored ? textOf(stored.message.content) : undefined;
+        const at = text === undefined ? -1 : body.messages.findIndex(
+          (message) => message.role === "user" && textOf(message.content).includes(text));
+        if (at < 0) {
+          handle.report({ kind: "plan_note_unanchored", after_user_timestamp: note.after_user_timestamp });
+          continue;
+        }
+        body.messages.splice(at + 1, 0, ...note.texts.map((content) => ({ role: "system", content })));
+        planned.push(note.after_user_timestamp);
+      }
+    }
     appendFileSync(join(folder, "seen.jsonl"),
-      `${JSON.stringify({ session, model, supported, notes, placed })}\n`);
-    return placed.length > 0 ? body : undefined;
+      `${JSON.stringify({ session, model, supported, notes, placed, plan_notes: planNotes, planned })}\n`);
+    return placed.length > 0 || planned.length > 0 ? body : undefined;
   });
 }

@@ -6,6 +6,8 @@ import { createEvents, registerEvents } from "./events.ts";
 import { registerPreUser } from "./input.ts";
 import { createMarker, refuseOwnCompaction } from "./marker.ts";
 import type { BoundaryEvent } from "./marker.ts";
+import { createPlanNotes } from "./plan-notes.ts";
+import type { PlanNotes } from "./plan-notes.ts";
 import { createRecorder } from "./record.ts";
 import type { Recorder } from "./record.ts";
 import { createKeptRequests, registerForks } from "./forks.ts";
@@ -85,6 +87,9 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // Each session's live turn notes, from the module's answer to its newest model
   // request, for the routing accessor.
   const turnNotes = new Map<string, TurnNote[]>();
+  // Each session's plan notes, from the module's answers, for the routing accessor
+  // (head/plan-notes.ts).
+  const planNotes = new Map<string, PlanNotes>();
   // Each session's run cache policy, from the module's answer at the run's start and to
   // each of its model requests that asked, for the routing accessor's `cache()`. An
   // answer listing none clears it, and the auth plugin keeps its own settings.
@@ -189,6 +194,8 @@ export function registerManagedHead(pi: ExtensionAPI, {
     const { sessionID, connection, initial } = session;
     const marker = createMarker({ connection, onError });
     marker.install(initial ?? {});
+    const notes = createPlanNotes();
+    planNotes.set(sessionID, notes);
     const window = createWindow({
       onError,
       step: () => createStep({ connection, helpers: helpers.get(sessionID)!,
@@ -198,6 +205,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
           else turnNotes.delete(sessionID);
         },
         onCache: (policy) => keepCache(sessionID, policy),
+        planNotes: notes,
         asks, session: sessionID,
         ...(clean ? { clean } : {}), ...(records ? { recorder: records } : {}) }),
       // The turn's live lifecycle and text go out before the module reads the entries
@@ -284,6 +292,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     connection: (id) => managed.session(id)?.connection,
     systemText: tools.systemText,
     turnNotes: (id) => turnNotes.get(id) ?? [],
+    planNotes: (id) => planNotes.get(id)?.held() ?? [],
     kept,
     convertToLlm: loaded("convertToLlm"),
     onError,
@@ -293,7 +302,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // OpenCode bridge plugin exposes, and read the session's turn notes and cache policy
   // there.
   const activate = () => installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [],
-    cache: (id) => caches.get(id), fork: forks.route });
+    planNotes: (id) => planNotes.get(id), cache: (id) => caches.get(id), fork: forks.route });
   if (!deferActivation) activate();
 
   pi.on("session_shutdown", (_event, ctx) => {
@@ -302,6 +311,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     helpers.delete(id);
     markers.delete(id);
     turnNotes.delete(id);
+    planNotes.delete(id);
     caches.delete(id);
     asks.forget(id);
     kept.forget(id);

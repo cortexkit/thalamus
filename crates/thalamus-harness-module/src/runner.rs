@@ -336,6 +336,13 @@ pub const OPS: &[&str] = &[
 /// checks at attach. Reads serve the apps and Magic Context; run and send status let
 /// any owner follow a turn.
 pub const GROUPS_PI: &[&str] = &[
+    // Plan notes on Pi go out only through an auth plugin that places them
+    // (pi-extension/thalamus/head/plan-notes.ts). Shipping builds declare the group once
+    // that plugin release is live and readers pass the samples; the real-host test build
+    // (`test-support`) serves it now. Plain unit tests keep Pi without it, the runner
+    // that shows how a host lacking `plan_notes` refuses the policy.
+    #[cfg(feature = "test-support")]
+    groups::PLAN_NOTES,
     groups::PLANS,
     groups::ADOPT,
     groups::QUEUE,

@@ -188,6 +188,9 @@ export type StepAnswer = {
   plan?: HostPlan;
   ride_plan?: RidePlan;
   turn_notes?: TurnNote[];
+  // The session's plan notes, each `{after, texts}`: the entry the note follows
+  // (`runner::plan_notes::ListedNote`). The auth plugin places them (head/plan-notes.ts).
+  plan_notes?: unknown;
   // The cache policy of the request's run, or null for the auth plugin's own settings.
   cache?: CachePolicy | null;
   // The store the module answers from, and the run the request belongs to: what a report
@@ -218,6 +221,9 @@ export type StepRenderedBody = {
   // from the session's last one plus the new entries, `not` with why it couldn't be.
   // Absent for a request not rendered from a plan.
   joined?: { not: string; error?: string } | { short: true; tail: number };
+  // The entries anchoring the plan notes the request couldn't carry
+  // (`runner::plan_notes::Runner::plan_notes_lost`).
+  plan_notes_missing?: string[];
   // Whether the request had anything to ask the module for (head/asks.ts): `must` names
   // why it had to, and is absent when it had nothing; `bytes` is what it appended. A
   // request that went out without asking says when it was rendered (`unasked_at_ms`) and

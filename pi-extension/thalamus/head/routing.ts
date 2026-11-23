@@ -6,7 +6,9 @@
 // also told when routing refused the request an account, as `{refused: {...}}`, and then
 // sends nothing; a router that couldn't be asked still answers `null`. The same handle
 // lists the session's turn notes (`turn_notes()`), which the Anthropic auth plugin places
-// in the request it writes, and takes its reports about them. It also answers the cache
+// in the request it writes, and takes its reports about them. It lists the session's plan
+// notes too (`plan_notes()`, head/plan-notes.ts), which the same plugin places after the
+// user message that started their run. It also answers the cache
 // policy of the session's current run (`cache()`), as the OpenCode bridge plugin's handle
 // does (opencode2-plugin/thalamus/routing.ts): the auth plugin then takes the cache
 // lifetime and keep-warm mode from the plan rather than its own settings.
@@ -21,6 +23,7 @@
 // MAX_DEADLINE_MS, because an account choice sits in front of the provider request.
 import type { HeadSession } from "./bootstrap.ts";
 import type { HeadConnection } from "./connect.ts";
+import type { HeldPlanNote, PlanNotes } from "./plan-notes.ts";
 import type { CachePolicy, RoutingChoice, TurnNote } from "../wire.ts";
 
 export const MAX_DEADLINE_MS = 2000;
@@ -40,6 +43,7 @@ export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
   report(report: unknown): void;
   turn_notes(): TurnNote[];
+  plan_notes(): { after_user_timestamp: number; texts: string[] }[];
   cache(): CachePolicy | null;
 };
 // The accessor an auth plugin finds on the process.
@@ -121,17 +125,19 @@ export function copyCachePolicy(policy: CachePolicy): CachePolicy {
 }
 
 // What a fork's session is relayed under: its head's session and connection, and the
-// turn notes its base request was sent with.
-export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: TurnNote[]; runId?: string };
+// turn notes and plan notes its base request was sent with.
+export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: TurnNote[]; planNotes?: HeldPlanNote[]; runId?: string };
 
 // `session(id)` answers the attached head for a Pi session id, or nothing. `turnNotes(id)`
 // answers the session's live turn notes as the module listed them in its answer to the
-// session's newest model request, and `cache(id)` the cache policy the module listed for
-// the session's current run, or nothing. `fork(id)` answers a fork's session while its
+// session's newest model request, `planNotes(id)` the session's plan notes
+// (head/plan-notes.ts), and `cache(id)` the cache policy the module listed for the
+// session's current run, or nothing. `fork(id)` answers a fork's session while its
 // question is being asked.
-export function installRouting({ session, turnNotes = () => [], cache = () => undefined, fork = () => undefined }: {
+export function installRouting({ session, turnNotes = () => [], planNotes = () => undefined, cache = () => undefined, fork = () => undefined }: {
   session: (id: string) => Pick<HeadSession, "connection"> | undefined;
   turnNotes?: (id: string) => unknown;
+  planNotes?: (id: string) => PlanNotes | undefined;
   cache?: (id: string) => unknown;
   fork?: (id: string) => ForkRoute | undefined;
 }) {
@@ -170,12 +176,22 @@ export function installRouting({ session, turnNotes = () => [], cache = () => un
         }
       },
       // Fire and forget: an options argument is accepted and ignored, since nothing waits.
+      // A plan note the plugin couldn't anchor is named by its timestamp, which the module
+      // doesn't know: it is reported under the entry the note follows, and dropped for a
+      // fork, whose base request isn't the head's.
       report(report) {
         try {
           if (!served()) return;
+          let sent = report;
+          const { kind, after_user_timestamp: at } = (report ?? {}) as { kind?: unknown; after_user_timestamp?: unknown };
+          if (kind === "plan_note_unanchored") {
+            const after = !forked && typeof at === "number" ? planNotes(sessionId)?.anchorOf(at) : undefined;
+            if (after === undefined) return;
+            sent = { kind, after };
+          }
           const sequence = (sequences.get(connection) ?? 0) + 1;
           sequences.set(connection, sequence);
-          void connection.routing({ op: "report", sequence, report, ...named }).catch(() => {});
+          void connection.routing({ op: "report", sequence, report: sent, ...named }).catch(() => {});
         } catch {}
       },
       // Every live turn note the module placed in this session, in landing order, as
@@ -187,6 +203,20 @@ export function installRouting({ session, turnNotes = () => [], cache = () => un
           if (!served()) return [];
           const notes = forked ? fork(sessionId)?.turnNotes : turnNotes(sessionId);
           return Array.isArray(notes) ? notes.map((note: TurnNote) => ({ ...note })) : [];
+        } catch {
+          return [];
+        }
+      },
+      // Every plan note the session's requests carry, oldest first, as
+      // `[{after_user_timestamp, texts}]`: the auth plugin puts each text, as an in-array
+      // system message, right after the user message with that timestamp, with the same
+      // bytes on every request. Synchronous; each call answers fresh copies, and none once
+      // the head no longer serves the session.
+      plan_notes() {
+        try {
+          if (!served()) return [];
+          const notes = forked ? fork(sessionId)?.planNotes : planNotes(sessionId)?.held();
+          return (notes ?? []).map(({ after_user_timestamp, texts }) => ({ after_user_timestamp, texts: [...texts] }));
         } catch {
           return [];
         }

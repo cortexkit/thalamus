@@ -43,6 +43,12 @@
 //! durably on the session record; and `{kind: "turn_note_skipped", after_tool_use_id,
 //! reason}`, recorded on each note placed after that call. A model it never reported
 //! counts as unsupported. Note text is never logged.
+//!
+//! On Pi the same plugin also places plan notes (`plan_notes`), which only it can put in
+//! the request at their place, and reports about them through the same accessor:
+//! `{kind: "plan_notes_supported", model, supported}`, kept like turn-note support, and
+//! `{kind: "plan_note_unanchored", after}`, a note whose anchor message the plugin
+//! couldn't find in a request (the extension names the anchor by its entry id).
 use super::tool_result::{Landing, SEPARATOR};
 use super::*;
 use cortexkit_compaction_view::render::PlanItem;
@@ -56,6 +62,8 @@ pub(crate) const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub(crate) mod kinds {
     pub const SUPPORTED: &str = "turn_notes_supported";
     pub const SKIPPED: &str = "turn_note_skipped";
+    pub const PLAN_SUPPORTED: &str = "plan_notes_supported";
+    pub const PLAN_UNANCHORED: &str = "plan_note_unanchored";
 }
 
 /// What the session's auth plugin reported about turn notes, kept on the session record.
@@ -70,11 +78,27 @@ pub(crate) struct Support {
     /// send is held for the next request only while this model takes notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<String>,
+    /// The latest answer for each model on whether the plugin places plan notes
+    /// (`plan_notes_supported`), by the same model id. Only a plugin that places a host's
+    /// plan notes itself (Pi's) reports it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plan_models: BTreeMap<String, bool>,
 }
 
 impl Support {
     pub(crate) fn is_empty(&self) -> bool {
-        self.models.is_empty() && self.current.is_none()
+        self.models.is_empty() && self.current.is_none() && self.plan_models.is_empty()
+    }
+
+    /// The plan-note form a request to `model` takes where the auth plugin places the
+    /// notes: an in-array system message, for a model the plugin reported it places them
+    /// for. `None` for any other model, or no model.
+    pub(crate) fn plan_note_form(&self, model: Option<&str>) -> Option<&'static str> {
+        model
+            .and_then(|model| self.plan_models.get(model))
+            .copied()
+            .unwrap_or(false)
+            .then_some(super::plan_notes::forms::SYSTEM)
     }
 
     /// Whether `model` takes turn notes. A model with no report yet, or no model at all,
@@ -393,6 +417,32 @@ impl Runner {
                 }
                 true
             }
+            Some(kinds::PLAN_SUPPORTED) => {
+                let (Some(model), Some(supported)) = (
+                    report["model"].as_str().filter(|model| !model.is_empty()),
+                    report["supported"].as_bool(),
+                ) else {
+                    tracing::debug!(target: "runner", session = %session_ref,
+                        "a malformed plan_notes_supported report was dropped");
+                    return true;
+                };
+                if let Err(error) = self
+                    .record_plan_note_support(session_ref, model, supported)
+                    .await
+                {
+                    tracing::warn!(target: "runner", session = %session_ref, %model, %error,
+                        "a plan_notes_supported report could not be recorded");
+                }
+                true
+            }
+            Some(kinds::PLAN_UNANCHORED) => {
+                match report["after"].as_str().filter(|after| !after.is_empty()) {
+                    Some(after) => self.plan_notes_lost(session_ref, &[after.to_owned()]).await,
+                    None => tracing::debug!(target: "runner", session = %session_ref,
+                        "a malformed plan_note_unanchored report was dropped"),
+                }
+                true
+            }
             Some(kinds::SKIPPED) => {
                 let (Some(anchor), Some(reason)) = (
                     report["after_tool_use_id"]
@@ -443,6 +493,47 @@ impl Runner {
             .write(session_ref, |tx| tx.put_session(&session, now))?;
         tracing::info!(target: "runner", session = %session_ref, %model, supported,
             "recorded whether the model takes turn notes");
+        Ok(())
+    }
+
+    /// Keeps the plugin's latest answer on whether it places plan notes for `model`. A
+    /// `false` also ends the plan notes listed for requests to that model: the plugin
+    /// leaves them out, so the next run's start treats the change as having no note form.
+    async fn record_plan_note_support(
+        &self,
+        session_ref: &str,
+        model: &str,
+        supported: bool,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(session_ref).await;
+        let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(());
+        };
+        let now = self.now();
+        let mut lost = 0;
+        if !supported {
+            for note in &mut session.change.notes {
+                let to_model = note
+                    .route
+                    .strip_suffix(model)
+                    .is_some_and(|provider| provider.ends_with('/'));
+                if note.lost_at_ms.is_none() && to_model {
+                    note.lost_at_ms = Some(now);
+                    lost += 1;
+                }
+            }
+        }
+        if session.turn_notes.plan_models.get(model) == Some(&supported) && lost == 0 {
+            return Ok(());
+        }
+        session
+            .turn_notes
+            .plan_models
+            .insert(model.to_owned(), supported);
+        self.store
+            .write(session_ref, |tx| tx.put_session(&session, now))?;
+        tracing::info!(target: "runner", session = %session_ref, %model, supported, lost,
+            "recorded whether the auth plugin places plan notes for the model");
         Ok(())
     }
 

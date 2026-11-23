@@ -21,6 +21,7 @@ import type { HeadConnection } from "./connect.ts";
 import { piResult } from "./tools.ts";
 import type { AgentMessage, AssistantMessage, ExtensionAPI, ExtensionContext, PiModel, ToolCallBlock, ToolResultMessage } from "../host.ts";
 import type { ForkRun, ForkTake, ToolOutcome, TurnNote } from "../wire.ts";
+import type { HeldPlanNote } from "./plan-notes.ts";
 
 type ForkEffort = NonNullable<ForkTake["effort"]>;
 const EFFORTS = ["low", "medium", "high", "xhigh"] as const;
@@ -52,7 +53,8 @@ export const KEPT_BRANCH_BYTES = 8 << 20;
 
 // One request as it went out: when, the messages Pi sent (the leading system message
 // with the prompt and the tool declarations included), the newest stored entry then, the
-// model and thinking level it went to, and the turn notes the auth plugin placed in it.
+// model and thinking level it went to, and the turn notes and plan notes the auth plugin
+// placed in it.
 type ThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
 
 export type KeptRequest = {
@@ -66,6 +68,7 @@ export type KeptRequest = {
   thinking: ThinkingLevel | undefined;
   generation?: number;
   turnNotes: TurnNote[];
+  planNotes?: HeldPlanNote[];
 };
 
 export function createKeptRequests(limit = KEPT_REQUESTS) {
@@ -134,6 +137,8 @@ export type ForkDeps = {
   systemText: (session: string) => string | undefined;
   // The turn notes the module listed for the session's newest request.
   turnNotes: (session: string) => TurnNote[];
+  // The plan notes the session's requests carry now (head/plan-notes.ts).
+  planNotes?: (session: string) => HeldPlanNote[];
   kept: KeptRequests;
   // Pi's own conversion of a session's messages to what a provider receives.
   convertToLlm: () => Promise<(messages: AgentMessage[]) => unknown[] | Promise<unknown[]>>;
@@ -159,7 +164,7 @@ function sharedFlights(): Map<string, Flight> {
 }
 
 export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
-  const { connection, systemText, turnNotes, kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
+  const { connection, systemText, turnNotes, planNotes = () => [], kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
   // The fork's questions and answers as they went out, by fork, so the next question
   // repeats them byte for byte, with their size as JSON, the fork asked longest ago
   // first. Rebuilt from the module's text after a restart, or once let go of
@@ -215,7 +220,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     if (!after.ok) return answer(refused("fork_base_unavailable", "the head's history changed since the fork's preparation"));
     const stop = new AbortController();
     flights.get(forkId)?.stop.abort();
-    flights.set(forkId, { attempt, stop, session: take.session, route: { head, connection: link, turnNotes: base.turnNotes, ...(runId ? { runId } : {}) } });
+    flights.set(forkId, { attempt, stop, session: take.session, route: { head, connection: link, turnNotes: base.turnNotes, ...(base.planNotes?.length ? { planNotes: base.planNotes } : {}), ...(runId ? { runId } : {}) } });
     try {
       const final = await send(base, link, take).catch((error: unknown) => {
         // This failure is not a model reply, so it has no step report of its own.
@@ -325,6 +330,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       kept.keep(id, {
         at: now(), messages: event.messages, systemText: systemText(id), leaf: ctx.sessionManager.getLeafEntry?.()?.id,
         model: ctx.model, thinking, generation: connection(id)?.toolGeneration?.(), turnNotes: turnNotes(id).map((note) => ({ ...note })),
+        planNotes: planNotes(id),
       });
     } catch (error) {
       onError(error);

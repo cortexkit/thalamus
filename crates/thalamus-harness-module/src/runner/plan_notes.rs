@@ -1088,6 +1088,37 @@ impl Runner {
         self.active_run(session_ref)?.start_message
     }
 
+    /// The plan-note form of a request to `model` on a host whose auth plugin places the
+    /// notes (Pi): the one the plugin reported it places for that model
+    /// (`turn_notes::Support::plan_note_form`), or `None`.
+    pub(crate) fn reported_plan_note_form(
+        &self,
+        session_ref: &str,
+        model: Option<&str>,
+    ) -> Option<&'static str> {
+        self.session(session_ref)
+            .ok()
+            .flatten()
+            .and_then(|session| session.turn_notes.plan_note_form(model))
+    }
+
+    /// Whether the session's next run's first request owes a plan note on a route whose
+    /// note form is `form`: a change waits under `notes_until_rebuild` and no note for it is
+    /// placed yet. Read before the run's first request is kept (`record_request_first`),
+    /// which ends the owing for that run.
+    pub(crate) fn owes_plan_note(&self, session_ref: &str, form: Option<&str>) -> bool {
+        form.is_some()
+            && self
+                .session(session_ref)
+                .ok()
+                .flatten()
+                .is_some_and(|session| {
+                    !self
+                        .pending_note_texts(session_ref, &session.change)
+                        .is_empty()
+                })
+    }
+
     /// The plan notes the session's model requests list now, oldest first.
     pub(crate) fn listed_plan_notes(&self, session_ref: &str) -> Result<Vec<ListedNote>, Refusal> {
         Ok(self

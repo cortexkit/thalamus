@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHeadConnector } from "../head/connect.ts";
 import { installRouting, MAX_DEADLINE_MS, validTurnNotes } from "../head/routing.ts";
+import { createPlanNotes } from "../head/plan-notes.ts";
 import type { RoutingAccessor } from "../head/routing.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
 import type { RoutingBody, TurnNote } from "../wire.ts";
@@ -286,4 +287,84 @@ test("an_account_choice_that_needs_a_reopen_ends_within_its_deadline", async (t)
   assert.equal(choice, null);
   assert.equal(opens, 2, "the account request asked for a reopen");
   assert(waited < 1_500, `the account choice waited ${Math.round(waited)} ms on a 500 ms deadline`);
+});
+
+// A session's plan notes as the step keeps them: the note after entry `u1` (a user
+// message stored at 1_700_000_000_123) and the one after `u2`.
+function heldPlanNotes() {
+  const notes = createPlanNotes();
+  const entries: Record<string, unknown> = {
+    u1: { type: "message", message: { role: "user", timestamp: 1_700_000_000_123 } },
+    u2: { type: "message", message: { role: "user", timestamp: 1_700_000_000_456 } },
+  };
+  notes.answered([{ after: "u1", texts: ["one", "two"] }, { after: "u2", texts: ["three"] }],
+    { getEntry: (id: string) => entries[id] } as never);
+  return notes;
+}
+
+test("plan_notes_lists_the_sessions_notes_by_anchor_timestamp_as_fresh_copies_until_the_head_detaches", () => {
+  const notes = heldPlanNotes();
+  let current: Pick<HeadSession, "connection"> | undefined = { connection: fake<HeadSession["connection"]>({ async routing() { return {}; } }) };
+  installRouting({ session: (id) => (id === "attached" ? current : undefined), planNotes: (id) => (id === "attached" ? notes : undefined) });
+  const handle = routing("attached")!;
+  const listed = handle.plan_notes();
+  assert.deepEqual(listed, [
+    { after_user_timestamp: 1_700_000_000_123, texts: ["one", "two"] },
+    { after_user_timestamp: 1_700_000_000_456, texts: ["three"] },
+  ]);
+  listed[0]!.texts.push("changed by a caller");
+  assert.deepEqual(handle.plan_notes()[0]!.texts, ["one", "two"], "a caller's edit never reaches the next list");
+  current = undefined;
+  assert.deepEqual(handle.plan_notes(), [], "a detached head lists none");
+});
+
+test("an_unanchored_plan_note_is_reported_under_the_entry_it_follows_and_other_plan_reports_go_as_they_are", async () => {
+  const notes = heldPlanNotes();
+  const requests: RoutingBody[] = [];
+  const connection = fake<HeadSession["connection"]>({ async routing(body: RoutingBody) { requests.push(body); return {}; } });
+  installRouting({ session: (id) => (id === "attached" ? { connection } : undefined), planNotes: (id) => (id === "attached" ? notes : undefined) });
+  const handle = routing("attached")!;
+  handle.report({ kind: "plan_notes_supported", model: "claude-opus-5-5", supported: true });
+  handle.report({ kind: "plan_note_unanchored", after_user_timestamp: 1_700_000_000_456 });
+  // No held note has this timestamp, so there is nothing to tell the module.
+  handle.report({ kind: "plan_note_unanchored", after_user_timestamp: 42 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests.map((body) => (body as { report?: unknown }).report), [
+    { kind: "plan_notes_supported", model: "claude-opus-5-5", supported: true },
+    { kind: "plan_note_unanchored", after: "u2" },
+  ]);
+});
+
+test("a_fork_handle_lists_its_base_requests_plan_notes_and_reports_none_unanchored", async () => {
+  const requests: RoutingBody[] = [];
+  const connection = fake<HeadSession["connection"]>({ async routing(body: RoutingBody) { requests.push(body); return {}; } });
+  const planNotes = [{ after: "u1", after_user_timestamp: 7, texts: ["base"] }];
+  const route = { head: "attached", connection, turnNotes: [], planNotes };
+  installRouting({ session: () => undefined, fork: (id) => (id === "pi-fork" ? route : undefined) });
+  const handle = routing("pi-fork")!;
+  assert.deepEqual(handle.plan_notes(), [{ after_user_timestamp: 7, texts: ["base"] }]);
+  handle.report({ kind: "plan_note_unanchored", after_user_timestamp: 7 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests.length, 0, "the fork's request isn't the head's, so the head's note isn't lost");
+});
+
+test("the_keeper_holds_the_notes_whose_anchor_is_a_stored_user_message_and_drops_those_a_request_leaves_out", () => {
+  const notes = createPlanNotes();
+  const entries: Record<string, unknown> = {
+    u1: { type: "message", message: { role: "user", timestamp: 100 } },
+    a1: { type: "message", message: { role: "assistant", timestamp: 200 } },
+    u2: { type: "message", message: { role: "user" } },
+  };
+  const unmapped = notes.answered(
+    [{ after: "u1", texts: ["kept"] }, { after: "a1", texts: ["x"] }, { after: "u2", texts: ["y"] }, { after: "gone", texts: ["z"] },
+      { after: "", texts: [] }, { after: "u1", texts: [1] }, null],
+    { getEntry: (id: string) => entries[id] } as never);
+  assert.deepEqual(unmapped, ["a1", "u2", "gone"], "an anchor that names no stored user message with a timestamp is lost");
+  assert.deepEqual(notes.held(), [{ after: "u1", after_user_timestamp: 100, texts: ["kept"] }]);
+  assert.equal(notes.anchorOf(100), "u1");
+  assert.deepEqual(notes.missing([{ role: "user", timestamp: 100 } as never]), [], "a request carrying the anchor keeps the note");
+  assert.deepEqual(notes.missing([{ role: "assistant", timestamp: 100 } as never]), ["u1"]);
+  assert.deepEqual(notes.held(), [], "a note whose anchor a request left out is no longer held");
+  notes.answered(undefined, { getEntry: () => undefined } as never);
+  assert.deepEqual(notes.held(), [], "an answer listing none holds none");
 });

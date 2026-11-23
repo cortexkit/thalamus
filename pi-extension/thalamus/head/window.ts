@@ -116,6 +116,7 @@ export function registerWindow(pi: ExtensionAPI,
         view_version: timing.view_version!, cached: false,
         ...(timing.parts_us ? { parts_us: timing.parts_us } : {}),
         ...(timing.asked ? { asked: timing.asked } : {}),
+        ...(timing.plan_notes_missing?.length ? { plan_notes_missing: timing.plan_notes_missing } : {}),
       });
       // A message the module gave Pi with its command mark goes to the model without it,
       // in a request rendered from a plan and in one Pi built alike (head/mark.ts).
