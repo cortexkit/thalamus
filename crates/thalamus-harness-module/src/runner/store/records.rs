@@ -4,6 +4,14 @@ use super::{decode, encode, params, OptionalExtension, Tx};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
+/// Whether a run that completed with no assistant row of its host's gets the empty answer
+/// llm-runner §6 asks for (`Tx::record_final_assistant`). Shipping builds leave it off: the
+/// apps can't yet tell that entry from a failed reply and would show such a turn as
+/// failed, so a completed run keeps the answer it had before (`Runner::run_result`'s
+/// fallback). Tests build with it on, so the entry and its readers stay covered until the
+/// apps read it and this switch goes.
+pub(crate) const RECORDS_EMPTY_FINAL_ANSWER: bool = cfg!(test);
+
 impl super::Store {
     /// The sweep's open-run and outstanding-send candidates, derived from committed
     /// rows so a drain can see work before the first sweep or between two visits.
@@ -500,7 +508,7 @@ impl Tx<'_> {
         for send in &run.steers {
             self.join_run(id, send)?;
         }
-        if newly_completed {
+        if newly_completed && RECORDS_EMPTY_FINAL_ANSWER {
             let session = self
                 .session::<crate::runner::SessionRecord>()?
                 .ok_or(rusqlite::Error::InvalidQuery)?;
