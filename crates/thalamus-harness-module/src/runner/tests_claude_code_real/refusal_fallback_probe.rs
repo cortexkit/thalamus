@@ -362,6 +362,17 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
             })
             .collect();
         assert_eq!(paid, [("req_measured", "main"), ("req_retry", "main")]);
+        // The retry's request ends with Claude Code's own note, which no send wrote: it is
+        // planned as a step of the running turn, never as a run's first request.
+        assert_eq!(
+            crate::claude_code::host::CONTINUATIONS
+                .lock()
+                .unwrap()
+                .get(&reference)
+                .copied(),
+            Some(1),
+            "the retry's request waited for a run start"
+        );
     }
     let debug = std::fs::read_to_string(rig.root.join("claude-debug.log")).unwrap_or_default();
     let refusal_debug = debug

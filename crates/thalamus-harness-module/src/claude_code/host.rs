@@ -1662,10 +1662,25 @@ impl ClaudeCodeHost {
         let begun = std::time::Instant::now();
         let landed = self.await_run_start(runner, session, prompt).await;
         let landed_us = begun.elapsed().as_micros();
-        if !landed {
-            tracing::warn!(target: "claude_code", session = %reference, landed_us,
-                "a run's prompt didn't land in time; its first request waits on no plan change");
-            return Ok(None);
+        match landed {
+            Landed::Started => {}
+            // Claude Code's own note to go on with its turn: a step of the running run.
+            Landed::Continues => {
+                #[cfg(test)]
+                {
+                    *CONTINUATIONS
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .entry(reference.to_owned())
+                        .or_default() += 1;
+                }
+                return Ok(None);
+            }
+            Landed::TimedOut => {
+                tracing::warn!(target: "claude_code", session = %reference, landed_us,
+                    "a run's prompt didn't land in time; its first request waits on no plan change");
+                return Ok(None);
+            }
         }
         if !runner.run_first_request(reference)? {
             return Ok(None);
@@ -1843,22 +1858,42 @@ impl ClaudeCodeHost {
     /// Bring the runner up to date with `session`'s file until its newest active run is
     /// the one whose prompt landed as entry `prompt`, for at most [`JOURNAL_WAIT`]:
     /// Claude Code journals a request just after sending it, and the pass that reads it
-    /// lands the prompt the request carries. Answers whether that run is the newest active.
-    async fn await_run_start(&self, runner: &Runner, session: &Arc<Session>, prompt: &str) -> bool {
+    /// lands the prompt the request carries. A request can also end with a user row Claude
+    /// Code wrote itself to go on with its running turn (the note before its safety retry):
+    /// no send wrote that row, so no run starts with it, and the file read proves it
+    /// ([`super::journal::Journal::entry_facts`]) instead of the wait running out.
+    async fn await_run_start(
+        &self,
+        runner: &Runner,
+        session: &Arc<Session>,
+        prompt: &str,
+    ) -> Landed {
         let deadline = Instant::now() + JOURNAL_WAIT;
         loop {
             if runner.active_run_start(&session.reference).as_deref() == Some(prompt) {
-                return true;
+                return Landed::Started;
+            }
+            if Self::continues_turn(session, prompt).await {
+                return Landed::Continues;
             }
             if Instant::now() >= deadline || session.closed.load(Ordering::SeqCst) {
-                return false;
+                return Landed::TimedOut;
             }
             self.sync(session).await;
             if runner.active_run_start(&session.reference).as_deref() == Some(prompt) {
-                return true;
+                return Landed::Started;
             }
             tokio::time::sleep(KEY_POLL).await;
         }
+    }
+
+    /// Whether entry `mid` of `session` is a user row Claude Code wrote to go on with its
+    /// running turn, as the part of its session file already read proves it.
+    async fn continues_turn(session: &Session, mid: &str) -> bool {
+        let journal = session.journal.lock().await;
+        journal
+            .entry_facts(mid)
+            .is_ok_and(|facts| facts.continues_turn)
     }
 
     /// Land the sends waiting for the tool result `request` sends for the first time, when
@@ -2777,6 +2812,22 @@ pub(crate) static AS_WRITTEN: Mutex<std::collections::BTreeSet<String>> =
 #[cfg(test)]
 pub(crate) static PLAN_TEXTS: Mutex<std::collections::BTreeMap<String, String>> =
     Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: how many main requests of each session, by session reference, ended with a
+/// row Claude Code wrote to go on with its running turn, so planned no run start.
+#[cfg(test)]
+pub(crate) static CONTINUATIONS: Mutex<std::collections::BTreeMap<String, u32>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// How the wait for a run's first request to land ended ([`ClaudeCodeHost::await_run_start`]).
+enum Landed {
+    /// The request's prompt started the session's newest active run.
+    Started,
+    /// The request ends with Claude Code's own row going on with the running turn.
+    Continues,
+    /// Neither showed within [`JOURNAL_WAIT`].
+    TimedOut,
+}
 
 /// For tests: sessions whose follower keys every entry by its content hash
 /// ([`super::journal::EntryRef::hash_mid`]), by session reference, as builds before
