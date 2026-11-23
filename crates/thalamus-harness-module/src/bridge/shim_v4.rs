@@ -340,8 +340,8 @@ pub struct Step {
     pub live: Option<Value>,
     #[serde(default)]
     pub passed: Vec<String>,
-    /// What hosts know about the model steps that wrote this batch's messages when the
-    /// message bodies can't say it (see [`StepFacts`]).
+    /// What hosts know about this batch's entries that their message bodies can't say
+    /// (see [`StepFacts`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_facts: Vec<StepFacts>,
     /// Test-only rendered-window trace, requested only by a crash-hook build.
@@ -359,6 +359,10 @@ pub struct Step {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StepFacts {
     pub mid: String,
+    /// A user-role entry the host knows is part of the current turn, not a new prompt.
+    /// Only an in-process host can supply its native journal evidence.
+    #[serde(skip)]
+    pub(crate) continues_turn: bool,
     /// Ordered call evidence read by an in-process host, never accepted over the bridge.
     #[serde(skip)]
     pub(crate) submit_step: Option<crate::runner::structured::SubmitStep>,

@@ -273,6 +273,9 @@ impl Runner {
             for (message, entry) in batch.messages.iter().zip(&mut decoded) {
                 if message.mid == facts.mid {
                     fill_step_facts(&mut entry.run_facts, facts);
+                    if facts.continues_turn {
+                        entry.turn = false;
+                    }
                 }
             }
         }

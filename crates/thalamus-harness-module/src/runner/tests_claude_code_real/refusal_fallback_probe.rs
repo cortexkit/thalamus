@@ -199,7 +199,7 @@ async fn turn(rig: &Rig, binding: &crate::runner::Binding, label: &str, first: b
     } else {
         rig.call(binding, "run.result", json!({"run_id":run})).await
     };
-    json!({"turn":label, "elapsed_ms":elapsed_ms, "observation_limit_reached":timed_out,
+    json!({"turn":label, "run_id":run, "elapsed_ms":elapsed_ms, "observation_limit_reached":timed_out,
         "status":status, "result":result})
 }
 
@@ -284,6 +284,85 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
         .iter()
         .map(|notice| json!({"event":notice.event_name,"body":notice.body}))
         .collect::<Vec<_>>();
+    let payer_rows = payer_rows(&payer);
+    if label == "warm-unmodified-host" {
+        let measured = &turns[1];
+        let run = measured["run_id"].as_str().unwrap();
+        let owners = rig.runner.entry_runs(&reference);
+        for mid in ["msg_measured", "msg_retry"] {
+            assert_eq!(
+                owners
+                    .iter()
+                    .find(|(id, _)| id == mid)
+                    .and_then(|(_, owner)| owner.as_deref()),
+                Some(run),
+                "{mid} must belong to the measured run: {owners:?}"
+            );
+        }
+        let steps: Vec<Value> = notices
+            .iter()
+            .filter(|notice| notice["event"] == "step.finished")
+            .map(|notice| serde_json::from_str(notice["body"].as_str().unwrap()).unwrap())
+            .filter(|body: &Value| body["run_id"] == run)
+            .collect();
+        let events: Vec<_> = steps
+            .iter()
+            .map(|body| {
+                (
+                    &body["step_id"],
+                    &body["harness_step_ref"],
+                    &body["finish_reason"],
+                )
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (
+                    &json!("msg_measured"),
+                    &json!("req_measured"),
+                    &json!("content_filter")
+                ),
+                (&json!("msg_retry"), &json!("req_retry"), &json!("stop")),
+            ]
+        );
+        assert_eq!(measured["status"]["state"], "completed", "{measured}");
+        assert_eq!(measured["status"]["finish"], "stop", "{measured}");
+        assert_eq!(
+            measured["status"]["final_step_finish_reason"], "end_turn",
+            "{measured}"
+        );
+        assert_eq!(
+            measured["result"]["final_message"]["mid"], "msg_retry",
+            "{measured}"
+        );
+        assert_eq!(
+            measured["result"]["final_message"]["text"], "Stand-in answer.",
+            "{measured}"
+        );
+        let usage = &measured["status"]["usage"];
+        assert_eq!(usage, &measured["result"]["usage"]);
+        for (key, value) in [
+            ("steps", 2),
+            ("input_tokens", 34),
+            ("output_tokens", 12),
+            ("cached_input_tokens", 12),
+            ("cache_write_tokens", 12),
+        ] {
+            assert_eq!(usage[key], value, "{key}: {usage}");
+        }
+        let paid: Vec<_> = payer_rows
+            .iter()
+            .filter(|row| matches!(row["step_ref"].as_str(), Some("req_measured" | "req_retry")))
+            .map(|row| {
+                (
+                    row["step_ref"].as_str().unwrap(),
+                    row["request_kind"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(paid, [("req_measured", "main"), ("req_retry", "main")]);
+    }
     let debug = std::fs::read_to_string(rig.root.join("claude-debug.log")).unwrap_or_default();
     let refusal_debug = debug
         .lines()
@@ -298,7 +377,7 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
         "choice":choice, "turns":turns, "claude_debug_refusal_lines":refusal_debug,
         "stdin":frames(&rig.root, "stdin"), "stdout":frames(&rig.root, "stdout"),
         "scripted_replies":replies,"requests_at_upstream":requests,
-        "session_file_jsonl":journal,"notices":notices,"payer_rows":payer_rows(&payer),
+        "session_file_jsonl":journal,"notices":notices,"payer_rows":payer_rows,
         "process_starts":rig.host.process_starts(&reference)});
     rig.host.shutdown().await;
     rig.watcher.abort();
@@ -306,7 +385,7 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "measurement probe: needs Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_refusal_fallback_probe() {
     let only = std::env::var("THALAMUS_CC_REFUSAL_ONLY").ok();
     let mut report = Vec::new();

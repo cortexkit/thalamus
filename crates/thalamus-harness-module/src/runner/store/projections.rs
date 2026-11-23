@@ -217,7 +217,7 @@ impl Tx<'_> {
                 let Some(entry) = self.hydrate_one(Some(entry))? else {
                     continue;
                 };
-                if codec.decode(&parse(&entry.raw)?).turn {
+                if codec.decode(&parse(&entry.raw)?).turn && !self.continues_turn(&entry.mid)? {
                     break;
                 }
                 if entry.run_id.is_none() {
@@ -230,6 +230,19 @@ impl Tx<'_> {
         let turn = self.hydrate(turn)?;
         self.attribute_entries(lineage, run, &turn, None)?;
         Ok(turn)
+    }
+
+    /// Re-read native turn evidence for entries whose bodies don't record it. An entry
+    /// without a journal reader has only the codec's classification.
+    fn continues_turn(&self, mid: &str) -> rusqlite::Result<bool> {
+        if self.content_locator()?.is_none() {
+            return Ok(false);
+        }
+        let facts = self
+            .content_reader()?
+            .entry_facts(&[mid])
+            .map_err(rusqlite::Error::InvalidParameterName)?;
+        Ok(facts.get(mid).is_some_and(|facts| facts.continues_turn))
     }
 
     /// Move unattributed `entries` (oldest first, with their bodies) to `run`, and bring

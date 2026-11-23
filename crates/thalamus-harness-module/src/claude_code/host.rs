@@ -2206,7 +2206,7 @@ impl ClaudeCodeHost {
         // names (then the next pass reads its index again).
         let handing = (held <= len).then(|| Handed::of(&history, named));
         drop(history);
-        let (bodies, responses) = if fresh.is_empty() {
+        let (bodies, entry_facts) = if fresh.is_empty() {
             (HashMap::new(), Vec::new())
         } else {
             let mids: Vec<&str> = fresh.iter().map(|entry| entry.mid.as_str()).collect();
@@ -2214,12 +2214,12 @@ impl ClaudeCodeHost {
                 Ok(bodies) => bodies,
                 Err(error) => return self.hold_up(&runner, session, &error.to_string()),
             };
-            // What each new answer's response cost, which its body (a bare Messages API
-            // message) can't say.
-            let mut responses = Vec::new();
+            // A bare Messages API message says neither what the answer cost nor whether
+            // a user row came from the host and continues the same turn.
+            let mut entry_facts = Vec::new();
             for entry in fresh.iter().filter(|entry| entry.role == "assistant") {
                 match journal.response(&entry.mid) {
-                    Ok(Some(response)) => responses.push(step_facts(
+                    Ok(Some(response)) => entry_facts.push(step_facts(
                         &entry.mid,
                         &response,
                         &session.reasoning,
@@ -2240,12 +2240,12 @@ impl ClaudeCodeHost {
                                 }
                             }
                         }
-                        responses.push(facts);
+                        entry_facts.push(facts);
                     }
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 }
             }
-            (bodies, responses)
+            (bodies, entry_facts)
         };
         // The calls whose results the new messages hold.
         let results: std::collections::BTreeSet<String> = fresh
@@ -2271,7 +2271,13 @@ impl ClaudeCodeHost {
             let rewrite = rewritten.then_some(common);
             if let Err(error) = self
                 .hand_over(
-                    &runner, session, &fresh, bodies, responses, rewrite, read_at,
+                    &runner,
+                    session,
+                    &fresh,
+                    bodies,
+                    entry_facts,
+                    rewrite,
+                    read_at,
                 )
                 .await
             {

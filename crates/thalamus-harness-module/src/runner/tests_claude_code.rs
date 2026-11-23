@@ -2301,19 +2301,272 @@ fn facts_fixture() -> String {
 }
 
 fn own_fact_turn(rig: &Rig, user: &Value) {
+    own_fact_turn_as(rig, user, "facts-run");
+}
+
+fn own_fact_turn_as(rig: &Rig, user: &Value, run_id: &str) {
     let session = rig.runner.session(&rig.reference()).unwrap().unwrap();
     rig.runner
         .store
         .write(&rig.reference(), |tx| {
             let mid = crate::claude_code::journal::message_hash(user);
             let run: RunRecord =
-                serde_json::from_value(json!({"run_id":"facts-run", "lineage":session.lineage,
+                serde_json::from_value(json!({"run_id":run_id, "lineage":session.lineage,
                 "send_id":"", "state":"active", "start_message":mid}))
                 .unwrap();
             tx.put_run_state(&run.run_id, &run)?;
             tx.bind_mid_owner(&mid, &run.run_id, None)
         })
         .unwrap();
+}
+
+fn refusal_journal(prompt: &Value) -> String {
+    let mut refusal: Value = serde_json::from_str(&facts_row(
+        "msg_refused",
+        says("assistant", "declined")["content"].clone(),
+        1,
+        "refusal",
+        17,
+        6,
+    ))
+    .unwrap();
+    refusal["isSidechain"] = json!(false);
+    refusal["requestRef"] = json!("request-refused");
+    format!(
+        "{}\n{}\n{refusal}\n",
+        json!({"type":"user", "isSidechain":false, "promptSource":"sdk", "message":prompt}),
+        request("request-refused", None, 0, &[prompt]),
+    )
+}
+
+fn safety_retry_companion(note: &Value) -> Value {
+    json!({"type":"user", "isSidechain":false, "isMeta":true, "turnCompanion":true,
+        "refusedMessageId":"msg_refused", "message":note})
+}
+
+fn safety_retry_request(note: &Value) -> String {
+    request(
+        "request-retry",
+        Some("request-refused"),
+        1,
+        &[&says("assistant", "declined"), note],
+    )
+}
+
+fn safety_retry_answer() -> String {
+    let mut row: Value = serde_json::from_str(&facts_row(
+        "msg_retry",
+        says("assistant", "answered")["content"].clone(),
+        2,
+        "end_turn",
+        17,
+        6,
+    ))
+    .unwrap();
+    row["isSidechain"] = json!(false);
+    row["requestRef"] = json!("request-retry");
+    row["message"]["model"] = json!("claude-other-model");
+    row.to_string()
+}
+
+#[tokio::test]
+async fn claude_safety_retry_inherits_run_across_intake_batches() {
+    let prompt = says("user", "first prompt");
+    let note = says("user", "The previous answer was stopped.");
+    let note_mid = crate::claude_code::journal::message_hash(&note);
+    let rig = Rig::new(&refusal_journal(&prompt)).await;
+    own_fact_turn(&rig, &prompt);
+    rig.append(&[
+        safety_retry_companion(&note).to_string(),
+        safety_retry_request(&note),
+    ]);
+    rig.catch_up().await;
+
+    let owners = rig.runner.entry_runs(&rig.reference());
+    assert!(
+        owners.contains(&(note_mid.clone(), Some("facts-run".into()))),
+        "{owners:?}"
+    );
+    assert!(!owners.iter().any(|(mid, _)| mid == "msg_retry"));
+    assert_eq!(
+        rig.runner
+            .store
+            .snapshot(&rig.reference(), |tx| tx.mid_owner(&note_mid))
+            .unwrap(),
+        None
+    );
+
+    rig.append(&[safety_retry_answer()]);
+    rig.catch_up().await;
+    let owners = rig.runner.entry_runs(&rig.reference());
+    assert_eq!(
+        &owners[owners.len() - 2..],
+        &[
+            (note_mid, Some("facts-run".into())),
+            ("msg_retry".into(), Some("facts-run".into()))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn claude_safety_retry_text_in_a_real_prompt_still_starts_a_turn() {
+    let prompt = says("user", "first prompt");
+    let note = says("user", "The previous answer was stopped.");
+    let rig = Rig::new(&refusal_journal(&prompt)).await;
+    own_fact_turn(&rig, &prompt);
+    rig.append(&[
+        safety_retry_companion(&note).to_string(),
+        safety_retry_request(&note),
+        safety_retry_answer(),
+    ]);
+    rig.catch_up().await;
+
+    rig.append(&[
+        json!({"type":"user", "isSidechain":false, "promptSource":"sdk", "message":note})
+            .to_string(),
+        request(
+            "request-next",
+            Some("request-retry"),
+            3,
+            &[&says("assistant", "answered"), &note],
+        ),
+    ]);
+    rig.catch_up().await;
+    let mid = crate::claude_code::journal::message_hash(&note);
+    let owners = rig.runner.entry_runs(&rig.reference());
+    assert!(
+        owners.contains(&(mid.clone(), Some("facts-run".into()))),
+        "{owners:?}"
+    );
+    assert_eq!(
+        owners.last(),
+        Some(&(format!("{mid}.1"), None)),
+        "{owners:?}"
+    );
+}
+
+#[tokio::test]
+async fn claude_safety_retry_refusal_followed_by_real_prompt_uses_new_run() {
+    let first = says("user", "first prompt");
+    let next = says("user", "unrelated prompt");
+    let rig = Rig::new(&refusal_journal(&first)).await;
+    own_fact_turn(&rig, &first);
+    own_fact_turn_as(&rig, &next, "next-run");
+    let answer = facts_row(
+        "msg_next",
+        says("assistant", "next answer")["content"].clone(),
+        2,
+        "end_turn",
+        8,
+        3,
+    );
+    let mut answer: Value = serde_json::from_str(&answer).unwrap();
+    answer["requestRef"] = json!("request-next");
+    rig.append(&[
+        json!({"type":"user", "isSidechain":false, "promptSource":"sdk", "message":next})
+            .to_string(),
+        request(
+            "request-next",
+            Some("request-refused"),
+            1,
+            &[&says("assistant", "declined"), &next],
+        ),
+        answer.to_string(),
+    ]);
+    rig.catch_up().await;
+    let owners = rig.runner.entry_runs(&rig.reference());
+    assert!(
+        owners.contains(&("msg_refused".into(), Some("facts-run".into()))),
+        "{owners:?}"
+    );
+    assert_eq!(
+        owners.last(),
+        Some(&("msg_next".into(), Some("next-run".into()))),
+        "{owners:?}"
+    );
+}
+
+#[tokio::test]
+async fn claude_safety_retry_meta_alone_does_not_continue_the_turn() {
+    let prompt = says("user", "first prompt");
+    let note = says("user", "The previous answer was stopped.");
+    let rig = Rig::new(&refusal_journal(&prompt)).await;
+    own_fact_turn(&rig, &prompt);
+    rig.append(&[
+        json!({"type":"user", "isSidechain":false, "isMeta":true, "message":note}).to_string(),
+        safety_retry_request(&note),
+        safety_retry_answer(),
+    ]);
+    rig.catch_up().await;
+    let owners = rig.runner.entry_runs(&rig.reference());
+    let note_mid = crate::claude_code::journal::message_hash(&note);
+    assert_eq!(
+        &owners[owners.len() - 3..],
+        &[
+            ("msg_refused".into(), Some("facts-run".into())),
+            (note_mid, None),
+            ("msg_retry".into(), None)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn claude_safety_retry_deferred_attribution_reads_the_journal() {
+    let first = says("user", "first prompt");
+    let note = says("user", "The previous answer was stopped.");
+    let next = says("user", "unrelated prompt");
+    let rig = Rig::new(&refusal_journal(&first)).await;
+    rig.append(&[
+        safety_retry_companion(&note).to_string(),
+        safety_retry_request(&note),
+        safety_retry_answer(),
+        json!({"type":"user", "isSidechain":false, "promptSource":"sdk", "message":next})
+            .to_string(),
+        request(
+            "request-next",
+            Some("request-retry"),
+            3,
+            &[&says("assistant", "answered"), &next],
+        ),
+    ]);
+    rig.catch_up().await;
+    let reference = rig.reference();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let first_mid = crate::claude_code::journal::message_hash(&first);
+    let note_mid = crate::claude_code::journal::message_hash(&note);
+    let next_mid = crate::claude_code::journal::message_hash(&next);
+    let codec = store::entry_codec::for_session(&session).unwrap();
+    assert!(rig
+        .runner
+        .entry_runs(&reference)
+        .iter()
+        .all(|(_, owner)| owner.is_none()));
+    let attributed = rig
+        .runner
+        .store
+        .write(&reference, |tx| {
+            tx.attribute_turn(&session.lineage, &first_mid, "facts-run", codec)
+        })
+        .unwrap();
+    assert_eq!(
+        attributed
+            .iter()
+            .map(|entry| entry.mid.as_str())
+            .collect::<Vec<_>>(),
+        [
+            first_mid.as_str(),
+            "msg_refused",
+            note_mid.as_str(),
+            "msg_retry"
+        ]
+    );
+    let owners = rig.runner.entry_runs(&reference);
+    assert_eq!(owners.last(), Some(&(next_mid, None)), "{owners:?}");
+    let stored_note: Value = serde_json::from_str(&attributed[2].raw).unwrap();
+    assert_eq!(
+        stored_note,
+        json!({"role":"user", "content":"The previous answer was stopped."})
+    );
 }
 
 /// An answer written while the module is down has no gateway observation in the new

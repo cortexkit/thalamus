@@ -461,6 +461,8 @@ pub struct Journal {
     /// The user message hashes more than one line set of the file gives (two messages of
     /// the same content): which of them an entry is can't be told, so neither is traced.
     ambiguous: std::collections::HashSet<Hash>,
+    last_main_refusal: Option<String>,
+    continuation_rows: std::collections::HashSet<u64>,
     /// The session's history before its newest compaction boundary, frozen as each
     /// boundary is read ([`Self::settle`]): what the requests after it no longer carry.
     settled: Result<Vec<Settled>, JournalError>,
@@ -831,6 +833,8 @@ impl Journal {
             stretch_at: None,
             marker_stretches: Vec::new(),
             ambiguous: Default::default(),
+            last_main_refusal: None,
+            continuation_rows: Default::default(),
             settled: Ok(Vec::new()),
             settled_index: SettledIndex::default(),
             #[cfg(test)]
@@ -1015,6 +1019,7 @@ impl Journal {
                     marker: None,
                 });
                 self.run = None;
+                self.last_main_refusal = None;
                 self.priming = Priming::Start;
                 self.user_stretch.clear();
                 self.stretch_at = None;
@@ -1113,6 +1118,7 @@ impl Journal {
 
     fn take_request(&mut self, entry: &Value, line: u64) {
         self.run = None;
+        self.last_main_refusal = None;
         let Some(id) = entry["id"].as_str() else {
             return;
         };
@@ -1300,6 +1306,34 @@ impl Journal {
 
     fn take_row(&mut self, entry: &Value, span: Span) {
         let message = &entry["message"];
+        // The companion follows the refused answer on the main thread, before the retry
+        // request. Don't let a reference to an older refusal cross an intervening prompt.
+        if entry["isSidechain"] == false {
+            let refused = self.last_main_refusal.take();
+            match (entry["type"].as_str(), message["role"].as_str()) {
+                (Some("assistant"), Some("assistant"))
+                    if message["stop_reason"] == "refusal" && !message["content"].is_null() =>
+                {
+                    self.last_main_refusal = message["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned);
+                }
+                (Some("user"), Some("user"))
+                    if entry["isMeta"] == true
+                        && entry["turnCompanion"] == true
+                        && entry.get("promptSource").is_none()
+                        && refused
+                            .as_deref()
+                            .is_some_and(|id| entry["refusedMessageId"] == id) =>
+                {
+                    self.continuation_rows.insert(span.offset);
+                }
+                _ => {}
+            }
+        } else if entry["isSidechain"] != true {
+            self.last_main_refusal = None;
+        }
         for block in as_blocks(&message["content"]) {
             if block["type"] == "tool_result" {
                 if let Some(id) = block["tool_use_id"].as_str() {
@@ -2730,7 +2764,16 @@ impl Journal {
             return Ok(response.step_facts(mid));
         }
         match self.row_spans(mid) {
-            Some(spans) => self.row_facts(mid, spans),
+            Some(spans) => {
+                let mut facts = self.row_facts(mid, spans)?;
+                // The body alone confers no provenance. Don't mark a merged row or a
+                // body shared by multiple native entries as a turn companion.
+                facts.continues_turn = matches!(spans, [span] if self.continuation_rows.contains(&span.offset))
+                    && self
+                        .hash_for_mid(mid)
+                        .is_some_and(|hash| !self.ambiguous.contains(&hash));
+                Ok(facts)
+            }
             None => Ok(crate::bridge::shim_v4::StepFacts {
                 mid: mid.into(),
                 ..Default::default()
