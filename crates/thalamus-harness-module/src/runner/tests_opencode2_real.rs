@@ -7997,13 +7997,20 @@ async fn real_opencode2_records_run_endings() {
 /// class. A freshly started server hasn't shown the plugin one yet; the photo must still
 /// go out exactly as it did before the restart, never as a stand-in note.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
     use base64::Engine;
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
     let mc = Arc::new(super::test_providers::Mc::default());
-    let mut rig = Rig::start_with("real-opencode2-marker-photo", Some(mc.clone())).await;
+    let mut rig = Rig::start_full(
+        "real-opencode2-marker-photo",
+        Some(mc),
+        Default::default(),
+        true,
+        None,
+    )
+    .await;
     let binding = rig.binding("ses_markerphoto");
     let mut managed = plan(&["aft", "prefrontal-core"]);
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
@@ -8011,7 +8018,8 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
         .turn(
             &binding,
             json!({"prompt": "First turn.", "send_id": "photo-0",
-                "model": model(), "plan": managed}),
+                "model": {"provider": "claude", "model": "claude-opus-5-5", "variant": "high"},
+                "plan": managed}),
         )
         .await;
     assert_eq!(first["state"], "completed", "{first}");
@@ -8108,6 +8116,17 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
     }
     drop(host);
 
+    // OpenCode hands the plugin the checkpoint as a plain object with metadata. Put an
+    // effort change right after it so the first class instance is a SystemMessage, whose
+    // schema cannot decode media. The later assistant reply supplies a class that can.
+    let switched = server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{}/model", handle.id.0),
+        Some(&json!({"model": {"providerID": "claude", "id": "claude-opus-5-5", "variant": "low"}})),
+    );
+    assert!(switched.is_null(), "{switched}");
+
     // Below the marker now: rebuilt by a plugin that has seen the photo go out live.
     let status = rig
         .turn(
@@ -8117,24 +8136,44 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let messages_with = |rig: &Rig, marker: &str| -> Vec<Value> {
-        rig.captures()
+        claude_requests(rig)
             .iter()
-            .rfind(|request| request["body"]["messages"].to_string().contains(marker))
-            .unwrap_or_else(|| panic!("no request carried {marker}"))["body"]["messages"]
+            .rfind(|body| body["messages"].to_string().contains(marker))
+            .unwrap_or_else(|| panic!("no request carried {marker}"))["messages"]
             .as_array()
             .unwrap()
             .clone()
     };
+    let assert_image = |messages: &[Value]| {
+        assert!(
+            messages
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .any(|part| part["type"] == "image"
+                    && part["source"]["type"] == "base64"
+                    && part["source"]["media_type"] == "image/png"
+                    && part["source"]["data"] == PNG),
+            "the user's PNG didn't reach the model as an image block: {messages:?}"
+        );
+    };
     let before = messages_with(&rig, "Fourth turn.");
-    assert!(
-        before
-            .iter()
-            .any(|message| message.to_string().contains(PNG)),
-        "the photo didn't go out before the restart: {before:?}"
-    );
+    assert_image(&before);
 
     // A fresh server, whose plugin has seen no request with an image yet.
+    let original_pid = rig
+        .running
+        .server_pid()
+        .await
+        .expect("the original server");
     rig.restart().await;
+    let fresh_pid = rig
+        .running
+        .server_pid()
+        .await
+        .expect("the restarted server");
+    assert_ne!(original_pid, fresh_pid, "OpenCode reused the old process");
     let status = rig
         .turn(
             &binding,
@@ -8143,6 +8182,7 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let after = messages_with(&rig, "Fifth turn.");
+    assert_image(&after);
     assert!(after.len() > before.len(), "{after:?}");
     if let Some(at) = (0..before.len()).find(|&at| after[at] != before[at]) {
         panic!(
