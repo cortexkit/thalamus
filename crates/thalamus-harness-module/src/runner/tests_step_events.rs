@@ -1525,14 +1525,24 @@ async fn cause_reader_vectors_match_each_hosts_exact_body() {
             decoded(&notice).view_version,
             (harness != "claude-code").then_some(7)
         );
-        let vector = match harness {
-            "opencode2" => include_str!("../../test-vectors/step-cause-v1/opencode2.json"),
-            "pi" => include_str!("../../test-vectors/step-cause-v1/pi.json"),
-            "claude-code" => include_str!("../../test-vectors/step-cause-v1/claude-code.json"),
+        // Pi's body gained its stored zero counts after v1 was handed to readers, so it is
+        // pinned by its own later set; v1 stays as those readers decoded it.
+        let (vector, sums) = match harness {
+            "opencode2" => (
+                include_str!("../../test-vectors/step-cause-v1/opencode2.json"),
+                include_str!("../../test-vectors/step-cause-v1/SHA256SUMS"),
+            ),
+            "pi" => (
+                include_str!("../../test-vectors/step-cause-pi-v2/pi.json"),
+                include_str!("../../test-vectors/step-cause-pi-v2/SHA256SUMS"),
+            ),
+            "claude-code" => (
+                include_str!("../../test-vectors/step-cause-v1/claude-code.json"),
+                include_str!("../../test-vectors/step-cause-v1/SHA256SUMS"),
+            ),
             _ => unreachable!(),
         };
         assert_eq!(format!("{}\n", notice.body), vector, "{harness}");
-        let sums = include_str!("../../test-vectors/step-cause-v1/SHA256SUMS");
         let expected = sums
             .lines()
             .find_map(|line| {
@@ -1605,7 +1615,7 @@ async fn message_id_off_is_byte_identical_for_every_host() {
         ),
         (
             "pi",
-            r#"{"runner":"thalamus-harness","session_ref":"ea0ae29bb13b0fe0b53482b22a6fd57f","log_incarnation":"lineage","seq":1,"run_id":"run-1","step_id":"reply","attempt":1,"terminal_status":"completed","harness_step_ref":"pi:message:reply:1793787341765:anthropic:claude-opus-4-5:Some(11):Some(7):Some(900):Some(0)","harness":"pi","session":"s1","provider":"anthropic","model":"claude-opus-4-5","input_tokens":11,"cached_input_tokens":900,"output_tokens":7,"finish_reason":"stop","started_at_ms":1793787339000,"finished_at_ms":1793787341765}"#,
+            r#"{"runner":"thalamus-harness","session_ref":"ea0ae29bb13b0fe0b53482b22a6fd57f","log_incarnation":"lineage","seq":1,"run_id":"run-1","step_id":"reply","attempt":1,"terminal_status":"completed","harness_step_ref":"pi:message:reply:1793787341765:anthropic:claude-opus-4-5:Some(11):Some(7):Some(900):Some(0)","harness":"pi","session":"s1","provider":"anthropic","model":"claude-opus-4-5","input_tokens":11,"cached_input_tokens":900,"cache_write_tokens":0,"output_tokens":7,"finish_reason":"stop","started_at_ms":1793787339000,"finished_at_ms":1793787341765}"#,
         ),
         (
             "claude-code",
