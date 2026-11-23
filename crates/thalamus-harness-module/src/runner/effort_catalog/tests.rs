@@ -90,6 +90,183 @@ async fn start(f: &stand_in::Fixture) -> RunRecord {
     f.runner.request_run(&reference, &session).unwrap().unwrap()
 }
 
+/// Pause the stand-in before it records the delivery, so tests can choose when
+/// the ledger first shows that the host holds the prompt.
+async fn paused_send(
+    f: &stand_in::Fixture,
+    session_id: &str,
+    provider: &str,
+    model: &str,
+) -> (String, SendRecord, tokio::sync::oneshot::Sender<()>) {
+    let mut owner = stand_in::owner();
+    owner.identity.session = session_id.to_owned();
+    let reference = owner.session_ref().unwrap();
+    let (entered, receiving) = tokio::sync::oneshot::channel();
+    let (release, paused) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_delivery.lock().unwrap() = Some((entered, paused));
+    f.call(
+        &owner,
+        "session.send",
+        json!({"prompt":"held", "send_id":"held",
+        "model":{"provider":provider, "model":model, "variant":"low"}}),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), receiving)
+        .await
+        .unwrap()
+        .unwrap();
+    let send = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            Ok(tx.live_sends::<SendRecord>()?.remove(0))
+        })
+        .unwrap();
+    (reference, send, release)
+}
+
+#[tokio::test]
+async fn a_cached_effort_fact_freezes_without_releasing_the_session_lock() {
+    let f = stand_in::fixture();
+    let model = "antigravity-gemini-test";
+    let (reference, send, release) =
+        paused_send(&f, "warm-effort-preflight", "google-antigravity", model).await;
+    let fusiform = Arc::new(Fusiform::default());
+    *fusiform.fact.lock().unwrap() = Some(true);
+    let catalog = Catalog::new(fusiform.clone());
+    // Prime the Fusiform alias; the run uses the host's spelling of its provider.
+    assert!(catalog.supports("google", model).await);
+    fusiform.calls.lock().unwrap().clear();
+    f.runner.set_effort_catalog(catalog);
+    let mut guard = Some(f.runner.lock(&reference).await);
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let waits = super::super::io_phase::io_waits(&reference);
+    assert!(f
+        .runner
+        .freeze_run_effort_fact(&reference, &mut guard, &session, &send)
+        .await
+        .unwrap());
+    assert_eq!(
+        super::super::io_phase::io_waits(&reference),
+        waits,
+        "a cache hit must not release the session lock"
+    );
+    assert_eq!(fusiform.calls.lock().unwrap().len(), 0);
+    assert_eq!(
+        f.runner
+            .request_run(&reference, &session)
+            .unwrap()
+            .unwrap()
+            .effort_change_cache,
+        Some(true)
+    );
+    drop(guard);
+    release.send(()).unwrap();
+    f.handover_finished(&reference).await;
+}
+
+#[tokio::test]
+async fn deferred_turn_intake_never_reads_fusiform_on_a_cache_miss() {
+    use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+    use thalamus_harness::{
+        contract::DeliveryId,
+        ledger::{ReceiptState, Timestamp},
+    };
+    let f = stand_in::fixture();
+    let (reference, send, release) =
+        paused_send(&f, "cold-effort-intake", "anthropic", "claude-opus-5-5").await;
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.head = true;
+    session.host_model = Some(crate::management::OpenModel {
+        provider: "anthropic".into(),
+        id: "claude-opus-5-5".into(),
+    });
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    let delivery = DeliveryId(send.delivery_id.clone());
+    {
+        let request =
+            Runner::delivery_request(&session, &send, send.prompt.as_deref().unwrap()).unwrap();
+        let mut ledger = f.ledger.lock().unwrap();
+        let now = Timestamp(f.runner.now());
+        ledger.accept(request, now).unwrap();
+        ledger
+            .transition(&delivery, ReceiptState::HandedToHost, now)
+            .unwrap();
+    }
+    let fusiform = Arc::new(Fusiform::default());
+    *fusiform.fact.lock().unwrap() = Some(true);
+    f.runner.set_effort_catalog(Catalog::new(fusiform.clone()));
+
+    let batch = |mid: &str| {
+        let message = json!({"id":mid, "type":"user", "time":{"created":10}, "text":mid});
+        Batch {
+            lineage: session.lineage.clone(),
+            historical: false,
+            base: None,
+            steps: vec![],
+            refusal: None,
+            messages: vec![Message {
+                mid: mid.into(),
+                live: false,
+                point_read: false,
+                tag_rendered: Some(false),
+                digest: super::super::store::transcript::digest(&message),
+                edit: None,
+                tags: vec![],
+                message,
+            }],
+        }
+    };
+    f.runner
+        .batch(&reference, batch("person-turn"))
+        .await
+        .unwrap();
+    assert!(f
+        .runner
+        .entry_runs(&reference)
+        .contains(&("person-turn".into(), None)));
+    f.runner
+        .batch(&reference, batch("another-turn"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fusiform.calls.lock().unwrap().len(),
+        0,
+        "revisiting a turn with no bound receipt must not read the catalog"
+    );
+
+    // Once the receipt can no longer be the turn's owner, intake starts the
+    // person's run. Do not fill that run's absent fact with a remote lookup.
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &delivery,
+            ReceiptState::OutcomeUnknown,
+            Timestamp(f.runner.now()),
+        )
+        .unwrap();
+    f.runner
+        .batch(&reference, batch("after-settlement"))
+        .await
+        .unwrap();
+    let person_id = f.runner.person_run_of(&reference, "person-turn");
+    let run = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.run::<RunRecord>(&person_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.effort_change_cache, None);
+    assert_eq!(fusiform.calls.lock().unwrap().len(), 0);
+    release.send(()).unwrap();
+    f.handover_finished(&reference).await;
+}
+
 #[tokio::test]
 async fn effort_change_catalog_failure_is_frozen_as_false() {
     let f = stand_in::fixture();

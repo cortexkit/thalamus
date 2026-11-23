@@ -29,13 +29,24 @@ fn warm<'a>(now: &'a ModelRef, previous: &'a ModelRef) -> Before<'a> {
 }
 
 fn effort(cache: Option<bool>) -> Option<Ride> {
+    effort_between(Some("high"), "low", cache)
+}
+
+fn effort_between(
+    previous_level: Option<&str>,
+    next_level: &str,
+    cache: Option<bool>,
+) -> Option<Ride> {
     let mut previous = model("claude-opus-5-5");
-    previous.variant = Some("low".into());
+    previous.variant = previous_level.map(str::to_owned);
     let mut next = previous.clone();
-    next.variant = Some("high".into());
+    next.variant = Some(next_level.into());
     ride(&Before {
         effort_change_cache: cache,
-        thinking_modes: Some((ThinkingMode::On, ThinkingMode::On)),
+        thinking_modes: Some((
+            ThinkingMode::from_level(previous_level),
+            ThinkingMode::from_level(Some(next_level)),
+        )),
         ..warm(&next, &previous)
     })
 }
@@ -56,6 +67,18 @@ fn effort_change_rides_when_the_fact_is_absent() {
 #[test]
 fn effort_change_keeps_the_cache_when_the_fact_is_true() {
     assert_eq!(effort(Some(true)), None);
+}
+
+#[test]
+fn default_effort_to_low_rides_even_when_the_fact_is_true() {
+    for previous in [Some("default"), Some("none"), Some("off"), None] {
+        let ride = effort_between(previous, "low", Some(true));
+        assert_eq!(
+            ride.map(|ride| ride.causes),
+            Some(vec![RideCause::EffortChange]),
+            "changing from {previous:?} enables thinking",
+        );
+    }
 }
 
 #[test]

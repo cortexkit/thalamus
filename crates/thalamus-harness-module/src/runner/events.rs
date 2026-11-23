@@ -1389,8 +1389,7 @@ impl Runner {
         // A user turn stored while a delivery was out with no entry named yet may now be
         // known as that delivery's, or, once none is out, as a person's: give it its run
         // before the runs below are read.
-        self.settle_deferred_turns(session_ref, &session, guard)
-            .await?;
+        self.settle_deferred_turns(session_ref, &session).await?;
         // A steer the host took in with a later run than its own belongs to that run.
         self.join_late_steers(session_ref, &session)?;
         let mut sends: Vec<SendRecord> = self

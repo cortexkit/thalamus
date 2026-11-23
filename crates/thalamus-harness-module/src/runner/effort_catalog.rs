@@ -25,10 +25,14 @@ pub(crate) struct Catalog {
 struct State {
     version: Option<i64>,
     revision: u64,
-    facts: HashMap<(String, String), bool>,
+    facts: HashMap<String, HashMap<String, bool>>,
 }
 
 impl State {
+    fn cached(&self, provider: &str, model: &str) -> Option<bool> {
+        self.facts.get(provider)?.get(model).copied()
+    }
+
     fn clear(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.facts.clear();
@@ -39,6 +43,16 @@ impl State {
             self.clear();
             self.version = version;
         }
+    }
+}
+
+fn catalog_provider<'a>(provider: &'a str, model: &str) -> &'a str {
+    // Antigravity's own catalog aliases are under google, never the canonical model
+    // from another route. A wire-only model name with no alias row stays unsupported.
+    if provider == "google-antigravity" && model.starts_with("antigravity-") {
+        "google"
+    } else {
+        provider
     }
 }
 
@@ -61,19 +75,19 @@ impl Catalog {
         serde_json::from_slice(&reply).ok()
     }
 
+    pub(super) fn cached(&self, provider: &str, model: &str) -> Option<bool> {
+        self.state
+            .lock()
+            .unwrap()
+            .cached(catalog_provider(provider, model), model)
+    }
+
     pub(super) async fn supports(&self, provider: &str, model: &str) -> bool {
-        // Antigravity's own catalog aliases are under google, never the canonical model
-        // from another route. A wire-only model name with no alias row stays unsupported.
-        let provider = if provider == "google-antigravity" && model.starts_with("antigravity-") {
-            "google"
-        } else {
-            provider
-        };
-        let key = (provider.to_owned(), model.to_owned());
+        let provider = catalog_provider(provider, model);
         let revision = {
             let state = self.state.lock().unwrap();
-            if let Some(fact) = state.facts.get(&key) {
-                return *fact;
+            if let Some(fact) = state.cached(provider, model) {
+                return fact;
             }
             state.revision
         };
@@ -109,7 +123,11 @@ impl Catalog {
             return false;
         }
         state.invalidate(Some(reply.catalog_version));
-        state.facts.insert(key, fact);
+        state
+            .facts
+            .entry(provider.to_owned())
+            .or_default()
+            .insert(model.to_owned(), fact);
         fact
     }
 
@@ -144,30 +162,15 @@ impl Runner {
         let _ = self.effort_catalog.set(catalog);
     }
 
-    pub(super) async fn person_effort_fact(
-        &self,
-        session_ref: &str,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-        session: &SessionRecord,
-    ) -> Result<Option<bool>, Refusal> {
-        let Some(catalog) = self.effort_catalog.get() else {
-            return Ok(None);
-        };
+    /// Intake must not wait on Fusiform or release the session lock to read it.
+    /// An uncached fact stays absent, so a later effort change assumes the cache is lost.
+    pub(super) fn person_effort_fact(&self, session: &SessionRecord) -> Option<bool> {
+        let catalog = self.effort_catalog.get()?;
         let route = session
             .host_model
             .as_ref()
-            .or(session.launch.model.as_ref());
-        match route {
-            Some(route) => Ok(Some(
-                self.session_io_host(
-                    session_ref,
-                    guard,
-                    catalog.supports(&route.provider, &route.id),
-                )
-                .await?,
-            )),
-            None => Ok(Some(false)),
-        }
+            .or(session.launch.model.as_ref())?;
+        catalog.cached(&route.provider, &route.id)
     }
 
     /// Freeze just before the starter's delivery can reach the host. A queued send
@@ -205,14 +208,17 @@ impl Runner {
                     .map(|model| (model.provider.as_str(), model.id.as_str()))
             });
         let fact = match model {
-            Some((provider, model)) => {
-                self.session_io_host(session_ref, guard, catalog.supports(provider, model))
-                    .await?
-            }
+            Some((provider, model)) => match catalog.cached(provider, model) {
+                Some(fact) => fact,
+                None => {
+                    self.session_io_host(session_ref, guard, catalog.supports(provider, model))
+                        .await?
+                }
+            },
             None => false,
         };
-        // The lock was released for the catalog read. Do not authorize a handoff
-        // from a send retracted or replaced while Fusiform was answering.
+        // A cache miss releases the session lock. Do not authorize a handoff from
+        // a send retracted or replaced while Fusiform was answering.
         Ok(self.store.write(session_ref, |tx| {
             if !tx.send::<SendRecord>(&send.send_id)?.is_some_and(|stored| {
                 stored.state == SendState::Accepted

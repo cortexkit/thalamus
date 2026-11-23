@@ -70,7 +70,8 @@ pub(crate) enum ThinkingMode {
 impl ThinkingMode {
     pub(crate) fn from_level(level: Option<&str>) -> Self {
         match level {
-            None | Some("off") => Self::None,
+            // OpenCode's default variant supplies no effort, like an omitted variant.
+            None | Some("off" | "default" | "none") => Self::None,
             Some(_) => Self::On,
         }
     }
