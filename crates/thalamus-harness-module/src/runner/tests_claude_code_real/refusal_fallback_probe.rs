@@ -1,0 +1,346 @@
+//! Measure refusal fallback through the real Claude Code host and gateway using a loopback model.
+//! Set `THALAMUS_CC_REFUSAL_REPORT` to keep the wire, journal and runner evidence as JSON.
+
+use super::*;
+use crate::claude_code::gateway::tests::Reply;
+use std::time::{Duration, Instant};
+
+const ORIGINAL: &str = "claude-fable-5-2";
+const TARGET: &str = "claude-opus-4-8";
+const CREDIT: &str = "standin-refusal-credit";
+
+// The stock cases forward stdin and stdout unchanged. The diagnostic cases additionally
+// declare dialog support at initialization and answer only a dialog Claude Code requests.
+const TAP: &str = r#"
+import json, os, subprocess, sys, threading, time
+
+if sys.argv[1:] == ['--version']:
+    os.execv(executable, [executable, '--version'])
+args = sys.argv[1:]
+if sdk:
+    args += ['--debug-file', root + '/claude-debug.log']
+if aliases:
+    os.environ['ANTHROPIC_DEFAULT_FABLE_MODEL'] = original
+    os.environ['ANTHROPIC_DEFAULT_OPUS_MODEL'] = target
+child = subprocess.Popen([executable, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+lock = threading.Lock()
+
+def record(stream, line):
+    with open(root + '/' + stream + '.jsonl', 'a') as out:
+        out.write(json.dumps({'at_ms': time.time_ns() // 1000000, 'line': line.decode()}) + '\n')
+
+def send(line):
+    with lock:
+        if not child.stdin.closed:
+            record('stdin', line)
+            child.stdin.write(line)
+            child.stdin.flush()
+
+def inject(frame):
+    send((json.dumps(frame, separators=(',', ':')) + '\n').encode())
+
+def input_loop():
+    try:
+        for line in sys.stdin.buffer:
+            send(line)
+    except BrokenPipeError:
+        pass
+    finally:
+        with lock:
+            child.stdin.close()
+
+if sdk:
+    inject({'type':'control_request', 'request_id':'probe-init', 'request':{
+        'subtype':'initialize', 'supportedDialogKinds':['refusal_fallback_prompt']}})
+threading.Thread(target=input_loop, daemon=True).start()
+for line in child.stdout:
+    record('stdout', line)
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+    frame = json.loads(line)
+    if (choice and frame.get('type') == 'control_request'
+            and frame.get('request', {}).get('dialog_kind') == 'refusal_fallback_prompt'):
+        inject({'type':'control_response', 'response':{'subtype':'success',
+            'request_id':frame['request_id'], 'response':{'behavior':'completed','result':choice}}})
+sys.exit(child.wait())
+"#;
+
+fn executable_tap(root: &Path, sdk: bool, aliases: bool, choice: Option<&str>) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(root).unwrap();
+    let path = root.join("tap-claude");
+    let executable = PathBuf::from(std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap());
+    let choice = choice.unwrap_or_default();
+    let sdk = if sdk { "True" } else { "False" };
+    let aliases = if aliases { "True" } else { "False" };
+    std::fs::write(
+        &path,
+        format!("#!/usr/bin/env python3\nexecutable = {executable:?}\nroot = {root:?}\nsdk = {sdk}\naliases = {aliases}\nchoice = {choice:?}\noriginal = {ORIGINAL:?}\ntarget = {TARGET:?}\n{TAP}"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+enum Answer {
+    Normal(&'static str),
+    Refuse {
+        category: &'static str,
+        token: Option<&'static str>,
+    },
+}
+
+fn reply(label: &str, answer: Answer) -> Reply {
+    let (served_model, text, stop, details, read, write) = match answer {
+        Answer::Normal(model) => (model, "Stand-in answer.", "end_turn", Value::Null, 0, 12),
+        Answer::Refuse { category, token } => (
+            ORIGINAL,
+            "Stand-in declined.",
+            "refusal",
+            json!({"type":"refusal", "category":category, "explanation":null,
+                "fallback_credit_token":token, "fallback_has_prefill_claim":token.map(|_| true),
+                "recommended_model":null}),
+            if token.is_some() { 12 } else { 0 },
+            0,
+        ),
+    };
+    let events = [
+        json!({"type":"message_start", "message":{"type":"message", "id":format!("msg_{label}"),
+            "role":"assistant", "model":served_model, "content":[], "stop_reason":null,
+            "stop_sequence":null, "stop_details":null, "usage":{"input_tokens":17,
+            "output_tokens":1, "cache_read_input_tokens":read, "cache_creation_input_tokens":write}}}),
+        json!({"type":"content_block_start", "index":0, "content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta", "index":0, "delta":{"type":"text_delta","text":text}}),
+        json!({"type":"content_block_stop", "index":0}),
+        json!({"type":"message_delta", "delta":{"stop_reason":stop,"stop_sequence":null,
+            "stop_details":details}, "usage":{"output_tokens":6,"fallback_credit":null}}),
+        json!({"type":"message_stop"}),
+    ];
+    Reply {
+        status: 200,
+        headers: vec![
+            ("content-type", "text/event-stream".into()),
+            ("request-id", format!("req_{label}")),
+            ("anthropic-ratelimit-unified-status", "allowed".into()),
+        ],
+        body: events
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect::<String>()
+            .into_bytes(),
+    }
+}
+
+fn queue(routed: &Routed, label: &str, answer: Answer, evidence: &mut Vec<Value>) {
+    let reply = reply(label, answer);
+    evidence.push(json!({"status":reply.status, "headers":reply.headers,
+        "sse":std::str::from_utf8(&reply.body).unwrap()}));
+    routed.answer([reply]);
+}
+
+fn payer_rows(payer: &crate::payer::Payer) -> Vec<Value> {
+    payer.store().with_read(|connection| {
+        connection.prepare(
+            "SELECT request_kind, step_ref, harness, session, auth_selection, account_ref,
+                    charge_basis, usage_json, recorded_at_ms FROM payer_record ORDER BY seq",
+        )?.query_map([], |row| {
+            Ok(json!({"request_kind":row.get::<_, String>(0)?, "step_ref":row.get::<_, Option<String>>(1)?,
+                "harness":row.get::<_, String>(2)?, "session":row.get::<_, String>(3)?,
+                "auth_selection":row.get::<_, String>(4)?, "account_ref":row.get::<_, Option<String>>(5)?,
+                "charge_basis":row.get::<_, Option<String>>(6)?, "usage_json":row.get::<_, Option<String>>(7)?,
+                "recorded_at_ms":row.get::<_, i64>(8)?}))
+        })?.collect()
+    }).unwrap()
+}
+
+fn frames(root: &Path, stream: &str) -> Vec<Value> {
+    std::fs::read_to_string(root.join(format!("{stream}.jsonl")))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn has_dialog(root: &Path) -> bool {
+    frames(root, "stdout").iter().any(|row| {
+        let frame: Value = serde_json::from_str(row["line"].as_str().unwrap()).unwrap();
+        frame["type"] == "control_request"
+            && frame["request"]["dialog_kind"] == "refusal_fallback_prompt"
+    })
+}
+
+async fn turn(rig: &Rig, binding: &crate::runner::Binding, label: &str, first: bool) -> Value {
+    let mut send = json!({"send_id":label, "prompt":format!("Stand-in prompt: {label}.")});
+    if first {
+        send["model"] = json!({"provider":"anthropic","model":ORIGINAL});
+        send["plan"] = plan();
+    }
+    let before = Instant::now();
+    let run = rig.start_run(binding, send).await;
+    let (status, timed_out) = loop {
+        let status = rig.call(binding, "run.status", json!({"run_id":run})).await;
+        if !matches!(status["state"].as_str(), Some("active" | "paused")) {
+            break (status, false);
+        }
+        let limit = if has_dialog(&rig.root) { 75 } else { 12 };
+        if before.elapsed() >= Duration::from_secs(limit) {
+            break (status, true);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let elapsed_ms = before.elapsed().as_millis() as u64;
+    let result = if timed_out {
+        Value::Null
+    } else {
+        rig.call(binding, "run.result", json!({"run_id":run})).await
+    };
+    json!({"turn":label, "elapsed_ms":elapsed_ms, "observation_limit_reached":timed_out,
+        "status":status, "result":result})
+}
+
+async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) -> Value {
+    let root = crate::tests::scratch::scratch(&format!("real-cc-refusal-{label}"));
+    let executable = executable_tap(&root, sdk, aliases, choice);
+    let rig = Rig::start_running(root, None, &json!({}), executable).await;
+    let routed = rig.route_through_gateway().await;
+    let payer = crate::payer::Payer::open(&rig.root, None).unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let publisher = crate::session_events::Publisher::open(
+        rig.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    rig.runner.set_step_message_id(true);
+    let binding = rig.binding(&format!("cc-refusal-{label}"));
+    let mut replies = Vec::new();
+    let mut turns = Vec::new();
+
+    let cold = label == "cold-null";
+    if !cold {
+        queue(&routed, "warm", Answer::Normal(ORIGINAL), &mut replies);
+        let warm = turn(&rig, &binding, "warm", true).await;
+        assert_eq!(warm["status"]["state"], "completed", "{warm}");
+        assert_eq!(routed.upstream.received.lock().unwrap().len(), 1);
+        turns.push(warm);
+    }
+    let answer = if label == "server-model-differs" {
+        Answer::Normal(TARGET)
+    } else {
+        Answer::Refuse {
+            category: if label == "warm-unmapped" {
+                "safety"
+            } else {
+                "cyber"
+            },
+            token: (!cold).then_some(CREDIT),
+        }
+    };
+    queue(&routed, "measured", answer, &mut replies);
+    queue(&routed, "retry", Answer::Normal(ORIGINAL), &mut replies);
+    let measured = turn(&rig, &binding, "measured", cold).await;
+    assert!(routed.upstream.received.lock().unwrap().len() > usize::from(!cold));
+    let blocked = measured["observation_limit_reached"] == true;
+    turns.push(measured);
+    if !blocked {
+        if routed
+            .upstream
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .is_some()
+        {
+            replies.pop();
+        }
+        queue(&routed, "next", Answer::Normal(ORIGINAL), &mut replies);
+        turns.push(turn(&rig, &binding, "next", false).await);
+    }
+
+    // Allow the journal tailer and payer outbox to ingest the final provider answer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let reference = binding.session_ref().unwrap();
+    let journal = std::fs::read_to_string(super::media::session_file(&rig, &reference)).unwrap();
+    let requests = routed
+        .upstream
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|got| {
+            json!({"path":got.path,"headers":got.headers.iter().map(|(name,value)|
+            (name.as_str(), value.to_str().unwrap())).collect::<Vec<_>>(),
+            "body":std::str::from_utf8(&got.body).unwrap()})
+        })
+        .collect::<Vec<_>>();
+    let notices = publisher
+        .pending_for_test(0)
+        .await
+        .iter()
+        .map(|notice| json!({"event":notice.event_name,"body":notice.body}))
+        .collect::<Vec<_>>();
+    let debug = std::fs::read_to_string(rig.root.join("claude-debug.log")).unwrap_or_default();
+    let refusal_debug = debug
+        .lines()
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("refusal fallback")
+                || lower.contains("refusal_fallback")
+                || lower.contains("fallback_credit")
+        })
+        .collect::<Vec<_>>();
+    let evidence = json!({"case":label, "declares_dialog":sdk, "provider_model_aliases":aliases,
+        "choice":choice, "turns":turns, "claude_debug_refusal_lines":refusal_debug,
+        "stdin":frames(&rig.root, "stdin"), "stdout":frames(&rig.root, "stdout"),
+        "scripted_replies":replies,"requests_at_upstream":requests,
+        "session_file_jsonl":journal,"notices":notices,"payer_rows":payer_rows(&payer),
+        "process_starts":rig.host.process_starts(&reference)});
+    rig.host.shutdown().await;
+    rig.watcher.abort();
+    evidence
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement probe: needs Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_refusal_fallback_probe() {
+    let only = std::env::var("THALAMUS_CC_REFUSAL_ONLY").ok();
+    let mut report = Vec::new();
+    for (label, sdk, aliases, choice) in [
+        ("cold-null", false, false, None),
+        ("warm-unmodified-host", false, false, None),
+        ("warm-unmapped", false, false, None),
+        ("sdk-initialize-only", true, false, None),
+        ("sdk-unanswered", true, true, None),
+        ("retry_fallback", true, true, Some("retry_fallback")),
+        ("edit_prompt", true, true, Some("edit_prompt")),
+        ("cancelled", true, true, Some("cancelled")),
+        ("server-model-differs", false, false, None),
+    ] {
+        if only.as_deref().is_some_and(|selected| selected != label) {
+            continue;
+        }
+        let evidence = measure(label, sdk, aliases, choice).await;
+        println!(
+            "refusal probe {label}: dialog={}, turns={}",
+            evidence["stdout"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["line"]
+                    .as_str()
+                    .unwrap()
+                    .contains("\"dialog_kind\":\"refusal_fallback_prompt\"")),
+            evidence["turns"]
+        );
+        report.push(evidence);
+        if let Some(path) = std::env::var_os("THALAMUS_CC_REFUSAL_REPORT") {
+            std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+        }
+    }
+    assert!(!report.is_empty(), "unknown probe case {only:?}");
+}
