@@ -162,7 +162,7 @@ export function callKey(manager: Partial<EntryReader> | undefined, sessionId: st
 // them (head/arguments.ts), with pi-schema from the running Pi, which `loadSchema`
 // loads.
 export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {}, confirmRetryMs = CONFIRM_RETRY_MS,
-  loadSchema = loadPiSchema, now = () => performance.now(), asks, onRunCache = () => {} }: {
+  loadSchema = loadPiSchema, now = () => performance.now(), asks, onRunCache = () => {}, onRunLimits = () => {} }: {
   session: (id: string | undefined) => HeadSession | undefined;
   onError?: (error: unknown) => void;
   confirmRetryMs?: number;
@@ -175,6 +175,9 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
   // Told the cache policy each run's surface lists for the session, which the run's
   // first request uses even when it goes out without asking the module.
   onRunCache?: (id: string, policy: unknown) => void;
+  // The run's limits from the module's answer at its start, for the routing handle's
+  // `max_output_tokens()`.
+  onRunLimits?: (id: string, limits: unknown) => void;
 }) {
   // Each registered tool's definition, so a changed one is registered again (Pi keeps
   // one definition per name for this extension).
@@ -312,6 +315,7 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
       // Whether this run's first request has anything to ask the module for.
       asks?.runStarted(id!, raw?.run_start);
       onRunCache(id!, raw?.cache);
+      onRunLimits(id!, raw?.limits);
       const answered = readSurface(raw);
       if (answered) {
         if (answered.install || answered.generation !== surface.generation

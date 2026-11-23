@@ -11,7 +11,9 @@
 // user message that started their run. It also answers the cache
 // policy of the session's current run (`cache()`), as the OpenCode bridge plugin's handle
 // does (opencode2-plugin/thalamus/routing.ts): the auth plugin then takes the cache
-// lifetime and keep-warm mode from the plan rather than its own settings.
+// lifetime and keep-warm mode from the plan rather than its own settings. And it answers
+// the run's output cap (`max_output_tokens()`), which the plugin applies to every
+// request's `max_tokens`.
 //
 // A fork's model call (head/forks.ts) names the fork's own session. Its handle relays on
 // the head's connection, naming the fork, and the module answers from the fork's own
@@ -45,6 +47,7 @@ export type RoutingHandle = {
   turn_notes(): TurnNote[];
   plan_notes(): { after_user_timestamp: number; texts: string[] }[];
   cache(): CachePolicy | null;
+  max_output_tokens(): number | null;
 };
 // The accessor an auth plugin finds on the process.
 export type RoutingAccessor = (sessionId: string) => RoutingHandle | null;
@@ -124,6 +127,13 @@ export function copyCachePolicy(policy: CachePolicy): CachePolicy {
   return copy;
 }
 
+// The output cap a module answer's `limits` name: a positive whole number of tokens, or
+// null for none (or a malformed answer, so the plugin keeps its own value).
+export function validOutputCap(limits: unknown): number | null {
+  const cap = (limits as { max_output_tokens?: unknown } | null | undefined)?.max_output_tokens;
+  return typeof cap === "number" && Number.isSafeInteger(cap) && cap > 0 ? cap : null;
+}
+
 // What a fork's session is relayed under: its head's session and connection, and the
 // turn notes and plan notes its base request was sent with.
 export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: TurnNote[]; planNotes?: HeldPlanNote[]; runId?: string };
@@ -131,14 +141,15 @@ export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: T
 // `session(id)` answers the attached head for a Pi session id, or nothing. `turnNotes(id)`
 // answers the session's live turn notes as the module listed them in its answer to the
 // session's newest model request, `planNotes(id)` the session's plan notes
-// (head/plan-notes.ts), and `cache(id)` the cache policy the module listed for the
-// session's current run, or nothing. `fork(id)` answers a fork's session while its
-// question is being asked.
-export function installRouting({ session, turnNotes = () => [], planNotes = () => undefined, cache = () => undefined, fork = () => undefined }: {
+// (head/plan-notes.ts), `cache(id)` the cache policy the module listed for the session's
+// current run, and `outputCap(id)` that run's output cap, or nothing. `fork(id)` answers
+// a fork's session while its question is being asked.
+export function installRouting({ session, turnNotes = () => [], planNotes = () => undefined, cache = () => undefined, outputCap = () => undefined, fork = () => undefined }: {
   session: (id: string) => Pick<HeadSession, "connection"> | undefined;
   turnNotes?: (id: string) => unknown;
   planNotes?: (id: string) => PlanNotes | undefined;
   cache?: (id: string) => unknown;
+  outputCap?: (id: string) => number | undefined;
   fork?: (id: string) => ForkRoute | undefined;
 }) {
   const sequences = new WeakMap<HeadConnection, number>();
@@ -230,6 +241,19 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
           if (forked || !served()) return null;
           const policy = cache(sessionId);
           return validCachePolicy(policy) ? copyCachePolicy(policy) : null;
+        } catch {
+          return null;
+        }
+      },
+      // The output cap of the session's current run (llm-runner `max_output_tokens`): a
+      // positive whole number of tokens, which the auth plugin applies as
+      // `min(max_tokens, cap)` on every request of the run, or `null` for none, an
+      // unattached head or a fork (a fork's question runs no run of the head's).
+      // Synchronous.
+      max_output_tokens() {
+        try {
+          if (forked || !served()) return null;
+          return outputCap(sessionId) ?? null;
         } catch {
           return null;
         }

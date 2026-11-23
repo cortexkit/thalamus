@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHeadConnector } from "../head/connect.ts";
-import { installRouting, MAX_DEADLINE_MS, validTurnNotes } from "../head/routing.ts";
+import { installRouting, MAX_DEADLINE_MS, validOutputCap, validTurnNotes } from "../head/routing.ts";
 import { createPlanNotes } from "../head/plan-notes.ts";
 import type { RoutingAccessor } from "../head/routing.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
@@ -367,4 +367,28 @@ test("the_keeper_holds_the_notes_whose_anchor_is_a_stored_user_message_and_drops
   assert.deepEqual(notes.held(), [], "a note whose anchor a request left out is no longer held");
   notes.answered(undefined, { getEntry: () => undefined } as never);
   assert.deepEqual(notes.held(), [], "an answer listing none holds none");
+});
+
+test("max_output_tokens_answers_the_runs_cap_and_null_for_none_a_detached_head_or_a_fork", () => {
+  assert.equal(validOutputCap({ max_output_tokens: 4096 }), 4096);
+  for (const bad of [undefined, null, {}, { max_output_tokens: 0 }, { max_output_tokens: -1 }, { max_output_tokens: 1.5 }, { max_output_tokens: "4096" }]) {
+    assert.equal(validOutputCap(bad), null, JSON.stringify(bad));
+  }
+  let current: Pick<HeadSession, "connection"> | undefined = { connection: fake<HeadSession["connection"]>({ async routing() { return {}; } }) };
+  let cap: number | undefined = 2048;
+  const connection = fake<HeadSession["connection"]>({ async routing() { return {}; } });
+  const route = { head: "attached", connection, turnNotes: [] };
+  installRouting({
+    session: (id) => (id === "attached" ? current : undefined),
+    outputCap: (id) => (id === "attached" ? cap : undefined),
+    fork: (id) => (id === "pi-fork" ? route : undefined),
+  });
+  const handle = routing("attached")!;
+  assert.equal(handle.max_output_tokens(), 2048);
+  cap = undefined;
+  assert.equal(handle.max_output_tokens(), null, "a run with no cap answers null");
+  assert.equal(routing("pi-fork")!.max_output_tokens(), null, "a fork runs no run of the head's");
+  cap = 2048;
+  current = undefined;
+  assert.equal(handle.max_output_tokens(), null, "a detached head answers null");
 });

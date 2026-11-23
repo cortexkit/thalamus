@@ -191,6 +191,8 @@ export type StepAnswer = {
   // The session's plan notes, each `{after, texts}`: the entry the note follows
   // (`runner::plan_notes::ListedNote`). The auth plugin places them (head/plan-notes.ts).
   plan_notes?: unknown;
+  // The run's limits, as at the run's start (`SurfaceAnswer.limits`).
+  limits?: RunLimits;
   // The cache policy of the request's run, or null for the auth plugin's own settings.
   cache?: CachePolicy | null;
   // The store the module answers from, and the run the request belongs to: what a report
@@ -247,7 +249,12 @@ export type SurfaceAnswer = {
   run_start?: { asks?: string | null };
   // The cache policy of the run, or null for the auth plugin's own settings.
   cache?: CachePolicy | null;
+  // The run's limits (llm-runner `max_output_tokens`, `max_steps`): its output cap, or
+  // null for none. The auth plugin reads the cap from the routing handle.
+  limits?: RunLimits;
 };
+// A run's limits as the module answers them.
+export type RunLimits = { max_output_tokens?: number | null; final_step?: boolean };
 export type ConfirmBody = { generation: number; verified: boolean; reason?: string; tool_names?: string[] };
 // The surface in effect after the confirmation. `abort` names why the run must stop
 // before any model request, such as `host_relaunch_failed`.

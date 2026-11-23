@@ -445,6 +445,8 @@ export type StepOptions = {
   deadlineMs?: number;
   onTurnNotes?: (notes: TurnNote[] | undefined) => void;
   onCache?: (policy: unknown) => void;
+  // The run's limits from each answer, for the routing handle's `max_output_tokens()`.
+  onLimits?: (limits: unknown) => void;
   planNotes?: PlanNotes;
   recorder?: Recorder;
   session?: string;
@@ -454,7 +456,7 @@ export type StepOptions = {
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
-  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, planNotes, recorder, session, asks }: StepOptions) {
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, onLimits = () => {}, planNotes, recorder, session, asks }: StepOptions) {
   // The session's last request rendered from a plan, kept to join the next one from
   // (head/stitch.ts), and how the request now going out was built, for its report. A
   // session's requests come one at a time, so one of each is enough.
@@ -556,6 +558,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // appended to its tool result here; the auth plugin places them.
       onTurnNotes(answer?.turn_notes);
       onCache(answer?.cache);
+      onLimits(answer?.limits);
       const unmapped = planNotes?.answered(answer?.plan_notes, manager) ?? [];
       if (unmapped.length > 0) timing.plan_notes_missing = unmapped;
       const generation = Number.isSafeInteger(answer?.generation) ? answer!.generation! : null;

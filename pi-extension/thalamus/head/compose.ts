@@ -11,7 +11,7 @@ import type { PlanNotes } from "./plan-notes.ts";
 import { createRecorder } from "./record.ts";
 import type { Recorder } from "./record.ts";
 import { createKeptRequests, registerForks } from "./forks.ts";
-import { copyCachePolicy, installRouting, validCachePolicy, validTurnNotes } from "./routing.ts";
+import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
 import { createStep, loadPiHelpers } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
 import { registerPlanTools } from "./tools.ts";
@@ -97,6 +97,15 @@ export function registerManagedHead(pi: ExtensionAPI, {
   const keepCache = (id: string, policy: unknown) => {
     if (validCachePolicy(policy)) caches.set(id, copyCachePolicy(policy));
     else caches.delete(id);
+  };
+  // Each session's run output cap (llm-runner `max_output_tokens`), from the module's
+  // answer at the run's start and to each request that asked, for the routing handle's
+  // `max_output_tokens()`. An answer naming none clears it.
+  const outputCaps = new Map<string, number>();
+  const keepLimits = (id: string, limits: unknown) => {
+    const cap = validOutputCap(limits);
+    if (cap === null) outputCaps.delete(id);
+    else outputCaps.set(id, cap);
   };
   // What the module said ahead about which of each session's model requests must ask it
   // (head/asks.ts): the step reports with it, the plan tools' answers and each run's
@@ -205,6 +214,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
           else turnNotes.delete(sessionID);
         },
         onCache: (policy) => keepCache(sessionID, policy),
+        onLimits: (limits) => keepLimits(sessionID, limits),
         planNotes: notes,
         asks, session: sessionID,
         ...(clean ? { clean } : {}), ...(records ? { recorder: records } : {}) }),
@@ -279,7 +289,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // A managed session compacts only through its provider's view.
   pi.on("session_before_compact", (_event, ctx) => (managed.session(ctx.sessionManager.getSessionId()) ? refuseOwnCompaction() : undefined));
   // The plan's tools install for a session once it is fully attached (`attached` above).
-  const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError, asks, onRunCache: keepCache });
+  const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError, asks, onRunCache: keepCache, onRunLimits: keepLimits });
   setUp = { tools: tools.attached, window: windowHooks.attached };
   // Registered after the plan tools, whose request check runs first (head/forks.ts).
   const kept = createKeptRequests();
@@ -302,7 +312,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // OpenCode bridge plugin exposes, and read the session's turn notes and cache policy
   // there.
   const activate = () => installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [],
-    planNotes: (id) => planNotes.get(id), cache: (id) => caches.get(id), fork: forks.route });
+    planNotes: (id) => planNotes.get(id), cache: (id) => caches.get(id), outputCap: (id) => outputCaps.get(id), fork: forks.route });
   if (!deferActivation) activate();
 
   pi.on("session_shutdown", (_event, ctx) => {
@@ -313,6 +323,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     turnNotes.delete(id);
     planNotes.delete(id);
     caches.delete(id);
+    outputCaps.delete(id);
     asks.forget(id);
     kept.forget(id);
   });
