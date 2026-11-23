@@ -662,6 +662,8 @@ LOCAL_HOST_BINARY = {
     # fork's tool call is refused and ends it, and a model failure answers model_error.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_openai_route",
     "thalamus-harness-module runner::tests_opencode2_real::fork_effort::real_opencode2_fork_effort_handoff_lowers_the_question_variant",
+    "thalamus-harness-module runner::tests_opencode2_real::head_effort::real_opencode2_head_effort_change_keeps_the_previous_request_as_prefix",
+    "thalamus-harness-module runner::tests_opencode2_real::head_effort::real_opencode2_head_effort_change_below_a_marker_keeps_the_previous_request_as_prefix",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_refuses_tool_calls_and_answers_model_failures",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_a_request_built_past_a_marker",
@@ -837,6 +839,7 @@ LOCAL_HOST_BINARY = {
     # its plan text held, and the first run after the deploy sent as before.
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_sends_its_launch_system_text_as_exactly_one_system_block",
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_records_where_its_control_message_stands",
+    "thalamus-harness-module runner::tests_claude_code_real::effort_cache::real_claude_code_records_its_requests_across_effort_changes",
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_joins_a_plan_note_to_its_control_message",
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_applies_system_text_and_tools_together_at_the_reconcile_point",
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_holds_a_request_without_its_plan_text",

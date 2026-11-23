@@ -28,6 +28,7 @@ mod attest;
 mod child;
 mod compaction;
 mod compaction_live;
+mod effort_cache;
 mod forks;
 mod groups;
 mod host_parts;

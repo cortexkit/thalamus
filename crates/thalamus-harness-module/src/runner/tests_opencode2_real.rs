@@ -18,6 +18,7 @@ mod auth_plugins;
 mod dispatched_at_restart;
 mod first_send_hooks;
 mod fork_effort;
+mod head_effort;
 mod host_unavailable;
 mod host_update_drain;
 mod length_refusal;
