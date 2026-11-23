@@ -1164,6 +1164,15 @@ impl Runner {
         if !journal_mids.is_empty() {
             let reader = self.store.read(session_ref, |tx| tx.content_reader())?;
             known.host_parts = reader.host_parts(&journal_mids).map_err(unavailable)?;
+            // The retry note is a reader fact only. Keep it out of the mapper's
+            // inputs as well, so discovering it does not invalidate a kept entry.
+            known.host_parts.retain(|_, parts| {
+                parts.retain(|part| {
+                    part.host_code.as_deref()
+                        != Some(crate::claude_code::journal::host_parts::SAFETY_STOP_NOTE_CODE)
+                });
+                !parts.is_empty()
+            });
         }
         known.sent = self.store.read(session_ref, |tx| {
             candidates

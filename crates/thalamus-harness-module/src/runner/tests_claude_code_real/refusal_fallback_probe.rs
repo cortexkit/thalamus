@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 const ORIGINAL: &str = "claude-fable-5-2";
 const TARGET: &str = "claude-opus-4-8";
 const CREDIT: &str = "standin-refusal-credit";
+// Sample recording needs a Fable model whose context and output limits the host lists.
+const SAMPLE_MODEL: &str = "claude-fable-5";
 
 // The stock cases forward stdin and stdout unchanged. The diagnostic cases additionally
 // declare dialog support at initialization and answer only a dialog Claude Code requests.
@@ -85,6 +87,7 @@ fn executable_tap(root: &Path, sdk: bool, aliases: bool, choice: Option<&str>) -
 enum Answer {
     Normal(&'static str),
     Refuse {
+        model: &'static str,
         category: &'static str,
         token: Option<&'static str>,
     },
@@ -93,8 +96,12 @@ enum Answer {
 fn reply(label: &str, answer: Answer) -> Reply {
     let (served_model, text, stop, details, read, write) = match answer {
         Answer::Normal(model) => (model, "Stand-in answer.", "end_turn", Value::Null, 0, 12),
-        Answer::Refuse { category, token } => (
-            ORIGINAL,
+        Answer::Refuse {
+            model,
+            category,
+            token,
+        } => (
+            model,
             "Stand-in declined.",
             "refusal",
             json!({"type":"refusal", "category":category, "explanation":null,
@@ -174,11 +181,16 @@ fn has_dialog(root: &Path) -> bool {
     })
 }
 
-async fn turn(rig: &Rig, binding: &crate::runner::Binding, label: &str, first: bool) -> Value {
+async fn turn(
+    rig: &Rig,
+    binding: &crate::runner::Binding,
+    label: &str,
+    first: Option<(Value, &str)>,
+) -> Value {
     let mut send = json!({"send_id":label, "prompt":format!("Stand-in prompt: {label}.")});
-    if first {
-        send["model"] = json!({"provider":"anthropic","model":ORIGINAL});
-        send["plan"] = plan();
+    if let Some((plan, model)) = first {
+        send["model"] = json!({"provider":"anthropic","model":model});
+        send["plan"] = plan;
     }
     let before = Instant::now();
     let run = rig.start_run(binding, send).await;
@@ -203,6 +215,97 @@ async fn turn(rig: &Rig, binding: &crate::runner::Binding, label: &str, first: b
         "status":status, "result":result})
 }
 
+async fn safety_note_reads(rig: &Rig, binding: &crate::runner::Binding) -> (Value, Value) {
+    let page = rig
+        .call(
+            binding,
+            "session.read",
+            json!({
+                "from_ordinal": 1, "limit": 50, "include_display_facts": true
+            }),
+        )
+        .await;
+    let expected = json!([{"part": "0", "host_code": "safety_stop_note"}]);
+    let note = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["host_parts"] == expected)
+        .unwrap_or_else(|| panic!("missing safety_stop_note in session.read: {page}"));
+    let display = rig
+        .call(
+            binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    let row = &display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == note["mid"])
+        .unwrap()["row"];
+    let part = &row["parts"][0];
+    assert_eq!(part["part"], "0", "{row}");
+    assert_eq!(part["host"], true, "{row}");
+    assert_eq!(part["host_code"], "safety_stop_note", "{row}");
+    assert!(
+        part["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Your response above was stopped by a safety classifier —"),
+        "{row}"
+    );
+    (note.clone(), row.clone())
+}
+
+async fn record_safety_note_citation(
+    rig: &Rig,
+    routed: &Routed,
+    binding: &crate::runner::Binding,
+    note: &Value,
+    row: &Value,
+) {
+    routed.answer([
+        super::structured_output::tool_reply(
+            "cite",
+            &[("mcp__thalamus__echo", json!({"text": "citation"}))],
+        ),
+        reply("cited", Answer::Normal(SAMPLE_MODEL)),
+    ]);
+    let cited = turn(rig, binding, "cite", None).await;
+    assert_eq!(cited["status"]["state"], "completed", "{cited}");
+    let requests = received(routed);
+    let citing = &requests[requests.len() - 2];
+    let tag = super::attest::tag_in(citing, row["parts"][0]["text"].as_str().unwrap());
+    let page = rig
+        .call(
+            binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    let key = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == "msg_cite")
+        .unwrap()["tool_calls"][0]["call_key"]
+        .as_str()
+        .unwrap();
+    let tag = rig
+        .call(
+            binding,
+            "session.read",
+            json!({"tag": tag, "call_key": key}),
+        )
+        .await;
+    assert_eq!(tag["host"], true, "{tag}");
+    assert_eq!(tag["host_code"], "safety_stop_note", "{tag}");
+    assert_eq!(tag["entry"], *note, "{tag}");
+    super::super::host_parts::record_host_text_samples("claude-code", note, row, &tag);
+}
+
 async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) -> Value {
     let root = crate::tests::scratch::scratch(&format!("real-cc-refusal-{label}"));
     let executable = executable_tap(&root, sdk, aliases, choice);
@@ -222,9 +325,21 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
     let mut turns = Vec::new();
 
     let cold = label == "cold-null";
+    // The measurement uses Claude Code's ordinary request path. Only sample capture
+    // needs a compaction provider so a later model call can cite a real shown number.
+    let record = label == "warm-unmodified-host"
+        && std::env::var_os("THALAMUS_HOST_TEXT_SAMPLE_DIR").is_some();
+    let mut first_plan = plan();
+    if record {
+        use crate::runner::test_providers::{attach_to_runner, Mc};
+        attach_to_runner(&rig.runner, &rig.store, &Arc::new(Mc::default()));
+        first_plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    }
+    let original = if record { SAMPLE_MODEL } else { ORIGINAL };
+    let mut first = Some((first_plan, original));
     if !cold {
-        queue(&routed, "warm", Answer::Normal(ORIGINAL), &mut replies);
-        let warm = turn(&rig, &binding, "warm", true).await;
+        queue(&routed, "warm", Answer::Normal(original), &mut replies);
+        let warm = turn(&rig, &binding, "warm", first.take()).await;
         assert_eq!(warm["status"]["state"], "completed", "{warm}");
         assert_eq!(routed.upstream.received.lock().unwrap().len(), 1);
         turns.push(warm);
@@ -233,6 +348,7 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
         Answer::Normal(TARGET)
     } else {
         Answer::Refuse {
+            model: original,
             category: if label == "warm-unmapped" {
                 "safety"
             } else {
@@ -242,8 +358,8 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
         }
     };
     queue(&routed, "measured", answer, &mut replies);
-    queue(&routed, "retry", Answer::Normal(ORIGINAL), &mut replies);
-    let measured = turn(&rig, &binding, "measured", cold).await;
+    queue(&routed, "retry", Answer::Normal(original), &mut replies);
+    let measured = turn(&rig, &binding, "measured", first.take()).await;
     assert!(routed.upstream.received.lock().unwrap().len() > usize::from(!cold));
     let blocked = measured["observation_limit_reached"] == true;
     turns.push(measured);
@@ -258,8 +374,8 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
         {
             replies.pop();
         }
-        queue(&routed, "next", Answer::Normal(ORIGINAL), &mut replies);
-        turns.push(turn(&rig, &binding, "next", false).await);
+        queue(&routed, "next", Answer::Normal(original), &mut replies);
+        turns.push(turn(&rig, &binding, "next", None).await);
     }
 
     // Allow the journal tailer and payer outbox to ingest the final provider answer.
@@ -373,6 +489,10 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
             Some(1),
             "the retry's request waited for a run start"
         );
+        let (note, row) = safety_note_reads(&rig, &binding).await;
+        if record {
+            record_safety_note_citation(&rig, &routed, &binding, &note, &row).await;
+        }
     }
     let debug = std::fs::read_to_string(rig.root.join("claude-debug.log")).unwrap_or_default();
     let refusal_debug = debug

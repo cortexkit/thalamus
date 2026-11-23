@@ -80,6 +80,21 @@ impl EntryCodec for OpenCode2 {
                 .collect(),
         )
     }
+    fn read_host_parts(
+        &self,
+        value: &Value,
+    ) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
+        if value["type"] != "synthetic" || !value["text"].is_string() {
+            return Some(Vec::new());
+        }
+        // Compaction recognizes only the fixed continuations; reads can mark the
+        // remaining synthetic text without changing how the model sees the history.
+        let fact = cortexkit_role_llm_runner::read::HostPart::new("text");
+        Some(vec![match host_code(value) {
+            Some(code) => fact.with_host_code(code),
+            None => fact,
+        }])
+    }
     fn profile(&self) -> &'static str {
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE
     }

@@ -42,32 +42,15 @@ fn a_rows_named_parts_are_marked_and_nothing_else() {
     assert_eq!(untouched, row("user"));
 }
 
-/// A `tag_read` part is host-written when the entry's own facts name its key, with their
-/// code, or when the entry is OpenCode 2's native `synthetic` message, with no code.
 #[test]
-fn a_tag_read_part_is_host_written_from_the_entrys_facts_or_a_native_synthetic_row() {
+fn a_tag_read_part_is_host_written_only_from_the_entrys_facts() {
     let entry = json!({"mid": "m", "message": {"role": "user"},
         "host_parts": [{"part": "1", "host_code": "interrupted"}, {"part": "2"}]});
-    let harness = crate::claude_code::HARNESS;
-    assert_eq!(
-        tag_read_host(harness, &entry, "1"),
-        Some(Some("interrupted".into()))
-    );
-    assert_eq!(tag_read_host(harness, &entry, "2"), Some(None));
-    assert_eq!(tag_read_host(harness, &entry, "0"), None);
-    let plain = json!({"mid": "m", "message": {"role": "user", "content": "hi"}});
-    assert_eq!(tag_read_host(harness, &plain, "0"), None);
+    assert_eq!(tag_read_host(&entry, "1"), Some(Some("interrupted".into())));
+    assert_eq!(tag_read_host(&entry, "2"), Some(None));
+    assert_eq!(tag_read_host(&entry, "0"), None);
+    // A runner send can be stored as a native synthetic, but supplies no read fact.
     let synthetic =
         json!({"mid": "msg_s", "message": {"id": "msg_s", "type": "synthetic", "text": "note"}});
-    assert_eq!(
-        tag_read_host(crate::opencode2::HARNESS, &synthetic, "0"),
-        Some(None)
-    );
-    let user = json!({"mid": "msg_u", "message": {"id": "msg_u", "type": "user", "text": "hi"}});
-    assert_eq!(tag_read_host(crate::opencode2::HARNESS, &user, "0"), None);
-    // Only OpenCode 2's native type says so.
-    assert_eq!(
-        tag_read_host(crate::pi_head::HARNESS, &synthetic, "0"),
-        None
-    );
+    assert_eq!(tag_read_host(&synthetic, "0"), None);
 }

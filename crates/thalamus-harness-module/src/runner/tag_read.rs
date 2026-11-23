@@ -333,7 +333,7 @@ impl Runner {
         // facts name parts by the projection's keys, so the stored key is translated first.
         if self.host_parts_on() {
             let key = codec.display_part_key(&entry["message"], &stored[index as usize]);
-            if let Some(code) = super::host_parts::tag_read_host(&session.harness, &entry, &key) {
+            if let Some(code) = super::host_parts::tag_read_host(&entry, &key) {
                 answer["host"] = json!(true);
                 if let Some(code) = code {
                     answer["host_code"] = json!(code);

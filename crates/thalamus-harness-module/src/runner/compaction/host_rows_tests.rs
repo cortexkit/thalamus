@@ -602,3 +602,103 @@ async fn undeclared_continuation_pages_and_notices_keep_legacy_bytes_and_request
         "host facts changed the model's render plan"
     );
 }
+
+#[tokio::test]
+async fn read_only_host_text_leaves_compaction_page_notice_plan_and_number_bytes_unchanged() {
+    use crate::runner::store::harness_content::HarnessContent;
+    use cortexkit_role_llm_runner::read::HostPart;
+    use std::{collections::HashMap, sync::Arc};
+
+    struct SafetyNote;
+    impl HarnessContent for SafetyNote {
+        fn profile(&self) -> &'static str {
+            crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
+        }
+
+        fn messages(&self, _: &[&str]) -> Result<HashMap<String, Value>, String> {
+            panic!("the fixed host supplies message bodies")
+        }
+
+        fn host_parts(&self, mids: &[&str]) -> Result<HashMap<String, Vec<HostPart>>, String> {
+            Ok(mids
+                .iter()
+                .filter(|id| **id == mid(1))
+                .map(|id| {
+                    (
+                        (*id).to_owned(),
+                        vec![HostPart::new("0").with_host_code("safety_stop_note")],
+                    )
+                })
+                .collect())
+        }
+    }
+
+    for (shape, note) in [
+        (
+            Shape::Opencode2,
+            json!({"id": mid(1), "type": "synthetic", "text": "A background job completed.", "time": {"created": 2_000}}),
+        ),
+        (
+            Shape::ClaudeCode,
+            json!({"id": mid(1), "type": "message", "role": "user", "time": {"created": 2_000}, "message": {"role": "user", "content": [{"type": "text", "text": "The safety retry note."}]}}),
+        ),
+    ] {
+        let mut snapshots = Vec::new();
+        for reads_mark_host_text in [false, true] {
+            let mut rig = Rig::new(shape, shape.prompt(0, 1_000)).await;
+            rig.runner.set_host_parts(reads_mark_host_text);
+            if shape == Shape::ClaudeCode && reads_mark_host_text {
+                rig.runner
+                    .store
+                    .install_test_reader(&rig.key, Arc::new(SafetyNote));
+            }
+            rig.mc.unrecorded.store(false, Ordering::Relaxed);
+            rig.mc
+                .provides
+                .lock()
+                .unwrap()
+                .push(COMPACTION_HOST_PARTS_PROVIDES.into());
+            let (system, tools) = surface();
+            rig.step(&system, &tools).await;
+            rig.push(note.clone());
+            let session = rig.runner.session(&rig.key).unwrap().unwrap();
+            let body = if shape == Shape::ClaudeCode {
+                &note["message"]
+            } else {
+                &note
+            };
+            let facts = rig
+                .runner
+                .host_parts_of(&rig.key, &session, &mid(1), "user", body, false)
+                .unwrap();
+            let expected = match (reads_mark_host_text, shape) {
+                (true, Shape::Opencode2) => vec![HostPart::new("0")],
+                (true, Shape::ClaudeCode) => {
+                    vec![HostPart::new("0").with_host_code("safety_stop_note")]
+                }
+                _ => Vec::new(),
+            };
+            assert_eq!(facts, expected);
+            let render = rig.step(&system, &tools).await;
+            rig.runner.compaction_notify(&rig.key).await.unwrap();
+            let entries = page(&rig).await;
+            let notice = rig.mc.calls_to("compaction.notice").last().unwrap()["params"].clone();
+            for entry in [&entries["entries"][1], &notice["entries"][0]] {
+                assert_eq!(entry["mid"], mid(1));
+                assert!(entry.get("host_parts").is_none(), "{entry}");
+                assert_eq!(entry["parts"][0]["tag"], 2, "{entry}");
+            }
+            let numbers = rig.numbers();
+            assert!(numbers
+                .iter()
+                .any(|(tag, _, id, _)| *tag == 2 && *id == mid(1)));
+            snapshots.push((
+                serde_json::to_vec(&entries).unwrap(),
+                serde_json::to_vec(&notice).unwrap(),
+                serde_json::to_vec(&render.plan).unwrap(),
+                serde_json::to_vec(&numbers).unwrap(),
+            ));
+        }
+        assert_eq!(snapshots[0], snapshots[1], "{shape:?}");
+    }
+}

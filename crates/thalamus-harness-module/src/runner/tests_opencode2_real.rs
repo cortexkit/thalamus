@@ -16102,15 +16102,11 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
     rig.running.shutdown().await;
 }
 
-/// A native `synthetic` message is host text by its own role (llm-runner 0.8.32). An
-/// attached client writes one into a real OpenCode 2.2.3 session through the server's own
-/// `synthetic` route, the model is shown it under a number, and a later call cites it.
-/// With the runner's host-parts switch on (`runner::HOST_PARTS`) the `tag_read` answer says
-/// `host: true`, with no code, and nothing else about the answer changes; reads and display
-/// rows still carry no host facts, since the message's role already says it. With the
-/// switch off (as shipped) the answer is as before.
+/// An attached client writes a native `synthetic` message through OpenCode's own route.
+/// A later model request shows it under a number and makes a tool call. The read, display
+/// row and citation all mark the text as host text without inventing a continuation code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.3.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_the_switch_on() {
     let mc = Arc::new(super::test_providers::Mc::default());
     let rig = Rig::start_with("real-opencode2-synthetic-host", Some(mc.clone())).await;
@@ -16165,6 +16161,7 @@ async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_th
         .cloned()
         .unwrap_or_else(|| panic!("no synthetic entry: {read}"));
     let note_mid = note["mid"].as_str().unwrap().to_owned();
+    assert_eq!(note["host_parts"], json!([{"part": "0"}]), "{note}");
     // The number the runner gives the note, as the session's compaction provider reads
     // it: the record of shown numbers is written only by a request that asks the module.
     let mut reader = binding.clone();
@@ -16182,19 +16179,15 @@ async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_th
             json!({"select": {"by": "after"}, "detail": "full"}),
         )
         .await;
-    let tag = numbered["entries"]
+    let numbered_note = numbered["entries"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .unwrap()
+        .iter()
         .find(|entry| entry["mid"] == note_mid.as_str())
-        .and_then(|entry| {
-            entry["parts"]
-                .as_array()?
-                .iter()
-                .find(|part| part["id"] == "text")?["tag"]
-                .as_u64()
-        })
         .unwrap_or_else(|| panic!("the note was never numbered: {numbered}"));
+    assert!(numbered_note.get("host_parts").is_none(), "{numbered_note}");
+    let tag = numbered_note["parts"][0]["tag"].as_u64().unwrap();
+    assert_eq!(numbered_note["parts"][0]["id"], "text");
     let shown = rig
         .captures()
         .into_iter()
@@ -16235,16 +16228,17 @@ async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_th
     let on = rig.call(&binding, "session.read", selector.clone()).await;
     assert_eq!(on["host"], true, "{on}");
     assert!(on.get("host_code").is_none(), "{on}");
+    assert_eq!(on["entry"], note);
     let mut unmarked = on.clone();
     unmarked.as_object_mut().unwrap().remove("host");
+    unmarked["entry"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host_parts");
     assert_eq!(unmarked, off, "only the host fact is added");
     let decoded: cortexkit_role_llm_runner::read::TagReadAnswer =
         serde_json::from_value(on.clone()).unwrap();
     assert!(decoded.host && decoded.host_code.is_none());
-    // An ordinary synthetic note has no continuation code. Its role still identifies
-    // host text to tag_read, without adding part facts to reads or display rows.
-    let read_on = rig.call(&binding, "session.read", facts.clone()).await;
-    assert_eq!(read_on, read, "plain synthetic notes carry no host_parts");
     let display = rig
         .call(
             &binding,
@@ -16252,11 +16246,20 @@ async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_th
             json!({"limit": 50, "form": "display"}),
         )
         .await;
+    let mut row = None;
     for entry in display["messages"].as_array().unwrap() {
         for part in entry["row"]["parts"].as_array().unwrap() {
-            assert!(part.get("host").is_none(), "{entry}");
+            if entry["mid"] == note_mid && part["part"] == "0" {
+                assert_eq!(part["host"], true, "{part}");
+                assert!(part.get("host_code").is_none(), "{part}");
+                assert_eq!(part["text"], note["message"]["text"]);
+                row = Some(&entry["row"]);
+            } else {
+                assert!(part.get("host").is_none(), "{entry}");
+            }
         }
     }
+    super::host_parts::record_host_text_samples("opencode2", &note, row.unwrap(), &on);
     rig.runner.set_host_parts(false);
     let again = rig.call(&binding, "session.read", selector).await;
     assert_eq!(again, off, "off again");

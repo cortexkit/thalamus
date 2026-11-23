@@ -73,6 +73,113 @@ fn coded(index: usize, code: &'static str) -> HostBlock {
     }
 }
 
+fn safety_companion(said: &str) -> Value {
+    json!({"type": "user", "uuid": "n1", "timestamp": "2026-11-06T00:14:51.000Z",
+        "isMeta": true, "turnCompanion": true, "refusedMessageId": "msg_refused",
+        "message": user(json!(said))})
+}
+
+#[test]
+fn a_safety_stop_note_needs_exact_whole_text_and_native_companion_fields() {
+    for note in SAFETY_STOP_NOTES {
+        let row = safety_companion(note);
+        assert_eq!(host_row(&row), Some("safety_stop_note"));
+        assert_eq!(host_row(&prompt("p", note)), None);
+        for (field, value) in [
+            ("turnCompanion", json!(false)),
+            ("refusedMessageId", Value::Null),
+            ("refusedMessageId", json!("")),
+            ("refusedMessageId", json!(42)),
+            ("promptSource", json!("sdk")),
+        ] {
+            let mut near = row.clone();
+            near[field] = value;
+            assert_eq!(host_row(&near), None, "{near}");
+        }
+        for content in [
+            json!(format!("prefix {note}")),
+            json!(format!("{note}\n")),
+            json!(format!("{note} suffix")),
+            json!([text("other block"), text(note)]),
+        ] {
+            let mut near = row.clone();
+            near["message"]["content"] = content;
+            assert_eq!(host_row(&near), None, "{near}");
+        }
+    }
+}
+
+#[test]
+fn a_safety_stop_note_retains_its_origin_through_rows_blobs_and_trimmed_blobs() {
+    use super::super::{compaction_tests as fixture, marker, unhex, Source};
+
+    let dir = tempfile::tempdir().unwrap();
+    let note = SAFETY_STOP_NOTES[0];
+    let direct = user(json!(note));
+    let row = safety_companion(note);
+    let (read, mids) = journal(&dir, &[row.clone(), request("r1", &[&direct])], 0);
+    assert_eq!(
+        read.host_blocks(&mids[0]).unwrap(),
+        [coded(0, "safety_stop_note")]
+    );
+
+    let merged = user(json!([
+        text("before\n"),
+        text(&format!("{note}\n")),
+        text("after")
+    ]));
+    let mut lines = vec![
+        prompt("p1", "before"),
+        row.clone(),
+        prompt("p2", "after"),
+        blob(&merged),
+        request("r1", &[&merged]),
+    ];
+    let (read, mids) = journal(&dir, &lines, 0);
+    assert_eq!(
+        read.host_blocks(&mids[0]).unwrap(),
+        [coded(1, "safety_stop_note")]
+    );
+    // Another stretch can reproduce the exact same request hash with a person's words.
+    lines.extend([
+        answer("msg_1", "ok"),
+        prompt("p3", "before"),
+        prompt("p4", note),
+        prompt("p5", "after"),
+    ]);
+    let (read, mids) = journal(&dir, &lines, 0);
+    assert_eq!(read.host_blocks(&mids[0]).unwrap(), []);
+
+    // Give the trimmed source a traceable blob. No code is inferred when the
+    // source rows were skipped, as happens to the first user run after compaction.
+    let mut with_marker = fixture::merged(fixture::MARKER, "after the marker\n");
+    with_marker["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(text(note));
+    let trimmed = user(json!([text("after the marker\n"), text(note)]));
+    let lines = [
+        prompt("m1", fixture::MARKER),
+        prompt("m2", marker::CAVEAT),
+        prompt("m3", &marker::command_record(fixture::MARKER)),
+        prompt("m4", marker::COMPACTED),
+        prompt("p", "after the marker"),
+        row,
+        blob(&with_marker),
+        request("r1", &[&trimmed]),
+    ];
+    let (read, mids) = journal(&dir, &lines, 0);
+    let hash = unhex(&message_hash(&trimmed)).unwrap();
+    assert!(matches!(
+        read.messages[&hash].source,
+        Source::Trimmed { skip: 4, .. }
+    ));
+    assert_eq!(
+        read.host_blocks(&mids[0]).unwrap(),
+        [coded(1, "safety_stop_note")]
+    );
+}
+
 #[test]
 fn compaction_interrupts_name_the_same_journal_blocks_as_reads_standalone_and_merged() {
     use cortexkit_role_llm_runner::read::HostPart;

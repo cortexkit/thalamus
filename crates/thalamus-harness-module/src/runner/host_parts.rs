@@ -5,14 +5,13 @@
 //! nothing here adds a byte to any reply. With it on, the runner marks only what a host's
 //! own records identify exactly:
 //!
-//! - Claude Code: its interrupt markers and the image notes its reader keeps, found in the
+//! - Claude Code: its interrupt and retry notes and the image notes its reader keeps, found in the
 //!   session file (`claude_code::journal::host_parts`), served as `host_parts` on an
 //!   opted-in `session.read` entry and as `host` on that message's display row. Both come
 //!   from [`Runner::host_parts_of`], so the two forms always mark the same parts with the
 //!   same codes, as the contract's agreement rule requires.
-//! - OpenCode 2: only its three fixed continuation texts carry codes, identified by the
-//!   entry codec and excluded when a runner send wrote the message. Other native
-//!   `synthetic` messages keep their uncoded `tag_read` host fact.
+//! - OpenCode 2: native `synthetic` text, except messages written by a runner send.
+//!   The entry codec only gives codes to the three fixed continuation texts.
 //! - Pi: nothing; Pi writes no text of its own into a user entry.
 //!
 //! Raw `session.history` entries carry no host facts: the contract has no such member on
@@ -34,7 +33,7 @@ impl Runner {
     /// except where the host's codec says otherwise (`EntryCodec::display_part_key`):
     /// OpenCode 2 stores a native `synthetic` message's one text under `text`, and the
     /// projection keys it `0`. The compaction contract names the same part by its stored
-    /// key, so compaction's facts are built from the codec, never from here.
+    /// key and only marks the fixed continuations, not every synthetic text part.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn host_parts_of(
         &self,
@@ -50,7 +49,7 @@ impl Runner {
         }
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| Refusal::transient("the entry codec is unreadable"))?;
-        let mut parts = match codec.host_parts(message) {
+        let mut parts = match codec.read_host_parts(message) {
             Some(_) if sent => Vec::new(),
             Some(parts) => parts,
             None => self.store.snapshot(session_ref, |tx| {
@@ -84,23 +83,29 @@ pub(super) fn mark_row(row: &mut DisplayRow, facts: &[HostPart]) {
     }
 }
 
-/// The host fact of a `tag_read` answer whose part the contract's projection keys `key`
-/// in `entry` (the key the entry's own `host_parts` use), an
-/// opted-in read entry of a session on `harness` as the answer serves it: `Some` with the
-/// part's code (or none) when the part is host-written, from the entry's own `host_parts`
-/// or because the entry is OpenCode 2's native `synthetic` message; `None` when the part
-/// is the sender's.
-pub(super) fn tag_read_host(harness: &str, entry: &Value, key: &str) -> Option<Option<String>> {
-    if let Some(fact) = entry["host_parts"]
+/// Copy the projected part's read fact into a citation. A native synthetic row type
+/// alone no longer suffices: the read fact already excludes runner sends.
+pub(super) fn tag_read_host(entry: &Value, key: &str) -> Option<Option<String>> {
+    entry["host_parts"]
         .as_array()
         .and_then(|parts| parts.iter().find(|fact| fact["part"] == key))
-    {
-        return Some(fact["host_code"].as_str().map(str::to_owned));
+        .map(|fact| fact["host_code"].as_str().map(str::to_owned))
+}
+
+#[cfg(test)]
+pub(super) fn record_host_text_samples(host: &str, read: &Value, row: &Value, tag: &Value) {
+    let Some(path) = std::env::var_os("THALAMUS_HOST_TEXT_SAMPLE_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(path);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, value) in [("read", read), ("display", row), ("tag-read", tag)] {
+        let body = serde_json::to_string_pretty(value).unwrap();
+        for sensitive in ["@", "/Users/", "/home/", "/tmp/", "/run/", "Bearer ", "sk-"] {
+            assert!(!body.contains(sensitive), "{host}-{name}: {sensitive}");
+        }
+        std::fs::write(dir.join(format!("{host}-{name}.json")), body + "\n").unwrap();
     }
-    if harness == crate::opencode2::HARNESS && entry["message"]["type"] == "synthetic" {
-        return Some(None);
-    }
-    None
 }
 
 #[cfg(test)]

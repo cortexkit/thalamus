@@ -5,7 +5,7 @@ use crate::runner::test_providers::{attach_to_runner, Mc};
 use cortexkit_role_compaction::read::Role;
 use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
 
-fn tag_in(request: &Value, words: &str) -> u64 {
+pub(super) fn tag_in(request: &Value, words: &str) -> u64 {
     request["messages"]
         .as_array()
         .unwrap()

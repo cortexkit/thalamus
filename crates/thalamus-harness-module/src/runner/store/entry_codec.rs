@@ -28,11 +28,19 @@ pub(crate) trait EntryCodec: Sync {
     /// out of its replies when its run rendered tags.
     fn exposed(&self, value: &Value, tag_rendered: bool) -> Value;
     fn describe(&self, value: &Value, tag_rendered: bool) -> Description;
-    /// Host facts recoverable from this body alone, before excluding runner sends.
+    /// Compaction host facts recoverable from this body alone, before excluding runner sends.
     /// `None` asks the harness's reader for facts that only its journal can identify.
     /// `Some(empty)` says this body can carry none, so no journal lookup is needed.
     fn host_parts(&self, _value: &Value) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
         None
+    }
+    /// Read and display facts may mark host text that compaction must still treat
+    /// like ordinary text. `None` still means the facts come from the journal.
+    fn read_host_parts(
+        &self,
+        value: &Value,
+    ) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
+        self.host_parts(value)
     }
     /// The display projection's key for a stored part. Most profiles use the same key;
     /// a native synthetic row's single display block can have a positional key instead.

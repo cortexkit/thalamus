@@ -5,7 +5,7 @@ fn member(mode: &str) -> Value {
     json!({"mode": mode, "schema": {"type":"object", "properties":{"n":{"type":"integer"}}, "required":["n"], "additionalProperties":false}})
 }
 
-fn tool_reply(label: &str, calls: &[(&str, Value)]) -> Reply {
+pub(super) fn tool_reply(label: &str, calls: &[(&str, Value)]) -> Reply {
     let mut events = vec![
         json!({"type":"message_start", "message":{"id":format!("msg_{label}"),
         "type":"message", "role":"assistant", "model":"claude-haiku-5-5", "content":[],

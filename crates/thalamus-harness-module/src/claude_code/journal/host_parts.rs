@@ -3,12 +3,12 @@
 //! switch is on (`runner::HOST_PARTS`). Only exact knowledge marks a block, never a guess
 //! from its text.
 //!
-//! Three kinds are known exactly:
+//! The reader recognizes these kinds:
 //!
 //! - The interrupt markers [`INTERRUPTED_MARKER`] and [`INTERRUPTED_FOR_TOOL_USE_MARKER`].
 //!   When a turn is stopped, Claude Code writes a conversation row of its own: a `user`
 //!   row whose content is a list of one text block holding the marker, and which carries
-//!   no `promptSource`, the member every prompt row has ([`interrupt_row`]). A block is a
+//!   no `promptSource`, the member every prompt row has ([`host_row`]). A block is a
 //!   marker only when it comes from such a row. The person's own prompt, even one of
 //!   exactly the same text, reaches Claude Code as string content
 //!   (`claude_code::stream::prompt_line`) on a row with `promptSource`, so it is never
@@ -22,6 +22,9 @@
 //!   with no `promptSource`, whose content is exactly those words ([`host_row`]), and
 //!   leaves the answer of reasoning alone out of every later request, so its words merge
 //!   into the user message before that answer.
+//! - The safety-stop note Claude Code writes after a refusal. Its journal row must
+//!   carry both `turnCompanion: true` and a nonempty `refusedMessageId` so a person's
+//!   prompt of the same words is not mistaken for the note.
 //!
 //! Claude Code sends consecutive user messages as one message, merged as [`merged`]
 //! describes: a text block followed by the next message's text gets a line feed, and tool
@@ -36,7 +39,7 @@
 //! The session file keys messages by their content's hash, so two messages of the same
 //! content are one to its reader. When a user message's content is also another one's (a
 //! person's prompt of the marker's text and Claude Code's interrupt row standing alone,
-//! say), the reader can't tell which of them an entry is, and its interrupt markers are
+//! say), the reader can't tell which of them an entry is, and its row-derived facts are
 //! not marked.
 use super::image_note::{self, Block};
 use cortexkit_role_llm_runner::display::host_codes;
@@ -63,6 +66,25 @@ pub const NO_VISIBLE_OUTPUT: &str = "[Your previous response had no visible outp
 /// vocabulary open, and names only the interrupt markers' codes.
 pub const NO_VISIBLE_OUTPUT_CODE: &str = "no_visible_output";
 
+/// The read/display code for Claude Code's own note after a safety stop.
+pub(crate) const SAFETY_STOP_NOTE_CODE: &str = "safety_stop_note";
+
+// Claude Code 2.1.330's four whole-row strings, from the checksummed Linux bundle.
+// The tool exception and the acknowledgement instructions are independent additions.
+macro_rules! safety_stop_note {
+    ($($suffix:literal),* $(,)?) => {
+        concat!("Your response above was stopped by a safety classifier — this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded." $(, $suffix)*)
+    };
+}
+
+const SAFETY_STOP_NOTES: [&str; 4] = [
+    safety_stop_note!(),
+    safety_stop_note!(r#" Exception: a tool call whose result reads "Interrupted" was already running when the response was stopped; it may have partially or fully completed."#),
+    safety_stop_note!(" Assume the stop was right. Tell the person that an automated safety check stopped the response and don't guess why it happened."),
+    safety_stop_note!(r#" Exception: a tool call whose result reads "Interrupted" was already running when the response was stopped; it may have partially or fully completed."#,
+        " Assume the stop was right. Tell the person that an automated safety check stopped the response and don't guess why it happened. You can still check how far the interrupted call got."),
+];
+
 /// One block a reader keeps that the host wrote: its position in the message as it is
 /// served, and the contract's code for it (`display::host_codes`) when it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +105,7 @@ fn marker_code(text: &str, merged: bool) -> Option<&'static str> {
         INTERRUPTED_MARKER => Some(host_codes::INTERRUPTED),
         INTERRUPTED_FOR_TOOL_USE_MARKER => Some(host_codes::INTERRUPTED_FOR_TOOL_USE),
         NO_VISIBLE_OUTPUT => Some(NO_VISIBLE_OUTPUT_CODE),
+        text if SAFETY_STOP_NOTES.contains(&text) => Some(SAFETY_STOP_NOTE_CODE),
         _ => None,
     }
 }
@@ -110,8 +133,8 @@ pub(super) fn holds_marker(content: &Value) -> bool {
 /// The host code of `entry`, a line of the session file, when it is a row of host text
 /// Claude Code wrote: a `user` row with no `promptSource` or tool result that is either an
 /// interrupt row, not meta, whose content is a list of exactly one whole text block
-/// holding an interrupt marker exactly, or a meta row whose content is exactly
-/// [`NO_VISIBLE_OUTPUT`].
+/// holding an interrupt marker exactly, a meta row whose content is exactly
+/// [`NO_VISIBLE_OUTPUT`], or a safety companion whose entire text is a pinned note.
 pub fn host_row(entry: &Value) -> Option<&'static str> {
     if entry["type"] != "user"
         || entry.get("promptSource").is_some()
@@ -121,6 +144,25 @@ pub fn host_row(entry: &Value) -> Option<&'static str> {
         return None;
     }
     let content = &entry["message"]["content"];
+    let whole_text = match content {
+        Value::String(text) => Some(text.as_str()),
+        Value::Array(blocks) => match blocks.as_slice() {
+            [block] => match image_note::block_of(block) {
+                Block::Text(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    if entry["turnCompanion"] == true
+        && entry["refusedMessageId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && whole_text.is_some_and(|text| SAFETY_STOP_NOTES.contains(&text))
+    {
+        return Some(SAFETY_STOP_NOTE_CODE);
+    }
     if entry["isMeta"] == true {
         return (content.as_str() == Some(NO_VISIBLE_OUTPUT)).then_some(NO_VISIBLE_OUTPUT_CODE);
     }
@@ -128,9 +170,8 @@ pub fn host_row(entry: &Value) -> Option<&'static str> {
         return None;
     };
     match image_note::block_of(block) {
-        Block::Text(text) => {
-            marker_code(text, false).filter(|code| *code != NO_VISIBLE_OUTPUT_CODE)
-        }
+        Block::Text(INTERRUPTED_MARKER) => Some(host_codes::INTERRUPTED),
+        Block::Text(INTERRUPTED_FOR_TOOL_USE_MARKER) => Some(host_codes::INTERRUPTED_FOR_TOOL_USE),
         _ => None,
     }
 }
