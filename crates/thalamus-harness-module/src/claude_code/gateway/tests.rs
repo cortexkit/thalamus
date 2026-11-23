@@ -1786,6 +1786,7 @@ fn compacting(sessions: &Sessions, captured: &Captured) {
         max_tokens: None,
         generation: None,
         effort_keeps_cache: false,
+        cache_ttl: None,
     });
     let mut items = Vec::new();
     let mut known = sessions.known.lock().unwrap();
@@ -2190,6 +2191,7 @@ pub(crate) async fn compaction_step_body(
         max_tokens: None,
         generation: None,
         effort_keeps_cache: false,
+        cache_ttl: None,
     };
     compaction::messages(sessions, hosted, body, &rendering)
         .await

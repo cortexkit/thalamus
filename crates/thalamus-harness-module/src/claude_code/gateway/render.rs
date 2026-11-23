@@ -113,6 +113,10 @@ pub struct Rendering {
     /// started; llm-runner §9.3.6). The request-level effort then stays where the
     /// request's first control message puts it ([`pin_effort`]).
     pub effort_keeps_cache: bool,
+    /// The cache lifetime the run's frozen policy asks for (llm-runner `cache_policy`,
+    /// §9.3.5), which every cache marker of the request carries ([`apply_cache_ttl`]).
+    /// `None` leaves Claude Code's own markers.
+    pub cache_ttl: Option<cortexkit_role_llm_runner::cache::Ttl>,
 }
 
 /// A rendered request.
@@ -319,6 +323,10 @@ pub(super) fn render(
     let body = edits.apply(body).map_err(walk)?;
     let body =
         super::render_tool_definitions(&body, &rendering.tools).map_err(Unrendered::Malformed)?;
+    let body = match rendering.cache_ttl {
+        Some(ttl) => apply_cache_ttl(&body, ttl).map_err(walk)?.unwrap_or(body),
+        None => body,
+    };
     Ok(Rendered {
         body,
         missing,
@@ -780,6 +788,70 @@ pub(crate) fn thinking_mode(body: &[u8]) -> crate::runner::ThinkingMode {
     }
 }
 
+/// The request `body` with every cache marker set to the lifetime `ttl` asks for, or
+/// `None` when `ttl` keeps Claude Code's own markers.
+///
+/// Claude Code 2.1.330 writes `{"type":"ephemeral"}`, Anthropic's 5-minute default, on
+/// system blocks, tool definitions and content blocks. `long` makes each one
+/// `{"type":"ephemeral","ttl":"1h"}`. Every marker changes together, so the provider's rule
+/// that 1-hour markers come before 5-minute ones can't break. The first request at 1 hour
+/// reads the existing 5-minute entry and writes nothing again: only the entry at the
+/// newest cache marker is new. `none` takes every marker out. `short` is the default, so
+/// it keeps the markers as written. Markers are looked for where the provider takes them:
+/// `system` blocks, `tools` entries and each message's content blocks.
+pub(super) fn apply_cache_ttl(
+    body: &[u8],
+    ttl: cortexkit_role_llm_runner::cache::Ttl,
+) -> Result<Option<Vec<u8>>, Malformed> {
+    use cortexkit_role_llm_runner::cache::Ttl;
+    let marker: Option<&[u8]> = match ttl {
+        Ttl::Long => Some(br#"{"type":"ephemeral","ttl":"1h"}"#),
+        Ttl::None => None,
+        // `short` is Anthropic's default; a lifetime this build doesn't know keeps Claude
+        // Code's own markers too.
+        _ => return Ok(None),
+    };
+    let top = scan::object(body, &scan::root(body)?)?;
+    let array = |name: &str| -> Result<Vec<Span>, Malformed> {
+        match scan::member(&top, name).filter(|member| scan::is_array(body, &member.value)) {
+            Some(member) => scan::array(body, &member.value),
+            None => Ok(Vec::new()),
+        }
+    };
+    let mut holders = array("system")?;
+    holders.extend(array("tools")?);
+    for message in array("messages")? {
+        if !scan::is_object(body, &message) {
+            continue;
+        }
+        let fields = scan::object(body, &message)?;
+        if let Some(content) =
+            scan::member(&fields, "content").filter(|content| scan::is_array(body, &content.value))
+        {
+            holders.extend(scan::array(body, &content.value)?);
+        }
+    }
+    let mut edits = Edits::default();
+    for holder in holders
+        .iter()
+        .filter(|holder| scan::is_object(body, holder))
+    {
+        let fields = scan::object(body, holder)?;
+        let Some(at) = fields.iter().position(|field| field.key == "cache_control") else {
+            continue;
+        };
+        match marker {
+            Some(marker) => edits.replace(fields[at].value.clone(), marker.to_vec()),
+            None => {
+                for span in scan::member_removals(&fields, &[at]) {
+                    edits.replace(span, Vec::new());
+                }
+            }
+        }
+    }
+    edits.apply(body).map(Some)
+}
+
 /// The efforts the request's control messages name, in order. Claude Code puts a
 /// `role: system` message whose `output_config.effort` names the run's effort right after
 /// a run's prompt, on its session's first run and on every later run whose effort
@@ -907,6 +979,7 @@ mod tests {
             max_tokens: None,
             generation: None,
             effort_keeps_cache: false,
+            cache_ttl: None,
         }
     }
 
@@ -1057,6 +1130,34 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    /// A run's cache lifetime reaches every marker Claude Code wrote, on system blocks,
+    /// tool definitions and content blocks: `long` makes each one an hour, `none` takes
+    /// each one out, and `short` keeps the request as written. Nothing else changes.
+    #[test]
+    fn the_runs_cache_lifetime_reaches_every_marker() {
+        use cortexkit_role_llm_runner::cache::Ttl;
+        let body = |marker: &str| {
+            format!(
+                r#"{{"model":"m","system":[{{"type":"text","text":{}{marker}}}],"tools":[{{"name":"t","input_schema":{{}}{marker}}}],"messages":[{{"role":"user","content":[{{"type":"text","text":"one"{marker}}}]}},{{"role":"assistant","content":"a"}}]}}"#,
+                serde_json::to_string(LAUNCH).unwrap()
+            )
+        };
+        let written = body(r#","cache_control":{"type":"ephemeral"}"#);
+        let at = |ttl| {
+            let rendering = Rendering {
+                cache_ttl: Some(ttl),
+                ..rendering(LAUNCH, Vec::new())
+            };
+            rendered(&written, &rendering).unwrap().0
+        };
+        assert_eq!(
+            at(Ttl::Long),
+            body(r#","cache_control":{"type":"ephemeral","ttl":"1h"}"#)
+        );
+        assert_eq!(at(Ttl::None), body(""));
+        assert_eq!(at(Ttl::Short), written);
     }
 
     /// On a model that keeps its cache across effort changes, the request-level effort is

@@ -163,6 +163,7 @@ fn rendering() -> Rendering {
         max_tokens: None,
         generation: None,
         effort_keeps_cache: false,
+        cache_ttl: None,
     }
 }
 

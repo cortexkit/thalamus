@@ -39,7 +39,9 @@
 //!   least one provider whose auth plugin reads `cache()`: `opencode2.hosts.cache_policy`
 //!   for OpenCode 2, `pi.hosted_heads.cache_policy` for Pi. Without it, `plan.cache` and a
 //!   top-level `cache` are refused by name, as before, and every answer's `cache` is
-//!   `null`. Claude Code declares none: no auth plugin writes its requests.
+//!   `null`. Claude Code declares it for Anthropic whenever its host runs: its gateway
+//!   writes each request itself, applies the run's lifetime to the request's cache markers
+//!   and reports the touches (`claude_code::gateway::render::apply_cache_ttl`).
 use super::*;
 use cortexkit_role_llm_runner::cache::{self, Cache, ErrorBody};
 
@@ -284,7 +286,7 @@ impl Runner {
     /// Whether the configuration lists `provider` as one whose auth plugin, in a session on
     /// `harness`, reads the session's request and reports its cache touches. Only then does
     /// a model request to it get the request, and only then can the runner's clock prove
-    /// its cache expired. Claude Code's sessions never qualify.
+    /// its cache expired. On Claude Code the gateway does both itself.
     pub(crate) fn lists_cache_provider(&self, harness: &str, provider: &str) -> bool {
         self.cache
             .providers

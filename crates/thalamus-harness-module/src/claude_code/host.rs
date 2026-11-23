@@ -1033,6 +1033,11 @@ impl ClaudeCodeHost {
     /// The runner this host reports to.
     pub fn attach_runner(&self, runner: &Arc<Runner>) {
         let _ = self.runner.set(Arc::downgrade(runner));
+        // The gateway is the auth layer on this host: it applies each run's cache lifetime
+        // to the requests it forwards and reports the cache touches their responses make
+        // (`gateway::render::apply_cache_ttl`, `response_usage`), so Claude Code sessions
+        // take a cache policy and their compaction Setup can list `cache_expired`.
+        runner.declare_cache_policy(super::HARNESS, &[PROVIDER.to_owned()]);
         if let Err(error) = self.billing.refresh_owner_sessions(|reference| {
             runner
                 .session(reference)
@@ -3568,6 +3573,11 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             max_tokens: limits.max_output_tokens,
             generation: surface["generation"].as_u64(),
             effort_keeps_cache: runner.run_keeps_cache_on_effort(session_ref),
+            cache_ttl: runner
+                .request_cache(session_ref)
+                .ok()
+                .flatten()
+                .and_then(|cache| cache.ttl),
         })
     }
 
@@ -3734,12 +3744,40 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(session) = self.by_reference(session_ref) else {
             return;
         };
-        let mut kept = session.reasoning.lock().unwrap_or_else(|p| p.into_inner());
-        kept.retain(|(seen, _)| seen != message);
-        kept.push_back((message.to_owned(), usage.reasoning_tokens));
-        while kept.len() > REASONING_KEPT {
-            kept.pop_front();
+        {
+            let mut kept = session.reasoning.lock().unwrap_or_else(|p| p.into_inner());
+            kept.retain(|(seen, _)| seen != message);
+            kept.push_back((message.to_owned(), usage.reasoning_tokens));
+            while kept.len() > REASONING_KEPT {
+                kept.pop_front();
+            }
         }
+        // A response that read or wrote the prompt cache dates it, at the lifetime the
+        // gateway gave the request's markers: 1 hour on a `long` run, otherwise Claude
+        // Code's own 5 minutes. That's the clock that proves `cache_expired`.
+        let touched = usage.cache_read_input_tokens.unwrap_or(0) > 0
+            || usage.cache_creation_input_tokens.unwrap_or(0) > 0;
+        let Some(runner) = self.runner().filter(|_| touched) else {
+            return;
+        };
+        use cortexkit_role_llm_runner::cache::Ttl;
+        let ttl_ms: u64 = match runner
+            .request_cache(session_ref)
+            .ok()
+            .flatten()
+            .and_then(|cache| cache.ttl)
+        {
+            Some(Ttl::Long) => 3_600_000,
+            Some(Ttl::None) => return,
+            // `short`, no policy, or a lifetime this build doesn't know: the gateway kept
+            // Claude Code's own 5-minute markers.
+            _ => 300_000,
+        };
+        runner.take_cache_report(
+            session_ref,
+            &json!({"kind": "cache_touch", "at": self.now_ms(),
+                "ttl_ms": ttl_ms, "source": "response"}),
+        );
     }
 
     fn forwarded(&self, session_ref: &str, generation: u64) {
