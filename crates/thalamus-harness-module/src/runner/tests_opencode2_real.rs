@@ -8124,7 +8124,9 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
         &rig,
         "POST",
         &format!("/api/session/{}/model", handle.id.0),
-        Some(&json!({"model": {"providerID": "claude", "id": "claude-opus-5-5", "variant": "low"}})),
+        Some(
+            &json!({"model": {"providerID": "claude", "id": "claude-opus-5-5", "variant": "low"}}),
+        ),
     );
     assert!(switched.is_null(), "{switched}");
 
@@ -8163,11 +8165,7 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
     assert_image(&before);
 
     // A fresh server, whose plugin has seen no request with an image yet.
-    let original_pid = rig
-        .running
-        .server_pid()
-        .await
-        .expect("the original server");
+    let original_pid = rig.running.server_pid().await.expect("the original server");
     rig.restart().await;
     let fresh_pid = rig
         .running
