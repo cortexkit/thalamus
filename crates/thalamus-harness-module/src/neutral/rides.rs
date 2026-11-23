@@ -59,7 +59,7 @@ pub fn detects(cache_expiry: bool) -> Vec<RideCause> {
 /// Request thinking mode, independent of the selected effort level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ThinkingMode {
+pub enum ThinkingMode {
     None,
     On,
     Adaptive,

@@ -69,6 +69,7 @@ pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 pub(crate) use pass_through::ANSWERED;
 #[cfg(feature = "test-support")]
 pub use pass_through::LAUNCH_KEY_HEADER;
+pub(crate) use render::thinking_mode;
 pub use render::{
     answers_to_tell, first_entry, fresh_result, turn_prompt, FreshResult, Note, Rendering,
     ResultSend, PLAN_TEXT_MISSING,
@@ -515,11 +516,12 @@ pub trait GatewaySessions: Send + Sync {
     /// plan, its applied view's render epoch and version (`None` before the provider's
     /// first view), `None` when the session's plan names no compaction provider, or the
     /// code the runner refused the step with, which it has already recorded against the
-    /// run.
+    /// run. `thinking` is the thinking mode the request sends ([`render::thinking_mode`]).
     async fn compaction_step(
         &self,
         _session_ref: &str,
         _at_ms: u64,
+        _thinking: crate::runner::ThinkingMode,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         Ok(None)
     }

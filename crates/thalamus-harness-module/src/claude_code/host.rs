@@ -1452,6 +1452,7 @@ impl ClaudeCodeHost {
         &self,
         session_ref: &str,
         at_ms: u64,
+        thinking: crate::runner::ThinkingMode,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         let runner = self.runner().ok_or("the runner isn't attached")?;
         let surface = runner
@@ -1466,7 +1467,7 @@ impl ClaudeCodeHost {
             .unwrap_or_default()
             .to_owned();
         match runner
-            .compaction_step(
+            .compaction_step_with_thinking_mode(
                 session_ref,
                 &digest,
                 Some((&system, &surface["tools"])),
@@ -1474,6 +1475,7 @@ impl ClaudeCodeHost {
                 // A plan change goes in effect between runs on this host, never offered
                 // at a run's first request.
                 None,
+                Some(thinking),
             )
             .await
         {
@@ -1689,8 +1691,15 @@ impl ClaudeCodeHost {
         let form = note_form(Protocol::AnthropicMessages, request.model);
         runner
             // The runner's own run state decides (`RunStart::Runner`): the prompt has landed
-            // and `run_first_request` checked this is the run's first request.
-            .run_start_reconcile(reference, Some(&route), form, RunStart::Runner)
+            // and `run_first_request` checked this is the run's first request. The request's
+            // own thinking mode decides whether an effort change lost the cache.
+            .run_start_reconcile_with_thinking_mode(
+                reference,
+                Some(&route),
+                form,
+                RunStart::Runner,
+                Some(super::gateway::thinking_mode(request.body)),
+            )
             .await?;
         let first = First::Transcript {
             mid: super::gateway::first_entry(request.sent),
@@ -3556,6 +3565,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             answers,
             max_tokens: limits.max_output_tokens,
             generation: surface["generation"].as_u64(),
+            effort_keeps_cache: runner.run_keeps_cache_on_effort(session_ref),
         })
     }
 
@@ -3884,8 +3894,9 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         &self,
         session_ref: &str,
         at_ms: u64,
+        thinking: crate::runner::ThinkingMode,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
-        ClaudeCodeHost::compaction_step(self, session_ref, at_ms).await
+        ClaudeCodeHost::compaction_step(self, session_ref, at_ms, thinking).await
     }
 
     async fn render_failed(

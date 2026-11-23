@@ -545,7 +545,9 @@ const PER_MESSAGE_EFFORT_BETAS: [&str; 2] = [
 ];
 
 /// The effort a fork's question on `base` runs at: `hint`'s when it is below the effort the
-/// head's request had (its top-level `output_config.effort`), the request went with a
+/// head's request ran at (its last control message's, else its top-level
+/// `output_config.effort`: on a model that keeps its cache across effort changes the
+/// gateway pins the top-level one, `render::pin_effort`), the request went with a
 /// per-message effort beta, and, when the model lowers only under adaptive thinking, the
 /// request's thinking was adaptive. `None` keeps the head's effort.
 fn lowered(base: &KeptRequest, hint: Hint) -> Option<ForkEffort> {
@@ -569,8 +571,11 @@ fn lowered(base: &KeptRequest, hint: Hint) -> Option<ForkEffort> {
     {
         return None;
     }
-    let head = member("output_config")?;
-    let head = EFFORTS.iter().position(|e| head["effort"] == *e)?;
+    let head = super::render::control_efforts(&base.body)
+        .pop()
+        .map(Value::String)
+        .or_else(|| member("output_config").map(|config| config["effort"].clone()))?;
+    let head = EFFORTS.iter().position(|e| head == *e)?;
     let wanted = serde_json::to_value(hint.effort).ok()?;
     let wanted_at = EFFORTS.iter().position(|e| wanted == *e)?;
     (wanted_at < head).then_some(hint.effort)

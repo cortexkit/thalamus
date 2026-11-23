@@ -274,6 +274,7 @@ impl GatewaySessions for Sessions {
         &self,
         _session_ref: &str,
         _at_ms: u64,
+        _thinking: crate::runner::ThinkingMode,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         self.step
             .lock()
@@ -1784,6 +1785,7 @@ fn compacting(sessions: &Sessions, captured: &Captured) {
         answers: Vec::new(),
         max_tokens: None,
         generation: None,
+        effort_keeps_cache: false,
     });
     let mut items = Vec::new();
     let mut known = sessions.known.lock().unwrap();
@@ -2137,7 +2139,7 @@ pub(crate) async fn measured_compaction_step(
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
     let (plan, render_epoch, _) = sessions
-        .compaction_step(session, at_ms)
+        .compaction_step(session, at_ms, render::thinking_mode(body))
         .await
         .map_err(|code| format!("the runner refused the step: {code}"))?
         .ok_or("the session's plan names no compaction provider")?;
@@ -2187,6 +2189,7 @@ pub(crate) async fn compaction_step_body(
         answers: Vec::new(),
         max_tokens: None,
         generation: None,
+        effort_keeps_cache: false,
     };
     compaction::messages(sessions, hosted, body, &rendering)
         .await

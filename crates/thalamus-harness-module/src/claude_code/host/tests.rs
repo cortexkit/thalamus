@@ -2259,7 +2259,10 @@ async fn a_plan_naming_a_compaction_provider_is_admitted_on_claude_code() {
     let (file, _) = crate::claude_code::journal::compaction_tests::compacted();
     let session = compacted_session(&host, dir.path(), &file);
     assert!(!host.compacts("ref"));
-    assert!(host.compaction_step("ref", 1).await.is_err());
+    assert!(host
+        .compaction_step("ref", 1, crate::runner::ThinkingMode::Adaptive)
+        .await
+        .is_err());
     let marker = WrittenMarker {
         id: "m1".into(),
         checkpoint: 7,

@@ -402,7 +402,11 @@ async fn restored(
         .map(Message::parse)
         .collect::<Result<Vec<_>, _>>()?;
     spent.prepare = lap(&mut mark);
-    let (plan, render_epoch, view_version) = match sessions.compaction_step(session, now_ms()).await {
+    let thinking = super::render::thinking_mode(&body);
+    let (plan, render_epoch, view_version) = match sessions
+        .compaction_step(session, now_ms(), thinking)
+        .await
+    {
         Ok(Some(plan)) => plan,
         Ok(None) if !marked => return Ok(None),
         Ok(None) => {
@@ -462,7 +466,10 @@ async fn rendered(
         if !moved {
             return Err(refuse(sessions, session, failed.why).await);
         }
-        match sessions.compaction_step(session, now_ms()).await {
+        match sessions
+            .compaction_step(session, now_ms(), super::render::thinking_mode(&ready.body))
+            .await
+        {
             Ok(Some((plan, render_epoch, view_version))) => {
                 ready.plan = plan;
                 ready.render_epoch = render_epoch;

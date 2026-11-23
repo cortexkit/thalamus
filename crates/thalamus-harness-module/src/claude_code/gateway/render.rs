@@ -108,6 +108,11 @@ pub struct Rendering {
     /// The plan generation `system` and `tools` belong to, when the host knows it: the
     /// module notes the request as handed over under it when the gateway forwards it.
     pub generation: Option<u64>,
+    /// The run's model keeps the provider's prompt cache across effort changes (the
+    /// catalog fact `capability.effort_change_cache`, which the runner froze when the run
+    /// started; llm-runner §9.3.6). The request-level effort then stays where the
+    /// request's first control message puts it ([`pin_effort`]).
+    pub effort_keeps_cache: bool,
 }
 
 /// A rendered request.
@@ -186,6 +191,9 @@ pub(super) fn render(
         }
     }
     let mut thinking_budget = None;
+    if rendering.effort_keeps_cache {
+        pin_effort(body, &top, &mut edits).map_err(walk)?;
+    }
     if let Some(max_tokens) = rendering.max_tokens {
         let cap = max_tokens.to_string().into_bytes();
         match scan::member(&top, "max_tokens") {
@@ -751,6 +759,83 @@ fn role_of(body: &[u8], message: &Span) -> Option<String> {
     scan::string(body, &scan::member(&fields, "role")?.value)
 }
 
+/// The thinking mode a request sends, from its top-level `thinking.type`. A request with
+/// no `thinking` member, or with `disabled`, runs without thinking. Changing it is a
+/// thinking-mode change, which loses the prompt cache on every model (llm-runner
+/// §9.3.6), so the runner compares it between a session's requests.
+pub(crate) fn thinking_mode(body: &[u8]) -> crate::runner::ThinkingMode {
+    use crate::runner::ThinkingMode;
+    let kind = scan::root(body)
+        .and_then(|root| scan::object(body, &root))
+        .ok()
+        .and_then(|top| {
+            let thinking = scan::member(&top, "thinking")?;
+            let fields = scan::object(body, &thinking.value).ok()?;
+            scan::string(body, &scan::member(&fields, "type")?.value)
+        });
+    match kind.as_deref() {
+        Some("adaptive") => ThinkingMode::Adaptive,
+        Some("enabled") => ThinkingMode::Enabled,
+        _ => ThinkingMode::Disabled,
+    }
+}
+
+/// The efforts the request's control messages name, in order. Claude Code puts a
+/// `role: system` message whose `output_config.effort` names the run's effort right after
+/// a run's prompt, on its session's first run and on every later run whose effort
+/// differs from the one before, and keeps each where it stood in later requests. Empty
+/// when the request has none, or its messages can't be walked.
+pub(super) fn control_efforts(body: &[u8]) -> Vec<String> {
+    let Some(top) = scan::root(body)
+        .and_then(|root| scan::object(body, &root))
+        .ok()
+    else {
+        return Vec::new();
+    };
+    let messages = scan::member(&top, "messages")
+        .filter(|messages| scan::is_array(body, &messages.value))
+        .and_then(|messages| scan::array(body, &messages.value).ok())
+        .unwrap_or_default();
+    messages
+        .iter()
+        .filter(|message| role_of(body, message).as_deref() == Some("system"))
+        .filter_map(|message| {
+            let fields = scan::object(body, message).ok()?;
+            let config = scan::member(&fields, "output_config")?;
+            let config = scan::object(body, &config.value).ok()?;
+            scan::string(body, &scan::member(&config, "effort")?.value)
+        })
+        .collect()
+}
+
+/// Keep the request-level effort where the request's first control message puts it.
+///
+/// Claude Code also sets the request-level `output_config.effort` to each run's effort.
+/// Anthropic's per-message effort documentation says a change of that member can
+/// invalidate the cached prefix, while a change made by a control message keeps it. Every
+/// run's effort is already stated by a control message, the first standing right after
+/// the session's first prompt, so the request-level effort covers nothing the control
+/// messages don't: pinning it to the first one changes no effort the model runs at. A
+/// request with no control message, or none naming an effort, is left as Claude Code
+/// wrote it.
+fn pin_effort(body: &[u8], top: &[scan::Member], edits: &mut Edits) -> Result<(), Malformed> {
+    let Some(first) = control_efforts(body).into_iter().next() else {
+        return Ok(());
+    };
+    let Some(config) =
+        scan::member(top, "output_config").filter(|config| scan::is_object(body, &config.value))
+    else {
+        return Ok(());
+    };
+    let members = scan::object(body, &config.value)?;
+    if let Some(effort) = scan::member(&members, "effort") {
+        if scan::string(body, &effort.value).as_deref() != Some(first.as_str()) {
+            edits.replace(effort.value.clone(), encoded(&first));
+        }
+    }
+    Ok(())
+}
+
 /// A text block holding `text`.
 pub(super) fn text_block(text: &str) -> Vec<u8> {
     let mut block = br#"{"type":"text","text":"#.to_vec();
@@ -821,6 +906,7 @@ mod tests {
             answers: Vec::new(),
             max_tokens: None,
             generation: None,
+            effort_keeps_cache: false,
         }
     }
 
@@ -971,6 +1057,56 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    /// On a model that keeps its cache across effort changes, the request-level effort is
+    /// pinned to the first control message's, and only those bytes change: Claude Code's
+    /// later control messages carry each run's own effort. Without the fact, or without a
+    /// control message, the request goes out as written. The shape is what Claude Code
+    /// 2.1.330 sent on a session's run at a new effort (the `effort_cache` real test).
+    #[test]
+    fn a_cache_keeping_model_keeps_the_request_level_effort() {
+        let body = |top: &str, controls: bool| {
+            let control = |effort: &str| {
+                if controls {
+                    format!(
+                        r#",{{"role":"system","content":[],"output_config":{{"effort":"{effort}"}}}}"#
+                    )
+                } else {
+                    String::new()
+                }
+            };
+            format!(
+                r#"{{"model":"m","system":[{{"type":"text","text":{}}}],"messages":[{{"role":"user","content":"one"}}{},{{"role":"assistant","content":"a"}},{{"role":"user","content":"two"}}{}],"thinking":{{"type":"adaptive"}},"output_config":{{"effort":"{top}"}}}}"#,
+                serde_json::to_string(LAUNCH).unwrap(),
+                control("medium"),
+                control("high")
+            )
+        };
+        let keeps = |keeps| Rendering {
+            effort_keeps_cache: keeps,
+            ..rendering(LAUNCH, Vec::new())
+        };
+        let (out, _) = rendered(&body("high", true), &keeps(true)).unwrap();
+        assert_eq!(out, body("medium", true));
+        let (out, _) = rendered(&body("high", true), &keeps(false)).unwrap();
+        assert_eq!(out, body("high", true));
+        let (out, _) = rendered(&body("high", false), &keeps(true)).unwrap();
+        assert_eq!(out, body("high", false));
+        assert_eq!(
+            control_efforts(body("low", true).as_bytes()),
+            ["medium", "high"]
+        );
+        // The thinking mode is read from the same request: adaptive here, and a request
+        // without thinking runs disabled.
+        assert_eq!(
+            thinking_mode(body("low", true).as_bytes()),
+            crate::runner::ThinkingMode::Adaptive
+        );
+        assert_eq!(
+            thinking_mode(br#"{"model":"m","messages":[]}"#),
+            crate::runner::ThinkingMode::Disabled
+        );
     }
 
     /// A session's output cap replaces the `max_tokens` Claude Code wrote, and only those

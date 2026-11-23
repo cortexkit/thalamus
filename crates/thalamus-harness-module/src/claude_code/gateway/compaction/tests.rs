@@ -101,6 +101,7 @@ impl GatewaySessions for Host {
         &self,
         _session_ref: &str,
         _at_ms: u64,
+        _thinking: crate::runner::ThinkingMode,
     ) -> Result<Option<(HostPlan, u32, Option<u64>)>, String> {
         let epoch = self.epoch.lock().unwrap().unwrap_or(1);
         self.step
@@ -161,6 +162,7 @@ fn rendering() -> Rendering {
         answers: Vec::new(),
         max_tokens: None,
         generation: None,
+        effort_keeps_cache: false,
     }
 }
 

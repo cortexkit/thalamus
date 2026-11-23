@@ -162,6 +162,22 @@ impl Runner {
         let _ = self.effort_catalog.set(catalog);
     }
 
+    /// Whether the run `session_ref`'s next request belongs to froze
+    /// `capability.effort_change_cache` as true when it started. A host whose own
+    /// request path must hold the request-level effort steady for the cache (Claude
+    /// Code's gateway) reads it per request. False with no live run, no fact, or a store
+    /// that can't be read: the request then goes out as the host wrote it.
+    pub(crate) fn run_keeps_cache_on_effort(&self, session_ref: &str) -> bool {
+        let Ok(Some(session)) = self.session(session_ref) else {
+            return false;
+        };
+        self.request_run(session_ref, &session)
+            .ok()
+            .flatten()
+            .and_then(|run| run.effort_change_cache)
+            == Some(true)
+    }
+
     /// Intake must not wait on Fusiform or release the session lock to read it.
     /// An uncached fact stays absent, so a later effort change assumes the cache is lost.
     pub(super) fn person_effort_fact(&self, session: &SessionRecord) -> Option<bool> {

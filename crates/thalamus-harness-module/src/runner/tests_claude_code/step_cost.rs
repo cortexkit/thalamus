@@ -595,7 +595,7 @@ impl Measured {
         *mc.ride_view.lock().unwrap() = Some(json!(view_of(1)));
         let first = rig
             .host
-            .compaction_step(&reference, now_ms())
+            .compaction_step(&reference, now_ms(), crate::runner::ThinkingMode::Adaptive)
             .await
             .unwrap_or_else(|code| panic!("{size} entries: Setup's step was refused: {code}"));
         assert!(first.is_some(), "{size} entries: the step has a plan");
@@ -614,7 +614,7 @@ impl Measured {
         .await;
         assert_eq!(accepted["answer"], "accepted", "{accepted}");
         rig.host
-            .compaction_step(&reference, now_ms())
+            .compaction_step(&reference, now_ms(), crate::runner::ThinkingMode::Adaptive)
             .await
             .unwrap_or_else(|code| {
                 panic!("{size} entries: the step applying the view was refused: {code}")

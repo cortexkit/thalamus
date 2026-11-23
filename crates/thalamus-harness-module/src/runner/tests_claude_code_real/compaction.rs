@@ -327,7 +327,11 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     // steps are asked for here. The first sets the provider up.
     let step = rig
         .host
-        .compaction_step(&reference, rig.runner.now())
+        .compaction_step(
+            &reference,
+            rig.runner.now(),
+            crate::runner::ThinkingMode::Adaptive,
+        )
         .await
         .unwrap();
     assert!(step.is_some(), "the session's step has a plan");
@@ -359,7 +363,11 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
         .await;
     assert_eq!(accepted["answer"], "accepted", "{accepted}");
     rig.host
-        .compaction_step(&reference, rig.runner.now())
+        .compaction_step(
+            &reference,
+            rig.runner.now(),
+            crate::runner::ThinkingMode::Adaptive,
+        )
         .await
         .unwrap();
     assert_eq!(
