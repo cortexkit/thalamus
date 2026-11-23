@@ -408,9 +408,11 @@ pub(crate) fn opencode2_error(error: &Value) -> Value {
     json!({"name": name, "data": data})
 }
 
-/// An HTTP refusal as a run error, using the same status mapping on every host. `detail`
-/// keeps the provider's structured type/code; it does not supply a classification of its
-/// own. `reason` is Claude Code's structured terminal reason, which distinguishes its
+/// An HTTP refusal as a run error, using the same status mapping on every host. Only
+/// deadline and context-overflow failures have a specialized provider code; every other
+/// provider failure is `provider_error`, with its retry meaning carried by `class`.
+/// `detail` is only the provider's own structured type/code, never a code invented here.
+/// `reason` is Claude Code's structured terminal reason, which distinguishes its
 /// prompt-length 400 from other invalid requests.
 pub(crate) fn provider_status_error(
     status: u16,
@@ -420,14 +422,13 @@ pub(crate) fn provider_status_error(
 ) -> RunError {
     use cortexkit_role_llm_runner::errors::provider_codes as codes;
     let (class, code) = match status {
-        429 => ("transient", "rate_limit"),
-        529 => ("transient", "overloaded"),
+        429 | 529 => ("transient", codes::PROVIDER_ERROR),
         408 => ("transient", codes::RESPONSE_DEADLINE),
-        500..=599 => ("transient", "server_error"),
-        401 | 403 => ("auth_required", "authentication_failed"),
+        500..=599 => ("transient", codes::PROVIDER_ERROR),
+        401 | 403 => ("auth_required", codes::PROVIDER_ERROR),
         400 if reason == Some("prompt_too_long") => ("permanent", codes::CONTEXT_OVERFLOW),
-        400..=499 => ("permanent", "invalid_request"),
-        _ => ("provider", "api_error"),
+        400..=499 => ("permanent", codes::PROVIDER_ERROR),
+        _ => ("provider", codes::PROVIDER_ERROR),
     };
     let mut error = RunError::new(class, message, code);
     error.status = Some(status);
@@ -2918,7 +2919,10 @@ mod loop_tests {
             r#"429: {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
         );
         assert_eq!(limited.class, "transient");
-        assert_eq!(limited.provider_code, "rate_limit");
+        assert_eq!(
+            limited.provider_code,
+            cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
+        );
         assert_eq!(limited.status, Some(429));
         assert_eq!(
             limited.provider_detail_code.as_deref(),
@@ -2929,12 +2933,31 @@ mod loop_tests {
             r#"OpenAI API error (503): {"message":"upstream unavailable","type":"server_error","code":"upstream_unavailable"}"#,
         );
         assert_eq!(unavailable.class, "transient");
-        assert_eq!(unavailable.provider_code, "server_error");
+        assert_eq!(
+            unavailable.provider_code,
+            cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
+        );
         assert_eq!(unavailable.status, Some(503));
         assert_eq!(
             unavailable.provider_detail_code.as_deref(),
             Some("server_error")
         );
+
+        for error in [&limited, &unavailable] {
+            assert!(
+                cortexkit_role_llm_runner::errors::provider_codes::CODES
+                    .contains(&error.provider_code.as_str()),
+                "unnamed provider code: {error:?}"
+            );
+        }
+        let no_detail = provider_status_error(503, "unavailable".into(), None, None);
+        assert_eq!(
+            no_detail.provider_code,
+            cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
+        );
+        assert_eq!(no_detail.provider_detail_code, None);
+        assert!(cortexkit_role_llm_runner::errors::provider_codes::CODES
+            .contains(&no_detail.provider_code.as_str()));
 
         let retry = failed("Server requested 7s retry delay (max: 60s). 429: too many requests");
         assert_eq!(retry.class, "provider");

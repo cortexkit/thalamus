@@ -243,6 +243,69 @@ async fn a_completed_pi_run_never_falls_back_to_its_prompt() {
     );
 }
 
+/// Pi's own empty reply has the same empty content as a runner stand-in, but keeps its
+/// native id and host origin. It is still a real, unreported model step.
+#[tokio::test]
+async fn a_pi_native_empty_reply_is_not_a_runner_stand_in() {
+    let rig = Rig::named("pi-native-empty-reply").await;
+    let lineage = rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
+    let run_id = "pi-native-empty-reply";
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            let run: RunRecord = serde_json::from_value(json!({
+                "run_id":run_id,"lineage":lineage,"send_id":"","state":"active",
+                "start_message":"pi-native-empty-prompt"
+            }))
+            .unwrap();
+            tx.put_run_state(run_id, &run)?;
+            tx.bind_mid_owner("pi-native-empty-prompt", run_id, None)?;
+            tx.bind_mid_owner("pi-native-empty-answer", run_id, None)
+        })
+        .unwrap();
+    let mut answer = row("pi-native-empty-answer", "assistant", 2, Some("stop"));
+    answer["message"]["content"] = json!([]);
+    rig.send(&[row("pi-native-empty-prompt", "user", 1, None), answer])
+        .await;
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            let mut run: RunRecord = tx.run_state(run_id)?.unwrap();
+            assert!(tx
+                .run_facts(&lineage, run_id)?
+                .is_some_and(|facts| facts.final_assistant.is_some()));
+            run.state = "completed".into();
+            run.ended_at = Some(TEN_O_CLOCK + 3_000);
+            tx.put_run_state(run_id, &run)
+        })
+        .unwrap();
+    let result = rig
+        .call("run.result", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["final_message"]["mid"], "pi-native-empty-answer");
+    assert_eq!(result["final_message"]["text"], "");
+    assert_eq!(result["usage"]["steps"], 1);
+    assert_eq!(result["usage"]["unreported_steps"], 1);
+    let read = rig
+        .call(
+            "session.read",
+            json!({"from_ordinal":1,"limit":10,"include_display_facts":true}),
+        )
+        .await
+        .unwrap();
+    let entry = read["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(entry["mid"], "pi-native-empty-answer");
+    assert_eq!(entry["role"], "assistant");
+    assert_eq!(entry["message"]["message"]["content"], json!([]));
+    assert!(entry["message"].get("cortexkit_runner_entry").is_none());
+    assert_eq!(rig.entry("pi-native-empty-answer").origin, "host");
+    crate::runner::tests::record_host_parity_sample(
+        "pi-session-read-display-empty-native.json",
+        &read,
+    );
+}
+
 #[tokio::test]
 async fn step_message_id_matches_the_pi_reply_served_by_session_read() {
     let rig = Rig::new().await;
@@ -1337,7 +1400,12 @@ async fn a_pi_run_status_carries_the_classified_provider_error() {
         .unwrap();
     assert_eq!(status["state"], "error");
     assert_eq!(status["error"]["class"], "transient");
-    assert_eq!(status["error"]["provider_code"], "rate_limit");
+    assert_eq!(
+        status["error"]["provider_code"],
+        cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
+    );
+    assert!(cortexkit_role_llm_runner::errors::provider_codes::CODES
+        .contains(&status["error"]["provider_code"].as_str().unwrap()));
     assert_eq!(status["error"]["status"], 429);
     assert_eq!(status["error"]["provider_detail_code"], "rate_limit_error");
     crate::runner::tests::record_host_parity_sample("pi-run-status-provider-error.json", &status);

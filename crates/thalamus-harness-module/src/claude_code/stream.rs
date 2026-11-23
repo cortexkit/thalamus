@@ -346,16 +346,18 @@ mod tests {
                 other => panic!("a failed turn, not {other:?}"),
             }
         };
+        use cortexkit_role_llm_runner::errors::provider_codes as codes;
         for (status, class, code) in [
-            (429, "transient", "rate_limit"),
-            (529, "transient", "overloaded"),
-            (500, "transient", "server_error"),
-            (503, "transient", "server_error"),
-            (408, "transient", "response_deadline"),
-            (401, "auth_required", "authentication_failed"),
-            (403, "auth_required", "authentication_failed"),
-            (400, "permanent", "invalid_request"),
-            (404, "permanent", "invalid_request"),
+            (429, "transient", codes::PROVIDER_ERROR),
+            (529, "transient", codes::PROVIDER_ERROR),
+            (500, "transient", codes::PROVIDER_ERROR),
+            (503, "transient", codes::PROVIDER_ERROR),
+            (408, "transient", codes::RESPONSE_DEADLINE),
+            (401, "auth_required", codes::PROVIDER_ERROR),
+            (403, "auth_required", codes::PROVIDER_ERROR),
+            (400, "permanent", codes::PROVIDER_ERROR),
+            (404, "permanent", codes::PROVIDER_ERROR),
+            (302, "provider", codes::PROVIDER_ERROR),
         ] {
             let error = failed(json!({"api_error_status": status}));
             assert_eq!(
@@ -364,6 +366,7 @@ mod tests {
                 "status {status}"
             );
             assert_eq!(error.status, Some(status));
+            assert!(codes::CODES.contains(&error.provider_code.as_str()));
             assert_eq!(error.provider_detail_code.as_deref(), Some("api_error"));
             assert_eq!(error.retry_after_secs, None);
             assert!(error.message.starts_with("API Error"), "{}", error.message);
@@ -374,6 +377,7 @@ mod tests {
             (long.class.as_str(), long.provider_code.as_str()),
             ("permanent", "context_overflow")
         );
+        assert!(codes::CODES.contains(&long.provider_code.as_str()));
         assert_eq!(
             long.provider_detail_code.as_deref(),
             Some("prompt_too_long")
@@ -400,6 +404,9 @@ mod tests {
             assert_eq!(error.message, "Prompt is too long");
             assert_eq!(error.status, None);
         }
+        let no_detail = failed(json!({"api_error_status": 503, "terminal_reason": ""}));
+        assert_eq!(no_detail.provider_detail_code, None);
+        assert_eq!(no_detail.provider_code, codes::PROVIDER_ERROR);
         // Claude Code's typed kind, or else the server's own code, is the finer detail.
         let spent = failed(
             json!({"api_error_status": 429, "api_error": "usage_limit_reached",
