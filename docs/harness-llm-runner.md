@@ -1149,7 +1149,10 @@ Code does something of its own. The conformance kit runs against it with
   row for its last step, the run-sealing write records an empty assistant entry in the
   runner index. `run.result` names that entry with empty text, and `session.read` serves
   it; the native transcript, later model requests and compaction views do not gain a
-  message. The kit's `run_result_completed_no_text_is_empty` checks this rule.
+  message, and the stand-in adds no model step or usage. A run sealed before its rows
+  arrive gets no stand-in. If a real reply is attributed after one was written, the real
+  reply becomes `final_message`; the empty entry remains in history before it, still
+  without step usage. The kit's `run_result_completed_no_text_is_empty` checks this rule.
 - **Tool results with media.** The default read serves a tool result holding an image as
   the one text its parts make, each image's marker in its place, as on OpenCode 2. A
   result whose model-visible bytes pass 64 KiB is discarded as `tool_result_too_large` on

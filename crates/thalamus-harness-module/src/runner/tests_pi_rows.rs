@@ -175,7 +175,6 @@ fn row(id: &str, role: &str, second: u32, stop: Option<&str>) -> Value {
 #[tokio::test]
 async fn a_completed_pi_run_never_falls_back_to_its_prompt() {
     let rig = Rig::named("pi-final-without-host-row").await;
-    rig.send(&[row("pi-prompt", "user", 1, None)]).await;
     let lineage = rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
     let run_id = "pi-final-without-host-row";
     rig.runner
@@ -188,6 +187,16 @@ async fn a_completed_pi_run_never_falls_back_to_its_prompt() {
             .unwrap();
             tx.put_run_state(run_id, &run)?;
             tx.bind_mid_owner("pi-prompt", run_id, None)
+        })
+        .unwrap();
+    rig.send(&[row("pi-prompt", "user", 1, None)]).await;
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            assert!(tx
+                .run_facts(&lineage, run_id)?
+                .is_some_and(|facts| facts.start.is_some()));
+            Ok(())
         })
         .unwrap();
     rig.runner
@@ -205,6 +214,10 @@ async fn a_completed_pi_run_never_falls_back_to_its_prompt() {
         .await
         .unwrap();
     assert_eq!(result["final_message"]["text"], "", "{result}");
+    assert_eq!(result["usage"]["steps"], 0);
+    assert_eq!(result["usage"]["unreported_steps"], 0);
+    let head = rig.call("session.head", json!({})).await.unwrap();
+    assert!(head["usage"].is_null(), "{head}");
     crate::runner::tests::record_host_parity_sample("pi-run-result.json", &result);
     assert_ne!(result["final_message"]["mid"], "pi-prompt");
     assert!(

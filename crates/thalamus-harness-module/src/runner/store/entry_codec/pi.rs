@@ -65,6 +65,7 @@ impl EntryCodec for Pi {
                 u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
             });
         let assistant = role == Some("assistant");
+        let runner = value[crate::runner::request_rides::RUNNER_ENTRY_KEY] == true;
         let message = &value["message"];
         let stop = assistant.then(|| message["stopReason"].as_str()).flatten();
         let errored = matches!(stop, Some("error" | "aborted"));
@@ -80,20 +81,15 @@ impl EntryCodec for Pi {
             // unset. Protocol-4 batch items, not journal tree links, supply the
             // previous message on the active path.
             parent_mid: None,
-            // Every entry Pi stored is the host's. `runner` marks an entry the runner holds
-            // and Pi doesn't, built in Pi's shape: a send delivered with a tool result
-            // (`runner::request_rides`), which also says how it was delivered.
-            origin: if value[crate::runner::request_rides::RUNNER_ENTRY_KEY] == true {
-                "runner"
-            } else {
-                "host"
-            },
+            // Runner-only entries (a delivered send or an empty final stand-in) have no
+            // native row to fetch. A final stand-in is not another model step.
+            origin: if runner { "runner" } else { "host" },
             delivered_as: serde_json::from_value::<
                 cortexkit_role_llm_runner::delivery_order::EntryDelivery,
             >(value[super::opencode2::DELIVERY_KEY].clone())
             .ok()
             .and_then(|delivered| serde_json::to_string(&delivered).ok()),
-            native: value[crate::runner::request_rides::RUNNER_ENTRY_KEY] != true,
+            native: !runner,
             semantic_digest: content_digest(value),
             content_digest: content_digest(value),
             native_parts: parts.map(|parts| {
@@ -114,8 +110,8 @@ impl EntryCodec for Pi {
                 errored,
                 // Pi's own reason, as written; `finish::normalize("pi-ai", …)` reads it.
                 finish: stop.map(str::to_owned),
-                step: assistant && stop.is_some(),
-                completed_step: assistant && stop.is_some() && !errored,
+                step: assistant && stop.is_some() && !runner,
+                completed_step: assistant && stop.is_some() && !errored && !runner,
                 provider: message["provider"].as_str().unwrap_or_default().to_owned(),
                 model: message["model"].as_str().unwrap_or_default().to_owned(),
                 variant: None,

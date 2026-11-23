@@ -217,6 +217,10 @@ async fn a_completed_run_without_a_host_reply_records_an_empty_final_assistant()
         .unwrap();
     assert_eq!(result["state"], "completed");
     assert_eq!(result["final_message"]["text"], "");
+    assert_eq!(result["usage"]["steps"], 0);
+    assert_eq!(result["usage"]["unreported_steps"], 0);
+    let head = f.call(&binding, "session.head", json!({})).await.unwrap();
+    assert!(head["usage"].is_null(), "{head}");
     record_host_parity_sample("opencode2-run-result-empty.json", &result);
     let read = f
         .call(

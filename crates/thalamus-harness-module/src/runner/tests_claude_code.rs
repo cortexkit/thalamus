@@ -2898,6 +2898,10 @@ async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_e
             // the turn without recording its last reply, so sealing the run records an
             // empty assistant entry instead of leaving a malformed completed result.
             assert_eq!(result["final_message"]["text"], "", "{result}");
+            assert_eq!(result["usage"]["steps"], 0);
+            assert_eq!(result["usage"]["unreported_steps"], 0);
+            let head = rig.call("session.head", json!({})).await;
+            assert!(head["usage"].is_null(), "{head}");
             super::tests::record_host_parity_sample("claude-code-run-result.json", &result);
             let read = rig
                 .call("session.read", json!({"from_ordinal":1,"limit":50}))

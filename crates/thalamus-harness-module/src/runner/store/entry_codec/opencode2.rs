@@ -109,6 +109,7 @@ impl EntryCodec for OpenCode2 {
         super::DECODES.set(super::DECODES.get() + 1);
         let role = model_role(value);
         let assistant = role == Some("assistant");
+        let runner = value["metadata"][crate::runner::request_rides::RUNNER_ENTRY_KEY] == true;
         let created = value["time"]["created"].as_u64();
         let completed = value["time"]["completed"].is_number();
         let error = value.get("error").is_some_and(|error| !error.is_null());
@@ -127,14 +128,9 @@ impl EntryCodec for OpenCode2 {
             mid: created.and(value["id"].as_str()),
             role,
             parent_mid: None,
-            // Every row OpenCode stored, the runner's delivered prompts included, is the
-            // host's. `runner` marks an entry the runner holds and the host doesn't: a
-            // send delivered with a tool result (`runner::request_rides`).
-            origin: if value["metadata"][crate::runner::request_rides::RUNNER_ENTRY_KEY] == true {
-                "runner"
-            } else {
-                "host"
-            },
+            // Runner-only entries (a delivered send or an empty final stand-in) have no
+            // native row to fetch. A final stand-in is not another model step.
+            origin: if runner { "runner" } else { "host" },
             semantic_digest: content_digest(value),
             content_digest: content_digest(value),
             delivered_as,
@@ -155,8 +151,8 @@ impl EntryCodec for OpenCode2 {
                 assistant,
                 errored: error,
                 finish: finish.map(str::to_owned),
-                step: assistant && completed,
-                completed_step: assistant && completed && !error,
+                step: assistant && completed && !runner,
+                completed_step: assistant && completed && !error && !runner,
                 provider: value["model"]["providerID"]
                     .as_str()
                     .unwrap_or_default()
@@ -172,8 +168,7 @@ impl EntryCodec for OpenCode2 {
             } else {
                 created
             },
-            native: delivery["mode"] != "tool_result"
-                && value["metadata"][crate::runner::request_rides::RUNNER_ENTRY_KEY] != true,
+            native: delivery["mode"] != "tool_result" && !runner,
             // OpenCode writes a model or folder switch as its own row the model sees as a
             // user turn; nobody took a turn with it.
             turn: !matches!(

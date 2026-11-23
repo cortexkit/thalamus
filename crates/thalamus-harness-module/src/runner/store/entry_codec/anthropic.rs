@@ -56,6 +56,9 @@ impl EntryCodec for Anthropic {
         super::DECODES.set(super::DECODES.get() + 1);
         let role = value["role"].as_str();
         let assistant = role == Some("assistant");
+        // A runner-only final stand-in has no provider step to count and no native body
+        // for the harness to serve later.
+        let runner = value[crate::runner::request_rides::RUNNER_ENTRY_KEY] == true;
         DecodedEntry {
             codec: &Anthropic,
             value,
@@ -63,11 +66,7 @@ impl EntryCodec for Anthropic {
             mid: None,
             role,
             parent_mid: None,
-            origin: if value[crate::runner::request_rides::RUNNER_ENTRY_KEY] == true {
-                "runner"
-            } else {
-                "host"
-            },
+            origin: if runner { "runner" } else { "host" },
             semantic_digest: content_digest(value),
             content_digest: content_digest(value),
             delivered_as: None,
@@ -91,8 +90,8 @@ impl EntryCodec for Anthropic {
                 assistant,
                 errored: false,
                 finish: None,
-                step: assistant,
-                completed_step: assistant,
+                step: assistant && !runner,
+                completed_step: assistant && !runner,
                 provider: String::new(),
                 model: String::new(),
                 variant: None,
@@ -104,7 +103,7 @@ impl EntryCodec for Anthropic {
             // these for a person's turn: nobody types into a hosted Claude Code session.
             created: 0,
             finished_at: None,
-            native: value[crate::runner::request_rides::RUNNER_ENTRY_KEY] != true,
+            native: !runner,
             turn: is_turn(value),
         }
     }

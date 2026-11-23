@@ -341,3 +341,113 @@ async fn the_sessions_usage_adds_every_run_since_its_first() {
         assert!(model.get("reasoning_tokens").is_none(), "{model}");
     }
 }
+
+/// A terminal record written before any of its rows were taken in is not evidence that the
+/// host had no reply. Intake attributes the real reply to the run without an empty stand-in.
+#[tokio::test]
+async fn a_run_sealed_before_intake_writes_no_empty_answer() {
+    let user = says("user", "seal before intake");
+    let mut script = Script::default();
+    script.prompt(&user).reply(
+        "msg_before_intake",
+        vec![json!({"type":"text","text":"real reply"})],
+        vec![],
+        "end_turn",
+        SPENT,
+    );
+    let rig = Rig::new("").await;
+    own_turn(&rig, &user, "sealed-before-intake");
+    assert!(!rig
+        .runner
+        .stored_mids(&rig.reference())
+        .unwrap()
+        .iter()
+        .any(|mid| mid.starts_with("thalamus-final-")));
+    let lines: Vec<String> = script.text().lines().map(str::to_owned).collect();
+    rig.append(&lines);
+    rig.catch_up().await;
+    let result = rig
+        .call("run.result", json!({"run_id":"sealed-before-intake"}))
+        .await;
+    assert_eq!(result["final_message"]["mid"], "msg_before_intake");
+    assert_eq!(result["usage"]["steps"], 1);
+    assert_eq!(result["usage"]["unreported_steps"], 0);
+    let read = rig
+        .call("session.read", json!({"from_ordinal":1,"limit":50}))
+        .await;
+    assert!(!read["messages"].as_array().unwrap().iter().any(|entry| {
+        entry["mid"]
+            .as_str()
+            .is_some_and(|mid| mid.starts_with("thalamus-final-"))
+    }));
+}
+
+/// If a real reply arrives after the empty stand-in, the real reply becomes the answer.
+/// The stand-in stays as an empty history entry but is not another model step.
+#[tokio::test]
+async fn a_late_real_reply_supersedes_the_empty_answer_without_adding_usage() {
+    let user = says("user", "late reply");
+    let mut initial = Script::default();
+    initial.prompt(&user);
+    let rig = Rig::new(&initial.text()).await;
+    own_fact_turn(&rig, &user);
+    rig.catch_up().await;
+    let run_id = "facts-run";
+    rig.runner
+        .store
+        .write(&rig.reference(), |tx| {
+            let mut run: RunRecord = tx.run_state(run_id)?.unwrap();
+            run.state = "completed".into();
+            run.ended_at = Some(2_000);
+            tx.put_run_state(run_id, &run)
+        })
+        .unwrap();
+    let sealed = rig.call("run.result", json!({"run_id":run_id})).await;
+    assert!(
+        sealed["final_message"]["mid"]
+            .as_str()
+            .is_some_and(|mid| mid.starts_with("thalamus-final-")),
+        "{sealed}"
+    );
+    assert_eq!(sealed["usage"]["steps"], 0);
+    assert_eq!(sealed["usage"]["unreported_steps"], 0);
+
+    let late = json!({"type":"assistant","timestamp":"2026-01-01T00:00:02.000Z",
+        "requestRef":"request-1",
+        "message":{"id":"msg_late_real_reply","role":"assistant","model":"claude-haiku-5-5",
+            "content":[{"type":"text","text":"late but real"}],"stop_reason":"end_turn",
+            "usage":{"input_tokens":10,"cache_read_input_tokens":0,
+                "cache_creation_input_tokens":0,"output_tokens":2}}});
+    let lines = vec![late.to_string()];
+    rig.append(&lines);
+    rig.catch_up().await;
+    let result = rig.call("run.result", json!({"run_id":run_id})).await;
+    assert_eq!(result["final_message"]["mid"], "msg_late_real_reply");
+    assert_eq!(result["final_message"]["text"], "late but real");
+    assert_eq!(result["usage"]["steps"], 1, "{result}");
+    assert_eq!(result["usage"]["unreported_steps"], 0, "{result}");
+    assert_eq!(result["usage"]["input_tokens"], 10);
+    assert_eq!(result["usage"]["output_tokens"], 2);
+    let head = rig.call("session.head", json!({})).await;
+    assert_eq!(head["usage"]["steps"], 1, "{head}");
+    assert_eq!(head["usage"]["unreported_steps"], 0, "{head}");
+
+    let read = rig
+        .call("session.read", json!({"from_ordinal":1,"limit":50}))
+        .await;
+    let entries = read["messages"].as_array().unwrap();
+    let empty = entries
+        .iter()
+        .find(|entry| {
+            entry["mid"]
+                .as_str()
+                .is_some_and(|mid| mid.starts_with("thalamus-final-"))
+        })
+        .expect("the empty entry stays readable before the late reply");
+    let real = entries
+        .iter()
+        .find(|entry| entry["mid"] == "msg_late_real_reply")
+        .unwrap();
+    assert!(empty["ordinal"].as_u64() < real["ordinal"].as_u64());
+    assert_eq!(empty["message"]["content"], json!([]));
+}

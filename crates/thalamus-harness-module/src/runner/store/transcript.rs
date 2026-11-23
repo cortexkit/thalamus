@@ -258,12 +258,17 @@ impl Tx<'_> {
         session: &SessionRecord,
         run: &RunRecord,
     ) -> rusqlite::Result<()> {
-        if self
-            .run_facts(&run.lineage, &run.run_id)?
-            .is_some_and(|facts| facts.final_assistant.is_some())
+        let Some(facts) = self.run_facts(&run.lineage, &run.run_id)? else {
+            // A terminal record can precede intake during recovery. Its rows, including a
+            // real reply, are attributed later; that is not evidence for an empty answer.
+            return Ok(());
+        };
+        if facts.final_assistant.is_some() || (facts.start.is_none() && facts.last_entry.is_none())
         {
             return Ok(());
         }
+        // If a real reply is attributed after this write, the newer reply becomes the
+        // answer. The empty entry stays readable before it but is never a model step.
         let digest = Sha256::digest(run.run_id.as_bytes());
         let hex: String = digest[..12]
             .iter()
