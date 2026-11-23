@@ -80,6 +80,19 @@ pub(crate) fn send(prompt: &str, send_id: &str) -> Value {
     json!({"prompt": prompt, "send_id": send_id, "model": {"provider": "anthropic", "model": "claude-opus-5"}})
 }
 
+/// Write a reader sample only when the recording job names its output directory. Ordinary
+/// test runs have no filesystem side effects outside their own fixtures.
+pub(super) fn record_host_parity_sample(name: &str, body: &Value) {
+    let Some(directory) = std::env::var_os("THALAMUS_HOST_PARITY_WAVE1_SAMPLES") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut encoded = serde_json::to_vec_pretty(body).unwrap();
+    encoded.push(b'\n');
+    std::fs::write(directory.join(name), encoded).unwrap();
+}
+
 #[test]
 fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     let value = describe();
@@ -110,6 +123,7 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     for absent in ["input_token_cap", "model_view", "dispatch_attribution"] {
         assert!(!decoded.declares(absent), "{absent} declared");
     }
+
     assert_eq!(
         decoded.session_capabilities_from.as_deref(),
         Some("admission")
@@ -167,4 +181,200 @@ pub(super) async fn settle(
         );
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
+}
+
+/// A completed run never names its prompt as the answer. If the host ended the turn
+/// without storing the last step's reply, the run-sealing write records an empty assistant
+/// entry and both result and read name that entry.
+#[tokio::test]
+async fn a_completed_run_without_a_host_reply_records_an_empty_final_assistant() {
+    let f = fixture();
+    let binding = owner();
+    let sent = f
+        .call(&binding, "session.send", send("hello", "final-without-row"))
+        .await
+        .unwrap();
+    let reference = binding.session_ref().unwrap();
+    let run_id = sent["run_id"].as_str().unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    f.host.stop_turn(&f.host.only());
+    f.observe(&reference).await;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut run: RunRecord = tx.run_state(run_id)?.unwrap();
+            assert_eq!(run.state, "active");
+            run.state = "completed".into();
+            run.ended_at = Some(2_000);
+            tx.put_run_state(run_id, &run)
+        })
+        .unwrap();
+
+    let result = f
+        .call(&binding, "run.result", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed");
+    assert_eq!(result["final_message"]["text"], "");
+    record_host_parity_sample("opencode2-run-result-empty.json", &result);
+    let read = f
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal":1,"limit":10}),
+        )
+        .await
+        .unwrap();
+    let final_entry = read["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(final_entry["role"], "assistant", "{read}");
+    assert_eq!(final_entry["message"]["content"], json!([]));
+    assert_eq!(result["final_message"]["mid"], final_entry["mid"]);
+    assert_eq!(result["final_message"]["ordinal"], final_entry["ordinal"]);
+    assert_ne!(result["final_message"]["mid"], read["messages"][0]["mid"]);
+    assert!(
+        result["final_message"]["mid"]
+            .as_str()
+            .unwrap()
+            .starts_with("thalamus-final-"),
+        "a new seal records the answer instead of using the legacy fallback: {result}"
+    );
+
+    // Compaction and request rendering read the native host transcript. The runner-only
+    // answer therefore cannot become a compaction entry or Setup's newest cursor.
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let native = f.host.only();
+    let rows: Vec<std::sync::Arc<Value>> = {
+        let sessions = f.host.sessions.lock().unwrap();
+        sessions
+            .get(&native)
+            .unwrap()
+            .rows
+            .iter()
+            .cloned()
+            .map(std::sync::Arc::new)
+            .collect()
+    };
+    let entries = crate::neutral::opencode2::entries(&rows, 1, &Default::default()).unwrap();
+    assert!(!entries
+        .iter()
+        .any(|entry| entry.mid == result["final_message"]["mid"]));
+    assert_eq!(
+        entries.last().map(|entry| entry.mid.as_str()),
+        read["messages"][0]["mid"].as_str()
+    );
+    f.runner
+        .store
+        .snapshot(&reference, |tx| {
+            assert_eq!(
+                tx.entry_catalog(&session.lineage)?.last_assistant_ordinal,
+                None
+            );
+            assert!(tx.newest_assistant_index(&session.lineage)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// An empty host reply is still the run's last model step: its message is present with
+/// empty text rather than replaced by an earlier entry.
+#[tokio::test]
+async fn a_completed_runs_empty_host_reply_is_its_final_message() {
+    let f = fixture();
+    let binding = owner();
+    let sent = f
+        .call(&binding, "session.send", send("hello", "empty-host-reply"))
+        .await
+        .unwrap();
+    let reference = binding.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    f.host.reply(&f.host.only(), json!([]));
+    f.observe(&reference).await;
+    let result = f
+        .call(&binding, "run.result", json!({"run_id":sent["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["final_message"]["text"], "");
+    let read = f
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal":1,"limit":10}),
+        )
+        .await
+        .unwrap();
+    let final_entry = read["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(final_entry["role"], "assistant");
+    assert_eq!(result["final_message"]["mid"], final_entry["mid"]);
+}
+
+/// A normal OpenCode 2 result is recorded beside the empty-reply contract sample.
+#[tokio::test]
+async fn a_completed_run_names_the_host_answer_text() {
+    let f = fixture();
+    let binding = owner();
+    let sent = f
+        .call(
+            &binding,
+            "session.send",
+            send("hello", "ordinary-host-reply"),
+        )
+        .await
+        .unwrap();
+    let reference = binding.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    f.host.answer(&f.host.only(), "answer from the last step");
+    let result = f
+        .call(&binding, "run.result", json!({"run_id":sent["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["final_message"]["text"], "answer from the last step");
+    record_host_parity_sample("opencode2-run-result.json", &result);
+}
+
+/// Reads do not rewrite a run sealed before empty answers were recorded. Its historical
+/// OpenCode 2 fallback remains in place so an already-decodable stored result stays valid.
+#[tokio::test]
+async fn a_legacy_completed_run_keeps_its_historical_answer() {
+    let f = fixture();
+    let binding = owner();
+    let sent = f
+        .call(&binding, "session.send", send("hello", "legacy-final"))
+        .await
+        .unwrap();
+    let reference = binding.session_ref().unwrap();
+    let run_id = sent["run_id"].as_str().unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    f.host.stop_turn(&f.host.only());
+    f.observe(&reference).await;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut run: RunRecord = tx.run_state(run_id)?.unwrap();
+            run.state = "completed".into();
+            run.ended_at = Some(2_000);
+            // Store the old terminal record directly, without the new seal's entry write.
+            tx.put_run(run_id, &run)
+        })
+        .unwrap();
+    let result = f
+        .call(&binding, "run.result", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    let read = f
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal":1,"limit":10}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(result["final_message"]["mid"], read["messages"][0]["mid"]);
+    assert_eq!(result["final_message"]["text"], "");
 }

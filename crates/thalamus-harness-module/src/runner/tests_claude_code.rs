@@ -2852,7 +2852,8 @@ async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_e
             "content":[{"type":"text","text":if api_error {"API Error: unavailable"} else {"No response requested."}}],
             "stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}});
         let text = [
-            json!({"type":"user","message":user}).to_string(),
+            json!({"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":user})
+                .to_string(),
             request("synthetic-request", None, 0, &[&user]),
             row.to_string(),
         ]
@@ -2885,11 +2886,32 @@ async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_e
                 let mut run = tx.run_state::<RunRecord>(run_id)?.unwrap();
                 assert_eq!(run.error.is_some(), api_error);
                 run.state = if api_error { "error" } else { "completed" }.into();
+                run.ended_at = Some(2_000);
                 tx.put_run_state(run_id, &run)
             })
             .unwrap();
         let result = rig.call("run.result", json!({"run_id":run_id})).await;
-        assert!(result["final_message"].is_null(), "{result}");
+        if api_error {
+            assert!(result["final_message"].is_null(), "{result}");
+        } else {
+            // Claude's non-API synthetic row is not a model answer. The host completed
+            // the turn without recording its last reply, so sealing the run records an
+            // empty assistant entry instead of leaving a malformed completed result.
+            assert_eq!(result["final_message"]["text"], "", "{result}");
+            super::tests::record_host_parity_sample("claude-code-run-result.json", &result);
+            let read = rig
+                .call("session.read", json!({"from_ordinal":1,"limit":50}))
+                .await;
+            let final_entry = read["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(final_entry["role"], "assistant", "{read}");
+            assert_eq!(final_entry["message"]["content"], json!([]));
+            assert_eq!(result["final_message"]["mid"], final_entry["mid"]);
+            assert_eq!(result["final_message"]["ordinal"], final_entry["ordinal"]);
+            // Claude's next request and compaction read this native session file, not
+            // the runner-only entry kept beside the run's terminal record.
+            let native = std::fs::read_to_string(&rig.file).unwrap();
+            assert!(!native.contains(result["final_message"]["mid"].as_str().unwrap()));
+        }
         assert_eq!(!result["error"].is_null(), api_error, "{result}");
     }
 }

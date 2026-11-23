@@ -63,7 +63,11 @@ impl EntryCodec for Anthropic {
             mid: None,
             role,
             parent_mid: None,
-            origin: "host",
+            origin: if value[crate::runner::request_rides::RUNNER_ENTRY_KEY] == true {
+                "runner"
+            } else {
+                "host"
+            },
             semantic_digest: content_digest(value),
             content_digest: content_digest(value),
             delivered_as: None,
@@ -100,7 +104,7 @@ impl EntryCodec for Anthropic {
             // these for a person's turn: nobody types into a hosted Claude Code session.
             created: 0,
             finished_at: None,
-            native: true,
+            native: value[crate::runner::request_rides::RUNNER_ENTRY_KEY] != true,
             turn: is_turn(value),
         }
     }

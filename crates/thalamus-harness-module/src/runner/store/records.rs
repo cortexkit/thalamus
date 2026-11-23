@@ -488,6 +488,10 @@ impl Tx<'_> {
             run.calls.is_empty(),
             "live run state must not hydrate calls"
         );
+        let newly_completed = run.state == "completed"
+            && self
+                .run::<crate::runner::RunRecord>(id)?
+                .is_none_or(|stored| stored.state != "completed");
         self.store_payload(
             id,
             serde_json::to_value(run)
@@ -495,6 +499,14 @@ impl Tx<'_> {
         )?;
         for send in &run.steers {
             self.join_run(id, send)?;
+        }
+        if newly_completed {
+            let session = self
+                .session::<crate::runner::SessionRecord>()?
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            // The empty answer and the terminal run commit together. A failed entry write
+            // leaves the run active rather than exposing a completed result with no answer.
+            self.record_final_assistant(&session, run)?;
         }
         Ok(())
     }

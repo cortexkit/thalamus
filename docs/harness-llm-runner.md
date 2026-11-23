@@ -1145,8 +1145,11 @@ Code does something of its own. The conformance kit runs against it with
   answer to that is the run's final message. The module leaves Claude Code's retry alone,
   because holding it would make Claude Code drop the answer from every later request and
   put a stop the person never made in front of the next prompt. Those words read as host
-  text (`no_visible_output`). The kit's `run_result_completed_no_text_is_empty` fails on
-  Claude Code by design.
+  text (`no_visible_output`). If the native turn instead completes without an assistant
+  row for its last step, the run-sealing write records an empty assistant entry in the
+  runner index. `run.result` names that entry with empty text, and `session.read` serves
+  it; the native transcript, later model requests and compaction views do not gain a
+  message. The kit's `run_result_completed_no_text_is_empty` checks this rule.
 - **Tool results with media.** The default read serves a tool result holding an image as
   the one text its parts make, each image's marker in its place, as on OpenCode 2. A
   result whose model-visible bytes pass 64 KiB is discarded as `tool_result_too_large` on

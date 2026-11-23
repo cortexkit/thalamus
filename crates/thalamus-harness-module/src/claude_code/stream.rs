@@ -207,7 +207,6 @@ const BLOCKING_LIMIT: &str = "blocking_limit";
 /// asked for isn't on the `result`: the host adds it from the gateway's view of the
 /// refusal.
 fn api_error(result: &Value, message: &str) -> Option<cortexkit_role_llm_runner::run::RunError> {
-    use cortexkit_role_llm_runner::errors::provider_codes as codes;
     let reason = result["terminal_reason"].as_str().unwrap_or_default();
     let kind = result["api_error"].as_str().filter(|kind| !kind.is_empty());
     let Some(status) = result["api_error_status"]
@@ -227,19 +226,7 @@ fn api_error(result: &Value, message: &str) -> Option<cortexkit_role_llm_runner:
             kind,
         ));
     };
-    let (class, code) = match status {
-        429 => ("transient", "rate_limit"),
-        529 => ("transient", "overloaded"),
-        408 => ("transient", codes::RESPONSE_DEADLINE),
-        500..=599 => ("transient", "server_error"),
-        401 | 403 => ("auth_required", "authentication_failed"),
-        400 if reason == "prompt_too_long" => ("permanent", codes::CONTEXT_OVERFLOW),
-        400..=499 => ("permanent", "invalid_request"),
-        _ => ("provider", "api_error"),
-    };
-    let mut error = cortexkit_role_llm_runner::run::RunError::new(class, message, code);
-    error.status = Some(status);
-    error.provider_detail_code = kind
+    let detail = kind
         .or_else(|| {
             result["api_error_code"]
                 .as_str()
@@ -247,7 +234,12 @@ fn api_error(result: &Value, message: &str) -> Option<cortexkit_role_llm_runner:
         })
         .or_else(|| (!reason.is_empty()).then_some(reason))
         .map(str::to_owned);
-    Some(error)
+    Some(crate::runner::read::provider_status_error(
+        status,
+        message.to_owned(),
+        detail,
+        Some(reason),
+    ))
 }
 
 #[cfg(test)]

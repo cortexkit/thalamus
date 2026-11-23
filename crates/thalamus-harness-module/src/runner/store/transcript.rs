@@ -5,7 +5,7 @@
 //! summaries and indexes in `projections` instead.
 use super::{entries::*, params, OptionalExtension, Tx};
 use crate::runner::{RunRecord, SessionRecord};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -247,6 +247,65 @@ impl Tx<'_> {
             .collect();
         self.ingest_window(session, &inputs, None)?;
         Ok(start)
+    }
+
+    /// Record the last step's empty answer when a host completed a turn without storing
+    /// an assistant row. This entry exists only in the runner index: native transcript
+    /// reads drive model rendering and compaction, so it adds no model-visible part, tag
+    /// number, notice, or cursor for compaction's newest entry. Its empty content is what `run.result` names.
+    pub(super) fn record_final_assistant(
+        &self,
+        session: &SessionRecord,
+        run: &RunRecord,
+    ) -> rusqlite::Result<()> {
+        if self
+            .run_facts(&run.lineage, &run.run_id)?
+            .is_some_and(|facts| facts.final_assistant.is_some())
+        {
+            return Ok(());
+        }
+        let digest = Sha256::digest(run.run_id.as_bytes());
+        let hex: String = digest[..12]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mid = format!("thalamus-final-{hex}");
+        let at = run
+            .ended_at
+            .or(run.started_at)
+            .unwrap_or(session.last_activity)
+            .max(1);
+        let marker = crate::runner::request_rides::RUNNER_ENTRY_KEY;
+        let value = match session.harness.as_str() {
+            crate::opencode2::HARNESS => json!({
+                "id":mid,"type":"assistant","time":{"created":at,"completed":at},
+                "finish":"stop","content":[],"metadata":{marker:true}
+            }),
+            crate::pi_head::HARNESS => json!({
+                "type":"message","id":mid,"parentId":null,
+                "timestamp":super::entry_codec::pi::timestamp(at),
+                "message":{"role":"assistant","content":[],"stopReason":"stop","timestamp":at},
+                marker:true
+            }),
+            crate::claude_code::HARNESS => json!({
+                "role":"assistant","content":[],marker:true
+            }),
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        let raw = value.to_string();
+        let codec = super::entry_codec::for_session(session)?;
+        let decoded = super::entry_codec::decode_with_id(codec, &value, &mid);
+        self.insert_entry(
+            session,
+            &decoded,
+            NewEntry {
+                raw: &raw,
+                written_at: at,
+                run_id: Some(&run.run_id),
+                delivered_as: None,
+                tag_rendered: run.tag_rendered,
+            },
+        )
     }
 
     /// Store one entry at the lineage's next ordinal with its part identities.

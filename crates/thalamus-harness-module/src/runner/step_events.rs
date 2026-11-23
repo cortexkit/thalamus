@@ -386,18 +386,19 @@ fn host_step(harness: &str, row: &Value, facts: &EntryFacts, cancelled: bool) ->
 /// it carries no counts. OpenCode 2's `usage` drops every zero for run totals
 /// (llm-runner §6.4), so these counts are read again from the row.
 ///
-/// Pi's hint still leaves zeros out: Pi starts every reply's usage at zero and writes
-/// zero for reasoning its provider didn't count. A Pi hint now names the key its recorded
-/// row is stored under too (`harness_step_ref`), so until Pi's stored zeros are sent as
-/// OpenCode 2's are, a Pi hint's row can differ from that recorded row in those zeros.
+/// Pi and Claude Code distinguish a reported zero from an absent count. Their entry
+/// readers already suppress an all-zero placeholder, so their decoded counts can go to
+/// the hint unchanged; an individually stored zero must survive to agree with the billing
+/// feed's row.
 fn host_counts(
     harness: &str,
     row: &Value,
     usage: cortexkit_role_llm_runner::run::StepUsage,
 ) -> cortexkit_role_llm_runner::run::StepUsage {
-    // Claude Code's reader keeps the provider's reported zeros distinct from absent
-    // counts; unlike Pi, it does not fill unreported counts with zeros.
-    if harness == crate::claude_code::HARNESS {
+    if matches!(
+        harness,
+        crate::claude_code::HARNESS | crate::pi_head::HARNESS
+    ) {
         return usage;
     }
     if harness != crate::opencode2::HARNESS {

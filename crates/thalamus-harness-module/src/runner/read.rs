@@ -177,10 +177,11 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
     let stop = assistant.then(|| message["stopReason"].as_str()).flatten();
     let error = match stop {
         Some("aborted") => Some(json!({"name": "MessageAbortedError"})),
-        Some("error") => Some(json!({
-            "name": "ProviderError",
-            "data": {"message": message["errorMessage"].as_str().unwrap_or("the provider failed")},
-        })),
+        Some("error") => pi_error(
+            message["errorMessage"]
+                .as_str()
+                .unwrap_or("the provider failed"),
+        ),
         _ => None,
     };
     let created = pi_entry_time(value);
@@ -217,6 +218,58 @@ fn pi_row(raw: Box<RawValue>, value: &Value) -> Row {
         calls_host_tools: content.iter().any(|block| block["type"] == "toolCall"),
         raw,
     }
+}
+
+/// Pi's provider failure in the common error shape [`host_error`] reads. Pi 1.6.0's
+/// `AssistantMessage` retains only `errorMessage`, not separate status/type/code fields:
+/// `@earendil-works/pi-ai@1.6.0/dist/utils/error-body.js:139-145` writes either
+/// `429: <body>` or `OpenAI API error (429): <body>`. The body carries the provider's
+/// structured type/code. `utils/provider-retry.js:22-26` writes the only retained retry
+/// delay, `Server requested Ns retry delay`, when its cap is exceeded.
+fn pi_error(message: &str) -> Option<Value> {
+    let mut data = json!({"message": message, "pi_ai_1_6": true});
+    if let Some((status, body)) = pi_ai_error_envelope(message) {
+        data["status"] = json!(status);
+        let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let evidence = if body["error"].is_object() {
+            &body["error"]
+        } else {
+            &body
+        };
+        if let Some(detail) = evidence["type"]
+            .as_str()
+            .or_else(|| evidence["code"].as_str())
+            .filter(|detail| !detail.is_empty())
+        {
+            data["provider_detail_code"] = json!(detail);
+        }
+    }
+    if let Some(seconds) = message
+        .strip_prefix("Server requested ")
+        .and_then(|rest| rest.split_once("s retry delay"))
+        .and_then(|(seconds, _)| seconds.parse::<u64>().ok())
+    {
+        data["retry_after_ms"] = json!(seconds.saturating_mul(1_000));
+    }
+    Some(json!({"name":"ProviderError","data":data}))
+}
+
+/// The HTTP status and body of the two envelopes pi-ai 1.6.0 writes. No other number in
+/// the provider's prose is status evidence.
+fn pi_ai_error_envelope(message: &str) -> Option<(u16, &str)> {
+    if let Some((status, body)) = message.split_once(": ") {
+        if !status.is_empty() && status.bytes().all(|byte| byte.is_ascii_digit()) {
+            if let Ok(status) = status.parse::<u16>() {
+                return Some((status, body));
+            }
+        }
+    }
+    let (prefix, body) = message.split_once("): ")?;
+    let (name, status) = prefix.rsplit_once(" (")?;
+    if name.is_empty() || status.is_empty() || !status.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((status.parse::<u16>().ok()?, body))
 }
 
 /// An OpenCode 2 row as served by its API: id, type and time at the top level, an
@@ -355,6 +408,33 @@ pub(crate) fn opencode2_error(error: &Value) -> Value {
     json!({"name": name, "data": data})
 }
 
+/// An HTTP refusal as a run error, using the same status mapping on every host. `detail`
+/// keeps the provider's structured type/code; it does not supply a classification of its
+/// own. `reason` is Claude Code's structured terminal reason, which distinguishes its
+/// prompt-length 400 from other invalid requests.
+pub(crate) fn provider_status_error(
+    status: u16,
+    message: String,
+    detail: Option<String>,
+    reason: Option<&str>,
+) -> RunError {
+    use cortexkit_role_llm_runner::errors::provider_codes as codes;
+    let (class, code) = match status {
+        429 => ("transient", "rate_limit"),
+        529 => ("transient", "overloaded"),
+        408 => ("transient", codes::RESPONSE_DEADLINE),
+        500..=599 => ("transient", "server_error"),
+        401 | 403 => ("auth_required", "authentication_failed"),
+        400 if reason == Some("prompt_too_long") => ("permanent", codes::CONTEXT_OVERFLOW),
+        400..=499 => ("permanent", "invalid_request"),
+        _ => ("provider", "api_error"),
+    };
+    let mut error = RunError::new(class, message, code);
+    error.status = Some(status);
+    error.provider_detail_code = detail;
+    error
+}
+
 /// A run's error from an error the host reported: its name and, when given, its message.
 /// An OpenCode 2 error type gets the class readers decide a retry on and, where the
 /// runner contract names one, the provider code callers branch on, with OpenCode's own
@@ -374,6 +454,23 @@ pub(crate) fn host_error(error: &Value) -> RunError {
             .as_str()
             .and_then(crate::neutral::length_refusal::parse)
             .is_some();
+    if !length_refused && error["data"]["pi_ai_1_6"] == true {
+        let status = error["data"]["status"]
+            .as_u64()
+            .and_then(|status| u16::try_from(status).ok());
+        let retry = error["data"]["retry_after_ms"].as_u64();
+        if status.is_some() || retry.is_some() {
+            let detail = error["data"]["provider_detail_code"]
+                .as_str()
+                .map(str::to_owned);
+            let mut run = match status {
+                Some(status) => provider_status_error(status, message, detail, None),
+                None => RunError::new("provider", message, name),
+            };
+            run.retry_after_secs = retry.map(|wait| wait as f64 / 1000.0);
+            return run;
+        }
+    }
     let mut run = if length_refused {
         let mut run = RunError::new(
             "permanent",
@@ -2428,8 +2525,10 @@ impl Runner {
                 result = result.with_finish(finish);
             }
         }
-        // The final message is the run's newest assistant entry without an error; when
-        // there is none, the run's newest entry of any role.
+        // Newly sealed completed runs name only their last model step's assistant entry:
+        // sealing records an empty one when the host stored none. A completed run without
+        // that entry predates this rule, so retain its historical OpenCode 2/Pi fallback
+        // rather than turn a result readers decode today into a malformed one.
         let index = facts.final_assistant.or_else(|| {
             (session.harness != crate::claude_code::HARNESS)
                 .then_some(facts.last_entry)
@@ -2798,6 +2897,56 @@ mod loop_tests {
             "data": {"message": "429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Number of request tokens has exceeded your per-minute rate limit\"}}"}}));
         assert_eq!(limited.class, "provider");
         assert_eq!(limited.provider_code, "ProviderError");
+    }
+
+    /// Pi 1.6.0 serializes the provider's HTTP status and body into `errorMessage`.
+    /// Those two exact envelope forms carry the same status evidence Claude Code keeps in
+    /// structured result fields; the body's type remains the finer provider diagnostic.
+    #[test]
+    fn pi_errors_use_the_status_and_type_pi_ai_recorded() {
+        let failed = |message: &str| {
+            let row = json!({"type":"message","id":"pi-error",
+                "timestamp":"2026-11-04T10:15:41.765Z",
+                "message":{"role":"assistant","content":[],"timestamp":1_793_787_339_000u64,
+                    "stopReason":"error","errorMessage":message}});
+            let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+            let (state, error) = outcome(&rows.iter().collect::<Vec<_>>(), false, None).unwrap();
+            assert_eq!(state, "error");
+            error.unwrap()
+        };
+        let limited = failed(
+            r#"429: {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+        );
+        assert_eq!(limited.class, "transient");
+        assert_eq!(limited.provider_code, "rate_limit");
+        assert_eq!(limited.status, Some(429));
+        assert_eq!(
+            limited.provider_detail_code.as_deref(),
+            Some("rate_limit_error")
+        );
+
+        let unavailable = failed(
+            r#"OpenAI API error (503): {"message":"upstream unavailable","type":"server_error","code":"upstream_unavailable"}"#,
+        );
+        assert_eq!(unavailable.class, "transient");
+        assert_eq!(unavailable.provider_code, "server_error");
+        assert_eq!(unavailable.status, Some(503));
+        assert_eq!(
+            unavailable.provider_detail_code.as_deref(),
+            Some("server_error")
+        );
+
+        let retry = failed("Server requested 7s retry delay (max: 60s). 429: too many requests");
+        assert_eq!(retry.class, "provider");
+        assert_eq!(retry.provider_code, "ProviderError");
+        assert_eq!(retry.retry_after_secs, Some(7.0));
+        assert_eq!(retry.status, None);
+
+        // A status-looking number anywhere else is provider prose, not an envelope.
+        let unknown = failed("the gateway mentioned 429 but supplied no response envelope");
+        assert_eq!(unknown.class, "provider");
+        assert_eq!(unknown.provider_code, "ProviderError");
+        assert_eq!(unknown.status, None);
     }
 
     /// An OpenCode 2 row as `parse_rows` reads it, answering user row `parent` (the caller

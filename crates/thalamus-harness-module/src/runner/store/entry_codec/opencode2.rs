@@ -157,7 +157,8 @@ impl EntryCodec for OpenCode2 {
             } else {
                 created
             },
-            native: delivery["mode"] != "tool_result",
+            native: delivery["mode"] != "tool_result"
+                && value["metadata"][crate::runner::request_rides::RUNNER_ENTRY_KEY] != true,
             // OpenCode writes a model or folder switch as its own row the model sees as a
             // user turn; nobody took a turn with it.
             turn: !matches!(

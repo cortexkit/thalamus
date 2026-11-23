@@ -173,6 +173,64 @@ fn row(id: &str, role: &str, second: u32, stop: Option<&str>) -> Value {
 }
 
 #[tokio::test]
+async fn a_completed_pi_run_never_falls_back_to_its_prompt() {
+    let rig = Rig::named("pi-final-without-host-row").await;
+    rig.send(&[row("pi-prompt", "user", 1, None)]).await;
+    let lineage = rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
+    let run_id = "pi-final-without-host-row";
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            let run: RunRecord = serde_json::from_value(json!({
+                "run_id":run_id,"lineage":lineage,"send_id":"","state":"active",
+                "start_message":"pi-prompt"
+            }))
+            .unwrap();
+            tx.put_run_state(run_id, &run)?;
+            tx.bind_mid_owner("pi-prompt", run_id, None)
+        })
+        .unwrap();
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            let mut run: RunRecord = tx.run_state(run_id)?.unwrap();
+            run.state = "completed".into();
+            run.ended_at = Some(TEN_O_CLOCK + 2_000);
+            tx.put_run_state(run_id, &run)
+        })
+        .unwrap();
+
+    let result = rig
+        .call("run.result", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["final_message"]["text"], "", "{result}");
+    crate::runner::tests::record_host_parity_sample("pi-run-result.json", &result);
+    assert_ne!(result["final_message"]["mid"], "pi-prompt");
+    assert!(
+        result["final_message"]["mid"]
+            .as_str()
+            .unwrap()
+            .starts_with("thalamus-final-"),
+        "a new seal records the answer instead of using the legacy fallback: {result}"
+    );
+    let read = rig
+        .call("session.read", json!({"from_ordinal":1,"limit":10}))
+        .await
+        .unwrap();
+    let final_entry = read["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(final_entry["role"], "assistant", "{read}");
+    assert_eq!(final_entry["message"]["message"]["content"], json!([]));
+    assert_eq!(result["final_message"]["mid"], final_entry["mid"]);
+    let stored = rig.entry(final_entry["mid"].as_str().unwrap());
+    assert_eq!(stored.origin, "runner");
+    assert!(
+        !stored.raw.is_empty(),
+        "the runner holds its own entry body"
+    );
+}
+
+#[tokio::test]
 async fn step_message_id_matches_the_pi_reply_served_by_session_read() {
     let rig = Rig::new().await;
     let mut reply = row("pi-reply", "assistant", 2, Some("stop"));
@@ -1219,4 +1277,55 @@ async fn a_prefix_rewrite_failure_after_intake_rolls_back_the_whole_session() {
         before,
         "the failed write changed the session"
     );
+}
+
+/// Pi's run.status exposes the classification read from its pinned pi-ai error envelope.
+#[tokio::test]
+async fn a_pi_run_status_carries_the_classified_provider_error() {
+    let rig = Rig::named("pi-classified-provider-error").await;
+    let mut failed = row("pi-rate-limit", "assistant", 2, Some("error"));
+    failed["message"]["errorMessage"] =
+        json!(r#"429: {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#);
+    rig.send(&[row("pi-error-prompt", "user", 1, None), failed.clone()])
+        .await;
+    let lineage = rig.runner.session(&rig.reference).unwrap().unwrap().lineage;
+    let run_id = "pi-classified-provider-error";
+    let raw = serde_json::value::RawValue::from_string(failed.to_string()).unwrap();
+    let rows = crate::runner::read::parse_rows(vec![raw]);
+    let (state, error) =
+        crate::runner::read::outcome(&rows.iter().collect::<Vec<_>>(), false, None).unwrap();
+    assert_eq!(state, "error");
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            let run: RunRecord = serde_json::from_value(json!({
+                "run_id":run_id,"lineage":lineage,"send_id":"","state":"active",
+                "start_message":"pi-error-prompt"
+            }))
+            .unwrap();
+            tx.put_run_state(run_id, &run)?;
+            tx.bind_mid_owner("pi-error-prompt", run_id, None)?;
+            tx.bind_mid_owner("pi-rate-limit", run_id, None)
+        })
+        .unwrap();
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            let mut run: RunRecord = tx.run_state(run_id)?.unwrap();
+            run.state = "error".into();
+            run.error = Some(serde_json::to_value(error).unwrap());
+            run.ended_at = Some(TEN_O_CLOCK + 3_000);
+            tx.put_run_state(run_id, &run)
+        })
+        .unwrap();
+    let status = rig
+        .call("run.status", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["error"]["class"], "transient");
+    assert_eq!(status["error"]["provider_code"], "rate_limit");
+    assert_eq!(status["error"]["status"], 429);
+    assert_eq!(status["error"]["provider_detail_code"], "rate_limit_error");
+    crate::runner::tests::record_host_parity_sample("pi-run-status-provider-error.json", &status);
 }

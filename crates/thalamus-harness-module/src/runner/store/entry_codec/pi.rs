@@ -93,7 +93,7 @@ impl EntryCodec for Pi {
             >(value[super::opencode2::DELIVERY_KEY].clone())
             .ok()
             .and_then(|delivered| serde_json::to_string(&delivered).ok()),
-            native: true,
+            native: value[crate::runner::request_rides::RUNNER_ENTRY_KEY] != true,
             semantic_digest: content_digest(value),
             content_digest: content_digest(value),
             native_parts: parts.map(|parts| {

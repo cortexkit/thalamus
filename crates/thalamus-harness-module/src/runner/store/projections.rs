@@ -544,15 +544,15 @@ impl Tx<'_> {
             .optional()
     }
 
-    /// The lineage's newest assistant entry, found through the role index, as its index
-    /// row: its body is there only when the runner holds it, and the caller reads the
-    /// rest back from the harness after its transaction.
+    /// The lineage's newest host assistant entry, found through the role index, as its
+    /// index row. Runner-only final answers have no native row for request rendering or
+    /// provisional-reply repair, so those readers must skip them.
     pub(crate) fn newest_assistant_index(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx
             .query_row(
                 &format!(
                     "SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
-                    AND role='assistant' ORDER BY ordinal DESC LIMIT 1"
+                    AND role='assistant' AND origin='host' ORDER BY ordinal DESC LIMIT 1"
                 ),
                 params![self.session_ref, lineage],
                 extract,

@@ -387,11 +387,10 @@ async fn an_unfinished_step_has_no_hint_and_a_failed_or_stopped_one_says_how_it_
     }
 }
 
-/// A Pi step's counts are the ones Pi stored, except a zero: Pi starts every reply's
-/// usage at zero and writes zero for reasoning its provider didn't count, so a zero is
-/// no reading, and the hint leaves it out rather than send it.
+/// A Pi step keeps every count its journal recorded, including a zero. A count absent
+/// from the journal stays absent, so the hint agrees with the billing feed's stored row.
 #[tokio::test]
-async fn a_zero_count_is_left_out_of_a_pi_steps_hint() {
+async fn a_pi_steps_hint_keeps_each_reported_zero() {
     let f = fixture();
     let publisher = publisher(&f);
     let (key, run) = active_run(&f).await;
@@ -419,7 +418,7 @@ async fn a_zero_count_is_left_out_of_a_pi_steps_hint() {
             hint.reasoning_tokens,
             hint.reasoning_included_in_output
         ),
-        (Some(11), Some(900), None, Some(7), None, None)
+        (Some(11), Some(900), Some(0), Some(7), Some(0), Some(true))
     );
     // Pi stamps the reply as its model call starts and the entry as the reply ends.
     assert_eq!(
@@ -430,6 +429,29 @@ async fn a_zero_count_is_left_out_of_a_pi_steps_hint() {
         (hint.harness.as_str(), hint.provider.as_str()),
         ("pi", "anthropic")
     );
+    let notice = queued
+        .iter()
+        .find(|notice| notice.event_name == STEP_FINISHED)
+        .unwrap();
+    super::super::tests::record_host_parity_sample(
+        "pi-step-finished-zero.json",
+        &serde_json::from_str(&notice.body).unwrap(),
+    );
+
+    let absent_reasoning = pi_step("p_absent_reasoning", Some("stop"));
+    let queued = store_row(
+        &f,
+        &publisher,
+        &key,
+        crate::pi_head::HARNESS,
+        (&run, "p_absent_reasoning", &absent_reasoning),
+        None,
+    )
+    .await;
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    assert_eq!(hints[0].cache_write_tokens, Some(0));
+    assert_eq!(hints[0].reasoning_tokens, None);
 }
 
 /// The key the usage feed records Pi entry `row` under, from `cortexkit_usage_steps`'s

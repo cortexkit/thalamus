@@ -1490,13 +1490,13 @@ impl Tx<'_> {
                 ),
             );
             host_count += u64::from(input.origin == "host");
-            if input.role == "assistant" {
+            // Host reply cursors drive request rendering and provisional-row repair. A
+            // runner-only final answer has no native row those operations may inspect.
+            if input.role == "assistant" && input.origin == "host" {
                 assistant = Some(ordinal);
                 // A reply of the model's past the messages a restore's repair kept: their
                 // calls are all behind it (`restore_calls`).
-                if input.origin == "host" {
-                    self.reply_stored_past_restore(input.mid, ordinal)?;
-                }
+                self.reply_stored_past_restore(input.mid, ordinal)?;
             }
             if input.run_id.is_some() {
                 run = input.run_id;
