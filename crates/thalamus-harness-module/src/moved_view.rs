@@ -61,7 +61,11 @@ fn check(bytes: &[u8]) -> Result<Waiting, String> {
 
 /// The moved view waiting for `session`, if there is one.
 pub fn waiting(dir: &Path, session: &str) -> Result<Option<Waiting>, String> {
-    let path = file(dir, session)?;
+    // A session whose name can't be a file name has no view waiting: [`put`] refuses
+    // such a name. Workers' names (`alfonso:bg_…`) are such names.
+    let Ok(path) = file(dir, session) else {
+        return Ok(None);
+    };
     match std::fs::read(&path) {
         Ok(bytes) => check(&bytes).map(Some),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -71,7 +75,10 @@ pub fn waiting(dir: &Path, session: &str) -> Result<Option<Waiting>, String> {
 
 /// Remove `session`'s waiting view, once it is installed.
 pub fn remove(dir: &Path, session: &str) -> Result<(), String> {
-    match std::fs::remove_file(file(dir, session)?) {
+    let Ok(path) = file(dir, session) else {
+        return Ok(());
+    };
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.to_string()),
