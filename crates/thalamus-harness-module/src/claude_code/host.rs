@@ -53,6 +53,8 @@ use thalamus_harness::{
 
 mod bookkeeping;
 mod lifecycle;
+mod session_keys;
+use session_keys::SessionKeys;
 mod structured;
 
 #[cfg(test)]
@@ -3944,134 +3946,6 @@ fn recorded_result(
 /// How often a call's key is looked for again while no response is known to hold its
 /// `tool_use` id.
 const KEY_POLL: Duration = Duration::from_millis(50);
-
-/// A session's call keys ([`super::mcp::CallKeys`]): a call's key is the provider message
-/// id of the response that made its `tool_use` id, as the gateway saw the response
-/// stream, or, with that lost (a module restart), as the session file holds it.
-struct SessionKeys {
-    session: Weak<Session>,
-    host: Weak<ClaudeCodeHost>,
-}
-
-impl SessionKeys {
-    /// The responses known to have made `tool_use`: those the gateway saw, and the
-    /// answers the session file holds.
-    async fn holders(session: &Session, tool_use: &str) -> std::collections::BTreeSet<String> {
-        let mut holders = session
-            .tool_uses
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(tool_use)
-            .cloned()
-            .unwrap_or_default();
-        let mut journal = session.journal.lock().await;
-        // A file not written yet holds nothing; the gateway's record may.
-        if journal.refresh().is_ok() {
-            holders.extend(journal.tool_use_holders(tool_use));
-        }
-        holders
-    }
-}
-
-#[async_trait]
-impl super::mcp::CallKeys for SessionKeys {
-    /// Claude Code writes a response's rows within moments of streaming it, so a
-    /// `tool_use` id no response is known to hold is looked for in the file for as long
-    /// as a model request may go without its journal entry ([`JOURNAL_WAIT`]).
-    async fn key(&self, tool_use: &str) -> Result<String, super::mcp::Unkeyed> {
-        let deadline = Instant::now() + JOURNAL_WAIT;
-        loop {
-            let Some(session) = self.session.upgrade() else {
-                return Err(super::mcp::Unkeyed::NotFound);
-            };
-            let mut holders = Self::holders(&session, tool_use).await.into_iter();
-            drop(session);
-            match (holders.next(), holders.next()) {
-                (Some(_), Some(_)) => return Err(super::mcp::Unkeyed::Ambiguous),
-                (Some(message), None) => return Ok(format!("{message}/{tool_use}")),
-                (None, _) if Instant::now() >= deadline => {
-                    return Err(super::mcp::Unkeyed::NotFound)
-                }
-                (None, _) => tokio::time::sleep(KEY_POLL).await,
-            }
-        }
-    }
-
-    async fn result_stored(&self, key: &str) -> Result<bool, ()> {
-        let (message, tool_use) = key.split_once('/').ok_or(())?;
-        let session = self.session.upgrade().ok_or(())?;
-        let mut journal = session.journal.lock().await;
-        journal.refresh().map_err(|_| ())?;
-        journal
-            .stored_result(message, tool_use)
-            .map(|stored| stored.is_some())
-            .map_err(|_| ())
-    }
-
-    /// The tools of the plan change the host puts on the session's process, while it does
-    /// ([`ClaudeCodeHost::install_tools`]).
-    fn listing(&self) -> Option<Vec<Value>> {
-        let session = self.session.upgrade()?;
-        let installing = session
-            .installing
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()?;
-        #[cfg(test)]
-        if installing.stale {
-            return installing.previous.as_array().cloned();
-        }
-        installing.tools.as_array().cloned()
-    }
-
-    fn step_of(&self, key: &str) -> Option<u64> {
-        let (message, _) = key.split_once('/')?;
-        let session = self.session.upgrade()?;
-        let step = session
-            .steps
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .numbered
-            .get(message)
-            .copied();
-        step
-    }
-
-    fn submit_order(&self, key: &str) -> Option<crate::runner::structured::SubmitOrder> {
-        self.order_of(key)
-    }
-
-    fn accepted_submit(&self, key: &str) {
-        self.counted_submit(key);
-    }
-
-    /// The call `key` names is about to run: its answer is stored as soon as Claude Code
-    /// has written it, while the call runs ([`store_when_written`]).
-    fn dispatched(&self, key: &str) {
-        let (Some((message, _)), Some(session)) = (key.split_once('/'), self.session.upgrade())
-        else {
-            return;
-        };
-        await_answer(&self.host, &session, message);
-    }
-
-    /// Kept with the run's steps, with the time the gate refused it.
-    fn refused_at_step_limit(&self, key: &str, content: &Value) {
-        let (Some(session), Some(host)) = (self.session.upgrade(), self.host.upgrade()) else {
-            return;
-        };
-        let refusal = crate::runner::host::StepLimitRefusal {
-            at_ms: host.now_ms(),
-            content: content.clone(),
-        };
-        session
-            .steps
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .refused
-            .insert(key.to_owned(), refusal);
-    }
-}
 
 impl ClaudeCodeHost {
     pub(crate) const STARTS_SESSIONS: bool = true;
