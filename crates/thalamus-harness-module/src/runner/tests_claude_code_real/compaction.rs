@@ -1359,13 +1359,13 @@ async fn uncompacted_requests(label: &str) -> Vec<String> {
 }
 
 /// The capture [`real_claude_code_without_a_compaction_provider_forwards_as_before`]
-/// compares with, recorded on Claude Code 2.1.330 with that test's capture override.
-/// Its four raw requests match `uncompacted-requests-2.1.329.json` in the same directory
+/// compares with, recorded on Claude Code 2.1.331 with that test's capture override.
+/// Its four raw requests match `uncompacted-requests-2.1.330.json` in the same directory
 /// except for the `cc_version` value (including its three-character suffix) in the
 /// `x-anthropic-billing-header` system block.
 const UNCOMPACTED_CAPTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.330.json"
+    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.331.json"
 );
 
 /// A Claude Code session whose plan names no compaction provider is forwarded exactly as

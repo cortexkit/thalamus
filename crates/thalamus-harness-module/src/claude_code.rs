@@ -95,11 +95,11 @@ mod tests {
             plugin: None,
             fork_tools: false,
         };
-        assert!(config("2.1.330").check().is_ok());
-        assert!(config("2.1.318").check().unwrap_err().contains("2.1.330"));
+        assert!(config("2.1.331").check().is_ok());
+        assert!(config("2.1.318").check().unwrap_err().contains("2.1.331"));
         let relative = Config {
             executable: "claude".into(),
-            ..config("2.1.330")
+            ..config("2.1.331")
         };
         assert!(relative.check().unwrap_err().contains("executable"));
     }
@@ -116,7 +116,7 @@ mod tests {
         std::fs::create_dir_all(&empty).unwrap();
         let load = |plugin: Option<&str>| {
             let mut section =
-                serde_json::json!({"executable": "/opt/claude", "version": "2.1.330"});
+                serde_json::json!({"executable": "/opt/claude", "version": "2.1.331"});
             if let Some(plugin) = plugin {
                 section["plugin"] = plugin.into();
             }
