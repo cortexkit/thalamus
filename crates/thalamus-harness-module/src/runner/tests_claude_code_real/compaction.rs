@@ -1680,3 +1680,51 @@ async fn real_claude_code_tool_result_view_replaces_output_only() {
 async fn real_claude_code_tool_result_view_replaces_output_and_keeps_one_attachment() {
     image_result_view(true).await;
 }
+
+/// A run at a new effort on a session rendered from its compaction plan still runs at that
+/// effort. The gateway's render drops Claude Code's per-turn control message (no plan item
+/// names it), so the effort travels only in the request-level `output_config`, which
+/// Claude Code sets for each run. With no control message the gateway doesn't pin that
+/// level (`render::pin_effort`), so an effort change here rewrites the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_compacted_effort_change_runs_at_the_new_effort() {
+    let rig = Rig::start_with("real-claude-code-compacted-effort", None, &turn_plans()).await;
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&rig.runner, &rig.store, &mc);
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-compacted-effort");
+    let mut managed = plan();
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let at = |variant: &str| json!({"provider": "anthropic", "model": "claude-haiku-5-5", "variant": variant});
+    let first_request = raw_bodies(&rig).len();
+    for (n, (prompt, variant)) in [
+        ("EFFORT_A", "high"),
+        ("EFFORT_B", "high"),
+        ("EFFORT_C", "low"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut send = json!({"prompt": format!("[[script:cc-echo]] {prompt}"),
+            "send_id": format!("effort-{n}"), "model": at(variant)});
+        if n == 0 {
+            send["plan"] = managed.clone();
+        }
+        turn_started_in_time(&rig, &binding, send).await;
+    }
+    let bodies = bodies_from(&rig, first_request);
+    let low: Vec<Value> = bodies
+        .iter()
+        .map(|body| serde_json::from_str::<Value>(body).unwrap())
+        .filter(|body| body["messages"].to_string().contains("EFFORT_C"))
+        .collect();
+    assert!(!low.is_empty(), "no request carried the third run");
+    for body in &low {
+        assert_eq!(
+            body["output_config"]["effort"], "low",
+            "{}",
+            body["output_config"]
+        );
+    }
+}
