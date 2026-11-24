@@ -16,7 +16,7 @@ impl super::entries::Entry {
     pub(crate) fn runner_entry(&self) -> Option<cortexkit_role_llm_runner::display::RunnerEntry> {
         use cortexkit_role_llm_runner::display::RunnerEntry;
         // The index records ownership separately from the served body. The runner's
-        // tool-result rides are user entries; only the final stand-in is an assistant.
+        // sends delivered with a tool result are user entries; only the final stand-in is an assistant.
         (self.origin == "runner" && self.role == "assistant")
             .then(|| RunnerEntry::new(RunnerEntry::HOST_STORED_NO_REPLY).expect("pinned code"))
     }
