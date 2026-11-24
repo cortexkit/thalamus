@@ -255,11 +255,12 @@ fn write_samples(
          - `SHA256SUMS`: SHA-256 digests of all the other files in this directory.\n\n\
          The steers, in order, contain one line, multiple lines with a blank line,\n\
          non-ASCII text, a copy of the opening line, a copy of the closing paragraph,\n\
-         and slash-prefixed words. The host's command guard is not present in the\n\
-         served message. No fields were removed from the read entries.\n\n\
-         The native entry is a `system` message. Its text takes no tag number under\n\
-         compaction W4.6, so `session.tag_read` cannot select it. A host frame changes\n\
-         no numbering.\n\n\
+         and slash-prefixed words. The private-use character the runner adds to keep\n\
+         Claude Code from executing a slash command is absent from the served message.\n\
+         No fields were removed from the read entries.\n\n\
+         The compaction contract (W4.6) never numbers text in `system` messages. A steer\n\
+         is stored as a native `system` message, so `session.tag_read` cannot select it.\n\
+         A host frame changes no numbering.\n\n\
          To record a fresh set, run the ignored `real_claude_code_records_steer_frame_samples`\n\
          test with `THALAMUS_STEER_SAMPLES` pointing at an empty directory and\n\
          `THALAMUS_STEER_SAMPLES_BUILD_COMMIT` set to the full build commit.\n",
