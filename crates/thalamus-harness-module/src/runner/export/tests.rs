@@ -567,3 +567,48 @@ fn the_published_sample_checks_against_its_own_files() {
         }
     }
 }
+
+/// The export's admission reads each run's state from its summary, not the run with its
+/// calls, and its first walk over the history for call facts runs without the session's
+/// lock, which other work on the session waits for. Before, the first snapshot held the
+/// lock across that walk and decoded every call of every run (here 30).
+#[tokio::test]
+async fn the_first_export_walk_holds_no_lock_and_decodes_no_call() {
+    let f = fixture();
+    let binding = bound("export-unlocked-walk");
+    idle_session(&f, &binding).await;
+    let key = binding.session_ref().unwrap();
+    f.runner
+        .store
+        .write(&key, |tx| {
+            for mut run in tx.runs::<RunRecord>()? {
+                for slot in 0..30 {
+                    run.calls
+                        .push(cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+                            format!("call-{slot}").as_str(),
+                            "read",
+                            json!({}),
+                            "succeeded",
+                            0,
+                        ));
+                }
+                tx.put_run(&run.run_id.clone(), &run)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let _ = crate::runner::store::records::take_cost();
+    let (refusal, locked) = crate::runner::tests_sweep_cost::count_work_async(
+        "export walks under the session lock",
+        export(&f, &binding),
+    )
+    .await;
+    let calls = crate::runner::store::records::take_cost().decoded[2];
+    // The stand-in host has no export, so the export stops after its first walk.
+    assert_eq!(refusal.unwrap_err().code, UNSUPPORTED);
+    assert_eq!(
+        (locked, calls),
+        (0, 0),
+        "walks under the lock, calls decoded"
+    );
+}

@@ -466,10 +466,14 @@ impl Runner {
         if request.session_ref != reference {
             return Err(Refusal::invalid("session_ref"));
         }
-        let (session, before) = {
+        let (session, mut before) = {
             let _guard = self.lock(&reference).await;
-            self.export_snapshot(binding, &reference).await?
+            self.export_admit(binding, &reference)?
         };
+        // The walk over the history for the call facts reads host bodies, so it runs
+        // without the session's lock: the snapshot taken under the lock before publishing
+        // walks again and must equal this one, so a change in between is still refused.
+        before.calls = self.export_calls(&reference, &session).await?;
         let host = self.host_for(&session).map_err(unavailable)?;
         let native = session
             .host
@@ -550,9 +554,21 @@ impl Runner {
     }
 
     /// The session as its owner holds it, refused unless it is held and no run is active,
-    /// with what the export answers: the newest message the runner stored, the tag floor
-    /// and the side file's rows. Called under the session's lock.
+    /// with what the export answers: the newest message the runner stored, the tag floor,
+    /// the side file's rows and the call facts. Called under the session's lock.
     async fn export_snapshot(
+        &self,
+        binding: &Binding,
+        reference: &str,
+    ) -> Result<(SessionRecord, Snapshot), Refusal> {
+        let (session, mut snapshot) = self.export_admit(binding, reference)?;
+        snapshot.calls = self.export_calls(reference, &session).await?;
+        Ok((session, snapshot))
+    }
+
+    /// [`Self::export_snapshot`] without the call facts, which walk the whole history.
+    /// Called under the session's lock.
+    fn export_admit(
         &self,
         binding: &Binding,
         reference: &str,
@@ -585,7 +601,8 @@ impl Runner {
             ));
         }
         let (runs, sends, unbound, newest_mid) = self.store.snapshot(reference, |tx| {
-            let runs: Vec<RunRecord> = tx.runs()?;
+            // Admission reads only each run's state: its summary, not its calls.
+            let runs: Vec<RunRecord> = tx.run_summaries()?;
             let sends: Vec<SendRecord> = tx.sends()?;
             Ok((
                 runs,
@@ -646,14 +663,13 @@ impl Runner {
         }
         let rows = self.export_rows(reference, &session, &sends)?;
         let tag_floor = self.tag_floor(reference, &session)?;
-        let calls = self.export_calls(reference, &session).await?;
         Ok((
             session,
             Snapshot {
                 newest_mid,
                 tag_floor,
                 rows,
-                calls,
+                calls: Vec::new(),
             },
         ))
     }
@@ -666,6 +682,11 @@ impl Runner {
         session: &SessionRecord,
     ) -> Result<Vec<Value>, Refusal> {
         use super::store::entries::{PageFrom, MAX_ENTRY_BYTES};
+        #[cfg(test)]
+        super::tests_sweep_cost::count(
+            "export walks under the session lock",
+            usize::from(self.try_lock_quiet(reference).is_none()),
+        );
         let mut calls = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut next = 0;
