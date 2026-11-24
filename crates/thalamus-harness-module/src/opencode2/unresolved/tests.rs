@@ -164,6 +164,7 @@ fn delivery(id: &str, text: &str) -> DeliveryRequest {
         class: DeliveryClass::Queue,
         origin: DeliveryOrigin::Person,
         text: text.into(),
+        text_sha256: None,
         template: None,
         caller: DeliveryCaller::Core,
         hold_limit: None,

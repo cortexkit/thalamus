@@ -66,6 +66,10 @@ pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
             ledger::DELIVERY_HANDED_MIGRATIONS,
         ),
         (
+            ledger::DELIVERY_LANDED_TEXT_NAMESPACE,
+            ledger::DELIVERY_LANDED_TEXT_MIGRATIONS,
+        ),
+        (
             ledger::LATE_RESULTS_NAMESPACE,
             ledger::LATE_RESULTS_MIGRATIONS,
         ),

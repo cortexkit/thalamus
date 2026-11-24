@@ -301,6 +301,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             last(thalamus_harness::ledger::DELIVERY_HANDED_MIGRATIONS),
         ),
         (
+            thalamus_harness::ledger::DELIVERY_LANDED_TEXT_NAMESPACE,
+            last(thalamus_harness::ledger::DELIVERY_LANDED_TEXT_MIGRATIONS),
+        ),
+        (
             thalamus_harness::ledger::LATE_RESULTS_NAMESPACE,
             last(thalamus_harness::ledger::LATE_RESULTS_MIGRATIONS),
         ),

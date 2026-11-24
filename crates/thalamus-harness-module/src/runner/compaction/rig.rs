@@ -769,20 +769,24 @@ impl Rig {
     }
 
     pub fn deliver_steer(&self, sender: &str, n: usize, words: &str) {
+        self.deliver_steer_request(sender, n, json!({"text": words}));
+    }
+
+    pub fn deliver_steer_request(&self, sender: &str, n: usize, request: Value) {
         self.deliver(
             sender,
             n,
-            Some(words),
+            Some(request),
             json!({"delivered": {"as": "step", "ref": mid(n)}}),
         );
     }
 
-    fn deliver(&self, sender: &str, n: usize, words: Option<&str>, extra: Value) {
+    fn deliver(&self, sender: &str, n: usize, request: Option<Value>, extra: Value) {
         let delivery = format!("delivery_notice_{n}");
         let mut receipt = json!({"state": {"state": "landed"},
             "host_metadata": {"message_id": mid(n)}});
-        if let Some(words) = words {
-            receipt["request"]["text"] = json!(words);
+        if let Some(request) = request {
+            receipt["request"] = request;
         }
         self._fixture
             .store

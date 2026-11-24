@@ -1872,6 +1872,7 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
             class: thalamus_harness::contract::DeliveryClass::Queue,
             origin: thalamus_harness::contract::DeliveryOrigin::Person,
             text: "DELIVERED_TURN".into(),
+            text_sha256: None,
             template: None,
             caller: thalamus_harness::ledger::DeliveryCaller::Core,
             hold_limit: None,

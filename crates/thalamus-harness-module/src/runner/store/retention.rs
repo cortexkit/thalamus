@@ -1,6 +1,74 @@
 //! Durable cleanup receipts and write fences for retired session lifetimes.
 use super::*;
 
+const LANDED_TEXT_BATCH: i64 = 200;
+
+// An aborted run can still send its original prompt again before the run's ending
+// commits. Missing run records do not prove that a send is safe to scrub.
+macro_rules! receipt_text_not_in_use {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM harness_agent_fence f WHERE f.session = d.session) \
+         AND NOT EXISTS ( \
+             SELECT 1 FROM harness_runner_send s INDEXED BY harness_send_notice_delivery \
+             LEFT JOIN harness_runner_run r ON r.session_ref = s.session_ref \
+                 AND r.run_id = json_extract(s.record,'$.run_id') \
+             WHERE json_extract(s.record,'$.delivery_id') = d.id \
+             AND json_extract(s.record,'$.state') = 'accepted' \
+             AND COALESCE(json_extract(r.record,'$.state'),'pending') IN ('pending','active') \
+         )"
+    };
+}
+
+impl Store {
+    pub(in crate::runner) fn scrub_landed_receipt_text(&self) -> Result<usize, Error> {
+        use thalamus_harness::ledger::delivery_text_sha256;
+
+        // The partial index is the worklist. A committed conversion removes the row
+        // from it even across restarts. Empty text includes retired tombstones.
+        // Read the JSON string rather than SQL text to preserve embedded NULs.
+        let pending = self.db.with_read(|conn| {
+            let mut query = conn.prepare_cached(concat!(
+                "SELECT d.id, d.receipt -> '$.request.text' FROM harness_delivery d \
+                 INDEXED BY harness_delivery_landed_text \
+                 WHERE d.state = 'landed' AND json_extract(d.receipt,'$.request.text_sha256') IS NULL \
+                 AND json_type(d.receipt,'$.request.text') = 'text' AND d.receipt -> '$.request.text' <> '\"\"' AND ",
+                receipt_text_not_in_use!(),
+                " ORDER BY d.id LIMIT ?1"
+            ))?;
+            let rows = query.query_map([LANDED_TEXT_BATCH], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let pending = pending
+            .into_iter()
+            .map(|(id, raw)| {
+                let words: String = decode(&raw)?;
+                Ok((id, raw, delivery_text_sha256(&words)))
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Recheck the prompt and its eligibility under the writer: retirement or a
+        // session move may have changed the receipt or the send since the read.
+        Ok(self.db.with_conn_fenced(|tx| {
+            let mut update = tx.prepare(concat!(
+                "UPDATE harness_delivery AS d SET receipt=json_set(receipt,'$.request.text','', \
+                     '$.request.text_sha256',?3) \
+                 WHERE d.id = ?1 AND d.state = 'landed' AND d.receipt -> '$.request.text' = ?2 \
+                 AND json_extract(d.receipt,'$.request.text_sha256') IS NULL AND ",
+                receipt_text_not_in_use!()
+            ))?;
+            let mut changed = 0;
+            for (id, raw, digest) in pending {
+                changed += update.execute(params![id, raw, digest])?;
+            }
+            Ok(changed)
+        })?)
+    }
+}
+
 const CONTENT_TABLES: &[&str] = &[
     "harness_send_notice_position",
     "harness_send_notice_sequence",
@@ -209,7 +277,7 @@ impl Tx<'_> {
                     json(CASE WHEN json_extract(receipt,'$.state.reason.reason')='adapter_refused'
                         THEN '{\"state\":\"not_sent\",\"reason\":{\"reason\":\"no_longer_current\"}}'
                         ELSE json_extract(receipt,'$.state') END)),
-                '$.request.template','$.request.model','$.run_error','$.run_error_detail',
+                 '$.request.text_sha256','$.request.template','$.request.model','$.run_error','$.run_error_detail',
                 '$.not_forwarded','$.blocker_resolved') WHERE id=?1",
         )?;
         let mut emulated = table_exists("harness_emulated_steer")?

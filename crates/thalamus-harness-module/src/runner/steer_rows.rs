@@ -10,6 +10,7 @@ use cortexkit_role_llm_runner::attribution::HostFrame;
 use cortexkit_role_llm_runner::display::{self, DisplayRow, ProjectionFacts};
 use cortexkit_role_llm_runner::read::HostPart;
 use serde_json::Value;
+use thalamus_harness::ledger::delivery_text_sha256;
 
 pub(super) struct SteerRow {
     pub frame: HostFrame,
@@ -42,11 +43,14 @@ impl SteerRow {
     pub fn recorded(words: &str, frame: HostFrame, facts: SendFacts) -> Option<Self> {
         let joined = facts.delivered_as.as_deref()
             == Some(cortexkit_role_llm_runner::send::delivered_as::STEP);
-        (facts.wrote_message
-            && joined
-            && facts.sender.is_some()
-            && facts.text.as_deref() == Some(words))
-        .then_some(Self { frame, facts })
+        if !facts.wrote_message || !joined || facts.sender.is_none() {
+            return None;
+        }
+        let matches = match facts.text_sha256.as_deref() {
+            Some(digest) => digest == delivery_text_sha256(words),
+            None => facts.text.as_deref() == Some(words),
+        };
+        matches.then_some(Self { frame, facts })
     }
 }
 

@@ -3794,6 +3794,9 @@ impl Runner {
     /// [`SWEEP_PASS`] to catch anything the others missed. The first sweep after a start
     /// visits every session at once.
     pub async fn sweep(&self) {
+        if let Err(error) = self.store.scrub_landed_receipt_text() {
+            tracing::warn!(target: "runner", %error, "landed receipt text conversion will retry on the next sweep");
+        }
         if let Err(error) = self.recover_pending().await {
             tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "session recovery scan will retry from the watcher");
         }

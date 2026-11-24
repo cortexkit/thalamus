@@ -9,6 +9,7 @@ fn request(id: &str) -> DeliveryRequest {
         class: DeliveryClass::Steer,
         origin: DeliveryOrigin::SystemNotice,
         text: "exact\0text\n".into(),
+        text_sha256: None,
         template: None,
         caller: DeliveryCaller::Core,
         hold_limit: None,
@@ -23,6 +24,7 @@ fn landed() -> ReceiptState {
         },
     }
 }
+
 fn not_sent() -> ReceiptState {
     ReceiptState::NotSent {
         reason: NotSentReason::NoLongerCurrent,

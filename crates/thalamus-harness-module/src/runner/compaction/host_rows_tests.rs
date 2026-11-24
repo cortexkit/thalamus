@@ -484,6 +484,58 @@ async fn claude_steer_reads_keep_mismatched_or_unrecorded_wrapper_whole() {
     }
 }
 
+#[tokio::test]
+async fn claude_steer_read_attributes_a_digest_only_receipt_to_the_sender() {
+    use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
+
+    let rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
+    let message: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/steer-frame-claude-code-v1/steer-4/stored-message.json"
+    ))
+    .unwrap();
+    rig.push(steer_row(1, &message));
+    rig.deliver_steer_request(
+        "occipital",
+        1,
+        json!({"text":"",
+        "text_sha256":"894689b312bd4ecb45eda0f57f9abbac9ab34167022d87654767f8d569247cd0"}),
+    );
+    rig.push(steer_row(2, &message));
+    rig.deliver_steer_request(
+        "occipital",
+        2,
+        json!({
+        "text":"The user sent a new message while you were working:\nhello",
+        "text_sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}),
+    );
+    rig.index();
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let read = rig
+        .runner
+        .page(
+            &rig.key,
+            &session,
+            ReadMode::Range { from_ordinal: 1 },
+            10,
+            64_000,
+            MediaMode::Inline,
+            crate::runner::read::ReadOptions {
+                display_facts: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let read: Value = serde_json::from_str(&read).unwrap();
+    let entries = read["messages"].as_array().unwrap();
+    let find = |n| entries.iter().find(|entry| entry["mid"] == mid(n)).unwrap();
+    assert_eq!(find(1)["role"], "user");
+    assert_eq!(find(1)["message"], message);
+    assert_eq!(find(1)["host_frame"]["code"], "claude_code_mid_turn");
+    assert_eq!(find(2)["role"], "system");
+    assert!(find(2).get("host_frame").is_none());
+}
+
 // Keep original wire bodies for checking a compaction reader independently of the
 // runner. Parsing below selects notices to keep; the recorded bytes are never rebuilt.
 struct RecordingHostPartsRoutes {

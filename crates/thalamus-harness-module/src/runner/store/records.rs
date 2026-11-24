@@ -250,8 +250,10 @@ pub(crate) struct SendFacts {
     pub send_id: Option<String>,
     pub client_message_id: Option<String>,
     pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
-    /// The text the send's delivery handed the host.
+    /// The text handed to the host, kept on receipts that have not been scrubbed.
     pub text: Option<String>,
+    /// Exact UTF-8 text's SHA-256 digest on a scrubbed landed receipt.
+    pub text_sha256: Option<String>,
     /// How the send was delivered once it landed (`turn`, `step` or `unknown`), when it
     /// has.
     pub delivered_as: Option<String>,
@@ -353,7 +355,7 @@ pub(super) fn view_encoded(bytes: usize) {
 pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
      json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'), \
      json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'), \
-     json_extract(s.record,'$.delivered.as') \
+     json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -1190,6 +1192,7 @@ impl Tx<'_> {
             Option<String>,
             Option<String>,
             Option<String>,
+            Option<String>,
         );
         let found: Option<Row> = self
             .tx
@@ -1201,10 +1204,13 @@ impl Tx<'_> {
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
                 ))
             })
             .optional()?;
-        let Some((sender, client_message_id, marks, record_key, text, delivered_as)) = found else {
+        let Some((sender, client_message_id, marks, record_key, text, delivered_as, text_sha256)) =
+            found
+        else {
             return Ok(SendFacts::default());
         };
         Ok(SendFacts {
@@ -1222,6 +1228,7 @@ impl Tx<'_> {
                 .transpose()?
                 .unwrap_or_default(),
             text,
+            text_sha256,
             delivered_as,
         })
     }

@@ -930,6 +930,7 @@ impl Runner {
                 DeliveryOrigin::Person
             },
             text: prompt.to_owned(),
+            text_sha256: None,
             template: send
                 .ordered
                 .as_ref()

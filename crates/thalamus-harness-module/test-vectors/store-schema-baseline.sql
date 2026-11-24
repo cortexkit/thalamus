@@ -124,6 +124,7 @@ WHEN (SELECT active FROM harness_agent_swap) = 0 AND EXISTS (SELECT 1 FROM harne
 BEGIN SELECT RAISE(ABORT, 'harness_session_moving'); END;
 CREATE INDEX harness_delivery_message ON harness_delivery(json_extract(receipt,'$.host_metadata.message_id'));
 CREATE INDEX harness_delivery_handed ON harness_delivery(state) WHERE state = 'handed_to_host';
+CREATE INDEX harness_delivery_landed_text ON harness_delivery(id) WHERE state = 'landed' AND json_extract(receipt,'$.request.text_sha256') IS NULL AND json_type(receipt,'$.request.text') = 'text' AND receipt -> '$.request.text' <> '""';
 CREATE TABLE harness_late_result (provider TEXT NOT NULL, event_id TEXT NOT NULL, call_key TEXT NOT NULL, entry TEXT NOT NULL, stored_at INTEGER NOT NULL, PRIMARY KEY(provider, event_id));
 CREATE INDEX harness_late_result_call ON harness_late_result(provider, call_key);
 CREATE TABLE harness_late_cursor (provider TEXT PRIMARY KEY, cursor TEXT NOT NULL);
@@ -551,6 +552,7 @@ INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',4,1794912645);
 INSERT INTO "cortexkit_schema_version" VALUES ('harness_ledger',5,1794912645);
 INSERT INTO "cortexkit_schema_version" VALUES ('harness_delivery_message',1,1794912645);
 INSERT INTO "cortexkit_schema_version" VALUES ('harness_delivery_handed',1,1794912645);
+INSERT INTO "cortexkit_schema_version" VALUES ('harness_delivery_landed_text',1,1794912645);
 INSERT INTO "cortexkit_schema_version" VALUES ('harness_late_results',1,1794912645);
 INSERT INTO "cortexkit_schema_version" VALUES ('harness_events',1,1794912645);
 INSERT INTO "cortexkit_schema_version" VALUES ('harness_fact_events',1,1794912645);

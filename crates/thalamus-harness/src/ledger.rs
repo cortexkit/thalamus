@@ -35,6 +35,16 @@ pub const DELIVERY_HANDED_MIGRATIONS: &[Migration] = &[Migration {
     statements: "CREATE INDEX harness_delivery_handed \
         ON harness_delivery(state) WHERE state = 'handed_to_host';",
 }];
+/// The pending work for landed receipt text conversion. An empty index makes checking
+/// for legacy text cheap even when the ledger has years of landed receipts.
+pub const DELIVERY_LANDED_TEXT_NAMESPACE: &str = "harness_delivery_landed_text";
+pub const DELIVERY_LANDED_TEXT_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements:
+        "CREATE INDEX harness_delivery_landed_text ON harness_delivery(id) \
+        WHERE state = 'landed' AND json_extract(receipt,'$.request.text_sha256') IS NULL \
+        AND json_type(receipt,'$.request.text') = 'text' AND receipt -> '$.request.text' <> '\"\"';",
+}];
 /// The late results tool providers report to this module (`harness_late_results`). A
 /// provider keeps one feed of late results for each module that calls it, across every
 /// session, and erases what the module acknowledges. So the module reads each provider's
@@ -125,6 +135,9 @@ pub struct DeliveryRequest {
     pub class: DeliveryClass,
     pub origin: DeliveryOrigin,
     pub text: String,
+    /// The exact UTF-8 text's digest, stored instead of the words after landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sha256: Option<String>,
     /// The id of the plan template `text` was rendered from, if any. A host that stores
     /// template text in its own form (Pi stores it as an extension message) delivers it
     /// that way.
@@ -138,6 +151,11 @@ pub struct DeliveryRequest {
     /// delivery that starts no run, and on a host that takes the model elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<RunModel>,
+}
+
+/// Lowercase hex SHA-256 of the exact words, without whitespace or Unicode normalization.
+pub fn delivery_text_sha256(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 /// A model a run runs under: a provider's model, with the variant the provider offers
@@ -511,6 +529,10 @@ impl Ledger {
             (HARNESS_LEDGER_NAMESPACE, MIGRATIONS),
             (DELIVERY_MESSAGE_NAMESPACE, DELIVERY_MESSAGE_MIGRATIONS),
             (DELIVERY_HANDED_NAMESPACE, DELIVERY_HANDED_MIGRATIONS),
+            (
+                DELIVERY_LANDED_TEXT_NAMESPACE,
+                DELIVERY_LANDED_TEXT_MIGRATIONS,
+            ),
             (LATE_RESULTS_NAMESPACE, LATE_RESULTS_MIGRATIONS),
         ] {
             let outcome = store.migrate(namespace, migrations)?;
@@ -708,7 +730,7 @@ impl Ledger {
     pub fn accept_in_transaction(
         &self,
         tx: &Transaction<'_>,
-        request: DeliveryRequest,
+        mut request: DeliveryRequest,
         now: Timestamp,
     ) -> Result<Admission> {
         crate::agent_data::writable(tx, &request.session)?;
@@ -722,7 +744,11 @@ impl Ledger {
             }
         }
         if let Some(existing) = load_receipt(tx, &request.delivery_id)? {
-            if existing.request.text.as_bytes() != request.text.as_bytes() {
+            let same_text = match existing.request.text_sha256.as_deref() {
+                Some(digest) => digest == delivery_text_sha256(&request.text),
+                None => existing.request.text == request.text,
+            };
+            if !same_text {
                 return Err(LedgerRefusal::DeliveryIdTextMismatch.into());
             }
             // A retry cannot retarget an id or change its origin, caller, or hold policy.
@@ -750,6 +776,8 @@ impl Ledger {
             .checked_add(limit.0)
             .filter(|v| *v <= i64::MAX as u64)
             .ok_or(LedgerRefusal::InvalidHoldLimit)?;
+        // The digest is ledger evidence, not part of an incoming request.
+        request.text_sha256 = None;
         let receipt = Receipt {
             request,
             state: ReceiptState::Accepted,
