@@ -157,7 +157,7 @@ async fn converted_settings(gate: bool) {
     )
     .await;
     let answer: Value = serde_json::from_slice(&body).unwrap();
-    if gate && cfg!(feature = "test-support") {
+    if gate {
         assert_eq!(ty, FrameType::Response, "{answer}");
         assert_eq!(answer["stamped"], false);
         assert_eq!(answer["effective"]["pi"]["sessions_max"], 6);
@@ -188,7 +188,7 @@ async fn converted_settings(gate: bool) {
         assert_eq!(
             ty,
             FrameType::Error,
-            "the file-reading build must not declare to the daemon: {answer}"
+            "a module on a daemon without the config gate reads its file and declares nothing: {answer}"
         );
     }
 }
