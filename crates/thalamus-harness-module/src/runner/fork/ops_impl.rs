@@ -593,8 +593,8 @@ impl Runner {
     /// host, so with no question in flight it is finished and its records go after the
     /// hour its answers are kept, as any other fork's do. A fork whose child session is on
     /// the OpenCode 2 server, or with a question in flight, stays as it is: only its host
-    /// can delete the child, which the billing roots file declares until then, or carry
-    /// the question on.
+    /// can carry the question on, or delete the child, whose spend Astrocyte reads only
+    /// while the billing roots file lists the fork's record.
     fn fork_retention_without_host(&self, mut fork: ForkRecord) {
         if !billed_by_rows(&fork.child) {
             return;

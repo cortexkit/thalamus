@@ -85,8 +85,8 @@ impl Runner {
     /// something waits that only a step's answer delivers: `send`, `setup`, `view` or
     /// `cache`, or `refused` for a length refusal its next request rides on again.
     /// `unknown` when the store couldn't be read for one of these, so the request asks and
-    /// the step finds out. A session that can be forked has no reason of its own (see the
-    /// module's notes).
+    /// the step finds out. A session that can be forked has no reason of its own: a fork's
+    /// base is the request the plugin kept, not one the module answered.
     pub(crate) fn step_asks(&self, session_ref: &str) -> Option<&'static str> {
         match self.send_waits_for_a_result(session_ref) {
             Ok(true) => return Some("send"),
