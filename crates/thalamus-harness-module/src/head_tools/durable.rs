@@ -13,11 +13,12 @@ use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::{
     bounded_late, deliver_late_notice, finish_withdrawal, late_waiter, read_late_once,
-    request_withdraw, stored_late_result, withdraw_answer_body, withdraw_result, CallLog,
-    HandedBack, LateSource, NoticeDone, RouteOpenError, RouteSource, RELAY_MARGIN_MS,
+    request_withdraw, stored_late_result, withdraw_answer_body, withdraw_body, withdraw_once,
+    withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute, Provider,
+    RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET,
 };
 use crate::runner::daemon_upgrade;
-use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
+use crate::runner::store::tool_call_records::{AwaitedCall, CallState, ToolCallRecord};
 use cortexkit_role_tool_provider::withdraw::{WithdrawAnswer, WithdrawArguments};
 use sha2::{Digest, Sha256};
 use subc_protocol::manifest::ExecutionMode;
@@ -43,6 +44,64 @@ const OUTCOME_COMMIT_RETRY: Duration = Duration::from_millis(250);
 /// How many times one request reads a call's record before it answers `pending`. A
 /// request reads it again only when the record moved on while it waited.
 const LOOKS: usize = 4;
+
+struct Withdrawal<'a> {
+    plans: &'a dyn Provider,
+    bind: &'a subc_protocol::BindIdentity,
+    scope: &'a SessionScope,
+    provider: &'a str,
+    key: &'a str,
+    carrier: &'a str,
+}
+
+impl Withdrawal<'_> {
+    async fn open(&self) -> Result<OpenedRoute, Outcome> {
+        self.plans
+            .open_detailed(self.provider, Some(self.bind), Some(self.scope))
+            .await
+            .map_err(RouteOpenError::withdraw_outcome)
+    }
+
+    fn arguments(&self) -> WithdrawArguments {
+        WithdrawArguments::new(self.key).with_carrier(format!("reserved:{}", self.carrier))
+    }
+}
+
+/// Deletion needs one attempt per provider-side key, not recovery's retries: no
+/// result of either the call or the withdrawal will be taken by the retiring session.
+pub(crate) async fn withdraw_retiring_calls(
+    runner: &Runner,
+    session: &SessionRecord,
+    calls: &[AwaitedCall],
+) {
+    let Some(plans) = runner.plan_provider() else {
+        return;
+    };
+    let bind = session.session_bind().identity;
+    futures_util::future::join_all(calls.iter().map(|call| async {
+        let Ok(scope) = serde_json::from_str(&call.scope) else {
+            tracing::warn!(target: "head_tools", provider = %call.provider, call_key = %call.key,
+                "a retiring call has no usable withdrawal scope");
+            return;
+        };
+        let withdrawal = Withdrawal {
+            plans: plans.as_ref(),
+            bind: &bind,
+            scope: &scope,
+            provider: &call.provider,
+            key: &call.key,
+            carrier: &call.carrier,
+        };
+        // Include route opening and teardown in the existing per-request budget.
+        let attempt = withdraw_once(
+            None,
+            withdrawal.open(),
+            withdraw_body(withdrawal.arguments()),
+        );
+        let _ = tokio::time::timeout(WITHDRAW_BUDGET, attempt).await;
+    }))
+    .await;
+}
 
 /// The execution modes the daemon's catalog declares: `(module id, tool, mode)`.
 pub(super) type Modes = Vec<(String, String, ExecutionMode)>;
@@ -966,18 +1025,19 @@ impl HeadTools {
         let plans = self.runner.plan_provider()?;
         let session = self.runner.session(reference).ok().flatten()?;
         let bind = session.session_bind().identity;
-        let arguments = WithdrawArguments::new(&record.provider_key)
-            .with_carrier(format!("reserved:{}", self.carrier));
+        let withdrawal = Withdrawal {
+            plans: plans.as_ref(),
+            bind: &bind,
+            scope: &scope,
+            provider: &record.provider,
+            key: &record.provider_key,
+            carrier: self.carrier,
+        };
         Some(
             request_withdraw(
                 None,
-                || async {
-                    plans
-                        .open_detailed(&record.provider, Some(&bind), Some(&scope))
-                        .await
-                        .map_err(RouteOpenError::withdraw_outcome)
-                },
-                arguments,
+                || withdrawal.open(),
+                withdrawal.arguments(),
                 pending,
                 Some(log),
             )

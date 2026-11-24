@@ -217,6 +217,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::handed_back_calls::VERSION,
         ),
         (
+            crate::runner::store::deleted_calls::NAMESPACE,
+            crate::runner::store::deleted_calls::VERSION,
+        ),
+        (
             crate::runner::store::provider_notice_keys::NAMESPACE,
             crate::runner::store::provider_notice_keys::VERSION,
         ),

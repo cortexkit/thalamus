@@ -999,8 +999,22 @@ impl Runner {
             .repair_restored(session_ref, session, &mut _guard)
             .await?;
         if session.expired_at.is_some() || self.expiry(session_ref, &session).is_some() {
-            self.expire(session_ref, session, &mut _guard).await?;
-            return Ok(());
+            // Send, sweep and recovery share the send gate so only one of them
+            // withdraws calls while expiry releases the session lock.
+            drop(_guard.take());
+            let _gate = self.send_gate(session_ref).await;
+            _guard = Some(self.lock(session_ref).await);
+            let Some(current) = self
+                .store
+                .read(session_ref, |tx| tx.session::<SessionRecord>())?
+            else {
+                return Ok(());
+            };
+            if current.expired_at.is_some() || self.expiry(session_ref, &current).is_some() {
+                self.expire(session_ref, current, &mut _guard).await?;
+                return Ok(());
+            }
+            session = current;
         }
         if session.ended_reason.is_some() {
             return Ok(());
@@ -3758,7 +3772,8 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
         if starting {
-            self.retire(session_ref, &mut session, expired_at)?;
+            self.retire_live(session_ref, &mut session, expired_at, guard)
+                .await?;
             // The tombstone and the content erasure are durable; the host's own copy
             // is not yet deleted.
             #[cfg(feature = "runner-crash-hooks")]
@@ -3766,43 +3781,6 @@ impl Runner {
         }
         self.finish_cleanup(session_ref, &session, guard).await?;
         Ok(())
-    }
-
-    /// Retire `session`'s lifetime as expired at `expired_at`: journal its removal, write
-    /// its tombstone and erase its content, in one transaction. A lifetime whose cleanup
-    /// already started (another caller expired it since `session` was read) is left
-    /// alone: that is checked again inside the removal's own transaction, so two callers
-    /// that both saw the session unexpired never both retire it.
-    pub(super) fn retire(
-        &self,
-        session_ref: &str,
-        session: &mut SessionRecord,
-        expired_at: u64,
-    ) -> Result<(), Error> {
-        let reason = if session.ended_reason.as_deref() == Some("deleted") {
-            "deleted"
-        } else {
-            "expired"
-        };
-        let now = self.now();
-        // An ended lifetime has no step running, so no call of it is out, and no request
-        // will touch its prompt cache again.
-        self.dispatched_calls.forget(session_ref);
-        self.forget_cache_facts(session_ref);
-        // Journaled before anything is erased, so an older copy of the store that still
-        // holds this lifetime loses it again when it is opened or placed. A journal record
-        // whose erase finds the cleanup started is replayed the same way: as a no-op.
-        self.store.remove(
-            session_ref,
-            crate::removals::RUNNER_SESSION,
-            super::retention::removal_ids(session_ref, &session.lineage, expired_at, reason),
-            |tx| {
-                if tx.cleanup_started(&session.lineage)? {
-                    return Ok(());
-                }
-                super::retention::retire_lifetime(tx, session, expired_at, reason, now)
-            },
-        )
     }
 
     /// One tick of the watcher: refresh the sessions with work outstanding, and expire or
@@ -3838,6 +3816,9 @@ impl Runner {
             let Ok(refs) = self.store.session_refs() else {
                 return;
             };
+            if let Err(error) = self.store.prune_deleted_calls(self.now()) {
+                tracing::warn!(target: "runner", %error, "deleted call identities will be pruned on the next retention pass");
+            }
             // Writes that change what billing declares publish at once
             // (`publish_billing_change`), and so do expiry's cleanup and a fork's
             // deletion; each pass publishes again for a write site that missed it.

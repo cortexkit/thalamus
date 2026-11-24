@@ -2,6 +2,9 @@
 use super::*;
 use crate::runner::stand_in::{fixture, owner};
 
+#[path = "tests_retention/withdrawals.rs"]
+mod withdrawals;
+
 /// Two callers that both read the session before either expired it (the sweep, and a
 /// send that arrived meanwhile) retire its lifetime once. The second finds the cleanup
 /// the first started, inside its own removal transaction, and leaves the session as the

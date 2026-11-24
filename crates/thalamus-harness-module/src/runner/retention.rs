@@ -1,7 +1,71 @@
 //! Shared permanent-deletion path for expiry and explicit deletion.
 use super::*;
+use store::tool_call_records::AwaitedCall;
 
 impl Runner {
+    pub(super) async fn retire_live(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        expired_at: u64,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Error> {
+        let calls = self
+            .store
+            .snapshot(session_ref, |tx| tx.awaited_at_retirement())?;
+        if !calls.is_empty() {
+            self.session_io(
+                session_ref,
+                guard,
+                crate::head_tools::withdraw_retiring_calls(self, session, &calls),
+            )
+            .await?;
+        }
+        self.retire_with_calls(session_ref, session, expired_at, &calls)
+    }
+
+    #[cfg(test)]
+    pub(super) fn retire(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        expired_at: u64,
+    ) -> Result<(), Error> {
+        self.retire_with_calls(session_ref, session, expired_at, &[])
+    }
+
+    /// Journal the removal, then commit the tombstone, late-result fence and content
+    /// erasure together. A lifetime whose cleanup started is already retired.
+    fn retire_with_calls(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        expired_at: u64,
+        calls: &[AwaitedCall],
+    ) -> Result<(), Error> {
+        let reason = if session.ended_reason.as_deref() == Some("deleted") {
+            "deleted"
+        } else {
+            "expired"
+        };
+        let now = self.now();
+        self.dispatched_calls.forget(session_ref);
+        self.forget_cache_facts(session_ref);
+        // A restored copy with the lifetime still in it replays the journaled removal.
+        self.store.remove(
+            session_ref,
+            crate::removals::RUNNER_SESSION,
+            removal_ids(session_ref, &session.lineage, expired_at, reason),
+            |tx| {
+                if tx.cleanup_started(&session.lineage)? {
+                    return Ok(());
+                }
+                tx.retire_late_results(calls, now)?;
+                retire_lifetime(tx, session, expired_at, reason, now)
+            },
+        )
+    }
+
     pub(super) fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {
         self.store.read(session_ref, |tx| {
             Ok(tx.cleanup_pending(lineage)? == [false; 3])

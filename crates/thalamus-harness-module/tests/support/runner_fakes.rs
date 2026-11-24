@@ -54,6 +54,8 @@ pub struct FakeProvider {
     pub undelivered_count: std::sync::atomic::AtomicUsize,
     /// Scripted `tool.withdraw` replies, consumed in order per module.
     pub withdraw_replies: Mutex<WithdrawReplies>,
+    /// Pause withdrawal replies after recording the provider request.
+    pub withdraw_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Per module and tool, a replacement catalog description.
     pub tool_descriptions: Mutex<BTreeMap<(String, String), String>>,
     /// Per module and tool, a replacement catalog input schema.
@@ -262,6 +264,10 @@ impl Route for FakeRoute {
         }
         let arguments = &body["arguments"];
         if body["name"] == "tool.withdraw" {
+            let gate = self.provider.withdraw_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.acquire().await.unwrap().forget();
+            }
             if let Some(reply) = self
                 .provider
                 .withdraw_replies

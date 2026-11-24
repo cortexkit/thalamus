@@ -596,8 +596,27 @@ pub(crate) trait CallLog: Send + Sync {
 
 /// Budget per request, and limit on transient refusals before the provider accepts
 /// the withdrawal. An accepted withdrawal has no attempt limit.
-const WITHDRAW_BUDGET: Duration = Duration::from_secs(10);
+pub(crate) const WITHDRAW_BUDGET: Duration = Duration::from_secs(10);
 const WITHDRAW_ATTEMPTS: u32 = 3;
+
+/// Send one withdrawal, closing a route opened just for this request.
+pub(crate) async fn withdraw_once(
+    route: Option<&Arc<dyn Route>>,
+    open: impl std::future::Future<Output = Result<OpenedRoute, Outcome>>,
+    body: Value,
+) -> Result<Value, Outcome> {
+    if let Some(route) = route.filter(|route| !route.is_closed()) {
+        return route.request(body, WITHDRAW_BUDGET).await;
+    }
+    let opened = open.await?;
+    let sent = opened.route.request(body, WITHDRAW_BUDGET).await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), opened.route.close()).await;
+    sent
+}
+
+pub(crate) fn withdraw_body(arguments: WithdrawArguments) -> Value {
+    json!({"name": cortexkit_role_tool_provider::ops::TOOL_WITHDRAW, "arguments": arguments})
+}
 
 /// Ask for a call's withdrawal on its existing route, or open one to the same provider
 /// under the call's scope. After `withdraw_pending`, keep asking until an answer or
@@ -611,27 +630,14 @@ pub(crate) async fn request_withdraw<
     pending: &mut bool,
     log: Option<&dyn CallLog>,
 ) -> Result<Value, String> {
-    let body = json!({"name": cortexkit_role_tool_provider::ops::TOOL_WITHDRAW,
-        "arguments": arguments});
+    let body = withdraw_body(arguments);
     let mut attempts = 0;
     let mut backoff_ms = 1_000;
     loop {
         if !*pending {
             attempts += 1;
         }
-        let sent = if let Some(route) = route.filter(|route| !route.is_closed()) {
-            route.request(body.clone(), WITHDRAW_BUDGET).await
-        } else {
-            match open().await {
-                Ok(opened) => {
-                    let sent = opened.route.request(body.clone(), WITHDRAW_BUDGET).await;
-                    let _ = tokio::time::timeout(Duration::from_millis(250), opened.route.close())
-                        .await;
-                    sent
-                }
-                Err(outcome) => Err(outcome),
-            }
-        };
+        let sent = withdraw_once(route, open(), body.clone()).await;
         match sent {
             Ok(answer) => return Ok(answer),
             Err(Outcome::ProviderError {
@@ -2187,15 +2193,23 @@ pub(crate) fn stored_late_result(
     scope: &crate::management::SessionScope,
     carrier: &str,
 ) -> Option<Value> {
-    let owner = match &scope.owner {
-        subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
-        _ => String::new(),
-    };
     let stored = ledger
         .lock()
         .ok()
         .and_then(|ledger| ledger.late_entries(provider, call_key).ok())
         .unwrap_or_default();
+    matching_late_result(&stored, scope, carrier)
+}
+
+pub(crate) fn matching_late_result(
+    stored: &[String],
+    scope: &crate::management::SessionScope,
+    carrier: &str,
+) -> Option<Value> {
+    let owner = match &scope.owner {
+        subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+        _ => String::new(),
+    };
     stored
         .iter()
         .filter_map(|entry| {

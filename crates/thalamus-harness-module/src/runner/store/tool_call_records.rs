@@ -184,7 +184,49 @@ impl ToolCallRecord {
 
 const COLUMNS: &str = "session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,withdrawal";
 
+/// The provider-side identity of a call still owed a terminal result at retirement.
+pub(crate) struct AwaitedCall {
+    pub provider: String,
+    pub key: String,
+    pub carrier: String,
+    pub scope: String,
+}
+
 impl Tx<'_> {
+    pub(crate) fn awaited_at_retirement(&self) -> rusqlite::Result<Vec<AwaitedCall>> {
+        let mut calls = self.tx.prepare(
+            "SELECT provider,provider_key,?2,scope FROM harness_runner_tool_call
+             WHERE session_ref=?1 AND state='held'
+             UNION SELECT provider,provider_key,carrier,scope FROM harness_runner_yielded_call
+             WHERE session_ref=?1 AND noticed_at IS NULL",
+        )?;
+        let mut late = self.tx.prepare(
+            "SELECT entry FROM harness_late_result WHERE provider=?1 AND call_key=?2 ORDER BY rowid",
+        )?;
+        let mut waiting = Vec::new();
+        for call in calls.query_map(params![self.session_ref, crate::MODULE_ID], |row| {
+            Ok(AwaitedCall {
+                provider: row.get(0)?,
+                key: row.get(1)?,
+                carrier: row.get(2)?,
+                scope: row.get(3)?,
+            })
+        })? {
+            let call = call?;
+            let entries = late
+                .query_map(params![call.provider, call.key], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            // A terminal result already in the ledger is not still running, even if
+            // the held call or yielded notice has not taken it yet.
+            if serde_json::from_str(&call.scope).ok().is_none_or(|scope| {
+                crate::native_tools::matching_late_result(&entries, &scope, &call.carrier).is_none()
+            }) {
+                waiting.push(call);
+            }
+        }
+        Ok(waiting)
+    }
+
     /// The session's record of call `key`, if one was written.
     pub(crate) fn tool_call_record(&self, key: &str) -> rusqlite::Result<Option<ToolCallRecord>> {
         self.tx

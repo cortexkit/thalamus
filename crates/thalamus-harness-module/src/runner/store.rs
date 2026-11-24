@@ -140,6 +140,7 @@ pub(crate) mod retention_fence;
 pub(crate) mod call_identity;
 pub(crate) mod call_times;
 pub(crate) mod dead_lines;
+pub(crate) mod deleted_calls;
 pub(crate) mod display_rules;
 #[allow(dead_code)]
 pub(crate) mod entries;
@@ -1495,6 +1496,7 @@ impl Store {
         session_parts::enable(&store)?;
         tool_call_records::enable(&store)?;
         handed_back_calls::enable(&store)?;
+        deleted_calls::enable(&store)?;
         provider_notice_keys::enable(&store)?;
         stop_all_replies::enable(&store)?;
         request_answers::enable(&store)?;

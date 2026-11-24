@@ -751,6 +751,7 @@ enum Admitted {
 }
 
 mod durable;
+pub(crate) use durable::withdraw_retiring_calls;
 mod notices;
 #[cfg(test)]
 mod tests;
