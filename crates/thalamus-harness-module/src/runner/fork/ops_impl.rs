@@ -589,12 +589,14 @@ impl Runner {
     }
 
     /// [`Self::fork_retention`] for a fork whose host this module no longer serves (its
-    /// harness was disabled, say). A fork billed by payer rows alone keeps nothing on any
-    /// host, so with no question in flight it is finished and its records go after the
+    /// harness was disabled, say). A fork whose spend is billed only from the module's
+    /// own payer rows (the billing records it writes per model request) keeps nothing on
+    /// any host, so with no question in flight it is finished and its records go after the
     /// hour its answers are kept, as any other fork's do. A fork whose child session is on
     /// the OpenCode 2 server, or with a question in flight, stays as it is: only its host
-    /// can carry the question on, or delete the child, whose spend Astrocyte reads only
-    /// while the billing roots file lists the fork's record.
+    /// can carry the question on, or delete the child. Astrocyte, the billing module, reads
+    /// that child's spend from the server only while the host's billing roots file (the
+    /// list of session folders it may read) lists the fork's record.
     fn fork_retention_without_host(&self, mut fork: ForkRecord) {
         if !billed_by_rows(&fork.child) {
             return;

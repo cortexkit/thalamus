@@ -1196,7 +1196,8 @@ async fn opencode_step_usage_does_not_queue_a_second_payer_row() {
     assert!(rig.payer_rows().is_empty());
 }
 
-/// A question asked without tool-aware fields, in flight under run `run_id`.
+/// A question asked before fork questions carried a tool policy (`policy` left at its
+/// default), in flight under run `run_id`.
 fn legacy_in_flight(run_id: &str) -> AskRecord {
     AskRecord {
         question: "Question?".into(),
@@ -1329,7 +1330,8 @@ async fn a_failed_fork_recovery_waits_before_the_watcher_starts_another() {
 }
 
 /// A fork whose host the module no longer serves is still cleaned up when nothing of it
-/// is kept on a host: a Claude Code fork, billed by payer rows alone, on a runner with no
+/// is kept on a host: a Claude Code fork, billed only from the module's own payer rows, on
+/// a runner with no
 /// Claude Code host, is finished once revoked, and its records go after the hour its
 /// answers are kept.
 #[tokio::test]
