@@ -333,6 +333,8 @@ export function createHeadConnector({
   let draining: Promise<void> | undefined;
   // A report kept while the queue was being sent: it goes with another send right after.
   let drainAgain = false;
+  let drainRetry: ReturnType<typeof setTimeout> | undefined;
+  let drainPause = retryMs;
   // What the module's last answers named: the store they came from, and the run of the
   // last step with how many of its steps were answered. A report is keyed by these.
   let storeEpoch: string | undefined;
@@ -483,17 +485,28 @@ export function createHeadConnector({
       drainAgain = true;
       return draining;
     }
+    clearTimeout(drainRetry);
+    drainRetry = undefined;
     draining = (async () => {
       try {
         const entries = queue!.entries();
         const reply = await send("/pi/outbox", prepare({ session_id: session, entries }), deadlineMs);
         queue!.settle(entries, reply?.acks);
         needsDrain = false;
+        if (!closed && Array.isArray(reply?.acks) && reply.acks.some((ack: { refused?: string } | null) => ack?.refused === "shim_unavailable")) {
+          // A transport answer doesn't mean the module could persist the report.
+          // Retry even if Pi is idle, without spinning on a failing store.
+          drainRetry = setTimeout(() => void drain().catch(() => {}), drainPause);
+          drainRetry.unref();
+          drainPause = Math.min(drainPause * 2, RETRY_MAX_MS);
+        } else {
+          drainPause = retryMs;
+        }
       } finally {
         draining = undefined;
         if (drainAgain) {
           drainAgain = false;
-          void drain().catch(() => {});
+          if (!drainRetry) void drain().catch(() => {});
         }
       }
     })();
@@ -510,11 +523,10 @@ export function createHeadConnector({
     else if (stepAnswered) key = { run_id: run.id, step: run.steps, attempt: 0 };
     else key = { run_id: "", step: made, attempt: 0 };
     if (kind === "refused") {
-      key.attempt = queue!.entries().filter((entry) => entry.kind === kind
-        && entry.key?.run_id === key.run_id && entry.key?.step === key.step).length;
+      key.attempt = queue!.refusals(key);
     }
     queue!.add({ ...JSON.parse(encode(payload)), kind, key, store_epoch: storeEpoch, made_at_ms: made });
-    void drain().catch(() => {});
+    if (!drainRetry) void drain().catch(() => {});
     return Promise.resolve({ accepted: true, queued: true });
   }
   function noteStep(answer: StepAnswer) {
@@ -631,6 +643,7 @@ export function createHeadConnector({
     outageRecovery: () => ({ count: recoveries, elapsedMs: now() - recoveredAt }),
     close() {
       closed = true;
+      clearTimeout(drainRetry);
       for (const waiter of waiting.splice(0)) waiter.reject(failure("closed"));
     },
     // Pi wrote entries to the session's journal: the module reads them from the file.
