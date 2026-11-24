@@ -260,7 +260,8 @@ async fn a_run_at_its_step_limit_ends_with_its_turn_when_its_refused_calls_row_n
     use crate::claude_code::mcp::CallKey;
     let (rig, mut subscription, run, _) = answered_alone("never").await;
     let reference = rig.reference();
-    // The gate refuses the call, which the run's last allowed step made.
+    // The gate refuses the call, which the run's last allowed step made, when the call is
+    // about to start: the same step may still submit a structured answer.
     let refused_at = 1_767_225_605_000;
     rig.host.set_clock(Some(refused_at));
     let lane = crate::claude_code::mcp::ModuleLane::new(rig.runner.clone(), rig._f.ledger.clone())
@@ -271,9 +272,10 @@ async fn a_run_at_its_step_limit_ends_with_its_turn_when_its_refused_calls_row_n
             "plan",
             rig.host.call_keys(&reference),
         );
-    let refused: Result<CallKey, _> = lane.key("toolu_never").await;
+    let keyed: CallKey = lane.key("toolu_never").await.expect("the call has a key");
+    assert!(!keyed.recorded);
     assert_eq!(
-        refused.err(),
+        lane.check_new_dispatch(keyed.key.as_deref().unwrap()).err(),
         Some(crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT)
     );
     rig.host.set_clock(None);

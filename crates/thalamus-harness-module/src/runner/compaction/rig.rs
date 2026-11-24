@@ -961,6 +961,9 @@ pub(in crate::runner) struct WindowHost {
     pub message_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     pub messages_in_flight: AtomicUsize,
     pub most_messages_in_flight: AtomicUsize,
+    /// How many marker ids this host has minted: ids are numbered, so two rigs that ask
+    /// for markers in the same order mint the same ids and their states compare equal.
+    markers_minted: AtomicUsize,
 }
 
 /// This fake host has no journal and writes no host parts. Bodies still come from
@@ -996,6 +999,10 @@ impl crate::runner::host::Host for WindowHost {
 
     fn prefers_off_host_summarizers(&self) -> bool {
         self.prefers_off_host_summarizers
+    }
+    fn marker_id(&self) -> String {
+        let minted = self.markers_minted.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("marker-{minted}")
     }
     fn renders_compaction(&self) -> bool {
         true
