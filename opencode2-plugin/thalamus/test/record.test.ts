@@ -8,7 +8,7 @@ import { createThalamus } from "../index.ts";
 import { createRecorder, requestText, SWITCH_FILE } from "../record.ts";
 import type { StepRecord } from "../record.ts";
 import type { ModuleCall } from "../wire.ts";
-import { fake } from "./fakes.ts";
+import { fake, offeredEvent } from "./fakes.ts";
 
 const folder = (name: string) => mkdtempSync(join(tmpdir(), `thalamus-${name}-`));
 const turnOn = (state: string, body: unknown) => writeFileSync(join(state, SWITCH_FILE), JSON.stringify(body));
@@ -62,10 +62,10 @@ test("a recorded render writes the request as it was handed over and as it left,
   const call = fake<ModuleCall>(async (path: string) => (path === "/oc2/surface" ? surface : {}));
   const ctx = fake<HostContext>({ session: { async context() { return rows; } } });
   const thalamus = createThalamus({ call, clean: async () => (text: string) => text, recorder: createRecorder(state) });
-  const event = fake<SessionContext>({
+  const event = fake<SessionContext>(offeredEvent({
     sessionID: "ses_1", model: { providerID: "probe", id: "probe" }, system: [{ type: "text", text: "OpenCode's own prompt" }],
     tools: { board: {} }, options: {}, messages: [{ id: "msg_u", role: "user", content: [{ type: "text", text: "hi" }] }],
-  });
+  }));
   const handed = requestText(event);
   await thalamus.context(ctx, event);
   const left = requestText(event);

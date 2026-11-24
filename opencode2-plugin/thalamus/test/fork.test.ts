@@ -14,7 +14,7 @@ import type { Message } from "../render.ts";
 import { restoreRow } from "../restore.ts";
 import { REQUESTS_KEPT } from "../stitch.ts";
 import type { ModuleCall } from "../wire.ts";
-import { fake } from "./fakes.ts";
+import { fake, offeredEvent } from "./fakes.ts";
 import type { Recorded } from "./fakes.ts";
 
 const model = fake<ModelRef>({ providerID: "probe", id: "probe" });
@@ -57,14 +57,14 @@ function module(routes: Record<string, unknown>) {
 
 // A model request of `session` carrying `messages`, offered the plan's tool, as OpenCode
 // hands it to the `context` hook.
-const request = (session: string, messages: readonly Message[]) => fake<SessionContext>({
+const request = (session: string, messages: readonly Message[]) => fake<SessionContext>(offeredEvent({
   sessionID: session,
   model,
   system: [{ type: "text", text: "OpenCode's own prompt" }],
   messages,
   options: { maxTokens: 1024 },
   tools: { board: { description: "OpenCode's", input: {} } },
-});
+}));
 
 // The head's request as OpenCode builds it from its rows.
 const built = (rows: readonly StoredRow[]) => rows.flatMap((row) => restoreRow(row, model));

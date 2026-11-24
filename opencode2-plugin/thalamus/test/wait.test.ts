@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import type { HostContext, SessionContext, SessionPrompt } from "../host.ts";
-import { createClient, createThalamus, DELIVERY_KEY, OUTAGE_MS } from "../index.ts";
+import { createClient, createThalamus, DELIVERY_KEY, OUTAGE_MS, registryKey } from "../index.ts";
 import type { ModuleCall } from "../wire.ts";
 import { fake } from "./fakes.ts";
 
@@ -250,11 +250,11 @@ test("a tool call's own reply limit doesn't count an outage", async () => {
   };
   const thalamus = createThalamus({ call: make(true), now: () => clock });
   await thalamus.prompt(ctx, fake<SessionPrompt>({ sessionID: "ses_1", prompt: { text: "x" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
-  assert.deepEqual(await registered.get("board")!.execute({}, { sessionID: "ses_1", id: "c1", messageID: "m1" }), { content: "done" });
+  assert.deepEqual(await registered.get(registryKey("board"))!.execute({}, { sessionID: "ses_1", id: "c1", messageID: "m1" }), { content: "done" });
   waits = 0;
   clock = 0;
   registered.clear();
   const reachable = createThalamus({ call: make(false), now: () => clock });
   await reachable.prompt(ctx, fake<SessionPrompt>({ sessionID: "ses_2", prompt: { text: "x" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
-  await assert.rejects(registered.get("board")!.execute({}, { sessionID: "ses_2", id: "c1", messageID: "m1" }), { code: "deadline" });
+  await assert.rejects(registered.get(registryKey("board"))!.execute({}, { sessionID: "ses_2", id: "c1", messageID: "m1" }), { code: "deadline" });
 });

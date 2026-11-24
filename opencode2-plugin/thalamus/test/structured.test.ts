@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { HostContext, SessionContext, SessionPrompt } from "../host.ts";
-import { createThalamus, DELIVERY_KEY } from "../index.ts";
+import { createThalamus, DELIVERY_KEY, registryKey } from "../index.ts";
 import type { ModuleCall } from "../wire.ts";
-import { fake } from "./fakes.ts";
+import { fake, offeredEvent } from "./fakes.ts";
 
 type Executable = { execute(input: unknown, context: unknown): Promise<unknown> };
 
@@ -52,8 +52,8 @@ test("a structured run's later calls wait for submit_result, and the next reques
   const thalamus = createThalamus({ call, onError: () => {} });
   const prompt = () => fake<SessionPrompt>({ sessionID: "ses_1", prompt: { text: "x" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
   await thalamus.prompt(ctx, prompt());
-  const submit = registered.get("submit_result")!.execute({ verdict: "pass" }, { sessionID: "ses_1", id: "c1", messageID: "m1" });
-  const later = registered.get("board")!.execute({}, { sessionID: "ses_1", id: "c2", messageID: "m1" });
+  const submit = registered.get(registryKey("submit_result"))!.execute({ verdict: "pass" }, { sessionID: "ses_1", id: "c1", messageID: "m1" });
+  const later = registered.get(registryKey("board"))!.execute({}, { sessionID: "ses_1", id: "c2", messageID: "m1" });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.ok(!seen.includes("/oc2/tools/execute board"), "the later call went to the module before submit_result's answer");
   answerSubmit();
@@ -62,7 +62,7 @@ test("a structured run's later calls wait for submit_result, and the next reques
   const executes = seen.filter((entry) => entry.startsWith("/oc2/tools/execute"));
   assert.deepEqual(executes, ["/oc2/tools/execute submit_result", "/oc2/tools/execute board"]);
 
-  const request = () => fake<SessionContext>({ sessionID: "ses_1", tools: { submit_result: {}, board: {} }, messages: [] });
+  const request = () => fake<SessionContext>(offeredEvent({ sessionID: "ses_1", tools: { submit_result: {}, board: {} }, messages: [] }));
   const before = seen.length;
   await assert.rejects(thalamus.context(ctx, request()), { code: "thalamus_submit_done" });
   assert.deepEqual(seen.slice(before), [], "the refused request asked the module nothing and reported nothing");

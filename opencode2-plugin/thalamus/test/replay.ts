@@ -10,7 +10,8 @@ import { rememberHostMedia, resetHostMediaForTests } from "../host-media.ts";
 import { requestText } from "../record.ts";
 import type { StepRecord } from "../record.ts";
 import type { ModuleCall, Ride } from "../wire.ts";
-import { fake } from "./fakes.ts";
+import { registryKey } from "../index.ts";
+import { fake, offeredEvent } from "./fakes.ts";
 
 // The hook under replay: what `createThalamus` returns, as far as a replay uses it.
 // `toolAnswered` takes what a settled tool call's answer said, and `promptAdmitted` what
@@ -232,7 +233,8 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
     before = record;
     const render: Replayed["renders"][number] = { host_reads: 0, short: false, calls: {}, hook_ms: 0, messages: 0 };
     found.renders.push(render);
-    const event = fake<SessionContext>({ sessionID: record.session, ...JSON.parse(record.input) });
+    const event = fake<SessionContext>(offeredEvent({ sessionID: record.session, ...JSON.parse(record.input) }));
+    const offered = { ...(event.tools ?? {}) };
     rendering = render;
     const began = performance.now();
     try {
@@ -253,7 +255,11 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
     const rendered = requestText(event);
-    if (rendered === record.output) found.same += 1;
+    // OpenCode offers and dispatches a tool the hook returns only when it is OpenCode's
+    // own copy of a registration (it matches by object identity before key).
+    const foreign = Object.entries(event.tools ?? {}).find(([name, tool]) => offered[registryKey(name)] !== tool);
+    if (foreign) found.different.push({ n: record.n, why: `tool ${foreign[0]} isn't OpenCode's copy of its registration` });
+    else if (rendered === record.output) found.same += 1;
     else found.different.push({ n: record.n, why: firstDifference(record.output, rendered) });
   }
   return found;

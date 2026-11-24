@@ -142,6 +142,41 @@ export const DELIVERY_KEY = "cortexkit_delivery";
 // OpenCode 2 wraps plugin tools into its code-mode `execute` tool unless they opt out;
 // plan tools are offered top level, as the plan names them.
 const TOOL_OPTIONS = Object.freeze({ codemode: false });
+// OpenCode 2.4 hides tools registered under certain names before any hook runs
+// (`edit` and `write` for GPT models, `patch` for the others: core
+// `tool/model-policy.ts`), matching the registry key alone. Plan tools are registered
+// under `registryKey(name)`, which no policy names, and every request offers them under
+// the plan's names: OpenCode hands the `context` hook a fresh copy of each registered
+// definition keyed by its registry key, matches the hook's tools to registrations by
+// object identity before key, offers each under the hook's key and dispatches it to its
+// registration (`session/model-request.ts`, the same in 2.3.2 and 2.4.1). The plan name
+// is what the model, `execute.before` and the stored call see; only `execute.after`
+// sees the registry key.
+const REGISTRY_PREFIX = "thalamus_";
+export function registryKey(name: string) {
+  return REGISTRY_PREFIX + name;
+}
+
+// A tool's definition as the provider is offered it.
+type OfferedTool = SessionContext["tools"][string];
+
+// The request's tools: each of `definitions` (by plan name, in plan order) as OpenCode's
+// copy of its registration, moved to the plan name and given that definition, so the
+// request carries this session's description and schema, never another session's
+// registration of the same name. The copies are the request's own, so setting them
+// changes nothing else. Null when one of them isn't registered.
+function requestTools(offered: SessionContext["tools"],
+  definitions: Iterable<[string, Pick<OfferedTool, "description" | "input">]>): SessionContext["tools"] | null {
+  const tools: SessionContext["tools"] = {};
+  for (const [name, definition] of definitions) {
+    const copy = Object.hasOwn(offered, registryKey(name)) ? offered[registryKey(name)] : undefined;
+    if (!copy) return null;
+    copy.description = definition.description;
+    copy.input = definition.input;
+    tools[name] = copy;
+  }
+  return tools;
+}
 
 function failure(code: string) {
   return Object.assign(new Error(code), { code });
@@ -692,7 +727,7 @@ export function createThalamus({
 
   function executable(tool: PlanTool): Executable {
     return {
-      name: tool.name,
+      name: registryKey(tool.name),
       description: typeof tool.description === "string" ? tool.description : "",
       // The provider's own JSON schema for the tool's input, passed through.
       input: inputSchema(tool) as Executable["input"],
@@ -1085,8 +1120,12 @@ export function createThalamus({
     rememberCache(event.sessionID, surface.cache);
     allowed.set(event.sessionID, new Map(surface.tools.map((tool) => [tool.name, tool])));
     const offered: SessionContext["tools"] = event.tools ?? {};
-    const missing = surface.tools.filter((tool) => !offered[tool.name]);
-    if (missing.length) {
+    const planned = requestTools(offered, surface.tools.map((tool) => [tool.name, {
+      description: typeof tool.description === "string" ? tool.description : "",
+      // The provider's own JSON schema for the tool's input, passed through.
+      input: structuredClone(inputSchema(tool)) as OfferedTool["input"],
+    }]));
+    if (!planned) {
       // Registered now for the next request; this one can't carry them. A plan change
       // offered for install is reported not installed, so it stays pending (and a
       // required one stops the run).
@@ -1159,11 +1198,7 @@ export function createThalamus({
       const own = event.options?.maxTokens;
       event.options = { ...event.options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
     }
-    event.tools = Object.fromEntries(surface.tools.map((tool) => [tool.name, {
-      description: typeof tool.description === "string" ? tool.description : "",
-      // The provider's own JSON schema for the tool's input, passed through.
-      input: structuredClone(inputSchema(tool)) as SessionContext["tools"][string]["input"],
-    }]));
+    event.tools = planned;
     lap("tools");
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
     const sent: readonly Message[] = event.messages;
@@ -1192,11 +1227,12 @@ export function createThalamus({
     rememberTurnNotes(event.sessionID, surface.turn_notes);
     rememberCache(event.sessionID, surface.cache);
     // The session's tools are the ones its last request offered (the plan generation is
-    // the same). As on a full render, a tool OpenCode no longer has registered is
-    // registered for the next request, and this one is refused.
+    // the same), as that request offered them. As on a full render, a tool OpenCode no
+    // longer has registered is registered for the next request, and this one is refused.
     const tools = [...(allowed.get(event.sessionID)?.values() ?? [])];
     const offered: SessionContext["tools"] = event.tools ?? {};
-    if (tools.some((tool) => !offered[tool.name])) {
+    const kept = requestTools(offered, Object.entries(head!.tools as SessionContext["tools"]));
+    if (!kept) {
       await ensure(ctx, tools);
       throw failure("thalamus_plan_tools_unregistered");
     }
@@ -1204,7 +1240,7 @@ export function createThalamus({
     let missing: string[] = [];
     const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under.epoch, event.model?.providerID, (anchors) => { missing = anchors; }, answered));
     event.system = head!.system as SessionContext["system"];
-    event.tools = head!.tools as SessionContext["tools"];
+    event.tools = kept;
     event.messages = asRequestMessages(messages);
     // A note whose message is among those already sent was placed when that one was.
     timing.missing = missing.filter((after) => !prepared.holds(after));
@@ -1428,9 +1464,10 @@ export function createThalamus({
     // The auth plugin writes the head's turn notes into the fork's request too, as it
     // did into the head's.
     rememberTurnNotes(event.sessionID, base.notes);
-    const tools = base.head.tools as SessionContext["tools"];
+    const based = base.head.tools as SessionContext["tools"];
     const offered: SessionContext["tools"] = event.tools ?? {};
-    if (Object.keys(tools).some((name) => !Object.hasOwn(offered, name))) throw failure(FORK_BASE_UNAVAILABLE);
+    const tools = requestTools(offered, Object.entries(based));
+    if (!tools) throw failure(FORK_BASE_UNAVAILABLE);
     // Select all base tools. Only the module knows which of them the fork may run.
     allowed.set(event.sessionID, new Map(surface.fork_tools ? Object.keys(tools).map((name) => [name, { name }]) : []));
     if (surface.fork_tools && surface.step === 1) {
