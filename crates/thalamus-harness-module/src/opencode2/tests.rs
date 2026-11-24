@@ -844,6 +844,62 @@ fn looking_up_a_native_session_does_not_visit_unrelated_attachments() {
     );
 }
 
+#[tokio::test]
+async fn a_window_over_budget_does_not_fetch_its_cached_suffix_again() {
+    let root = tempfile::tempdir().unwrap();
+    let host = Arc::new(super::prompt_tests::host(root.path(), false));
+    let driver = driver::Driver::start(host.clone(), std::sync::Weak::new());
+    host.driver.set(Arc::downgrade(&driver)).unwrap();
+    let text = "x".repeat(128);
+    let anchor = row("msg_0", &text);
+    let prefix = row("msg_1", &text);
+    let tail = [row("msg_3", &text), row("msg_2", &text)];
+    host.transcripts.lock().await.per_session = tail.iter().map(json_size).sum();
+    let mut continuations = 0;
+    let server = super::prompt_tests::server_replying(10, false, false, move |request| {
+        if request.starts_with("GET /api/session/ses_prompt/message/msg_0 ") {
+            (200, json!({"data": anchor}))
+        } else if request.contains("cursor=before_tail") {
+            continuations += 1;
+            if continuations == 3 {
+                (400, json!({"error": "cursor expired"}))
+            } else {
+                (200, json!({"data": [prefix, anchor]}))
+            }
+        } else if request.contains("order=desc") {
+            (200, json!({"data": tail,"cursor":{"next":"before_tail"}}))
+        } else {
+            panic!("unexpected request: {request}");
+        }
+    })
+    .await;
+    let client = server.client.clone();
+    host.seams
+        .launch
+        .set(Box::new(move || Ok(client.clone())))
+        .ok()
+        .unwrap();
+
+    for expected_desc_reads in [1, 1, 2] {
+        let window = host
+            .finished_messages_after("ses_prompt", Some("msg_0"))
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = [
+            row("msg_1", &text),
+            row("msg_2", &text),
+            row("msg_3", &text),
+        ];
+        assert!(window.iter().map(|row| &**row).eq(expected.iter()));
+        let requests = server.asked.lock().unwrap();
+        assert_eq!(requests.iter().filter(|line| line.contains("order=desc")).count(), expected_desc_reads,
+            "the newest page should be fetched only on a cold read or after the cursor fails: {requests:?}");
+    }
+    let transcripts = host.transcripts.lock().await;
+    assert!(transcripts.held["ses_prompt"].0.bytes <= transcripts.per_session);
+}
+
 /// Stopping or deleting a session drops the transcript the host kept for it.
 #[tokio::test]
 async fn a_stopped_or_deleted_session_leaves_no_kept_transcript() {

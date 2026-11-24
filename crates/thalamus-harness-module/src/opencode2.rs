@@ -55,15 +55,16 @@ mod prompt;
 mod prompt_tests;
 #[cfg(test)]
 pub(crate) mod retry_observation;
+mod window_pages;
 pub(crate) use endpoint::plugin_protocol;
+pub(crate) mod auth_plugins;
 mod ended_runs;
 #[cfg(test)]
-pub(crate) mod auth_plugins;
 mod ended_tests;
-#[cfg(test)]
-mod missed_rows;
 pub(crate) mod ending;
 pub(crate) mod held;
+#[cfg(test)]
+mod missed_rows;
 #[cfg(test)]
 mod models_tests;
 #[cfg(test)]
@@ -720,7 +721,6 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         );
         let now = tokio::time::Instant::now();
         next_probe = now + watch.probe_every;
-        match liveness.probed(answered, now, &watch) {
         // A probe can finish after a different server attached. Check under the same
         // lock that publishes the replacement, so an old answer can't change its health.
         let server = host.server.lock().await;
@@ -730,6 +730,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         {
             continue;
         }
+        match liveness.probed(answered, now, &watch) {
             Probe::Answered { after: 0 } => {}
             Probe::Answered { after } => {
                 tracing::info!(target: "opencode2", missed = after, "the OpenCode 2 server answers again");
@@ -758,7 +759,6 @@ struct Attached {
     directory: String,
 }
 
-/// How a content read reaches a running server: through its holder, or, for a test whose
 #[cfg(test)]
 thread_local! {
     static NATIVE_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -772,6 +772,7 @@ impl Attached {
     }
 }
 
+/// How a content read reaches a running server: through its holder, or, for a test whose
 /// reads go to a stand-in server, directly.
 #[derive(Clone)]
 pub(crate) enum Reach {
@@ -994,6 +995,8 @@ struct Held {
     bytes: usize,
     heap: usize,
     whole: bool,
+    /// Oldest first: at this row, a server-issued cursor continues toward older rows.
+    older_pages: Vec<(usize, String)>,
     /// The event stream's connection it was read under ([`Transcripts::epoch`]).
     epoch: u64,
     /// When the server it was read from was launched: a reply created before then was
@@ -1009,11 +1012,22 @@ impl Held {
             bytes: 0,
             heap: 0,
             whole,
+            older_pages: Vec::new(),
             epoch: 0,
             launched_at_ms,
         };
         held.extend(rows);
         held
+    }
+
+    fn cache_heap(&self) -> usize {
+        self.heap
+            + self.older_pages.capacity() * std::mem::size_of::<(usize, String)>()
+            + self
+                .older_pages
+                .iter()
+                .map(|(_, cursor)| cursor.capacity())
+                .sum::<usize>()
     }
 
     fn extend(&mut self, rows: Vec<Value>) {
@@ -1036,6 +1050,13 @@ impl Held {
             self.heap -= heap;
         }
         self.rows.drain(..start);
+        self.older_pages.retain_mut(|(at, _)| {
+            if *at < start {
+                return false;
+            }
+            *at -= start;
+            true
+        });
         self.whole = false;
     }
 
@@ -1069,6 +1090,7 @@ impl Held {
             self.heap -= heap;
         }
         self.rows.truncate(at + 1);
+        self.older_pages.retain(|(row, _)| *row <= at);
         let launched = self.launched_at_ms;
         let end = fresh
             .iter()
@@ -1164,7 +1186,7 @@ impl Transcripts {
     /// Take `native`'s kept transcript out, to read and keep again.
     fn take(&mut self, native: &str) -> Option<Held> {
         let (held, _) = self.held.remove(native)?;
-        self.heap -= held.heap;
+        self.heap -= held.cache_heap();
         Some(held)
     }
 
@@ -1179,7 +1201,8 @@ impl Transcripts {
             start += 1;
         }
         held.drop_front(start);
-        while self.heap + held.heap > self.total {
+        let heap = held.cache_heap();
+        while self.heap + heap > self.total {
             let Some(oldest) = self
                 .held
                 .iter()
@@ -1191,7 +1214,7 @@ impl Transcripts {
             self.take(&oldest);
         }
         self.clock += 1;
-        self.heap += held.heap;
+        self.heap += heap;
         self.held.insert(native.to_owned(), (held, self.clock));
     }
 }
@@ -1506,7 +1529,7 @@ impl Opencode2Host {
     /// nothing is kept (after a module restart, or when the memory budget dropped it),
     /// when the driver's event stream connected again since it was read and the session's
     /// missed changes couldn't be read ([`Self::events_connected`]), when the read reaches
-    /// before what is kept, and on a
+    /// before what is kept (using an older-page cursor when possible), and on a
     /// host whose driver isn't running, where nothing keeps it current.
     pub(crate) async fn finished_messages_after(
         &self,
@@ -1539,17 +1562,26 @@ impl Opencode2Host {
                 self.transcripts.lock().await.keep(native, held);
                 return Ok(rows);
             }
+            let older = match after {
+                Some(after) => Box::pin(self.read_before_kept(native, after, &held)).await,
+                None => None,
+            };
+            if let Some((rows, _requests, _read)) = older {
+                #[cfg(test)]
+                Self::note_window_reads(native, _requests, _read);
+                self.transcripts.lock().await.keep(native, held);
+                return Ok(Some(rows));
+            }
         }
         // Boxed: a read can run on a caller's stack (a driver pass's undo, a step), and the
         // paged read's future is large in a debug build.
         let (held, _requests) = Box::pin(self.read_from_server(native, after)).await?;
         #[cfg(test)]
-        {
-            let mut reads = WINDOW_READS.lock().unwrap();
-            let counts = reads.entry(native.to_owned()).or_default();
-            counts.0 += _requests;
-            counts.1 += held.as_ref().map_or(0, |held| held.rows.len());
-        }
+        Self::note_window_reads(
+            native,
+            _requests,
+            held.as_ref().map_or(0, |held| held.rows.len()),
+        );
         let Some(mut held) = held else {
             return Ok(None);
         };
@@ -1557,6 +1589,14 @@ impl Opencode2Host {
         let rows = crate::runner::store::harness_content::rows_after(&held.rows, after);
         self.transcripts.lock().await.keep(native, held);
         Ok(rows)
+    }
+
+    #[cfg(test)]
+    fn note_window_reads(native: &str, requests: usize, rows: usize) {
+        let mut reads = WINDOW_READS.lock().unwrap();
+        let counts = reads.entry(native.to_owned()).or_default();
+        counts.0 += requests;
+        counts.1 += rows;
     }
 
     /// `native`'s finished messages from `after` on, read from the server: newest first
@@ -1579,6 +1619,7 @@ impl Opencode2Host {
         let mut cursor: Option<String> = None;
         let mut found = None;
         let mut requests = 0;
+        let mut older_pages = Vec::new();
         loop {
             let order = if after.is_some() { "desc" } else { "asc" };
             let (rows, cursors) = client
@@ -1596,6 +1637,15 @@ impl Opencode2Host {
             let Some(next) = cursors["next"].as_str().filter(|_| found.is_none()) else {
                 break;
             };
+            if after.is_some()
+                && !fresh.is_empty()
+                && next.len() <= 1024
+                && older_pages
+                    .last()
+                    .is_none_or(|(seen, _)| *seen < fresh.len())
+            {
+                older_pages.push((fresh.len(), next.to_owned()));
+            }
             if let (Some(after), 1) = (after, requests) {
                 requests += 1;
                 let held = client
@@ -1608,7 +1658,8 @@ impl Opencode2Host {
             }
             cursor = Some(next.to_owned());
         }
-        let held = match (after, found) {
+        let listed = fresh.len() + usize::from(found.is_some());
+        let mut held = match (after, found) {
             (None, _) => Held::new(finished(fresh, launched), true, launched),
             (Some(_), Some(row)) => {
                 fresh.reverse();
@@ -1624,6 +1675,12 @@ impl Opencode2Host {
                 Held::new(finished(fresh, launched), true, launched)
             }
         };
+        held.older_pages = older_pages
+            .into_iter()
+            .rev()
+            .map(|(seen, cursor)| (listed - seen, cursor))
+            .filter(|(at, _)| *at < held.rows.len())
+            .collect();
         Ok((Some(held), requests))
     }
 
@@ -2673,6 +2730,10 @@ impl Opencode2Host {
             .map(|(key, attached)| (key.clone(), attached.reference.clone()))
     }
 
+    fn is_hosted(&self, native: &str) -> bool {
+        self.attached.lock().unwrap().contains_native(native)
+    }
+
     /// Every hosted session, as (host key, runner reference, native id).
     pub(crate) fn hosted_sessions(&self) -> Vec<(String, String, String)> {
         self.attached
@@ -2730,10 +2791,6 @@ impl Opencode2Host {
             return None;
         }
         held.record.host.as_ref()?.launched_at_ms
-    fn is_hosted(&self, native: &str) -> bool {
-        self.attached.lock().unwrap().contains_native(native)
-    }
-
     }
 
     /// Fork answers on this server's sessions.
