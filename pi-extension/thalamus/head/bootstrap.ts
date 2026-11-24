@@ -260,18 +260,22 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
   // won't answer; the earlier version then keeps serving it.
   async function adopt(id: string, ctx: ExtensionContext) {
     const request = openedRequests.get(id);
+    const previous = sessions.get(id);
     if (!request || !holder?.link) throw failure("pi_session_not_attached");
     const queues = outboxDir(env);
     const connection = connect({ link: holder.link, ...(queues ? { outboxDir: queues } : {}) });
     let initial: OpenState;
     try {
       initial = await connection.open({ ...request, model: reportedModel(ctx.model) });
+      // Shutdown belongs to the active version's hooks, which remove the shared
+      // request even when the candidate version has no local session yet.
+      if (openedRequests.get(id) !== request || sessions.get(id) !== previous) throw failure("pi_session_not_attached");
       if (initial?.run_control !== RUN_CONTROL) throw failure("pi_run_control_changed");
     } catch (error) {
       connection.close();
       throw error;
     }
-    sessions.get(id)?.connection?.close();
+    previous?.connection?.close();
     sessions.set(id, { connection, initial, opening: Promise.resolve() });
   }
 

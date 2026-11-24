@@ -114,9 +114,11 @@ test("a version that can't take over yet leaves the old one in use, with its com
   } };
   const versions: Record<string, unknown> = { "/v/a": version("a", seen, out), "/v/b": failing };
   const errors: string[] = [];
-  const loader = createPiLoader(pi, quick(async (entry) => versions[entry] as never, module(() => ({ version: "va", entry: "/v/a" })), errors));
+  let named = { version: "va", entry: "/v/a" };
+  const loader = createPiLoader(pi, quick(async (entry) => versions[entry] as never, module(() => named), errors));
   await loader.start();
-  out.host!.observe({ plugin: { version: "vb", entry: "/v/b" } });
+  named = { version: "vb", entry: "/v/b" };
+  out.host!.observe({ plugin: named });
   await emit("before_agent_start", {});
   assert.equal(loader.version(), "va");
   assert.equal((commands.get("thalamus-fork") as { name: string }).name, "a");

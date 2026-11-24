@@ -304,18 +304,28 @@ export function createPiLoader(pi: PiApi, {
   // A run starts: switch first if the module named another version, then fence a Pi
   // with no version at all, which would otherwise run with Pi's own prompt and tools.
   pi.on("before_agent_start", async (_event: unknown, ctx: RunContext) => {
-    const want = wanted;
-    if (current && want && want.version !== current.version && !failedEntries.has(want.entry)) {
+    const stillWanted = (want: Wanted) => wanted?.entry === want.entry && wanted.version === want.version;
+    while (current && wanted && wanted.version !== current.version && !failedEntries.has(wanted.entry)) {
+      const want = wanted;
       const held = await prepare(want);
+      // Registrations and hydration can both hear from the module. A superseded
+      // candidate must not make its hooks or accessors current for this run.
+      if (!stillWanted(want)) continue;
       const answer = held ? await registrations() : undefined;
+      if (!stillWanted(want)) continue;
       if (held && answer?.sessions) {
         try {
           await held.instance!.hydrate(answer.sessions, ctx);
+          if (!stillWanted(want)) {
+            await held.instance!.retire();
+            continue;
+          }
           use(held);
         } catch (error) {
           onError(`version ${want.version} could not take over its session yet: ${message(error)}`);
         }
       }
+      break;
     }
     if (!current) {
       ctx.abort?.();
