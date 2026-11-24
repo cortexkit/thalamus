@@ -811,12 +811,16 @@ impl Database {
 }
 
 fn record_rig() -> (Rig, Database) {
-    let rig = rig(StandInDoor::uploading());
+    record_rig_with(StandInDoor::uploading(), "oc")
+}
+
+fn record_rig_with(door: StandInDoor, session_ref: &str) -> (Rig, Database) {
+    let rig = rig(door);
     let database = rig.dir.path().join("opencode.db");
     let db = rusqlite::Connection::open(&database).unwrap();
     db.execute_batch(OPENCODE2_SCHEMA).unwrap();
     rig.heads.0.lock().unwrap().push(Head {
-        session_ref: "oc".into(),
+        session_ref: session_ref.into(),
         harness: "opencode2".into(),
         native: "ses_1".into(),
         source: Source::Records {
@@ -983,4 +987,36 @@ async fn a_file_append_resumes_after_restart_even_if_more_lines_arrive() {
     assert_eq!(restarted.stopped(session), None);
     assert!(rig.stored(session).partial.is_none());
     assert!(rig.replay(session).file == std::fs::read(&path).unwrap());
+}
+
+#[tokio::test]
+async fn a_lost_unconfirmed_edit_is_resent_after_engram_rewinds() {
+    let session = "record-edit-rewind";
+    let (rig, db) = record_rig_with(StandInDoor::new(), session);
+    let container = container_ref(session);
+    db.put("msg_1", "user", 1, 10, r#"{"text":"before"}"#);
+    let original = db.expected();
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    let covered = rig.stored(session);
+    assert!(covered.covered);
+    assert_eq!(covered.cloud, covered.end);
+    assert_eq!(rig.replay(session).records, original);
+
+    db.put("msg_1", "user", 1, 11, r#"{"text":"edited version"}"#);
+    note(session, Change::Finished);
+    driver.settle().await;
+    assert!(rig.stored(session).end > covered.end);
+    assert_eq!(rig.replay(session).records, db.expected());
+
+    rig.door.lose_unconfirmed(&container);
+    assert_eq!(rig.replay(session).records, original);
+    db.put("msg_2", "user", 2, 12, r#"{"text":"new turn"}"#);
+    driver.settle().await;
+
+    assert_eq!(driver.stopped(session), None);
+    assert!(
+        rig.replay(session).records == db.expected(),
+        "the backed-up record edit was lost"
+    );
 }

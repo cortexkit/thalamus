@@ -374,7 +374,18 @@ impl<T: Transport + ?Sized> Writer<T> {
         {
             next.retention = None;
         }
-        if let Err(error) = self.cursors.rewound(&next) {
+        let save = if matches!(next.position, Position::Records { .. }) {
+            // The index stores just the newest version of each record. Replaying the
+            // verified prefix restores old digests and sizes that offsets can't recover.
+            let puts = match super::restore::rewind_index(&self.door, &next, &ours).await {
+                Ok(puts) => puts,
+                Err(outcome) => return outcome,
+            };
+            self.cursors.reset(&next, &puts)
+        } else {
+            self.cursors.rewound(&next)
+        };
+        if let Err(error) = save {
             return Outcome::Retry(DoorError::new(
                 "unavailable",
                 format!("cursor write failed: {error}"),

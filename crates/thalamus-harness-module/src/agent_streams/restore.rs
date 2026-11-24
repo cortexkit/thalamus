@@ -271,15 +271,7 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
         Source::Records {
             database, native, ..
         } => {
-            let puts: Vec<Put> = replay
-                .records
-                .iter()
-                .map(|(id, payload)| Put {
-                    id: id.clone(),
-                    bytes: payload.len() as u64,
-                    digest: hash::digest_hex(payload),
-                })
-                .collect();
+            let puts = record_index(&replay);
             let digests: HashMap<String, String> = puts
                 .iter()
                 .map(|put| (put.id.clone(), put.digest.clone()))
@@ -324,6 +316,35 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
         "a stream's cursor now stands at Engram's end, read back and verified");
     *cursor = next;
     Outcome::Done
+}
+
+/// Recover the sizes and digests of the versions held at a verified rewind end.
+pub(crate) async fn rewind_index<T: Transport + ?Sized>(
+    door: &Door<T>,
+    cursor: &Cursor,
+    digest: &str,
+) -> Result<Vec<Put>, Outcome> {
+    let mut replay = Replay::default();
+    let read = read_stream(door, &cursor.container, |frame| replay.apply(frame)).await?;
+    if read.end != cursor.end || read.state.hex() != digest {
+        return Err(Outcome::Retry(DoorError::new(
+            "unavailable",
+            "Engram's end changed while rebuilding the record index",
+        )));
+    }
+    Ok(record_index(&replay))
+}
+
+fn record_index(replay: &Replay) -> Vec<Put> {
+    replay
+        .records
+        .iter()
+        .map(|(id, payload)| Put {
+            id: id.clone(),
+            bytes: payload.len() as u64,
+            digest: hash::digest_hex(payload),
+        })
+        .collect()
 }
 
 /// The `(seq, time_updated)` cursor of the longest run of the session's rows, in `seq`
