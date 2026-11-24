@@ -142,8 +142,12 @@ export function servedEntry(entry: SessionEntry, edit: EntryOf<"context_edit"> |
 // held when it answered, so the walk meets it within the few entries Pi appended since;
 // a walk that goes further without it also walks the entries before `through`, one for
 // each of its own steps, and ends once the two meet, short of `through` and of the
-// session's first entry, and the plan is refused. One that covers nothing yet (no
-// `through`) renders every entry.
+// session's first entry, and the plan is refused. Past `through`, the walk goes on until
+// it has met every entry the plan names. One the active path doesn't hold (a deleted
+// entry, or one on another branch) would take it to the session's first entry: once the
+// walk has gone a while without meeting another named entry, it stops at the first entry
+// older than every named entry still missing, since an entry's ancestors are all older
+// than it. One that covers nothing yet (no `through`) renders every entry.
 export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
   const through = plan?.through ?? null;
   const named = through === null ? null
@@ -157,6 +161,12 @@ export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
   let beside = false;
   let older: string | null = null;
   let met = through === null;
+  // How many entries the walk had visited when it last met a named entry, and the oldest
+  // time of the named entries still missing once it has gone a while without one (`null`
+  // when one of them isn't in the session at all).
+  let progress = 0;
+  let bounded = false;
+  let floor: string | null | undefined;
   let id = manager.getLeafId();
   while (id !== null && id !== undefined && !visited.has(id) && (met || !before.has(id))) {
     visited.add(id);
@@ -165,9 +175,19 @@ export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
     // Walking back from the leaf, the first edit of a target met is the path's last.
     if (entry.type === "context_edit" && !edits.has(entry.targetId)) edits.set(entry.targetId, entry);
     path.push(entry);
-    if (named?.delete(entry.id) && named.size === 0) break;
+    if (named?.delete(entry.id)) {
+      if (named.size === 0) break;
+      progress = visited.size;
+    }
     if (entry.id === through) met = true;
     id = entry.parentId;
+    if (met && named && visited.size - progress >= WALK_BEFORE_THROUGH) {
+      if (!bounded) {
+        bounded = true;
+        floor = oldestOf(manager, named);
+      }
+      if (floor === null || (floor !== undefined && typeof entry.timestamp === "string" && entry.timestamp < floor)) break;
+    }
     if (met || visited.size < WALK_BEFORE_THROUGH) continue;
     if (!beside) {
       beside = true;
@@ -183,6 +203,21 @@ export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
     older = manager.getEntry(older)?.parentId ?? null;
   }
   return path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) }));
+}
+
+// The oldest creation time among the entries `ids` names: `null` when the session doesn't
+// hold one of them, `undefined` when one carries no time to compare (the walk then goes
+// on as before). Pi stamps each entry with an ISO time when it appends it, so these
+// compare as text and a parent's is never later than its child's.
+function oldestOf(manager: EntryReader, ids: Iterable<string>): string | null | undefined {
+  let oldest: string | undefined;
+  for (const id of ids) {
+    const entry = manager.getEntry(id);
+    if (!entry) return null;
+    if (typeof entry.timestamp !== "string") return undefined;
+    if (oldest === undefined || entry.timestamp < oldest) oldest = entry.timestamp;
+  }
+  return oldest;
 }
 
 // How far back from Pi's leaf the entries after a kept request's last one are looked
