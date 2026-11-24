@@ -22,7 +22,7 @@ use crate::Error;
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub(crate) const NAMESPACE: &str = "runner_agent_streams";
@@ -193,6 +193,13 @@ pub(crate) struct Put {
 
 pub(crate) struct Cursors {
     store: Arc<SqliteStore>,
+    // Only the producer writes the index. Within that instance, totals are loaded
+    // once and moved with committed index changes, with no durable format change.
+    message_totals: std::sync::Mutex<HashMap<String, u64>>,
+    #[cfg(test)]
+    pub(crate) digest_rows_read: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(crate) byte_total_scans: std::sync::atomic::AtomicUsize,
 }
 
 const COLUMNS: &str = "session_ref, container, harness, native_session, host_version, stream_end, hash_state, position, unconfirmed, cloud_end, covered, partial, retention";
@@ -202,7 +209,14 @@ impl Cursors {
         if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
             return Err("agent stream cursor schema ahead".into());
         }
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            message_totals: Default::default(),
+            #[cfg(test)]
+            digest_rows_read: Default::default(),
+            #[cfg(test)]
+            byte_total_scans: Default::default(),
+        })
     }
 
     pub(crate) fn load(&self, session_ref: &str) -> Result<Option<Cursor>, Error> {
@@ -232,7 +246,6 @@ impl Cursors {
     }
 
     /// The record ids the stream holds, removed ones left out.
-    #[cfg(test)]
     pub(crate) fn ids(&self, session_ref: &str) -> Result<BTreeSet<String>, Error> {
         Ok(self.store.with_read(|conn| {
             conn.prepare(
@@ -285,6 +298,11 @@ impl Cursors {
         ids: &IdChanges,
     ) -> Result<(), Error> {
         let at = cursor.end as i64;
+        let mut totals = self
+            .message_totals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut total = totals.get(&cursor.session_ref).copied();
         let moved = self.store.with_conn_fenced(|tx| {
             let moved = tx.execute(
                 "UPDATE harness_runner_agent_stream
@@ -310,7 +328,22 @@ impl Cursors {
             if moved != 1 {
                 return Ok(false);
             }
+            let mut previous = tx.prepare_cached(
+                "SELECT bytes FROM harness_runner_agent_stream_id
+                 WHERE session_ref = ?1 AND record_id = ?2 AND removed_at IS NULL",
+            )?;
+            let mut change_total = |id: &str, bytes: u64| -> rusqlite::Result<()> {
+                if let Some(current) = total {
+                    let old = previous
+                        .query_row(params![cursor.session_ref, id], |row| row.get::<_, u64>(0))
+                        .optional()?
+                        .unwrap_or(0);
+                    total = current.checked_sub(old).and_then(|sum| sum.checked_add(bytes));
+                }
+                Ok(())
+            };
             for put in &ids.put {
+                change_total(&put.id, put.bytes)?;
                 tx.execute(
                     "INSERT INTO harness_runner_agent_stream_id(session_ref, record_id, bytes, digest, put_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)
@@ -320,6 +353,7 @@ impl Cursors {
                 )?;
             }
             for id in &ids.removed {
+                change_total(id, 0)?;
                 tx.execute(
                     "UPDATE harness_runner_agent_stream_id SET removed_at = ?3
                      WHERE session_ref = ?1 AND record_id = ?2 AND removed_at IS NULL",
@@ -334,6 +368,13 @@ impl Cursors {
                 cursor.session_ref
             )
             .into());
+        }
+        if let Some(total) = total {
+            *totals
+                .get_mut(&cursor.session_ref)
+                .expect("the total was cached") = total;
+        } else {
+            totals.remove(&cursor.session_ref);
         }
         Ok(())
     }
@@ -372,6 +413,10 @@ impl Cursors {
     /// removals past it undone, so the next pass derives those frames again.
     pub(crate) fn rewound(&self, cursor: &Cursor) -> Result<(), Error> {
         let at = cursor.end as i64;
+        let mut totals = self
+            .message_totals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.store.with_conn_fenced(|tx| {
             tx.execute(
                 "UPDATE harness_runner_agent_stream
@@ -403,6 +448,7 @@ impl Cursors {
             )?;
             Ok(())
         })?;
+        totals.remove(&cursor.session_ref);
         Ok(())
     }
 
@@ -410,6 +456,10 @@ impl Cursors {
     /// holds are exactly `puts`, as of its end.
     pub(crate) fn reset(&self, cursor: &Cursor, puts: &[Put]) -> Result<(), Error> {
         let at = cursor.end as i64;
+        let mut totals = self
+            .message_totals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.store.with_conn_fenced(|tx| {
             tx.execute(
                 "UPDATE harness_runner_agent_stream
@@ -443,20 +493,39 @@ impl Cursors {
             }
             Ok(())
         })?;
+        if matches!(cursor.position, Position::Records { .. }) {
+            totals.insert(
+                cursor.session_ref.clone(),
+                puts.iter().map(|put| put.bytes).sum(),
+            );
+        }
         Ok(())
     }
 
-    /// The SHA-256 of each record's newest payload the stream holds, removed ones left out.
+    /// The SHA-256 of the active record versions among the IDs under review.
     pub(crate) fn digests(
         &self,
         session_ref: &str,
-    ) -> Result<std::collections::HashMap<String, String>, Error> {
+        ids: &[&str],
+    ) -> Result<HashMap<String, String>, Error> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let marks = vec!["?"; ids.len()].join(",");
         Ok(self.store.with_read(|conn| {
-            conn.prepare(
+            conn.prepare_cached(&format!(
                 "SELECT record_id, digest FROM harness_runner_agent_stream_id
-                 WHERE session_ref = ?1 AND removed_at IS NULL",
+                 WHERE session_ref = ? AND removed_at IS NULL AND record_id IN ({marks})"
+            ))?
+            .query_map(
+                rusqlite::params_from_iter(std::iter::once(session_ref).chain(ids.iter().copied())),
+                |row| {
+                    #[cfg(test)]
+                    self.digest_rows_read
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok((row.get(0)?, row.get(1)?))
+                },
             )?
-            .query_map([session_ref], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect()
         })?)
     }
@@ -464,14 +533,26 @@ impl Cursors {
     /// The session's message bytes as the stream holds them: the newest payload size of
     /// every record it holds.
     pub(crate) fn message_bytes(&self, session_ref: &str) -> Result<u64, Error> {
-        Ok(self.store.with_read(|conn| {
+        let mut totals = self
+            .message_totals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(total) = totals.get(session_ref) {
+            return Ok(*total);
+        }
+        #[cfg(test)]
+        self.byte_total_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let total = self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT COALESCE(SUM(bytes), 0) FROM harness_runner_agent_stream_id
                  WHERE session_ref = ?1 AND removed_at IS NULL",
                 [session_ref],
                 |row| row.get::<_, i64>(0),
             )
-        })? as u64)
+        })? as u64;
+        totals.insert(session_ref.to_owned(), total);
+        Ok(total)
     }
 }
 

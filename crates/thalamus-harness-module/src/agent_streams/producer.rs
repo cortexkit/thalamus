@@ -12,7 +12,7 @@ use super::sources::{Out, Produced, Source, SourceError};
 use super::writer::{Outcome, PendingFrame, Writer};
 use super::{Change, Pacing};
 use cortexkit_store::SqliteStore;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -237,6 +237,10 @@ impl Driver {
             .streams
             .get(key)
             .and_then(|stream| stream.stopped.clone())
+    }
+
+    pub(crate) fn cursors(&self) -> &Cursors {
+        &self.task.cursors
     }
 }
 
@@ -659,13 +663,13 @@ impl Task {
                 let ratio = self.pacing.snapshot_ratio;
                 tokio::task::spawn_blocking(move || {
                     let busy = |error: crate::Error| SourceError::Busy(error.to_string());
-                    let streamed = cursors.digests(&session_ref).map_err(busy)?;
                     let message_bytes = cursors.message_bytes(&session_ref).map_err(busy)?;
                     super::records::produce(super::records::Input {
                         database: &database,
                         native: &native,
                         position: &position,
-                        streamed: &streamed,
+                        cursors: &cursors,
+                        session_ref: &session_ref,
                         message_bytes,
                         info: &info,
                         full_scan,
@@ -844,7 +848,16 @@ impl Task {
 pub(crate) struct RunnerHeads {
     store: Arc<SqliteStore>,
     runner: Weak<crate::runner::Runner>,
-    seen: Mutex<HashMap<String, (i64, Option<Head>)>>,
+    cache: Arc<Mutex<HeadCache>>,
+}
+
+#[derive(Default)]
+struct HeadCache {
+    seen: HashMap<String, (i64, Option<Head>)>,
+    #[cfg(test)]
+    decode_thread: Option<std::thread::ThreadId>,
+    #[cfg(test)]
+    eviction_checks: usize,
 }
 
 impl RunnerHeads {
@@ -852,7 +865,7 @@ impl RunnerHeads {
         Self {
             store,
             runner: Arc::downgrade(runner),
-            seen: Mutex::default(),
+            cache: Arc::default(),
         }
     }
 }
@@ -860,36 +873,52 @@ impl RunnerHeads {
 #[async_trait::async_trait]
 impl Heads for RunnerHeads {
     async fn heads(&self) -> Result<Vec<Head>, crate::Error> {
-        let store = self.store.clone();
-        let rows: Vec<(String, i64)> = tokio::task::spawn_blocking(move || {
-            store.with_read(|conn| {
-                conn.prepare("SELECT session_ref, updated_at FROM harness_runner_session")?
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })
-        })
-        .await??;
         let Some(runner) = self.runner.upgrade() else {
             return Ok(Vec::new());
         };
-        let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        seen.retain(|key, _| rows.iter().any(|(row, _)| row == key));
-        let mut heads = Vec::new();
-        for (session_ref, updated) in rows {
-            if let Some((at, head)) = seen.get(&session_ref) {
-                if *at == updated {
-                    heads.extend(head.clone());
-                    continue;
+        let store = self.store.clone();
+        let cache = self.cache.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+            let rows: Vec<(String, i64)> = store.with_read(|conn| {
+                conn.prepare("SELECT session_ref, updated_at FROM harness_runner_session")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })?;
+            let refs: HashSet<_> = rows.iter().map(|(reference, _)| reference).collect();
+            #[cfg(test)]
+            let mut eviction_checks = 0;
+            cache.seen.retain(|key, _| {
+                #[cfg(test)]
+                {
+                    eviction_checks += 1;
                 }
+                refs.contains(key)
+            });
+            #[cfg(test)]
+            {
+                cache.eviction_checks += eviction_checks;
             }
-            let head = match runner.session(&session_ref) {
-                Ok(Some(record)) => head_of(&session_ref, &record),
-                _ => None,
-            };
-            heads.extend(head.clone());
-            seen.insert(session_ref, (updated, head));
-        }
-        Ok(heads)
+            let mut heads = Vec::new();
+            for (session_ref, updated) in rows {
+                if let Some((at, head)) = cache.seen.get(&session_ref) {
+                    if *at == updated {
+                        heads.extend(head.clone());
+                        continue;
+                    }
+                }
+                #[cfg(test)]
+                cache.decode_thread.replace(std::thread::current().id());
+                let head = match runner.session(&session_ref) {
+                    Ok(Some(record)) => head_of(&session_ref, &record),
+                    _ => None,
+                };
+                heads.extend(head.clone());
+                cache.seen.insert(session_ref, (updated, head));
+            }
+            Ok(heads)
+        })
+        .await?
     }
 }
 
@@ -940,5 +969,63 @@ impl Hosts for LiveHosts {
             }
         }
         Some("unknown".into())
+    }
+}
+
+#[cfg(test)]
+mod head_discovery_tests {
+    use super::*;
+
+    fn seed_session_rows(store: &SqliteStore, count: usize) {
+        store
+            .with_conn_fenced(|tx| {
+                for id in 0..count {
+                    tx.execute(
+                        "INSERT INTO harness_runner_session(session_ref, record, updated_at)
+                     VALUES (?1, '{}', 0)",
+                        [format!("cached-{id}")],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_decode_runs_off_the_async_producer_thread() {
+        let fixture = crate::runner::stand_in::fixture();
+        seed_session_rows(&fixture.store, 1);
+        let heads = RunnerHeads::new(fixture.store.clone(), &fixture.runner);
+        assert!(heads.heads().await.unwrap().is_empty());
+        assert_ne!(
+            heads.cache.lock().unwrap().decode_thread.unwrap(),
+            std::thread::current().id()
+        );
+    }
+
+    #[tokio::test]
+    async fn head_discovery_evicts_with_one_lookup_per_cached_session() {
+        let fixture = crate::runner::stand_in::fixture();
+        let count = 64;
+        seed_session_rows(&fixture.store, count);
+        let heads = RunnerHeads::new(fixture.store.clone(), &fixture.runner);
+        heads.heads().await.unwrap();
+        fixture
+            .store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "DELETE FROM harness_runner_session WHERE session_ref = 'cached-0'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        heads.heads().await.unwrap();
+        let cache = heads.cache.lock().unwrap();
+        assert_eq!(cache.seen.len(), count - 1);
+        assert_eq!(
+            cache.eviction_checks, count,
+            "eviction should look up each cached session once"
+        );
     }
 }

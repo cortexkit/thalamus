@@ -6,7 +6,7 @@
 //! without an HTTP read. Each `record_put` payload is that object with `data`'s text
 //! spliced in byte for byte. The session's own record (`session_info`) is the public
 //! `Session.Info`, read over the API by the caller and passed in.
-use super::cursor::{IdChanges, Position, Put};
+use super::cursor::{Cursors, IdChanges, Position, Put};
 use super::frame::Kind;
 use super::sources::{Out, Produced, SourceError};
 use std::collections::{BTreeSet, HashMap};
@@ -29,8 +29,8 @@ pub(crate) struct Input<'a> {
     pub database: &'a Path,
     pub native: &'a str,
     pub position: &'a Position,
-    /// The records the stream holds now, with the SHA-256 of each one's newest payload.
-    pub streamed: &'a HashMap<String, String>,
+    pub cursors: &'a Cursors,
+    pub session_ref: &'a str,
     /// The session's message bytes as the stream holds them.
     pub message_bytes: u64,
     /// The session's public info as the server serves it now, encoded.
@@ -134,75 +134,86 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     let mut through = seq;
     let mut pending = edited;
     'pages: loop {
-        for row in std::mem::take(&mut pending) {
-            if row.seq > seq && row.kind == "assistant" && !finished(&row.data) {
-                // The first unfinished reply ends what a pass streams: OpenCode's import
-                // drops an unsettled message, and this one is sent once it settles.
-                break 'pages;
-            }
+        for page in pending.chunks(PAGE_ROWS as usize) {
             if used >= input.budget {
                 caught_up = false;
                 break 'pages;
             }
-            if row.seq > seq {
-                through = row.seq;
-            }
-            let payload = record(&row.id, &row.kind, &row.data);
-            let digest = super::hash::digest_hex(&payload);
-            let known = input.streamed.get(&row.id);
-            if known == Some(&digest) {
-                continue;
-            }
-            for (hash, mime, data) in blobs_of(&reader, input.native, &row.id, &after)? {
-                let blob = serde_json::to_vec(&serde_json::json!({
+            let reviewed: Vec<_> = page.iter().map(|row| row.id.as_str()).collect();
+            let streamed = input
+                .cursors
+                .digests(input.session_ref, &reviewed)
+                .map_err(busy)?;
+            for row in page {
+                if row.seq > seq && row.kind == "assistant" && !finished(&row.data) {
+                    // The first unfinished reply ends what a pass streams: OpenCode's import
+                    // drops an unsettled message, and this one is sent once it settles.
+                    break 'pages;
+                }
+                if used >= input.budget {
+                    caught_up = false;
+                    break 'pages;
+                }
+                if row.seq > seq {
+                    through = row.seq;
+                }
+                let payload = record(&row.id, &row.kind, &row.data);
+                let digest = super::hash::digest_hex(&payload);
+                let known = streamed.get(&row.id);
+                if known == Some(&digest) {
+                    continue;
+                }
+                for (hash, mime, data) in blobs_of(&reader, input.native, &row.id, &after)? {
+                    let blob = serde_json::to_vec(&serde_json::json!({
                     "hash": hash,
                     "mime": mime,
                     "bytes": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &data),
                 }))
                 .expect("a blob frame encodes");
-                if let Position::Records { blobs, .. } = &mut after {
-                    blobs.insert(hash);
+                    if let Position::Records { blobs, .. } = &mut after {
+                        blobs.insert(hash);
+                    }
+                    grow(&mut after, blob.len());
+                    used += blob.len() as u64;
+                    frames.push(Out {
+                        kind: Kind::Blob,
+                        payload: blob,
+                        after: after.clone(),
+                        ids: IdChanges::default(),
+                        snapshot: false,
+                    });
                 }
-                grow(&mut after, blob.len());
-                used += blob.len() as u64;
+                parts_refused(&reader, input.native, &row.id)?;
+                if let Position::Records {
+                    seq,
+                    time_updated,
+                    count,
+                    ..
+                } = &mut after
+                {
+                    *seq = (*seq).max(row.seq);
+                    *time_updated = (*time_updated).max(row.time_updated);
+                    if known.is_none() {
+                        *count += 1;
+                    }
+                }
+                grow(&mut after, payload.len());
+                used += payload.len() as u64;
                 frames.push(Out {
-                    kind: Kind::Blob,
-                    payload: blob,
+                    kind: Kind::RecordPut,
+                    ids: IdChanges {
+                        put: vec![Put {
+                            id: row.id.clone(),
+                            bytes: payload.len() as u64,
+                            digest,
+                        }],
+                        removed: Vec::new(),
+                    },
+                    payload,
                     after: after.clone(),
-                    ids: IdChanges::default(),
                     snapshot: false,
                 });
             }
-            parts_refused(&reader, input.native, &row.id)?;
-            if let Position::Records {
-                seq,
-                time_updated,
-                count,
-                ..
-            } = &mut after
-            {
-                *seq = (*seq).max(row.seq);
-                *time_updated = (*time_updated).max(row.time_updated);
-                if known.is_none() {
-                    *count += 1;
-                }
-            }
-            grow(&mut after, payload.len());
-            used += payload.len() as u64;
-            frames.push(Out {
-                kind: Kind::RecordPut,
-                ids: IdChanges {
-                    put: vec![Put {
-                        id: row.id.clone(),
-                        bytes: payload.len() as u64,
-                        digest,
-                    }],
-                    removed: Vec::new(),
-                },
-                payload,
-                after: after.clone(),
-                snapshot: false,
-            });
         }
         pending = reader
             .read(|conn| {
@@ -221,10 +232,11 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     if input.check_removals && caught_up {
         let current = ids(&reader, input.native).map_err(busy)?;
         let gone: Vec<String> = input
-            .streamed
-            .keys()
-            .filter(|id| !current.contains(*id))
-            .cloned()
+            .cursors
+            .ids(input.session_ref)
+            .map_err(busy)?
+            .into_iter()
+            .filter(|id| !current.contains(id))
             .collect();
         if !gone.is_empty() {
             let payload =
@@ -456,10 +468,11 @@ fn snapshot(
     payload.extend_from_slice(b"]}");
     let held: BTreeSet<&String> = put.iter().map(|put| &put.id).collect();
     let removed = input
-        .streamed
-        .keys()
+        .cursors
+        .ids(input.session_ref)
+        .map_err(busy)?
+        .into_iter()
         .filter(|id| !held.contains(id))
-        .cloned()
         .collect();
     let after = Position::Records {
         seq,

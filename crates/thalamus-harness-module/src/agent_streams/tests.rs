@@ -1061,3 +1061,61 @@ async fn an_unavailable_first_fill_yields_to_a_healthy_head() {
         "the unavailable head can retry later"
     );
 }
+
+#[tokio::test]
+async fn a_steady_records_pass_only_reads_digests_for_rows_under_review() {
+    use std::sync::atomic::Ordering;
+
+    let session = "record-index-work";
+    let (rig, db) = record_rig_with(StandInDoor::uploading(), session);
+    for seq in 1..=256 {
+        db.put(
+            &format!("msg_{seq}"),
+            "user",
+            seq,
+            seq,
+            r#"{"text":"first fill"}"#,
+        );
+    }
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    let index = driver.cursors();
+    index.digest_rows_read.store(0, Ordering::Relaxed);
+    index.byte_total_scans.store(0, Ordering::Relaxed);
+    db.put(
+        "msg_256",
+        "user",
+        256,
+        257,
+        r#"{"text":"edited and longer"}"#,
+    );
+    db.put("msg_257", "user", 257, 258, r#"{"text":"new turn"}"#);
+    driver.settle().await;
+    assert_eq!(rig.replay(session).records, db.expected());
+    let index = driver.cursors();
+    let reads = index.digest_rows_read.load(Ordering::Relaxed);
+    let scans = index.byte_total_scans.load(Ordering::Relaxed);
+    assert!(
+        (1..=64).contains(&reads) && scans == 0,
+        "a steady pass read {reads} digests and did {scans} whole-index byte scans"
+    );
+    let expected_bytes: u64 = db
+        .expected()
+        .iter()
+        .map(|(_, payload)| payload.len() as u64)
+        .sum();
+    assert_eq!(index.message_bytes(session).unwrap(), expected_bytes);
+
+    let removed_bytes = db.expected().last().unwrap().1.len() as u64;
+    db.0.execute("DELETE FROM session_message WHERE seq = 257", [])
+        .unwrap();
+    note(session, Change::RunEnded);
+    driver.settle().await;
+    assert_eq!(rig.replay(session).records, db.expected());
+    let index = driver.cursors();
+    assert_eq!(
+        index.message_bytes(session).unwrap(),
+        expected_bytes - removed_bytes
+    );
+    assert_eq!(index.byte_total_scans.load(Ordering::Relaxed), 0);
+}
