@@ -1497,10 +1497,13 @@ impl HeadTools {
                 waiting.call_key.clone(),
             );
             let ledger = self.ledger.clone();
-            tokio::spawn(async move {
-                deliver_late_notice(ledger, waiting.call, source, target).await;
-                done();
-            });
+            tokio::spawn(deliver_late_notice(
+                ledger,
+                waiting.call,
+                source,
+                target,
+                Some(done),
+            ));
         }
     }
 }

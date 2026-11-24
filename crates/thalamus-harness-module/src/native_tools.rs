@@ -3127,12 +3127,7 @@ impl OwnerLane {
             scope: self.scope.clone(),
         });
         let ledger = self.ledger.clone();
-        tokio::spawn(async move {
-            deliver_late_notice(ledger, call, source, target).await;
-            if let Some(done) = done {
-                done();
-            }
-        });
+        tokio::spawn(deliver_late_notice(ledger, call, source, target, done));
         outcome
     }
     /// Forget a call that ended, so its key can't be cancelled any more.

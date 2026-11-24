@@ -190,7 +190,7 @@ impl CallLog for Log {
 }
 
 #[derive(Default)]
-struct Notices(std::sync::Mutex<Vec<(String, ProviderNotice)>>);
+struct Notices(std::sync::Mutex<Vec<(String, ProviderNotice)>>, AtomicBool);
 
 #[async_trait]
 impl NoticeSender for Notices {
@@ -199,7 +199,7 @@ impl NoticeSender for Notices {
             .lock()
             .unwrap()
             .push((module_id.to_owned(), notice.clone()));
-        true
+        !self.1.load(Ordering::SeqCst)
     }
 }
 
@@ -298,6 +298,38 @@ impl Rig {
         .expect("the hand-back never finished")
         .unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_late_notice_is_still_owed() {
+    let rig = rig(Yielding::new(Answer::Accepted)).await;
+    let key = "msg_1/call_1";
+    rig.notices.1.store(true, Ordering::SeqCst);
+    let call = rig.start(key).await;
+    rig.hand_back().await;
+    assert!(matches!(call.await.unwrap(), Outcome::Completed { .. }));
+    rig.yielding.finish(key, "The worker finished.");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while rig.notices.0.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the runner was never asked to store the notice");
+    assert!(
+        !rig.log.noticed.load(Ordering::SeqCst),
+        "a refused notice must stay owed"
+    );
+    assert_eq!(
+        rig.ledger
+            .lock()
+            .unwrap()
+            .late_entries("prefrontal-core", key)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 /// The person's steer asks the waiting call's provider to hand it back. The provider's

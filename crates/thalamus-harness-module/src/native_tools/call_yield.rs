@@ -320,22 +320,21 @@ pub(crate) struct HandedBack {
     pub scope: crate::management::SessionScope,
 }
 
-/// Marks a handed-back call's notice as dealt with in the call's record, once the notice
-/// was stored or can never be.
+/// Marks a handed-back call's notice as dealt with in the call's record once it was stored.
 pub(crate) type NoticeDone = Box<dyn FnOnce() + Send>;
 
 /// Wait on the provider's late-results feed for handed-back call `call`'s terminal entry,
 /// lending `source` to the feed meanwhile, and send it to the session through `target` as
 /// a notice from the provider naming the call. Once the runner took the notice (stored it,
-/// or held it already), the stored entries go. Answers whether the notice was taken; a
-/// notice the runner refuses (the session ended, or its plan doesn't name the provider
-/// as a sender) never will be, and its entries are left to the ledger's ordinary pruning.
+/// or held it already), mark it delivered and drop the stored entries. A refusal can be
+/// temporary, so leave the notice owed and its content in the ledger for recovery.
 pub(crate) async fn deliver_late_notice(
     ledger: SharedLedger,
     call: HandedBack,
     source: Arc<dyn LateSource>,
     target: NoticeTarget,
-) -> bool {
+    done: Option<NoticeDone>,
+) {
     let key = call.call.call_key.clone();
     let waiter = late_waiter(&ledger, &call.provider, &key, source);
     let result = loop {
@@ -357,16 +356,17 @@ pub(crate) async fn deliver_late_notice(
         text: notice_text(&call.tool, &key, &outcome),
         wakes: true,
     };
-    let sent = target.send(&call.provider, &notice).await;
-    if sent {
+    if target.send(&call.provider, &notice).await {
         if let Ok(mut ledger) = ledger.lock() {
             let _ = ledger.forget_late(&call.provider, &key);
+        }
+        if let Some(done) = done {
+            done();
         }
     } else {
         tracing::warn!(target: "native_tools", provider = %call.provider, call_key = %key,
             "a handed-back call's result was not sent: the runner refused its notice");
     }
-    sent
 }
 
 /// The notice text a handed-back call's late result reaches the model with. It names the
