@@ -462,7 +462,10 @@ async fn a_refresh_on_a_newer_epoch_fetches_under_it_and_keeps_it() {
         .map(|scope| scope.epoch)
         .collect();
     assert!(!fetched.is_empty(), "the change fetched no catalog");
-    assert!(fetched.iter().all(|&epoch| epoch == before + 1), "{fetched:?}");
+    assert!(
+        fetched.iter().all(|&epoch| epoch == before + 1),
+        "{fetched:?}"
+    );
     let recorded = f.runner.session(&reference).unwrap().unwrap().launch.scope;
     assert_eq!(recorded.map(|scope| scope.epoch), Some(before + 1));
 }
