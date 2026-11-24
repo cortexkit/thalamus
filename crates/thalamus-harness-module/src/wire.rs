@@ -1359,11 +1359,18 @@ async fn run_inner(
         if let Some(host) = &opencode2 {
             health.opencode2(host);
         }
+        // From here on, keep the opened resources even if startup fails: hosted
+        // processes may already be running, and only the shared stop path seals their runs.
+        let mut start_error = None;
         let (opencode2, opencode2_host) = match (&runner, opencode2) {
-            (Some(runner), Some(host)) => {
-                let running = crate::opencode2::start(runner, host.clone()).await?;
-                (Some(running), Some(host))
-            }
+            (Some(runner), Some(host)) => match crate::opencode2::start(runner, host.clone()).await
+            {
+                Ok(running) => (Some(running), Some(host)),
+                Err(error) => {
+                    start_error = Some(error);
+                    (None, None)
+                }
+            },
             _ => (None, None),
         };
         // A configured Claude Code host needs the two loopback servers its sessions talk
@@ -1372,7 +1379,7 @@ async fn run_inner(
         // either fails to start, only Claude Code is lost: the host refuses to launch a
         // session without them, while every other host's sessions keep being served.
         let claude_code = match (&runner, &ledger, claude_code) {
-            (Some(runner), Some(ledger), Some(host)) => {
+            (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
                 match start_claude_code(runner, ledger, host, resolver.clone()).await {
                     Ok(started) => Some(started),
                     Err(error) => {
@@ -1387,15 +1394,17 @@ async fn run_inner(
         // Deliveries the last instance left in flight are swept only now: every held host has
         // been adopted or registered (OpenCode 2's server above, the hosted Pi heads in
         // `start_pi`), so a delivery handed to one stays in flight for its host to settle.
-        if let (Some(ledger), Some(runner)) = (&ledger, &runner) {
+        if let (None, Some(ledger), Some(runner)) = (&start_error, &ledger, &runner) {
             let (ledger, runner) = (ledger.clone(), runner.clone());
-            tokio::task::spawn_blocking(move || -> Result<(), Error> {
+            start_error = tokio::task::spawn_blocking(move || -> Result<(), Error> {
                 sweep_in_flight(&ledger, &runner.held_host_sessions()?)
             })
-            .await?
+            .await
+            .map_err(Error::from)
+            .and_then(|result| result)
             .inspect_err(|_| {
                 tracing::error!(target: "ledger", reason = "restart_sweep_failed", "ledger write failed");
-            })?;
+            }).err();
         }
         let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
         Ok::<_, Error>((
@@ -1411,6 +1420,7 @@ async fn run_inner(
             watcher,
             routing,
             stream_store,
+            start_error,
         ))
     };
     tokio::pin!(started);
@@ -1433,6 +1443,7 @@ async fn run_inner(
         watcher,
         routing,
         stream_store,
+        mut start_error,
     ) = match started {
         Ok(started) => started,
         Err(error) => {
@@ -1451,12 +1462,12 @@ async fn run_inner(
         && (config.claude_code.is_none() || claude_code.is_some());
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     let producer = match (&runner, stream_store) {
-        (Some(runner), Some((store, restored))) if ended.is_none() => {
+        (Some(runner), Some((store, restored))) if ended.is_none() && start_error.is_none() => {
             let door = Arc::new(crate::agent_streams::live::SubcDoor::new(
                 connection_file_path.clone(),
                 nonce.as_ref(),
             ));
-            let (ready, producer) = stream_services::ready(
+            match stream_services::ready(
                 runner,
                 events,
                 store,
@@ -1466,12 +1477,20 @@ async fn run_inner(
                     .as_ref()
                     .map(|_| crate::claude_code::process::PINNED_VERSION.to_owned()),
                 restored,
-            )?;
-            health.runner(runner);
-            health.agent_streams(&producer);
-            recovery_jobs.spawn(runner.background_recovery());
-            serving.send_replace(ready);
-            Some(producer)
+            ) {
+                Ok((ready, producer)) => {
+                    health.runner(runner);
+                    health.agent_streams(&producer);
+                    recovery_jobs.spawn(runner.background_recovery());
+                    serving.send_replace(ready);
+                    Some(producer)
+                }
+                Err(error) => {
+                    serving.send_replace(Serving::Unavailable);
+                    start_error = Some(error);
+                    None
+                }
+            }
         }
         _ => {
             serving.send_replace(Serving::Unavailable);
@@ -1492,9 +1511,11 @@ async fn run_inner(
             },
         }
     }
-    let result = match ended {
-        Some(result) => result,
-        None => tokio::select! {
+    let startup_failed = start_error.is_some();
+    let result = match (start_error, ended) {
+        (Some(error), _) => Err(error),
+        (None, Some(result)) => result,
+        (None, None) => tokio::select! {
             result = &mut serve => result,
             result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
         },
@@ -1518,7 +1539,7 @@ async fn run_inner(
     // measurement when it is this build, and by its `stage-compatibility` answer when a
     // deploy put another build there. The check is bounded to leave the stop its time.
     let reason = notice.as_ref().map(|notice| &notice.reason);
-    let row = match crate::drain::row(reason, carry_containment) {
+    let row = match crate::drain::row(reason, carry_containment && !startup_failed) {
         crate::drain::Row::KeepHosts => {
             let bound = crate::holder::digest::NEXT_BUILD_CHECK_BOUND
                 .min(stop_deadline.saturating_duration_since(tokio::time::Instant::now()) / 2);
@@ -1624,22 +1645,39 @@ async fn run_inner(
     }
     health.connected(false);
     writer_task.abort();
-    if let Some(ledger) = ledger {
+    let ledger_stop = if let Some(ledger) = ledger {
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
-            sweep_in_flight(&ledger, &held).inspect_err(|_| {
+            let swept = sweep_in_flight(&ledger, &held).inspect_err(|_| {
                 tracing::error!(target: "ledger", reason = "shutdown_sweep_failed", "ledger write failed");
-            })?;
-            let ledger = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
-            if let Some(handle) = ledger.high_water() { handle.close()?; }
-            Ok(())
+            });
+            let closed = (|| {
+                let ledger = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+                if let Some(handle) = ledger.high_water() { handle.close()?; }
+                Ok(())
+            })();
+            swept.and(closed)
         })
-        .await??;
-    }
-    if let Some(payer) = runner.as_ref().and_then(|runner| runner.payer()) {
-        if let Err(error) = tokio::task::spawn_blocking(move || payer.close()).await? {
-            tracing::warn!(target: "payer", %error, "the payer store's clean stop wasn't recorded");
+        .await.map_err(Error::from).and_then(|result| result)
+    } else {
+        Ok(())
+    };
+    let payer_stop = if let Some(payer) = runner.as_ref().and_then(|runner| runner.payer()) {
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = payer.close() {
+                tracing::warn!(target: "payer", %error, "the payer store's clean stop wasn't recorded");
+            }
+        }).await.map_err(Error::from)
+    } else {
+        Ok(())
+    };
+    if startup_failed {
+        if let Err(error) = ledger_stop.and(payer_stop) {
+            tracing::warn!(target: "lifecycle", %error, "store cleanup failed after startup failed");
         }
+        return result;
     }
+    ledger_stop?;
+    payer_stop?;
     registration::connection_result(result, registered_channel, notice.is_some())
 }
 
@@ -2798,25 +2836,21 @@ mod runner_wire_tests {
     use super::*;
     use serde_json::json;
 
-    async fn carry_containment_start(enabled: bool, expected_message: &str) {
+    async fn launch_for_wire_test(
+        root: &std::path::Path,
+        observe: impl FnOnce(Arc<crate::session_events::Publisher>) + Send + 'static,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), Error>>,
+        TcpStream,
+        tokio::task::JoinHandle<()>,
+    ) {
         use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
         use subc_transport::connection_file::{ConnectionInfo, Endpoint};
         use tokio::net::TcpListener;
 
-        // The shared capture observes this thread; keep startup on the test's current-thread runtime.
-        let (lines, _capture) = crate::logging::tests::Lines::of(&[
-            "a restart keeps this module's hosts",
-            "a restart stops this module's hosts",
-        ]);
         assert!(std::env::var_os("THALAMUS_HARNESS_CONFIG").is_none());
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("user.jsonc"),
-            serde_json::to_vec(&json!({"carry_containment": enabled})).unwrap(),
-        )
-        .unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let connection_path = root.path().join("connection.json");
+        let connection_path = root.join("connection.json");
         let key = vec![7; 32];
         let daemon_id = [9; 16];
         // SDK consumers require a supported daemon version before they open routes.
@@ -2838,10 +2872,10 @@ mod runner_wire_tests {
         )
         .unwrap();
         // This fixture models an unregistered start over its private TCP connection.
-        let mut task = tokio::spawn(run_inner(
+        let task = tokio::spawn(run_inner(
             connection_path,
-            root.path().join("user.jsonc"),
-            |_| {},
+            root.join("user.jsonc"),
+            observe,
             None,
         ));
         let (mut control, _) = listener.accept().await.unwrap();
@@ -2867,7 +2901,7 @@ mod runner_wire_tests {
                     storage_namespace: crate::MODULE_ID.into(),
                     isolation: Isolation::Module,
                     backend: StorageBackend::Sqlite {
-                        path: root.path().join("store.db").display().to_string(),
+                        path: root.join("store.db").display().to_string(),
                     },
                 })
                 .unwrap(),
@@ -2887,8 +2921,74 @@ mod runner_wire_tests {
         )
         .await
         .unwrap();
-        let mut sdk = tokio::task::JoinSet::new();
-        let vault = crate::module_secrets::test_daemon::State::default();
+        let sdk = tokio::spawn(async move {
+            let mut clients = tokio::task::JoinSet::new();
+            let vault = crate::module_secrets::test_daemon::State::default();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        clients.spawn(crate::module_secrets::test_daemon::serve(accepted.unwrap().0,
+                            key.clone(), daemon_id, version.into(), vault.clone()));
+                    }
+                    _ = clients.join_next(), if !clients.is_empty() => {},
+                }
+            }
+        });
+        (task, control, sdk)
+    }
+
+    async fn startup_error_records_a_clean_stop(inject: &str, expected: &str) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("user.jsonc"), "{}").unwrap();
+        // Inject only after the runner has opened and applied its startup migrations.
+        let store = root.path().join("store.db");
+        let inject = inject.to_owned();
+        let (module, _control, sdk) = launch_for_wire_test(root.path(), move |_| {
+            rusqlite::Connection::open(store)
+                .unwrap()
+                .execute_batch(&inject)
+                .unwrap();
+        })
+        .await;
+        let stopped = tokio::time::timeout(Duration::from_secs(10), module).await;
+        sdk.abort();
+        let error = stopped
+            .expect("failed startup kept the module running")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        let sidecar: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("store.high-water")).unwrap())
+                .unwrap();
+        assert_eq!(sidecar["state"], "closed", "startup skipped the clean stop");
+    }
+
+    #[tokio::test]
+    async fn a_stream_service_start_error_runs_the_orderly_stop() {
+        startup_error_records_a_clean_stop(
+            "UPDATE cortexkit_schema_version SET version = version + 1 WHERE namespace = 'runner_agent_streams'",
+            "agent stream cursor schema ahead",
+        ).await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_sweep_error_runs_the_orderly_stop() {
+        startup_error_records_a_clean_stop("DROP TABLE harness_delivery", "harness_delivery").await;
+    }
+
+    async fn carry_containment_start(enabled: bool, expected_message: &str) {
+        // The shared capture observes this thread; keep startup on the test's current-thread runtime.
+        let (lines, _capture) = crate::logging::tests::Lines::of(&[
+            "a restart keeps this module's hosts",
+            "a restart stops this module's hosts",
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("user.jsonc"),
+            serde_json::to_vec(&json!({"carry_containment": enabled})).unwrap(),
+        )
+        .unwrap();
+        let (mut task, mut control, sdk) = launch_for_wire_test(root.path(), |_| {}).await;
         loop {
             let request = Frame::build(
                 FrameType::Request,
@@ -2900,15 +3000,9 @@ mod runner_wire_tests {
             )
             .unwrap();
             write_frame(&mut control, &request).await.unwrap();
-            let response = loop {
-                tokio::select! {
-                    ended = &mut task => panic!("module startup ended before its runner: {ended:?}"),
-                    frame = read_frame(&mut control) => break frame.unwrap().unwrap(),
-                    accepted = listener.accept() => {
-                        sdk.spawn(crate::module_secrets::test_daemon::serve(accepted.unwrap().0,
-                            key.clone(), daemon_id, version.into(), vault.clone()));
-                    }
-                }
+            let response = tokio::select! {
+                ended = &mut task => panic!("module startup ended before its runner: {ended:?}"),
+                frame = read_frame(&mut control) => frame.unwrap().unwrap(),
             };
             let response: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
             if response["metrics"].get("placement_live_runs").is_some() {
@@ -2921,8 +3015,8 @@ mod runner_wire_tests {
             }
         }
         drop(control);
-        drop(listener);
         task.await.unwrap().unwrap();
+        sdk.abort();
         let logged = lines.taken();
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert_eq!(logged[0].target, "lifecycle");
