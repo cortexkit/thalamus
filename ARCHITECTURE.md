@@ -335,9 +335,11 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 
 ## Lifecycle
 
-- **Start.** Handshake with the daemon and read the deployment and user settings files.
-  Invalid settings leave the module answering with `Degraded` health, refusing
-  runner requests and starting no hosts. With valid settings, open the store (replaying
+- **Start.** Handshake with the daemon and read the deployment file and the user
+  settings: through the daemon's config gate when it offers one (a stamped computer with
+  no approved settings starts on the built-in defaults with `Degraded` health), otherwise
+  from the user settings file. Invalid settings leave the module answering with
+  `Degraded` health, refusing runner requests and starting no hosts. With valid settings, open the store (replaying
   the removals journal, checking high-water, then opening the ledger); pin the executable
   for host launches; write the backup catalog; open the runner, session events, routing and compaction
   (sessions a restore affected start a new history line, so no cursor or number handed

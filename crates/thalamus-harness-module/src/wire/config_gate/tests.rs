@@ -49,12 +49,14 @@ fn config_gate_approved_fallbacks_and_unstamped_views_never_read_files() {
         (ConfigStatus::Failed, 4),
         (ConfigStatus::Gated, 4),
     ] {
+        let unstamped = status == ConfigStatus::Unstamped;
         let chosen = select(ConfigGetReply::new(
             Some(view(status, generation, false)),
             None,
         ));
         assert!(!chosen.settings.unwrap().carry_containment);
         assert!(chosen.report.is_none());
+        assert_eq!(chosen.unstamped, unstamped);
     }
     for view in [
         None,
@@ -70,7 +72,15 @@ fn config_gate_approved_fallbacks_and_unstamped_views_never_read_files() {
         let chosen = select(ConfigGetReply::new(view, None));
         assert!(chosen.settings.is_none());
         assert!(chosen.report.is_none());
+        assert!(!chosen.unstamped, "a stamped computer runs the defaults");
     }
+    // An unstamped view the module can't use leaves the person's file as the authority.
+    let chosen = select(ConfigGetReply::new(
+        Some(view(ConfigStatus::Unstamped, 3, false)),
+        None,
+    ));
+    assert!(chosen.settings.is_none());
+    assert!(chosen.unstamped);
 }
 
 async fn send_body(
@@ -265,9 +275,16 @@ impl Daemon {
 }
 
 #[tokio::test]
-async fn config_gate_no_approved_config_names_the_refusal_and_starts_no_host() {
+async fn config_gate_no_approved_config_runs_the_built_in_defaults_and_shows_degraded() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut daemon = Daemon::start().await;
+        // The gate never reads the person's file, so this non-default value must not
+        // reach the start.
+        std::fs::write(
+            daemon.root.path().join("user.jsonc"),
+            r#"{"carry_containment":false}"#,
+        )
+        .unwrap();
         let corr = daemon.get().await;
         send_body(
             &mut daemon.control,
@@ -276,6 +293,8 @@ async fn config_gate_no_approved_config_names_the_refusal_and_starts_no_host() {
             &ErrorBody::new("config_gated", "not stamped for this module"),
         )
         .await;
+        let vault = crate::module_secrets::test_daemon::State::default();
+        let mut consumers = tokio::task::JoinSet::new();
         let mut corr = 42;
         let health = loop {
             send_body(
@@ -285,22 +304,32 @@ async fn config_gate_no_approved_config_names_the_refusal_and_starts_no_host() {
                 &json!({"op":"health.check"}),
             )
             .await;
-            let health = read_frame(&mut daemon.control).await.unwrap().unwrap();
-            assert_eq!(health.header.corr, corr);
-            let health: Value = serde_json::from_slice(&health.body).unwrap();
-            if health["metrics"]["components"]["settings"]["ready"] == false {
+            // Every frame the module sends here answers a health check: a defaults start
+            // has no approved generation to report with `config.applied`.
+            let frame = loop {
+                tokio::select! {
+                    frame = read_frame(&mut daemon.control) => break frame.unwrap().unwrap(),
+                    consumer = daemon.listener.accept() => {
+                        consumers.spawn(crate::module_secrets::test_daemon::serve(consumer.unwrap().0, KEY.into(), DAEMON_ID, DAEMON_VERSION.into(), vault.clone()));
+                    }
+                }
+            };
+            assert_eq!(frame.header.corr, corr);
+            let health: Value = serde_json::from_slice(&frame.body).unwrap();
+            if health["metrics"]["components"]["agent_streams"]["ready"] == true {
                 break health;
             }
             corr += 1;
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
         let metrics = &health["metrics"];
-        assert!(metrics["components"]["settings"]["reason"]
+        assert_eq!(metrics["components"]["settings"]["ready"], false);
+        assert!(metrics["reason"]
             .as_str()
             .unwrap()
             .contains("NoApprovedConfig"));
-        assert!(metrics.get("placement_live_runs").is_none());
-        assert!(!daemon.root.path().join("store.db").exists());
+        assert_eq!(metrics["carry_containment"], true);
+        assert!(daemon.root.path().join("store.db").exists());
         daemon.stop().await;
     })
     .await

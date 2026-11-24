@@ -374,14 +374,11 @@ async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
     nonce: Option<&subc_os::LaunchNonce>,
     manifest: ModuleManifest,
 ) -> Result<ModuleHelloAckBody, Error> {
-    // Until the daemon and its approvers accept these settings (`config_gate::DECLARE`),
-    // the module offers none of the gate's ops, so a daemon that sees them never treats
-    // this build as taking part in the gate.
-    let mut control_ops = vec![subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into()];
-    if config_gate::DECLARE {
-        control_ops.push(config_gate::SCHEMA_OP.into());
-        control_ops.push(subc_protocol::config::CONFIG_REVIEW_OP.into());
-    }
+    let control_ops = vec![
+        subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into(),
+        config_gate::SCHEMA_OP.into(),
+        subc_protocol::config::CONFIG_REVIEW_OP.into(),
+    ];
     let body = serde_json::to_vec(&ModuleHelloBody {
         manifest,
         protocol_ver: PROTOCOL_VERSION,
@@ -1126,13 +1123,14 @@ async fn run_inner(
         // Convert the legacy settings before declaring the new file, so the daemon
         // can capture the converted bytes on its first get.
         crate::config::converter::convert(&root, &deployment, &user_path)?;
-        if config_gate::enabled(config_gate::DECLARE, &ack) {
+        if config_gate::enabled(&ack) {
             config_replies.load(&tx, &deployment, &user_path).await
         } else {
-            Ok((
-                crate::config::LaunchConfig::read(&deployment, &user_path)?,
-                None,
-            ))
+            Ok(config_gate::Loaded {
+                config: crate::config::LaunchConfig::read(&deployment, &user_path)?,
+                report: None,
+                unapproved: None,
+            })
         }
     };
     let loaded = tokio::select! {
@@ -1144,8 +1142,8 @@ async fn run_inner(
         }
         result = &mut writer_task => return result?,
     };
-    let (config, config_report) = match loaded {
-        Ok((config, report)) => (Arc::new(config), report),
+    let (config, config_report, unapproved) = match loaded {
+        Ok(loaded) => (Arc::new(loaded.config), loaded.report, loaded.unapproved),
         Err(error) => {
             health.settings(Some(error.to_string()), Vec::new());
             serving.send_replace(Serving::Unavailable);
@@ -1166,7 +1164,7 @@ async fn run_inner(
         tracing::warn!(target: "settings", pointer = %warning.pointer, reason = warning.reason, "settings warning");
         format!("{}: {}", warning.pointer, warning.reason)
     }).collect();
-    health.settings(None, warnings);
+    health.settings(unapproved, warnings);
     let opening = async {
         let (secrets, resolver) =
             crate::module_secrets::connect(&connection_file_path, &health).await;

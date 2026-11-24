@@ -11,17 +11,22 @@ use subc_protocol::config::{
 };
 use tokio::sync::oneshot;
 
-// The converted files and their samples must be approved before the shipping
-// module declares them. Integration tests exercise the real child via test-support.
-pub(super) const DECLARE: bool = cfg!(any(test, feature = "test-support"));
 pub(super) const SCHEMA_OP: &str = "config.schema";
 
-pub(super) fn enabled(allowed: bool, ack: &ModuleHelloAckBody) -> bool {
-    allowed
-        && ack
-            .subc_capabilities
-            .iter()
-            .any(|name| name == CONFIG_GATE_CAPABILITY)
+/// The settings a start reads through the gate.
+pub(super) struct Loaded {
+    pub config: LaunchConfig,
+    /// The `config.applied` report to send once the hosts are up.
+    pub report: Option<ConfigAppliedRequest>,
+    /// Why the start runs on the built-in defaults instead of approved settings, if it
+    /// does. Health shows it as a degraded reason while the hosts run.
+    pub unapproved: Option<String>,
+}
+
+pub(super) fn enabled(ack: &ModuleHelloAckBody) -> bool {
+    ack.subc_capabilities
+        .iter()
+        .any(|name| name == CONFIG_GATE_CAPABILITY)
 }
 
 fn declaration(user_path: &Path) -> Result<ConfigDeclareRequest, Error> {
@@ -78,6 +83,18 @@ impl Replies {
         corr: u64,
         request: &impl Serialize,
     ) -> Result<T, Error> {
+        self.request(tx, corr, request)
+            .await?
+            .map_err(|error| format!("daemon config request refused: {}", error.code).into())
+    }
+
+    /// `request`'s reply, or the daemon's refusal of it as the inner error.
+    async fn request<T: DeserializeOwned>(
+        &self,
+        tx: &mpsc::Sender<Frame>,
+        corr: u64,
+        request: &impl Serialize,
+    ) -> Result<Result<T, ErrorBody>, Error> {
         let (reply, received) = oneshot::channel();
         *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((corr, reply));
         let _waiter = Waiter(self);
@@ -96,16 +113,9 @@ impl Replies {
         .await
         .map_err(|_| "daemon config request timed out")??;
         if reply.header.ty == FrameType::Error {
-            let error: ErrorBody = serde_json::from_slice(&reply.body)?;
-            // The SDK's LastView is a per-connection cache. A replacement module
-            // has no previous view, and a refusal does not deliver one.
-            return Err(if error.code == subc_protocol::error_codes::CONFIG_GATED {
-                "NoApprovedConfig: daemon refused access to an approved configuration".into()
-            } else {
-                format!("daemon config request refused: {}", error.code).into()
-            });
+            return Ok(Err(serde_json::from_slice(&reply.body)?));
         }
-        Ok(serde_json::from_slice(&reply.body)?)
+        Ok(Ok(serde_json::from_slice(&reply.body)?))
     }
 
     pub(super) async fn load(
@@ -113,19 +123,50 @@ impl Replies {
         tx: &mpsc::Sender<Frame>,
         deployment: &Path,
         user_path: &Path,
-    ) -> Result<(LaunchConfig, Option<ConfigAppliedRequest>), Error> {
+    ) -> Result<Loaded, Error> {
         // HELLO spends correlation 1. Claims spend the high half of the space.
         let _: ConfigDeclareReply = self.call(tx, 2, &declaration(user_path)?).await?;
-        let reply: ConfigGetReply = self.call(tx, 3, &ConfigGetRequest::new()).await?;
-        let selected = select(reply);
+        let selected = match self.request(tx, 3, &ConfigGetRequest::new()).await? {
+            Ok(reply) => select(reply),
+            // A stamped computer that has approved no view for this module. The SDK's
+            // LastView is a per-connection cache, so a replacement module has none either.
+            Err(error) if error.code == subc_protocol::error_codes::CONFIG_GATED => Selection {
+                settings: None,
+                report: None,
+                unstamped: false,
+            },
+            Err(error) => {
+                return Err(format!("daemon config request refused: {}", error.code).into())
+            }
+        };
+        let deployment = crate::config::Deployment::read(deployment)?;
         let Some(settings) = selected.settings else {
             if let Some(report) = selected.report {
                 let _ = self.report(tx, &report).await;
             }
-            return Err("NoApprovedConfig: daemon delivered no usable configuration".into());
+            if selected.unstamped {
+                // With no stamp the person's file is the only authority. Defaults would
+                // start hosts it may switch off, so an unusable file starts nothing, as
+                // it does without the gate.
+                return Err("NoApprovedConfig: daemon delivered no usable configuration".into());
+            }
+            // A stamped computer with no approved settings yet still runs its agents,
+            // on the built-in defaults and never on the unapproved file, until the
+            // person approves a view on the approving device.
+            return Ok(Loaded {
+                config: LaunchConfig::resolve(deployment, settings::Settings::default()),
+                report: None,
+                unapproved: Some(
+                    "NoApprovedConfig: no approved settings on this computer; running on the built-in defaults until they are approved"
+                        .into(),
+                ),
+            });
         };
-        let config = LaunchConfig::resolve(crate::config::Deployment::read(deployment)?, settings);
-        Ok((config, selected.report))
+        Ok(Loaded {
+            config: LaunchConfig::resolve(deployment, settings),
+            report: selected.report,
+            unapproved: None,
+        })
     }
 
     pub(super) async fn report(
@@ -158,6 +199,8 @@ pub(super) fn not_ready(report: &mut ConfigAppliedRequest) {
 struct Selection {
     settings: Option<settings::Settings>,
     report: Option<ConfigAppliedRequest>,
+    /// The daemon's active view says this computer carries no approval stamp.
+    unstamped: bool,
 }
 
 fn select(reply: ConfigGetReply) -> Selection {
@@ -179,6 +222,7 @@ fn select(reply: ConfigGetReply) -> Selection {
                             ConfigApplyResult::Ack,
                             vec![],
                         )),
+                        unstamped: false,
                     }
                 }
                 Err(reason) => {
@@ -192,6 +236,10 @@ fn select(reply: ConfigGetReply) -> Selection {
             }
         }
     }
+    let unstamped = reply
+        .active
+        .as_ref()
+        .is_some_and(|view| view.status == ConfigStatus::Unstamped);
     let settings = reply.active.and_then(|view| {
         let last_view = match view.status {
             ConfigStatus::Unstamped => view.generation == 0 && view.attempt.is_none(),
@@ -213,7 +261,11 @@ fn select(reply: ConfigGetReply) -> Selection {
         }
         Some(settings)
     });
-    Selection { settings, report }
+    Selection {
+        settings,
+        report,
+        unstamped,
+    }
 }
 
 fn view_settings(view: &ConfigView) -> Result<settings::Settings, String> {

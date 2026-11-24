@@ -59,6 +59,15 @@ and explicit `null` are refused. See the
 [settings schema](../crates/thalamus-harness-module/settings/thalamus-harness.schema.json)
 for the full shape.
 
+When the daemon offers its config gate, the module declares this file and its schema
+to the daemon and runs on the settings the daemon delivers, never on the file directly.
+On a computer without an approval stamp the daemon delivers the file as it is. On a
+stamped computer a changed file applies only after it is approved on the approving
+device; until then the last approved settings stay in force. A stamped computer that has
+no approved settings for the module yet starts on the defaults in the table below,
+ignoring the file, and health reports `Degraded` with a `NoApprovedConfig` reason until
+settings are approved.
+
 | Setting | Meaning | Default |
 |---|---|---|
 | `carry_containment` | Keep eligible held hosts across a module restart. | `true` |
