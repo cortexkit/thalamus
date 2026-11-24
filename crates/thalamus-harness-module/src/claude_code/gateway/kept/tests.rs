@@ -114,6 +114,23 @@ fn a_session_no_longer_hosted_loses_its_requests() {
     assert!(kept.sent_at("b").is_empty());
 }
 
+/// A session that has sent nothing for an hour keeps only its newest request once another
+/// session sends; a session that sent within the hour keeps all of its requests.
+#[test]
+fn an_idle_session_keeps_only_its_newest_request() {
+    let hour = 60 * 60 * 1_000;
+    let kept = Kept::default();
+    let sessions = hosting(&["idle", "recent", "busy"]);
+    for at in 1..=3 {
+        kept.keep(&sessions, "idle", request(at));
+        kept.keep(&sessions, "recent", request(hour + at));
+    }
+    kept.keep(&sessions, "busy", request(hour + 10));
+    assert_eq!(kept.sent_at("idle"), [3]);
+    assert_eq!(kept.sent_at("recent"), [hour + 1, hour + 2, hour + 3]);
+    assert_eq!(kept.base("idle", 2 * hour).unwrap().sent_at_ms, 3);
+}
+
 fn reply(blocks: Value, stop: &str, complete: bool, ended_at_ms: u64) -> KeptReply {
     KeptReply {
         blocks: blocks.as_array().unwrap().clone(),

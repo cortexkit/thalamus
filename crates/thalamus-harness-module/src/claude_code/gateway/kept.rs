@@ -9,7 +9,8 @@
 //! stamped with the time it was sent, and the reply streamed back for it is kept beside it,
 //! as its assembled content blocks and its `stop_reason`, once the stream ends.
 //!
-//! A session keeps its last [`KEPT`] requests. They stay while the session's process
+//! A session keeps its last [`KEPT`] requests, and only its newest once it has sent
+//! nothing for an hour. They stay while the session's process
 //! stops between turns, since the newest of them is still the head's newest request, and
 //! go once the module no longer hosts the session. Nothing here survives a module restart:
 //! Claude Code sessions never do either.
@@ -25,6 +26,9 @@ use std::{
 /// How many requests a session keeps. A request is roughly 0.3 to 1 MB, so this bounds a
 /// head's kept requests at about 8 MB.
 pub(super) const KEPT: usize = 8;
+
+/// How long a session sends nothing before it keeps only its newest request.
+const IDLE_KEEPS_ONE_MS: u64 = 60 * 60 * 1_000;
 
 /// The headers of a kept request that are never kept: the launch secret Claude Code sends
 /// as its key. The fork's request goes out with its own credential in their place.
@@ -198,6 +202,17 @@ impl Kept {
         });
         let mut kept = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         kept.retain(|kept, _| kept == session_ref || sessions.hosts(kept));
+        // A session that has sent nothing for an hour keeps only its newest request: a
+        // fork prepared from now on is based on that one, and an older one's prompt cache
+        // has expired anyway (an hour is the longest lifetime Anthropic offers).
+        for (other, ring) in kept.iter_mut() {
+            let idle = ring
+                .back()
+                .is_some_and(|newest| at_ms.saturating_sub(newest.at_ms) > IDLE_KEEPS_ONE_MS);
+            if other != session_ref && idle {
+                ring.drain(..ring.len() - 1);
+            }
+        }
         let ring = kept.entry(session_ref.to_owned()).or_default();
         ring.push_back(sent.clone());
         while ring.len() > KEPT {

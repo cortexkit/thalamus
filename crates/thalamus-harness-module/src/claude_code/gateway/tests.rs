@@ -87,6 +87,8 @@ fn model_view(original: &str) -> String {
 
 #[derive(Default)]
 struct Sessions {
+    /// The plan generation of each request the gateway handed to the provider.
+    forwarded: Mutex<Vec<u64>>,
     hosted: Mutex<HashMap<String, HostedSession>>,
     /// What routing answers `account_for` with, in turn; the last one again once the
     /// others are used.
@@ -247,6 +249,10 @@ impl GatewaySessions for Sessions {
             Some(rendering) => RenderPlan::Render(rendering),
             None => RenderPlan::AsWritten,
         }
+    }
+
+    fn forwarded(&self, _session_ref: &str, generation: u64) {
+        self.forwarded.lock().unwrap().push(generation);
     }
 
     async fn compacts(&self, _session_ref: &str) -> bool {
@@ -1774,6 +1780,43 @@ fn launch_secrets_are_random_and_match_only_themselves() {
     assert!(!a.matches(b.expose().as_bytes()));
     assert!(!a.matches(&a.expose().as_bytes()[1..]));
     assert!(!format!("{a:?}").contains(a.expose()));
+}
+
+/// The plan generation a request was rendered from counts as the session's newest step only
+/// once the request is handed to the provider. A request refused before that, here because
+/// routing named a credential the vault doesn't hold, leaves no step behind.
+#[tokio::test]
+async fn a_request_refused_before_it_is_sent_is_not_recorded_as_forwarded() {
+    let rig = rig().await;
+    let captured = &main_requests()[0];
+    let value: Value = serde_json::from_str(&captured.body).unwrap();
+    let plan_text = value["system"][2]["text"].as_str().unwrap().to_owned();
+    *rig.sessions.rendering.lock().unwrap() = Some(Rendering {
+        plan_text: plan_text.clone(),
+        plan_text_from: "the test",
+        system: plan_text,
+        tools: Vec::new(),
+        notes: Vec::new(),
+        sends: Vec::new(),
+        answers: Vec::new(),
+        max_tokens: None,
+        generation: Some(7),
+        effort_keeps_cache: false,
+        cache_ttl: None,
+        account: None,
+    });
+    rig.sessions
+        .answer([chosen("acct-gone", "credential-gone")]);
+    let refused = rig.send_captured(captured, |_| {}).await;
+    assert_ne!(refused.status, StatusCode::OK);
+    assert_eq!(rig.received(), 0);
+    assert!(rig.sessions.forwarded.lock().unwrap().is_empty());
+    rig.sessions.answer([chosen("acct-1", ONE)]);
+    assert_eq!(
+        rig.send_captured(captured, |_| {}).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(*rig.sessions.forwarded.lock().unwrap(), [7]);
 }
 
 /// Set `sessions` up to compact the captured request `captured`: rendered from the plan

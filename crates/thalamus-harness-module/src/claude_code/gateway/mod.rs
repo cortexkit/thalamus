@@ -1090,14 +1090,20 @@ async fn serve(
         .map_or(0, Vec::len);
     let sizes = (body.len(), outbound.len());
     let started_at_ms = step_now_ms();
-    if let Some(generation) = handed {
-        state.sessions.forwarded(&hosted.session_ref, generation);
-    }
-    if let Some((system, tools, view)) = &causes {
-        state
-            .sessions
-            .sent_causes(&hosted.session_ref, system, tools, *view);
-    }
+    // The plan generation and cause facts this request went out under are recorded only
+    // once it is about to be handed to the provider: a request refused before that (no
+    // account, a vault that can't answer, headers that can't be built) never went out,
+    // so it must not show as the session's newest step.
+    let record_handoff = || {
+        if let Some(generation) = handed {
+            state.sessions.forwarded(&hosted.session_ref, generation);
+        }
+        if let Some((system, tools, view)) = &causes {
+            state
+                .sessions
+                .sent_causes(&hosted.session_ref, system, tools, *view);
+        }
+    };
     // A live test's gateway sends the request with Claude Code's own credential, read from
     // no vault and chosen by no routing; the checks above have run all the same.
     #[cfg(feature = "test-support")]
@@ -1110,6 +1116,7 @@ async fn serve(
             micros(begun.elapsed()),
             None,
         );
+        record_handoff();
         let response = pass_through::send(state, hosted, parts, path, outbound).await?;
         return respond(
             state,
@@ -1145,11 +1152,14 @@ async fn serve(
     let response = loop {
         let headers =
             forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
-        let _sending = sending.get_or_insert_with(|| {
-            state
-                .kept
-                .sending(&*state.sessions, &hosted.session_ref, sent_at_ms)
-        });
+        if sending.is_none() {
+            record_handoff();
+            sending = Some(
+                state
+                    .kept
+                    .sending(&*state.sessions, &hosted.session_ref, sent_at_ms),
+            );
+        }
         let response = state
             .sender
             .send(&chosen.lease.upstream, path, headers, outbound.clone())

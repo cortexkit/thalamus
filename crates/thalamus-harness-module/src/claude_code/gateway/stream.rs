@@ -345,12 +345,6 @@ impl<B> Tee<B> {
 
     /// Read one event's data; the data renamed, when it names a plan tool.
     fn event(&mut self, data: &[u8]) -> Option<Vec<u8>> {
-        // A reply that is kept is put together from every event it streams.
-        if let Some((_, assembler)) = &mut self.kept {
-            if let Ok(value) = serde_json::from_slice::<Value>(data) {
-                assembler.event(&value);
-            }
-        }
         // Only the few event types read here are parsed; input deltas, and text deltas
         // when nothing follows the response live, pass without it.
         let wanted = [
@@ -363,14 +357,22 @@ impl<B> Tee<B> {
             && data
                 .windows(b"content_block_delta".len())
                 .any(|w| w == b"content_block_delta");
-        if !delta
-            && !wanted
+        let read_here = delta
+            || wanted
                 .iter()
-                .any(|kind| data.windows(kind.len()).any(|w| w == *kind))
-        {
+                .any(|kind| data.windows(kind.len()).any(|w| w == *kind));
+        // A reply that is kept is put together from every event it streams. The event is
+        // decoded once, for the reply kept and for the reading below.
+        if self.kept.is_none() && !read_here {
             return None;
         }
         let value: Value = serde_json::from_slice(data).ok()?;
+        if let Some((_, assembler)) = &mut self.kept {
+            assembler.event(&value);
+        }
+        if !read_here {
+            return None;
+        }
         match value.get("type").and_then(Value::as_str)? {
             "message_start" => {
                 if let Some(usage) = value.pointer("/message/usage") {
