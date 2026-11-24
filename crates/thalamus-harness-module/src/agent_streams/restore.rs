@@ -528,17 +528,7 @@ impl Restorer {
             })?;
         match &head.source {
             Source::File { path } => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
-                }
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                    .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
-                std::io::Write::write_all(&mut file, &replay.file)
-                    .and_then(|()| file.sync_all())
+                write_journal(path, |file| std::io::Write::write_all(file, &replay.file))
                     .map_err(|error| refuse("agent_stream_write_failed", error.to_string()))?;
             }
             Source::Records { native, server, .. } => {
@@ -656,4 +646,78 @@ mod tests {
         let broken = vec![("m3".to_owned(), br#"{"id":"m3""#.to_vec())];
         assert!(import_body(b"{}", &broken, "/work/p").is_err());
     }
+}
+
+fn write_journal(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    // Stage beside the destination so readers can't open a partial journal.
+    // The temporary file is private, and publication must not replace an existing file.
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(path)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_journal_write_leaves_the_final_path_free_for_retry() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions/journal.jsonl");
+    let error = write_journal(&path, |file| {
+        file.write_all(b"{\"n\":")?;
+        Err(std::io::Error::other("injected short write"))
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "injected short write");
+    assert!(!path.exists(), "the failed restore left a partial journal");
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+        0
+    );
+
+    let complete = b"{\"n\":1}\n";
+    write_journal(&path, |file| file.write_all(complete)).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), complete);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_journal_created_during_restore_is_not_replaced() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.jsonl");
+    let host = b"host journal\n";
+    let error = write_journal(&path, |file| {
+        assert!(
+            !path.exists(),
+            "restore published before finishing the write"
+        );
+        std::fs::write(&path, host)?;
+        file.write_all(b"restored journal\n")
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&path).unwrap(), host);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
