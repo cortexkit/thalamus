@@ -549,6 +549,17 @@ impl Endpoint {
         } else {
             reference
         };
+        if path == shim_v4::PI_ROUTING && value["op"] == "unused" {
+            // No reply needs to be kept for a notice that can release an admission only once.
+            if let Some(fork_session) = value["fork_session"].as_str() {
+                self.runner
+                    .pi_fork_routing(&reference, fork_session, &value)
+                    .await;
+            } else {
+                self.runner.route_account_reply(&reference, &value).await;
+            }
+            return (StatusCode::OK, json!({}));
+        }
         #[cfg(unix)]
         let provisional_open =
             path == shim_v4::PI_OPEN && generation.is_some_and(|g| !g.is_active());

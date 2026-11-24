@@ -119,6 +119,113 @@ fn kinds(observations: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+#[tokio::test]
+async fn routing_reply_names_the_admission_only_on_a_choice() {
+    let (f, _, session, fake) = started(false).await;
+    let mut body = account_for("choice");
+    body["refusals"] = json!(true);
+    let reply = f.runner.route_account_reply(&session, &body).await;
+    let started = fake.observations(1).await;
+    assert_eq!(reply["choice"]["account_id"], "a", "{reply}");
+    assert_eq!(reply["ask"], started[0]["admission_id"], "{reply}");
+
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted"}));
+    body["request_id"] = json!("refusal");
+    let reply = f.runner.route_account_reply(&session, &body).await;
+    assert_eq!(reply["choice"], Value::Null, "{reply}");
+    assert_eq!(
+        reply["refused"]["routing_code"], "account_pool_exhausted",
+        "{reply}"
+    );
+    assert!(reply.get("ask").is_none(), "{reply}");
+}
+
+#[tokio::test]
+async fn routing_unused_returns_only_the_named_unused_admission_once() {
+    let (f, _, session, fake) = started(true).await;
+    let initial = fake.observations(1).await;
+    let ask = &initial[0]["admission_id"];
+    let report = json!({"op": "report", "sequence": 1,
+        "report": {"outcome": "served", "account_id": "a", "credential_id": "c"}});
+    f.runner.route_account_reply(&session, &report).await;
+    fake.observations(2).await;
+    admit(&f, &session).await;
+    let with_second = fake.observations(3).await;
+    let abandoned = &with_second[2]["admission_id"];
+    let unused = |owner: &str, ask: &Value| {
+        let body = json!({"op": "unused", "ask": ask});
+        let owner = owner.to_owned();
+        let runner = &f.runner;
+        async move {
+            assert_eq!(runner.route_account_reply(&owner, &body).await, json!({}));
+        }
+    };
+    unused(&session, ask).await;
+    unused(&session, &json!("unknown-admission")).await;
+    unused("other-session", abandoned).await;
+    assert_eq!(observed(&fake, 3).await, with_second);
+
+    unused(&session, abandoned).await;
+    unused(&session, abandoned).await;
+    let released = observed(&fake, 4).await;
+    assert_eq!(
+        kinds(&released),
+        [
+            "admission_started",
+            "attempt",
+            "admission_started",
+            "run_finished"
+        ]
+    );
+    assert_eq!(
+        released[3],
+        json!({"kind": "run_finished", "admission_id": abandoned,
+        "event_id": format!("{}:end:run_finished", abandoned.as_str().unwrap()),
+        "run_id": with_second[2]["run_id"], "terminal_reason": "not_sent"})
+    );
+
+    f.runner.route_account_reply(&session, &report).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&session).await;
+    let ended = observed(&fake, 5).await;
+    assert_eq!(&ended[..4], &released);
+    assert_eq!(ended.len(), 5, "{ended:?}");
+    assert_eq!(ended[4]["kind"], "run_finished");
+    assert_eq!(ended[4]["admission_id"], *ask);
+    assert!(ended[4].get("terminal_reason").is_none(), "{ended:?}");
+}
+
+#[tokio::test]
+async fn routing_unused_does_not_return_an_admission_used_by_a_finished_step() {
+    let (f, _, session, fake) = started(true).await;
+    let started = fake.observations(1).await;
+    let run = started[0]["run_id"].as_str().unwrap();
+    let row = json!({"id":"done", "type":"assistant", "time":{"created":10,"completed":20},
+        "finish":"stop", "model":{"providerID":"anthropic","id":"opus"},
+        "tokens":{"input":11,"output":7}, "content":[{"type":"text","text":"step"}]});
+    f.runner
+        .store
+        .write(&session, |tx| {
+            tx.count_step("line", 1, "done", run, &row.to_string())
+        })
+        .unwrap();
+    let reply = f
+        .runner
+        .route_account_reply(
+            &session,
+            &json!({"op":"unused", "ask":started[0]["admission_id"]}),
+        )
+        .await;
+    assert_eq!(reply, json!({}));
+    assert_eq!(observed(&fake, 1).await, started);
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&session).await;
+    let ended = observed(&fake, 2).await;
+    assert_eq!(ended[1]["kind"], "run_finished");
+    assert_eq!(ended[1]["admission_id"], started[0]["admission_id"]);
+    assert!(ended[1].get("terminal_reason").is_none(), "{ended:?}");
+}
+
 /// A transient failure that names the provider's wait backs the admitted account off
 /// until the failure's time plus that wait, once, ahead of the admission's release. The
 /// admission is an API key's, whose refusal routing would also hear: a failure that is

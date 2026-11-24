@@ -122,6 +122,19 @@ fn vector(name: &str, value: Value) {
     vector_in("routing-relay-0.55-v1", name, value);
 }
 
+fn historical_reply(mut reply: Value, question: &Value) -> Value {
+    // The published captures predate admission IDs in plugin replies. Check the new
+    // field separately and compare the rest against the unchanged historical wire.
+    let ask = reply.as_object_mut().unwrap().remove("ask");
+    if !reply["choice"].is_null() && reply.get("refused").is_none() {
+        assert!(question["admission_id"].is_string(), "{question}");
+        assert_eq!(ask.as_ref(), Some(&question["admission_id"]));
+    } else {
+        assert!(ask.is_none(), "{reply}");
+    }
+    reply
+}
+
 fn vector_in(directory: &str, name: &str, value: Value) {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
     if let Some(root) = std::env::var_os("THALAMUS_ROUTING_RELAY_VECTORS") {
@@ -234,6 +247,7 @@ async fn candidates_travel_unchanged_without_a_capability_and_absent_stays_absen
         let wire = router.wire();
         assert_eq!(wire.len(), 1);
         assert_eq!(wire[0]["body"].get("candidates"), candidates.as_ref());
+        let reply = historical_reply(reply, &wire[0]["body"]);
         if candidates.is_some() {
             vector(
                 "08-synthetic-anthropic-first-placement.json",
@@ -632,7 +646,7 @@ async fn replay_capture(capture: &Value, groups: &[&str], legacy_auth_failed: bo
                         refusals.push(json!({"call_index": index, "body": refused}));
                     }
                 }
-                replies.push(json!({"call_index": index, "body": reply}));
+                replies.push(json!({"call_index": index, "body": historical_reply(reply, &question["body"])}));
             }
             method => panic!("unexpected recorded method: {method}"),
         }

@@ -480,6 +480,15 @@ impl Endpoint {
             return (StatusCode::UNAUTHORIZED, json!({"error": "not_admitted"}));
         }
         let session = value["session_id"].as_str().unwrap_or_default().to_owned();
+        if path == ROUTING && value["op"] == "unused" {
+            // These notices are idempotent and can name a session that has stopped.
+            if let Some(flight) = self.host.forks().flight(&session) {
+                self.runner.fork_routing_unused(&flight, &value);
+            } else if let Some((_, reference)) = self.host.hosted(&session) {
+                self.runner.route_account_reply(&reference, &value).await;
+            }
+            return (StatusCode::OK, json!({}));
+        }
         // Billing can arrive after a fork's question ends. Keep accepting it for a
         // stored child, without opening the fork's other routing operations while idle.
         if path == ROUTING
@@ -1427,7 +1436,11 @@ impl Endpoint {
                     .collect();
                 json!({"acks": acks})
             }
-            ROUTING if value["op"] == "account_for" => json!({"choice": flight.choice()}),
+            ROUTING if value["op"] == "account_for" => flight.routing_reply(),
+            ROUTING if value["op"] == "report" && value["report"]["outcome"] == "served" => {
+                flight.mark_admission_used();
+                json!({})
+            }
             TOOLS_EXECUTE | TOOLS_WAIT | TOOLS_CANCEL => {
                 json!({"accepted": false, "reason": TOOL_CALL_REFUSED})
             }
@@ -1690,6 +1703,36 @@ mod tests {
             },
         );
         Endpoint::new(f.runner.clone(), host)
+    }
+
+    #[tokio::test]
+    async fn routing_unused_releases_the_choice_on_the_plugin_route() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let fake = crate::routing::tests::Fake::new();
+        f.runner
+            .set_routing(crate::routing::Relay::new(fake.clone()));
+        let native = f.host.only();
+        let (status, choice) = endpoint.exchange(endpoint.token(), ROUTING, json!({
+            "session_id": native, "op": "account_for", "provider": "anthropic", "model": "claude-opus-5",
+        })).await;
+        assert_eq!(status, StatusCode::OK, "{choice}");
+        let started = fake.observations(1).await;
+        let (status, reply) = endpoint
+            .exchange(
+                endpoint.token(),
+                ROUTING,
+                json!({
+                    "session_id": native, "op": "unused", "ask": started[0]["admission_id"],
+                }),
+            )
+            .await;
+        assert_eq!((status, reply), (StatusCode::OK, json!({})));
+        let observed = fake.observations(2).await;
+        assert_eq!(choice["ask"], started[0]["admission_id"], "{choice}");
+        assert_eq!(observed[1]["admission_id"], choice["ask"]);
+        assert_eq!(observed[1]["kind"], "run_finished");
+        assert_eq!(observed[1]["terminal_reason"], "not_sent");
     }
 
     #[tokio::test(start_paused = true)]

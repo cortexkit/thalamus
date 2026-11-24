@@ -41,13 +41,26 @@ impl Runner {
     }
 
     /// The whole answer to an auth plugin's account question or report, as the host
-    /// plugins hand it back: `choice`, the account routing chose or null, and, for a
+    /// plugins hand it back: `choice`, the account routing chose or null, `ask`, the
+    /// admission behind a choice, and, for a
     /// plugin that asked with `refusals: true`, `refused` when routing refused the
     /// request an account ([`crate::routing::Selection::refusal`]). A plugin that asks
     /// that way sends nothing on a refusal, so the refusal is kept as what the run ends
     /// on. Without the flag a refusal reads as null, and the plugin sends on an account
     /// of its own choosing.
     pub(crate) async fn route_account_reply(&self, session: &str, value: &Value) -> Value {
+        if value["op"] == "unused" {
+            let relay = self
+                .store
+                .routing
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let (Some(relay), Some(ask)) = (relay, value["ask"].as_str()) {
+                relay.unused(session, ask);
+            }
+            return json!({});
+        }
         // The auth plugin's turn-note reports come through the same accessor, but belong
         // to the runner (`turn_notes`), whether or not routing is reachable. So do its
         // cache reports, which move the session's cache clock (`cache_policy`), and its
@@ -96,6 +109,8 @@ impl Runner {
                 let mut reply = json!({"choice": selection.admission.choice()});
                 if let Some(refused) = selection.refusal(waits_for_capacity).filter(|_| refusals) {
                     reply["refused"] = refused;
+                } else if let Some(ask) = selection.admission_id {
+                    reply["ask"] = json!(ask);
                 }
                 return reply;
             }
@@ -289,14 +304,18 @@ impl Runner {
         // plugin names the credentials it can use now. Only routing can weigh that
         // new constraint, and the question still carries the original decision.
         let reused = if candidates.is_none() && run.route_decision_id.is_some() {
-            relay.run_choice(session, &run.run_id, provider, model)
+            relay.recorded_choice(session, &run.run_id, provider, model)
         } else {
             None
         };
         let (relay, run, reused) = (&relay, &run, &reused);
         let ask = |deadline| async move {
             match (reused, request_id) {
-                (Some(choice), _) => Selection::of(Admission::Chosen(choice.clone())),
+                (Some((choice, id)), _) => {
+                    let mut selection = Selection::of(Admission::Chosen(choice.clone()));
+                    selection.admission_id = Some(id.clone());
+                    selection
+                }
                 (None, Some(request_id)) if crate::routing::DERIVED_ADMISSION_IDS => {
                     self.select_derived(
                         relay,

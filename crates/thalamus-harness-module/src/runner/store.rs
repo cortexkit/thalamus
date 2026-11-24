@@ -445,9 +445,9 @@ pub(crate) struct Tx<'a> {
     finished_runs: std::cell::RefCell<std::collections::BTreeMap<String, crate::routing::RunEnd>>,
     /// First transitions to a terminal state, in this transaction's write order.
     new_endings: std::cell::RefCell<Vec<String>>,
-    /// Runs this transaction stored a finished, error-free model step for: once it
-    /// commits, routing's relay hears that each went on ([`crate::routing::Relay::answered`]).
-    answered_runs: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// The model steps this transaction finished. Once it commits, the relay marks their
+    /// admissions used and clears the account wait for runs that got an answer.
+    finished_steps: std::cell::RefCell<FinishedSteps>,
     high_water: Option<&'a thalamus_high_water::HighWater>,
     /// Where host message bodies are read back from; `None` only for the removals
     /// journal's replay, which reads no message.
@@ -468,6 +468,9 @@ pub(crate) struct Tx<'a> {
     /// written declares its session there, and a stored step is matched to its payer row.
     payer: Option<&'a crate::payer::Payer>,
 }
+
+/// Run, provider, model and whether the finished step completed successfully.
+type FinishedSteps = std::collections::BTreeSet<(String, String, String, bool)>;
 
 /// What [`Tx::retire_unhanded`] found for a delivery.
 pub(crate) enum Retired {
@@ -532,7 +535,7 @@ impl<'a> Tx<'a> {
             step_hints: None,
             finished_runs: Default::default(),
             new_endings: Default::default(),
-            answered_runs: Default::default(),
+            finished_steps: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
@@ -1451,7 +1454,7 @@ impl Store {
                     step_hints: None,
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
-                    answered_runs: Default::default(),
+                    finished_steps: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
@@ -1684,7 +1687,7 @@ impl Store {
                     }),
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
-                    answered_runs: Default::default(),
+                    finished_steps: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
@@ -1703,7 +1706,7 @@ impl Store {
                     .iter()
                     .filter_map(|id| finished.get(id))
                     .collect();
-                let answered = handle.answered_runs.take();
+                let answered = handle.finished_steps.take();
                 let hints = handle.step_hints.as_ref().map(|hints| hints.pending.take());
                 let turns = match &hints {
                     Some(_) => handle.turn_notices()?,
@@ -1846,7 +1849,7 @@ impl Store {
                     step_hints: None,
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
-                    answered_runs: Default::default(),
+                    finished_steps: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
@@ -1865,7 +1868,7 @@ impl Store {
                     .iter()
                     .filter_map(|id| finished.get(id))
                     .collect();
-                let answered = handle.answered_runs.take();
+                let answered = handle.finished_steps.take();
                 let native = handle.native_session.take();
                 let refusal_index = self
                     .refusal_health
@@ -2180,7 +2183,7 @@ impl Store {
             step_hints: None,
             finished_runs: Default::default(),
             new_endings: Default::default(),
-            answered_runs: Default::default(),
+            finished_steps: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
@@ -2194,7 +2197,7 @@ impl Store {
     fn finish_routing(
         &self,
         session: &str,
-        answered: std::collections::BTreeSet<String>,
+        steps: FinishedSteps,
         finished: std::collections::BTreeMap<String, crate::routing::RunEnd>,
     ) {
         if let Some(relay) = self
@@ -2203,8 +2206,11 @@ impl Store {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            for run in answered {
-                relay.answered(session, &run);
+            for (run, provider, model, completed) in steps {
+                relay.step_finished(session, &run, &provider, &model);
+                if completed {
+                    relay.answered(session, &run);
+                }
             }
             for (run, end) in finished {
                 relay.run_ended(session, &run, &end);

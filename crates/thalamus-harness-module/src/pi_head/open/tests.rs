@@ -2479,6 +2479,39 @@ async fn routing_is_relayed_for_the_attached_session_only_while_a_run_is_active(
 }
 
 #[tokio::test]
+async fn routing_unused_releases_the_choice_on_the_pi_route() {
+    let f = fixture();
+    let opened = open(&f, "pi-one").await;
+    let token = opened["session_token"].as_str().unwrap();
+    let fake = crate::routing::tests::Fake::new();
+    let relay = crate::routing::Relay::new(fake.clone());
+    f.endpoint.runner.set_routing(relay.clone());
+    relay
+        .account_for(
+            &reference("pi-one"),
+            "run-1",
+            "test",
+            "pi-model",
+            None,
+            || 100,
+        )
+        .await;
+    let started = fake.observations(1).await;
+    let mut request = payload("pi-one");
+    request["op"] = json!("unused");
+    request["ask"] = started[0]["admission_id"].clone();
+    let (status, reply) = f
+        .endpoint
+        .exchange(token, shim_v4::PI_ROUTING, request)
+        .await;
+    assert_eq!((status, reply), (StatusCode::OK, json!({})));
+    let observed = fake.observations(2).await;
+    assert_eq!(observed[1]["admission_id"], started[0]["admission_id"]);
+    assert_eq!(observed[1]["kind"], "run_finished");
+    assert_eq!(observed[1]["terminal_reason"], "not_sent");
+}
+
+#[tokio::test]
 async fn head_turn_pi_send_marks_an_unmarked_record_before_its_account_question() {
     let f = fixture();
     let core = adopted_head(&f, "pi-one").await;

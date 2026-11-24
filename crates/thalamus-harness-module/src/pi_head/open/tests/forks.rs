@@ -454,9 +454,10 @@ async fn routing_for_a_forks_session_answers_its_admission() {
     .await
     .unwrap();
     assert_eq!(
-        account,
-        json!({"choice": {"account_id": "a", "credential_id": "c"}})
+        account["choice"],
+        json!({"account_id": "a", "credential_id": "c"})
     );
+    assert!(account["ask"].is_string(), "{account}");
     let requested: Vec<Value> = fake
         .calls
         .lock()
@@ -497,6 +498,58 @@ async fn routing_for_a_forks_session_answers_its_admission() {
     // The refusal ends the attempt before any model request: the ask is refused with it.
     let refused = asked.await.unwrap().unwrap_err();
     assert_eq!(refused.code, errors::FORK_ACCOUNT_HELD);
+}
+
+#[tokio::test]
+async fn routing_unused_returns_the_admission_only_to_its_fork_run() {
+    let f = fixture();
+    let (core, fork_id, fake) = fork_with_routed_parent(&f).await;
+    let reference = reference(HEAD);
+    let fork: crate::runner::fork::ForkRecord = store(&f)
+        .read(&reference, |tx| tx.fork(&fork_id))
+        .unwrap()
+        .unwrap();
+    let pending = ask(&f, &core, &fork_id, "ask-1", "Q");
+    let commands = until_commands(&f, 1).await;
+    let run = run_from_command(&commands[0]);
+    let routing = |value| head_request(&f.endpoint, HEAD, shim_v4::PI_ROUTING, value);
+    let choice = routing(
+        json!({"op":"account_for", "provider":"test", "model":"pi-model",
+        "fork_session":fork.child, "run_id":run}),
+    )
+    .await
+    .unwrap();
+    let id = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(_, method, _)| method == "route.account_for")
+        .unwrap()
+        .2["admission_id"]
+        .clone();
+    let notice =
+        |run_id: &str| json!({"op":"unused", "ask":id, "fork_session":fork.child, "run_id":run_id});
+    assert_eq!(routing(notice("another-run")).await.unwrap(), json!({}));
+    assert_eq!(choice["ask"], id);
+    assert_eq!(routing(notice(run)).await.unwrap(), json!({}));
+    assert_eq!(routing(notice(run)).await.unwrap(), json!({}));
+    let observed = fake.observations(3).await;
+    assert_eq!(observed[2]["kind"], "run_finished");
+    assert_eq!(observed[2]["terminal_reason"], "not_sent");
+    assert_eq!(observed[2]["admission_id"], id);
+    assert_eq!(observed[2]["run_id"], run);
+    let no_longer_held = routing(
+        json!({"op":"account_for", "provider":"test", "model":"pi-model",
+        "fork_session":fork.child, "run_id":run}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(no_longer_held, json!({"choice":null}));
+    answer(&f, &fork_id, 1, message("stop", json!([]))).await;
+    pending.await.unwrap().unwrap();
+    assert_eq!(fake.observations(3).await, observed);
 }
 
 async fn fork_with_routed_parent(

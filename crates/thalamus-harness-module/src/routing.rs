@@ -427,6 +427,7 @@ fn rate_limited(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
 #[derive(Clone)]
 struct Admitted {
     id: String,
+    used: bool,
     /// Whether the admitted request was marked as the head's own turn.
     head_turn: bool,
     account: Choice,
@@ -506,6 +507,7 @@ enum AccountForError {
 /// refused (a hold's `account_hold` included), with the times its refusal named.
 pub(crate) struct Selection {
     pub admission: Admission,
+    pub admission_id: Option<String>,
     pub refused: Option<String>,
     refusal_reason: Option<String>,
     capacity: Option<CapacityRefusal>,
@@ -595,6 +597,7 @@ impl Selection {
     pub(crate) fn of(admission: Admission) -> Self {
         Self {
             admission,
+            admission_id: None,
             refused: None,
             refusal_reason: None,
             capacity: None,
@@ -1104,6 +1107,17 @@ impl Relay {
         provider: &str,
         model: &str,
     ) -> Option<Choice> {
+        self.recorded_choice(session, run, provider, model)
+            .map(|(choice, _)| choice)
+    }
+
+    pub(crate) fn recorded_choice(
+        &self,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+    ) -> Option<(Choice, String)> {
         self.admissions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1111,7 +1125,24 @@ impl Relay {
             .iter()
             .rev()
             .find(|admitted| admitted.provider == provider && admitted.model == model)
-            .map(|admitted| admitted.account.clone())
+            .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
+    }
+
+    /// A finished model step used the most recent admission for its run and route.
+    pub(crate) fn step_finished(&self, session: &str, run: &str, provider: &str, model: &str) {
+        if let Some(admitted) = self
+            .admissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&(session.into(), run.into()))
+            .and_then(|list| {
+                list.iter_mut()
+                    .rev()
+                    .find(|a| a.provider == provider && a.model == model)
+            })
+        {
+            admitted.used = true;
+        }
     }
 
     /// Remembers what `selection` says about the account side of `run`, the answer to one
@@ -1450,6 +1481,7 @@ impl Relay {
             }
             _ => (None, None),
         };
+        let mut recorded_id = None;
         let (outcome, counter, admission) = match result {
             // Routing answered an admission id it committed earlier and that expired
             // unstarted: the caller asks again under a new one.
@@ -1476,6 +1508,7 @@ impl Relay {
                         };
                         let admitted = Admitted {
                             id: id.clone(),
+                            used: false,
                             head_turn,
                             account: choice.clone(),
                             run: run.into(),
@@ -1508,16 +1541,17 @@ impl Relay {
                             let relay = self.clone();
                             tokio::task::spawn_blocking(move || relay.flush_starts());
                         }
+                        let mut admissions =
+                            self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+                        let list = admissions.entry((session.into(), run.into())).or_default();
                         self.latest
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .insert(session.into(), admitted.clone());
-                        self.admissions
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .entry((session.into(), run.into()))
-                            .or_default()
-                            .push(admitted);
+                        if !list.iter().any(|a| a.id == id) {
+                            list.push(admitted);
+                        }
+                        recorded_id = Some(id.clone());
                         ("chosen", &counters.chosen, Admission::Chosen(choice))
                     }
                     _ => (
@@ -1532,11 +1566,10 @@ impl Relay {
                     // A hold names no account: it is on the one routing admitted for this
                     // same run and route, if there is one. An account admitted for a run
                     // that has ended, or for another provider or model, is never offered.
-                    Some(until) => Admission::Hold {
-                        retry_after_ms: until.saturating_sub(now()),
-                        account: self
-                            .run_choice(session, run, provider, model)
-                            .filter(|choice| {
+                    Some(until) => {
+                        let account = self
+                            .recorded_choice(session, run, provider, model)
+                            .filter(|(choice, _)| {
                                 candidates
                                     .filter(|view| !view.is_null())
                                     .is_none_or(|view| {
@@ -1548,8 +1581,16 @@ impl Relay {
                                             })
                                         })
                                     })
-                            }),
-                    },
+                            })
+                            .map(|(choice, id)| {
+                                recorded_id = Some(id);
+                                choice
+                            });
+                        Admission::Hold {
+                            retry_after_ms: until.saturating_sub(now()),
+                            account,
+                        }
+                    }
                     // A hold that doesn't say until when can't be waited out.
                     None => Admission::Unavailable("malformed"),
                 };
@@ -1635,6 +1676,7 @@ impl Relay {
         }
         Selection {
             admission,
+            admission_id: recorded_id,
             refused,
             refusal_reason,
             capacity,
@@ -1750,7 +1792,7 @@ impl Relay {
             }
             Err(error) => {
                 counters.unstored.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, %error, "account observation could not be stored; dropped");
+                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, admission_id = %admission.id, kind = %observation.kind, %error, "account observation could not be stored; dropped");
             }
         }
     }
@@ -1887,16 +1929,19 @@ impl Relay {
         // `order` keeps reports ahead of the matching run_finished, and makes a
         // delayed report see that release removed its admission. The map lock is
         // released before any outbox write so selections never wait on the writer.
-        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-        if !admissions
-            .get(&(session.into(), admission.run.clone()))
-            .is_some_and(|list| list.iter().any(|a| a.id == admission.id))
-        {
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(recorded) = admissions
+            .get_mut(&(session.into(), admission.run.clone()))
+            .and_then(|list| list.iter_mut().find(|a| a.id == admission.id))
+        else {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             if outcome != "served" {
                 unheard("its run has ended", Some(&admission));
             }
             return;
+        };
+        if outcome == "served" {
+            recorded.used = true;
         }
         drop(admissions);
         let seq = sequence.to_string();
@@ -2252,6 +2297,51 @@ impl Relay {
         self.release(session, run, Some(end));
     }
 
+    /// Release one abandoned choice, even if a start has already been queued.
+    pub(crate) fn unused(&self, session: &str, ask: &str) {
+        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let released = {
+            let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+            let Some((key, index)) = admissions.iter().find_map(|(key, list)| {
+                (key.0 == session)
+                    .then(|| list.iter().position(|a| a.id == ask && !a.used))
+                    .flatten()
+                    .map(|index| (key.clone(), index))
+            }) else {
+                return;
+            };
+            let list = admissions
+                .get_mut(&key)
+                .expect("the admission was found under this lock");
+            let released = list.remove(index);
+            if list.is_empty() {
+                admissions.remove(&key);
+            }
+            let mut latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
+            if latest.get(session).is_some_and(|a| a.id == ask) {
+                latest.remove(session);
+            }
+            released
+        };
+        self.limited
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(ask);
+        self.store_starts();
+        self.observe_unused(&released);
+    }
+
+    fn observe_unused(&self, admission: &Admitted) {
+        self.observe(
+            admission,
+            "end",
+            "run_finished",
+            json!({
+                "run_id": admission.run, "terminal_reason": "not_sent",
+            }),
+        );
+    }
+
     fn release(&self, session: &str, run: &str, end: Option<&RunEnd>) {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
@@ -2551,9 +2641,13 @@ async fn send_observations(
             tracing::info!(target: "routing", %module, held = outbox.held(), "routing answers again; sending the account observations that waited");
         }
         let settle_row = row.clone();
+        let admission_id = observation.params["admission_id"].as_str();
         let settled = match sent {
             Sent::Away(reason) => {
                 counters.away.fetch_add(1, Ordering::Relaxed);
+                if observation.params["terminal_reason"] == "not_sent" {
+                    tracing::warn!(target: "routing", %module, admission_id, %reason, "could not return an unused account admission; the outbox will retry");
+                }
                 if !away {
                     away = true;
                     tracing::info!(target: "routing", %module, event_id = %observation.event_id, %reason, held = outbox.held(), "routing is away; account observations wait in the outbox");
@@ -2578,14 +2672,14 @@ async fn send_observations(
             }
             Sent::Refused { code, field } => {
                 counters.refused.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", %module, event_id = %observation.event_id, kind = %observation.kind, reason = %code, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
+                tracing::warn!(target: "routing", %module, event_id = %observation.event_id, admission_id, kind = %observation.kind, reason = %code, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
                 outbox
                     .storage(move |outbox| outbox.remove(&settle_row))
                     .await
             }
             Sent::Park(reason) => {
                 counters.parked.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", %module, event_id = %observation.event_id, kind = %observation.kind, %reason, "account observation would meet the same answer again; parked until the next start");
+                tracing::warn!(target: "routing", %module, event_id = %observation.event_id, admission_id, kind = %observation.kind, %reason, "account observation would meet the same answer again; parked until the next start");
                 outbox
                     .storage(move |outbox| outbox.park(&settle_row, &reason))
                     .await
@@ -2810,9 +2904,18 @@ impl Relay {
     /// made for the fork attempt's run `run_id`: `route.account_observe` `run_finished`,
     /// as a head run's admissions are released when the run ends.
     pub(crate) fn fork_release(&self, module: &str, admission_id: &str, run_id: &str) {
+        self.finish_fork_admission(module, admission_id, run_id, false);
+    }
+
+    pub(crate) fn fork_unused(&self, module: &str, admission_id: &str, run_id: &str) {
+        self.finish_fork_admission(module, admission_id, run_id, true);
+    }
+
+    fn finish_fork_admission(&self, module: &str, admission_id: &str, run_id: &str, unused: bool) {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let admitted = Admitted {
             id: admission_id.to_owned(),
+            used: false,
             head_turn: false,
             account: Choice {
                 account_id: String::new(),
@@ -2827,7 +2930,11 @@ impl Relay {
             origin: None,
         };
         self.store_starts();
-        self.observe(&admitted, "end", "run_finished", json!({"run_id": run_id}));
+        if unused {
+            self.observe_unused(&admitted);
+        } else {
+            self.observe(&admitted, "end", "run_finished", json!({"run_id": run_id}));
+        }
     }
 }
 

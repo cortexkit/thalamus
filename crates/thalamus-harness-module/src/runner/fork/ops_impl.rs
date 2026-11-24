@@ -577,6 +577,35 @@ impl Runner {
         }
     }
 
+    pub(crate) fn fork_routing_unused(&self, flight: &Flight, value: &Value) {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (Some(relay), Some(ask)) = (relay, value["ask"].as_str()) else {
+            return;
+        };
+        let Some(admitted) = flight.take_unused_admission(ask) else {
+            return;
+        };
+        relay.fork_unused(&admitted.module, &admitted.admission_id, &flight.run_id);
+        // The observation is queued; recovery should no longer release this admission.
+        if let Err(error) = self.store.write(&flight.session_ref, |tx| {
+            tx.update_fork_flight(flight, |_, record| {
+                let matches = record.admission.as_ref().is_some_and(|(id, _)| id == ask);
+                if matches {
+                    record.admission = None;
+                }
+                Ok(matches)
+            })
+        }) {
+            tracing::warn!(target: "routing", admission_id = ask, %error,
+                "could not forget the returned fork admission in the runner store");
+        }
+    }
+
     /// The flight of attempt `attempt` (`run_id`) of ask `ask_id` on `fork`, whose question
     /// is message `question_mid`: what the plugin is told to build the attempt's model
     /// request (`ForkStep` in opencode2-plugin/thalamus/wire.ts). The request's base is the

@@ -21,6 +21,12 @@ pub(crate) struct FormerBase {
     pub model: Value,
 }
 
+#[derive(Default)]
+struct FlightAdmission {
+    held: Option<crate::routing::ForkAdmitted>,
+    used: bool,
+}
+
 /// One question a fork is asking now: one attempt of one ask.
 pub(crate) struct Flight {
     pub fork_id: String,
@@ -46,7 +52,7 @@ pub(crate) struct Flight {
     /// Why the attempt's model request was refused, if it was.
     refusal: Mutex<Option<crate::runner::Refusal>>,
     /// The account routing admitted for the attempt.
-    admission: Mutex<Option<crate::routing::ForkAdmitted>>,
+    admission: Mutex<FlightAdmission>,
     /// What the attempt's model request came to, when a host hands it in rather than the
     /// module reading it (a Pi head's extension).
     reply: Mutex<Option<super::ForkReply>>,
@@ -88,7 +94,7 @@ impl Flight {
             effort_prompt_sent: std::sync::atomic::AtomicBool::new(false),
             steps: AtomicU64::new(0),
             refusal: Mutex::new(None),
-            admission: Mutex::new(None),
+            admission: Mutex::default(),
             reply: Mutex::new(None),
             gate: tokio::sync::OnceCell::new(),
             tool_run: std::sync::OnceLock::new(),
@@ -121,6 +127,7 @@ impl Flight {
         if held.is_some() {
             return false;
         }
+        self.mark_admission_used();
         *held = Some(reply);
         true
     }
@@ -135,6 +142,7 @@ impl Flight {
         self.admission
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .held
             .clone()
     }
 
@@ -170,7 +178,10 @@ impl Flight {
     }
 
     pub(crate) fn admit(&self, admitted: crate::routing::ForkAdmitted) {
-        *self.admission.lock().unwrap_or_else(|p| p.into_inner()) = Some(admitted);
+        self.admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held = Some(admitted);
     }
 
     /// The admission the attempt holds, taken out so it is released once.
@@ -178,18 +189,46 @@ impl Flight {
         self.admission
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .held
             .take()
     }
 
-    /// The account the auth plugin is told for the attempt's model request, in the
-    /// routing relay's shape, or null when routing admitted none.
-    pub(crate) fn choice(&self) -> Value {
-        match &*self.admission.lock().unwrap_or_else(|p| p.into_inner()) {
+    pub(crate) fn mark_admission_used(&self) {
+        self.admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .used = true;
+    }
+
+    /// Only a matching, unused admission can be taken by an abandoned account ask.
+    pub(crate) fn take_unused_admission(&self, ask: &str) -> Option<crate::routing::ForkAdmitted> {
+        let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if !admission.used
+            && admission
+                .held
+                .as_ref()
+                .is_some_and(|a| a.admission_id == ask)
+        {
+            admission.held.take()
+        } else {
+            None
+        }
+    }
+
+    /// The account choice and its admission id, or a null choice when none is held.
+    pub(crate) fn routing_reply(&self) -> Value {
+        match &self
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .held
+        {
             Some(admitted) => json!({
-                "account_id": admitted.account.account_id,
-                "credential_id": admitted.account.credential_id,
+                "choice": {"account_id": admitted.account.account_id,
+                    "credential_id": admitted.account.credential_id},
+                "ask": admitted.admission_id,
             }),
-            None => Value::Null,
+            None => json!({"choice": null}),
         }
     }
 }

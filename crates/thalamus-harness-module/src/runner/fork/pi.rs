@@ -698,7 +698,22 @@ impl Runner {
         fork_session: &str,
         value: &Value,
     ) -> Value {
+        let flight = self
+            .pi_forks()
+            .and_then(|forks| forks.flight(fork_session))
+            .filter(|flight| flight.session_ref == reference && matches_run(flight, value));
+        if value["op"] == "unused" {
+            if let Some(flight) = flight {
+                self.fork_routing_unused(&flight, value);
+            }
+            return json!({});
+        }
         if value["op"] != "account_for" {
+            if value["op"] == "report" && value["report"]["outcome"] == "served" {
+                if let Some(flight) = flight {
+                    flight.mark_admission_used();
+                }
+            }
             if let crate::payer::report::Read::Billing(report) =
                 crate::payer::report::Report::read(&value["report"])
             {
@@ -708,10 +723,6 @@ impl Runner {
             }
             return json!({"choice": null});
         }
-        let flight = self
-            .pi_forks()
-            .and_then(|forks| forks.flight(fork_session))
-            .filter(|flight| flight.session_ref == reference && matches_run(flight, value));
         let flight = flight.filter(|flight| {
             flight.tool_run.get().is_none_or(|run| {
                 run.is_live(&flight.fork_id, &flight.run_id) && flight.steps() > 0
@@ -724,7 +735,7 @@ impl Runner {
             }});
         };
         match self.pi_fork_admit(&flight).await {
-            Ok(()) => json!({"choice": flight.choice()}),
+            Ok(()) => flight.routing_reply(),
             Err(refusal) => {
                 let routing_code = refusal
                     .detail

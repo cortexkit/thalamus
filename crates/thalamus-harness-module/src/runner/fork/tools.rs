@@ -737,7 +737,7 @@ impl Runner {
             // The payer outbox deduplicates on attempt_id, not a separate step column.
             row.attempt_id = format!("{}/{step}", flight.run_id);
         }
-        Ok(self.store.write(&flight.session_ref, |tx| {
+        let accepted = self.store.write(&flight.session_ref, |tx| {
             tx.update_fork_flight(flight, |tx, record| {
                 if step == 0 || step > record.steps || record.reports.contains_key(&step) {
                     return Ok(false);
@@ -748,7 +748,11 @@ impl Runner {
                 record.reports.insert(step, report);
                 Ok(true)
             })
-        })?)
+        })?;
+        if accepted {
+            flight.mark_admission_used();
+        }
+        Ok(accepted)
     }
 
     pub(super) fn fork_withdraw_recovered(&self, calls: BTreeMap<String, CallRoute>) {
