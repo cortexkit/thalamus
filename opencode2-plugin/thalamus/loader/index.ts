@@ -45,6 +45,11 @@ export type Version = {
   gate(event: ToolCallEvent): unknown;
   hydrate(sessions: readonly Registered[]): Promise<void>;
   retire(): Promise<void>;
+  // The questions this version is answering in fork sessions, which a newer version takes
+  // over at the switch (`adoptForks`). Opaque to the loader; a version without them hands
+  // none over.
+  forks?(): unknown;
+  adoptForks?(forks: unknown): void;
 };
 // What the loader gives a version.
 export type VersionHost = {
@@ -214,6 +219,12 @@ export function createLoader(ctx: Context, {
       return;
     }
     const old = current;
+    // A question asked in a fork session (a side question against a head's context) has
+    // its model requests and tool calls name its run and step, which the version that
+    // took its prompt holds: the new version takes them over in the same turn of the
+    // event loop it starts answering in, so no hook falls between.
+    const forks = old?.instance.forks?.();
+    if (forks !== undefined) instance.adoptForks?.(forks);
     current = { version: want.version, instance };
     if (old) void old.instance.retire().catch((error) => onError(`retiring ${old.version}: ${(error as Error | undefined)?.message ?? error}`));
   }

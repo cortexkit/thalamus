@@ -748,6 +748,25 @@ test("rows kept below a compaction marker are rebuilt from OpenCode's own JSON t
   await assert.rejects(old.context(afterMarker(), markerRequest()), { code: "thalamus_rows_unavailable" });
 });
 
+// A version taking over from another at a loader switch takes the questions the older
+// one was answering in fork sessions: the fork's next model request still names its run.
+test("a newer instance that adopts an older one's fork questions asks for the fork's run", async () => {
+  const endpoint = module({ "/oc2/surface": plan, "/oc2/step/refused": {} });
+  const older = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+  const ctx = context();
+  await older.prompt(ctx, prompted({ sessionID: "ses_fork", messageID: "msg_q", prompt: { text: "Question?" },
+    metadata: { [DELIVERY_KEY]: { run_id: "fork-run-1" } } }));
+  const newer = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+  newer.adoptForks(older.forks());
+  const asked = endpoint.calls.length;
+  await newer.context(ctx, request({
+    sessionID: "ses_fork",
+    messages: [{ id: "msg_q", role: "user", content: [{ type: "text", text: "Question?" }] }],
+  })).catch(() => {});
+  const surface = endpoint.calls.slice(asked).find((c) => c.path === "/oc2/surface");
+  assert.equal(surface?.body.run_id, "fork-run-1", JSON.stringify(endpoint.calls.slice(asked)));
+});
+
 // A view keeps the session's history from its cut, the oldest message it keeps, and the
 // module answers only the rows from that cut up to the marker. A later view under the
 // same marker may cut earlier and keep a row the first answer left out.

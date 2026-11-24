@@ -119,6 +119,30 @@ test("an answer naming a new version moves the next hook call to it and retires 
   assert.deepEqual(seen, ["a:instance", "a:hydrate:ses_a", "b:instance", "b:hydrate:ses_a", "a:retire", "b:prompt"]);
 });
 
+test("a switch hands the fork questions the old version answers to the new one before it answers", async () => {
+  const seen: string[] = [];
+  const { ctx } = context();
+  const hostRef: { host?: VersionHost } = {};
+  const adopted: unknown[] = [];
+  const withForks = (name: string, extra: Partial<Version>) => ({
+    ...version(name, seen),
+    instance(c: unknown, host: VersionHost) { hostRef.host = host; return { ...version(name, seen).instance(c, host), ...extra }; },
+  });
+  const versions = {
+    "/v/a": withForks("a", { forks: () => [["ses_fork", { run_id: "fork-run-1", question: "msg_q" }]] }),
+    "/v/b": withForks("b", { adoptForks: (forks: unknown) => { adopted.push(forks); } }),
+  } as Record<string, ReturnType<typeof version>>;
+  let named = { version: "va", entry: "/v/a" };
+  const { fetchImpl } = module(() => named);
+  const loader = createLoader(ctx, options(async (entry) => versions[entry]!, fetchImpl));
+  await loader.start();
+  named = { version: "vb", entry: "/v/b" };
+  hostRef.host!.observe({ plugin: named });
+  await (await loader.using()).prompt(fake({}));
+  assert.equal(loader.version(), "vb");
+  assert.deepEqual(adopted, [[["ses_fork", { run_id: "fork-run-1", question: "msg_q" }]]]);
+});
+
 for (const [name, broken] of [
   ["throws while it loads", async () => { throw new Error("top-level throw"); }],
   ["did not finish evaluating", async () => ({ LOADER_API: 1, instance: () => ({}) })],

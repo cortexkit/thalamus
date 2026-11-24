@@ -1654,7 +1654,27 @@ export function createThalamus({
     registration = undefined;
   }
 
-  return { context, gate, prompt, ensure, compaction, toolAnswered, promptAdmitted, hydrate, retire };
+  // The questions this instance is answering in fork sessions (a side question asked
+  // against a head's context, `runner::fork`), each with the run and step its model
+  // requests and tool calls must name. A newer instance takes them over when the loader
+  // switches to it (`adoptForks`). A question already set in the newer instance wins,
+  // though none can be before the switch.
+  function forks(): [string, { run_id: string; question: string; step?: number }][] {
+    return [...forkRuns].map(([session, run]) => [session, { ...run }]);
+  }
+  function adoptForks(handed: unknown) {
+    if (!Array.isArray(handed)) return;
+    for (const entry of handed) {
+      if (!Array.isArray(entry) || typeof entry[0] !== "string") continue;
+      const run = entry[1] as { run_id?: unknown; question?: unknown; step?: unknown } | undefined;
+      if (typeof run?.run_id !== "string" || typeof run.question !== "string" || forkRuns.has(entry[0])) continue;
+      forkRuns.set(entry[0], {
+        run_id: run.run_id, question: run.question, ...(Number.isSafeInteger(run.step) ? { step: run.step as number } : {}),
+      });
+    }
+  }
+
+  return { context, gate, prompt, ensure, compaction, toolAnswered, promptAdmitted, hydrate, retire, forks, adoptForks };
 }
 
 // What a permission prompt is answered with on a hosted session. Nobody watches the
@@ -1756,6 +1776,8 @@ export function instance(ctx: HostContext, host: VersionHost) {
     gate: (event: ToolCallEvent) => thalamus.gate(event),
     hydrate: (sessions: readonly Registered[]) => thalamus.hydrate(ctx, sessions),
     retire: () => thalamus.retire(),
+    forks: () => thalamus.forks(),
+    adoptForks: (forks: unknown) => thalamus.adoptForks(forks),
   };
 }
 
