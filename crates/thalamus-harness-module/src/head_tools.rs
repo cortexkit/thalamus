@@ -438,7 +438,7 @@ impl HeadTools {
     /// when it has settled, or `{"pending": true}`, and the host then asks again with
     /// `wait`. No request stays open longer than a slice, however long the call is held.
     pub(crate) async fn call(
-        &self,
+        self: &Arc<Self>,
         host: NoticeTarget,
         reference: &str,
         session: &str,
@@ -462,7 +462,7 @@ impl HeadTools {
     /// Dispatch a call whose host already checked the structured lane. In particular,
     /// a call before the submit block must not be gated again by its arrival time.
     pub(crate) async fn call_after_structured_gate(
-        &self,
+        self: &Arc<Self>,
         _host: NoticeTarget,
         reference: &str,
         session: &str,
@@ -589,6 +589,7 @@ impl HeadTools {
                         record: Some(&dispatch),
                         log: None,
                         cancelled: Some(&cancelled),
+                        upgrade: Some(&runner.daemon_upgrade),
                     },
                     args,
                 )
@@ -597,7 +598,11 @@ impl HeadTools {
             if matches!(outcome, Outcome::Cancelled) {
                 runner.plan_call_cancelled(&reference, &key);
             }
-            let _ = settled.send(Some(json!({"result": outcome})));
+            let result = match outcome {
+                Outcome::UpgradeCutoff => crate::runner::daemon_upgrade::unknown(),
+                other => json!(other),
+            };
+            let _ = settled.send(Some(json!({"result": result})));
             // The host collects the answer with its next request; one it never asks for
             // again is dropped after a while, unless the key now names a newer call.
             tokio::time::sleep(UNCOLLECTED).await;

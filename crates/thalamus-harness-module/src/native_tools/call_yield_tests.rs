@@ -268,6 +268,7 @@ impl Rig {
                 session,
                 "work",
                 CallIdentity {
+                    upgrade: None,
                     cancelled: None,
                     tool_call_id: "call_1",
                     call_key: key,

@@ -223,7 +223,7 @@ impl Hosted {
 
     async fn call_on(
         &self,
-        tools: &HeadTools,
+        tools: &Arc<HeadTools>,
         op: ToolOp,
         value: &Value,
     ) -> Result<Value, &'static str> {

@@ -2413,7 +2413,11 @@ impl Runner {
         };
         let mut status = RunStatus::new(state);
         status.context_ceiling = run.context_ceiling.clone();
-        status = status.with_held_calls(run.held_calls.clone());
+        let mut held = run.held_calls.clone();
+        if !run.terminal() {
+            held.extend(self.daemon_upgrade.held_calls(session_ref, &run.run_id));
+        }
+        status = status.with_held_calls(held);
         if let Some(reason) = &run.reason {
             status = status.with_reason(RunReason::from(reason.clone()));
         }

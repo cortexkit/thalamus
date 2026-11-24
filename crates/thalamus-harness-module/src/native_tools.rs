@@ -56,6 +56,9 @@ pub enum Outcome {
     OutcomeUnknown {
         code: String,
     },
+    /// The head tool lane must take this call up after the announced reconnect.
+    #[serde(skip)]
+    UpgradeCutoff,
     SessionScopeMissing,
 }
 impl Outcome {
@@ -565,6 +568,7 @@ pub(crate) struct CallIdentity<'a> {
     pub log: Option<&'a dyn CallLog>,
     /// A stop accepted since the host first claimed this key, even before the lane existed.
     pub cancelled: Option<&'a std::sync::Mutex<bool>>,
+    pub upgrade: Option<&'a crate::runner::daemon_upgrade::Upgrade>,
 }
 
 /// A call's durable record, as the lane running the call updates it.
@@ -1170,7 +1174,7 @@ impl From<Outcome> for LateReadError {
             Outcome::DeadlineExceeded => "deadline_exceeded".into(),
             Outcome::Cancelled => "cancelled".into(),
             Outcome::SessionScopeMissing => "session_scope_missing".into(),
-            Outcome::Completed { .. } => "unexpected_outcome".into(),
+            Outcome::Completed { .. } | Outcome::UpgradeCutoff => "unexpected_outcome".into(),
         };
         Self {
             outcome,
@@ -2260,6 +2264,12 @@ struct SlotRoute {
     /// Turns true once the route hands over no more pushes ([`drain_pushes`]).
     ended: watch::Receiver<bool>,
 }
+
+struct ToolReply {
+    result: Result<Value, Outcome>,
+    stopped: bool,
+    asked: bool,
+}
 impl SlotRoute {
     /// Whether the route is done: it says it closed, or its push channel ended.
     /// A subc route's pushes end only when it closes.
@@ -2489,6 +2499,7 @@ impl Lane {
                 record: None,
                 log: None,
                 cancelled: None,
+                upgrade: None,
             },
             args,
         )
@@ -2514,6 +2525,11 @@ impl Lane {
                 detail: Value::Null,
             },
         }
+    }
+    pub(crate) fn has_late_results(&self, module: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.module_id == module && entry.late_results)
     }
     pub async fn cancel(&self, call_id: &str) {
         for entry in &self.entries {
@@ -2722,8 +2738,7 @@ impl OwnerLane {
                     if !self.away.waits(&session.native_id.0, &self.module_id) {
                         return Err(error.outcome);
                     }
-                    // Only an unopened route is retried. Once a request is sent its
-                    // outcome is final, because the provider may have acted on it.
+                    // These refusals only concern opening the route, not a tool request.
                     let remaining = self.away.remaining(&session.native_id.0, &self.module_id);
                     tokio::time::sleep(backoff.min(remaining)).await;
                     if !self.away.waits(&session.native_id.0, &self.module_id) {
@@ -2760,6 +2775,105 @@ impl OwnerLane {
         *slot = Some(open.clone());
         Ok(open)
     }
+    async fn forget_route(&self, route: &Arc<dyn Route>) {
+        let mut slot = self.route.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|open| Arc::ptr_eq(&open.route, route))
+        {
+            // Do not close the route: other calls may still be using it.
+            *slot = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_tool(
+        &self,
+        route: &Arc<dyn Route>,
+        session: &SessionHandle,
+        tool: &CatalogTool,
+        identity: &CallIdentity<'_>,
+        body: Value,
+        budget: Duration,
+        cancelled: &mut oneshot::Receiver<()>,
+    ) -> ToolReply {
+        let call_id = identity.call_key;
+        // Only recorded calls can be handed back: their late notice survives restart.
+        let listed = (identity.log.is_some() && call_yield::can_hand_back(tool, self.late_results))
+            .then(|| {
+                call_yield::list(
+                    &self.provider,
+                    &session.id.0,
+                    &self.module_id,
+                    call_id,
+                    route.clone(),
+                )
+            });
+        let generation = identity.upgrade.map(|upgrade| upgrade.generation());
+        let mut outbound = route.request(body, budget);
+        let mut started = false;
+        let send = std::future::poll_fn(|cx| {
+            if !started {
+                // Order the first poll, which hands the request to the route, against
+                // a stop that reached the host before the route had a cancel sender.
+                let stop = identity.cancelled.map(|stop| stop.lock().unwrap());
+                if stop.as_deref() == Some(&true) {
+                    return std::task::Poll::Ready(Err(Outcome::Cancelled));
+                }
+                started = true;
+                let dispatched = outbound.as_mut().poll(cx);
+                drop(stop);
+                dispatched
+            } else {
+                outbound.as_mut().poll(cx)
+            }
+        });
+        let request = tokio::time::timeout(budget, send);
+        tokio::pin!(request);
+        let reply = tokio::select! {
+            biased;
+            _ = cancelled => None,
+            result = &mut request => Some(result),
+        };
+        // A stop takes the call off the list. If a message asked to hand it back first,
+        // give the provider a chance to answer that request before treating it as stopped.
+        let stopped = reply.is_none();
+        let reply = match reply {
+            Some(reply) => Some(reply),
+            None => match listed.as_ref().and_then(call_yield::Listed::stopped) {
+                Some(ask) => {
+                    let reply = call_yield::final_frame(ask, &mut request).await;
+                    tracing::debug!(target: "native_tools", call_key = call_id,
+                        answered = reply.is_some(),
+                        "a call stopped after it was asked to hand back waited for its provider");
+                    reply
+                }
+                None => None,
+            },
+        };
+        let asked = listed.is_some_and(|listed| listed.asked());
+        tracing::debug!(target: "native_tools", call_key = call_id, stopped, asked,
+            ended = reply.is_some(), "a call's request ended");
+        let result = match reply {
+            None => Err(Outcome::Cancelled),
+            Some(Ok(Err(Outcome::OutcomeUnknown { .. })))
+                if identity
+                    .upgrade
+                    .zip(generation)
+                    .is_some_and(|(upgrade, sent)| upgrade.cut_off(sent)) =>
+            {
+                Err(Outcome::UpgradeCutoff)
+            }
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err(Outcome::DeadlineExceeded),
+        };
+        ToolReply {
+            result,
+            stopped,
+            asked,
+        }
+    }
+
     pub async fn execute(
         &self,
         runner: impl Into<NoticeTarget>,
@@ -2801,7 +2915,7 @@ impl OwnerLane {
             _ = &mut cancelled => Err(Outcome::Cancelled),
             route = self.execution_route(session.clone()) => route,
         };
-        let route = match route {
+        let mut route = match route {
             Ok(route) => route,
             Err(outcome) => {
                 self.leave(call_id);
@@ -2833,71 +2947,58 @@ impl OwnerLane {
             if let Some(preset) = &self.preset {
                 body["preset"] = json!(preset);
             }
-            // While its request waits, a recorded call of a tool that can hand back is
-            // listed, so the person's steer can ask its provider to hand it back. A call
-            // with no record of its own couldn't keep that it was handed back across a
-            // restart, so it is never listed.
-            let listed = (identity.log.is_some()
-                && call_yield::can_hand_back(tool, self.late_results))
-            .then(|| {
-                call_yield::list(
-                    &self.provider,
-                    &session.id.0,
-                    &self.module_id,
-                    call_id,
-                    route.clone(),
-                )
-            });
-            let mut outbound = route.request(body, budget);
-            let mut started = false;
-            let send = std::future::poll_fn(|cx| {
-                if !started {
-                    // Order the first poll, which hands the request to the route, against
-                    // a stop that reached the host before the route had a cancel sender.
-                    let stop = identity.cancelled.map(|stop| stop.lock().unwrap());
-                    if stop.as_deref() == Some(&true) {
-                        return std::task::Poll::Ready(Err(Outcome::Cancelled));
-                    }
-                    started = true;
-                    let dispatched = outbound.as_mut().poll(cx);
-                    drop(stop);
-                    dispatched
-                } else {
-                    outbound.as_mut().poll(cx)
+            let mut retried = false;
+            let ToolReply {
+                result,
+                stopped,
+                asked,
+            } = loop {
+                let reply = self
+                    .request_tool(
+                        &route,
+                        &session,
+                        tool,
+                        &identity,
+                        body.clone(),
+                        budget,
+                        &mut cancelled,
+                    )
+                    .await;
+                if reply.stopped
+                    || !matches!(&reply.result, Err(Outcome::ProviderError { code, .. }) if code == "module_reloading")
+                {
+                    break reply;
                 }
-            });
-            let request = tokio::time::timeout(budget, send);
-            tokio::pin!(request);
-            let reply = tokio::select! {
-                biased;
-                _ = &mut cancelled => None,
-                result = &mut request => Some(result),
-            };
-            // A stop (the turn ended) takes the call off the list. One a message asked to
-            // hand back first is not given up while its provider may still answer the
-            // yield ([`call_yield::final_frame`]): only a reply that hands it back counts
-            // then, and any other ending is the stop's.
-            let stopped = reply.is_none();
-            let reply = match reply {
-                Some(reply) => Some(reply),
-                None => match listed.as_ref().and_then(call_yield::Listed::stopped) {
-                    Some(ask) => {
-                        let reply = call_yield::final_frame(ask, &mut request).await;
-                        tracing::debug!(target: "native_tools", call_key = call_id,
-                            answered = reply.is_some(),
-                            "a call stopped after it was asked to hand back waited for its provider");
-                        reply
+                // The daemon refused before forwarding the request. Only that refusal
+                // permits another sending under the original key.
+                self.forget_route(&route).await;
+                if retried {
+                    break reply;
+                }
+                let reopened = async {
+                    if let Some(upgrade) = identity.upgrade {
+                        upgrade.wait_clear().await;
                     }
-                    None => None,
-                },
+                    self.execution_route(session.clone()).await
+                };
+                let reopened = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Err(Outcome::Cancelled),
+                    reopened = reopened => reopened,
+                };
+                match reopened {
+                    Ok(open) => {
+                        route = open;
+                        retried = true;
+                    }
+                    Err(outcome) => {
+                        self.leave(call_id);
+                        return outcome;
+                    }
+                }
             };
-            // The request ended, so the call can't be handed back any more.
-            let asked = listed.is_some_and(|listed| listed.asked());
-            tracing::debug!(target: "native_tools", call_key = call_id, stopped, asked,
-                ended = reply.is_some(), "a call's request ended");
-            match reply {
-                None => Outcome::Cancelled,
-                Some(Ok(Ok(result))) => {
+            match result {
+                Ok(result) => {
                     let value = result.get("result").unwrap_or(&result);
                     if asked
                         && held_reason(tool, value).is_some()
@@ -2956,9 +3057,8 @@ impl OwnerLane {
                         Outcome::Completed { result }
                     }
                 }
-                Some(_) if stopped => Outcome::Cancelled,
-                Some(Ok(Err(outcome))) => outcome,
-                Some(Err(_)) => Outcome::DeadlineExceeded,
+                Err(_) if stopped => Outcome::Cancelled,
+                Err(outcome) => outcome,
             }
         };
         self.held

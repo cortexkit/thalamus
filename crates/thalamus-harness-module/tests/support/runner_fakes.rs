@@ -25,6 +25,7 @@ use std::{
 /// Tools as `(name, capability tags)`.
 type Tools = Vec<(String, Vec<String>)>;
 type WithdrawReplies = BTreeMap<String, VecDeque<Result<Value, Outcome>>>;
+type ToolErrors = BTreeMap<(String, String), VecDeque<Outcome>>;
 
 /// A tool provider that answers every `tool.catalog` with the tools the composition
 /// lists for it, so a plan's fetch always agrees with the plan unless a test says
@@ -46,6 +47,8 @@ pub struct FakeProvider {
     pub command_replies: Mutex<BTreeMap<String, Value>>,
     /// Model-facing replies keyed by the provider module and native tool name.
     pub tool_replies: Mutex<BTreeMap<(String, String), Value>>,
+    /// Scripted dispatch errors, delivered after the tool gate permits the reply.
+    pub tool_errors: Mutex<ToolErrors>,
     /// Requests dropped by the fake transport before the provider receives them.
     pub undelivered_tools: Mutex<BTreeSet<(String, String)>>,
     pub undelivered_count: std::sync::atomic::AtomicUsize,
@@ -188,6 +191,7 @@ fn system_text_request(arguments: &Value) -> Option<Value> {
 struct FakeRoute {
     module: String,
     provider: Arc<FakeProvider>,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 fn digest(value: &Value) -> String {
@@ -222,6 +226,10 @@ impl FakeRoute {
 
 #[async_trait]
 impl Route for FakeRoute {
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     async fn request(&self, body: Value, _timeout: Duration) -> Result<Value, Outcome> {
         if body["name"].as_str().is_some_and(|name| {
             self.provider
@@ -384,6 +392,21 @@ impl Route for FakeRoute {
                         let _permit = gate.acquire().await.unwrap();
                     }
                 }
+            }
+            let error = body["name"].as_str().and_then(|name| {
+                self.provider
+                    .tool_errors
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(self.module.clone(), name.to_owned()))
+                    .and_then(VecDeque::pop_front)
+            });
+            if let Some(error) = error {
+                if matches!(error, Outcome::OutcomeUnknown { .. }) {
+                    self.closed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                return Err(error);
             }
             return Ok(reply);
         }
@@ -640,6 +663,7 @@ impl ProviderHandle {
             route: Arc::new(FakeRoute {
                 module: module_id.to_owned(),
                 provider: self.0.clone(),
+                closed: Default::default(),
             }),
             pushes,
         })

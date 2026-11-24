@@ -39,11 +39,16 @@ fn scope(hosted: &Hosted) -> crate::management::SessionScope {
         .unwrap()
 }
 
-async fn wait(hosted: &Hosted, tools: &HeadTools, call: &Value) -> Value {
+async fn wait(hosted: &Hosted, tools: &Arc<HeadTools>, call: &Value) -> Value {
     wait_within(hosted, tools, call, Duration::from_secs(8)).await
 }
 
-async fn wait_within(hosted: &Hosted, tools: &HeadTools, call: &Value, limit: Duration) -> Value {
+async fn wait_within(
+    hosted: &Hosted,
+    tools: &Arc<HeadTools>,
+    call: &Value,
+    limit: Duration,
+) -> Value {
     tokio::time::timeout(limit, async {
         loop {
             let reply = hosted.call_on(tools, ToolOp::Wait, call).await.unwrap();
