@@ -10,10 +10,11 @@ impl Runner {
     /// process ever touched. Only entries nothing holds go: a session lock or send gate
     /// someone holds or waits for has another reference, and a change signal with a
     /// receiver has a reader; the next use of a dropped entry makes a fresh one. The record
-    /// of a run's first `submit_result` (kept so later ones are answered as skipped) goes
-    /// once that run has ended, by the same rule that taking in the session's stored
-    /// messages applies ([`Runner::forget_committed_submissions`]). The message-number
-    /// check's memory of the session goes too.
+    /// of a run's first accepted `submit_result` (kept so that later ones in the same run
+    /// are answered as skipped) is dropped once that run has ended, which is the same rule
+    /// the runner applies when it reads the session's newly stored messages
+    /// ([`Runner::forget_committed_submissions`]). The message-number check's memory of the
+    /// session goes too.
     pub(super) fn forget_unlisted_sessions(&self, listed: &BTreeSet<&String>) {
         let unlisted = |session: &String| !listed.contains(session);
         self.locks

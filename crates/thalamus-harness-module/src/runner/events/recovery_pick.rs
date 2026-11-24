@@ -5,10 +5,10 @@ use std::ops::Bound;
 
 impl Recovery {
     /// The next session a recovery pass may start, and whether an operation waits on it:
-    /// an eligible one among those operations wait on, else the first eligible pending one
-    /// after `cursor`, wrapping around at most once. A session is eligible while it is
-    /// pending, not yet `attempted` by this pass, not `skipped` by this pick, and its
-    /// retry is due.
+    /// an eligible session some caller's operation is waiting on, if there is one, else the
+    /// first eligible pending one after `cursor`, wrapping around at most once. A session
+    /// is eligible while it is pending, not yet `attempted` by this pass, not `skipped` by
+    /// this pick, and its retry is due.
     ///
     /// The walk resumes where the pass's previous pick stopped, so a start that scans
     /// every stored session walks each about once. Listing every eligible session for
