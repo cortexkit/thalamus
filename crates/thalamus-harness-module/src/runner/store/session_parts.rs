@@ -340,34 +340,7 @@ pub(crate) fn digests_in(row: &str) -> BTreeSet<String> {
 impl Tx<'_> {
     /// Pin the parts while decoding in case retirement evicts them concurrently.
     pub(crate) fn decode_row<T: DeserializeOwned>(&self, row: &str) -> rusqlite::Result<T> {
-        let mut loaded = HashMap::new();
-        for digest in digests_in(row) {
-            let cached = cache()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .json
-                .get(&digest)
-                .cloned();
-            if let Some(json) = cached {
-                loaded.insert(digest, json);
-                continue;
-            }
-            let json: Option<String> = self
-                .tx
-                .query_row(
-                    "SELECT json FROM harness_runner_session_part WHERE digest=?1",
-                    [&digest],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(json) = json {
-                loaded.insert(digest, Arc::<str>::from(json));
-            }
-        }
-        LOADED.with(|cell| *cell.borrow_mut() = loaded);
-        let decoded = decode(row);
-        LOADED.with(|cell| cell.borrow_mut().clear());
-        decoded
+        decode_record_row(self.tx, row)
     }
 
     /// Store each part a record write refers to that the store doesn't hold yet.
@@ -411,6 +384,43 @@ impl Tx<'_> {
         }
         Ok(())
     }
+}
+
+/// A session record row decoded on `c`, the read or transaction that read the row. Each
+/// part the row names is taken from memory, or else from `c`'s own view of the store: a
+/// snapshot can still hold a record whose parts a retirement committed after it removed
+/// and evicted from memory, and the record must still decode.
+pub(crate) fn decode_record_row<T: DeserializeOwned>(
+    c: &rusqlite::Connection,
+    row: &str,
+) -> rusqlite::Result<T> {
+    let mut loaded = HashMap::new();
+    for digest in digests_in(row) {
+        let cached = cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .json
+            .get(&digest)
+            .cloned();
+        if let Some(json) = cached {
+            loaded.insert(digest, json);
+            continue;
+        }
+        let json: Option<String> = c
+            .query_row(
+                "SELECT json FROM harness_runner_session_part WHERE digest=?1",
+                [&digest],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(json) = json {
+            loaded.insert(digest, Arc::<str>::from(json));
+        }
+    }
+    LOADED.with(|cell| *cell.borrow_mut() = loaded);
+    let decoded = decode(row);
+    LOADED.with(|cell| cell.borrow_mut().clear());
+    decoded
 }
 
 fn drop_unnamed_parts(c: &rusqlite::Connection) -> rusqlite::Result<BTreeSet<String>> {
@@ -527,6 +537,39 @@ mod tests {
                 )
             })
             .unwrap()
+    }
+
+    #[test]
+    fn a_record_whose_part_left_memory_still_decodes_from_the_store_read() {
+        let (_dir, store) = store();
+        let record = Record {
+            small: 7,
+            big: Shared::new(vec![
+                format!("only here {}", std::process::id()),
+                "x".repeat(64),
+            ]),
+            other: None,
+        };
+        store
+            .write("evicted", |tx| tx.put_session(&record, 1))
+            .unwrap();
+        let raw = row(&store, "evicted");
+        let digest = record.big.0.digest().unwrap();
+        // A retirement removes a part from memory once no record of its store names it; a
+        // read that took its snapshot before that retirement committed still holds the
+        // record. Here the part leaves memory while the store keeps it.
+        cache().lock().unwrap().json.remove(&digest);
+        cache()
+            .lock()
+            .unwrap()
+            .decoded
+            .retain(|(cached, _), _| cached != &digest);
+        assert!(
+            decode::<Record>(&raw).is_err(),
+            "the part is still in memory, so this proves nothing"
+        );
+        let read: Record = store.db.with_read(|c| decode_record_row(c, &raw)).unwrap();
+        assert_eq!(read, record);
     }
 
     #[tokio::test]

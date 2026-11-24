@@ -183,7 +183,9 @@ impl Store {
                         .query_map([], |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
-                                decode::<super::super::SessionRecord>(&row.get::<_, String>(1)?)?,
+                                super::session_parts::decode_record_row::<
+                                    super::super::SessionRecord,
+                                >(tx, &row.get::<_, String>(1)?)?,
                             ))
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
