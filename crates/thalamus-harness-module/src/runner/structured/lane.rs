@@ -101,11 +101,12 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether a send on `harness` may carry `structured_output` at every send, as its
+    /// host says ([`crate::runner::host::Host::structured_output_on_send`]).
     pub(crate) fn structured_enabled(&self, harness: &str) -> bool {
-        matches!(
-            harness,
-            crate::opencode2::HARNESS | crate::claude_code::HARNESS
-        )
+        self.hosts
+            .get(harness)
+            .is_some_and(|host| host.structured_output_on_send())
     }
 
     pub(in crate::runner) fn structured_admit(

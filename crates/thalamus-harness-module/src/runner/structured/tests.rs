@@ -47,8 +47,16 @@ async fn implemented_hosts_declare_structured_output_and_streamed_siblings() {
         .unwrap();
     assert!(names(served).iter().any(|v| v == groups::STRUCTURED_OUTPUT));
     assert!(f.runner.structured_enabled(crate::opencode2::HARNESS));
-    assert!(!f.runner.structured_enabled(crate::pi_head::HARNESS));
-    assert!(f.runner.structured_enabled(crate::claude_code::HARNESS));
+    // Each host says whether its sends take structured output: a stand-in serving Pi
+    // heads says no, as Pi's host does, and one serving Claude Code says yes.
+    let pi = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    assert!(!pi.runner.structured_enabled(crate::pi_head::HARNESS));
+    let claude_code = crate::runner::stand_in::fixture_for(crate::claude_code::HARNESS);
+    assert!(claude_code
+        .runner
+        .structured_enabled(crate::claude_code::HARNESS));
+    // A harness this module doesn't serve takes none.
+    assert!(!f.runner.structured_enabled(crate::claude_code::HARNESS));
 }
 
 async fn start(f: &Fixture, mode: &str) -> (String, String) {

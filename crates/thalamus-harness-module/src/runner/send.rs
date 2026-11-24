@@ -816,8 +816,9 @@ impl Runner {
     /// before the send is answered. Pi queues a steer only once the module has handed it
     /// (its receipt past `accepted`) and Pi has answered the command that gave it
     /// ([`Host::holds_handed`]). A call handed back sooner can end on its interim result
-    /// before then, and Pi's next request goes out without the person's message. So on Pi
-    /// the asks wait for Pi to hold the steer, on a task of their own, at most the five
+    /// before then, and Pi's next request goes out without the person's message. So on a
+    /// host like Pi ([`Host::steer_reaches_model_once_claimed`]) the asks wait for the host
+    /// to hold the steer, on a task of their own, at most the five
     /// seconds a provider has to answer a request to hand a call back. Past that they go
     /// out anyway: a call handed back with the steer one step late beats a call that is
     /// never handed back.
@@ -830,7 +831,11 @@ impl Runner {
         host_session: String,
         reason: &'static str,
     ) {
-        if binding.harness() != crate::pi_head::HARNESS {
+        let waits = self
+            .hosts
+            .get(binding.harness())
+            .is_some_and(|host| host.steer_reaches_model_once_claimed());
+        if !waits {
             crate::native_tools::hand_back(&provider, &host_session, reason);
             return;
         }
@@ -887,19 +892,22 @@ impl Runner {
     }
 
     pub(super) fn delivery_request(
+        &self,
         session: &SessionRecord,
         send: &SendRecord,
         prompt: &str,
     ) -> Option<DeliveryRequest> {
         let host = session.host.as_ref()?;
-        // Pi's native steer only joins a running turn. A legacy steer accepted as
-        // its own run must use prompt instead, including after recovery. The stored
-        // delivery identity distinguishes starts from joins. Ordered steers are not
-        // reclassified as legacy run starts.
-        let pi_run_start = session.harness == crate::pi_head::HARNESS
+        // A host whose native steer only joins a running turn (Pi's) can't start a turn
+        // with one: a legacy steer accepted as its own run must use prompt instead,
+        // including after recovery. The stored delivery identity distinguishes starts
+        // from joins. Ordered steers are not reclassified as legacy run starts.
+        let run_start = self
+            .host_for(session)
+            .is_ok_and(|host| host.steer_joins_only_a_running_turn())
             && send.ordered.is_none()
             && send.delivery_id.ends_with(":start");
-        let steer = send.delivery == "steer" && !pi_run_start;
+        let steer = send.delivery == "steer" && !run_start;
         Some(DeliveryRequest {
             delivery_id: DeliveryId(send.delivery_id.clone()),
             session: host.id.clone(),
@@ -3036,7 +3044,7 @@ impl Runner {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
         if let Some(request) = (starts_now && decision_ready && interrupt_ready)
-            .then(|| Self::delivery_request(&session, &send, &prompt))
+            .then(|| self.delivery_request(&session, &send, &prompt))
             .flatten()
         {
             // A delivery refusal is not a send refusal: the send is durable and its
@@ -3145,7 +3153,7 @@ impl Runner {
             .prompt
             .as_deref()
             .filter(|_| !older_waits && self.host_drain_phase(&session).is_none())
-            .and_then(|prompt| Self::delivery_request(&session, &send, prompt))
+            .and_then(|prompt| self.delivery_request(&session, &send, prompt))
         {
             if !Box::pin(self.run_start_preflight(session_ref, &mut guard, &session, &send)).await?
             {
@@ -3576,7 +3584,7 @@ impl Runner {
                 None if !send.delivery.is_empty() => match send
                     .prompt
                     .as_deref()
-                    .and_then(|prompt| Self::delivery_request(&session, &send, prompt))
+                    .and_then(|prompt| self.delivery_request(&session, &send, prompt))
                 {
                     Some(request) => tx.retire_unadmitted(&ledger, request, now)?,
                     None => store::Retired::Nothing,

@@ -61,7 +61,10 @@ async fn queued_behind_a_turn(f: &Fixture) -> Value {
             tx.put_run(&provisional.run_id, &provisional)
         })
         .unwrap();
-    let request = Runner::delivery_request(&session, &queued, "queued prompt").unwrap();
+    let request = f
+        .runner
+        .delivery_request(&session, &queued, "queued prompt")
+        .unwrap();
     host::Host::deliver(&*f.host, &session.key, request)
         .await
         .unwrap();

@@ -340,6 +340,25 @@ pub trait Host: Send + Sync {
     fn holds_handed(&self, _key: &str, _delivery: &str) -> bool {
         true
     }
+    /// Whether a steer reaches this host's next model request only once the host has
+    /// claimed it: its receipt moved past acceptance and the host holds it
+    /// ([`Self::holds_handed`]). Pi queues a steer only then. Every other host has the
+    /// steer before its send is answered.
+    fn steer_reaches_model_once_claimed(&self) -> bool {
+        false
+    }
+    /// Whether this host's native steer only joins a turn already running, so a steer
+    /// accepted as a run of its own (a legacy steer, not an ordered one) is handed over
+    /// as a prompt that starts the turn. Pi's does.
+    fn steer_joins_only_a_running_turn(&self) -> bool {
+        false
+    }
+    /// Whether a send on this host may carry `structured_output`, served by the runner's
+    /// structured lane at every send. A host that gates structured executes by its own
+    /// journal says so per session instead ([`Self::journal_ordered_submits`]).
+    fn structured_output_on_send(&self) -> bool {
+        false
+    }
     /// Whether a steer this host was handed for a run that ended without it can still
     /// reach the model with the host's next run. Pi can: a steer that reaches it as its
     /// turn ends stays in its queue, and its next run takes it in right after that run's

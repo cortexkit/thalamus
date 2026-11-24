@@ -488,7 +488,10 @@ async fn host_refused_recovery_retires_a_refusal_committed_before_observation() 
     call(&f, "session.send", send("refused", "crash-refused")).await;
     let stored = stored_send(&f, "crash-refused");
     let session = f.runner.session(&key()).unwrap().unwrap();
-    let request = super::super::Runner::delivery_request(&session, &stored, "refused").unwrap();
+    let request = f
+        .runner
+        .delivery_request(&session, &stored, "refused")
+        .unwrap();
     {
         let mut ledger = f.ledger.lock().unwrap();
         ledger.accept(request, Timestamp(1)).unwrap();
@@ -554,7 +557,10 @@ async fn a_permanent_refusal_committed_before_a_module_crash_keeps_its_error_cod
     send_and_wait_for_handover(&f, send("unreadable", "crash-refusal")).await;
     let refused = stored_send(&f, "crash-refusal");
     let session = f.runner.session(&key()).unwrap().unwrap();
-    let request = super::super::Runner::delivery_request(&session, &refused, "unreadable").unwrap();
+    let request = f
+        .runner
+        .delivery_request(&session, &refused, "unreadable")
+        .unwrap();
     {
         let mut ledger = f.ledger.lock().unwrap();
         ledger.accept(request, Timestamp(1)).unwrap();

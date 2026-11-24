@@ -267,7 +267,7 @@ impl Runner {
                     let Some(request) = send
                         .prompt
                         .as_deref()
-                        .and_then(|prompt| Self::delivery_request(&session, send, prompt))
+                        .and_then(|prompt| self.delivery_request(&session, send, prompt))
                     else {
                         continue;
                     };

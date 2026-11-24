@@ -3899,6 +3899,11 @@ impl Host for ClaudeCodeHost {
         Some(self)
     }
 
+    /// Structured output is served by the runner's lane on every send.
+    fn structured_output_on_send(&self) -> bool {
+        true
+    }
+
     /// Every model request passes the module's gateway, which reads its tools.
     fn observes_offered_tools(&self) -> bool {
         true

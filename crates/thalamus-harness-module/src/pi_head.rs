@@ -2421,6 +2421,16 @@ impl Host for PiHeadHost {
     fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
         Some(self)
     }
+    /// Pi queues a steer only once the module has handed it and Pi answered the command
+    /// that gave it, so a call handed back sooner can end before the steer is in.
+    fn steer_reaches_model_once_claimed(&self) -> bool {
+        true
+    }
+    /// Pi's native steer only joins a running turn; a steer that starts a run is sent as
+    /// a prompt.
+    fn steer_joins_only_a_running_turn(&self) -> bool {
+        true
+    }
     fn held_identity(
         &self,
         content: Option<&crate::runner::store::harness_content::ContentLocator>,

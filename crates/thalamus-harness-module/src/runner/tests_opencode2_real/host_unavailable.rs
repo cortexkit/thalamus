@@ -42,8 +42,10 @@ async fn real_opencode2_host_unavailable_retires_before_a_delayed_admission_and_
         .read(&reference, |tx| tx.send(&id))
         .unwrap()
         .unwrap();
-    let request =
-        Runner::delivery_request(&session, &send, send.prompt.as_deref().unwrap()).unwrap();
+    let request = rig
+        .runner
+        .delivery_request(&session, &send, send.prompt.as_deref().unwrap())
+        .unwrap();
     let pause = Arc::new(AdmissionPause::default());
     ADMISSION_PAUSES
         .lock()

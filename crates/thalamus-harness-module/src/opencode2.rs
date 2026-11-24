@@ -3063,6 +3063,11 @@ impl Host for Opencode2Host {
         Some(self)
     }
 
+    /// Structured output is served by the runner's lane on every send.
+    fn structured_output_on_send(&self) -> bool {
+        true
+    }
+
     /// OpenCode 2 holds a steer in its inbox and adds it at the next step boundary, so a
     /// steer is posted like any delivery, marked `delivery: steer`.
     fn steer_handoff(&self) -> SteerHandoff {

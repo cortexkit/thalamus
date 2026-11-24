@@ -454,7 +454,7 @@ async fn idle_ordered_task_cut_before_handover_is_recovered_once() {
 
 #[tokio::test]
 async fn a_recorded_pi_own_run_steer_builds_a_prompt_on_recovery_but_joins_stay_steers() {
-    use crate::runner::{Runner, SendRecord};
+    use crate::runner::SendRecord;
     use thalamus_harness::{contract::DeliveryClass, ledger::DeliveryRequest};
     let mut f = fixture();
     let key = owner().session_ref().unwrap();
@@ -471,10 +471,17 @@ async fn a_recorded_pi_own_run_steer_builds_a_prompt_on_recovery_but_joins_stay_
             .unwrap()
     };
     let request = |send: &SendRecord| -> DeliveryRequest {
-        let mut session = f.runner.session(&key).unwrap().unwrap();
-        // The stand-in stores real send/run rows; only the adapter selection differs.
-        session.harness = crate::pi_head::HARNESS.into();
-        Runner::delivery_request(&session, send, "stored words").unwrap()
+        let session = f.runner.session(&key).unwrap().unwrap();
+        // The stand-in stores real send/run rows; only the host's steer differs: it is
+        // built as for a host whose steer only joins a running turn, as Pi's does.
+        let joins_only = &f.host.steer_joins_only_a_running_turn;
+        joins_only.store(true, std::sync::atomic::Ordering::SeqCst);
+        let request = f
+            .runner
+            .delivery_request(&session, send, "stored words")
+            .unwrap();
+        joins_only.store(false, std::sync::atomic::Ordering::SeqCst);
+        request
     };
     let own = stored("idle-steer");
     let run: RunRecord = f

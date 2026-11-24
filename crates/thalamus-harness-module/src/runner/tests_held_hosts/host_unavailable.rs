@@ -214,7 +214,10 @@ async fn host_unavailable_never_times_out_a_retry_previously_handed_to_any_host(
         let (f, held, _) = unavailable().await;
         let reference = owner().session_ref().unwrap();
         let session = f.runner.session(&reference).unwrap().unwrap();
-        let request = Runner::delivery_request(&session, &held, "held prompt").unwrap();
+        let request = f
+            .runner
+            .delivery_request(&session, &held, "held prompt")
+            .unwrap();
         {
             let mut ledger = f.ledger.lock().unwrap();
             ledger.accept(request, Timestamp(f.runner.now())).unwrap();
@@ -236,7 +239,10 @@ async fn host_unavailable_never_times_out_a_retry_previously_handed_to_any_host(
             }
         }
         let retried = retry_aborted(&f, &held);
-        let request = Runner::delivery_request(&session, &retried, "held prompt").unwrap();
+        let request = f
+            .runner
+            .delivery_request(&session, &retried, "held prompt")
+            .unwrap();
         f.ledger
             .lock()
             .unwrap()
@@ -288,7 +294,10 @@ async fn host_unavailable_retry_with_only_never_forwarded_attempts_can_time_out(
     let (f, held, _) = unavailable().await;
     let reference = owner().session_ref().unwrap();
     let session = f.runner.session(&reference).unwrap().unwrap();
-    let request = Runner::delivery_request(&session, &held, "held prompt").unwrap();
+    let request = f
+        .runner
+        .delivery_request(&session, &held, "held prompt")
+        .unwrap();
     {
         let mut ledger = f.ledger.lock().unwrap();
         ledger.accept(request, Timestamp(f.runner.now())).unwrap();
@@ -363,7 +372,10 @@ async fn host_unavailable_unrelated_waits_and_unknown_handover_are_not_deadlines
                 .unwrap(),
             _ => {
                 let session = f.runner.session(&reference).unwrap().unwrap();
-                let request = Runner::delivery_request(&session, &held, "held prompt").unwrap();
+                let request = f
+                    .runner
+                    .delivery_request(&session, &held, "held prompt")
+                    .unwrap();
                 let mut ledger = f.ledger.lock().unwrap();
                 ledger
                     .accept(request, thalamus_harness::ledger::Timestamp(f.runner.now()))

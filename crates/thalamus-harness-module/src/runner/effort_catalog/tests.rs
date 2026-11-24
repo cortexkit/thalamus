@@ -188,8 +188,10 @@ async fn deferred_turn_intake_never_reads_fusiform_on_a_cache_miss() {
         .unwrap();
     let delivery = DeliveryId(send.delivery_id.clone());
     {
-        let request =
-            Runner::delivery_request(&session, &send, send.prompt.as_deref().unwrap()).unwrap();
+        let request = f
+            .runner
+            .delivery_request(&session, &send, send.prompt.as_deref().unwrap())
+            .unwrap();
         let mut ledger = f.ledger.lock().unwrap();
         let now = Timestamp(f.runner.now());
         ledger.accept(request, now).unwrap();

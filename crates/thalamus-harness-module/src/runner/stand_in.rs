@@ -197,6 +197,16 @@ pub(crate) struct StandInHost {
     pub during_next_report: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The forks the host serves, once a test sets them; unset, it serves none.
     pub forks: std::sync::OnceLock<Arc<crate::runner::fork::stand_in::StandInForks>>,
+    /// While set, the host's steer only joins a running turn
+    /// (`Host::steer_joins_only_a_running_turn`), as Pi's does. Off by default.
+    pub steer_joins_only_a_running_turn: std::sync::atomic::AtomicBool,
+    /// While set, a steer reaches the model only once the host claimed it
+    /// (`Host::steer_reaches_model_once_claimed`), as on Pi. Off by default.
+    pub steer_claimed_first: std::sync::atomic::AtomicBool,
+    /// Whether a send may carry `structured_output` (`Host::structured_output_on_send`),
+    /// as on OpenCode 2 and Claude Code. On by default; off for a stand-in serving Pi
+    /// heads, whose structured executes follow Pi's journal instead.
+    pub structured_on_send: std::sync::atomic::AtomicBool,
 }
 
 impl StandInHost {
@@ -251,6 +261,9 @@ impl StandInHost {
             during_next_state: Mutex::new(None),
             during_next_report: Mutex::new(None),
             forks: std::sync::OnceLock::new(),
+            steer_joins_only_a_running_turn: std::sync::atomic::AtomicBool::new(false),
+            steer_claimed_first: std::sync::atomic::AtomicBool::new(false),
+            structured_on_send: std::sync::atomic::AtomicBool::new(true),
         })
     }
     /// The runner whose sessions this host reports to.
@@ -470,6 +483,15 @@ impl host::Host for StandInHost {
         self.forks
             .get()
             .map(|forks| forks.as_ref() as &dyn crate::runner::fork::ForkHost)
+    }
+    fn steer_joins_only_a_running_turn(&self) -> bool {
+        self.steer_joins_only_a_running_turn.load(Ordering::SeqCst)
+    }
+    fn steer_reaches_model_once_claimed(&self) -> bool {
+        self.steer_claimed_first.load(Ordering::SeqCst)
+    }
+    fn structured_output_on_send(&self) -> bool {
+        self.structured_on_send.load(Ordering::SeqCst)
     }
     fn steer_handoff(&self) -> host::SteerHandoff {
         if self.delivered_steers.load(Ordering::SeqCst) {
@@ -1020,6 +1042,8 @@ pub(crate) fn fixture_for(harness: &'static str) -> Fixture {
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
     let host = StandInHost::new(ledger.clone(), Some(provider.clone()));
+    host.structured_on_send
+        .store(harness != crate::pi_head::HARNESS, Ordering::SeqCst);
     let clock = Arc::new(AtomicU64::new(1_000_000));
     Fixture {
         _dir: dir,

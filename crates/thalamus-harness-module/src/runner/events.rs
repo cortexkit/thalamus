@@ -1953,7 +1953,7 @@ impl Runner {
                 if let Some(request) = send
                     .prompt
                     .as_deref()
-                    .and_then(|prompt| Self::delivery_request(&session, send, prompt))
+                    .and_then(|prompt| self.delivery_request(&session, send, prompt))
                 {
                     let host = self.host_for(&session)?.clone();
                     if host.steer_handoff() == host::SteerHandoff::Delivered {
@@ -2095,7 +2095,7 @@ impl Runner {
                         .prompt
                         .as_deref()
                         .filter(|_| session.ended_reason.is_none())
-                        .and_then(|p| Self::delivery_request(&session, send, p))
+                        .and_then(|p| self.delivery_request(&session, send, p))
                     {
                         if !Box::pin(self.run_start_preflight(session_ref, guard, &session, send))
                             .await
