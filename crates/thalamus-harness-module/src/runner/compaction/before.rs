@@ -1282,8 +1282,8 @@ fn unanswered(
 /// The tool results among the messages read, by the call each answers, as the harness's
 /// whole-transcript mapping takes them from beside a call's message.
 enum Results<'a> {
-    /// Pi's, by the call's id.
-    Pi(HashMap<&'a str, &'a Value>),
+    /// Pi's, by assistant message and call id.
+    Pi(crate::neutral::pi::Results<'a>),
     /// Claude Code's, by the call's key ([`crate::neutral::claude_code::call_key`]).
     ClaudeCode(HashMap<String, &'a Value>),
     /// None: the harness keeps a call's result in the call's own message.
@@ -1320,7 +1320,7 @@ impl<'a> Results<'a> {
     /// `id` is the part's id and `call` its call's id.
     fn answers(&self, mid: &str, id: &str, call: &str) -> bool {
         match self {
-            Self::Pi(results) => results.contains_key(id),
+            Self::Pi(results) => results.contains_key(&(mid, id)),
             Self::ClaudeCode(results) => {
                 results.contains_key(&crate::neutral::claude_code::call_key(mid, call))
             }

@@ -56,10 +56,13 @@ pub fn entries<R: std::borrow::Borrow<Value>>(
     Ok(out)
 }
 
+/// Results keyed by the assistant message and its call id: Pi can reuse an id in a later
+/// model step.
+pub type Results<'a> = HashMap<(&'a str, &'a str), &'a Value>;
+
 /// The results of the calls among `rows`, a contiguous stretch of a session's rows on
-/// Pi's active path in order, by the id of the call each answers: where a call's tool
-/// part takes its result from. See [`results_in_runs`].
-pub fn results<R: std::borrow::Borrow<Value>>(rows: &[R]) -> HashMap<&str, &Value> {
+/// Pi's active path in order. See [`results_in_runs`].
+pub fn results<R: std::borrow::Borrow<Value>>(rows: &[R]) -> Results<'_> {
     results_in_runs([rows])
 }
 
@@ -77,8 +80,7 @@ fn no_result() -> &'static Value {
 }
 
 /// The results of the calls among `runs`, each a contiguous stretch of a session's rows
-/// on Pi's active path, the runs in path order with rows possibly left out between them,
-/// by the id of the call each answers.
+/// on Pi's active path, the runs in path order with rows possibly left out between them.
 ///
 /// A call's result is the `toolResult` row Pi stored for it. Pi sends the model a
 /// history in which every call is answered: walking it in order, the calls of an
@@ -93,32 +95,30 @@ fn no_result() -> &'static Value {
 /// Whether a call is closed is decided only within the run holding its row: rows left
 /// out after a run may hold its result or what closes it, so a call still waiting at the
 /// end of its run has no answer here, and a result in a later run isn't taken for it.
-/// A result whose call isn't among the runs (it lies before them) is taken as stored.
+/// A result with no owning assistant in the run has no call part to attach to. When a
+/// `session.entries` page selects an assistant, the runner also reads enough messages
+/// after it to find its results or what closes its calls.
 pub fn results_in_runs<'a, R: std::borrow::Borrow<Value> + 'a>(
     runs: impl IntoIterator<Item = &'a [R]>,
-) -> HashMap<&'a str, &'a Value> {
-    let mut answers: HashMap<&str, &Value> = HashMap::new();
-    // Calls whose run ended while they waited: undecided.
-    let mut undecided: std::collections::HashSet<&str> = std::collections::HashSet::new();
+) -> Results<'a> {
+    let mut answers = Results::new();
     for run in runs {
-        let mut waiting: Vec<&str> = Vec::new();
+        let mut waiting = HashMap::new();
         for row in run.iter().map(std::borrow::Borrow::borrow) {
             match journal::role(row) {
                 Some("toolResult") => {
                     let Some(id) = row["message"]["toolCallId"].as_str() else {
                         continue;
                     };
-                    let closed = answers
-                        .get(id)
-                        .is_some_and(|answer| std::ptr::eq(*answer, no_result()));
-                    if !closed && !undecided.contains(id) {
-                        answers.insert(id, &row["message"]);
+                    if let Some((call, mid)) = waiting.remove_entry(id) {
+                        answers.insert((mid, call), &row["message"]);
                     }
-                    waiting.retain(|call| *call != id);
                 }
                 Some("assistant") => {
                     close(&mut waiting, &mut answers);
-                    waiting = calls(row).collect();
+                    if let Some(mid) = row["id"].as_str() {
+                        waiting.extend(calls(row).map(|call| (call, mid)));
+                    }
                 }
                 Some("user" | "custom" | "branchSummary" | "bashExecution") => {
                     close(&mut waiting, &mut answers);
@@ -126,15 +126,14 @@ pub fn results_in_runs<'a, R: std::borrow::Borrow<Value> + 'a>(
                 _ => {}
             }
         }
-        undecided.extend(waiting);
     }
     answers
 }
 
 /// Answer each of `waiting`, calls Pi closed without a result, with [`no_result`].
-fn close<'a>(waiting: &mut Vec<&'a str>, answers: &mut HashMap<&'a str, &'a Value>) {
-    for call in waiting.drain(..) {
-        answers.insert(call, no_result());
+fn close<'a>(waiting: &mut HashMap<&'a str, &'a str>, answers: &mut Results<'a>) {
+    for (call, mid) in waiting.drain() {
+        answers.insert((mid, call), no_result());
     }
 }
 
@@ -158,7 +157,7 @@ pub fn entry(
     row: &Value,
     ordinal: u64,
     known: &Known,
-    results: &HashMap<&str, &Value>,
+    results: &Results<'_>,
 ) -> Result<Option<Entry>, Unreadable> {
     let Some(host_role) = journal::role(row) else {
         return Ok(None);
@@ -188,7 +187,7 @@ pub fn entry(
         let blocks = journal::parts(row).map_err(|_| unreadable("row content is malformed"))?;
         blocks
             .iter()
-            .filter_map(|(key, block)| part(role.clone(), key, block, results, known))
+            .filter_map(|(key, block)| part(role.clone(), mid, key, block, results, known))
             .collect()
     };
     let notice = match role {
@@ -229,7 +228,7 @@ pub fn inputs<'a>(
     mid: &str,
     entry: Option<&Entry>,
     known: &'a Known,
-    results: &HashMap<&str, &'a Value>,
+    results: &Results<'a>,
 ) -> InputsRef<'a> {
     InputsRef {
         host_parts: None,
@@ -239,7 +238,12 @@ pub fn inputs<'a>(
         speaks_for: known.speaks_for.get(mid),
         generated_under: known.generated_under.get(mid),
         calls: tool_parts(entry)
-            .map(|(id, call_id)| (known.delivered.get(call_id), results.get(id).copied()))
+            .map(|(id, call_id)| {
+                (
+                    known.delivered.get(call_id),
+                    results.get(&(mid, id)).copied(),
+                )
+            })
             .collect(),
     }
 }
@@ -248,9 +252,10 @@ pub fn inputs<'a>(
 /// nothing, so it is not a part and takes no number.
 fn part(
     role: Role,
+    mid: &str,
     key: &str,
     block: &Value,
-    results: &HashMap<&str, &Value>,
+    results: &Results<'_>,
     known: &Known,
 ) -> Option<Part> {
     let text = |text: &str| {
@@ -291,7 +296,7 @@ fn part(
         }
         "toolCall" => {
             let call_id = block["id"].as_str().unwrap_or(key).to_owned();
-            let tool = tool(block, results.get(call_id.as_str()).copied(), known);
+            let tool = tool(block, results.get(&(mid, call_id.as_str())).copied(), known);
             (call_id, Seal::None, PartBody::Tool(tool))
         }
         other => (

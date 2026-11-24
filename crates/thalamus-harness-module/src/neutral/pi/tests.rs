@@ -338,10 +338,10 @@ fn a_call_waiting_at_the_end_of_its_run_takes_nothing_from_a_later_run() {
     let first = [calling("a1", "toolUse", &["call_1"])];
     let later = [result_row("r5", "call_1", "listed"), user_row("u6")];
     let results = results_in_runs([&first[..], &later[..]]);
-    assert!(!results.contains_key("call_1"), "{results:?}");
+    assert!(!results.contains_key(&("a1", "call_1")), "{results:?}");
     let together = [first[0].clone(), later[0].clone(), later[1].clone()];
     assert_eq!(
-        results_in_runs([&together[..]])["call_1"]["content"][0]["text"],
+        results_in_runs([&together[..]])[&("a1", "call_1")]["content"][0]["text"],
         "listed"
     );
 }

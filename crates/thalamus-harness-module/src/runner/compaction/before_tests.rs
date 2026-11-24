@@ -1207,6 +1207,55 @@ async fn pi_a_call_nothing_follows_is_not_read_before_the_window() {
     );
 }
 
+#[tokio::test]
+async fn pi_reused_call_ids_keep_their_own_results_in_the_window_and_paged_reads() {
+    use cortexkit_role_compaction::part::PartBody;
+
+    let (system, tools) = surface();
+    for second_result in [Some("second result"), None] {
+        let mut rows = Shape::Pi.turns(0, 6, 3, 1_000);
+        let a = step_row(&rows, rows.len() / 2 - 3);
+        let b = step_row(&rows, rows.len() / 2);
+        assert!(a + 1 < b);
+        for call in [a, b] {
+            rows[call]["message"]["content"][2]["id"] = "reused".into();
+            rows[call + 1]["message"]["toolCallId"] = "reused".into();
+        }
+        rows[a + 1]["message"]["content"][0]["text"] = "first result".into();
+        if let Some(second) = second_result {
+            rows[b + 1]["message"]["content"][0]["text"] = second.into();
+        } else {
+            rows[b + 1] = Shape::Pi.prompt(b + 1, 1_000 + b as u64 + 1).remove(0);
+        }
+        let mut rig = Rig::new(Shape::Pi, rows).await;
+        rig.index();
+        rig.step(&system, &tools).await;
+        rig.hand_over(6).await;
+        rig.step(&system, &tools).await;
+        let base = window_of(&rig, rig.next() - 7);
+        let select = params(mids(&[&mid(a), &mid(b)]), false, None);
+        let (answer, _) = served(&rig, &select).await;
+        let page: Vec<Entry> = serde_json::from_value(answer["entries"].clone()).unwrap();
+
+        let full = entries(&rig).await;
+        let first = full.iter().find(|entry| entry.mid == mid(a)).unwrap();
+        let second = full.iter().find(|entry| entry.mid == mid(b)).unwrap();
+        assert!(second.ordinal < base.ordinal);
+        assert_eq!(page.len(), 2);
+        for (entry, expected) in [
+            (first, "first result"),
+            (second, second_result.unwrap_or("No result provided")),
+            (&page[0], "first result"),
+            (&page[1], second_result.unwrap_or("No result provided")),
+        ] {
+            let PartBody::Tool(tool) = &entry.parts[2].body else {
+                panic!("missing tool part for {}", entry.mid);
+            };
+            assert_eq!(tool.output.as_deref(), Some(expected), "{}", entry.mid);
+        }
+    }
+}
+
 /// A host whose models differ in size: `small` has a small window, every other model a
 /// large one. It serves only model limits.
 struct SizedHost;
