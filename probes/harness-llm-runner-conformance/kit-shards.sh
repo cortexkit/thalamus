@@ -77,6 +77,11 @@ loader=''
 if [[ -n "${KIT_LOADER:-}" ]]; then
     loader='export KIT_LOADER=1'
 fi
+# KIT_OPENCODE_VERSION picks the OpenCode 2 release the shards fetch (2.3.2 when unset).
+opencode=''
+if [[ -n "${KIT_OPENCODE_VERSION:-}" ]]; then
+    printf -v opencode 'export KIT_OPENCODE_VERSION=%q' "$KIT_OPENCODE_VERSION"
+fi
 pids=()
 for ((index=1; index<=shards; index++)); do
     cases="$(<"$logs/cases-$index.txt")"
@@ -88,6 +93,7 @@ for ((index=1; index<=shards; index++)); do
         "test \"\$(git rev-parse HEAD)\" = $quoted_sha" \
         'export CARGO_NET_OFFLINE=false KIT_HOST=opencode2' \
         "$loader" \
+        "$opencode" \
         "KIT_SUBCONSCIOUS_SOURCE=\"\$(cd $sibling && pwd -P)\"; export KIT_SUBCONSCIOUS_SOURCE" \
         'export TMPDIR="${TMPDIR:-/tmp}"' \
         'LINUX_FILTERED_EVIDENCE="$(mktemp -d "$TMPDIR/thalamus-kitshard.XXXXXX")"; export LINUX_FILTERED_EVIDENCE' \
@@ -117,4 +123,4 @@ for ((index=1; index<=shards; index++)); do
     printf '%s\n' "$status" >"$logs/shard-$index.exit"
 done
 python3 "$helper" summarize "$logs" "$sha" "$logs/known-adapter-gaps.txt"
-printf 'KIT_SHARDS_OK %s%s\n' "$sha" "${KIT_LOADER:+ loader=on}"
+printf 'KIT_SHARDS_OK %s%s%s\n' "$sha" "${KIT_LOADER:+ loader=on}" "${KIT_OPENCODE_VERSION:+ opencode=$KIT_OPENCODE_VERSION}"
