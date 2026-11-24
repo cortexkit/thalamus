@@ -1422,7 +1422,7 @@ impl Runner {
         // A recovered interrupt must settle its native stop before any hand-over. An
         // idle send with a required tool change also starts under the send gate so no
         // other send can reach the old process. Neither path waits for the gate here.
-        let required_boundary = super::session_change::required_tools_at_run_start(&session)
+        let required_boundary = self.required_tools_at_run_start(&session)
             && sends
                 .iter()
                 .any(|send| send.state == SendState::Accepted && send.delivered.is_none());

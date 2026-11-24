@@ -416,17 +416,6 @@ pub(super) fn required_relaunch_failure(session: &SessionRecord, now: u64) -> Op
     (pending.required && ready(session, pending, now)).then(|| failure.reason.clone())
 }
 
-/// Claude Code installs a required tool change only as a send is about to start a run.
-pub(super) fn required_tools_at_run_start(session: &SessionRecord) -> bool {
-    cfg!(feature = "test-support")
-        && session.harness == crate::claude_code::HARNESS
-        && session
-            .change
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.required && pending.tools_changed)
-}
-
 /// Whether the pending change applies at the next run boundary. An empty surface set
 /// always does, without a rebuild; `immediately` does too. Other changes wait for their
 /// reconcile point: a flush, a change pending for
@@ -487,6 +476,18 @@ pub(super) fn identity_without_effort(plan: &Map<String, Value>) -> Result<Strin
 }
 
 impl Runner {
+    /// Whether a required tool change must wait for a send to start the next run, even
+    /// when the host is already idle.
+    pub(super) fn required_tools_at_run_start(&self, session: &SessionRecord) -> bool {
+        session.change.pending.as_ref().is_some_and(|pending| {
+            pending.required
+                && pending.tools_changed
+                && self
+                    .host_for(session)
+                    .is_ok_and(|host| host.required_tools_at_run_start())
+        })
+    }
+
     pub(super) async fn refresh(
         &self,
         binding: &Binding,
@@ -1127,7 +1128,7 @@ impl Runner {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
-        if required_tools_at_run_start(&session) {
+        if self.required_tools_at_run_start(&session) {
             return Ok(false);
         }
         if session.change.pending.is_none()
@@ -1196,7 +1197,7 @@ impl Runner {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
-        if required_tools_at_run_start(&session) {
+        if self.required_tools_at_run_start(&session) {
             return Ok(false);
         }
         let declared_before = billing::declared_part(&session);
@@ -1214,9 +1215,6 @@ impl Runner {
         // Keep sends out of the boundary while the host installs the tools, but let
         // history ingest and plan admission take the session lock while it works.
         if pending.tools_changed && between_runs {
-            if !ready(&session, &pending, self.now()) {
-                return Ok(false);
-            }
             let _send_gate = if holds_send_gate {
                 None
             } else {
@@ -1330,7 +1328,7 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Refusal> {
-        if !required_tools_at_run_start(session) {
+        if !self.required_tools_at_run_start(session) {
             return Ok(true);
         }
         let run = self.store.snapshot(session_ref, |tx| {

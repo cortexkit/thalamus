@@ -2522,7 +2522,7 @@ impl Runner {
         // and the session stays for a later send to retry.
         let relaunch_failed = if let Some(reason) = &session.relaunch_failure {
             Some(reason.clone())
-        } else if super::session_change::required_tools_at_run_start(&session)
+        } else if self.required_tools_at_run_start(&session)
             || (self.host_for(&session)?.reinstalls_in_place()
                 && !self.host_for(&session)?.applies_between_runs())
         {
@@ -3798,7 +3798,7 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Refusal> {
-        if super::session_change::required_tools_at_run_start(session)
+        if self.required_tools_at_run_start(session)
             && !Box::pin(self.required_tools_preflight(session_ref, guard, session, send)).await?
         {
             return Ok(false);

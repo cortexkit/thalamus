@@ -2,6 +2,11 @@ use super::bookkeeping::apply;
 use super::*;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+/// Pause a test session's relaunch after its old process stopped.
+#[cfg(test)]
+pub(crate) static RELAUNCH_PAUSES: Mutex<std::collections::BTreeMap<String, Arc<DeliverPause>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 impl ClaudeCodeHost {
     /// Whether the Claude Code last launched for `session` is proven gone, so a new one may
     /// start: no launch was ever recorded, or an identity read finds no process with the

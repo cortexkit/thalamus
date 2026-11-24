@@ -316,11 +316,10 @@ async fn real_claude_code_notice_yield_hands_back_a_waiting_mcp_call_for_an_urge
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs --features test-support, Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3"]
+#[ignore = "needs Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3; also run with --features test-support"]
 async fn real_claude_code_required_refresh_relaunches_only_its_session_without_rewriting_history() {
     use crate::claude_code::host::{DeliverPause, RELAUNCH_PAUSES};
 
-    require_test_support();
     let rig = Rig::start("cc-required-refresh").await;
     let _gateway = rig.through_gateway().await;
     let binding = rig.binding("cc-relaunch-changed");

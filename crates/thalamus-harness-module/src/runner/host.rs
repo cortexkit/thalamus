@@ -400,6 +400,11 @@ pub trait Host: Send + Sync {
     fn applies_between_runs(&self) -> bool {
         false
     }
+    /// Defer installing a due required tool change until a delivery is about to start
+    /// the next run, rather than installing it as soon as the session is idle.
+    fn required_tools_at_run_start(&self) -> bool {
+        false
+    }
     /// Put a due plan change's tools on the session's running process, between runs, for
     /// a host that `applies_between_runs`. `offer` is the surface the change offers
     /// (`run_start_surface`, with `install` and `required`). Answers why the tools

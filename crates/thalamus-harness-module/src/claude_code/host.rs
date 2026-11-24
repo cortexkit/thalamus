@@ -61,6 +61,8 @@ mod structured;
 use bookkeeping::apply;
 use lifecycle::WriteError;
 #[cfg(test)]
+pub(crate) use lifecycle::RELAUNCH_PAUSES;
+#[cfg(test)]
 use lifecycle::{install, register_launch, Registration, HELD_TEARDOWNS};
 
 /// The encoding recorded with a Claude Code landing: the receipt's message id is the id of
@@ -2905,11 +2907,6 @@ pub(crate) static SUPPRESSED_RELISTS: Mutex<std::collections::BTreeSet<String>> 
 pub(crate) static FAILED_RELAUNCHES: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
-/// Pause a test session's relaunch after its old process stopped.
-#[cfg(test)]
-pub(crate) static RELAUNCH_PAUSES: Mutex<std::collections::BTreeMap<String, Arc<DeliverPause>>> =
-    Mutex::new(std::collections::BTreeMap::new());
-
 /// For tests: sessions, by reference, whose running process is answered the plan in
 /// effect's tools when it asks for a plan change's, so its next request offers the tools
 /// it had. A process started afterwards is answered the change's.
@@ -4053,6 +4050,9 @@ impl Host for ClaudeCodeHost {
     fn applies_between_runs(&self) -> bool {
         true
     }
+    fn required_tools_at_run_start(&self) -> bool {
+        true
+    }
 
     /// Put a due change's tools on the process before the next prompt. The MCP server
     /// lists the new definitions, and future calls are dispatched using them. For an
@@ -4077,7 +4077,7 @@ impl Host for ClaudeCodeHost {
             match installing.as_ref() {
                 Some(current) if current.generation == generation && current.tools == tools => {}
                 _ => {
-                    let relaunch = cfg!(feature = "test-support") && offer["required"] == true;
+                    let relaunch = offer["required"] == true;
                     // Tests of first-request verification make MCP answer the relist
                     // with the old definitions, so they must take the relist path.
                     #[cfg(test)]
