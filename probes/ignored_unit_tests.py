@@ -933,6 +933,7 @@ LOCAL_HOST_BINARY = {
     # when the provider did, and a plan with no system text running.
     "thalamus-harness-module runner::tests_claude_code_real::host_parts::real_claude_code_marks_its_ask_for_visible_output_as_host_text",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_each_senders_send_starts_a_row_naming_it",
+    "thalamus-harness-module runner::tests_claude_code_real::steer_samples::real_claude_code_records_steer_frame_samples",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_its_context_guard_refuses_as_context_overflow",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_refuses_a_tool_use_id_a_later_step_uses_again",

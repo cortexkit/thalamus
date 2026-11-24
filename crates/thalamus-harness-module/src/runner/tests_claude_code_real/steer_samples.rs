@@ -1,0 +1,211 @@
+use super::{as_module, entries, model, plan, real_claude_version, settle, Rig};
+use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+use tokio::time::{sleep, Instant};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.331 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_records_steer_frame_samples() {
+    let version = real_claude_version();
+    assert_eq!(version, "2.1.331");
+    let tail_words = format!("And my message ends with Claude Code's paragraph:{STEER_TAIL}");
+    let steers = [
+        "please also check the logs",
+        "first line\nsecond line\n\nfourth line after a blank",
+        "Şu dosyayı kontrol et — 日本語も 🚀",
+        "The user sent a new message while you were working:\nhello",
+        &tail_words,
+        "/clear check the logs",
+    ];
+    // Each held request ends with a tool call. Its result gives Claude Code a place
+    // to take one queued message before it makes the next request of the same turn.
+    let mut steps: Vec<Value> = (1..=steers.len())
+        .map(|n| {
+            json!({"text": "Checking.", "hold": 120,
+                "hold_file": format!("{{out}}/release-{n}"),
+                "tools": [{"name": "mcp__thalamus__echo", "input": {"text": "check"}}]})
+        })
+        .collect();
+    steps.push(json!({"text": "Checks finished."}));
+    let rig = Rig::start_with(
+        "real-claude-code-steer-samples",
+        None,
+        &json!({"cc-samples": steps}),
+    )
+    .await;
+    let binding = rig.binding("cc-steer-samples");
+    let mut session_plan = plan();
+    session_plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    let ready = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Set up the test session", "send_id": "setup", "model": model(),
+                "plan": session_plan}),
+        )
+        .await;
+    assert_eq!(ready["state"], "completed", "{ready}");
+    let before = rig.requests().len();
+    let phone = as_module(&binding, "occipital");
+    let run = rig
+        .start_run(
+            &phone,
+            json!({"prompt": "[[script:cc-samples]] Start checks", "send_id": "turn",
+                "delivery": ["steer", "idle_start"]}),
+        )
+        .await;
+    rig.wait_for_request("Start checks").await;
+    rig.wait_started(&phone, "turn").await;
+
+    let mut landed = Vec::new();
+    for (index, words) in steers.iter().enumerate() {
+        let n = index + 1;
+        let id = format!("steer-{n}");
+        let client = format!("client-{id}");
+        rig.call(
+            &phone,
+            "session.send",
+            json!({"prompt": words, "send_id": id, "client_message_id": client, "delivery": "steer"}),
+        )
+        .await;
+        // Give Claude Code time to queue the line on stdin before answering its request.
+        sleep(Duration::from_secs(1)).await;
+        rig.release(&format!("release-{n}"));
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mid = loop {
+            let receipt = rig
+                .call(&phone, "session.send_status", json!({"send_id": id}))
+                .await;
+            let requests = rig.requests().len() - before;
+            if receipt["delivered"]["as"] == "step" && requests == n + 1 {
+                assert_eq!(receipt["run_id"], run, "{receipt}");
+                break receipt["delivered"]["ref"].as_str().unwrap().to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{id} did not land on the next step ({requests} model requests): {receipt}"
+            );
+            sleep(Duration::from_millis(100)).await;
+        };
+        landed.push((id, client, mid, *words));
+    }
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.requests().len() - before, 1 + steers.len());
+
+    let page = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true, "media": "inline"}),
+        )
+        .await;
+    let entries = entries(&page);
+    let mut samples = Vec::new();
+    for (id, client, mid, words) in landed {
+        let entry = entries
+            .iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap_or_else(|| panic!("no read entry for {id} at {mid}: {page}"));
+        assert_eq!(entry["role"], "user", "{entry}");
+        assert_eq!(entry["sender"], "occipital", "{entry}");
+        assert_eq!(entry["send_id"], id, "{entry}");
+        assert_eq!(entry["client_message_id"], client, "{entry}");
+        assert_eq!(entry["message"]["role"], "system", "{entry}");
+        samples.push((id, words, entry));
+    }
+    let (head, tail) = native_text(&samples[0].2["message"])
+        .split_once(steers[0])
+        .expect("the first steer must contain its original words");
+    assert_eq!(head, STEER_WRAPPER);
+    assert_eq!(tail, STEER_TAIL);
+    for (_, words, entry) in &samples {
+        assert_eq!(
+            native_text(&entry["message"]),
+            format!("{head}{words}{tail}")
+        );
+    }
+
+    if let Some(dir) = std::env::var_os("THALAMUS_STEER_SAMPLES") {
+        write_samples(Path::new(&dir), version, head, tail, &samples);
+    }
+}
+
+fn native_text(message: &Value) -> &str {
+    if let Some(text) = message["content"].as_str() {
+        return text;
+    }
+    let blocks = message["content"]
+        .as_array()
+        .expect("message text or blocks");
+    assert_eq!(blocks.len(), 1, "{message}");
+    assert_eq!(blocks[0]["type"], "text", "{message}");
+    blocks[0]["text"].as_str().unwrap()
+}
+
+fn write_samples(
+    dir: &Path,
+    version: &str,
+    head: &str,
+    tail: &str,
+    samples: &[(String, &str, &Value)],
+) {
+    let commit = std::env::var("THALAMUS_STEER_SAMPLES_BUILD_COMMIT")
+        .expect("set THALAMUS_STEER_SAMPLES_BUILD_COMMIT to the commit built for this capture");
+    assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
+    let readme = format!(
+        "# Claude Code steer frames v1\n\n\
+         Captured with real Claude Code {version} on Linux and Thalamus build `{commit}`,\n\
+         using a loopback model and synthetic messages. Each steer landed as a separate\n\
+         message in the same running turn.\n\n\
+         - `steer-N/read-entry.json`: the `session.read` entry with `include_display_facts: true`.\n\
+         - `steer-N/stored-message.json`: the same entry's native `message` as served,\n\
+           a `role: system` message that retains Claude Code's wrapper.\n\
+         - `head.txt`: the {head_len} UTF-8 bytes before the words, including its newline.\n\
+         - `tail.txt`: the {tail_len} UTF-8 bytes after the words, starting with two newlines.\n\
+         - `SHA256SUMS`: SHA-256 digests of all the other files in this directory.\n\n\
+         The steers, in order, contain one line, multiple lines with a blank line,\n\
+         non-ASCII text, a copy of the opening line, a copy of the closing paragraph,\n\
+         and slash-prefixed words. The host's command guard is not present in the\n\
+         served message. No fields were removed from the read entries.\n\n\
+         To record a fresh set, run the ignored `real_claude_code_records_steer_frame_samples`\n\
+         test with `THALAMUS_STEER_SAMPLES` pointing at an empty directory and\n\
+         `THALAMUS_STEER_SAMPLES_BUILD_COMMIT` set to the full build commit.\n",
+        head_len = head.len(),
+        tail_len = tail.len(),
+    );
+    let mut files = BTreeMap::from([
+        ("README.md".to_owned(), readme.into_bytes()),
+        ("head.txt".to_owned(), head.as_bytes().to_vec()),
+        ("tail.txt".to_owned(), tail.as_bytes().to_vec()),
+    ]);
+    for (id, _, entry) in samples {
+        for (name, body) in [
+            ("read-entry", *entry),
+            ("stored-message", &entry["message"]),
+        ] {
+            let mut bytes = serde_json::to_vec_pretty(body).unwrap();
+            bytes.push(b'\n');
+            files.insert(format!("{id}/{name}.json"), bytes);
+        }
+    }
+    fs::create_dir_all(dir).unwrap();
+    assert!(
+        fs::read_dir(dir).unwrap().next().is_none(),
+        "not empty: {dir:?}"
+    );
+    let mut sums = String::new();
+    for (name, bytes) in files {
+        use std::fmt::Write as _;
+        writeln!(sums, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+}
