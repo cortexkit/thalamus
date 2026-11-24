@@ -2,7 +2,13 @@ use super::*;
 use crate::runner::SessionRecord;
 use std::sync::Arc;
 
+mod run_limits;
+
 pub(super) fn start_sessions(rig: &Rig) -> (Hosted, crate::runner::Binding) {
+    start_sessions_with_models(rig, probe_models(rig.mock.1))
+}
+
+fn start_sessions_with_models(rig: &Rig, models: Value) -> (Hosted, crate::runner::Binding) {
     assert_eq!(
         run(args(&[
             "remove",
@@ -14,11 +20,7 @@ pub(super) fn start_sessions(rig: &Rig) -> (Hosted, crate::runner::Binding) {
         0
     );
     let agent = crate::pi_hosted::sessions::prepare_agent(&rig.data, None).unwrap();
-    std::fs::write(
-        agent.join("models.json"),
-        probe_models(rig.mock.1).to_string(),
-    )
-    .unwrap();
+    std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
     std::fs::write(
         agent.join("settings.json"),
         json!({"defaultProvider": "probe", "defaultModel": "probe",

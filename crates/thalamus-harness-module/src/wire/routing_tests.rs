@@ -142,10 +142,18 @@ async fn routing_hello_runner_entry_bytes() {
         let raw = &tail[..stream.byte_offset()];
         #[cfg(unix)]
         if harnesses.is_none() {
-            assert_eq!(
-                raw,
-                include_str!("../../test-vectors/routing-pi-structured-v1/all-harnesses.json")
-            );
+            let shipping =
+                include_str!("../../test-vectors/routing-pi-structured-v1/all-harnesses.json");
+            if cfg!(feature = "test-support") {
+                let mut expected: Value = serde_json::from_str(shipping).unwrap();
+                expected["harness_limits"]["pi"]["capabilities"]
+                    .as_array_mut()
+                    .unwrap()
+                    .extend([json!("output_cap"), json!("one_off")]);
+                assert_eq!(runner, expected);
+            } else {
+                assert_eq!(raw, shipping);
+            }
         }
         if let Some(output) = std::env::var_os("THALAMUS_RECORD_ROUTING_RUNNER") {
             std::fs::write(PathBuf::from(output).join(name), raw).unwrap();

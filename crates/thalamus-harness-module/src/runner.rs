@@ -72,7 +72,7 @@ pub(crate) mod restored;
 mod retention;
 mod rich_ui;
 mod routing;
-mod run_params;
+pub(crate) mod run_params;
 mod run_request_facts;
 mod scenario_copy;
 mod send;
@@ -370,6 +370,12 @@ pub const GROUPS_PI: &[&str] = &[
     groups::STREAMING,
     #[cfg(feature = "test-support")]
     groups::RETENTION,
+    // Only the real-host test build declares these groups until clients have been
+    // checked against the Pi wire samples.
+    #[cfg(feature = "test-support")]
+    groups::MAX_STEPS,
+    #[cfg(feature = "test-support")]
+    groups::MAX_OUTPUT_TOKENS,
     groups::PLANS,
     groups::ADOPT,
     groups::QUEUE,
@@ -2051,6 +2057,16 @@ pub(crate) struct StepRefusal {
 }
 
 impl StepRefusal {
+    /// Pi was refused a continuation of a finished reply, not a model response.
+    fn pi_limit_stop(&self, session: &SessionRecord) -> bool {
+        session.harness == crate::pi_head::HARNESS
+            && matches!(
+                self.reason.as_str(),
+                crate::opencode2::endpoint::MAX_STEPS_REACHED
+                    | crate::opencode2::endpoint::OUTPUT_LIMIT_REACHED
+            )
+    }
+
     fn run_error(&self, session: &SessionRecord) -> cortexkit_role_llm_runner::run::RunError {
         (self.reason == steps::COMPACTION_UNAVAILABLE)
             .then(|| steps::compaction_unavailable(session))

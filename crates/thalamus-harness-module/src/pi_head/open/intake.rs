@@ -207,10 +207,32 @@ impl Endpoint {
             return Ok(unmatched());
         };
         let call = value["call_id"].as_str().ok_or("invalid_request")?;
-        match structured::order(&path, mid, call, tool) {
-            Some(Order::After) => Ok(Some(
-                json!({"accepted":false,"reason":"skipped_after_submit"}),
-            )),
+        let order = structured::order(&path, mid, call, tool);
+        let skipped = || json!({"accepted":false,"reason":"skipped_after_submit"});
+        if matches!(order, Some(Order::Before | Order::After))
+            && !self.tools.recorded(reference, value)
+        {
+            let limits = self
+                .runner
+                .run_limits(reference)
+                .map_err(|_| "shim_unavailable")?;
+            if let Some(max) = limits.max_steps {
+                if self.runner.pi_tool_at_step_limit(reference, mid, max)? {
+                    // Pi sees the whole reply before any call, so a valid submit on
+                    // the last step skips even its earlier siblings. An invalid or
+                    // missing submit cannot take precedence over the limit.
+                    let valid = structured::submit_arguments(&path, mid)
+                        .is_some_and(|args| run.journal_submit_is_valid(args));
+                    return Ok(Some(if valid {
+                        skipped()
+                    } else {
+                        tool_refused_at_step_limit()
+                    }));
+                }
+            }
+        }
+        match order {
+            Some(Order::After) => Ok(Some(skipped())),
             Some(Order::Before) if self.runner.owns_submit_reply(reference, &run, mid)? => Ok(None),
             Some(Order::Counted(position, args)) if args == &value["args"] => {
                 #[cfg(test)]

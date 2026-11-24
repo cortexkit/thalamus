@@ -290,6 +290,17 @@ class Mock(BaseHTTPRequestHandler):
                                [{"type": "input_json_delta", "partial_json": "{}"}]))
             stop = "tool_use" if calls else "end_turn"
             input_tokens, output_tokens = 20 + step, 4 + step
+        elif "LIMIT_TOOL_TURN" in newest_user and not any(
+            isinstance(m.get("content"), list) and any(b.get("type") == "tool_result" for b in m["content"])
+            for m in users[-1:]
+        ):
+            for i in (1, 2):
+                blocks.append(({"type": "tool_use", "id": f"toolu_limit_{i}", "name": "bash", "input": {}},
+                               [{"type": "input_json_delta", "partial_json": '{"command":"limit probe"}'}]))
+            stop = "tool_use"
+        elif "LIMIT_CUT_TURN" in newest_user:
+            blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": "CUT_AT_LIMIT"}]))
+            stop, output_tokens = "max_tokens", body["max_tokens"]
         elif signed:
             marker = signed.group(1)
             blocks.append(({"type": "thinking", "thinking": ""},

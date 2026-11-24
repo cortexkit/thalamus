@@ -117,6 +117,26 @@ pub struct Endpoint {
     /// This endpoint, for the reads of a journal that run on their own task.
     this: std::sync::Weak<Self>,
 }
+
+/// Use the same wire limits on the run's surface and its model requests. Uncapped
+/// sessions have no limits member, which tells the auth plugin to clear a held cap.
+fn answer_limits(answer: &mut Value, limits: &Value) -> bool {
+    if !limits["max_steps"].is_u64() && !limits["max_output_tokens"].is_u64() {
+        return false;
+    }
+    answer["limits"] = json!({
+        "max_output_tokens": limits["max_output_tokens"],
+        "final_step": limits["final_step"] == true,
+    });
+    true
+}
+
+fn tool_refused_at_step_limit() -> Value {
+    json!({"accepted": false,
+        "reason": crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT,
+        "step_asks": "limit"})
+}
+
 impl Endpoint {
     pub(crate) fn configure_loader(
         &self,
@@ -622,6 +642,13 @@ impl Endpoint {
         let mut reply = result.unwrap_or_else(|reason| json!({"accepted":false,"reason":reason}));
         reply["protocol_version"] = json!(PROTOCOL_VERSION);
         reply["request_id"] = value["request_id"].clone();
+        #[cfg(test)]
+        if matches!(path, shim_v4::PI_SURFACE | shim_v4::PI_STEP) {
+            crate::opencode2::retry_observation::record(
+                session,
+                || json!({"path": path, "reply": reply}),
+            );
+        }
         (StatusCode::OK, reply)
     }
 
@@ -724,6 +751,16 @@ impl Endpoint {
                 })
                 .map_err(|_| "shim_unavailable")
                 .and_then(|mut surface| {
+                    let mut limits = self
+                        .runner
+                        .step_limits(reference)
+                        .map_err(|_| "shim_unavailable")?;
+                    if limits["max_steps"].is_u64() {
+                        limits["final_step"] = json!(limits["max_steps"] == 1);
+                    }
+                    if answer_limits(&mut surface, &limits) {
+                        surface["run_start"]["asks"] = json!("limit");
+                    }
                     // The run's cache policy, which a first request that goes out
                     // without asking renders under.
                     self.runner
@@ -764,6 +801,19 @@ impl Endpoint {
                             self.gate_submit_execute(reference, session, &value).await?
                         {
                             return Ok(answer);
+                        }
+                    }
+                    if let Some(max) = crate::runner::run_params::of_session(&record.frozen)
+                        .max_steps
+                        .filter(|_| !self.tools.recorded(reference, &value))
+                    {
+                        let (_, mid) =
+                            super::structured::key(session, &value).ok_or("unmatched_call_key")?;
+                        // Pi writes the response before calling tools, so the gate
+                        // counts the reply that actually made this call.
+                        self.take_in(reference, false).await?;
+                        if self.runner.pi_tool_at_step_limit(reference, mid, max)? {
+                            return Ok(tool_refused_at_step_limit());
                         }
                     }
                     self.read_later(reference);
@@ -1006,15 +1056,56 @@ impl Endpoint {
         // that can't be taken in refuses the request, which never goes out without it.
         // While an adopted Pi's handoffs are still being settled the request waits instead
         // (`503 recovering`), as every other request of that Pi does.
-        match self
-            .take_in_for(reference, true, value["request_id"].as_str())
-            .await
-        {
+        let frozen = self
+            .runner
+            .run_limits(reference)
+            .map_err(|_| "shim_unavailable")?;
+        let limited = frozen.max_steps.is_some() || frozen.max_output_tokens.is_some();
+        let request_id = value["request_id"].as_str();
+        match self.take_in_for(reference, !limited, request_id).await {
             Ok(()) => {}
             Err(crate::pi_head::RECOVERING) => return Err(crate::pi_head::RECOVERING),
             Err(reason) => return Ok(json!({"refused": reason})),
         }
         phases.mark("bring_in");
+        let limits = if limited {
+            self.runner
+                .pi_step_limits(reference)
+                .map_err(|_| "shim_unavailable")?
+        } else {
+            Value::Null
+        };
+        let refused = if limits["cut"] == true {
+            Some(crate::opencode2::endpoint::OUTPUT_LIMIT_REACHED)
+        } else if limits["reached"] == true {
+            Some(crate::opencode2::endpoint::MAX_STEPS_REACHED)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            // The journal already holds the reply and its refused tool results. End
+            // the host turn, not the runner run: its outcome comes from that reply.
+            let record = self
+                .runner
+                .session(reference)
+                .map_err(|_| "shim_unavailable")?
+                .ok_or("session_missing")?;
+            if let Some(run) = limits["run_id"].as_str() {
+                if self.runner.keep_pi_limit_stop(reference, run, refused)? {
+                    self.host
+                        .stop_past_limit(&record.key, &SessionId(session.into()));
+                }
+            }
+            return Ok(json!({"refused": refused}));
+        }
+        if limited {
+            // A refused continuation did not send a request or any of its steers.
+            match self.take_in_for(reference, true, request_id).await {
+                Ok(()) => {}
+                Err(crate::pi_head::RECOVERING) => return Err(crate::pi_head::RECOVERING),
+                Err(reason) => return Ok(json!({"refused": reason})),
+            }
+        }
         // A landing that can't be recorded refuses the request, which never goes out
         // without it. Sends going out as turn notes land here too, on a model the auth
         // plugin said takes them.
@@ -1158,10 +1249,10 @@ impl Endpoint {
                 .request_handed(reference, session.baseline.applied_generation);
         }
         // What the extension can check by itself until the next answered step, as OpenCode
-        // 2's plugin is told (`runner::step_asks`). Pi has no run limits, so no request has
-        // to ask for its counters. A request that has nothing to ask for goes out without
-        // asking (`act`).
-        let asks = crate::runner::step_asks::Asks::of(rode.unwrap_or_default(), false)
+        // 2's plugin is told (`runner::step_asks`). Limited runs ask at every request:
+        // only the runner has the count of the steps the journal has recorded.
+        let every_step = answer_limits(&mut answer, &limits);
+        let asks = crate::runner::step_asks::Asks::of(rode.unwrap_or_default(), every_step)
             .set_up(set_up)
             .act(true);
         answer["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;

@@ -35,6 +35,12 @@ class Provider(BaseHTTPRequestHandler):
                 ("third", "bash", {"command": "never run"}),
                 ("ill_typed", "bash", {"command": None}),
             ]
+        if "limited siblings" in prompt and not tool_results:
+            tools = [
+                ("first", "bash", {"command": "never run"}),
+                ("submit", "submit_result", {"answer": "accepted"}),
+                ("third", "bash", {"command": "never run"}),
+            ]
         if "invalid submit" in prompt or "corrected submit" in prompt:
             if not tool_results:
                 tools = [("invalid", "submit_result", {"answer": 42}),

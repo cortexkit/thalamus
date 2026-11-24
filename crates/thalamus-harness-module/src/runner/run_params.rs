@@ -107,7 +107,7 @@ pub(super) fn frozen(params: &RunParams) -> Map<String, Value> {
 }
 
 /// The limits the session froze at admission.
-pub(super) fn of_session(frozen: &Map<String, Value>) -> RunParams {
+pub(crate) fn of_session(frozen: &Map<String, Value>) -> RunParams {
     RunParams {
         no_tools: false,
         max_output_tokens: frozen
@@ -164,6 +164,17 @@ impl Runner {
     /// Steps are counted from the run's stored answers, so the host must hand over the
     /// run's finished messages before asking.
     pub(crate) fn step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
+        self.step_limits_with(session_ref, false)
+    }
+
+    /// Pi takes in the journal before it answers a step. If intake has already ended
+    /// the run, the newest entry can still identify the turn trying to continue. A
+    /// queued send is not that turn until its prompt actually lands.
+    pub(crate) fn pi_step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
+        self.step_limits_with(session_ref, true)
+    }
+
+    fn step_limits_with(&self, session_ref: &str, pi_step: bool) -> Result<Value, Refusal> {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::transient("session record missing"))?;
@@ -176,17 +187,35 @@ impl Runner {
         let (run_id, steps, cut) = self.store.read(session_ref, |tx| {
             let runs = tx.live_runs::<RunRecord>()?;
             let newest = |state: &str| runs.iter().rev().find(|run| run.state == state).cloned();
-            let Some(run) = newest("active").or_else(|| newest("pending")) else {
+            let journal_run = if pi_step {
+                tx.newest_entry_run(&session.lineage)?.flatten()
+            } else {
+                None
+            };
+            let run_id = journal_run.or_else(|| {
+                newest("active")
+                    .or_else(|| newest("pending"))
+                    .map(|run| run.run_id)
+            });
+            let run_id = match run_id {
+                // A limit stop's empty abort row is not owned by the model run. If
+                // there is no new prompt, the ended run can still be the one asked for.
+                None if pi_step => tx
+                    .newest_run_summary::<RunRecord>(&session.lineage, None)?
+                    .map(|(_, run)| run.run_id),
+                other => other,
+            };
+            let Some(run_id) = run_id else {
                 return Ok((None, 0, false));
             };
-            let facts = tx.run_facts(&session.lineage, &run.run_id)?;
+            let facts = tx.run_facts(&session.lineage, &run_id)?;
             let cut = limits.max_output_tokens.is_some()
                 && facts
                     .as_ref()
                     .and_then(|facts| super::read::normalized_finish(&session, facts))
                     == Some(cortexkit_role_llm_runner::finish::Finish::Length);
             Ok((
-                Some(run.run_id),
+                Some(run_id),
                 facts.map_or(0, |facts| facts.completed_steps),
                 cut,
             ))
@@ -201,6 +230,73 @@ impl Runner {
             "reached": max.is_some_and(|max| steps >= max),
             "cut": cut,
         }))
+    }
+
+    /// Count a Pi call's stored reply, not whichever run is active now. A call
+    /// already dispatched is answered from its existing record before this check.
+    pub(crate) fn pi_tool_at_step_limit(
+        &self,
+        reference: &str,
+        mid: &str,
+        max: u64,
+    ) -> Result<bool, &'static str> {
+        self.store
+            .snapshot(reference, |tx| {
+                let Some(session) = tx.session::<SessionRecord>()? else {
+                    return Ok(Err("session_missing"));
+                };
+                let Some(entry) = tx.entry_index_by_mid(&session.lineage, mid)? else {
+                    return Ok(Err("unmatched_call_key"));
+                };
+                let Some(run) = entry.run_id.as_deref() else {
+                    return Ok(Err("unmatched_call_key"));
+                };
+                let Some(facts) = tx.run_facts(&session.lineage, run)? else {
+                    return Ok(Err("unmatched_call_key"));
+                };
+                if facts.final_assistant != Some(entry.ordinal) {
+                    return Ok(Err("unmatched_call_key"));
+                }
+                if facts.completed_steps >= max {
+                    return Ok(Ok(true));
+                }
+                if tx
+                    .run_state::<RunRecord>(run)?
+                    .is_none_or(|run| run.state != "active")
+                {
+                    return Ok(Err("unmatched_call_key"));
+                }
+                Ok(Ok(false))
+            })
+            .map_err(|_| "shim_unavailable")?
+    }
+
+    /// Keep the refusal before asking Pi to stop. If Pi records the aborted attempt,
+    /// journal intake can distinguish it from an aborted response the model started.
+    pub(crate) fn keep_pi_limit_stop(
+        &self,
+        reference: &str,
+        run_id: &str,
+        reason: &str,
+    ) -> Result<bool, &'static str> {
+        self.store
+            .write(reference, |tx| {
+                if tx
+                    .run_state::<RunRecord>(run_id)?
+                    .is_none_or(|run| run.terminal())
+                {
+                    return Ok(false);
+                }
+                tx.set_step_refusal(
+                    Some(&StepRefusal {
+                        run_id: run_id.to_owned(),
+                        reason: reason.to_owned(),
+                    }),
+                    self.now(),
+                )?;
+                Ok(true)
+            })
+            .map_err(|_| "store_busy")
     }
 }
 

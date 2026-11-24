@@ -243,13 +243,17 @@ fn routing_declarations(
     let starts_sessions = limits.clone().any(|(_, limit)| limit.starts_sessions);
     let harness_limits: serde_json::Map<String, serde_json::Value> = limits
         .map(|(harness, limit)| {
+            let mut groups = crate::runner::declared_host_groups(harness);
+            // Listed Pi heads cannot drop their tools, so the generic Pi describe
+            // omits this group. Routing's one-off tasks use new, on-demand sessions.
+            if cfg!(feature = "test-support") && *harness == crate::pi_head::HARNESS {
+                groups.push(cortexkit_role_llm_runner::capabilities::NO_TOOLS);
+            }
             let entry = serde_json::json!({
                 "pairs": pair_values(limit.pairs),
                 "explicit_providers": limit.providers,
                 "starts_sessions": limit.starts_sessions,
-                "capabilities": routing_capabilities(
-                    &crate::runner::declared_host_groups(harness), limit.starts_sessions,
-                ),
+                "capabilities": routing_capabilities(&groups, limit.starts_sessions),
             });
             ((*harness).to_owned(), entry)
         })

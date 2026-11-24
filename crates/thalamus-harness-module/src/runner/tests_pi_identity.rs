@@ -74,6 +74,10 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "streaming",
         #[cfg(feature = "test-support")]
         "retention",
+        #[cfg(feature = "test-support")]
+        "max_steps",
+        #[cfg(feature = "test-support")]
+        "max_output_tokens",
         "plans",
         "adopt",
         "queue",

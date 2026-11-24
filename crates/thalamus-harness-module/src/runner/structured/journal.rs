@@ -176,6 +176,17 @@ impl Runner {
 }
 
 impl RunRecord {
+    /// Pi sees the whole reply before any call. A valid counted submit can take
+    /// precedence over a step limit even while the submit itself is still pending.
+    pub(crate) fn journal_submit_is_valid(&self, args: &Value) -> bool {
+        self.structured_request.as_ref().is_some_and(|request| {
+            request
+                .result(Produced::Submit(args.clone()), Vec::new())
+                .validation
+                == validation::PASSED
+        })
+    }
+
     pub(in crate::runner) fn has_journal_submits(&self) -> bool {
         self.structured_request
             .as_ref()

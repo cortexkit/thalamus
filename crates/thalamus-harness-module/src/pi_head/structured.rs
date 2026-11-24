@@ -26,6 +26,12 @@ fn boundary(entry: &Value) -> Option<(usize, &Value)> {
     calls(entry).find(|(_, call)| call["name"] == SUBMIT_RESULT_TOOL)
 }
 
+/// The counted submit on the reply [`order`] already matched to the requested call.
+pub(super) fn submit_arguments<'a>(path: &'a [Found], mid: &str) -> Option<&'a Value> {
+    let reply = path.iter().find(|row| row.entry["id"] == mid)?;
+    boundary(&reply.entry)?.1.get("arguments")
+}
+
 pub(crate) fn empty_abort(entry: &Value) -> bool {
     let message = &entry["message"];
     message["role"] == "assistant"
@@ -99,6 +105,7 @@ fn scan(path: &[Found]) -> Vec<JournalSubmit> {
         let mut tool_error = None;
         let mut saw_submit_result = false;
         let mut only_siblings = true;
+        let mut skipped_before = std::collections::BTreeSet::new();
         while following
             .peek()
             .is_some_and(|row| row["message"]["role"] == "toolResult")
@@ -121,6 +128,16 @@ fn scan(path: &[Found]) -> Vec<JournalSubmit> {
                         .join("\n");
                     tool_error = (!text.is_empty()).then_some(text);
                 }
+            } else if message["isError"] == true
+                && message["content"]
+                    == serde_json::json!([
+                        {"type":"text", "text":"skipped_after_submit"}
+                    ])
+            {
+                // A capped step can refuse even a call emitted before a valid submit.
+                if let Some(id) = message["toolCallId"].as_str() {
+                    skipped_before.insert(id);
+                }
             }
         }
         let omit_abort = following
@@ -129,7 +146,12 @@ fn scan(path: &[Found]) -> Vec<JournalSubmit> {
             .and_then(|row| row["id"].as_str())
             .map(str::to_owned);
         let skipped = calls(entry)
-            .filter(|(at, _)| *at > position)
+            .filter(|(at, call)| {
+                *at > position
+                    || call["id"]
+                        .as_str()
+                        .is_some_and(|id| skipped_before.contains(id))
+            })
             .filter_map(|(_, call)| {
                 Some(SkippedSibling::new(
                     call["id"].as_str()?,

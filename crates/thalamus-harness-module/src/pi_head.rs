@@ -2248,6 +2248,23 @@ impl PiHeadHost {
 }
 
 impl PiHeadHost {
+    /// Refuse the request before waiting for the abort answer: Pi cannot end its turn
+    /// while it is waiting for the module's answer to that request.
+    fn stop_past_limit(self: &Arc<Self>, key: &str, session: &SessionId) {
+        let Some((reference, Some(rpc))) = self.bound(key, session) else {
+            return;
+        };
+        if rpc.busy() != Some(true) {
+            return;
+        }
+        let turn = (rpc.stored(), rpc.aborts());
+        let host = self.clone();
+        let key = key.to_owned();
+        tokio::spawn(async move {
+            let _ = host.interrupt_bound(&key, reference, rpc, Some(turn)).await;
+        });
+    }
+
     /// Abort Pi's current turn without discarding its queued steers. Once idle,
     /// Pi's state identifies the messages that need successor runs.
     async fn interrupt_bound(
@@ -2255,11 +2272,19 @@ impl PiHeadHost {
         key: &str,
         reference: String,
         rpc: Arc<PiRpc>,
+        limit_turn: Option<(u64, u64)>,
     ) -> Result<(), InterruptError> {
         let stops = self
             .stops_of(key, &rpc)
             .ok_or(InterruptError::TransportUnavailable)?;
         let mut handled = stops.lock().await;
+        // A second refusal may have waited here behind the first abort. Do not stop
+        // a later turn, or send another abort to one that is now idle.
+        if limit_turn
+            .is_some_and(|turn| rpc.busy() != Some(true) || (rpc.stored(), rpc.aborts()) != turn)
+        {
+            return Ok(());
+        }
         match rpc
             .call(
                 json!({"type": "abort"}),
@@ -2358,7 +2383,8 @@ impl Host for PiHeadHost {
                         .map(|supervisor| supervisor.data()),
                 ),
             },
-            ..Default::default()
+            max_steps: true,
+            max_output_tokens: true,
         }
     }
 
@@ -2812,6 +2838,7 @@ impl Host for PiHeadHost {
             key,
             reference,
             rpc.ok_or(InterruptError::TransportUnavailable)?,
+            None,
         )
         .await
     }

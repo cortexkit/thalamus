@@ -373,7 +373,15 @@ impl Runner {
             messages
         };
         let mut deliveries = self.entry_deliveries(&sends).map_err(unreadable!())?;
-        let (mut current, fresh_users, mut active_run) = self
+        let limit_marker = |message: &Value| {
+            session.harness == crate::pi_head::HARNESS
+                && (crate::pi_head::structured::empty_abort(message)
+                    || (message["message"]["stopReason"] == "error"
+                        && message["message"]["content"]
+                            .as_array()
+                            .is_some_and(Vec::is_empty)))
+        };
+        let (mut current, fresh_users, mut active_run, limit_stop) = self
             .store
             .snapshot(session_ref, |tx| {
                 let current = match &moving {
@@ -417,7 +425,17 @@ impl Runner {
                         fresh.insert(message.mid.clone());
                     }
                 }
-                Ok((current, fresh, active_run))
+                let limit_stop = if batch
+                    .messages
+                    .iter()
+                    .any(|message| limit_marker(&message.message))
+                {
+                    tx.step_refusal()?
+                        .filter(|refusal| refusal.pi_limit_stop(&session))
+                } else {
+                    None
+                };
+                Ok((current, fresh, active_run, limit_stop))
             })
             .map_err(unreadable!())?;
         // Turns the person types in their own app on a head are runs too (llm-runner,
@@ -502,6 +520,14 @@ impl Runner {
                 owner
             } else if let Some(removed) = restored(&m.mid) {
                 removed.run_id.clone()
+            } else if limit_stop
+                .as_ref()
+                .is_some_and(|stop| current.as_deref() == Some(&stop.run_id))
+                && limit_marker(&m.message)
+            {
+                // Pi records the refused continuation as an empty assistant entry.
+                // Preserve that native row without making it the run's last model step.
+                None
             } else if let Some(parent) = entry.parent_mid {
                 messages.get(parent).cloned()
             } else {

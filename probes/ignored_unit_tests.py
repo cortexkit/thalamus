@@ -254,6 +254,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_session_usage_does_not_decrease_on_undo",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_system_text_default_requires_the_provider_declaration",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_turn_directives_reads_wake_from_completed_text",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_stop_before_dispatch",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_cap_every_anthropic_request",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_end_a_cut_answer_without_continuing",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_allow_a_final_submit_and_skip_both_siblings",
     # Two real hosted heads restart independently after a change to their auth package.
     "thalamus-harness-module pi_hosted::tests::real::host_update_drain::real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",

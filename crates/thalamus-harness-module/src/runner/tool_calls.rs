@@ -218,15 +218,25 @@ fn pi_result<'a>(entry: &'a Value, id: &str) -> Option<&'a Value> {
 /// other reply's (`call_identity::CallKeys::pi`). `result` is the `toolResult` message Pi
 /// stored for the call, if any.
 /// - A call Pi never handed to execution never ran: `not_executed`, whatever Pi stored.
-/// - Otherwise its stored result decides: `failed` when Pi marked it an error, else
-///   `succeeded`.
+/// - Otherwise its stored result decides: the module's pre-dispatch limit refusal
+///   is `not_executed`; other errors are `failed`; a normal result is `succeeded`.
 /// - A call handed to execution with no stored result is still out, or its turn ended
 ///   without one: it may or may not have run, so it is `indeterminate`. The module's own
 ///   record of the call may already hold its outcome, but until Pi stores the result the
 ///   call stays open, as an OpenCode 2 call does until its reply is stored.
-pub(super) fn pi_outcome(keyed: bool, result: Option<&Value>) -> &'static str {
+pub(super) fn pi_outcome(keyed: bool, dispatched: bool, result: Option<&Value>) -> &'static str {
     match result {
         _ if !keyed => outcomes::NOT_EXECUTED,
+        Some(result)
+            if !dispatched
+                && result["isError"] == true
+                && result["content"]
+                    == json!([{
+                        "type": "text", "text": crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT,
+                    }]) =>
+        {
+            outcomes::NOT_EXECUTED
+        }
         Some(result) if result["isError"] == true => outcomes::FAILED,
         Some(_) => outcomes::SUCCEEDED,
         None => outcomes::INDETERMINATE,
@@ -593,7 +603,16 @@ impl Runner {
                 let id = block["id"].as_str().unwrap_or_default();
                 let name = block["name"].as_str().unwrap_or_default();
                 let keyed = keys.pi(&index, message, id)?;
-                let outcome = pi_outcome(keyed.is_some(), result.map(|(_, result)| result));
+                let dispatched_to = match &keyed {
+                    Some(keyed) => super::call_identity::dispatch_of(tx, keyed, id, true)?
+                        .map(|(module, _)| module),
+                    None => None,
+                };
+                let outcome = pi_outcome(
+                    keyed.is_some(),
+                    dispatched_to.is_some(),
+                    result.map(|(_, result)| result),
+                );
                 let mut call = RunToolCall::new(
                     id,
                     name,
@@ -610,12 +629,7 @@ impl Runner {
                     );
                     call.result_ordinal = Some(*at);
                 }
-                let recorded = match &keyed {
-                    Some(keyed) => super::call_identity::dispatch_of(tx, keyed, id, true)?
-                        .map(|(module, _)| module),
-                    None => None,
-                };
-                call.dispatched_to = recorded;
+                call.dispatched_to = dispatched_to;
                 call.call_key = keyed.map(|keyed| keyed.key);
                 calls.push(call);
             }
@@ -988,11 +1002,17 @@ mod tests {
     fn a_pi_calls_outcome_is_what_pi_stored_for_it() {
         let ok = json!({"role": "toolResult", "content": [], "isError": false});
         let error = json!({"role": "toolResult", "content": [], "isError": true});
-        assert_eq!(pi_outcome(true, Some(&ok)), outcomes::SUCCEEDED);
-        assert_eq!(pi_outcome(true, Some(&error)), outcomes::FAILED);
-        assert_eq!(pi_outcome(true, None), outcomes::INDETERMINATE);
+        assert_eq!(pi_outcome(true, true, Some(&ok)), outcomes::SUCCEEDED);
+        assert_eq!(pi_outcome(true, true, Some(&error)), outcomes::FAILED);
+        assert_eq!(pi_outcome(true, true, None), outcomes::INDETERMINATE);
+        let limited = json!({"isError":true, "content":[{"type":"text", "text":"not_executed_at_step_limit"}]});
+        assert_eq!(
+            pi_outcome(true, false, Some(&limited)),
+            outcomes::NOT_EXECUTED
+        );
+        assert_eq!(pi_outcome(true, true, Some(&limited)), outcomes::FAILED);
         for result in [None, Some(&ok), Some(&error)] {
-            assert_eq!(pi_outcome(false, result), outcomes::NOT_EXECUTED);
+            assert_eq!(pi_outcome(false, false, result), outcomes::NOT_EXECUTED);
         }
         let entry = json!({"type": "message", "id": "e2", "message": {"role": "toolResult",
             "toolCallId": "call_1", "content": [], "isError": false}});

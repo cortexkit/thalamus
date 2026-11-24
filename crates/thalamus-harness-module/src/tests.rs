@@ -640,7 +640,7 @@ fn manifest_declares_this_runner_to_routing() {
         serde_json::to_value(&limits["pi"]).unwrap(),
         serde_json::json!({
             "starts_sessions": cfg!(unix),
-            "capabilities": ["plans", "fork_answer", "submit_tool", "final_text"],
+            "capabilities": pi_routing_capabilities(),
             "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
             "explicit_providers": ["anthropic"],
         }),
@@ -758,7 +758,7 @@ fn routing_gateway_declaration_narrows_every_harness() {
             "pairs": [{"wire_api":"anthropic.messages", "auth_method":"oauth"}],
             "explicit_providers": ["anthropic"],
             "starts_sessions": cfg!(unix),
-            "capabilities": ["plans", "fork_answer", "submit_tool", "final_text"],
+            "capabilities": pi_routing_capabilities(),
         })
     );
     assert_eq!(
@@ -770,6 +770,17 @@ fn routing_gateway_declaration_narrows_every_harness() {
             "capabilities": ["plans", "fork_answer", "submit_tool", "final_text", "output_cap", "one_off"],
         })
     );
+}
+
+fn pi_routing_capabilities() -> Vec<&'static str> {
+    let mut expected = vec!["plans", "fork_answer", "submit_tool", "final_text"];
+    if cfg!(feature = "test-support") {
+        expected.push("output_cap");
+        if cfg!(unix) {
+            expected.push("one_off");
+        }
+    }
+    expected
 }
 
 /// The manifest covers the account choices relayed by Pi and advertises the build's

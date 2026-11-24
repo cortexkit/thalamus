@@ -1615,7 +1615,7 @@ impl Runner {
         }
         let refusal_error = refusal
             .as_ref()
-            .filter(|_| refusal_live)
+            .filter(|refusal| refusal_live && !refusal.pi_limit_stop(&session))
             .map(|refusal| (refusal.run_id.clone(), refusal.run_error(&session)));
         let mut refusal_reported = false;
         // Receipt reconciliation reads only the message named by an uncertain handoff.
@@ -2980,6 +2980,7 @@ impl Runner {
                 if max_steps.is_some_and(|max| {
                     completed_steps.get(&run.run_id).copied().unwrap_or(0) >= max
                 }) && super::run_params::reached(Some(1), &mine)
+                    && run.accepted_submits.is_empty()
                 {
                     // The run's last allowed step asked for more: it ends here, before
                     // OpenCode sends another request, with that step's calls (blocked
@@ -2998,7 +2999,24 @@ impl Runner {
                     let waiting = open_calls
                         .get(&run.run_id)
                         .is_some_and(|calls| !calls.is_empty());
-                    if waiting && !host_endings.contains_key(&run.run_id) && idle_stall_ms.is_none()
+                    // Pi also writes each result separately. It receives each refusal
+                    // before attempting its next step, which stops its turn. Do not
+                    // end the run while Pi is still recording those refusals.
+                    let pi_still_running = session.harness == crate::pi_head::HARNESS
+                        && (state != host::HostState::Idle
+                            || (refusal.as_ref().is_some_and(|refusal| {
+                                refusal.run_id == run.run_id && refusal.pi_limit_stop(&session)
+                            }) && self
+                                .store
+                                .read(session_ref, |tx| {
+                                    // Intake leaves the empty abort row outside the run.
+                                    // The RPC idle event can arrive before that intake.
+                                    tx.newest_entry_run(&session.lineage)
+                                })?
+                                .is_some_and(|run| run.is_some())));
+                    if (waiting || pi_still_running)
+                        && !host_endings.contains_key(&run.run_id)
+                        && idle_stall_ms.is_none()
                     {
                         None
                     } else {
@@ -3184,6 +3202,11 @@ impl Runner {
                 ended => ended,
             };
             if let Some((terminal, error)) = ended {
+                if refusal.as_ref().is_some_and(|refusal| {
+                    refusal.run_id == run.run_id && refusal.pi_limit_stop(&session)
+                }) {
+                    refusal_reported = true;
+                }
                 // A run a caller cancelled ends `cancelled` even when the host reports
                 // the abort as a failure; one that completed first stays completed.
                 let terminal = if run.cancel_requested && terminal != "completed" {
