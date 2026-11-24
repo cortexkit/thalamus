@@ -512,9 +512,9 @@ impl Tx<'_> {
         for send in &run.steers {
             self.join_run(id, send)?;
         }
-        // A run that completes with no assistant row of its host's gets the empty answer
-        // llm-runner §6 asks for, marked `runner_entry` so readers tell it from a model's
-        // own empty reply.
+        // A run that completes with no assistant row of its host's still names an answer,
+        // as llm-runner §6 requires of every completed run: an empty assistant entry,
+        // marked `runner_entry` so readers tell it from a model's own empty reply.
         if newly_completed {
             let session = self
                 .session::<crate::runner::SessionRecord>()?
