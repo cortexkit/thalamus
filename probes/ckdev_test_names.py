@@ -62,6 +62,9 @@ HARNESS_BINARY_CALLERS = {
     # copy against private configuration folders, to prove they read an old-format
     # configuration as a start would convert it, without writing to either folder.
     Path("crates/thalamus-harness-module/tests/managed_settings_commands.rs"),
+    # The pinned daemon launches the internal-disk copy as the module, to prove it starts
+    # on converted settings with and without the daemon's config gate.
+    Path("crates/thalamus-harness-module/tests/real_daemon_e2e/config_gate.rs"),
 }
 HARNESS_BINARY_STAGING = re.compile(
     r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus-harness"\)\);?\s*'
