@@ -38,7 +38,8 @@ async fn a_head_or_history_read_that_wakes_a_parked_host_leaves_the_expiry_as_it
         let after = f.runner.session(&key).unwrap().unwrap();
         assert!(!after.parked, "{method} didn't wake the host");
         assert_eq!(
-            after.last_activity, last_activity,
+            after.last_activity,
+            last_activity,
             "{method} counted as activity: the session now expires at {} rather than {expires_at}",
             after.last_activity + 3_600_000
         );

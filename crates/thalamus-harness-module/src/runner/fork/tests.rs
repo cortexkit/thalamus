@@ -449,7 +449,10 @@ async fn a_repeated_older_refresh_leaves_the_fork_callers_and_forks_as_they_are(
         .unwrap();
 
     let repeat = f.call(&owner, "session.refresh", older).await.unwrap();
-    assert_eq!(repeat, first, "a repeat is answered as it was the first time");
+    assert_eq!(
+        repeat, first,
+        "a repeat is answered as it was the first time"
+    );
     assert_eq!(
         callers(),
         Some(vec!["someone-else".to_owned()]),

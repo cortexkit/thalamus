@@ -290,8 +290,13 @@ const DELETE_RETRY_MAX_MS: u64 = 300_000;
 /// child delete does, so a host that keeps failing isn't asked once every pass.
 enum RecoverRetry {
     /// Started; the wait after the failure before it, if one failed.
-    Running { last_wait_ms: Option<u64> },
-    Waiting { next_at_ms: u64, wait_ms: u64 },
+    Running {
+        last_wait_ms: Option<u64>,
+    },
+    Waiting {
+        next_at_ms: u64,
+        wait_ms: u64,
+    },
 }
 
 impl Forks {

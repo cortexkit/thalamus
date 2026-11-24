@@ -1257,12 +1257,9 @@ async fn a_stored_legacy_answer_replays_while_another_asks_recovery_cannot_reach
         let runner = rig.runner.clone();
         let owner = rig.owner.clone();
         async move {
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                runner.fork_ask(&owner, &params),
-            )
-            .await
-            .expect("the stored answer waited on the host")
+            tokio::time::timeout(Duration::from_secs(30), runner.fork_ask(&owner, &params))
+                .await
+                .expect("the stored answer waited on the host")
         }
     };
     let answer = ask("Question?").await.unwrap();
@@ -1278,7 +1275,10 @@ async fn a_stored_legacy_answer_replays_while_another_asks_recovery_cannot_reach
 async fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !done() {
-        assert!(tokio::time::Instant::now() < deadline, "{what} never happened");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what} never happened"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
