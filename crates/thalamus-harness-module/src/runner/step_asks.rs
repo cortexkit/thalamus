@@ -83,10 +83,10 @@ impl Asks {
 impl Runner {
     /// Why the session's next model request must ask the module before it goes out, when
     /// something waits that only a step's answer delivers: `send`, `setup`, `view` or
-    /// `cache`, or `refused` for a length refusal its next request rides on again; or
-    /// `forks`, when the session can be forked and each of its requests is
-    /// therefore answered by the module. `unknown` when the store couldn't be read for
-    /// one of these, so the request asks and the step finds out.
+    /// `cache`, or `refused` for a length refusal its next request rides on again.
+    /// `unknown` when the store couldn't be read for one of these, so the request asks and
+    /// the step finds out. A session that can be forked has no reason of its own (see the
+    /// module's notes).
     pub(crate) fn step_asks(&self, session_ref: &str) -> Option<&'static str> {
         match self.send_waits_for_a_result(session_ref) {
             Ok(true) => return Some("send"),
