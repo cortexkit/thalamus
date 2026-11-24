@@ -56,16 +56,8 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         .unwrap();
     // Pi and Claude Code each list these two groups side by side, in this order.
     const STRUCTURED_GROUPS: &str = "\"structured_output\",\"submit_streamed_siblings\",";
-    let pi_shipping_wire = |cleared| {
-        let wire = describe_pi_with(cleared).to_string();
-        // Pin the shipping bytes even when `test-support` enables the extra Pi groups.
-        #[cfg(feature = "test-support")]
-        let wire = wire.replace(
-            "\"plan_notes\",\"head_sender\",\"turn_directives\",\"rich_ui_stamp\",\"system_text_default\",\"run_usage\",\"session_usage\",",
-            "",
-        );
-        wire.replace(STRUCTURED_GROUPS, "")
-    };
+    // A test build declares Pi's groups still waiting for their readers, so Pi's pins
+    // run only in the shipping build, whose bytes they record.
     let all_limits = host::RunLimitSupport {
         no_tools: true,
         max_output_tokens: true,
@@ -78,8 +70,20 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
             "opencode2-cleared",
             describe_opencode2_with(true).to_string(),
         ),
-        ("pi", pi_shipping_wire(false)),
-        ("pi-cleared", pi_shipping_wire(true)),
+        #[cfg(not(feature = "test-support"))]
+        (
+            "pi",
+            describe_pi_with(false)
+                .to_string()
+                .replace(STRUCTURED_GROUPS, ""),
+        ),
+        #[cfg(not(feature = "test-support"))]
+        (
+            "pi-cleared",
+            describe_pi_with(true)
+                .to_string()
+                .replace(STRUCTURED_GROUPS, ""),
+        ),
         // Structured results were declared on these hosts after the historical fixtures
         // were recorded; the fixtures pin the bytes the rest of each describe kept.
         (

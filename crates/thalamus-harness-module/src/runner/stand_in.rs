@@ -142,6 +142,12 @@ pub(crate) struct StandInHost {
     pub held: std::sync::atomic::AtomicBool,
     pub held_classification: Mutex<host::HeldClassification>,
     pub keyed_interrupts: Mutex<BTreeSet<String>>,
+    pub pause_next_interrupt: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// The sessions, by native id, whose history the host can't list
     /// (`Host::history_ids`), as a held host its holder can't reach.
     pub history_unreadable: Mutex<BTreeSet<String>>,
@@ -233,6 +239,7 @@ impl StandInHost {
             history_unreadable: Mutex::default(),
             pause_next_history: Mutex::default(),
             pause_next_state: Mutex::default(),
+            pause_next_interrupt: Mutex::default(),
             pause_next_model: Mutex::default(),
             pause_next_delete: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
@@ -756,6 +763,11 @@ impl host::Host for StandInHost {
     }
     /// Stop the running turn: its reply ends `aborted`, as Pi stores a stopped turn.
     async fn interrupt(&self, _key: &str, session: &SessionId) -> Result<(), InterruptError> {
+        let pause = self.pause_next_interrupt.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.send(());
+            let _ = resume.await;
+        }
         let n = self.tick();
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions

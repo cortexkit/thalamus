@@ -60,8 +60,8 @@ fn stored(runner: &Runner, binding: &Binding) -> (Option<Value>, Vec<Value>, Vec
         .unwrap()
 }
 
-/// Pi's `role.describe` declares no `retention` group, so a send to an adopted Pi head
-/// carrying `retention` is refused naming it before anything is done for the send: its
+/// Extending retention to Pi workers must not change listed heads: a send to an adopted
+/// head carrying `retention` is refused before anything is done for the send. Its
 /// prompt never reaches the plan's `pre_user` hook (Magic Context here), and no send
 /// record or run is stored. The same send without the member is then accepted under the
 /// same key, passing the hook once: the head takes sends, and the refusal left no record
@@ -69,7 +69,6 @@ fn stored(runner: &Runner, binding: &Binding) -> (Option<Value>, Vec<Value>, Vec
 #[tokio::test]
 async fn a_pi_head_refuses_a_sends_retention_before_anything_is_done_for_it() {
     use crate::pi_head::open::tests as pi;
-    assert!(!GROUPS_PI.contains(&groups::RETENTION));
     let f = pi::fixture();
     let mc = Arc::new(crate::runner::test_providers::Mc::default());
     pi::subscribe_pre_user(&f, &mc);
@@ -105,8 +104,9 @@ async fn a_pi_head_refuses_a_sends_retention_before_anything_is_done_for_it() {
 }
 
 /// A send from the scope's owner, with the folder a new session needs, that would create a
-/// Pi session (no Pi has attached it) is refused naming `retention` too, and stores no
+/// Pi session is refused when the build does not declare retention, and stores no
 /// session, send record or run.
+#[cfg(not(feature = "test-support"))]
 #[tokio::test]
 async fn a_send_creating_a_pi_session_is_refused_for_its_retention() {
     use crate::pi_head::open::tests as pi;

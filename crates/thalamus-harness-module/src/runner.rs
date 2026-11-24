@@ -358,6 +358,18 @@ pub const GROUPS_PI: &[&str] = &[
     groups::RUN_USAGE,
     #[cfg(feature = "test-support")]
     groups::SESSION_USAGE,
+    // Delivery groups proved on real Pi (`pi_hosted/tests/real/delivery_groups.rs`),
+    // declared for shipping once their readers pass the recorded samples.
+    #[cfg(feature = "test-support")]
+    groups::RETRACT,
+    #[cfg(feature = "test-support")]
+    groups::INTERRUPT,
+    #[cfg(feature = "test-support")]
+    groups::USER_COMMANDS,
+    #[cfg(feature = "test-support")]
+    groups::STREAMING,
+    #[cfg(feature = "test-support")]
+    groups::RETENTION,
     groups::PLANS,
     groups::ADOPT,
     groups::QUEUE,
@@ -586,6 +598,12 @@ fn note_taking_delivery_modes(cleared: bool) -> Vec<String> {
     .to_vec()
 }
 pub const OPS_PI: &[&str] = &[
+    #[cfg(feature = "test-support")]
+    ops::SESSION_RETRACT,
+    #[cfg(feature = "test-support")]
+    ops::SESSION_USER_COMMAND,
+    #[cfg(feature = "test-support")]
+    ops::SESSION_USER_COMMAND_STATUS,
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
     ops::SESSION_ADOPT,
@@ -1044,7 +1062,10 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
 const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
-pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[(groups::INTERRUPT, "H9a/H14")];
+pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
+    #[cfg(not(feature = "test-support"))]
+    (groups::INTERRUPT, "H9a/H14"),
+];
 
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
 /// OpenCode 2's and Claude Code's for their sessions, and the fallback list, [`GROUPS`],
@@ -1152,7 +1173,7 @@ fn describe_pi_with(cleared: bool) -> Value {
 }
 
 fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
-    cortexkit_role_llm_runner::describe::RoleDescribe::new(
+    let described = cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
             as_declared(OPS_PI),
@@ -1169,7 +1190,12 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
     // `pre_user` runs on every prompt the runner writes and every message the person
     // types into Pi (the extension's input hook), as on OpenCode. Pi heads are started by
     // their own Pi attaching, never by `harness.host_start`, so they list no extension.
-    .with_step_hooks(STEP_HOOKS.iter().copied())
+    .with_step_hooks(STEP_HOOKS.iter().copied());
+    if declares_group(crate::pi_head::HARNESS, groups::RETENTION) {
+        described.with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
+    } else {
+        described
+    }
 }
 
 /// The `role.describe` of the module serving Claude Code sessions. It calls no step hook:
@@ -1742,6 +1768,10 @@ pub(crate) struct SendRecord {
     /// The exact surviving turn this send must stop before it can start its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt_target: Option<send::InterruptTarget>,
+    /// Accepting an interrupt against an active run starts its stop, even while the
+    /// new run remains pending. This stays true after the stop intent is settled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt_started: bool,
     /// The model the run this send starts runs under, on a harness declaring
     /// `head_selection`: the send's own model, else the session's selection when the send
     /// was accepted. Its delivery asks the host to run under it.

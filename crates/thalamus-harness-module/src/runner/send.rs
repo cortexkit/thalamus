@@ -2746,6 +2746,7 @@ impl Runner {
             structured_request: structured_request.clone(),
             routing_checked: None,
             interrupt_target,
+            interrupt_started: interrupting,
             model: (!joins).then(|| run_model.clone()).flatten(),
             notice_maps: marks.notice,
             marks,
@@ -2773,6 +2774,7 @@ impl Runner {
         let joins = joins && !blocked;
         let interrupting = interrupting && !blocked;
         if blocked {
+            send.interrupt_started = false;
             send.interrupt_target = None;
         }
         let now = self.now();
@@ -3175,6 +3177,21 @@ impl Runner {
         Ok(())
     }
 
+    /// The stop key of the interrupting send whose prompt hasn't been offered to Pi.
+    /// The intent is durable so that a recovered tool call or step sees the same fence.
+    pub(crate) fn pending_pi_interrupt(&self, reference: &str) -> Result<Option<String>, Error> {
+        if !super::declares_group(crate::pi_head::HARNESS, groups::INTERRUPT) {
+            return Ok(None);
+        }
+        self.store.snapshot(reference, |tx| {
+            Ok(tx
+                .live_sends::<SendRecord>()?
+                .into_iter()
+                .find(|send| send.interrupt_target.is_some())
+                .map(|send| format!("interrupt-send:{}", send.delivery_id)))
+        })
+    }
+
     /// Settle the stop while the caller holds the send gate, before offering the prompt.
     pub(super) async fn settle_send_interrupt(
         &self,
@@ -3518,6 +3535,11 @@ impl Runner {
         else {
             return Ok(json!("not_pending"));
         };
+        // Stopping the old run is the interrupting send's first act. It is already
+        // underway while a running tool finishes, even though the new run is pending.
+        if send.interrupt_started || send.interrupt_target.is_some() {
+            return Ok(json!("already_started"));
+        }
         let run: Option<RunRecord> = self.store.read(&session_ref, |tx| tx.run(&send.run_id))?;
         let starts_run = run.as_ref().is_some_and(|r| r.send_id == send.send_id);
         if starts_run && run.as_ref().is_some_and(|r| r.state != "pending") {

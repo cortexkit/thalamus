@@ -411,6 +411,10 @@ impl HeadTools {
             Err((_, claimed)) if claimed != *asked => return Err(KEY_CONFLICT),
             Err((already, _)) => return Ok(self.answer_of_wait(&map_key, already, until).await),
         };
+        if let Some(reply) = self.interrupt_tool_answer(reference) {
+            self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
+            return Ok(Some(reply));
+        }
         // A call in a host message the store lacked when a restore's repair checked the
         // session may have been sent before the restore, whose record went with it: it is
         // answered that it may have run, and never sent (design §6, restore step 6).
@@ -642,6 +646,16 @@ impl HeadTools {
             },
         );
         Ok((settled, answer, cancelled))
+    }
+
+    pub(super) fn keyed_answers_of(&self, reference: &str) -> Vec<watch::Receiver<Option<Value>>> {
+        self.keyed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((found, _), _)| found == reference)
+            .map(|(_, call)| call.answer.clone())
+            .collect()
     }
 
     /// Stop waiting on `answer` for the call `map_key` names.

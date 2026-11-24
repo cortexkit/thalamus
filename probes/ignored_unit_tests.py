@@ -218,6 +218,12 @@ LOCAL_HOST_BINARY = {
     # attached again, and `pi-head remove` stops it with no Pi left.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",
     "thalamus-harness-module pi_hosted::tests::real::send_answers_early::real_hosted_pi_first_send_answers_pending_then_runs_the_turn",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_retract_withdraws_only_the_pending_submission",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_user_command_replies_are_private_to_the_owner_relay",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_stream_resumes_strictly_after_a_read_head",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_retention_expires_a_worker_and_does_not_expire_a_listed_head",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_waits_for_a_running_tool_and_starts_its_own_turn",
+    "thalamus-harness-module pi_hosted::tests::real::delivery_groups::real_pi_interrupt_reconciles_a_waiting_steer",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered",
     # The same setup, with the module controlling the hosted Pi over Pi's RPC mode: a turn's
     # busy and idle come from Pi's own events, Stop ends the turn cancelled and preserves

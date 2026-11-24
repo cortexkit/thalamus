@@ -16,6 +16,7 @@ async fn finish(
     key: &str,
     session: &str,
     bound: Duration,
+    on_written: impl FnOnce() + Send,
 ) -> Result<(), RpcError> {
     tokio::time::timeout(bound, async {
         let state = link.state().await?;
@@ -25,6 +26,7 @@ async fn finish(
             ));
         }
         link.write_once(&format!("{key}-abort"), "abort").await?;
+        on_written();
         loop {
             let state = link.state().await?;
             if state["sessionId"].as_str() != Some(session) {
@@ -51,8 +53,13 @@ impl PiRpc {
         let _ = self.held.set(holder);
     }
 
-    pub(crate) async fn stop_turn_keyed(&self, key: &str, session: &str) -> Result<(), RpcError> {
-        let result = finish(self, key, session, ABORT_DEADLINE).await;
+    pub(crate) async fn stop_turn_keyed(
+        &self,
+        key: &str,
+        session: &str,
+        on_written: impl FnOnce() + Send,
+    ) -> Result<(), RpcError> {
+        let result = finish(self, key, session, ABORT_DEADLINE, on_written).await;
         if result.is_err() {
             tracing::warn!(target:"pi_hosted",head=%self.name,"a deferred Stop is still pending; its abort will not be sent twice");
         }
@@ -155,6 +162,7 @@ mod tests {
             "intent",
             "fixed-session",
             Duration::from_secs(1),
+            || {},
         )
         .await
         .unwrap();
@@ -174,6 +182,7 @@ mod tests {
             "intent",
             "fixed-session",
             Duration::from_secs(1),
+            || {},
         )
         .await
         .unwrap();
@@ -191,7 +200,8 @@ mod tests {
                 &Pipe(native.clone()),
                 "intent",
                 "fixed-session",
-                Duration::from_secs(1)
+                Duration::from_secs(1),
+                || {},
             )
             .await,
             Err(RpcError::Closed)
@@ -210,7 +220,8 @@ mod tests {
                 &Pipe(native.clone()),
                 "intent",
                 "fixed-session",
-                Duration::from_secs(1)
+                Duration::from_secs(1),
+                || {},
             )
             .await,
             Err(RpcError::Refused(_))
@@ -232,6 +243,7 @@ mod tests {
                     "intent",
                     "fixed-session",
                     Duration::from_secs(1),
+                    || {},
                 )
                 .await
             }

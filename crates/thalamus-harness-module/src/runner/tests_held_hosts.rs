@@ -190,6 +190,75 @@ async fn an_interrupt_recorded_before_a_restart_does_not_abort_after_its_run_end
     interrupt_recorded_before_restart(true).await;
 }
 
+/// Interrupt admission has already started the stop before the successor is handed
+/// over. Neither a wait inside the stop nor the gap after it makes the send retractable.
+#[tokio::test]
+async fn an_interrupt_cannot_be_retracted_while_its_stop_or_handoff_waits() {
+    let f = held_fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let first = f
+        .call(&binding, "session.send", send("long turn", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    assert_eq!(run_state(&f, &first["run_id"]), "active");
+
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let (tool_settled, let_stop) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_interrupt.lock().unwrap() = Some((stopping, let_stop));
+    let (offering, offered) = tokio::sync::oneshot::channel();
+    let (give_prompt, let_offer) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_delivery.lock().unwrap() = Some((offering, let_offer));
+    let task = tokio::spawn({
+        let runner = f.runner.clone();
+        let binding = binding.clone();
+        async move {
+            let mut interrupt = send("take over", "interrupt");
+            interrupt["delivery"] = json!("interrupt");
+            runner.send(&binding, interrupt).await
+        }
+    });
+    let wait = |entered| tokio::time::timeout(std::time::Duration::from_secs(5), entered);
+    wait(stopped).await.unwrap().unwrap();
+    let pending = f
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id":"interrupt"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let retract = json!({"submission_id": pending["submission_id"]});
+    assert_eq!(
+        f.call(&binding, "session.retract", retract.clone())
+            .await
+            .unwrap(),
+        "already_started"
+    );
+    assert_eq!(f.host.session(|session| session.interrupts), 0);
+    tool_settled.send(()).unwrap();
+    wait(offered).await.unwrap().unwrap();
+    assert_eq!(f.host.session(|session| session.interrupts), 1);
+    assert!(send_record(&f, "interrupt").interrupt_target.is_none());
+    assert_eq!(
+        f.call(&binding, "session.retract", retract).await.unwrap(),
+        "already_started"
+    );
+    give_prompt.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    f.observe(&reference).await;
+    assert_eq!(run_state(&f, &first["run_id"]), "cancelled");
+    assert_eq!(run_state(&f, &pending["run_id"]), "active");
+    assert_eq!(f.host.session(|session| session.interrupts), 1);
+}
+
 async fn interrupt_recorded_before_restart(target_ends: bool) {
     let mut f = held_fixture();
     let binding = owner();

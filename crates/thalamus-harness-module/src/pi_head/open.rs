@@ -174,6 +174,8 @@ impl Endpoint {
             host.ledger(),
             Some(host.clone() as Arc<dyn crate::runner::host::Host>),
         );
+        tools.fence_pi_interrupts();
+        host.set_interrupt_tools(&tools);
         Arc::new_cyclic(|this: &std::sync::Weak<Self>| {
             let endpoint = this.clone();
             let weak_host = Arc::downgrade(&host);
@@ -795,7 +797,15 @@ impl Endpoint {
                         .unwrap_or_else(|p| p.into_inner())
                         .contains(reference))
                     .then_some("fresh");
-                    if let Some(why) = fresh.or_else(|| self.runner.step_asks(reference)) {
+                    let interrupt = self
+                        .runner
+                        .pending_pi_interrupt(reference)
+                        .map(|intent| intent.map(|_| "interrupt"))
+                        .unwrap_or(Some("unknown"));
+                    if let Some(why) = interrupt
+                        .or(fresh)
+                        .or_else(|| self.runner.step_asks(reference))
+                    {
                         answer["step_asks"] = json!(why);
                     }
                 }
@@ -983,6 +993,14 @@ impl Endpoint {
         // Each phase of the answer is timed and logged once, however it returns, under
         // Pi's own session id as the render line is.
         let mut phases = crate::logging::StepPhases::new(session, true);
+        if let Some(op_id) = self
+            .runner
+            .pending_pi_interrupt(reference)
+            .map_err(|_| "shim_unavailable")?
+        {
+            self.host.wait_for_interrupt_abort(reference, &op_id).await;
+            return Ok(json!({"refused": "run_cancelled"}));
+        }
         // Pi wrote the request's entries to its journal before it asked: they are taken
         // in first, so the request renders from a history that holds them. A journal
         // that can't be taken in refuses the request, which never goes out without it.

@@ -64,8 +64,11 @@ async fn first_send(delivery: &str) {
         assert!(reply.get("run_id").is_none(), "{text}");
     }
     assert!(reply.get("delivered").is_none(), "{text}");
-    // Pi doesn't declare `retract`, so its pending replies name no submission (llm-runner §9).
-    assert!(reply.get("submission_id").is_none(), "{text}");
+    assert_eq!(
+        reply["submission_id"].is_string(),
+        cfg!(feature = "test-support"),
+        "{text}"
+    );
     if let Some(dir) =
         std::env::var_os("THALAMUS_SEND_EARLY_RECORD_DIR").filter(|_| delivery == "steer")
     {

@@ -223,6 +223,9 @@ impl Endpoint {
                             .forget();
                     }
                 }
+                if let Some(answer) = self.tools.interrupt_tool_answer(reference) {
+                    return Ok(Some(answer));
+                }
                 self.runner
                     .accept_journal_submit(reference, &run.run_id, key, mid, position, args)
                     .await

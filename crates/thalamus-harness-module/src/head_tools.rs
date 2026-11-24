@@ -142,6 +142,8 @@ pub(crate) struct HeadTools {
     carrier: &'static str,
     calling: CallLanes,
     unnamed: notices::Unnamed,
+    /// Pi's interrupting sends fence new calls while waiting for already claimed ones.
+    pi_interrupts: std::sync::atomic::AtomicBool,
 }
 
 impl HeadTools {
@@ -168,6 +170,7 @@ impl HeadTools {
             carrier: crate::MODULE_ID,
             calling: Arc::default(),
             unnamed: Arc::default(),
+            pi_interrupts: std::sync::atomic::AtomicBool::new(false),
         });
         tools.resume();
         tools.keep_letting_go();
@@ -190,6 +193,45 @@ impl HeadTools {
                 tools.let_go().await;
             }
         });
+    }
+
+    pub(crate) fn fence_pi_interrupts(&self) {
+        self.pi_interrupts.store(true, Ordering::Relaxed);
+    }
+
+    /// A claim is inserted before this check, so the stop either sees the claim in its
+    /// wait set or the claim sees the durable interrupt and never reaches the provider.
+    pub(crate) fn interrupt_tool_answer(&self, reference: &str) -> Option<Value> {
+        if !self.pi_interrupts.load(Ordering::Relaxed) {
+            return None;
+        }
+        match self.runner.pending_pi_interrupt(reference) {
+            Ok(None) => None,
+            Ok(Some(_)) => Some(json!({"result": Outcome::ProviderError {
+                code: "call_not_run".into(),
+                message: "The turn was stopped before the call ran.".into(),
+                detail: Value::Null,
+            }, "step_asks": "interrupt"})),
+            Err(_) => Some(json!({"accepted": false, "reason": "shim_unavailable"})),
+        }
+    }
+
+    /// Wait on the provider calls already claimed by Pi. These are the same answers
+    /// the extension waits for; the call lane and the extension retain their normal
+    /// deadlines and the stop does not cancel or extend either one.
+    pub(crate) async fn wait_before_pi_interrupt(&self, reference: &str, session: &str) {
+        let mut answers = self.keyed_answers_of(reference);
+        answers.extend(
+            self.running
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|((found, _), _)| found == session)
+                .map(|(_, call)| call.answer.clone()),
+        );
+        for mut answer in answers {
+            let _ = answer.wait_for(Option::is_some).await;
+        }
     }
 
     /// Forget and close the lane of every session the runner no longer serves: one it
@@ -502,6 +544,10 @@ impl HeadTools {
         };
         if let Some(already) = already {
             return Ok(self.settle(running_key, already).await);
+        }
+        if let Some(reply) = self.interrupt_tool_answer(reference) {
+            self.unclaim(&running_key, &settled, &answer, reply.clone());
+            return Ok(reply);
         }
         let (lane, tool, handle) = match self.admit(reference, session, value).await {
             Ok(Admitted::Run { lane, tool, handle }) => (lane, tool, handle),

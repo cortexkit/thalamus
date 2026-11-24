@@ -174,6 +174,8 @@ struct Attached {
     /// module made, or [`PiHeadHost::after_abort`]), holding how many of that Pi's aborted
     /// turns ([`PiRpc::aborts`]) were dealt with, so each is dealt with once.
     stops: Arc<tokio::sync::Mutex<u64>>,
+    /// The last keyed abort the holder wrote to this attachment's stdin.
+    abort_written: tokio::sync::watch::Sender<Option<String>>,
     /// Run-starting deliveries waiting for Pi to take their run's model, oldest first:
     /// each waits until those before it went out, so runs start in the order sent.
     switching: Vec<String>,
@@ -272,6 +274,7 @@ pub struct PiHeadHost {
     /// Told the runner session reference whose Pi changed state, so the runner looks
     /// again: a run starts, ends or is cancelled from what it sees.
     listener: std::sync::RwLock<Option<StateListener>>,
+    interrupt_tools: std::sync::OnceLock<std::sync::Weak<crate::head_tools::HeadTools>>,
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
@@ -462,6 +465,7 @@ impl PiHeadHost {
             signals: Mutex::new(BTreeMap::new()),
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
+            interrupt_tools: std::sync::OnceLock::new(),
             models: Arc::new(Mutex::new(BTreeMap::new())),
             replays_closed: Arc::default(),
             forks: Arc::default(),
@@ -527,6 +531,31 @@ impl PiHeadHost {
 
     pub fn set_liveness(&self, liveness: Arc<dyn open::Liveness>) {
         *self.liveness.write().unwrap() = Some(liveness);
+    }
+
+    pub(crate) fn set_interrupt_tools(&self, tools: &Arc<crate::head_tools::HeadTools>) {
+        let _ = self.interrupt_tools.set(Arc::downgrade(tools));
+    }
+
+    /// Let Pi's context hook unwind once the holder has written the abort. Pi 1.6.0's
+    /// `AgentSession.abort()` (core/agent-session.js) waits for idle, which the context
+    /// hook cannot reach while its request is still held here.
+    async fn wait_for_interrupt_abort(&self, reference: &str, op_id: &str) {
+        let written = self
+            .attached
+            .lock()
+            .unwrap()
+            .values()
+            .find(|current| current.reference == reference)
+            .map(|current| current.abort_written.subscribe());
+        if let Some(mut written) = written {
+            // Leave time for the extension to receive the refusal before its 30 s step deadline.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                written.wait_for(|key| key.as_deref() == Some(op_id)),
+            )
+            .await;
+        }
     }
 
     /// Who hears that a session's Pi changed state: given the runner session reference.
@@ -626,6 +655,7 @@ impl PiHeadHost {
                 next_order,
                 handing: Arc::default(),
                 stops: Arc::default(),
+                abort_written: tokio::sync::watch::channel(None).0,
                 switching: Vec::new(),
                 refused: BTreeMap::new(),
                 answers_forks: false,
@@ -2398,7 +2428,7 @@ impl Host for PiHeadHost {
         op_id: &str,
         expected: &thalamus_harness::process_identity::ProcessIdentity,
     ) -> Result<(), InterruptError> {
-        let (token, rpc) = {
+        let (token, rpc, reference, abort_written) = {
             let attached = self.attached.lock().unwrap();
             let current = attached
                 .get(key)
@@ -2408,7 +2438,12 @@ impl Host for PiHeadHost {
                 .rpc
                 .as_ref()
                 .ok_or(InterruptError::TransportUnavailable)?;
-            (token.clone(), rpc.clone())
+            (
+                token.clone(),
+                rpc.clone(),
+                current.reference.clone(),
+                current.abort_written.clone(),
+            )
         };
         {
             let hosted = self.hosted.lock().unwrap();
@@ -2435,21 +2470,24 @@ impl Host for PiHeadHost {
         let stops = self
             .stops_of(key, &rpc)
             .ok_or(InterruptError::TransportUnavailable)?;
+        if op_id.starts_with("interrupt-send:") {
+            if let Some(tools) = self
+                .interrupt_tools
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                tools.wait_before_pi_interrupt(&reference, &session.0).await;
+            }
+        }
         let mut handled = stops.lock().await;
-        rpc.stop_turn_keyed(op_id, &session.0)
-            .await
-            .map_err(|_| InterruptError::TransportUnavailable)?;
+        rpc.stop_turn_keyed(op_id, &session.0, || {
+            abort_written.send_replace(Some(op_id.to_owned()));
+        })
+        .await
+        .map_err(|_| InterruptError::TransportUnavailable)?;
         *handled = rpc.aborts();
         drop(handled);
-        self.state_changed(
-            &self
-                .attached
-                .lock()
-                .unwrap()
-                .get(key)
-                .map(|current| current.reference.clone())
-                .unwrap_or_default(),
-        );
+        self.state_changed(&reference);
         Ok(())
     }
     /// A session whose entries live in the session file of a Pi this module hosts, adopted
@@ -2658,6 +2696,10 @@ impl Host for PiHeadHost {
         true
     }
 
+    /// Pi 1.6.0's RPC `abort` ends the turn without clearing its pending steer queue
+    /// (`modes/rpc/rpc-mode.js`, `core/agent-session.js`). The runner replays those
+    /// steers before the interrupting message, as OpenCode does, but Pi takes them
+    /// in a new turn: their receipts must name that run, not the cancelled one.
     fn untaken_steers(
         &self,
         key: &str,

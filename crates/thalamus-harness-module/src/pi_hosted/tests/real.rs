@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 use thalamus_harness::process_identity::read_identity;
 
+mod delivery_groups;
 mod host_unavailable;
 mod on_demand;
 mod on_demand_restart;
@@ -2518,9 +2519,12 @@ async fn promoted_send_joins_the_turn(delivery: Value) {
     .await
     .unwrap_or_else(|refusal| panic!("the queued send was refused: {refusal:?}"));
     assert_eq!(queued["state"], "pending", "{queued}");
-    // Pi doesn't declare `retract`, so a pending reply names no submission (llm-runner §9);
-    // "Send now" names the send by its `send_id`.
-    assert!(queued.get("submission_id").is_none(), "{queued}");
+    // "Send now" uses the send_id regardless of whether the runner also offers retract.
+    assert_eq!(
+        queued["submission_id"].is_string(),
+        cfg!(feature = "test-support"),
+        "{queued}"
+    );
     let pending = open_tests::call_as(
         &runner,
         &phone,

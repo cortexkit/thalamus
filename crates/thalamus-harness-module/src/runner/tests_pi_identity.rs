@@ -64,6 +64,16 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "run_usage",
         #[cfg(feature = "test-support")]
         "session_usage",
+        #[cfg(feature = "test-support")]
+        "retract",
+        #[cfg(feature = "test-support")]
+        "interrupt",
+        #[cfg(feature = "test-support")]
+        "user_commands",
+        #[cfg(feature = "test-support")]
+        "streaming",
+        #[cfg(feature = "test-support")]
+        "retention",
         "plans",
         "adopt",
         "queue",
@@ -136,6 +146,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
     assert_eq!(served, required);
     assert_eq!(value["fork_idle_s"], 600);
     assert!(value.get("extensions").is_none());
+    #[cfg(not(feature = "test-support"))]
     assert_eq!(
         PI_GROUP_OMISSIONS
             .iter()
@@ -143,6 +154,8 @@ fn pi_describe_lists_exactly_the_head_groups() {
             .collect::<Vec<_>>(),
         ["interrupt"]
     );
+    #[cfg(feature = "test-support")]
+    assert!(PI_GROUP_OMISSIONS.is_empty());
 }
 
 /// A host whose sessions are kept across a restart declares `restart_survival` on top
