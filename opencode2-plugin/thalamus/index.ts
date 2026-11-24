@@ -1539,9 +1539,7 @@ export function createThalamus({
       kept.set(sessionID, cached);
       return { rows: cached.rows, texts: cached.texts, cached: true };
     }
-    const answer = await call("/oc2/rows", { session_id: sessionID, marker });
-    const texts = answer?.row_texts;
-    if (!Array.isArray(texts) || !texts.every((text) => typeof text === "string")) throw failure("thalamus_rows_unavailable");
+    const texts = await rowTexts(sessionID, marker);
     let rows: StoredRow[];
     try {
       rows = texts.map((text) => JSON.parse(text) as StoredRow);
@@ -1552,6 +1550,30 @@ export function createThalamus({
     kept.set(sessionID, { marker, view, rows, texts });
     if (kept.size > KEPT_BELOW_SESSIONS) kept.delete(kept.keys().next().value!);
     return { rows, texts, cached: false };
+  }
+
+  // The texts of the rows kept below `marker`, read a page at a time: one answer holding a
+  // large session's rows could pass what the module's link to OpenCode carries in one
+  // message. A page that answers `rows_changed` means the view moved between pages, so the
+  // rows are read again from the first.
+  async function rowTexts(sessionID: string, marker: string): Promise<string[]> {
+    for (let restart = 0; restart < 3; restart++) {
+      const texts: string[] = [];
+      let set: string | undefined;
+      for (;;) {
+        const page = set === undefined ? { from: texts.length } : { from: texts.length, set };
+        const answer = await call("/oc2/rows", { session_id: sessionID, marker, page });
+        if (answer?.refused === "rows_changed") break;
+        const part = answer?.row_texts;
+        if (!Array.isArray(part) || !part.every((text) => typeof text === "string")) throw failure("thalamus_rows_unavailable");
+        texts.push(...part);
+        set = typeof answer.set === "string" ? answer.set : undefined;
+        if (answer.next === undefined) return texts;
+        // Each page must move on, so a wrong answer can't keep the request waiting.
+        if (part.length === 0 || answer.next !== texts.length || set === undefined) throw failure("thalamus_rows_unavailable");
+      }
+    }
+    throw failure("thalamus_rows_unavailable");
   }
 
   // OpenCode writes a compaction marker only when the module asks it to (the module

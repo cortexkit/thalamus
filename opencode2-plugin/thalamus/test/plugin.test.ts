@@ -818,6 +818,43 @@ test("rows kept below a marker are read again when a new view applies under the 
   assert.equal(endpoint.calls.filter((c) => c.path === "/oc2/rows").length, 2, "the new view read its rows");
 });
 
+// A large session's rows come a page at a time; the request is the same as from one
+// answer. A page refused as `rows_changed` (the view moved between pages) reads them
+// again from the first.
+test("rows kept below a marker read in pages build the same request as one answer", async () => {
+  const keptRowText = '{"id":"msg_k","type":"user","text":"Kept by the wider view."}';
+  const widerPlan = {
+    items: [{ item: "entry", mid: "msg_k", parts: [{ id: "0", prefix: true, tag: 4 }] }, ...markerPlan.items],
+    drop: {}, through: "msg_a", last_tag: 5,
+  };
+  const render = async (rows: unknown) => {
+    const endpoint = module({ "/oc2/surface": { ...plan, plan: widerPlan, view_version: 1 }, "/oc2/rows": rows, "/oc2/step/rendered": {}, "/oc2/step/refused": {} });
+    const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+    const request = markerRequest();
+    await thalamus.context(afterMarker(), request);
+    return { sent: JSON.stringify(request.messages), pages: endpoint.calls.filter((c) => c.path === "/oc2/rows").map((c) => c.body.page) };
+  };
+  const whole = await render({ row_texts: [keptRowText, failedRowText] });
+  const paged = await render((body: { page: { from: number; set?: string } }) => body.page.from === 0
+    ? { row_texts: [keptRowText], set: "s1", next: 1 }
+    : { row_texts: [failedRowText], set: "s1" });
+  assert.equal(paged.sent, whole.sent);
+  assert.deepEqual(paged.pages, [{ from: 0 }, { from: 1, set: "s1" }]);
+  let moved = false;
+  const again = await render((body: { page: { from: number; set?: string } }) => {
+    if (body.page.from === 0) return { row_texts: [keptRowText], set: moved ? "s2" : "s1", next: 1 };
+    if (body.page.set === "s1") {
+      moved = true;
+      return { refused: "rows_changed" };
+    }
+    return { row_texts: [failedRowText], set: "s2" };
+  });
+  assert.equal(again.sent, whole.sent);
+  assert.deepEqual(again.pages, [{ from: 0 }, { from: 1, set: "s1" }, { from: 0 }, { from: 1, set: "s2" }]);
+  // A page that doesn't move on refuses the request.
+  await assert.rejects(render({ row_texts: [], set: "s1", next: 0 }), { code: "thalamus_rows_unavailable" });
+});
+
 test("a request reports whether counting on gives its parts the plan's numbers, and a difference once", async () => {
   // A reply that failed while reasoning: OpenCode sends its reasoning as plain text. The
   // module knows the item as reasoning, which takes no number; counted from the request

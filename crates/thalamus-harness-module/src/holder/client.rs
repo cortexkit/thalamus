@@ -523,6 +523,31 @@ pub async fn mutate_once(
     }
 }
 
+/// The status and base64 body of a plugin answer, as one `PluginResponse` line carries
+/// them. An answer whose line would pass the holder's limit ([`protocol::MAX_LINE`]) is
+/// replaced by a refusal: the holder closes the connection on such a line, which drops the
+/// module's link to every session, and the plugin, taking the cut as an outage, would ask
+/// again and close it again. Refused, the plugin's call fails at once.
+fn plugin_answer(status: u16, body: &[u8]) -> (u16, String) {
+    use base64::Engine;
+    // Room for the rest of the line: the message's fields, headers and quoting.
+    const ENVELOPE: usize = 64 << 10;
+    let encoded = body.len().div_ceil(3) * 4;
+    if encoded + ENVELOPE > protocol::MAX_LINE {
+        tracing::warn!(target: "holder", status, bytes = body.len(),
+            "a plugin answer is too large for the holder's line; refused instead");
+        let refusal = br#"{"error":"answer_too_large"}"#;
+        return (
+            413,
+            base64::engine::general_purpose::STANDARD.encode(refusal),
+        );
+    }
+    (
+        status,
+        base64::engine::general_purpose::STANDARD.encode(body),
+    )
+}
+
 /// An answer to plugin request `id`, fenced at `generation`, on a connection of its own.
 /// Answers whether the holder took it.
 pub async fn plugin_response_once(
@@ -532,8 +557,8 @@ pub async fn plugin_response_once(
     status: u16,
     body: &[u8],
 ) -> Result<bool, ClientError> {
-    use base64::Engine;
     let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
+    let (status, body) = plugin_answer(status, body);
     protocol::send(
         &mut writer,
         &ToHolder::PluginResponse {
@@ -543,7 +568,7 @@ pub async fn plugin_response_once(
             generation,
             status,
             headers: vec![("content-type".into(), "application/json".into())],
-            body: base64::engine::general_purpose::STANDARD.encode(body),
+            body,
         },
     )
     .await?;
@@ -844,7 +869,7 @@ impl AttachmentWriter {
         status: u16,
         body: &[u8],
     ) -> Result<(), ClientError> {
-        use base64::Engine;
+        let (status, body) = plugin_answer(status, body);
         let message = ToHolder::PluginResponse {
             protocol: None,
             proof: None,
@@ -852,7 +877,7 @@ impl AttachmentWriter {
             generation: self.generation,
             status,
             headers: vec![("content-type".into(), "application/json".into())],
-            body: base64::engine::general_purpose::STANDARD.encode(body),
+            body,
         };
         Ok(protocol::send(&mut self.writer, &message).await?)
     }
@@ -1059,7 +1084,7 @@ impl Attachment {
         status: u16,
         body: &[u8],
     ) -> Result<(), ClientError> {
-        use base64::Engine;
+        let (status, body) = plugin_answer(status, body);
         let message = ToHolder::PluginResponse {
             protocol: None,
             proof: None,
@@ -1067,7 +1092,7 @@ impl Attachment {
             generation: self.generation,
             status,
             headers: vec![("content-type".into(), "application/json".into())],
-            body: base64::engine::general_purpose::STANDARD.encode(body),
+            body,
         };
         Ok(protocol::send(&mut self.writer, &message).await?)
     }
@@ -1082,5 +1107,34 @@ impl Attachment {
             return Ok(Some(message));
         }
         Ok(protocol::receive(&mut self.reader).await?)
+    }
+}
+
+#[cfg(test)]
+mod answer_size_tests {
+    use super::{plugin_answer, protocol};
+    use base64::Engine;
+
+    /// An answer the holder's line can carry goes as it is; one that would pass the
+    /// limit is refused, so the holder never closes the module's connection over it.
+    #[test]
+    fn a_plugin_answer_too_large_for_the_holders_line_is_refused() {
+        let (status, body) = plugin_answer(200, b"{\"row_texts\":[]}");
+        assert_eq!(status, 200);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .unwrap(),
+            b"{\"row_texts\":[]}"
+        );
+        let large = vec![b'x'; protocol::MAX_LINE / 4 * 3];
+        let (status, body) = plugin_answer(200, &large);
+        assert_eq!(status, 413);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .unwrap(),
+            br#"{"error":"answer_too_large"}"#
+        );
     }
 }

@@ -205,6 +205,55 @@ fn secret_eq(expected: &str, supplied: &str) -> bool {
     difference == 0
 }
 
+/// The most row text one page of a rows answer carries, unless its first row alone is
+/// larger. A plugin answer travels to the holder as one line, base64 over JSON-escaped
+/// texts, so at most about 2.7 times this; the holder closes the module's connection on a
+/// line over 16 MiB (`holder::protocol::MAX_LINE`).
+const ROWS_PAGE_BYTES: usize = 4 << 20;
+
+/// One page of the rows kept below a compaction marker, as `page` asks for it:
+/// `{from, set?}`. The answer holds the texts from row `from` on, up to
+/// [`ROWS_PAGE_BYTES`], with `next`, the row the following page starts at, while rows
+/// remain. `set` names the rows answered (their ids, digested), and a later page that
+/// names a different set is refused `rows_changed`: the view moved between pages, and the
+/// plugin reads the rows again from the first.
+fn rows_page(rows: &[Value], texts: Vec<String>, page: &Value) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for row in rows {
+        digest.update(row["id"].as_str().unwrap_or_default().as_bytes());
+        digest.update(b"\n");
+    }
+    let set: String = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let from = page["from"].as_u64().unwrap_or(0) as usize;
+    let named = page["set"].as_str();
+    if from > texts.len()
+        || named.is_some_and(|named| named != set)
+        || (from > 0 && named.is_none())
+    {
+        return json!({"refused": "rows_changed"});
+    }
+    let mut end = from;
+    let mut bytes = 0;
+    while end < texts.len() && (end == from || bytes + texts[end].len() <= ROWS_PAGE_BYTES) {
+        bytes += texts[end].len();
+        end += 1;
+    }
+    let more = end < texts.len();
+    let mut texts = texts;
+    texts.truncate(end);
+    let page_texts: Vec<String> = texts.drain(from..).collect();
+    let mut answer = json!({"row_texts": page_texts, "set": set});
+    if more {
+        answer["next"] = json!(end);
+    }
+    answer
+}
+
 /// A fork's child session between its questions: a model request is refused, so nothing
 /// is ever sent there unmanaged; any other call is refused too.
 fn fork_idle(path: &str, value: &Value) -> Value {
@@ -1334,7 +1383,11 @@ impl Endpoint {
                     .await
                     .map_err(|_| "shim_unavailable")?;
                 let texts = self.row_texts(session, marker, &rows).await?;
-                Ok(json!({"row_texts": texts}))
+                match value.get("page") {
+                    // A plugin that reads the rows in one answer.
+                    None => Ok(json!({"row_texts": texts})),
+                    Some(page) => Ok(rows_page(&rows, texts, page)),
+                }
             }
             _ => Err("unknown_route"),
         }
@@ -1709,6 +1762,45 @@ mod tests {
 
     include!("compaction_away_tests.rs");
     include!("loader_tests.rs");
+
+    /// A rows answer in pages: each page holds rows up to the byte budget (a larger row
+    /// goes alone), `next` names where the following page starts, and a page naming
+    /// another set of rows, or none past the first page, is refused `rows_changed`.
+    #[test]
+    fn rows_are_answered_in_pages_of_a_bounded_size() {
+        let rows: Vec<Value> = (0..4)
+            .map(|at| json!({"id": format!("msg_{at}")}))
+            .collect();
+        let big = "x".repeat(ROWS_PAGE_BYTES);
+        let texts = vec!["a".to_owned(), big.clone(), "b".to_owned(), "c".to_owned()];
+        let first = rows_page(&rows, texts.clone(), &json!({"from": 0}));
+        assert_eq!(first["row_texts"], json!(["a"]));
+        assert_eq!(first["next"], 1);
+        let set = first["set"].as_str().unwrap().to_owned();
+        let second = rows_page(&rows, texts.clone(), &json!({"from": 1, "set": set}));
+        assert_eq!(
+            second["row_texts"],
+            json!([big]),
+            "a row past the budget goes alone"
+        );
+        assert_eq!(second["next"], 2);
+        let last = rows_page(&rows, texts.clone(), &json!({"from": 2, "set": set}));
+        assert_eq!(last["row_texts"], json!(["b", "c"]));
+        assert!(last.get("next").is_none());
+        let moved: Vec<Value> = rows.iter().skip(1).cloned().collect();
+        assert_eq!(
+            rows_page(&moved, texts[1..].to_vec(), &json!({"from": 1, "set": set}))["refused"],
+            "rows_changed"
+        );
+        assert_eq!(
+            rows_page(&rows, texts.clone(), &json!({"from": 1}))["refused"],
+            "rows_changed"
+        );
+        assert_eq!(
+            rows_page(&rows, texts, &json!({"from": 9, "set": set}))["refused"],
+            "rows_changed"
+        );
+    }
 
     /// The endpoint of `f`'s session.
     fn endpoint_for(f: &Fixture) -> Arc<Endpoint> {
