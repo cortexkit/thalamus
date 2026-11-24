@@ -118,6 +118,9 @@ impl Driver {
             .replace_after_prefix(reference, newest.kept, batch, Default::default(), read_at)
             .await
             .map_err(|error| handing_failure(error.to_string(), Some(newest.mid.clone())))?;
+        // A pass replaces only rows after the first already-indexed row it meets.
+        // That can leave the retaken reply's old body in the kept transcript.
+        self.host.events_missed(native).await;
         tracing::warn!(target: "opencode2", session = %native, reference = %reference,
             message = %newest.mid, finished, after = newest.after.len(),
             "a reply stored before it was final changed on the server; took it in again with the messages after it");

@@ -353,6 +353,22 @@ async fn real_opencode2_takes_in_again_a_cut_reply_whose_call_the_next_turn_inte
     let binding = rig.binding("ses_cutcall");
     let cut = cut_mid_call(&rig, &binding).await;
     let version = history_version(&rig, &cut.reference);
+    let anchor = rows(&rig, &cut.native)
+        .into_iter()
+        .find(|row| row["type"] == "user")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let host = rig.running.host();
+    let window = host
+        .finished_messages_after(&cut.native, Some(&anchor))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(window
+        .iter()
+        .any(|row| row["id"] == cut.mid && runs_a_call(row)));
     let status = rig
         .turn(
             &binding,
@@ -364,6 +380,17 @@ async fn real_opencode2_takes_in_again_a_cut_reply_whose_call_the_next_turn_inte
         "the turn after the server replacement did not run: {status}"
     );
     assert_taken_in_again(&rig, &cut, version);
+    let window = host
+        .finished_messages_after(&cut.native, Some(&anchor))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, settled) = read_back(&rig, &cut).unwrap();
+    assert_eq!(
+        &**window.iter().find(|row| row["id"] == cut.mid).unwrap(),
+        &settled,
+        "the kept window still serves the reply from before the driver took it in again"
+    );
     rig.running.shutdown().await;
 }
 
