@@ -2298,10 +2298,9 @@ impl ClaudeCodeHost {
                 .ledger
                 .lock()
                 .ok()
-                .and_then(|ledger| ledger.session_receipts(&session.handle()).ok())
+                .and_then(|ledger| ledger.handed_session_receipts(&session.handle()).ok())
                 .into_iter()
                 .flatten()
-                .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
                 .map(|receipt| delivery_uuid(&receipt.request.delivery_id))
                 .collect();
             let landing = {
@@ -2472,15 +2471,18 @@ impl ClaudeCodeHost {
         }
         let Some(receipt) = receipts.get(owner) else {
             // The row's own prompt was settled already: its landing names the entry.
-            let landed = self
-                .ledger
-                .lock()
-                .map_err(|_| "ledger mutex poisoned")?
-                .session_receipts(&session.handle())?
+            let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+            let id = ledger
+                .session_delivery_ids(&session.handle())?
                 .into_iter()
-                .find(|receipt| delivery_uuid(&receipt.request.delivery_id) == *owner)
-                .and_then(|receipt| receipt.host_metadata)
-                .map(|ids| ids.message_id.0);
+                .find(|id| delivery_uuid(id) == *owner);
+            let landed = match id {
+                Some(id) => ledger
+                    .record(&id)?
+                    .and_then(|receipt| receipt.host_metadata)
+                    .map(|ids| ids.message_id.0),
+                None => None,
+            };
             return Ok(landed.map_or(GroupLanding::Unknown, GroupLanding::At));
         };
         let media = self.media_kinds(receipt)?;
@@ -4351,11 +4353,8 @@ impl Host for ClaudeCodeHost {
             .ledger
             .lock()
             .ok()
-            .and_then(|ledger| ledger.session_receipts(&found.handle()).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|receipt| receipt.request.delivery_id)
-            .collect();
+            .and_then(|ledger| ledger.session_delivery_ids(&found.handle()).ok())
+            .unwrap_or_default();
         let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
         // Released steers by the stop that left them queued: Claude Code takes everything
         // queued at a stop into its next turn together.

@@ -622,9 +622,8 @@ impl PiHeadHost {
             .ledger
             .lock()
             .unwrap()
-            .session_receipts(&session)?
+            .handed_session_receipts(&session)?
             .into_iter()
-            .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
             .enumerate()
             .map(|(order, receipt)| {
                 (

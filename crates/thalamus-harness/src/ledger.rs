@@ -825,6 +825,39 @@ impl Ledger {
         })
     }
 
+    /// Delivery identities in acceptance order, without decoding their requests.
+    pub fn session_delivery_ids(&self, session: &SessionId) -> Result<Vec<DeliveryId>> {
+        self.read(|connection| {
+            let mut query = connection.prepare(
+                "SELECT id FROM harness_delivery WHERE session=?1 AND NOT EXISTS \
+                 (SELECT 1 FROM harness_agent_fence WHERE session=?1 AND holder IS NOT NULL) ORDER BY rowid",
+            )?;
+            let rows = query.query_map([&session.0], |row| row.get(0).map(DeliveryId))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Find the delivery whose bound message is `message`, including unsettled handoffs.
+    /// An ambiguous message in this session does not identify a delivery.
+    pub fn unique_delivery_for_message(
+        &self,
+        session: &SessionId,
+        message: &str,
+    ) -> Result<Option<DeliveryId>> {
+        self.read(|connection| {
+            let mut query = connection.prepare(
+                "SELECT id FROM harness_delivery INDEXED BY harness_delivery_message \
+                 WHERE json_extract(receipt,'$.host_metadata.message_id')=?2 AND session=?1 \
+                 AND NOT EXISTS (SELECT 1 FROM harness_agent_fence WHERE session=?1 AND holder IS NOT NULL) LIMIT 2",
+            )?;
+            let mut rows = query.query(params![session.0, message])?;
+            let Some(first) = rows.next()?.map(|row| row.get(0).map(DeliveryId)).transpose()? else {
+                return Ok(None);
+            };
+            Ok(rows.next()?.is_none().then_some(first))
+        })
+    }
+
     /// Read only unsettled hand-offs for this session, in acceptance order. The
     /// `harness_delivery_handed` index lets SQLite skip terminal receipts.
     pub fn handed_session_receipts(&self, session: &SessionId) -> Result<Vec<Receipt>> {

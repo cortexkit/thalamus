@@ -1487,6 +1487,47 @@ fn landing_reads_only_the_in_flight_receipts() {
     assert_eq!(read, 1, "the landing pass must decode only handed receipts");
 }
 
+#[tokio::test]
+async fn before_response_reads_only_the_in_flight_receipts() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let at = crate::now();
+    let before = {
+        let mut ledger = host.ledger.lock().unwrap();
+        let text = "x".repeat(2048);
+        for i in 0..2_000 {
+            let mut request = starting_delivery(&session.handle(), &format!("old-{i}"));
+            request.text.clone_from(&text);
+            let id = request.delivery_id.clone();
+            ledger.accept(request, at).unwrap();
+            ledger
+                .transition(&id, ReceiptState::HandedToHost, at)
+                .unwrap();
+            ledger
+                .transition(&id, ReceiptState::OutcomeUnknown, at)
+                .unwrap();
+        }
+        let request = starting_delivery(&session.handle(), "current");
+        let id = request.delivery_id.clone();
+        ledger.accept(request, at).unwrap();
+        ledger
+            .transition(&id, ReceiptState::HandedToHost, at)
+            .unwrap();
+        ledger.session_receipts_read()
+    };
+    let started = Instant::now();
+    host.before_response(&session, None).await;
+    let read = host.ledger.lock().unwrap().session_receipts_read() - before;
+    eprintln!(
+        "One before_response receipt lookup: {:?}, {read} receipts decoded",
+        started.elapsed()
+    );
+    assert_eq!(
+        read, 1,
+        "the response poll must decode only handed receipts"
+    );
+}
+
 fn starting_delivery(session: &SessionId, id: &str) -> DeliveryRequest {
     use thalamus_harness::{
         contract::{DeliveryClass, DeliveryOrigin},

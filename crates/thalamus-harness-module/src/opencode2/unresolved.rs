@@ -82,18 +82,14 @@ impl Opencode2Host {
         session: &str,
         subject: &str,
     ) -> Option<thalamus_harness::contract::DeliveryId> {
-        let ledger = self.ledger.lock().ok()?;
-        let receipts = ledger
-            .session_receipts(&thalamus_harness::contract::SessionId(session.into()))
-            .ok()?;
-        let mut matching = receipts.into_iter().filter(|receipt| {
-            receipt
-                .host_metadata
-                .as_ref()
-                .is_some_and(|ids| ids.message_id.0 == subject)
-        });
-        let id = matching.next()?.request.delivery_id;
-        matching.next().is_none().then_some(id)
+        self.ledger
+            .lock()
+            .ok()?
+            .unique_delivery_for_message(
+                &thalamus_harness::contract::SessionId(session.into()),
+                subject,
+            )
+            .ok()?
     }
     /// Note input op `op_id`, sent to `session` as message `subject`, as one to read from
     /// the server and resolve. An op noted already keeps what was read of it: each input
