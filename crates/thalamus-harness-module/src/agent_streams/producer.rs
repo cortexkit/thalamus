@@ -329,14 +329,16 @@ impl Task {
 
     fn next_fill(&mut self, now: Instant) -> Option<String> {
         if let Some(key) = &self.filling {
-            match self.streams.get(key) {
-                Some(stream)
-                    if !stream.covered() && !stream.covering && stream.stopped.is_none() =>
-                {
-                    return (!self.recheck.contains(key) && stream.ready(now)).then(|| key.clone());
-                }
-                _ => self.filling = None,
+            if self
+                .streams
+                .get(key)
+                .is_some_and(|stream| !stream.covered() && stream.ready(now))
+                && !self.recheck.contains(key)
+            {
+                return Some(key.clone());
             }
+            // A fill that can't run now keeps its retry time, not the slot.
+            self.filling = None;
         }
         let next = self
             .streams
@@ -738,7 +740,13 @@ impl Task {
                     tracing::info!(target: "agent_streams", session = %key, code = %error.code, message = %error.message,
                         backoff_ms = stream.backoff.as_millis() as u64, "stream paused; retrying later");
                 }
-                false
+                if self.filling.as_deref() == Some(key) && !stream.backoff.is_zero() {
+                    // Run another round before sleeping until this fill's retry.
+                    self.filling = None;
+                    true
+                } else {
+                    false
+                }
             }
             Outcome::Stop { code, message } => {
                 tracing::error!(target: "agent_streams", session = %key, %code, %message, "stream stopped");

@@ -24,14 +24,17 @@ impl Heads for FixedHeads {
 }
 
 /// A host whose OpenCode 2 session info is fixed.
-struct FixedHosts(Mutex<Vec<u8>>);
+struct FixedHosts(Mutex<Vec<u8>>, bool);
 
 #[async_trait::async_trait]
 impl Hosts for FixedHosts {
     async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(Some(self.0.lock().unwrap().clone()))
     }
-    async fn version(&self, _head: &Head) -> Option<String> {
+    async fn version(&self, head: &Head) -> Option<String> {
+        if self.1 && matches!(head.source, Source::Records { .. }) {
+            return None;
+        }
         Some("test-1".into())
     }
 }
@@ -65,9 +68,10 @@ fn rig(door: StandInDoor) -> Rig {
         _ledger: ledger,
         door: Arc::new(door),
         heads: Arc::default(),
-        hosts: Arc::new(FixedHosts(Mutex::new(
-            br#"{"id":"ses_1","title":"t"}"#.to_vec(),
-        ))),
+        hosts: Arc::new(FixedHosts(
+            Mutex::new(br#"{"id":"ses_1","title":"t"}"#.to_vec()),
+            false,
+        )),
         stops: Arc::default(),
     }
 }
@@ -1018,5 +1022,42 @@ async fn a_lost_unconfirmed_edit_is_resent_after_engram_rewinds() {
     assert!(
         rig.replay(session).records == db.expected(),
         "the backed-up record edit was lost"
+    );
+}
+
+#[tokio::test]
+async fn an_unavailable_first_fill_yields_to_a_healthy_head() {
+    let session = "records-first-fill";
+    let (mut rig, _db) = record_rig_with(StandInDoor::uploading(), session);
+    Arc::get_mut(&mut rig.hosts).unwrap().1 = true;
+    let file = "file-first-fill";
+    let path = rig.file_head(file, "healthy.jsonl", 0);
+    append(&path, &[r#"{"healthy":true}"#]);
+    let backoff = Duration::from_secs(60);
+    let mut driver = rig.driver(
+        Pacing {
+            backoff_start: backoff,
+            backoff_max: backoff,
+            ..pacing()
+        },
+        false,
+    );
+    let runs_again = driver.round().await;
+    assert!(driver.cursor(session).is_none());
+    assert!(
+        driver.cursor(file).is_none(),
+        "the newer head gets to try first"
+    );
+    driver.settle().await;
+    assert_eq!(rig.replay(file).file, std::fs::read(&path).unwrap());
+    assert!(rig.stored(file).covered);
+    assert!(
+        runs_again,
+        "the producer should not sleep while another fill can run"
+    );
+    assert_eq!(
+        driver.stopped(session),
+        None,
+        "the unavailable head can retry later"
     );
 }
