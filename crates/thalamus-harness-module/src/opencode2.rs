@@ -721,6 +721,15 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         let now = tokio::time::Instant::now();
         next_probe = now + watch.probe_every;
         match liveness.probed(answered, now, &watch) {
+        // A probe can finish after a different server attached. Check under the same
+        // lock that publishes the replacement, so an old answer can't change its health.
+        let server = host.server.lock().await;
+        if !server
+            .as_ref()
+            .is_some_and(|server| Arc::ptr_eq(&server.held.client, &client))
+        {
+            continue;
+        }
             Probe::Answered { after: 0 } => {}
             Probe::Answered { after } => {
                 tracing::info!(target: "opencode2", missed = after, "the OpenCode 2 server answers again");
@@ -2343,7 +2352,10 @@ impl Opencode2Host {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) =
             launcher::recorded_login_outcomes(&self.state_dir).into();
-        self.mark_known();
+        *self.adoption.lock().unwrap() = Adoption::Attached;
+        // This attachment has answered a readiness probe. A complaint about the
+        // previous attachment's unanswered probes no longer describes this server.
+        self.health_for(None);
         if let Some(runner) = self
             .runner
             .get()

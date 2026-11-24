@@ -620,6 +620,7 @@ LOCAL_HOST_BINARY = {
     # that answers no liveness probe for the (shortened) budget is kept and named degraded.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_exited_server_is_started_again_unasked",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_hung_server_is_kept_and_named_degraded",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replacing_a_hung_server_clears_its_liveness_complaint",
     # The same server under its holder: a start adopts it, or leaves it Unknown when its
     # holder doesn't answer; a stop ends only the server through its holder; and a launch
     # on a state tree whose server still runs is refused.

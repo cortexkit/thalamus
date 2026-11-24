@@ -11639,6 +11639,61 @@ async fn real_opencode2_a_hung_server_is_kept_and_named_degraded() {
     rig.running.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_replacing_a_hung_server_clears_its_liveness_complaint() {
+    use std::time::Duration;
+    use thalamus_harness::process_identity::signal_process;
+    let rig = Rig::start("real-opencode2-replaced-hung-server").await;
+    rig.running.host().set_watch(crate::opencode2::Watch {
+        every: Duration::from_millis(200),
+        probe_every: Duration::from_secs(1),
+        probe_wait: Duration::from_secs(1),
+        hung_after: Duration::from_secs(2),
+        hung_probes: 2,
+        ..Default::default()
+    });
+    let binding = rig.binding("ses_replaced_hung");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig._watcher.abort();
+    let old = held_record(&rig).host.unwrap().identity;
+    assert!(signal_process(&old, libc::SIGSTOP).unwrap());
+    let named = tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            if rig
+                .running
+                .host()
+                .health_reason()
+                .is_some_and(|reason| reason.contains("answered no liveness probe"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(signal_process(&old, libc::SIGKILL).unwrap());
+    named.expect("the hung server was not named on health");
+    let _ = replaced_server(&rig, old.pid, 60).await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "New server.", "send_id": "next"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reason = rig.running.host().health_reason();
+    rig.running.shutdown().await;
+    assert_eq!(reason, None, "health still names the departed server");
+}
+
 /// A module start that finds the shared server running under its holder adopts it and
 /// launches nothing: the same server process carries the next turn. A start whose holder
 /// doesn't answer leaves the server Unknown: health names it, no second holder or server
