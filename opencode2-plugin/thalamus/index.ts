@@ -1526,11 +1526,19 @@ export function createThalamus({
   // the cache holds one answer per marker and view, and a new view reads again. The
   // module sends each row as the JSON text OpenCode served it, and a row is parsed here
   // from that text, so its objects keep OpenCode's own key order: a message rebuilt from
-  // it is the same bytes OpenCode built for that row before the marker.
+  // it is the same bytes OpenCode built for that row before the marker. Only the sessions
+  // that rendered most lately keep their rows: these can hold large tool outputs, and the
+  // plugin lives as long as the shared server. A session dropped here reads its rows again
+  // at its next request.
   const kept = new Map<string, { marker: string; view: number | undefined; rows: StoredRow[]; texts: string[] }>();
+  const KEPT_BELOW_SESSIONS = 64;
   async function keptBelow(sessionID: string, marker: string, view: number | undefined) {
     const cached = kept.get(sessionID);
-    if (cached?.marker === marker && cached.view === view) return { rows: cached.rows, texts: cached.texts, cached: true };
+    if (cached?.marker === marker && cached.view === view) {
+      kept.delete(sessionID);
+      kept.set(sessionID, cached);
+      return { rows: cached.rows, texts: cached.texts, cached: true };
+    }
     const answer = await call("/oc2/rows", { session_id: sessionID, marker });
     const texts = answer?.row_texts;
     if (!Array.isArray(texts) || !texts.every((text) => typeof text === "string")) throw failure("thalamus_rows_unavailable");
@@ -1540,7 +1548,9 @@ export function createThalamus({
     } catch {
       throw failure("thalamus_rows_unavailable");
     }
+    kept.delete(sessionID);
     kept.set(sessionID, { marker, view, rows, texts });
+    if (kept.size > KEPT_BELOW_SESSIONS) kept.delete(kept.keys().next().value!);
     return { rows, texts, cached: false };
   }
 

@@ -767,6 +767,33 @@ test("a newer instance that adopts an older one's fork questions asks for the fo
   assert.equal(surface?.body.run_id, "fork-run-1", JSON.stringify(endpoint.calls.slice(asked)));
 });
 
+// The rows kept below markers are kept for the sessions that rendered most lately only:
+// the oldest is dropped past the bound and reads its rows again at its next request.
+test("rows kept below markers are kept only for the sessions that rendered most lately", async () => {
+  const endpoint = module({
+    "/oc2/surface": { ...plan, plan: markerPlan, view_version: 1 },
+    "/oc2/rows": { row_texts: [failedRowText] },
+    "/oc2/step/rendered": {},
+  });
+  const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+  const render = (session: string) => thalamus.context(afterMarker(), request({
+    sessionID: session,
+    tools: { board: {} },
+    model: { providerID: "probe", id: "probe" },
+    messages: [
+      { id: "msg_mk", role: "user", content: [{ type: "text", text: "What came before." }] },
+      { id: "msg_u2", role: "user", content: [{ type: "text", text: "Next turn." }] },
+    ],
+  }));
+  const reads = () => endpoint.calls.filter((c) => c.path === "/oc2/rows").length;
+  for (let i = 0; i <= 64; i++) await render(`ses_k${i}`);
+  assert.equal(reads(), 65);
+  await render("ses_k64");
+  assert.equal(reads(), 65, "a session among the latest read its rows again");
+  await render("ses_k0");
+  assert.equal(reads(), 66, "the oldest session kept its rows past the bound");
+});
+
 // A view keeps the session's history from its cut, the oldest message it keeps, and the
 // module answers only the rows from that cut up to the marker. A later view under the
 // same marker may cut earlier and keep a row the first answer left out.
