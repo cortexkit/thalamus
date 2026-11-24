@@ -3902,11 +3902,8 @@ impl Host for ClaudeCodeHost {
         true
     }
 
-    /// Off in shipping builds until Prefrontal's and Occipital's readers of llm-runner
-    /// `tool_versions` bodies (`tool_changed`, versioned pins) pass samples recorded on
-    /// Claude Code, as each host's new groups are.
     fn declares_tool_versions(&self) -> bool {
-        false
+        true
     }
 
     /// A discovered version keeps every tool name, so the run's first request can carry

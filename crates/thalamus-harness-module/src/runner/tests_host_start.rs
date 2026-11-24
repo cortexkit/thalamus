@@ -57,10 +57,12 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
     // Pi and Claude Code each list these two groups side by side, in this order.
     const STRUCTURED_GROUPS: &str = "\"structured_output\",\"submit_streamed_siblings\",";
     // A test build declares Pi's groups still waiting for their readers, so Pi's pins
-    // run only in the shipping build, whose bytes they record.
+    // run only in the shipping build, whose bytes they record. Claude Code declared
+    // `tool_versions` after its fixture was recorded, as it did structured results.
     let claude = describe_claude_code()
         .to_string()
-        .replace(STRUCTURED_GROUPS, "");
+        .replace(STRUCTURED_GROUPS, "")
+        .replace("\"tool_versions\",", "");
     #[cfg(feature = "test-support")]
     let claude = claude
         .replace("\"send_ids\",\"call_yield\",\"notice_yield\",", "")
@@ -108,7 +110,7 @@ fn tool_versions_is_declared_with_session_change_and_live_events_on_supported_ho
     for (harness, description, expected) in [
         (crate::opencode2::HARNESS, describe_opencode2(), true),
         (crate::pi_head::HARNESS, describe_pi(), true),
-        (crate::claude_code::HARNESS, describe_claude_code(), false),
+        (crate::claude_code::HARNESS, describe_claude_code(), true),
         ("fallback", describe(), false),
     ] {
         check_describe(&description).expect("the describe fails the consumer check");

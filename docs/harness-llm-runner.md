@@ -66,11 +66,16 @@ hosted Pi head, while the module's `carry_containment` setting is on (the settin
 keeps hosts running through a restart; see the [module surface](module-surface.md)). A
 Claude Code session never declares it.
 
-OpenCode 2 and Pi always declare `tool_versions` alongside `session_change` and
-`live_events`. They install compatible newer tool definitions at run-start reconcile
+OpenCode 2, Pi and Claude Code always declare `tool_versions` alongside `session_change`
+and `live_events`. They install compatible newer tool definitions at run-start reconcile
 points, report major-version refusals as `tool_changed` on `session.subscribe`, and
-accept `session.refresh` with `refetch` to reload named providers. Claude Code does not
-declare `tool_versions`: its gateway cannot yet install a newer minor at that boundary.
+accept `session.refresh` with `refetch` to reload named providers. On Claude Code a
+version keeps the tool's name, so the run's first request carries it: the gateway renders
+the new definition, and the module's tool lane runs the call on it. A plan change that
+adds a tool still reaches Claude Code only one run after its point is reached, since it
+calls only the names it listed. So Claude Code doesn't declare `refresh_relaunch`, which
+promises that a change to the host's own tool set applies at its point by restarting
+the host.
 
 ### Claude Code citations and marks
 

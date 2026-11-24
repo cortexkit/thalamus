@@ -950,12 +950,19 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // text Claude Code was launched with, and each plan note after its run's starting
     // message, joined to Claude Code's own control message when one stands there
     // (`claude_code::gateway::render`). A change waits for its reconcile point, told
-    // meanwhile in plan notes; a due change applies between runs, and one that changes the
-    // tools starts Claude Code again with `--resume` before the next prompt, since it lists
-    // its tools only when it starts. A tool the waiting change removes is refused at the
-    // module's per-call gate from acceptance on.
+    // meanwhile in plan notes. A due change whose tool names the process already lists
+    // applies in the first request of the run that reaches the point: the gateway renders
+    // the new definitions and the tool lane runs calls on them. One that adds a tool goes
+    // on the process before the next run (Claude Code re-lists its tools, or is started
+    // again with `--resume`), since it can call only names it listed. A tool the waiting
+    // change removes is refused at the module's per-call gate from acceptance on.
     groups::SESSION_CHANGE,
     groups::PLAN_NOTES,
+    // A provider's compatible new tool version, found by background catalog discovery,
+    // applies at a reconcile point as a change that keeps the tool names does. Each call
+    // names the tool's version and schema digest it was offered under (its `tp2` pin), and
+    // a provider that has moved to a new major version refuses it, raising `tool_changed`.
+    groups::TOOL_VERSIONS,
     // The applied plan's system text and tools (`runner::plan_view`): the gateway forwards
     // the plan's tools in the plan's order, under the plan's names.
     groups::PLAN_VIEW,

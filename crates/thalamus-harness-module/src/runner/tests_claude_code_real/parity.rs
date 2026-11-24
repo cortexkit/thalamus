@@ -102,7 +102,7 @@ async fn real_claude_code_pre_user_runs_on_first_and_later_sends() {
     for group in ["send_ids", "call_yield", "notice_yield"] {
         assert!(checked.declares(group), "{description}");
     }
-    assert!(!checked.declares("tool_versions"), "{description}");
+    assert!(checked.declares("tool_versions"), "{description}");
     assert!(!checked.declares("refresh_relaunch"), "{description}");
     sample("role-describe", &description);
 }
