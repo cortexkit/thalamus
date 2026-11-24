@@ -182,7 +182,7 @@ impl CallLog for Log {
     }
     fn late(&self, _: &Outcome) {}
     async fn withdrawal(&self, _: &Value, _: Option<&Outcome>) {}
-    fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
+    async fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
         *self.yielded.lock().unwrap() = Some((call.clone(), outcome.clone()));
         let noticed = self.noticed.clone();
         Some(Box::new(move || noticed.store(true, Ordering::SeqCst)))

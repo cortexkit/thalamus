@@ -327,26 +327,34 @@ impl CallLog for RecordLog {
         }
     }
 
-    fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
-        match self.runner.settle_yielded_call(
-            &self.reference,
-            &self.key,
-            &self.incarnation,
-            self.dispatches,
-            &outcome_json(outcome),
-            call,
-        ) {
-            Ok(true) => Some(noticed(
-                self.runner.clone(),
-                self.reference.clone(),
-                self.key.clone(),
-            )),
-            // The record moved on (the call was stopped meanwhile, say): it answers
-            // what it says, and the late result is owed to no record.
-            Ok(false) => None,
-            Err(error) => {
-                tracing::warn!(target: "head_tools", key = %self.key, %error, "a handed-back call was not recorded");
-                None
+    async fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
+        let outcome = outcome_json(outcome);
+        loop {
+            match self.runner.settle_yielded_call(
+                &self.reference,
+                &self.key,
+                &self.incarnation,
+                self.dispatches,
+                &outcome,
+                call,
+            ) {
+                Ok(true) => {
+                    return Some(noticed(
+                        self.runner.clone(),
+                        self.reference.clone(),
+                        self.key.clone(),
+                    ));
+                }
+                // A different outcome already settled the call. This writer no longer
+                // owns the record and must not attach a notice obligation to it.
+                Ok(false) => return None,
+                Err(error) => {
+                    // The interim result must not reach ordinary completion, which
+                    // would settle the call without the outstanding notice.
+                    tracing::warn!(target: "head_tools", key = %self.key, %error,
+                        "a handed-back call was not recorded; retrying the write");
+                    tokio::time::sleep(OUTCOME_COMMIT_RETRY).await;
+                }
             }
         }
     }
@@ -1915,6 +1923,86 @@ mod outcome_commit_tests {
             log.events("an inherited call cannot attach to its provider's late-results feed")
                 .len(),
             2
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn yielded_outcome_retries_the_paired_write_before_answering() {
+        let f = Fixture::new(ExecutionMode::Mutating).await;
+        let tools = f.tools();
+        f.call(&tools, ToolOp::Execute).await;
+        let mut record = f.record();
+        let key = "message/yielded";
+        record.call_key = key.into();
+        record.provider_key = key.into();
+        record.state = CallState::Dispatched;
+        record.outcome = None;
+        assert!(f.runner.record_tool_call(&f.reference, &record).unwrap());
+        f.store
+            .with_conn_fenced(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER reject_yield BEFORE INSERT ON harness_runner_yielded_call \
+             BEGIN SELECT RAISE(ABORT,'injected yielded notice commit failure'); END",
+                )
+            })
+            .unwrap();
+
+        let handed_back = HandedBack {
+            call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(crate::MODULE_ID, key),
+            provider: record.provider,
+            scope: serde_json::from_str(&record.scope).unwrap(),
+            tool: record.tool,
+        };
+        let log = RecordLog {
+            runner: f.runner.clone(),
+            reference: f.reference.clone(),
+            key: key.into(),
+            incarnation: record.incarnation,
+            dispatches: record.dispatches,
+        };
+        let interim = Outcome::Completed {
+            result: json!({"content": []}),
+        };
+        let (started, writing) = tokio::sync::oneshot::channel();
+        let commit = tokio::spawn(async move {
+            let _ = started.send(());
+            log.yielded(&handed_back, &interim).await
+        });
+        writing.await.unwrap();
+        assert!(
+            !commit.is_finished(),
+            "the failed write must not expose the interim answer"
+        );
+        assert_eq!(
+            f.runner
+                .tool_call_record(&f.reference, key)
+                .unwrap()
+                .unwrap()
+                .state,
+            CallState::Dispatched
+        );
+        assert!(f.runner.waiting_notices().unwrap().is_empty());
+        f.store
+            .with_conn_fenced(|tx| tx.execute_batch("DROP TRIGGER reject_yield"))
+            .unwrap();
+        assert!(commit.await.unwrap().is_some());
+
+        drop(tools);
+        let _restarted = f.tools();
+        let owed = f.runner.waiting_notices().unwrap();
+        assert_eq!(
+            owed.len(),
+            1,
+            "restart must find the notice even before the final result arrives"
+        );
+        assert_eq!(owed[0].call_key, key);
+        assert_eq!(
+            f.runner
+                .tool_call_record(&f.reference, key)
+                .unwrap()
+                .unwrap()
+                .state,
+            CallState::Done
         );
     }
 

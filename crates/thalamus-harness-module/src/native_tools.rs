@@ -589,7 +589,7 @@ pub(crate) trait CallLog: Send + Sync {
     /// outcome with `call`, in one write, so the call's later result still reaches the
     /// session as a notice after a restart. Answers what marks that notice dealt with, or
     /// `None` when nothing was recorded.
-    fn yielded(&self, _call: &HandedBack, _outcome: &Outcome) -> Option<NoticeDone> {
+    async fn yielded(&self, _call: &HandedBack, _outcome: &Outcome) -> Option<NoticeDone> {
         None
     }
 }
@@ -3039,6 +3039,7 @@ impl OwnerLane {
                             identity.log,
                             &result,
                         )
+                        .await
                     } else if stopped {
                         // The provider held the call instead: the held reply ended the
                         // request, so the stop reaches the call only by withdrawing it.
@@ -3103,7 +3104,7 @@ impl OwnerLane {
     /// ([`CallLog::yielded`]) in the write that records this outcome, so the notice is
     /// still sent after a restart.
     #[allow(clippy::too_many_arguments)]
-    fn handed_back(
+    async fn handed_back(
         &self,
         target: NoticeTarget,
         route: &Arc<dyn Route>,
@@ -3125,7 +3126,10 @@ impl OwnerLane {
                 result: call_yield::interim(reply),
             },
         );
-        let done = log.and_then(|log| log.yielded(&call, &outcome));
+        let done = match log {
+            Some(log) => log.yielded(&call, &outcome).await,
+            None => None,
+        };
         if done.is_none() {
             tracing::warn!(target: "native_tools", provider = %self.module_id, call_key = call_id,
                 "a handed-back call was not recorded: its result reaches the session only while this module runs");
