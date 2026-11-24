@@ -356,7 +356,14 @@ async fn restored(
     let mut spent = ViewSpent::default();
     let (span, mut sent) = split(body)?;
     let taken = match sent.first() {
-        Some(first) => taken_marker(first)?,
+        Some(first) => match taken_marker(first) {
+            Ok(taken) => taken,
+            // Text that only looks like a marker is the person's own when Claude Code
+            // never wrote a compaction boundary in this session: its own marker always
+            // follows one. After a boundary, any other shape refuses.
+            Err(_) if !sessions.wrote_boundary(session).await => None,
+            Err(why) => return Err(why.into()),
+        },
         None => None,
     };
     let marked = taken.is_some();

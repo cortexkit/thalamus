@@ -87,6 +87,9 @@ fn model_view(original: &str) -> String {
 
 #[derive(Default)]
 struct Sessions {
+    /// Whether the session's file holds no compaction boundary; by default it holds one,
+    /// so a first message shaped like a marker must be the exact marker.
+    no_boundary: std::sync::atomic::AtomicBool,
     /// The plan generation of each request the gateway handed to the provider.
     forwarded: Mutex<Vec<u64>>,
     hosted: Mutex<HashMap<String, HostedSession>>,
@@ -253,6 +256,10 @@ impl GatewaySessions for Sessions {
 
     fn forwarded(&self, _session_ref: &str, generation: u64) {
         self.forwarded.lock().unwrap().push(generation);
+    }
+
+    async fn wrote_boundary(&self, _session_ref: &str) -> bool {
+        !self.no_boundary.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn compacts(&self, _session_ref: &str) -> bool {
@@ -1930,6 +1937,50 @@ async fn a_compacted_request_keeps_claude_codes_system_and_tools_and_carries_the
     // the request's last.
     assert_eq!(marked, [(5, 0), (10, 0)]);
     assert!(rig.sessions.refused_steps.lock().unwrap().is_empty());
+}
+
+/// A compacted session's first prompt may quote a compaction marker. In a session where
+/// Claude Code never wrote a boundary, that is the person's text and goes out as it is;
+/// once the file holds a boundary, a first message shaped like a marker that isn't the
+/// exact one refuses the step.
+#[tokio::test]
+async fn a_quoted_marker_in_a_first_prompt_is_the_persons_text_before_any_boundary() {
+    let source = &main_requests()[3];
+    let mut body: Value = serde_json::from_str(&source.body).unwrap();
+    let first = &mut body["messages"][0];
+    if let Value::String(text) = &first["content"] {
+        first["content"] = json!([{"type": "text", "text": text}]);
+    }
+    first["content"].as_array_mut().unwrap().insert(
+        0,
+        json!({"type": "text", "text": "<thalamus-marker id=\"example\" checkpoint=\"1\"/> is what a marker looks like."}),
+    );
+    let captured = Captured {
+        kind: source.kind.clone(),
+        path: source.path.clone(),
+        headers: source.headers.clone(),
+        body: body.to_string(),
+    };
+    for boundary in [false, true] {
+        let rig = rig().await;
+        rig.sessions
+            .no_boundary
+            .store(!boundary, std::sync::atomic::Ordering::SeqCst);
+        compacting(&rig.sessions, &captured);
+        let answer = rig.send_captured(&captured, |_| {}).await;
+        let expected = if boundary {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(
+            answer.status,
+            expected,
+            "boundary {boundary}: {}",
+            String::from_utf8_lossy(&answer.body)
+        );
+        assert_eq!(rig.received(), usize::from(!boundary));
+    }
 }
 
 /// A compacted session's step is told the account its request goes out on, chosen before

@@ -2028,6 +2028,12 @@ impl Journal {
             .is_some_and(|request| self.replies.contains_key(request))
     }
 
+    /// Whether Claude Code wrote any compaction boundary in this session. Only after one
+    /// can a request's first message start with a marker of its own.
+    pub fn wrote_boundary(&self) -> bool {
+        !self.boundaries.is_empty()
+    }
+
     /// The newest request's answer, as far as the file holds it: its provider message id,
     /// and how many content blocks its rows written so far hold. `None` when the file holds
     /// no answer to that request under a provider message id.

@@ -3760,6 +3760,15 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         ClaudeCodeHost::marker_messages(self, session_ref, marker).await
     }
 
+    async fn wrote_boundary(&self, session_ref: &str) -> bool {
+        let Some(session) = self.by_reference(session_ref) else {
+            return true;
+        };
+        let mut journal = session.journal.lock().await;
+        // A file that can't be read can't show the session has no boundary.
+        journal.refresh().is_err() || journal.wrote_boundary()
+    }
+
     async fn compaction_step(
         &self,
         session_ref: &str,

@@ -513,6 +513,14 @@ pub trait GatewaySessions: Send + Sync {
         Err("the session writes no compaction markers".to_owned())
     }
 
+    /// Whether Claude Code wrote a compaction boundary in the session's file, read afresh.
+    /// A request's first message can start with a marker of Claude Code's own only after
+    /// one; before that, text that looks like a marker is the person's. Answers `true`
+    /// when it can't tell, so a malformed marker still refuses.
+    async fn wrote_boundary(&self, _session_ref: &str) -> bool {
+        true
+    }
+
     /// The session's compaction step for one main-thread request, rendered at `at_ms` by
     /// this machine's clock, asked once every message of the request is known: the render
     /// plan, its applied view's render epoch and version (`None` before the provider's
