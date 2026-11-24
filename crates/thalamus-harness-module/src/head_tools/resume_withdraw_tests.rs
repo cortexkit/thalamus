@@ -314,7 +314,7 @@ async fn inherited_dispatch_withdraw_without_an_outcome_waits_for_the_late_resul
         ("transient", vec![Err(route_error("module_warming")); 3]),
         ("terminal", vec![Err(route_error("withdraw_not_permitted"))]),
         ("unsupported", vec![Err(route_error("unknown_operation"))]),
-        ("unanswered", vec![Err(Outcome::DeadlineExceeded)]),
+        ("unanswered", vec![Err(Outcome::DeadlineExceeded); 3]),
         (
             "unclassified",
             vec![Ok(json!({"answer":"future_answer","detail":42}))],

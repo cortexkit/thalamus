@@ -515,6 +515,7 @@ mod tests {
                     ("runner_compaction_progress", 1_u32),
                     ("runner_compaction_session", 1_u32),
                     ("runner_deferred_interrupts", 1_u32),
+                    ("runner_deleted_calls", 1_u32),
                     ("runner_display_rules", 1_u32),
                     ("runner_entry_indexes", 1_u32),
                     ("runner_event_lineage", 1_u32),

@@ -596,12 +596,19 @@ async fn send_state_retirement_erases_positions_and_late_receipts_cannot_recreat
         "retirement keeps the scrubbed send identity"
     );
     s.f.restart();
+    // Retirement settled the handed-over receipt as `outcome_unknown`, so the late
+    // report that can still arrive is the host saying the message landed.
     s.f.ledger
         .lock()
         .unwrap()
         .transition(
             &s.request.delivery_id,
-            ReceiptState::OutcomeUnknown,
+            ReceiptState::Landed {
+                via: LandedVia::Native,
+                evidence: LandedEvidence::HostHistory {
+                    message_id: MessageId("late-landed-message".into()),
+                },
+            },
             Timestamp(3),
         )
         .unwrap();
