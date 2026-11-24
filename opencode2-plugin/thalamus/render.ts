@@ -238,6 +238,16 @@ class CallFinder {
   }
 }
 
+// For each position in `rows` (and one past the end), the index of the first row of
+// `type` at or after it, or -1 when none follows. One backward pass, so searching on from
+// every effort change costs no more than reading the rows once.
+function nextOfType(rows: readonly StoredRow[], type: string): Int32Array {
+  const next = new Int32Array(rows.length + 1);
+  next[rows.length] = -1;
+  for (let index = rows.length - 1; index >= 0; index--) next[index] = rows[index]!.type === type ? index : next[index + 1]!;
+  return next;
+}
+
 // Trace each request message to the row it came from: `owner` is that row's id (null
 // when no row precedes it), and `ids` the contract part id of each of its parts (null
 // for a part that is no contract part).
@@ -248,6 +258,8 @@ export function trace(messages: readonly Message[], rows: readonly StoredRow[]):
   const at = new Map(rows.map((row, index) => [row.id, index]));
   let systemSeen = 0;
   let previous: string | null = null;
+  // Where the next model switch row is from each row on, read once an effort change needs it.
+  let nextSwitch: Int32Array | undefined;
   return messages.map((message, position) => {
     calls.passed(message);
     const count = parts(message).length;
@@ -280,7 +292,8 @@ export function trace(messages: readonly Message[], rows: readonly StoredRow[]):
       // id. It belongs to the next model switch row after the message before it: rows
       // between the two (agent switches, idle markers) render nothing.
       const from = previous === null ? 0 : (at.get(previous) ?? -1) + 1;
-      const row = rows.slice(from).find((candidate) => candidate.type === "model-switched");
+      nextSwitch ??= nextOfType(rows, "model-switched");
+      const row = rows[nextSwitch[from] ?? -1];
       if (!row) throw stale("an effort change has no model switch row");
       owner = row.id;
       ids = new Array(count).fill(null);
@@ -661,13 +674,15 @@ export function renderWithPlan(
   const markers = new Map<string, Traced[]>();
   const turnAt = new Map<Traced, number>();
   if (epoch >= RENDER_EPOCH_EFFORT_MARKERS) {
+    let nextUser: Int32Array | undefined;
     for (const entry of traced) {
       if (entry.owner === null || !isEffortChange(entry.message)) continue;
       const from = position.get(entry.owner)! + 1;
-      const offset = rows.slice(from).findIndex((row) => row.type === "user");
-      if (offset < 0) continue;
-      const turn = rows[from + offset]!;
-      turnAt.set(entry, from + offset);
+      nextUser ??= nextOfType(rows, "user");
+      const index = nextUser[from]!;
+      if (index < 0) continue;
+      const turn = rows[index]!;
+      turnAt.set(entry, index);
       if (!markers.has(turn.id)) markers.set(turn.id, []);
       markers.get(turn.id)!.push(entry);
     }

@@ -268,6 +268,14 @@ test("an effort marker goes out with the turn it changes when the plan keeps tha
   const cut: HostPlan = { ...plan, items: [{ id: "head", item: "insert", role: "user", texts: ["What came before."] }] };
   const summarized = renderWithPlan(request, switched, cut, clean, RENDER_EPOCH_EFFORT_MARKERS);
   assert.ok(!summarized.includes(effort));
+  // Finding each marker's switch row and turn copies no part of the rows: a window with
+  // an effort change on many turns would otherwise copy the rest of the rows per change.
+  let copies = 0;
+  const counted = Object.assign([...switched], {
+    slice(...args: [number?, number?]) { copies++; return Array.prototype.slice.apply(this, args); },
+  }) as StoredRow[];
+  renderWithPlan(request, counted, plan, clean, RENDER_EPOCH_EFFORT_MARKERS);
+  assert.equal(copies, 0);
 });
 
 test("a request part no row accounts for is refused", () => {
