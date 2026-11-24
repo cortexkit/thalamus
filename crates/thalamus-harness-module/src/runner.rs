@@ -343,6 +343,21 @@ pub const GROUPS_PI: &[&str] = &[
     // that shows how a host lacking `plan_notes` refuses the policy.
     #[cfg(feature = "test-support")]
     groups::PLAN_NOTES,
+    // Groups the shared runner serves on Pi as on the other hosts, proved on real Pi
+    // (`pi_hosted/tests/real/shared_groups.rs`). Shipping builds declare them once their
+    // readers pass the recorded samples; the real-host test build serves them now.
+    #[cfg(feature = "test-support")]
+    groups::HEAD_SENDER,
+    #[cfg(feature = "test-support")]
+    groups::TURN_DIRECTIVES,
+    #[cfg(feature = "test-support")]
+    groups::RICH_UI_STAMP,
+    #[cfg(feature = "test-support")]
+    groups::SYSTEM_TEXT_DEFAULT,
+    #[cfg(feature = "test-support")]
+    groups::RUN_USAGE,
+    #[cfg(feature = "test-support")]
+    groups::SESSION_USAGE,
     groups::PLANS,
     groups::ADOPT,
     groups::QUEUE,

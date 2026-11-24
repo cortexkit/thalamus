@@ -2,7 +2,7 @@ use super::*;
 use crate::runner::SessionRecord;
 use std::sync::Arc;
 
-fn start_sessions(rig: &Rig) -> (Hosted, crate::runner::Binding) {
+pub(super) fn start_sessions(rig: &Rig) -> (Hosted, crate::runner::Binding) {
     assert_eq!(
         run(args(&[
             "remove",

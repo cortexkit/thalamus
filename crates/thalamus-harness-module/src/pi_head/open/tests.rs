@@ -516,6 +516,13 @@ pub(crate) fn runner(f: &Fixture) -> Arc<Runner> {
     f.endpoint.runner.clone()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn journal_updated(f: &Fixture, session: &str) {
+    head_request(&f.endpoint, session, shim_v4::PI_WROTE, json!({}))
+        .await
+        .expect("the runner took in Pi's journal update");
+}
+
 #[cfg(unix)]
 pub(crate) async fn on_demand_request(
     f: &Fixture,

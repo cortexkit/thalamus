@@ -242,6 +242,12 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_final_text_is_validated",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_invalid_submit_does_not_end_the_turn",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_submit_orders_siblings_and_ends_one_turn",
+    "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_head_sender_reports_each_callers_own_grant",
+    "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_rich_ui_stamps_only_the_writing_runs_assistant_rows",
+    "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_run_usage_counts_a_tool_turn_once",
+    "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_session_usage_does_not_decrease_on_undo",
+    "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_system_text_default_requires_the_provider_declaration",
+    "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_turn_directives_reads_wake_from_completed_text",
     # Two real hosted heads restart independently after a change to their auth package.
     "thalamus-harness-module pi_hosted::tests::real::host_update_drain::real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",

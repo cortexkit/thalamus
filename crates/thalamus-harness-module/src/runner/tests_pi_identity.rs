@@ -50,6 +50,20 @@ fn pi_describe_lists_exactly_the_head_groups() {
         panic!("Pi describe is invalid: {problems:?}");
     }
     let declared = [
+        #[cfg(feature = "test-support")]
+        "plan_notes",
+        #[cfg(feature = "test-support")]
+        "head_sender",
+        #[cfg(feature = "test-support")]
+        "turn_directives",
+        #[cfg(feature = "test-support")]
+        "rich_ui_stamp",
+        #[cfg(feature = "test-support")]
+        "system_text_default",
+        #[cfg(feature = "test-support")]
+        "run_usage",
+        #[cfg(feature = "test-support")]
+        "session_usage",
         "plans",
         "adopt",
         "queue",

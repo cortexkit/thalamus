@@ -15,6 +15,7 @@ mod on_demand;
 mod on_demand_restart;
 mod plan_view;
 mod send_answers_early;
+mod shared_groups;
 mod tool_input_delta;
 mod turn_end;
 

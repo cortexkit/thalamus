@@ -210,6 +210,9 @@ impl EntryCodec for Pi {
 
 /// Pi reports a complete four-count reading or no reading at all. Zero cache
 /// counts are valid, but an all-zero response is Pi's unreported usage sentinel.
+/// Pi's journal cannot distinguish a provider's unreported count from a reported zero:
+/// pi-ai 1.6.0's `dist/api/openai-completions.js` (`parseChunkUsage`) fills in zeros
+/// before the message is written. Keep the host's counts rather than dropping known zeros.
 fn usage(row: &Value) -> Option<(u64, u64, u64, u64)> {
     (pi::role(row) == Some("assistant")).then_some(())?;
     let usage = &row["message"]["usage"];

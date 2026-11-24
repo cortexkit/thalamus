@@ -135,6 +135,8 @@ class Mock(BaseHTTPRequestHandler):
         delta: dict[str, object] = {"role": "assistant", "content": "PROBE_DONE"}
         finish = "stop"
         usage = {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}
+        if "WAKE_TURN" in newest_user:
+            delta["content"] = 'Check again.\n<wake in="90s">check progress</wake>'
         if "THINK_USAGE" in newest_user and not has_tool_result:
             # A reply that thinks before it answers, its thinking billed only inside the
             # output count, as Anthropic reports it: no separate reasoning figure.

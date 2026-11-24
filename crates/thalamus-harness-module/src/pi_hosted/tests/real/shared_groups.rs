@@ -1,0 +1,441 @@
+use super::*;
+use crate::runner::{Binding, Runner};
+
+const MODEL: &str = "probe";
+const PROVIDER: &str = "prefrontal-core";
+
+// Name the fixture extension independently of Git so the hosted rig can stage it from
+// a dirty worktree as well as a clean build.
+async fn test_rig() -> Rig {
+    rig_with_commit("012345678".into()).await
+}
+
+async fn call(runner: &Runner, caller: &Binding, method: &str, params: Value) -> Value {
+    open_tests::call_as(runner, caller, method, params)
+        .await
+        .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
+}
+
+async fn completed(runner: &Runner, owner: &Binding, send: Value) -> (Value, Value) {
+    let sent = open_tests::went_out(runner, owner, &send).await;
+    let run_id = &sent["run_id"];
+    assert!(run_id.is_string(), "send did not start a run: {sent}");
+    let status = open_tests::run_end(runner, owner, run_id).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let result = call(runner, owner, "run.result", json!({"run_id": run_id})).await;
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(&result["run_id"], run_id, "{result}");
+    (status, result)
+}
+
+fn record(name: &str, body: &Value) {
+    let Some(directory) = std::env::var_os("THALAMUS_PI_SHARED_GROUPS_SAMPLES") else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut bytes = serde_json::to_vec_pretty(body).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(directory.join(name), bytes).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_shared_groups_head_sender_reports_each_callers_own_grant() {
+    let rig = test_rig().await;
+    let mut plan = open_tests::head_plan(false, false, true);
+    plan["readers"] = json!(["stopper", "notifier", "occipital"]);
+    open_tests::set_attach_plan(&rig.f, plan.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let owner = rig.core();
+    rig.adopt_plan(&runner, plan).await;
+
+    let describe = call(&runner, &owner, "role.describe", json!({})).await;
+    let checked = cortexkit_role_llm_runner::describe::check_describe(&describe).unwrap();
+    for group in [
+        "head_sender",
+        "turn_directives",
+        "rich_ui_stamp",
+        "system_text_default",
+        "run_usage",
+        "session_usage",
+    ] {
+        assert!(checked.declares(group), "Pi did not declare {group}");
+    }
+    // Pi advertises just one of the two turn-note modes, depending on its runtime setting.
+    let modes = describe["delivery_order_modes"].as_array().unwrap();
+    let note = ["turn_system_cleared", "turn_system"]
+        .into_iter()
+        .find(|mode| modes.contains(&json!(mode)))
+        .expect("Pi advertises a turn-note mode");
+    let owner_modes = json!(["tool_result", note, "steer", "idle_start"]);
+    assert_eq!(modes, owner_modes.as_array().unwrap());
+    for (caller, expected) in [
+        (
+            PROVIDER,
+            json!({"modes": owner_modes, "interrupt": true, "owner": true}),
+        ),
+        (
+            "stopper",
+            json!({"modes": ["tool_result", note, "steer"], "interrupt": true}),
+        ),
+        (
+            "notifier",
+            json!({"modes": owner_modes, "interrupt": false}),
+        ),
+        ("occipital", Value::Null),
+    ] {
+        let binding = open_tests::head_binding(&rig.session, caller);
+        let head = call(&runner, &binding, "session.head", json!({})).await;
+        assert_eq!(
+            head.get("sender"),
+            (!expected.is_null()).then_some(&expected),
+            "{caller}: {head}"
+        );
+        record(&format!("head-sender-{caller}.json"), &head);
+    }
+    record("role-describe.json", &describe);
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_shared_groups_turn_directives_reads_wake_from_completed_text() {
+    let rig = test_rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let owner = rig.core();
+    rig.adopt(&runner, false).await;
+
+    let bad = open_tests::call_as(
+        &runner,
+        &owner,
+        "session.send",
+        json!({"send_id": "wake", "prompt": "WAKE_TURN", "directives": ["unknown"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad.code, "invalid_params");
+    assert_eq!(bad.detail, Some(json!({"field": "directives"})));
+    record("directives-refusal.json", &json!(bad));
+
+    let (status, result) = completed(
+        &runner,
+        &owner,
+        json!({"send_id": "wake", "prompt": "WAKE_TURN", "directives": ["wake"]}),
+    )
+    .await;
+    let wake = json!([{"name": "wake", "in_ms": 90000, "note": "check progress"}]);
+    assert_eq!(status["directives"], wake, "{status}");
+    assert_eq!(result["directives"], wake, "{result}");
+    assert_eq!(
+        result["final_message"]["text"],
+        "Check again.\n<wake in=\"90s\">check progress</wake>"
+    );
+    record("directives-run-status.json", &status);
+    record("directives-run-result.json", &result);
+
+    let (status, result) = completed(
+        &runner,
+        &owner,
+        json!({"send_id": "no-wake", "prompt": "WAKE_TURN without opt-in"}),
+    )
+    .await;
+    assert!(status.get("directives").is_none(), "{status}");
+    assert!(result.get("directives").is_none(), "{result}");
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_shared_groups_rich_ui_stamps_only_the_writing_runs_assistant_rows() {
+    let rig = test_rig().await;
+    let stamp = json!({"dialect": "1.0", "catalog_digest": "a".repeat(64)});
+    open_tests::provider(&rig.f)
+        .rich_ui
+        .lock()
+        .unwrap()
+        .insert(PROVIDER.into(), stamp.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let owner = rig.core();
+    rig.adopt(&runner, false).await;
+    let mut live = runner.subscribe(&owner, &json!({})).await.unwrap();
+    let (_, result) = completed(
+        &runner,
+        &owner,
+        json!({"send_id": "stamped", "prompt": "TOOL_TURN under rich UI teaching"}),
+    )
+    .await;
+    let run_id = &result["run_id"];
+    let final_mid = &result["final_message"]["mid"];
+    let started = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for frame in runner.poll(&mut live).unwrap() {
+                let event = &frame["event"];
+                if event["type"] == "run_started" && &event["run_id"] == run_id {
+                    return event.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the live subscriber did not receive run_started");
+    assert_eq!(started["rich_ui"], stamp, "{started}");
+
+    let head = call(&runner, &owner, "session.head", json!({})).await;
+    assert_eq!(&head["last_run_state"]["run_id"], run_id, "{head}");
+    assert_eq!(head["last_run_rich_ui"], stamp, "{head}");
+    let plain = call(
+        &runner,
+        &owner,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 20}),
+    )
+    .await;
+    let opted = call(
+        &runner,
+        &owner,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 20, "include_rich_ui": true}),
+    )
+    .await;
+    let display = call(
+        &runner,
+        &owner,
+        "session.history",
+        json!({"from_ordinal": 1, "limit": 20, "form": "display"}),
+    )
+    .await;
+    // The head has a reply from before adoption. Only the new tool-calling reply and
+    // the final answer belong to the stamped run; neither its user nor tool result does.
+    let entries = opted["messages"].as_array().unwrap();
+    let assistant: Vec<_> = entries
+        .iter()
+        .filter(|e| e["role"] == "assistant")
+        .collect();
+    assert_eq!(assistant.len(), 3, "{opted}");
+    assert_eq!(&assistant[2]["mid"], final_mid, "{opted}");
+    let mut without_opt_in = opted.clone();
+    for entry in without_opt_in["messages"].as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().remove("rich_ui");
+    }
+    assert_eq!(without_opt_in, plain);
+    for entry in entries {
+        let expected = assistant[1..]
+            .iter()
+            .any(|reply| reply["mid"] == entry["mid"])
+            .then_some(&stamp);
+        assert_eq!(entry.get("rich_ui"), expected, "{entry}");
+        assert!(entry["message"].get("rich_ui").is_none(), "{entry}");
+        let shown = display["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|shown| shown["mid"] == entry["mid"])
+            .unwrap_or_else(|| panic!("entry missing from display: {entry}; {display}"));
+        assert_eq!(shown["row"].get("rich_ui"), expected, "{shown}");
+    }
+    record("rich-ui-run-started.json", &started);
+    record("rich-ui-head.json", &head);
+    record("rich-ui-read-default.json", &plain);
+    record("rich-ui-read-opted-in.json", &opted);
+    record("rich-ui-history-display.json", &display);
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_shared_groups_system_text_default_requires_the_provider_declaration() {
+    let rig = test_rig().await;
+    let (hosted, owner) = super::on_demand::start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let provider = open_tests::provider(&rig.f);
+    let mut plan = open_tests::head_plan(false, false, false);
+    plan["system_text_items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("preset");
+    let marker = "Default system text probe";
+    let send = json!({"send_id": "default-text", "prompt": marker, "plan": plan,
+        "model": {"provider": MODEL, "model": MODEL}});
+    let bad = open_tests::call_as(&runner, &owner, "session.send", send.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, "system_text_preset_required");
+    assert_eq!(bad.detail, Some(json!({"provider": PROVIDER})));
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(runner
+        .session(&owner.session_ref().unwrap())
+        .unwrap()
+        .is_none());
+    assert!(!open_tests::captures(rig.mock.1)
+        .iter()
+        .any(|capture| capture["body"]["messages"].to_string().contains(marker)));
+    record("system-text-default-refusal.json", &json!(bad));
+
+    provider
+        .system_text_default
+        .lock()
+        .unwrap()
+        .insert(PROVIDER.into());
+    let accepted = open_tests::went_out(&runner, &owner, &send).await;
+    let status = open_tests::run_end(&runner, &owner, &accepted["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let request = provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(provider, request)| {
+            provider == PROVIDER && request["arguments"].get("system_text").is_some()
+        })
+        .map(|(_, request)| request.clone())
+        .expect("the declared provider did not receive the system-text request");
+    assert_eq!(
+        request["arguments"]["system_text"],
+        json!({"params": {"role": "mason"}})
+    );
+    assert!(
+        open_tests::captures(rig.mock.1).iter().any(|capture| {
+            let messages = &capture["body"]["messages"];
+            messages.to_string().contains(marker)
+                && messages.as_array().unwrap().iter().any(|message| {
+                    matches!(message["role"].as_str(), Some("system" | "developer"))
+                        && message["content"].to_string().contains("Frozen Pi system")
+                })
+        }),
+        "the admitted default text did not reach Pi's model request"
+    );
+    record("system-text-default-send.json", &accepted);
+    record("system-text-default-run-status.json", &status);
+    record("system-text-default-provider-request.json", &request);
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_shared_groups_run_usage_counts_a_tool_turn_once() {
+    let rig = test_rig().await;
+    let (hosted, owner) = super::on_demand::start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let (status, result) = completed(
+        &runner,
+        &owner,
+        json!({"send_id": "usage", "prompt": "TOOL_TURN count both steps",
+            "plan": open_tests::head_plan(false, false, false),
+            "model": {"provider": MODEL, "model": MODEL}}),
+    )
+    .await;
+    let raw = &result["usage"];
+    assert_eq!(&status["usage"], raw, "{status}");
+    let usage: cortexkit_role_llm_runner::usage::RunUsage =
+        serde_json::from_value(raw.clone()).unwrap();
+    assert!(usage.consistent(), "{raw}");
+    // The loopback model reports 11 input and 2 output tokens for each of the two steps.
+    assert_eq!(raw["steps"], 2, "{raw}");
+    assert_eq!(raw["unreported_steps"], 0, "{raw}");
+    assert_eq!(raw["input_tokens"], 22, "{raw}");
+    assert_eq!(raw["output_tokens"], 4, "{raw}");
+    let models = raw["by_model"].as_array().unwrap();
+    assert_eq!(models.len(), 1, "{raw}");
+    assert_eq!(models[0]["provider"], MODEL, "{raw}");
+    assert_eq!(models[0]["model"], MODEL, "{raw}");
+    assert!(models[0].get("variant").is_none(), "{raw}");
+    record("usage-run-status.json", &status);
+    record("usage-run-result.json", &result);
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_shared_groups_session_usage_does_not_decrease_on_undo() {
+    let rig = test_rig().await;
+    let auth = rig
+        .home
+        .join("auth/node_modules/@cortexkit/pi-anthropic-auth/index.js");
+    // Exercise Pi's own tree navigation on the live session, not a rewritten test journal.
+    // Pi's extension API (docs/extensions.md, ctx.navigateTree and pi.appendEntry) moves
+    // the active branch and persists the fork without asking the model to summarize it.
+    std::fs::write(
+        auth,
+        r#"export default function (pi) {
+  pi.registerCommand("usage-undo", {
+    handler: async (mid, ctx) => {
+      await ctx.waitForIdle();
+      await ctx.navigateTree(mid.trim(), { summarize: false });
+      pi.appendEntry("usage-undo", {});
+    },
+  });
+}"#,
+    )
+    .unwrap();
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let owner = rig.core();
+    rig.adopt(&runner, false).await;
+    let (_, first) = completed(
+        &runner,
+        &owner,
+        json!({"send_id": "keep", "prompt": "Keep this turn at the fork"}),
+    )
+    .await;
+    let (_, second) = completed(
+        &runner,
+        &owner,
+        json!({"send_id": "undo", "prompt": "Undo this turn without forgetting its spend"}),
+    )
+    .await;
+    let before = call(&runner, &owner, "session.head", json!({})).await;
+    let usage = &before["usage"];
+    let parsed: cortexkit_role_llm_runner::usage::SessionUsage =
+        serde_json::from_value(usage.clone()).unwrap();
+    assert!(parsed.consistent(), "{usage}");
+    assert_eq!(usage["since"], first["run_id"], "{usage}");
+    assert_eq!(usage["steps"], 2, "{usage}");
+    assert_eq!(usage["unreported_steps"], 0, "{usage}");
+    assert_eq!(usage["input_tokens"], 22, "{usage}");
+    assert_eq!(usage["output_tokens"], 4, "{usage}");
+    let fork = first["final_message"]["mid"].as_str().unwrap();
+    let removed = &second["final_message"]["mid"];
+    assert!(removed.is_string());
+    let reply = rig
+        .pipe(&runner)
+        .call(
+            json!({"type": "prompt", "message": format!("/usage-undo {fork}")}),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["disposition"], "handled", "{reply}");
+    // A branch command is not a model turn. Notify the endpoint the same way a journal
+    // write at a turn boundary would, without generating another billable step.
+    open_tests::journal_updated(&rig.f, &rig.session).await;
+    let after = call(&runner, &owner, "session.head", json!({})).await;
+    assert!(
+        after["history_version"].as_u64().unwrap() > before["history_version"].as_u64().unwrap()
+    );
+    assert!(after["last_ordinal"].as_u64().unwrap() < before["last_ordinal"].as_u64().unwrap());
+    let page = call(
+        &runner,
+        &owner,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 20}),
+    )
+    .await;
+    let messages = page["messages"].as_array().unwrap();
+    assert!(messages.iter().any(|entry| entry["mid"] == fork), "{page}");
+    assert!(
+        messages.iter().all(|entry| &entry["mid"] != removed),
+        "{page}"
+    );
+    assert_eq!(
+        &after["usage"], usage,
+        "undo changed durable spend: {after}"
+    );
+    record("session-usage-head-before-undo.json", &before);
+    record("session-usage-head-after-undo.json", &after);
+    hosted.shutdown().await;
+}
