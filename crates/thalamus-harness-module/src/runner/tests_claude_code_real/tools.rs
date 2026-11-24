@@ -517,6 +517,7 @@ async fn real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_instal
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let reference = binding.session_ref().unwrap();
+    let mut subscription = rig.runner.subscribe(&binding, &json!({})).await.unwrap();
     SUPPRESSED_RELISTS.lock().unwrap().insert(reference.clone());
     FAILED_RELAUNCHES.lock().unwrap().insert(reference.clone());
     rig.refresh(&binding, &["echo", "shout"], "immediately", true)
@@ -539,6 +540,15 @@ async fn real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_instal
     assert_eq!(rig.provider_calls("shout"), 0);
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
+    assert_eq!(
+        baseline["baseline"]["pending_failure"]["generation"], 1,
+        "{baseline}"
+    );
+    let event = super::parity::next_event(&rig, &mut subscription, "session_refresh_failed").await;
+    assert_eq!(event["generation"], 1, "{event}");
+    super::parity::sample("refresh-run-error", &status);
+    super::parity::sample("refresh-baseline-failed", &baseline);
+    super::parity::sample("session-refresh-failed", &event);
 
     // Once the process can be started on them, the change goes in effect.
     SUPPRESSED_RELISTS.lock().unwrap().remove(&reference);

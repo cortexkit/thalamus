@@ -130,6 +130,14 @@ impl ClaudeCodeHost {
             tracing::info!(target: "claude_code", session = %session.reference,
                 "the session's process doesn't offer the plan's tools; Claude Code is started again on them");
             Self::stop_process(session).await;
+            #[cfg(test)]
+            {
+                let pause = RELAUNCH_PAUSES.lock().unwrap().remove(&session.reference);
+                if let Some(pause) = pause {
+                    pause.reached.add_permits(1);
+                    let _ = pause.go.acquire().await;
+                }
+            }
         }
         if !self.earlier_launch_gone(session).await {
             return Err(StartError::Held);

@@ -58,6 +58,13 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
     const STRUCTURED_GROUPS: &str = "\"structured_output\",\"submit_streamed_siblings\",";
     // A test build declares Pi's groups still waiting for their readers, so Pi's pins
     // run only in the shipping build, whose bytes they record.
+    let claude = describe_claude_code()
+        .to_string()
+        .replace(STRUCTURED_GROUPS, "");
+    #[cfg(feature = "test-support")]
+    let claude = claude
+        .replace("\"send_ids\",\"call_yield\",\"notice_yield\",", "")
+        .replace(",\"step_hooks\":[\"pre_user\"]", "");
     let all_limits = host::RunLimitSupport {
         no_tools: true,
         max_output_tokens: true,
@@ -86,12 +93,7 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         ),
         // Structured results were declared on these hosts after the historical fixtures
         // were recorded; the fixtures pin the bytes the rest of each describe kept.
-        (
-            "claude-code",
-            describe_claude_code()
-                .to_string()
-                .replace(STRUCTURED_GROUPS, ""),
-        ),
+        ("claude-code", claude),
         ("fallback", describe().to_string()),
         ("fallback-all-limits", describe_with(all_limits).to_string()),
     ] {
@@ -126,8 +128,8 @@ fn tool_versions_is_declared_with_session_change_and_live_events_on_supported_ho
 
 /// A host's describe advertises `harness.host_start` exactly when the runner serves the
 /// op to its sessions: OpenCode 2, Claude Code and the fallback description do, Pi heads
-/// (started by their own Pi attaching) don't. Every host but Claude Code lists the
-/// `pre_user` hook it runs.
+/// (started by their own Pi attaching) don't. Claude Code lists `pre_user` only in
+/// builds with the test capabilities enabled.
 #[test]
 fn a_describe_advertises_host_start_exactly_when_its_harness_serves_it() {
     let f = fixture();
@@ -153,7 +155,7 @@ fn a_describe_advertises_host_start_exactly_when_its_harness_serves_it() {
         assert_eq!(served, harness != crate::pi_head::HARNESS, "{harness}");
         assert_eq!(
             checked.serves_step_hooks([step_hooks::PRE_USER]),
-            harness != crate::claude_code::HARNESS,
+            harness != crate::claude_code::HARNESS || cfg!(feature = "test-support"),
             "{harness}"
         );
     }

@@ -41,19 +41,31 @@ fn person_plan() -> Value {
 #[test]
 fn only_a_runner_declaring_call_yield_takes_the_person_mark() {
     let marked = json!({"senders": [{"module": "peer"}, {"module": "app", "person": true}]});
-    for groups in [GROUPS_OPENCODE2, GROUPS_PI] {
+    for groups in [
+        GROUPS_OPENCODE2,
+        GROUPS_PI,
+        #[cfg(feature = "test-support")]
+        GROUPS_CLAUDE_CODE,
+    ] {
         let senders = delivery::validate_senders(marked.as_object().unwrap(), groups).unwrap();
         assert!(!senders[0].person && senders[1].person);
     }
-    for person in [true, false] {
-        let plan = json!({"senders": [{"module": "peer"}, {"module": "app", "person": person}]});
-        let refusal =
-            delivery::validate_senders(plan.as_object().unwrap(), GROUPS_CLAUDE_CODE).unwrap_err();
-        assert_eq!(refusal.code, errors::INVALID_PARAMS);
-        assert_eq!(
-            refusal.detail,
-            Some(json!({"field": "plan.senders[1].person"}))
-        );
+    for groups in [
+        GROUPS,
+        #[cfg(not(feature = "test-support"))]
+        GROUPS_CLAUDE_CODE,
+    ] {
+        for person in [true, false] {
+            let plan =
+                json!({"senders": [{"module": "peer"}, {"module": "app", "person": person}]});
+            let refusal =
+                delivery::validate_senders(plan.as_object().unwrap(), groups).unwrap_err();
+            assert_eq!(refusal.code, errors::INVALID_PARAMS);
+            assert_eq!(
+                refusal.detail,
+                Some(json!({"field": "plan.senders[1].person"}))
+            );
+        }
     }
 }
 
@@ -96,11 +108,11 @@ fn only_the_persons_own_steer_hands_back() {
         json!({"delivery": "steer"}),
         GROUPS_OPENCODE2
     ));
-    assert!(!steer(
-        &app,
-        json!({"delivery": "steer"}),
-        GROUPS_CLAUDE_CODE
-    ));
+    assert!(!steer(&app, json!({"delivery": "steer"}), GROUPS));
+    assert_eq!(
+        steer(&app, json!({"delivery": "steer"}), GROUPS_CLAUDE_CODE),
+        cfg!(feature = "test-support")
+    );
 }
 
 /// A route that records the hand-backs a provider is asked for and refuses each, so the
@@ -227,7 +239,12 @@ fn only_the_scope_owners_own_sender_entry_takes_the_yields_mark() {
     let marked = json!({"senders": [{"module": "peer"},
         {"module": "prefrontal-core", "yields": true}]});
     let marked = marked.as_object().unwrap();
-    for groups in [GROUPS_OPENCODE2, GROUPS_PI] {
+    for groups in [
+        GROUPS_OPENCODE2,
+        GROUPS_PI,
+        #[cfg(feature = "test-support")]
+        GROUPS_CLAUDE_CODE,
+    ] {
         delivery::check_yields_owner(marked, groups, Some(&owner)).unwrap();
         let senders = delivery::validate_senders(marked, groups).unwrap();
         assert!(!senders[0].yields && senders[1].yields);
@@ -243,12 +260,18 @@ fn only_the_scope_owners_own_sender_entry_takes_the_yields_mark() {
         let unscoped = delivery::check_yields_owner(marked, groups, None).unwrap_err();
         assert_eq!(unscoped.detail, refused_at("plan.senders[1].yields"));
     }
-    for yields in [true, false] {
-        let plan = json!({"senders": [{"module": "prefrontal-core", "yields": yields}]});
-        let refusal =
-            delivery::validate_senders(plan.as_object().unwrap(), GROUPS_CLAUDE_CODE).unwrap_err();
-        assert_eq!(refusal.code, errors::INVALID_PARAMS);
-        assert_eq!(refusal.detail, refused_at("plan.senders[0].yields"));
+    for groups in [
+        GROUPS,
+        #[cfg(not(feature = "test-support"))]
+        GROUPS_CLAUDE_CODE,
+    ] {
+        for yields in [true, false] {
+            let plan = json!({"senders": [{"module": "prefrontal-core", "yields": yields}]});
+            let refusal =
+                delivery::validate_senders(plan.as_object().unwrap(), groups).unwrap_err();
+            assert_eq!(refusal.code, errors::INVALID_PARAMS);
+            assert_eq!(refusal.detail, refused_at("plan.senders[0].yields"));
+        }
     }
 }
 
@@ -1117,7 +1140,7 @@ use super::tests::fakes::FakeProvider;
 /// handed back or the returned gate gets a permit. Handed back, it ends on a held reply
 /// marked `yielded` with interim text; released, on its real result. `aft` declares
 /// `late_results`, serves `tool.yield` and, with `prefrontal-core`, `tool.stop_session`.
-fn waiting_bash(provider: &FakeProvider) -> Arc<tokio::sync::Semaphore> {
+pub(super) fn waiting_bash(provider: &FakeProvider) -> Arc<tokio::sync::Semaphore> {
     let bash = ("aft".to_owned(), "bash".to_owned());
     provider
         .result_formats
@@ -1153,7 +1176,7 @@ fn waiting_bash(provider: &FakeProvider) -> Arc<tokio::sync::Semaphore> {
 /// `plan` with AFT's `bash` tagged `call.yield/v1`, and naming `app` as the sender that
 /// carries the person's messages (with an app's Stop grant) and `aft` as a sender whose
 /// notices may start a run.
-fn yielding(mut plan: Value) -> Value {
+pub(super) fn yielding(mut plan: Value) -> Value {
     for provider in plan["composition"]["providers"].as_array_mut().unwrap() {
         if provider["provider"] != "aft" {
             continue;
@@ -1194,7 +1217,7 @@ async fn until<T>(what: &str, seconds: u64, found: impl Fn() -> Option<T>) -> T 
 }
 
 /// The key of the `bash` call the provider received, once it did.
-async fn bash_call_key(provider: &FakeProvider) -> String {
+pub(super) async fn bash_call_key(provider: &FakeProvider) -> String {
     until("the bash call never reached its provider", 60, || {
         provider
             .requests
@@ -1213,7 +1236,12 @@ async fn handed_back(provider: &FakeProvider, key: &str) {
 }
 
 /// Wait up to `seconds` until the provider was asked to hand call `key` back for `reason`.
-async fn asked_to_hand_back(provider: &FakeProvider, key: &str, reason: &str, seconds: u64) {
+pub(super) async fn asked_to_hand_back(
+    provider: &FakeProvider,
+    key: &str,
+    reason: &str,
+    seconds: u64,
+) {
     until(
         "the waiting call was never asked to hand back",
         seconds,
@@ -1238,7 +1266,7 @@ async fn asked_to_hand_back(provider: &FakeProvider, key: &str, reason: &str, se
 /// Publish the handed-back call `key`'s terminal result on AFT's late-results feed, under
 /// the scope its route was opened with, as the provider does once the work finishes. The
 /// custodian is the module this process runs as, which carried the call.
-fn finish(provider: &FakeProvider, key: &str, text: &str) {
+pub(super) fn finish(provider: &FakeProvider, key: &str, text: &str) {
     let carrier = crate::MODULE_ID;
     let scope = provider
         .opened
@@ -1357,7 +1385,7 @@ async fn real_opencode2_the_persons_steer_hands_back_a_waiting_call() {
 
 /// `plan` with the owner's own sender entry, `owner`'s, marked `yields` (llm-runner
 /// `notice_yield`), so its urgent messages may hand the waiting calls back.
-fn with_urgent_owner(mut plan: Value, owner: &str) -> Value {
+pub(super) fn with_urgent_owner(mut plan: Value, owner: &str) -> Value {
     plan["senders"]
         .as_array_mut()
         .unwrap()

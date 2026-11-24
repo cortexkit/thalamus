@@ -20,7 +20,7 @@
 
 use super::{
     billing, errors, host, plan, record_patch::RecordPatch, session_lock::SessionGuard, Binding,
-    Refusal, RunRecord, Runner, SessionRecord,
+    Refusal, RunRecord, Runner, SendRecord, SessionRecord,
 };
 use crate::native_tools::{Registration, Selection};
 use crate::runner::Shared;
@@ -414,6 +414,17 @@ pub(super) fn required_relaunch_failure(session: &SessionRecord, now: u64) -> Op
     let pending = session.change.pending.as_ref()?;
     let failure = pending.failure.as_ref()?;
     (pending.required && ready(session, pending, now)).then(|| failure.reason.clone())
+}
+
+/// Claude Code installs a required tool change only as a send is about to start a run.
+pub(super) fn required_tools_at_run_start(session: &SessionRecord) -> bool {
+    cfg!(feature = "test-support")
+        && session.harness == crate::claude_code::HARNESS
+        && session
+            .change
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.required && pending.tools_changed)
 }
 
 /// Whether the pending change applies at the next run boundary. An empty surface set
@@ -1096,9 +1107,29 @@ impl Runner {
         session_ref: &str,
         guard: &mut Option<SessionGuard>,
     ) -> Result<bool, crate::Error> {
+        self.apply_change_inner(session_ref, guard, false).await
+    }
+
+    pub(super) async fn apply_change_at_send(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<SessionGuard>,
+    ) -> Result<bool, crate::Error> {
+        self.apply_change_inner(session_ref, guard, true).await
+    }
+
+    async fn apply_change_inner(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<SessionGuard>,
+        holds_send_gate: bool,
+    ) -> Result<bool, crate::Error> {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
+        if required_tools_at_run_start(&session) {
+            return Ok(false);
+        }
         if session.change.pending.is_none()
             && session.change.flush_requested
             && self.discovers_tools(&session)
@@ -1165,6 +1196,9 @@ impl Runner {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
+        if required_tools_at_run_start(&session) {
+            return Ok(false);
+        }
         let declared_before = billing::declared_part(&session);
         let Some(pending) = session.change.pending.clone() else {
             // A flush with nothing pending: the next request freezes the host's
@@ -1177,40 +1211,22 @@ impl Runner {
             })?;
             return Ok(true);
         };
-        // A host that takes changes between runs is not restarted. One that changes the
-        // tools is handed to the host, which puts them on its process before the next
-        // prompt; the change goes in effect at the next run's first model request, once
-        // that request shows the process took them (`confirm_surface`). Until then it
-        // stays pending, and a required one whose tools couldn't be put on the process
-        // ends the next send's run (`required_relaunch_failure`).
+        // Keep sends out of the boundary while the host installs the tools, but let
+        // history ingest and plan admission take the session lock while it works.
         if pending.tools_changed && between_runs {
-            let offer = install_offer(&session, &pending);
-            let installed = self
-                .host_for(&session)?
-                .install_tools(&session.key, &offer)
-                .await;
-            match installed {
-                Ok(()) if pending.failure.is_some() => {
-                    if let Some(stored) = session.change.pending.as_mut() {
-                        stored.failure = None;
-                    }
-                    let now = self.now();
-                    self.store
-                        .write(session_ref, |tx| tx.put_session(&session, now))?;
-                }
-                Ok(()) => {}
-                Err(reason) => {
-                    self.record_apply_failure(
-                        session_ref,
-                        &mut session,
-                        &pending,
-                        &reason,
-                        None,
-                        declared_before,
-                    )
-                    .await?;
-                }
+            if !ready(&session, &pending, self.now()) {
+                return Ok(false);
             }
+            let _send_gate = if holds_send_gate {
+                None
+            } else {
+                let Ok(gate) = self.send_mutex(session_ref).try_lock_owned() else {
+                    return Ok(false);
+                };
+                Some(gate)
+            };
+            self.install_between_runs(session_ref, guard, &session, &pending)
+                .await?;
             return Ok(false);
         }
         // A host that takes changes between runs is not restarted: it puts the new tools
@@ -1248,6 +1264,150 @@ impl Runner {
         )?;
         self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
+    }
+
+    /// Install tools outside the session lock. Accepting a newer refresh may replace
+    /// the pending change during the install; never write the old session over it.
+    /// The first request still verifies the installed tools before applying the change.
+    async fn install_between_runs(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<SessionGuard>,
+        session: &SessionRecord,
+        pending: &PendingPlan,
+    ) -> Result<Option<Result<(), String>>, crate::Error> {
+        let offer = install_offer(session, pending);
+        let installed = self
+            .session_io_host(
+                session_ref,
+                guard,
+                self.host_for(session)?.install_tools(&session.key, &offer),
+            )
+            .await?;
+        let Some(mut current) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(None);
+        };
+        let Some(stored) = current.change.pending.clone() else {
+            return Ok(None);
+        };
+        if stored.generation != pending.generation || !ready(&current, &stored, self.now()) {
+            return Ok(None);
+        }
+        match &installed {
+            Ok(()) if stored.failure.is_some() => {
+                current
+                    .change
+                    .pending
+                    .as_mut()
+                    .expect("checked above")
+                    .failure = None;
+                self.store
+                    .write(session_ref, |tx| tx.put_session(&current, self.now()))?;
+            }
+            Ok(()) => {}
+            Err(reason) => {
+                let declared_before = billing::declared_part(&current);
+                self.record_apply_failure(
+                    session_ref,
+                    &mut current,
+                    &stored,
+                    reason,
+                    None,
+                    declared_before,
+                )
+                .await?;
+            }
+        }
+        Ok(Some(installed))
+    }
+
+    /// The send gate keeps other deliveries from starting a run while this one replaces
+    /// the idle process. Steers joining an existing run never install tools.
+    pub(super) async fn required_tools_preflight(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<SessionGuard>,
+        session: &SessionRecord,
+        send: &SendRecord,
+    ) -> Result<bool, Refusal> {
+        if !required_tools_at_run_start(session) {
+            return Ok(true);
+        }
+        let run = self.store.snapshot(session_ref, |tx| {
+            tx.run_summary::<super::read::RunMeta>(&send.run_id)
+        })?;
+        let Some(run) = run else { return Ok(false) };
+        if run.send_id != send.send_id {
+            return Ok(true);
+        }
+        let still_starting = || {
+            self.store.snapshot(session_ref, |tx| {
+                Ok(tx
+                    .run_summary::<super::read::RunMeta>(&send.run_id)?
+                    .is_some_and(|run| run.state == "pending")
+                    && tx.send::<SendRecord>(&send.send_id)?.is_some_and(|stored| {
+                        stored.delivery_id == send.delivery_id
+                            && stored.delivered.is_none()
+                            && stored.state == super::SendState::Accepted
+                    }))
+            })
+        };
+        if run.state != "pending" {
+            return Ok(false);
+        }
+        let pending = session
+            .change
+            .pending
+            .as_ref()
+            .expect("required change checked above");
+        if !ready(session, pending, self.now()) {
+            return Ok(true);
+        }
+        let Some(host) = &session.host else {
+            return Ok(false);
+        };
+        let state = self
+            .session_io_host(
+                session_ref,
+                guard,
+                self.host_for(session)?.state(&session.key, &host.id),
+            )
+            .await?;
+        if !matches!(state, Ok((host::HostState::Idle, _))) {
+            return Ok(false);
+        }
+        let latest = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::transient("session vanished before relaunch"))?;
+        if latest
+            .change
+            .pending
+            .as_ref()
+            .map(|stored| (&stored.policy, stored.generation))
+            != Some((&pending.policy, pending.generation))
+        {
+            return Ok(false);
+        }
+        let installed = self
+            .install_between_runs(session_ref, guard, &latest, pending)
+            .await?;
+        if !still_starting()? {
+            return Ok(false);
+        }
+        match installed {
+            Some(Ok(())) => Ok(true),
+            Some(Err(reason)) => {
+                let class =
+                    cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
+                self.end_run_before_delivery(
+                    session_ref,
+                    &send.run_id,
+                    cortexkit_role_llm_runner::run::RunError::new(class, reason, class),
+                )?;
+                Ok(false)
+            }
+            None => Ok(false),
+        }
     }
 
     /// After a change that added a compaction item applied, its provider gets Setup again

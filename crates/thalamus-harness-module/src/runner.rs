@@ -863,6 +863,12 @@ const TOOL_VERSIONS_CLAUDE_CODE: bool = false;
 /// grant is served on `session.head` (`head_sender`); its named readers are admitted to
 /// reads (`app_readers`).
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
+    #[cfg(feature = "test-support")]
+    groups::SEND_IDS,
+    #[cfg(feature = "test-support")]
+    groups::CALL_YIELD,
+    #[cfg(feature = "test-support")]
+    groups::NOTICE_YIELD,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
@@ -1198,8 +1204,8 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
     }
 }
 
-/// The `role.describe` of the module serving Claude Code sessions. It calls no step hook:
-/// a prompt reaches Claude Code as written. A head is started with `harness.host_start`.
+/// The `role.describe` of the module serving Claude Code sessions. A head is started
+/// with `harness.host_start`.
 pub fn describe_claude_code() -> Value {
     serde_json::to_value(describe_claude_code_contract()).expect("role.describe is JSON")
 }
@@ -1207,7 +1213,7 @@ pub fn describe_claude_code() -> Value {
 const CLAUDE_CODE_FORK_PROVIDERS: &[&str] = &[fork::claude_code::PROVIDER];
 
 fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
-    cortexkit_role_llm_runner::describe::RoleDescribe::new(
+    let description = cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
             as_declared(OPS_CLAUDE_CODE),
@@ -1227,7 +1233,11 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
-    .with_step_events(step_events::policy())
+    .with_step_events(step_events::policy());
+    // The runner transforms sends before writing them to Claude Code's stdin.
+    #[cfg(feature = "test-support")]
+    let description = description.with_step_hooks(STEP_HOOKS.iter().copied());
+    description
 }
 
 /// The description send admission checks a delivery list against for a session on

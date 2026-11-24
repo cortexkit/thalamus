@@ -2905,6 +2905,11 @@ pub(crate) static SUPPRESSED_RELISTS: Mutex<std::collections::BTreeSet<String>> 
 pub(crate) static FAILED_RELAUNCHES: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
+/// Pause a test session's relaunch after its old process stopped.
+#[cfg(test)]
+pub(crate) static RELAUNCH_PAUSES: Mutex<std::collections::BTreeMap<String, Arc<DeliverPause>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 /// For tests: sessions, by reference, whose running process is answered the plan in
 /// effect's tools when it asks for a plan change's, so its next request offers the tools
 /// it had. A process started afterwards is answered the change's.
@@ -4049,13 +4054,12 @@ impl Host for ClaudeCodeHost {
         true
     }
 
-    /// Put a due plan change's tools on the session's process before the next prompt:
-    /// the MCP server lists them from now on and the session's calls run in a lane of
-    /// them, and Claude Code, told on its event stream that its tools changed, is given
-    /// [`super::mcp::RELIST_WAIT`] to ask for them again. When it doesn't (no stream is
-    /// open, or it didn't ask in time), its process stops and starts again with
-    /// `--resume`, on them. A process that can't be started again leaves the plan in
-    /// effect's tools listed, and the next prompt starts a process on them.
+    /// Put a due change's tools on the process before the next prompt. The MCP server
+    /// lists the new definitions, and future calls are dispatched using them. For an
+    /// in-place update, Claude Code gets up to [`super::mcp::RELIST_WAIT`] to ask for the
+    /// new list. If it doesn't ask, or the change requires a fresh process, restart that
+    /// session with `--resume`. If startup fails, the MCP list goes back to the effective
+    /// plan; the runner decides whether the next prompt can use it.
     async fn install_tools(&self, key: &str, offer: &Value) -> Result<(), String> {
         let Some(session) = self.session(key) else {
             return Ok(());
@@ -4073,17 +4077,21 @@ impl Host for ClaudeCodeHost {
             match installing.as_ref() {
                 Some(current) if current.generation == generation && current.tools == tools => {}
                 _ => {
+                    let relaunch = cfg!(feature = "test-support") && offer["required"] == true;
+                    // Tests of first-request verification make MCP answer the relist
+                    // with the old definitions, so they must take the relist path.
+                    #[cfg(test)]
+                    let stale = STALE_LISTS.lock().unwrap().contains(&session.reference);
+                    #[cfg(test)]
+                    let relaunch = relaunch && !stale;
                     *installing = Some(Installing {
                         generation,
                         required: offer["required"] == true,
                         tools: tools.clone(),
                         previous,
-                        relaunch: false,
+                        relaunch,
                         #[cfg(test)]
-                        stale: STALE_LISTS
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .contains(&session.reference),
+                        stale,
                     })
                 }
             }

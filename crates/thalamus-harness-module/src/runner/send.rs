@@ -2323,7 +2323,7 @@ impl Runner {
         // Reloaded whether or not it applied: a failed restart records its failure, which
         // decides below whether a required change ends this send's run.
         if session.change.pending.is_some() || session.change.flush_requested {
-            Box::pin(self.apply_change(session_ref, guard)).await?;
+            Box::pin(self.apply_change_at_send(session_ref, guard)).await?;
             session = self
                 .session(session_ref)?
                 .ok_or_else(|| Refusal::transient("session vanished while applying a change"))?;
@@ -2522,8 +2522,9 @@ impl Runner {
         // and the session stays for a later send to retry.
         let relaunch_failed = if let Some(reason) = &session.relaunch_failure {
             Some(reason.clone())
-        } else if self.host_for(&session)?.reinstalls_in_place()
-            && !self.host_for(&session)?.applies_between_runs()
+        } else if super::session_change::required_tools_at_run_start(&session)
+            || (self.host_for(&session)?.reinstalls_in_place()
+                && !self.host_for(&session)?.applies_between_runs())
         {
             None
         } else {
@@ -3088,7 +3089,7 @@ impl Runner {
         if send.ordered.is_some() {
             // Mode selection, run creation and hand-over stay in the ordinary pass,
             // which also recovers an accepted ordered send after a restart.
-            self.observe_locked(session_ref, &mut guard).await;
+            self.observe_locked_at_send(session_ref, &mut guard).await;
             return Ok(());
         }
         let Some(run) = run else {
@@ -3173,7 +3174,7 @@ impl Runner {
                 pause.go.notified().await;
             }
         }
-        self.observe_locked(session_ref, &mut guard).await;
+        self.observe_locked_at_send(session_ref, &mut guard).await;
         Ok(())
     }
 
@@ -3797,6 +3798,11 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Refusal> {
+        if super::session_change::required_tools_at_run_start(session)
+            && !Box::pin(self.required_tools_preflight(session_ref, guard, session, send)).await?
+        {
+            return Ok(false);
+        }
         if !self
             .freeze_run_effort_fact(session_ref, guard, session, send)
             .await?
@@ -3938,6 +3944,16 @@ impl Runner {
         )
         .with_reason(UNKNOWN_DECISION);
         error.provider = Some(provider);
+        self.end_run_before_delivery(session_ref, run_id, error)?;
+        Ok(true)
+    }
+
+    pub(super) fn end_run_before_delivery(
+        &self,
+        session_ref: &str,
+        run_id: &str,
+        error: cortexkit_role_llm_runner::run::RunError,
+    ) -> Result<(), Refusal> {
         let error = serde_json::to_value(error).expect("run error is JSON");
         let now = self.now();
         self.store.write(session_ref, |tx| {
@@ -3959,7 +3975,7 @@ impl Runner {
             tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
             Ok(())
         })?;
-        Ok(true)
+        Ok(())
     }
 }
 

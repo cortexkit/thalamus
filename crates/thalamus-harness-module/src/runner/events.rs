@@ -520,10 +520,32 @@ impl Runner {
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) {
+        self.observe_locked_inner(session_ref, guard, false).await;
+    }
+
+    /// The accepted hand-over task already holds the send gate, including for ordered
+    /// sends whose delivery the observation chooses.
+    pub(super) async fn observe_locked_at_send(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) {
+        self.observe_locked_inner(session_ref, guard, true).await;
+    }
+
+    async fn observe_locked_inner(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        holds_send_gate: bool,
+    ) {
         if super::recovery_reads::local_only() {
             return;
         }
-        match self.observe_inner(session_ref, false, guard).await {
+        match self
+            .observe_inner(session_ref, false, guard, holds_send_gate)
+            .await
+        {
             Ok(_) => {
                 if let Ok(Some(error)) = self.store.read(session_ref, |tx| {
                     Ok(tx.transport()?.1["ingest_error"]
@@ -1053,7 +1075,8 @@ impl Runner {
         }
         self.recover_structured_submit(session_ref, &session, &mut _guard)
             .await?;
-        self.observe_inner(session_ref, true, &mut _guard).await?;
+        self.observe_inner(session_ref, true, &mut _guard, false)
+            .await?;
         if session.restore_recovery {
             self.store
                 .write(session_ref, |tx| tx.clear_restore_recovery())?;
@@ -1116,7 +1139,7 @@ impl Runner {
         // observation is an ordinary one, which every operation and the watcher run again.
         // One that fails (the session changed meanwhile, as when the held host's end ended
         // its runs) leaves the session recovered rather than waiting on a retry.
-        if let Err(error) = self.observe_inner(session_ref, false, guard).await {
+        if let Err(error) = self.observe_inner(session_ref, false, guard, false).await {
             tracing::info!(target: "runner", session_ref, %error,
                 "a held session's first observation after the restart runs again later");
         }
@@ -1230,6 +1253,7 @@ impl Runner {
         session_ref: &str,
         recovering: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        holds_send_gate: bool,
     ) -> Result<host::HostState, Error> {
         #[cfg(test)]
         let load = super::tests_sweep_cost::work("observe initial full record load");
@@ -1395,9 +1419,16 @@ impl Runner {
         let mut sends: Vec<SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
-        // A recovered interrupt has to settle its native stop before any pending
-        // prompt is offered. Never wait on the send gate while holding the session lock.
-        let _send_gate = if sends.iter().any(|send| send.interrupt_target.is_some()) {
+        // A recovered interrupt must settle its native stop before any hand-over. An
+        // idle send with a required tool change also starts under the send gate so no
+        // other send can reach the old process. Neither path waits for the gate here.
+        let required_boundary = super::session_change::required_tools_at_run_start(&session)
+            && sends
+                .iter()
+                .any(|send| send.state == SendState::Accepted && send.delivered.is_none());
+        let needs_gate =
+            sends.iter().any(|send| send.interrupt_target.is_some()) || required_boundary;
+        let _send_gate = if needs_gate && !(holds_send_gate && required_boundary) {
             match self.send_mutex(session_ref).try_lock_owned() {
                 Ok(gate) => Some(gate),
                 Err(_) => return Ok(state),
