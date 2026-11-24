@@ -2024,7 +2024,6 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
     let mut role_versions =
         std::collections::BTreeMap::<(u16, u32), std::collections::BTreeMap<String, String>>::new();
     let mut event_jobs = tokio::task::JoinSet::new();
-    let mut closing = std::collections::BTreeSet::new();
     let result = async {
         loop {
             let frame = match read_frame(reader).await? {
@@ -2044,7 +2043,6 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                     let key = (frame.header.channel, frame.header.epoch);
                     routes.remove(&key);
                     role_versions.remove(&key);
-                    closing.remove(&key);
                     end_subscriptions(&mut subscriptions, key);
                 }
                 FrameType::Push if frame.header.channel == 0 => {
@@ -2066,7 +2064,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                             }
                             continue;
                         }
-                        if matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) {
+                        if body["op"] == "route.closed" {
                             let channels: Vec<u16> = body["channels"]
                                 .as_array()
                                 .into_iter()
@@ -2079,14 +2077,9 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                                 .filter(|(c, _)| channels.contains(c))
                                 .collect();
                             for key in affected {
-                                if body["op"] == "route.closing" {
-                                    closing.insert(key);
-                                } else {
-                                    routes.remove(&key);
-                                    role_versions.remove(&key);
-                                    closing.remove(&key);
-                                    end_subscriptions(&mut subscriptions, key);
-                                }
+                                routes.remove(&key);
+                                role_versions.remove(&key);
+                                end_subscriptions(&mut subscriptions, key);
                             }
                         }
                     }
@@ -2138,7 +2131,6 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                                         if let Ok(target) =
                                             serde_json::from_value(body["target"].clone())
                                         {
-                                            closing.retain(|(c, _)| *c != channel);
                                             routes.retain(|(bound_channel, _), _| {
                                                 *bound_channel != channel
                                             });

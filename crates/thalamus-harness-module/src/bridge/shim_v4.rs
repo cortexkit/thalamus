@@ -1,17 +1,10 @@
-//! Asynchronous window transport. The ingest owner supplies all durable state;
-//! this layer owns only disposable, bounded chunk staging files.
+//! Pi's post-open window transport. Durable state belongs to the runner's window adapter.
 use async_trait::async_trait;
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant},
+    sync::{Arc, RwLock},
+    time::Duration,
 };
 
 pub const PREFIX: &str = "/bridge/v4/shim/";
@@ -99,8 +92,6 @@ pub fn pi_route(path: &str) -> bool {
             | PI_FORK_TOOL
     )
 }
-pub const BATCH: &str = "/bridge/v4/shim/batch";
-pub const CHUNK: &str = "/bridge/v4/shim/chunk";
 pub const WATCH: &str = "/bridge/v4/shim/watch";
 pub const RIDE: &str = "/bridge/v4/shim/ride";
 pub const EVENTS: &str = "/bridge/v4/shim/events";
@@ -117,45 +108,26 @@ pub(crate) fn open_bounds(state: &mut Value) {
     state["bounds"] = json!({"max_message_bytes":MAX_MESSAGE_BYTES,"queue_bytes":64*1024*1024,
         "queue_messages":1024,"chunk_bytes":CHUNK_BYTES});
 }
-/// The message id the plugin binds an uploaded `steps` array to on the chunk route.
-const STEPS_UPLOAD_MID: &str = "steps";
-const MAX_UPLOADS: usize = 128;
-const UPLOAD_TTL: Duration = Duration::from_secs(300);
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(25);
 /// Window transport requests and replies carry this `protocol_version`.
 pub const PROTOCOL_VERSION: u64 = 4;
 
-// OPEN, BATCH and CHUNK are posted by Pi's extension with a 30 s deadline each
-// (`post` in pi-extension/thalamus/shim/transport.ts). Every wait they make for
-// a shared resource is bounded below that, so a request that cannot get what it
-// waits for answers with a named, retryable refusal while the plugin is still
-// listening, instead of running into the plugin's own deadline. The plugin retries
-// both refusals on its usual backoff; nothing was written when either is answered.
-//
-// The longest any request waits before doing its work is a BATCH that stages an
-// upload: STORE_WAIT for the staging map, SESSION_LOCK_WAIT for the session, then
-// STORE_WAIT for the store's writer, 20 s in all, which leaves 10 s of the plugin's
-// 30 s for the work itself.
-
-/// How long OPEN and BATCH wait for the runner's per-session lock. The lock is held
-/// across one session operation at a time (a send, an observation pass, another
-/// batch), and those release it around their own slow I/O, so a wait this long means
-/// the session is wedged rather than merely busy.
+/// How long the window open and in-process batch intake wait for the runner's
+/// per-session lock. Session operations release it around slow I/O, so a wait
+/// this long means the session is wedged rather than merely busy.
 pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(10);
-/// How long a request waits for storage: the chunk staging map (CHUNK, and BATCH
-/// when it reads a staged upload) and the runner store's single writer (OPEN, BATCH,
-/// and the oversize refusal a CHUNK or BATCH writes). Matches the store's own SQLite
-/// busy timeout, the bound it already puts on waiting for the database file.
+/// How long window open and in-process batch intake wait for the store's writer.
+/// Matches the bound SQLite puts on waiting for the database file.
 pub const STORE_WAIT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 tokio::task_local! {
-    static TEST_STORE_WAIT: (Duration, std::cell::RefCell<Vec<tokio::sync::oneshot::Receiver<()>>>);
+    static TEST_STORE_WAIT: Duration;
 }
 
 pub(crate) fn store_wait() -> Duration {
     #[cfg(test)]
-    if let Ok(wait) = TEST_STORE_WAIT.try_with(|state| state.0) {
+    if let Ok(wait) = TEST_STORE_WAIT.try_with(|wait| *wait) {
         return wait;
     }
     STORE_WAIT
@@ -165,14 +137,8 @@ pub(crate) fn store_wait() -> Duration {
 pub(crate) async fn with_store_wait_for_test<T>(
     wait: Duration,
     work: impl std::future::Future<Output = T>,
-) -> (T, Vec<tokio::sync::oneshot::Receiver<()>>) {
-    TEST_STORE_WAIT
-        .scope((wait, std::cell::RefCell::new(vec![])), async {
-            let result = work.await;
-            let completed = TEST_STORE_WAIT.with(|state| state.1.take());
-            (result, completed)
-        })
-        .await
+) -> T {
+    TEST_STORE_WAIT.scope(wait, work).await
 }
 /// The refusal for a request that could not get the session lock within
 /// [`SESSION_LOCK_WAIT`]. Retryable.
@@ -180,62 +146,6 @@ pub const SESSION_BUSY: &str = "session_busy";
 /// The refusal for a request that could not get storage within [`STORE_WAIT`].
 /// Retryable.
 pub const STORE_BUSY: &str = "store_busy";
-
-/// Hands a blocking wait to a waiter with a deadline. The blocking task calls
-/// [`WaitGate::start`] once it holds what it waited for and does its work only if
-/// that succeeds; a waiter whose deadline passed first calls [`WaitGate::abandon`],
-/// so a late acquisition does nothing. Only one of the two can win.
-#[derive(Default)]
-struct WaitGate(std::sync::atomic::AtomicU8);
-impl WaitGate {
-    const WAITING: u8 = 0;
-    const STARTED: u8 = 1;
-    const ABANDONED: u8 = 2;
-    fn start(&self) -> bool {
-        self.claim(Self::STARTED)
-    }
-    fn abandon(&self) -> bool {
-        self.claim(Self::ABANDONED)
-    }
-    fn claim(&self, state: u8) -> bool {
-        use std::sync::atomic::Ordering::SeqCst;
-        self.0
-            .compare_exchange(Self::WAITING, state, SeqCst, SeqCst)
-            .is_ok()
-    }
-}
-
-/// Runs `work` on a blocking thread, refusing [`STORE_BUSY`] if it has not started
-/// within `wait`. Work that started before the deadline is waited for to the end:
-/// the deadline bounds the wait for the resource, never the work holding it.
-async fn within_wait<T: Send + 'static>(
-    wait: Duration,
-    work: impl FnOnce(&WaitGate) -> Result<T, &'static str> + Send + 'static,
-) -> Result<T, &'static str> {
-    let gate = Arc::new(WaitGate::default());
-    let held = gate.clone();
-    #[cfg(test)]
-    let completed = TEST_STORE_WAIT
-        .try_with(|state| {
-            let (done, completed) = tokio::sync::oneshot::channel();
-            state.1.borrow_mut().push(completed);
-            done
-        })
-        .ok();
-    let mut task = tokio::task::spawn_blocking(move || {
-        let result = work(&held);
-        #[cfg(test)]
-        if let Some(done) = completed {
-            let _ = done.send(());
-        }
-        result
-    });
-    match tokio::time::timeout(wait, &mut task).await {
-        Ok(joined) => joined.map_err(|_| "shim_unavailable")?,
-        Err(_) if gate.abandon() => Err(STORE_BUSY),
-        Err(_) => task.await.map_err(|_| "shim_unavailable")?,
-    }
-}
 
 /// The lifetime facts of a runner session record, read without its transcript.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,27 +163,6 @@ pub struct Lifetime {
     /// until the change applies, and each call is refused with the contract's removal
     /// sentence meanwhile.
     pub removed: Vec<String>,
-}
-
-/// A message or session id as the transport takes it: non-blank and bounded.
-fn valid_id(value: &Value) -> bool {
-    value
-        .as_str()
-        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512)
-}
-
-/// A request or upload id: a UUID in its hyphenated form.
-fn uuid(value: &Value) -> bool {
-    value.as_str().is_some_and(|s| {
-        s.len() == 36
-            && s.bytes().enumerate().all(|(i, b)| {
-                if [8, 13, 18, 23].contains(&i) {
-                    b == b'-'
-                } else {
-                    b.is_ascii_hexdigit()
-                }
-            })
-    })
 }
 
 mod drain;
@@ -495,9 +384,6 @@ pub trait WindowIngest: Send + Sync {
     async fn events(&self, _session: &str, _batch: EventBatch) -> Result<(), &'static str> {
         Err("events_unsupported")
     }
-    async fn cut(&self, _session: &str) -> Result<Value, &'static str> {
-        Ok(json!({"nothing":true}))
-    }
     async fn hold(&self, _session: &str, _estimate: u64) -> Result<Value, &'static str> {
         Err("hold_unsupported")
     }
@@ -576,26 +462,9 @@ pub enum HostRideCause {
     TtlExpired,
 }
 
-struct Upload {
-    session: String,
-    mid: String,
-    sha256: String,
-    path: PathBuf,
-    file: File,
-    length: u64,
-    hash: Sha256,
-    complete: bool,
-    touched: Instant,
-}
-impl Drop for Upload {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
 #[derive(Default)]
 pub struct Transport {
     ingest: RwLock<Option<Arc<dyn WindowIngest>>>,
-    uploads: Mutex<BTreeMap<String, Upload>>,
     activity: drain::Activity,
 }
 impl Transport {
@@ -623,192 +492,6 @@ impl Transport {
         self.ingest()?
             .record_call_dispatch(session, key, module, pin)
     }
-    fn chunk(&self, session: &str, value: &Value, gate: &WaitGate) -> Result<(), &'static str> {
-        let id = value["upload_id"]
-            .as_str()
-            .filter(|_| uuid(&value["upload_id"]))
-            .ok_or("invalid_request")?;
-        let mid = value["mid"]
-            .as_str()
-            .filter(|_| valid_id(&value["mid"]))
-            .ok_or("invalid_request")?;
-        let offset = value["offset"].as_u64().ok_or("invalid_request")?;
-        let final_chunk = value["final"].as_bool().ok_or("invalid_request")?;
-        let sha256 = value["sha256"]
-            .as_str()
-            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or("invalid_request")?;
-        let data = value["data"]
-            .as_str()
-            .filter(|s| s.len() <= CHUNK_BYTES)
-            .ok_or("invalid_request")?;
-        let data = STANDARD.decode(data).map_err(|_| "invalid_request")?;
-        if data.is_empty() {
-            return Err("invalid_request");
-        }
-        if offset
-            .checked_add(data.len() as u64)
-            .ok_or("message_too_large")?
-            > MAX_MESSAGE_BYTES
-        {
-            return Err("message_too_large");
-        }
-        let mut uploads = self.uploads.lock().map_err(|_| "shim_unavailable")?;
-        if !gate.start() {
-            return Err(STORE_BUSY);
-        }
-        uploads.retain(|_, upload| upload.touched.elapsed() < UPLOAD_TTL);
-        if !uploads.contains_key(id) {
-            if offset != 0 {
-                return Err("upload_offset");
-            }
-            uploads.retain(|_, upload| upload.session != session);
-            if uploads.len() >= MAX_UPLOADS {
-                return Err("uploads_full");
-            }
-            // Random names plus create_new prevent another local process from
-            // substituting a symlink. Content is never world-readable.
-            let path = std::env::temp_dir().join(format!("thalamus-shim-{}", uuid::Uuid::new_v4()));
-            let mut options = OpenOptions::new();
-            options.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let file = options.open(&path).map_err(|_| "upload_unavailable")?;
-            uploads.insert(
-                id.to_owned(),
-                Upload {
-                    session: session.to_owned(),
-                    mid: mid.to_owned(),
-                    sha256: sha256.to_owned(),
-                    path,
-                    file,
-                    length: 0,
-                    hash: Sha256::new(),
-                    complete: false,
-                    touched: Instant::now(),
-                },
-            );
-        }
-        let upload = uploads.get_mut(id).expect("inserted upload");
-        if upload.session != session || upload.mid != mid || upload.sha256 != sha256 {
-            return Err("upload_mismatch");
-        }
-        upload.touched = Instant::now();
-        if offset < upload.length {
-            // A chunk ack can be lost independently of the batch ack. Exact
-            // replay succeeds without hashing or appending the bytes twice.
-            if offset + data.len() as u64 > upload.length {
-                return Err("upload_offset");
-            }
-            upload
-                .file
-                .seek(SeekFrom::Start(offset))
-                .map_err(|_| "upload_unavailable")?;
-            let mut previous = vec![0; data.len()];
-            upload
-                .file
-                .read_exact(&mut previous)
-                .map_err(|_| "upload_unavailable")?;
-            if previous != data {
-                return Err("upload_mismatch");
-            }
-        } else {
-            if offset != upload.length || upload.complete {
-                return Err("upload_offset");
-            }
-            upload
-                .file
-                .seek(SeekFrom::Start(offset))
-                .map_err(|_| "upload_unavailable")?;
-            upload
-                .file
-                .write_all(&data)
-                .map_err(|_| "upload_unavailable")?;
-            upload.hash.update(&data);
-            upload.length += data.len() as u64;
-        }
-        if final_chunk {
-            let actual = format!("{:x}", upload.hash.clone().finalize());
-            if actual != upload.sha256 {
-                uploads.remove(id);
-                return Err("chunk_sha256_mismatch");
-            }
-            upload.complete = true;
-        }
-        Ok(())
-    }
-    fn resolve_batch(
-        &self,
-        session: &str,
-        value: &Value,
-        gate: &WaitGate,
-    ) -> Result<Batch, &'static str> {
-        let mut value = value.clone();
-        let messages = value["messages"]
-            .as_array_mut()
-            .filter(|m| m.len() <= 1024)
-            .ok_or("invalid_request")?;
-        let mut uploads = self.uploads.lock().map_err(|_| "shim_unavailable")?;
-        if !gate.start() {
-            return Err(STORE_BUSY);
-        }
-        for message in messages {
-            if let Some(id) = message["upload_id"].as_str() {
-                if !message["message"].is_null() {
-                    return Err("invalid_request");
-                }
-                let upload = uploads.get_mut(id).ok_or("unknown_upload")?;
-                if upload.session != session || message["mid"] != upload.mid || !upload.complete {
-                    return Err("upload_incomplete");
-                }
-                upload
-                    .file
-                    .seek(SeekFrom::Start(0))
-                    .map_err(|_| "upload_unavailable")?;
-                // Parse directly from the file; don't create a second 256 MiB
-                // byte buffer alongside the decoded message.
-                message["message"] =
-                    serde_json::from_reader(std::io::BufReader::new(&mut upload.file))
-                        .map_err(|_| "invalid_message")?;
-            }
-            // The message names its own id at its top level, as the entries of Pi, the
-            // only host whose batches come through this bridge, do. Ingest then decodes
-            // it with the session's own codec, which checks the id against the
-            // harness's shape.
-            let named = message["message"]["id"] == message["mid"];
-            if !valid_id(&message["mid"]) || !named {
-                return Err("invalid_message");
-            }
-        }
-        // Step confirmations too large for one request arrive as one upload
-        // holding the whole `steps` array; the batch itself carries none.
-        if let Some(id) = value.get("steps_upload_id").cloned() {
-            let id = id.as_str().filter(|_| uuid(&id)).ok_or("invalid_request")?;
-            if value["steps"]
-                .as_array()
-                .is_none_or(|steps| !steps.is_empty())
-            {
-                return Err("invalid_request");
-            }
-            let upload = uploads.get_mut(id).ok_or("unknown_upload")?;
-            if upload.session != session || upload.mid != STEPS_UPLOAD_MID || !upload.complete {
-                return Err("upload_incomplete");
-            }
-            upload
-                .file
-                .seek(SeekFrom::Start(0))
-                .map_err(|_| "upload_unavailable")?;
-            value["steps"] = serde_json::from_reader(std::io::BufReader::new(&mut upload.file))
-                .map_err(|_| "invalid_request")?;
-            if let Some(fields) = value.as_object_mut() {
-                fields.remove("steps_upload_id");
-            }
-        }
-        serde_json::from_value(value).map_err(|_| "invalid_request")
-    }
     pub(crate) async fn request(
         self: &Arc<Self>,
         session: &str,
@@ -824,36 +507,6 @@ impl Transport {
                 open_bounds(&mut state);
                 Ok(state)
             }
-            "/bridge/v4/shim/cut" => ingest.cut(session).await,
-            BATCH => {
-                if let Some(mid) = value["messages"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|m| {
-                        m["message_bytes"]
-                            .as_u64()
-                            .is_some_and(|n| n > MAX_MESSAGE_BYTES)
-                    })
-                    .and_then(|m| m["mid"].as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    ingest
-                        .refuse_message(session, mid, "message_too_large")
-                        .await?;
-                    return Err("message_too_large");
-                }
-                let transport = self.clone();
-                let session_owned = session.to_owned();
-                let batch = within_wait(store_wait(), move |gate| {
-                    transport.resolve_batch(&session_owned, &value, gate)
-                })
-                .await?;
-                let ack = ingest.batch(session, batch).await?;
-                let mut reply = serde_json::to_value(ack).map_err(|_| "shim_unavailable")?;
-                reply["accepted"] = json!(true);
-                Ok(reply)
-            }
             EVENTS => {
                 let batch: EventBatch =
                     serde_json::from_value(value).map_err(|_| "invalid_request")?;
@@ -861,26 +514,6 @@ impl Transport {
                     return Err("invalid_request");
                 }
                 ingest.events(session, batch).await?;
-                Ok(json!({"accepted":true}))
-            }
-            CHUNK => {
-                let mid = value["mid"]
-                    .as_str()
-                    .filter(|_| valid_id(&value["mid"]))
-                    .ok_or("invalid_request")?
-                    .to_owned();
-                let transport = self.clone();
-                let session_owned = session.to_owned();
-                let result = within_wait(store_wait(), move |gate| {
-                    transport.chunk(&session_owned, &value, gate)
-                })
-                .await;
-                if result == Err("message_too_large") {
-                    ingest
-                        .refuse_message(session, &mid, "message_too_large")
-                        .await?;
-                }
-                result?;
                 Ok(json!({"accepted":true}))
             }
             WATCH => {
@@ -1017,7 +650,8 @@ mod tests {
     }
 
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
     use tokio::sync::Notify;
 
     #[cfg(not(feature = "runner-crash-hooks"))]
@@ -1042,17 +676,9 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
-        rows: Mutex<BTreeMap<String, (u64, Value)>>,
-        refused: Mutex<Option<(String, String)>>,
-        steps: Mutex<Vec<Option<String>>>,
-        committed: AtomicBool,
         seq: AtomicU64,
         changed: Notify,
         rides: Mutex<Vec<RewriteRide>>,
-        opens: AtomicU64,
-        hold_open: AtomicBool,
-        opening: Notify,
-        release_open: Notify,
     }
     #[async_trait]
     impl WindowIngest for Fake {
@@ -1066,71 +692,29 @@ mod tests {
             )
         }
         async fn open(&self, _: &str) -> Result<OpenState, &'static str> {
-            self.opens.fetch_add(1, Ordering::SeqCst);
-            self.opening.notify_one();
-            if self.hold_open.load(Ordering::SeqCst) {
-                self.release_open.notified().await;
-            }
             Ok(OpenState {
                 fields: serde_json::from_value(json!({"lineage":"lineage","first_ordinal":0,"cut":null,"acked":null,
                     "view":null,"limits":{},"ceiling":null,"cache_ttl":null,"step_budget_ms":300000})).unwrap(),
             })
         }
-        async fn batch(&self, _: &str, batch: Batch) -> Result<BatchAck, &'static str> {
-            if self
-                .refused
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|(mid, _)| mid != "step")
-            {
-                return Err("message_too_large");
-            }
-            if batch.lineage != "lineage" {
-                return Err("reopen");
-            }
-            let mut rows = self.rows.lock().unwrap();
-            let mut assigned = Vec::new();
-            for message in batch.messages {
-                let next = rows.len() as u64;
-                let row = rows
-                    .entry(message.mid.clone())
-                    .or_insert((next, message.message));
-                assigned.push(Assigned {
-                    mid: message.mid,
-                    ordinal: row.0,
-                });
-            }
-            self.steps
-                .lock()
-                .unwrap()
-                .extend(batch.steps.into_iter().map(|s| s.included_through_mid));
-            if let Some(refusal) = batch.refusal {
-                *self.refused.lock().unwrap() = Some(("step".into(), refusal.reason));
-            }
-            self.committed.store(true, Ordering::SeqCst);
+        async fn batch(&self, _: &str, _: Batch) -> Result<BatchAck, &'static str> {
             self.seq.fetch_add(1, Ordering::SeqCst);
             self.changed.notify_one();
-            Ok(assigned.into())
+            Ok(Vec::new().into())
         }
         async fn refuse_message(
             &self,
             _: &str,
-            mid: &str,
-            reason: &'static str,
+            _: &str,
+            _: &'static str,
         ) -> Result<(), &'static str> {
-            *self.refused.lock().unwrap() = Some((mid.to_owned(), reason.to_owned()));
-            self.committed.store(true, Ordering::SeqCst);
-            self.seq.fetch_add(1, Ordering::SeqCst);
-            self.changed.notify_one();
-            Ok(())
+            unreachable!("the transport cannot record oversize refusals")
         }
         async fn watch(&self, _: &str, after_seq: u64) -> Result<WatchState, &'static str> {
             loop {
                 let changed = self.changed.notified();
                 let seq = self.seq.load(Ordering::SeqCst);
                 if seq > after_seq {
-                    assert!(self.committed.load(Ordering::SeqCst));
                     return Ok(WatchState {
                         seq,
                         fields: serde_json::from_value(json!({"limits":{"final_step":true}}))
@@ -1154,12 +738,10 @@ mod tests {
         // The Pi endpoint admits the window open (a Pi step reopens the window while
         // Magic Context's first view, announced at Setup by version, hasn't arrived) and
         // the pre-user route (a message the person types into Pi passes the session's
-        // pre-user hooks). OpenCode's own cut route stays OpenCode's: Pi's cut has its own
-        // routes.
+        // pre-user hooks).
         assert!(pi_route(OPEN));
         assert!(pi_route(PRE_USER));
         assert!(pi_route(PI_ROUTING));
-        assert!(!pi_route("/bridge/v4/shim/cut"));
     }
 
     fn fixture() -> (Arc<Transport>, Arc<Fake>) {
@@ -1168,18 +750,22 @@ mod tests {
         transport.set_ingest(fake.clone());
         (transport, fake)
     }
-    fn chunk(
-        id: &str,
-        mid: &str,
-        offset: u64,
-        data: &[u8],
-        final_chunk: bool,
-        hash: &str,
-    ) -> Value {
-        json!({"upload_id":id,"mid":mid,"offset":offset,"data":STANDARD.encode(data),"final":final_chunk,"sha256":hash})
-    }
-    fn batch(messages: Value) -> Value {
-        json!({"lineage":"lineage","base":null,"messages":messages,"steps":[{"included_through_mid":"m"}]})
+
+    #[tokio::test]
+    async fn retired_window_routes_are_unknown_to_the_transport() {
+        let (transport, _) = fixture();
+        for path in [
+            "/bridge/v4/shim/batch",
+            "/bridge/v4/shim/chunk",
+            "/bridge/v4/shim/cut",
+        ] {
+            assert!(!pi_route(path));
+            assert_eq!(
+                transport.request("session", path, json!({})).await,
+                Err("unknown_route"),
+                "{path}"
+            );
+        }
     }
     #[tokio::test(start_paused = true)]
     async fn rewrite_route_accepts_only_rebuild_causes_and_bounds_the_entire_call() {
@@ -1220,245 +806,9 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(10));
         assert_eq!(fake.rides.lock().unwrap().len(), 4);
     }
-    #[tokio::test]
-    async fn chunk_corruption_is_refused() {
-        let (transport, fake) = fixture();
-        let raw = br#"{"id":"m","content":[]}"#;
-        let hash = format!("{:x}", Sha256::digest(raw));
-        let id = uuid::Uuid::new_v4().to_string();
-        let mut corrupt = raw.to_vec();
-        corrupt[1] = b'x';
-        assert_eq!(
-            transport
-                .request("s", CHUNK, chunk(&id, "m", 0, &corrupt, true, &hash))
-                .await,
-            Err("chunk_sha256_mismatch")
-        );
-        assert!(fake.rows.lock().unwrap().is_empty());
-        assert!(transport.uploads.lock().unwrap().is_empty());
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chunk_and_batch_refuse_store_busy_when_staging_stays_held_and_write_nothing() {
-        let (transport, fake) = fixture();
-        let raw = br#"{"id":"m","content":[]}"#;
-        let hash = format!("{:x}", Sha256::digest(raw));
-        let id = uuid::Uuid::new_v4().to_string();
-        // Another request holds the staging map for longer than the bridge waits.
-        let (holding, held) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let holder = {
-            let transport = transport.clone();
-            std::thread::spawn(move || {
-                let _uploads = transport.uploads.lock().unwrap();
-                holding.send(()).unwrap();
-                released.recv().unwrap();
-            })
-        };
-        held.recv().unwrap();
-        assert_eq!(store_wait(), STORE_WAIT);
-        let wait = Duration::from_millis(25);
-        let started = Instant::now();
-        let replies = tokio::time::timeout(
-            Duration::from_secs(30),
-            with_store_wait_for_test(wait, async {
-                let chunked = transport
-                    .request("s", CHUNK, chunk(&id, "m", 0, raw, true, &hash))
-                    .await;
-                let mut staged = batch(
-                    json!([{"mid":"m","digest":"d","tags":[],"upload_id":id,"message":null}]),
-                );
-                staged["steps"] = json!([]);
-                let batched = transport.request("s", BATCH, staged).await;
-                (chunked, batched)
-            }),
-        )
-        .await;
-        release.send(()).unwrap();
-        holder.join().unwrap();
-        let ((chunked, batched), completed) =
-            replies.expect("requests waited behind the held staging map");
-        assert_eq!(chunked, Err(STORE_BUSY));
-        assert_eq!(batched, Err(STORE_BUSY));
-        assert!(started.elapsed() >= wait * 2);
-        assert_eq!(completed.len(), 2);
-        // The abandoned chunk never stages after the map frees, and nothing reached ingest.
-        for done in completed {
-            done.await.unwrap();
-        }
-        assert!(transport.uploads.lock().unwrap().is_empty());
-        assert!(fake.rows.lock().unwrap().is_empty());
-        assert!(!fake.committed.load(Ordering::SeqCst));
-        // With the map free the same chunk is accepted.
-        transport
-            .request("s", CHUNK, chunk(&id, "m", 0, raw, true, &hash))
-            .await
-            .unwrap();
-    }
-    #[tokio::test]
-    async fn dropped_ack_replays_without_duplicate_ordinals() {
-        let (transport, fake) = fixture();
-        let value =
-            batch(json!([{"mid":"m","digest":"d","tags":[],"message":{"id":"m","content":[]}}]));
-        let first = transport.request("s", BATCH, value.clone()).await.unwrap();
-        let retry = transport.request("s", BATCH, value).await.unwrap();
-        assert_eq!(first, retry);
-        assert_eq!(fake.rows.lock().unwrap().len(), 1);
-        assert_eq!(first["assigned"][0]["ordinal"], 0);
-    }
-    #[tokio::test]
-    async fn batch_refusal_records_the_run_ending_without_a_provider_call() {
-        let (transport, fake) = fixture();
-        let mut value = batch(json!([]));
-        value["refusal"] = json!({"reason":"host_compaction_enabled","detail":"compaction.auto"});
-        transport.request("s", BATCH, value).await.unwrap();
-        assert_eq!(
-            fake.refused.lock().unwrap().as_ref().unwrap().1,
-            "host_compaction_enabled"
-        );
-        assert!(fake.committed.load(Ordering::SeqCst));
-        assert_eq!(*fake.steps.lock().unwrap(), vec![Some("m".into())]);
-        assert!(fake.rows.lock().unwrap().is_empty());
-    }
-    #[tokio::test]
-    async fn message_above_256_mib_is_refused_by_name_and_recorded() {
-        let (transport, fake) = fixture();
-        let result = transport
-            .request(
-                "s",
-                BATCH,
-                batch(json!([
-                    {"mid":"large","digest":"d","tags":[],"message_bytes":300*1024*1024u64}
-                ])),
-            )
-            .await;
-        assert_eq!(result, Err("message_too_large"));
-        assert_eq!(
-            *fake.refused.lock().unwrap(),
-            Some(("large".into(), "message_too_large".into()))
-        );
-        let id = uuid::Uuid::new_v4().to_string();
-        assert_eq!(
-            transport
-                .request(
-                    "s",
-                    CHUNK,
-                    chunk(&id, "large", MAX_MESSAGE_BYTES, b"x", true, &"0".repeat(64))
-                )
-                .await,
-            Err("message_too_large")
-        );
-        assert!(transport.uploads.lock().unwrap().is_empty());
-        assert_eq!(
-            transport.request("s", BATCH, batch(json!([]))).await,
-            Err("message_too_large")
-        );
-        // Clearing the fake's refusal slot unblocks transport requests; no actual
-        // message removal or revert is performed by this fake.
-        *fake.refused.lock().unwrap() = None;
-        assert!(transport
-            .request("s", BATCH, batch(json!([])))
-            .await
-            .is_ok());
-    }
-    #[tokio::test]
-    async fn tool_output_of_200_mib_arrives_intact_through_chunks() {
-        let (transport, fake) = fixture();
-        let id = uuid::Uuid::new_v4().to_string();
-        let prefix = br#"{"id":"m","content":[{"type":"tool","state":{"output":""#;
-        let suffix = br#""}}]}"#;
-        let body = vec![b'x'; 512 * 1024];
-        let mut digest = Sha256::new();
-        digest.update(prefix);
-        for _ in 0..400 {
-            digest.update(&body);
-        }
-        digest.update(suffix);
-        let hash = format!("{:x}", digest.finalize());
-        let first = chunk(&id, "m", 0, prefix, false, &hash);
-        transport.request("s", CHUNK, first.clone()).await.unwrap();
-        transport.request("s", CHUNK, first).await.unwrap();
-        let mut offset = prefix.len() as u64;
-        for _ in 0..400 {
-            transport
-                .request("s", CHUNK, chunk(&id, "m", offset, &body, false, &hash))
-                .await
-                .unwrap();
-            offset += body.len() as u64;
-        }
-        let final_chunk = chunk(&id, "m", offset, suffix, true, &hash);
-        transport
-            .request("s", CHUNK, final_chunk.clone())
-            .await
-            .unwrap();
-        transport.request("s", CHUNK, final_chunk).await.unwrap();
-        let request = batch(json!([{"mid":"m","digest":"d","tags":[],"upload_id":id}]));
-        transport
-            .request("s", BATCH, request.clone())
-            .await
-            .unwrap();
-        transport.request("s", BATCH, request).await.unwrap();
-        let rows = fake.rows.lock().unwrap();
-        let output = rows["m"].1["content"][0]["state"]["output"]
-            .as_str()
-            .unwrap();
-        assert_eq!(output.len(), 200 * 1024 * 1024);
-        assert!(output.bytes().all(|b| b == b'x'));
-        assert_eq!(rows.len(), 1);
-    }
-    #[tokio::test]
-    async fn an_uploaded_steps_array_is_resolved_into_the_batch() {
-        let (transport, fake) = fixture();
-        let steps = serde_json::to_vec(&json!([
-            {"included_through_mid":"m","passed":["x".repeat(2 * 1024 * 1024)]}
-        ]))
-        .unwrap();
-        let hash = format!("{:x}", Sha256::digest(&steps));
-        let id = uuid::Uuid::new_v4().to_string();
-        let size = CHUNK_BYTES / 4 * 3;
-        for (index, piece) in steps.chunks(size).enumerate() {
-            let offset = (index * size) as u64;
-            let last = offset as usize + piece.len() == steps.len();
-            transport
-                .request(
-                    "s",
-                    CHUNK,
-                    chunk(&id, STEPS_UPLOAD_MID, offset, piece, last, &hash),
-                )
-                .await
-                .unwrap();
-        }
-        let message = json!([{"mid":"m","digest":"d","tags":[],"message":{"id":"m","content":[]}}]);
-        let mut request = batch(message.clone());
-        request["steps"] = json!([]);
-        request["steps_upload_id"] = json!(id);
-        transport.request("s", BATCH, request).await.unwrap();
-        assert_eq!(*fake.steps.lock().unwrap(), [Some("m".to_owned())]);
-        // The upload replaces the batch's steps; it never adds to steps sent inline,
-        // and an upload bound to a message id is not a steps array.
-        let mut both = batch(message.clone());
-        both["steps_upload_id"] = json!(id);
-        assert_eq!(
-            transport.request("s", BATCH, both).await,
-            Err("invalid_request")
-        );
-        let other = uuid::Uuid::new_v4().to_string();
-        let body = b"[]";
-        let body_hash = format!("{:x}", Sha256::digest(body));
-        transport
-            .request("s", CHUNK, chunk(&other, "m", 0, body, true, &body_hash))
-            .await
-            .unwrap();
-        let mut misbound = batch(message);
-        misbound["steps"] = json!([]);
-        misbound["steps_upload_id"] = json!(other);
-        assert_eq!(
-            transport.request("s", BATCH, misbound).await,
-            Err("upload_incomplete")
-        );
-    }
     #[tokio::test(start_paused = true)]
     async fn watch_waits_for_a_durable_commit_and_times_out_at_25_seconds() {
-        let (transport, _) = fixture();
+        let (transport, fake) = fixture();
         let started = tokio::time::Instant::now();
         assert_eq!(
             transport
@@ -1468,10 +818,12 @@ mod tests {
             json!({"seq":3})
         );
         assert_eq!(started.elapsed(), WATCH_TIMEOUT);
-        transport
-            .request("s", BATCH, batch(json!([])))
-            .await
-            .unwrap();
+        fake.batch(
+            "s",
+            serde_json::from_value(json!({"lineage":"lineage","messages":[],"steps":[]})).unwrap(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             transport
                 .request("s", WATCH, json!({"after_seq":0}))

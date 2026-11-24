@@ -51,9 +51,6 @@ impl WindowIngest for std::sync::Weak<Runner> {
             .events(session, batch)
             .await
     }
-    async fn cut(&self, session: &str) -> Result<Value, &'static str> {
-        self.upgrade().ok_or("runner_stopped")?.cut(session).await
-    }
     async fn open(&self, session: &str) -> Result<OpenState, &'static str> {
         self.upgrade()
             .ok_or("shim_unavailable")?
@@ -506,9 +503,6 @@ impl WindowIngest for Runner {
         batch: crate::bridge::shim_v4::EventBatch,
     ) -> Result<(), &'static str> {
         self.ingest_events(session, batch).await
-    }
-    async fn cut(&self, _session: &str) -> Result<Value, &'static str> {
-        Err("no_cut_pending")
     }
     async fn pre_user(
         &self,

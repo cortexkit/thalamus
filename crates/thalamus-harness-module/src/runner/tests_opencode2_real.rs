@@ -13006,7 +13006,7 @@ async fn store_contention_never_ends_a_running_turn() {
         steps: vec![],
         refusal: None,
     };
-    let (refused, _) = with_store_wait_for_test(
+    let refused = with_store_wait_for_test(
         std::time::Duration::from_millis(25),
         f.runner.batch(&key, batch),
     )
