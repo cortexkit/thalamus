@@ -7,7 +7,8 @@
 //! order. A read before the window numbers its messages from the index's numbers
 //! (`before`); this check shows them right on live sessions for every other read too: a
 //! message whose stored numbers differ from the mapped ones is
-//! logged once per module run (`message numbers differ`, with both pairs and no content)
+//! logged once per module run while it stays in the session's window (`message numbers
+//! differ`, with both pairs and no content)
 //! and counted in the module's health (`message_numbers_differ`). Agreement logs
 //! nothing. A message with no row yet is no difference.
 //!
@@ -26,15 +27,21 @@ use cortexkit_role_compaction::read::Entry;
 use super::{tagged, Runner, SessionRecord};
 use crate::runner::store::message_numbers::{Numbers, Stored};
 
-/// What the check remembers within a module run, by session.
+#[cfg(test)]
+mod bound_tests;
+
+/// What the check remembers within a module run, by session: only for the messages of the
+/// session's window, so it grows with the window, not with every message the session had
+/// since the module started. A session's sets go once the watcher no longer lists it, as
+/// when it expired and its cleanup finished (`Checks::forget`).
 #[derive(Default)]
 pub(crate) struct Checks {
     /// Each message and numbers the index was found to agree with, or already reported
     /// differing from, as a hash: such a message isn't read again while mapping gives it
     /// the same numbers.
-    seen: std::sync::Mutex<HashMap<String, HashSet<u64>>>,
+    pub(in crate::runner) seen: std::sync::Mutex<HashMap<String, HashSet<u64>>>,
     /// The messages a difference was logged for, as a hash of their id.
-    reported: std::sync::Mutex<HashMap<String, HashSet<u64>>>,
+    pub(in crate::runner) reported: std::sync::Mutex<HashMap<String, HashSet<u64>>>,
     /// How many messages were found to differ.
     differ: AtomicU64,
 }
@@ -73,8 +80,16 @@ impl Runner {
             })
             .collect();
         let fresh: Vec<&(&str, Numbers, u64)> = {
-            let seen = checks.seen.lock().unwrap_or_else(|p| p.into_inner());
-            let seen = seen.get(session_ref);
+            let mut all = checks.seen.lock().unwrap_or_else(|p| p.into_inner());
+            // A cut moves older messages out of the window for good: keep only the hashes
+            // of the window being read, once more are kept than it has.
+            if let Some(seen) = all.get_mut(session_ref) {
+                if seen.len() > mapped.len() {
+                    let window: HashSet<u64> = mapped.iter().map(|(.., key)| *key).collect();
+                    seen.retain(|key| window.contains(key));
+                }
+            }
+            let seen = all.get(session_ref);
             mapped
                 .iter()
                 .filter(|(.., key)| !seen.is_some_and(|seen| seen.contains(key)))
@@ -101,13 +116,16 @@ impl Runner {
                 Stored::Row(row) if row == *numbers => agreed.push(*key),
                 Stored::Row(row) => {
                     agreed.push(*key);
-                    let first = checks
-                        .reported
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .entry(session_ref.to_owned())
-                        .or_default()
-                        .insert(hash_of(mid));
+                    let first = {
+                        let mut all = checks.reported.lock().unwrap_or_else(|p| p.into_inner());
+                        let reported = all.entry(session_ref.to_owned()).or_default();
+                        if reported.len() > mapped.len() {
+                            let window: HashSet<u64> =
+                                mapped.iter().map(|(mid, ..)| hash_of(mid)).collect();
+                            reported.retain(|mid| window.contains(mid));
+                        }
+                        reported.insert(hash_of(mid))
+                    };
                     if first {
                         checks.differ.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(target: "compaction", session = session_ref, mid = *mid,

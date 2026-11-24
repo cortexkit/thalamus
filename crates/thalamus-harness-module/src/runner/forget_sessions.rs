@@ -10,7 +10,8 @@ impl Runner {
     /// process ever touched. Only entries nothing holds go: a session lock or send gate
     /// someone holds or waits for has another reference, and a change signal with a
     /// receiver has a reader; the next use of a dropped entry makes a fresh one. A counted
-    /// structured-output submission goes once its run ended, as a window ingest drops it.
+    /// structured-output submission goes once its run ended, as a window ingest drops it, and
+    /// the message-number check's memory of the session goes with it.
     pub(super) fn forget_unlisted_sessions(&self, listed: &BTreeSet<&String>) {
         let unlisted = |session: &String| !listed.contains(session);
         self.locks
@@ -33,6 +34,18 @@ impl Runner {
             .collect();
         for session in submitted {
             self.forget_committed_submissions(&session);
+        }
+        self.message_numbers.forget(|session| unlisted(session));
+    }
+}
+
+impl super::compaction::numbers::Checks {
+    /// Drop what the message-number check remembers of each session `forget` names.
+    pub(super) fn forget(&self, forget: impl Fn(&String) -> bool) {
+        for sets in [&self.seen, &self.reported] {
+            sets.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|session, _| !forget(session));
         }
     }
 }
