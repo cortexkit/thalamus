@@ -2066,7 +2066,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                     send(tx, pong).await?;
                 }
                 FrameType::Request if frame.header.channel == 0 => {
-                    if is_config_review(&frame) {
+                    if is_blocking_control(&frame) {
                         while event_jobs.try_join_next().is_some() {}
                         if event_jobs.len() >= QUEUE_CAPACITY {
                             send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
@@ -2736,16 +2736,20 @@ pub(crate) fn event_request(
     }
 }
 
-fn is_config_review(frame: &Frame) -> bool {
+fn is_blocking_control(frame: &Frame) -> bool {
     #[derive(serde::Deserialize)]
     struct Op<'a> {
         op: &'a str,
     }
-    serde_json::from_slice::<Op<'_>>(&frame.body)
-        .is_ok_and(|op| op.op == subc_protocol::config::CONFIG_REVIEW_OP)
+    serde_json::from_slice::<Op<'_>>(&frame.body).is_ok_and(|op| {
+        matches!(
+            op.op,
+            subc_protocol::config::CONFIG_REVIEW_OP | "health.check"
+        )
+    })
 }
 
-async fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
+async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
     let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
     match body["op"].as_str() {
         Some(config_gate::SCHEMA_OP) => {
@@ -2775,7 +2779,9 @@ async fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
         ModuleControlRequest::RouteBind { .. } => ModuleControlResponse::RouteBindAck {},
         ModuleControlRequest::HealthCheck {} => {
             health.check_lease().await;
-            let (status, detail, metrics) = health.report();
+            let health = health.clone();
+            let (status, detail, metrics) =
+                tokio::task::spawn_blocking(move || health.report()).await?;
             debug_assert!(status != HealthStatus::Failing);
             ModuleControlResponse::HealthCheck {
                 status,

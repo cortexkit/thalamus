@@ -361,6 +361,15 @@ impl Health {
             .flat_map(|(errors, _)| errors)
             .next()
             .cloned();
+        let runner = self
+            .runner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade();
+        // A busy SQLite reader must not hold the readiness lock open while waiting.
+        let placement_live_runs = runner
+            .as_ref()
+            .and_then(|runner| runner.placement_live_runs());
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
             .then_some("daemon control disconnected".to_string());
@@ -474,14 +483,9 @@ impl Health {
         if let Some(kept) = r.pi_billing_kept_folders {
             metrics["pi_billing_kept_folders"] = json!(kept);
         }
-        if let Some(runner) = self
-            .runner
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .upgrade()
-        {
+        if let Some(runner) = runner {
             metrics["recovery"] = runner.recovery_status();
-            metrics["placement_live_runs"] = serde_json::json!(runner.placement_live_runs());
+            metrics["placement_live_runs"] = serde_json::json!(placement_live_runs);
             metrics["host_drains"] = runner.host_drain_health();
             metrics["carry_containment"] = json!(runner.carry_containment());
             metrics["message_numbers_differ"] = json!(runner.message_numbers_differ());
@@ -563,6 +567,60 @@ fn log_error_change(component: &'static str, old: &Option<String>, new: &Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blocked_health_report_does_not_hold_up_control_frames() {
+        use subc_protocol::{Flags, Frame, FrameType, Priority};
+        use subc_transport::write_frame;
+
+        let health = Arc::new(Health::default());
+        let (held, locked) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let locker = tokio::task::spawn_blocking({
+            let health = health.clone();
+            move || {
+                // Hold a lock taken only by report, not by check_lease.
+                let _loaders = health.loaders.write().unwrap();
+                held.send(()).unwrap();
+                let _ = wait.blocking_recv();
+            }
+        });
+        locked.await.unwrap();
+        let (mut daemon, mut module) = tokio::io::duplex(4096);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let serving =
+            tokio::spawn(async move { crate::wire::serve(&mut module, &tx, health).await });
+        let flags = Flags::new(false, Priority::Passive, false);
+        let check = Frame::build(
+            FrameType::Request,
+            flags,
+            0,
+            0,
+            1,
+            br#"{"op":"health.check"}"#.to_vec(),
+        )
+        .unwrap();
+        let ping = Frame::build(FrameType::Ping, flags, 0, 0, 2, vec![]).unwrap();
+        write_frame(&mut daemon, &check).await.unwrap();
+        write_frame(&mut daemon, &ping).await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await;
+        release.send(()).unwrap();
+        locker.await.unwrap();
+        let pong = result
+            .expect("ping waited for a blocked health report")
+            .unwrap();
+        assert_eq!((pong.header.ty, pong.header.corr), (FrameType::Pong, 2));
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (answer.header.ty, answer.header.corr),
+            (FrameType::Response, 1)
+        );
+        drop(daemon);
+        serving.await.unwrap().unwrap();
+    }
 
     fn carry_containment_is_informational(enabled: bool) {
         let fixture = crate::runner::stand_in::fixture();
