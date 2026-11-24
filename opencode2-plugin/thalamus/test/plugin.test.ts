@@ -748,6 +748,30 @@ test("rows kept below a compaction marker are rebuilt from OpenCode's own JSON t
   await assert.rejects(old.context(afterMarker(), markerRequest()), { code: "thalamus_rows_unavailable" });
 });
 
+// A view keeps the session's history from its cut, the oldest message it keeps, and the
+// module answers only the rows from that cut up to the marker. A later view under the
+// same marker may cut earlier and keep a row the first answer left out.
+test("rows kept below a marker are read again when a new view applies under the same marker", async () => {
+  const keptRowText = '{"id":"msg_k","type":"user","text":"Kept by the wider view."}';
+  const widerPlan = {
+    items: [{ item: "entry", mid: "msg_k", parts: [{ id: "0", prefix: true, tag: 4 }] }, ...markerPlan.items],
+    drop: {}, through: "msg_a", last_tag: 5,
+  };
+  const endpoint = module({
+    "/oc2/surface": { ...plan, plan: markerPlan, view_version: 1 },
+    "/oc2/rows": { row_texts: [failedRowText] },
+    "/oc2/step/rendered": {},
+  });
+  const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+  await thalamus.context(afterMarker(), markerRequest());
+  endpoint.routes["/oc2/surface"] = { ...plan, plan: widerPlan, view_version: 2 };
+  endpoint.routes["/oc2/rows"] = { row_texts: [keptRowText, failedRowText] };
+  const second = markerRequest();
+  await thalamus.context(afterMarker(), second);
+  assert.ok(JSON.stringify(second.messages).includes("Kept by the wider view."), JSON.stringify(second.messages));
+  assert.equal(endpoint.calls.filter((c) => c.path === "/oc2/rows").length, 2, "the new view read its rows");
+});
+
 test("a request reports whether counting on gives its parts the plan's numbers, and a difference once", async () => {
   // A reply that failed while reasoning: OpenCode sends its reasoning as plain text. The
   // module knows the item as reasoning, which takes no number; counted from the request

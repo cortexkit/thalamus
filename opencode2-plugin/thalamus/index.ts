@@ -1157,7 +1157,7 @@ export function createThalamus({
       // the module and rebuilt as OpenCode would build them.
       if (rows[0]?.type === "compaction") {
         marker = rows[0].id;
-        const below = await keptBelow(event.sessionID, rows[0].id);
+        const below = await keptBelow(event.sessionID, rows[0].id, surface.view_version);
         timing.cached = below.cached;
         if (timing.record) timing.record.below = below.texts;
         messages = [...below.rows.flatMap((row) => restoreRow(row, event.model, undefined, "restored", conversionFor(epoch))), ...messages];
@@ -1418,7 +1418,7 @@ export function createThalamus({
     let messages: readonly Message[] = rebuildFromMarker(unfinished ? rows.slice(0, -1) : rows, event.model);
     const epoch = Number.isSafeInteger(base.render_epoch) ? base.render_epoch! : UNRECORDED_RENDER_EPOCH;
     if (rows[0]?.type === "compaction") {
-      const below = await keptBelow(fork.head, rows[0].id);
+      const below = await keptBelow(fork.head, rows[0].id, base.view_version);
       if (record) record.below = below.texts;
       messages = [...below.rows.flatMap((row) => restoreRow(row, event.model, undefined, "restored", conversionFor(epoch))), ...messages];
       rows = [...below.rows, ...rows];
@@ -1519,16 +1519,18 @@ export function createThalamus({
     return found;
   }
 
-  // The rows the view keeps below compaction marker `marker`, oldest first, and whether
-  // they came from this cache. They don't change while the marker is the session's
-  // newest, so they're read once per marker. The module sends each row as the JSON text
-  // OpenCode served it, and a row is parsed here from that text, so its objects keep
-  // OpenCode's own key order: a message rebuilt from it is the same bytes OpenCode built
-  // for that row before the marker.
-  const kept = new Map<string, { marker: string; rows: StoredRow[]; texts: string[] }>();
-  async function keptBelow(sessionID: string, marker: string) {
+  // The rows view `view` keeps below compaction marker `marker`, oldest first, and
+  // whether they came from this cache. A view keeps the session's history from its cut,
+  // the oldest message it keeps, and the module answers only the rows from that cut up to
+  // the marker. A later view that cuts earlier keeps rows an earlier answer left out, so
+  // the cache holds one answer per marker and view, and a new view reads again. The
+  // module sends each row as the JSON text OpenCode served it, and a row is parsed here
+  // from that text, so its objects keep OpenCode's own key order: a message rebuilt from
+  // it is the same bytes OpenCode built for that row before the marker.
+  const kept = new Map<string, { marker: string; view: number | undefined; rows: StoredRow[]; texts: string[] }>();
+  async function keptBelow(sessionID: string, marker: string, view: number | undefined) {
     const cached = kept.get(sessionID);
-    if (cached?.marker === marker) return { rows: cached.rows, texts: cached.texts, cached: true };
+    if (cached?.marker === marker && cached.view === view) return { rows: cached.rows, texts: cached.texts, cached: true };
     const answer = await call("/oc2/rows", { session_id: sessionID, marker });
     const texts = answer?.row_texts;
     if (!Array.isArray(texts) || !texts.every((text) => typeof text === "string")) throw failure("thalamus_rows_unavailable");
@@ -1538,7 +1540,7 @@ export function createThalamus({
     } catch {
       throw failure("thalamus_rows_unavailable");
     }
-    kept.set(sessionID, { marker, rows, texts });
+    kept.set(sessionID, { marker, view, rows, texts });
     return { rows, texts, cached: false };
   }
 
