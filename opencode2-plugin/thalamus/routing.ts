@@ -12,7 +12,9 @@
 // cache warm, and takes their cache reports (`cache_touch`, `cache_warm_stopped`).
 //
 // A caller may pass a shorter deadline, `{ deadlineMs }`. No call waits longer than
-// MAX_DEADLINE_MS, because an account choice sits in front of the provider request.
+// MAX_DEADLINE_MS, because an account choice sits in front of the provider request. It
+// may also pass `signal`: once that aborts, the ask answers `null` at once, and a choice
+// the module answers after the abort, or in the same moment, goes unused.
 import type { CachePolicy, ModuleCall, RoutingBody, RoutingChoice, TurnNote } from "./wire.ts";
 
 export const MAX_DEADLINE_MS = 2000;
@@ -31,7 +33,7 @@ const ROUTING = "/oc2/routing";
 export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
-  accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | RoutingRefusal | null>;
+  accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<RoutingChoice | RoutingRefusal | null>;
   report(report: unknown): void;
   turn_notes(): TurnNote[];
   cache(): CachePolicy | null;
@@ -153,6 +155,27 @@ function deadline(options: { deadlineMs?: number } | undefined) {
   return Number.isFinite(asked) ? Math.min(MAX_DEADLINE_MS, Math.max(0, asked!)) : MAX_DEADLINE_MS;
 }
 
+// `asked`'s answer, or `undefined` once `signal` aborts: the caller has stopped waiting,
+// so the answer is dropped even when it arrives in the same moment as the abort.
+function unlessAborted<T>(asked: Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
+  if (!signal) return asked;
+  if (signal.aborted) return Promise.resolve(undefined);
+  return new Promise((resolve, reject) => {
+    const stop = () => resolve(undefined);
+    signal.addEventListener("abort", stop, { once: true });
+    asked.then(
+      (answer) => {
+        signal.removeEventListener("abort", stop);
+        resolve(signal.aborted ? undefined : answer);
+      },
+      (error) => {
+        signal.removeEventListener("abort", stop);
+        reject(error);
+      },
+    );
+  });
+}
+
 function valid(choice: RoutingChoice | null | undefined): choice is RoutingChoice {
   return !!(choice && typeof choice.account_id === "string"
     && (choice.credential_id === undefined || typeof choice.credential_id === "string")
@@ -215,6 +238,7 @@ export function installRouting(call: ModuleCall) {
     return {
       async accountFor(request, options) {
         try {
+          if (options?.signal?.aborted) return null;
           const body: RoutingBody = { session_id: sessionId, op: "account_for", provider: request?.provider, model: request?.modelId };
           if (request?.hold_wait_max_s !== undefined) body.hold_wait_max_s = request.hold_wait_max_s;
           if (typeof request?.warm_credential === "string" && request.warm_credential) body.warm_credential = request.warm_credential;
@@ -222,7 +246,20 @@ export function installRouting(call: ModuleCall) {
           const asks = request?.refusals === true;
           if (asks) body.refusals = true;
           if (request?.waits_for_capacity === true) body.waits_for_capacity = true;
-          const reply = await call(ROUTING, body, deadline(options));
+          const asked = call(ROUTING, body, deadline(options));
+          const reply = await unlessAborted(asked, options?.signal);
+          if (reply === undefined && options?.signal?.aborted) {
+            // The caller has gone, so a choice the module answers now goes unused. It is
+            // handed back, so routing frees the account's reserved place for that request
+            // (it counts against the account's concurrency cap) at once, instead of
+            // holding it until the reservation expires.
+            void asked.then((late) => {
+              if (valid(late?.choice) && typeof late?.ask === "string") {
+                void call(ROUTING, { session_id: sessionId, op: "unused", ask: late.ask }).catch(() => {});
+              }
+            }, () => {});
+            return null;
+          }
           if (valid(reply?.choice)) return reply.choice;
           return asks ? refusal(reply?.refused) : null;
         } catch {

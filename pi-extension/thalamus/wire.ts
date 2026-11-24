@@ -298,7 +298,9 @@ export type MarkerAnswer = {
 // the module then answers from the fork's own admission, the head's account frozen when
 // the fork was prepared.
 export type RoutingBody = ({ op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; candidates?: unknown; refusals?: true; waits_for_capacity?: true }
-  | { op: "report"; sequence: number; report: unknown }) & { fork_session?: string; run_id?: string };
+  | { op: "report"; sequence: number; report: unknown }
+  // A choice whose caller had stopped waiting when it came, handed back by its `ask`.
+  | { op: "unused"; ask: string }) & { fork_session?: string; run_id?: string };
 
 // POST /pi/fork/take: what the module asks of one attempt of a fork's question
 // (head/forks.ts). `based_at_ms` is when the fork was prepared, by the module's clock;
@@ -341,7 +343,9 @@ export type RoutingChoice = {
   credential_id?: string;
   hold?: { retry_after_ms: number };
 };
-export type RoutingAnswer = { choice?: RoutingChoice | null; refused?: unknown };
+// `ask` names routing's reservation of the account for `choice` (its admission), so a
+// choice nobody used can be handed back.
+export type RoutingAnswer = { choice?: RoutingChoice | null; refused?: unknown; ask?: string };
 
 // POST /bridge/v4/shim/events: live lifecycle and text, as batched frames.
 export type EventsBody = { batch: unknown[]; gap: boolean };

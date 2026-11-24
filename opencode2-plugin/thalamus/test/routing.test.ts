@@ -28,6 +28,59 @@ test("an account request goes to the module for its session, and a valid choice 
   assert.equal(calls[1]!.ms, MAX_DEADLINE_MS, "no call waits past the cap");
 });
 
+test("an aborted signal answers null at once, and hands back a choice that arrives after or with the abort", async () => {
+  let answer!: (reply: unknown) => void;
+  const calls: Recorded[] = [];
+  installRouting(fake<ModuleCall>((path: string, body: Record<string, unknown>) => {
+    calls.push({ path, body });
+    if (body.op === "unused") return Promise.resolve({});
+    return new Promise((resolve) => { answer = resolve; });
+  }));
+  const handle = handleFor("ses_a");
+  const choice = { choice: { account_id: "acct_1", credential_id: "cred_1" }, ask: "adm_1" };
+  const unused = { path: "/oc2/routing", body: { session_id: "ses_a", op: "unused", ask: "adm_1" } };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+  // The caller stops waiting before the module answers; the late choice goes back.
+  const waiting = new AbortController();
+  const asked = handle.accountFor({ provider: "anthropic", modelId: "m" }, { signal: waiting.signal });
+  waiting.abort();
+  assert.equal(await asked, null);
+  answer(choice);
+  await settle();
+  assert.deepEqual(calls.at(-1), unused);
+
+  // The answer and the abort land together: the caller has gone, so the choice goes back.
+  const racing = new AbortController();
+  const raced = handle.accountFor({ provider: "anthropic", modelId: "m" }, { signal: racing.signal });
+  answer(choice);
+  racing.abort();
+  assert.equal(await raced, null);
+  await settle();
+  assert.deepEqual(calls.at(-1), unused);
+
+  // A refusal that arrives late holds no account, so nothing goes back.
+  const refused = new AbortController();
+  const refusedAsk = handle.accountFor({ provider: "anthropic", modelId: "m" }, { signal: refused.signal });
+  refused.abort();
+  assert.equal(await refusedAsk, null);
+  const before = calls.length;
+  answer({ choice: null, refused: { code: "concurrency_full", resets_at_ms: 1 } });
+  await settle();
+  assert.equal(calls.length, before);
+
+  // A signal already aborted asks nothing.
+  assert.equal(await handle.accountFor({ provider: "anthropic", modelId: "m" }, { signal: AbortSignal.abort() }), null);
+  assert.equal(calls.length, before);
+
+  // A signal that never aborts changes nothing, and nothing goes back.
+  const live = handle.accountFor({ provider: "anthropic", modelId: "m" }, { signal: new AbortController().signal });
+  answer(choice);
+  assert.deepEqual(await live, choice.choice);
+  await settle();
+  assert.equal(calls.length, before + 1);
+});
+
 test("a malformed answer or a failed call leaves the plugin's own choice", async () => {
   installRouting(fake<ModuleCall>(async () => ({ choice: { account_id: 7 } })));
   assert.equal(await handleFor("ses_a").accountFor({ provider: "anthropic", modelId: "m" }), null);

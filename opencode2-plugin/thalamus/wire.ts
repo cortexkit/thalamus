@@ -289,13 +289,17 @@ export type StepRenderedBody = {
 // `refused` is routing's refusal, answered only to a question that set `refusals`.
 export type RoutingBody =
   | { session_id: string; op: "account_for"; provider: unknown; model: unknown; hold_wait_max_s?: unknown; warm_credential?: string; candidates?: unknown; refusals?: true; waits_for_capacity?: true }
-  | { session_id: string; op: "report"; sequence: number; report: unknown };
+  | { session_id: string; op: "report"; sequence: number; report: unknown }
+  // A choice whose caller had stopped waiting when it came, handed back by its `ask`.
+  | { session_id: string; op: "unused"; ask: string };
 export type RoutingChoice = {
   account_id: string;
   credential_id?: string;
   hold?: { retry_after_ms: number };
 };
-export type RoutingAnswer = { choice?: RoutingChoice | null; refused?: unknown };
+// `ask` names routing's reservation of the account for `choice` (its admission), so a
+// choice nobody used can be handed back.
+export type RoutingAnswer = { choice?: RoutingChoice | null; refused?: unknown; ask?: string };
 
 // Each route's body and answer, so `ModuleCall` types both from the path.
 export type Routes = {

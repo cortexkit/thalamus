@@ -46,6 +46,47 @@ test("an_attached_head_relays_account_for_and_returns_routings_choice", async ()
   assert.equal(r.requests[2].deadline, MAX_DEADLINE_MS, "no call waits past the cap");
 });
 
+test("an_aborted_signal_answers_null_at_once_and_hands_back_a_choice_arriving_after_or_with_the_abort", async () => {
+  let answer!: (reply: unknown) => void;
+  const r = rig((payload) => (payload.op === "unused" ? {} : new Promise((resolve) => { answer = resolve; })));
+  const handle = routing("attached")!;
+  const choice = { choice: { account_id: "acct-1", credential_id: "cred-1" }, ask: "adm-1" };
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const last = () => r.requests.at(-1)!.payload;
+
+  // The caller stops waiting before the module answers; the late choice goes back.
+  const waiting = new AbortController();
+  const asked = handle.accountFor({ provider: "anthropic", modelId: "m" }, { signal: waiting.signal });
+  waiting.abort();
+  assert.equal(await asked, null);
+  answer(choice);
+  await settle();
+  assert.deepEqual(last(), { op: "unused", ask: "adm-1" });
+
+  // The answer and the abort land together: the caller has gone, so the choice goes back.
+  const racing = new AbortController();
+  const raced = handle.accountFor({ provider: "anthropic", modelId: "m" }, { signal: racing.signal });
+  await Promise.resolve();
+  answer(choice);
+  racing.abort();
+  assert.equal(await raced, null);
+  await settle();
+  assert.deepEqual(last(), { op: "unused", ask: "adm-1" });
+
+  // A signal already aborted asks nothing.
+  const before = r.requests.length;
+  assert.equal(await handle.accountFor({ provider: "anthropic", modelId: "m" }, { signal: AbortSignal.abort() }), null);
+  assert.equal(r.requests.length, before);
+
+  // A signal that never aborts changes nothing, and nothing goes back.
+  const live = handle.accountFor({ provider: "anthropic", modelId: "m" }, { signal: new AbortController().signal });
+  await Promise.resolve();
+  answer(choice);
+  assert.deepEqual(await live, choice.choice);
+  await settle();
+  assert.equal(r.requests.length, before + 1);
+});
+
 test("only_a_nonempty_warm_credential_hint_is_forwarded_without_changing_the_account_question", async () => {
   const r = rig(() => ({ choice: { account_id: "acct" } }));
   const handle = routing("attached")!;
