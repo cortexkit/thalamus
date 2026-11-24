@@ -348,31 +348,19 @@ pub const GROUPS_PI: &[&str] = &[
     #[cfg(feature = "test-support")]
     groups::PLAN_NOTES,
     // Groups the shared runner serves on Pi as on the other hosts, proved on real Pi
-    // (`pi_hosted/tests/real/shared_groups.rs`). Shipping builds declare them once their
-    // readers pass the recorded samples; the real-host test build serves them now.
-    #[cfg(feature = "test-support")]
+    // (`pi_hosted/tests/real/shared_groups.rs`), whose readers passed the recorded samples.
     groups::HEAD_SENDER,
-    #[cfg(feature = "test-support")]
     groups::TURN_DIRECTIVES,
-    #[cfg(feature = "test-support")]
     groups::RICH_UI_STAMP,
-    #[cfg(feature = "test-support")]
     groups::SYSTEM_TEXT_DEFAULT,
-    #[cfg(feature = "test-support")]
     groups::RUN_USAGE,
-    #[cfg(feature = "test-support")]
     groups::SESSION_USAGE,
-    // Delivery groups proved on real Pi (`pi_hosted/tests/real/delivery_groups.rs`),
-    // declared for shipping once their readers pass the recorded samples.
-    #[cfg(feature = "test-support")]
+    // Delivery groups proved on real Pi (`pi_hosted/tests/real/delivery_groups.rs`), whose
+    // readers passed the recorded samples.
     groups::RETRACT,
-    #[cfg(feature = "test-support")]
     groups::INTERRUPT,
-    #[cfg(feature = "test-support")]
     groups::USER_COMMANDS,
-    #[cfg(feature = "test-support")]
     groups::STREAMING,
-    #[cfg(feature = "test-support")]
     groups::RETENTION,
     // Only the real-host test build declares these groups until clients have been
     // checked against the Pi wire samples.
@@ -608,11 +596,8 @@ fn note_taking_delivery_modes(cleared: bool) -> Vec<String> {
     .to_vec()
 }
 pub const OPS_PI: &[&str] = &[
-    #[cfg(feature = "test-support")]
     ops::SESSION_RETRACT,
-    #[cfg(feature = "test-support")]
     ops::SESSION_USER_COMMAND,
-    #[cfg(feature = "test-support")]
     ops::SESSION_USER_COMMAND_STATUS,
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
@@ -869,11 +854,8 @@ pub const OPS_OPENCODE2: &[&str] = &[
 /// grant is served on `session.head` (`head_sender`); its named readers are admitted to
 /// reads (`app_readers`).
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
-    #[cfg(feature = "test-support")]
     groups::SEND_IDS,
-    #[cfg(feature = "test-support")]
     groups::CALL_YIELD,
-    #[cfg(feature = "test-support")]
     groups::NOTICE_YIELD,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
@@ -1081,10 +1063,7 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
 const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
-pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[
-    #[cfg(not(feature = "test-support"))]
-    (groups::INTERRUPT, "H9a/H14"),
-];
+pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[];
 
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
 /// OpenCode 2's and Claude Code's for their sessions, and the fallback list, [`GROUPS`],
@@ -1248,9 +1227,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
     .with_step_events(step_events::policy());
     // The runner transforms sends before writing them to Claude Code's stdin.
-    #[cfg(feature = "test-support")]
-    let description = description.with_step_hooks(STEP_HOOKS.iter().copied());
-    description
+    description.with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
 /// The description send admission checks a delivery list against for a session on

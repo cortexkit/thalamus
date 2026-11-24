@@ -52,27 +52,16 @@ fn pi_describe_lists_exactly_the_head_groups() {
     let declared = [
         #[cfg(feature = "test-support")]
         "plan_notes",
-        #[cfg(feature = "test-support")]
         "head_sender",
-        #[cfg(feature = "test-support")]
         "turn_directives",
-        #[cfg(feature = "test-support")]
         "rich_ui_stamp",
-        #[cfg(feature = "test-support")]
         "system_text_default",
-        #[cfg(feature = "test-support")]
         "run_usage",
-        #[cfg(feature = "test-support")]
         "session_usage",
-        #[cfg(feature = "test-support")]
         "retract",
-        #[cfg(feature = "test-support")]
         "interrupt",
-        #[cfg(feature = "test-support")]
         "user_commands",
-        #[cfg(feature = "test-support")]
         "streaming",
-        #[cfg(feature = "test-support")]
         "retention",
         #[cfg(feature = "test-support")]
         "max_steps",
@@ -150,15 +139,6 @@ fn pi_describe_lists_exactly_the_head_groups() {
     assert_eq!(served, required);
     assert_eq!(value["fork_idle_s"], 600);
     assert!(value.get("extensions").is_none());
-    #[cfg(not(feature = "test-support"))]
-    assert_eq!(
-        PI_GROUP_OMISSIONS
-            .iter()
-            .map(|(group, _)| *group)
-            .collect::<Vec<_>>(),
-        ["interrupt"]
-    );
-    #[cfg(feature = "test-support")]
     assert!(PI_GROUP_OMISSIONS.is_empty());
 }
 

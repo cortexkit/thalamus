@@ -54,19 +54,6 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         .dispatch(&owner(), br#"{"method":"role.describe","params":{}}"#)
         .await
         .unwrap();
-    // Pi and Claude Code each list these two groups side by side, in this order.
-    const STRUCTURED_GROUPS: &str = "\"structured_output\",\"submit_streamed_siblings\",";
-    // A test build declares Pi's groups still waiting for their readers, so Pi's pins
-    // run only in the shipping build, whose bytes they record. Claude Code declared
-    // `tool_versions` after its fixture was recorded, as it did structured results.
-    let claude = describe_claude_code()
-        .to_string()
-        .replace(STRUCTURED_GROUPS, "")
-        .replace("\"tool_versions\",", "");
-    #[cfg(feature = "test-support")]
-    let claude = claude
-        .replace("\"send_ids\",\"call_yield\",\"notice_yield\",", "")
-        .replace(",\"step_hooks\":[\"pre_user\"]", "");
     let all_limits = host::RunLimitSupport {
         no_tools: true,
         max_output_tokens: true,
@@ -79,23 +66,14 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
             "opencode2-cleared",
             describe_opencode2_with(true).to_string(),
         ),
+        // A test build also declares Pi's groups still waiting on the sign-in plugin
+        // (`plan_notes`, `max_steps`, `max_output_tokens`), so Pi's pins run only in the
+        // shipping build, whose bytes they record.
         #[cfg(not(feature = "test-support"))]
-        (
-            "pi",
-            describe_pi_with(false)
-                .to_string()
-                .replace(STRUCTURED_GROUPS, ""),
-        ),
+        ("pi", describe_pi_with(false).to_string()),
         #[cfg(not(feature = "test-support"))]
-        (
-            "pi-cleared",
-            describe_pi_with(true)
-                .to_string()
-                .replace(STRUCTURED_GROUPS, ""),
-        ),
-        // Structured results were declared on these hosts after the historical fixtures
-        // were recorded; the fixtures pin the bytes the rest of each describe kept.
-        ("claude-code", claude),
+        ("pi-cleared", describe_pi_with(true).to_string()),
+        ("claude-code", describe_claude_code().to_string()),
         ("fallback", describe().to_string()),
         ("fallback-all-limits", describe_with(all_limits).to_string()),
     ] {
@@ -130,8 +108,7 @@ fn tool_versions_is_declared_with_session_change_and_live_events_on_supported_ho
 
 /// A host's describe advertises `harness.host_start` exactly when the runner serves the
 /// op to its sessions: OpenCode 2, Claude Code and the fallback description do, Pi heads
-/// (started by their own Pi attaching) don't. Claude Code lists `pre_user` only in
-/// builds with the test capabilities enabled.
+/// (started by their own Pi attaching) don't. Every host serves `pre_user` hooks.
 #[test]
 fn a_describe_advertises_host_start_exactly_when_its_harness_serves_it() {
     let f = fixture();
@@ -155,9 +132,8 @@ fn a_describe_advertises_host_start_exactly_when_its_harness_serves_it() {
             && f.runner.serves_method(harness, HOST_START_EXTENSION);
         assert_eq!(advertises_host_start(&checked), served, "{harness}");
         assert_eq!(served, harness != crate::pi_head::HARNESS, "{harness}");
-        assert_eq!(
+        assert!(
             checked.serves_step_hooks([step_hooks::PRE_USER]),
-            harness != crate::claude_code::HARNESS || cfg!(feature = "test-support"),
             "{harness}"
         );
     }

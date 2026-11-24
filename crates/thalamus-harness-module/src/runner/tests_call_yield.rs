@@ -36,25 +36,17 @@ fn person_plan() -> Value {
     plan
 }
 
-/// A plan's `person` mark belongs to `call_yield`: OpenCode 2 and Pi heads take it, and a
-/// runner without the group refuses the member by its indexed name, even `false`.
+/// A plan's `person` mark belongs to `call_yield`: OpenCode 2, Pi and Claude Code heads
+/// take it, and a runner without the group refuses the member by its indexed name, even
+/// `false`.
 #[test]
 fn only_a_runner_declaring_call_yield_takes_the_person_mark() {
     let marked = json!({"senders": [{"module": "peer"}, {"module": "app", "person": true}]});
-    for groups in [
-        GROUPS_OPENCODE2,
-        GROUPS_PI,
-        #[cfg(feature = "test-support")]
-        GROUPS_CLAUDE_CODE,
-    ] {
+    for groups in [GROUPS_OPENCODE2, GROUPS_PI, GROUPS_CLAUDE_CODE] {
         let senders = delivery::validate_senders(marked.as_object().unwrap(), groups).unwrap();
         assert!(!senders[0].person && senders[1].person);
     }
-    for groups in [
-        GROUPS,
-        #[cfg(not(feature = "test-support"))]
-        GROUPS_CLAUDE_CODE,
-    ] {
+    for groups in [GROUPS] {
         for person in [true, false] {
             let plan =
                 json!({"senders": [{"module": "peer"}, {"module": "app", "person": person}]});
@@ -109,10 +101,11 @@ fn only_the_persons_own_steer_hands_back() {
         GROUPS_OPENCODE2
     ));
     assert!(!steer(&app, json!({"delivery": "steer"}), GROUPS));
-    assert_eq!(
-        steer(&app, json!({"delivery": "steer"}), GROUPS_CLAUDE_CODE),
-        cfg!(feature = "test-support")
-    );
+    assert!(steer(
+        &app,
+        json!({"delivery": "steer"}),
+        GROUPS_CLAUDE_CODE
+    ));
 }
 
 /// A route that records the hand-backs a provider is asked for and refuses each, so the
@@ -227,9 +220,9 @@ fn urgent_plan() -> Value {
 }
 
 /// A plan's `yields` mark belongs to `notice_yield`, and only on the sender entry of the
-/// scope's owner, which composes the plan: OpenCode 2 and Pi heads take it there, and
-/// refuse it on any other entry or under no scope owner, even `false`. A runner without
-/// the group refuses it on every entry. Each refusal names the entry's member.
+/// scope's owner, which composes the plan: OpenCode 2, Pi and Claude Code heads take it
+/// there, and refuse it on any other entry or under no scope owner, even `false`. A runner
+/// without the group refuses it on every entry. Each refusal names the entry's member.
 #[test]
 fn only_the_scope_owners_own_sender_entry_takes_the_yields_mark() {
     let owner = Principal::Reserved {
@@ -239,12 +232,7 @@ fn only_the_scope_owners_own_sender_entry_takes_the_yields_mark() {
     let marked = json!({"senders": [{"module": "peer"},
         {"module": "prefrontal-core", "yields": true}]});
     let marked = marked.as_object().unwrap();
-    for groups in [
-        GROUPS_OPENCODE2,
-        GROUPS_PI,
-        #[cfg(feature = "test-support")]
-        GROUPS_CLAUDE_CODE,
-    ] {
+    for groups in [GROUPS_OPENCODE2, GROUPS_PI, GROUPS_CLAUDE_CODE] {
         delivery::check_yields_owner(marked, groups, Some(&owner)).unwrap();
         let senders = delivery::validate_senders(marked, groups).unwrap();
         assert!(!senders[0].yields && senders[1].yields);
@@ -260,11 +248,7 @@ fn only_the_scope_owners_own_sender_entry_takes_the_yields_mark() {
         let unscoped = delivery::check_yields_owner(marked, groups, None).unwrap_err();
         assert_eq!(unscoped.detail, refused_at("plan.senders[1].yields"));
     }
-    for groups in [
-        GROUPS,
-        #[cfg(not(feature = "test-support"))]
-        GROUPS_CLAUDE_CODE,
-    ] {
+    for groups in [GROUPS] {
         for yields in [true, false] {
             let plan = json!({"senders": [{"module": "prefrontal-core", "yields": yields}]});
             let refusal =

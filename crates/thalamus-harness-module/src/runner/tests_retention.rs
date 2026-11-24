@@ -103,21 +103,6 @@ async fn a_pi_head_refuses_a_sends_retention_before_anything_is_done_for_it() {
     assert_eq!((sends.len(), runs.len()), (1, 1), "{sends:?} {runs:?}");
 }
 
-/// A send from the scope's owner, with the folder a new session needs, that would create a
-/// Pi session is refused when the build does not declare retention, and stores no
-/// session, send record or run.
-#[cfg(not(feature = "test-support"))]
-#[tokio::test]
-async fn a_send_creating_a_pi_session_is_refused_for_its_retention() {
-    use crate::pi_head::open::tests as pi;
-    let f = pi::fixture();
-    let runner = pi::runner(&f);
-    let mut scope_owner = pi::head_binding("pi-unattached", "core");
-    scope_owner.set_folder("/project");
-    refused_by_name(pi::call_as(&runner, &scope_owner, "session.send", retained()).await);
-    assert_eq!(stored(&runner, &scope_owner), (None, vec![], vec![]));
-}
-
 /// OpenCode 2 declares `retention`, so a send carrying it is accepted there and its
 /// retention is frozen on the session it creates.
 #[tokio::test]
