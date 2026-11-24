@@ -84,6 +84,24 @@ impl Tx<'_> {
             .optional()
     }
 
+    /// The newest of the head's assistant rows at or before ordinal `through`, as
+    /// `(mid, ordinal)`, without reading any message body. A fork's preparation walks these
+    /// back from its base to find a request the host served.
+    pub(crate) fn fork_reply_through(
+        &self,
+        lineage: &str,
+        through: u64,
+    ) -> rusqlite::Result<Option<(String, u64)>> {
+        self.tx
+            .query_row(
+                "SELECT mid, ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 \
+             AND role='assistant' AND origin='host' AND ordinal<=?3 ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage, through],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+    }
+
     /// Every fork's record, whichever head it belongs to.
     pub(crate) fn all_forks<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.tx

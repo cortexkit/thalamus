@@ -49,6 +49,9 @@ impl Runner {
         // The base is the newest request the head has sent by this moment. It is taken
         // before anything below waits, so a request the head sends meanwhile is not it.
         let based_at_ms = crate::now().0;
+        // A stored message isn't proof that a request went out: the host says whether one
+        // it served is there by `at`, before any fork id is given.
+        host.served_base(self, &session, &at).await?;
         // The model the head is on now is the one its newest request went to, or the one
         // its next request goes to.
         let Some(model) = host.session_model(&session, &head).await else {

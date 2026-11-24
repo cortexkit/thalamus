@@ -573,6 +573,19 @@ pub(crate) trait ForkHost: Send + Sync {
     /// (`{providerID, id, variant?}`); `None` when the host can't say.
     async fn session_model(&self, session: &SessionRecord, head: &str) -> Option<Value>;
 
+    /// Whether the head has a model request the host served at or before its stored
+    /// message `at`, the fork's base; `fork_base_unavailable` when it has none, decided
+    /// before a fork id is given (llm-runner `fork_answer`). The default admits: a host
+    /// that takes its base itself checks it when the fork prepares or first asks.
+    async fn served_base(
+        &self,
+        _runner: &Runner,
+        _session: &SessionRecord,
+        _at: &str,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     /// OpenCode needs both a listed variant and a matching plugin effort marker. Other
     /// hosts own their frozen request and resolve a gated hint themselves.
     async fn effort_change(

@@ -507,3 +507,61 @@ async fn a_refresh_dropping_the_caller_while_a_prepare_waits_refuses_that_prepar
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert!(stored[0].revoked, "{stored:?}");
 }
+
+/// Prepare gives a fork id only for a head with a model request its host served by the
+/// fork's base. A head whose only prompt is stored, its reply not finished, has sent no
+/// request a fork could be based on: `fork_base_unavailable`, and no fork is stored. A
+/// head with an earlier served request and a newer prompt still waiting for its reply
+/// prepares: the base is the request served by then.
+#[tokio::test]
+async fn a_fork_is_prepared_only_on_a_head_with_a_served_request() {
+    let f = crate::runner::stand_in::fixture();
+    let owner = crate::runner::stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    assert!(f
+        .host
+        .forks
+        .set(Arc::new(super::stand_in::StandInForks::default()))
+        .is_ok());
+    let mut params = crate::runner::tests::send("hello", "first");
+    params["plan"] = crate::runner::tests::worker_plan();
+    params["plan"]["fork_callers"] = json!(["prefrontal-core"]);
+    f.call(&owner, "session.send", params).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert!(
+        f.runner
+            .store
+            .read(&reference, |tx| tx.newest_host_mid(&session.lineage))
+            .unwrap()
+            .is_some(),
+        "the prompt is stored"
+    );
+    let refused = f
+        .call(&owner, ops::SESSION_FORK_PREPARE, json!({}))
+        .await
+        .expect_err("a fork was prepared on a head that served no request");
+    assert_eq!(refused.code, errors::FORK_BASE_UNAVAILABLE);
+    let stored: Vec<ForkRecord> = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.session_forks())
+        .unwrap();
+    assert!(stored.is_empty(), "{stored:?}");
+
+    // The first turn is answered, and a second prompt waits for its reply.
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(&reference).await;
+    f.call(
+        &owner,
+        "session.send",
+        crate::runner::tests::send("next", "second"),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let prepared = f.call(&owner, ops::SESSION_FORK_PREPARE, json!({})).await;
+    assert!(prepared.is_ok(), "{prepared:?}");
+}

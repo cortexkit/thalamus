@@ -1,7 +1,8 @@
 //! A fork host for the shared runner's stand-in host ([`crate::runner::stand_in`]), so
 //! tests can prepare forks on a stand-in session. It creates nothing and asks no question;
-//! it only names the head's model, and a test can hold that read open to change the
-//! session while `session.fork_prepare` waits on the host.
+//! it decides a fork's base from the head's rows as OpenCode 2 does, and names the head's
+//! model, a read a test can hold open to change the session while `session.fork_prepare`
+//! waits on the host.
 use super::*;
 
 #[derive(Default)]
@@ -37,6 +38,17 @@ impl ForkHost for StandInForks {
             let _ = resume.await;
         }
         Some(json!({"providerID": "anthropic", "id": "claude-opus-5-5"}))
+    }
+
+    /// The stand-in stores OpenCode 2 rows, so a served base is decided as OpenCode 2
+    /// decides it.
+    async fn served_base(
+        &self,
+        runner: &Runner,
+        session: &SessionRecord,
+        at: &str,
+    ) -> Result<(), Refusal> {
+        super::opencode2::served_through(runner, session, at).await
     }
 
     async fn prepare(
