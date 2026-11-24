@@ -755,7 +755,10 @@ impl Runner {
                 .host_for(&session)
                 .is_ok_and(|host| host.reinstalls_in_place())
                 .then(|| Shared::new(json!(admitted.tool_definitions))),
-            system_note: request.system_note.clone(),
+            // A note on unchanged system text is accepted and ignored: the joined text is
+            // ours, so the owner can't always tell whether its change altered it. The
+            // accepted refresh still keeps the note as sent, so an identical repeat matches.
+            system_note: request.system_note.clone().filter(|_| system_changed),
             system_changed,
             removed,
         };

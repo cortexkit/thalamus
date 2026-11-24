@@ -210,6 +210,35 @@ async fn only_a_notes_change_refuses_its_removals_before_it_applies() {
     assert!(lifetime.removed.is_empty(), "{:?}", lifetime.removed);
 }
 
+/// A refresh whose `system_note` comes with unchanged system text is accepted, and the
+/// note is ignored, as the llm-runner contract's `session_change` rules say: the joined
+/// system text is the runner's own, so
+/// the owner can't always tell whether its change altered it. The waiting change carries
+/// no note for the model, and an identical repeat is still answered as a repeat.
+#[tokio::test]
+async fn a_note_on_unchanged_system_text_is_accepted_and_ignored() {
+    let (f, reference) = idle_session().await;
+    // The fake provider doesn't vary text by the persona params: give the fetch back
+    // the applied bytes, so this plan changes no system text.
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "You are a mason.".into());
+    let body = json!({"plan": persona_plan(), "policy": "notes_until_rebuild",
+        "generation": 1, "system_note": "You review now."});
+    let reply = f
+        .call(&owner(), "session.refresh", body.clone())
+        .await
+        .unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let pending = session.change.pending.as_ref().expect("the change waits");
+    assert!(!pending.system_changed);
+    assert_eq!(pending.system_note, None, "the note reached the change");
+    let repeat = f.call(&owner(), "session.refresh", body).await.unwrap();
+    assert_eq!(repeat, reply, "an identical repeat was not answered as one");
+}
+
 /// A runner without `plan_notes` takes neither the policy nor the `system_note` member.
 /// Pi heads don't declare the group in shipping builds: the stand-in's session, moved onto
 /// a Pi head under the Pi heads module's runner, is refused both. The real-host test build
