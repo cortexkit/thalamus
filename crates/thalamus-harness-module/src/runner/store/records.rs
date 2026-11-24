@@ -4,14 +4,6 @@ use super::{decode, encode, params, OptionalExtension, Tx};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
-/// Whether a run that completed with no assistant row of its host's gets the empty answer
-/// llm-runner §6 asks for (`Tx::record_final_assistant`). Shipping builds leave it off: the
-/// apps can't yet tell that entry from a failed reply and would show such a turn as
-/// failed, so a completed run keeps the answer it had before (`Runner::run_result`'s
-/// fallback). Tests build with it on, so the entry and its readers stay covered until the
-/// apps read it and this switch goes.
-pub(crate) const RECORDS_EMPTY_FINAL_ANSWER: bool = cfg!(test);
-
 impl super::entries::Entry {
     pub(crate) fn runner_entry(&self) -> Option<cortexkit_role_llm_runner::display::RunnerEntry> {
         use cortexkit_role_llm_runner::display::RunnerEntry;
@@ -520,7 +512,10 @@ impl Tx<'_> {
         for send in &run.steers {
             self.join_run(id, send)?;
         }
-        if newly_completed && RECORDS_EMPTY_FINAL_ANSWER {
+        // A run that completes with no assistant row of its host's gets the empty answer
+        // llm-runner §6 asks for, marked `runner_entry` so readers tell it from a model's
+        // own empty reply.
+        if newly_completed {
             let session = self
                 .session::<crate::runner::SessionRecord>()?
                 .ok_or(rusqlite::Error::InvalidQuery)?;

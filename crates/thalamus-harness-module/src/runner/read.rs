@@ -2559,10 +2559,9 @@ impl Runner {
             }
         }
         // Completed runs name their last model step's assistant entry: sealing records an
-        // empty one when the host stored none, in builds that record it
-        // (`store::records::RECORDS_EMPTY_FINAL_ANSWER`). A completed run without that entry
-        // keeps the historical OpenCode 2/Pi fallback rather than turn a result readers
-        // decode today into a malformed one.
+        // empty one when the host stored none. A run completed before that entry was
+        // recorded has none, and keeps the historical OpenCode 2/Pi fallback rather than
+        // turn a result readers decode today into a malformed one.
         let index = facts.final_assistant.or_else(|| {
             (session.harness != crate::claude_code::HARNESS)
                 .then_some(facts.last_entry)
