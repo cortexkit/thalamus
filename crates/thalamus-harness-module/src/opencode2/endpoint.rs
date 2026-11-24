@@ -149,16 +149,19 @@ pub(crate) static STEP_PASSES: std::sync::LazyLock<
 /// never runs (`gate` in opencode2-plugin/thalamus/index.ts).
 pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
 
-/// Whether a model request of session `reference` is the first of its run `active`,
-/// recording that run as stepped. A request whose run the runner hasn't recorded yet
-/// counts as first: a turn the person typed is recorded once the host reports it.
+/// Whether a model request of session `reference` is the first of its run `active`: no
+/// request of that run has yet been answered to go out. A request whose run the runner
+/// hasn't recorded yet counts as first: a turn the person typed is recorded once the host
+/// reports it. Only the check; the run is recorded as stepped once one of its requests
+/// really goes out (`Endpoint::stepped_out`), so a first request the plugin asks again
+/// for, after a refusal it retries or a render it reported failed, is still the first.
 fn runs_first_request(
-    stepped: &mut std::collections::HashMap<String, String>,
+    stepped: &std::collections::HashMap<String, String>,
     reference: &str,
-    active: Option<String>,
+    active: Option<&str>,
 ) -> bool {
     match active {
-        Some(run) => stepped.insert(reference.to_owned(), run.clone()).as_ref() != Some(&run),
+        Some(run) => stepped.get(reference).map(String::as_str) != Some(run),
         None => true,
     }
 }
@@ -285,9 +288,32 @@ impl Endpoint {
         &self.token
     }
 
+    /// Records that a model request of session `reference`'s active run went out, so its
+    /// run's later requests aren't taken for the first (`runs_first_request`).
+    fn stepped_out(&self, reference: &str) {
+        if let Some(run) = self.runner.active_run_id(reference) {
+            self.stepped
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(reference.to_owned(), run);
+        }
+    }
+
     /// A restart need not coincide with a run boundary: both request guards belong
     /// to the newest run that made a model request, even after that run has ended.
+    /// They are read back from the store only for a session this instance hasn't yet
+    /// answered a model request of. After that the guards in memory are the truth: the
+    /// store marks a run's first request as seen once it is answered, before a plan
+    /// change offered with it is confirmed, and an unconfirmed offer must stay open.
     fn restore_request_guards(&self, reference: &str) -> Result<(), &'static str> {
+        if self
+            .answered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(reference)
+        {
+            return Ok(());
+        }
         let needs_first = !self
             .stepped
             .lock()
@@ -828,9 +854,9 @@ impl Endpoint {
                 // asking (`runner::step_asks`).
                 let first = !step || {
                     let unseen = runs_first_request(
-                        &mut self.stepped.lock().unwrap_or_else(|p| p.into_inner()),
+                        &self.stepped.lock().unwrap_or_else(|p| p.into_inner()),
                         reference,
-                        self.runner.active_run_id(reference),
+                        self.runner.active_run_id(reference).as_deref(),
                     );
                     unseen
                         && value["after_tool"] != true
@@ -1112,6 +1138,12 @@ impl Endpoint {
                     .set_up(set_up)
                     .act(true);
                     surface["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
+                    // The request goes out as answered, unless it was offered a plan change:
+                    // the plugin renders under it first and confirms it, and a request whose
+                    // render fails is asked for again as its run's first.
+                    if surface["install"] != true {
+                        self.stepped_out(reference);
+                    }
                 } else {
                     // A prompt is being admitted: whether the first request of the run it
                     // starts has anything to ask for (`Runner::run_start_asks`).
@@ -1135,6 +1167,9 @@ impl Endpoint {
                 if verified {
                     self.tools.forget(session);
                 }
+                // A confirmation, verified or not, comes once the offered request has been
+                // rendered to go out.
+                self.stepped_out(reference);
                 Ok(answer)
             }
             TOOLS_EXECUTE | TOOLS_WAIT | TOOLS_CANCEL => {
@@ -2740,28 +2775,31 @@ mod tests {
         );
     }
 
-    /// A pending plan change is offered only on a run's first model request: later
-    /// requests of the same run are not first, and a new run's first request is.
+    /// A pending plan change is offered only on a run's first model request: once one of
+    /// a run's requests has gone out, its later requests are not first, and a new run's
+    /// first request is. Asking does not record anything.
     #[test]
     fn only_a_runs_first_request_is_first() {
         let mut stepped = std::collections::HashMap::new();
-        let run = |id: &str| Some(id.to_owned());
-        assert!(runs_first_request(&mut stepped, "s1", run("r1")));
-        assert!(!runs_first_request(&mut stepped, "s1", run("r1")));
-        assert!(!runs_first_request(&mut stepped, "s1", run("r1")));
+        assert!(runs_first_request(&stepped, "s1", Some("r1")));
         assert!(
-            runs_first_request(&mut stepped, "s2", run("r1")),
+            runs_first_request(&stepped, "s1", Some("r1")),
+            "asked again before any request went out"
+        );
+        stepped.insert("s1".to_owned(), "r1".to_owned());
+        assert!(!runs_first_request(&stepped, "s1", Some("r1")));
+        assert!(
+            runs_first_request(&stepped, "s2", Some("r1")),
             "another session"
         );
         assert!(
-            runs_first_request(&mut stepped, "s1", run("r2")),
+            runs_first_request(&stepped, "s1", Some("r2")),
             "the next run"
         );
         assert!(
-            runs_first_request(&mut stepped, "s1", None),
+            runs_first_request(&stepped, "s1", None),
             "a run not yet recorded"
         );
-        assert!(!runs_first_request(&mut stepped, "s1", run("r2")));
     }
 
     /// A row's text kept from an earlier read is served again, exactly as OpenCode wrote

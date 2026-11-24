@@ -276,3 +276,96 @@ async fn a_provider_answer_starts_a_fresh_budget_for_its_next_absence() {
     );
     no_refusal_or_answer(&f, &value);
 }
+
+/// A session with a plan change waiting to apply `immediately`, then its run's first model
+/// request, asked for once more after the compaction provider was away for the first ask
+/// (`away_first`) or straight away.
+async fn first_request_after_a_pending_change(away_first: bool) -> Value {
+    let (f, endpoint, mc, value) = compacting_request(false).await;
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Changed system".into());
+    let mut plan = crate::pi_head::open::tests::head_plan(false, false, false);
+    plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    f.call(
+        &owner(),
+        "session.refresh",
+        json!({"generation": 1, "policy": "immediately", "plan": plan}),
+    )
+    .await
+    .unwrap();
+    if away_first {
+        mc.failures
+            .lock()
+            .unwrap()
+            .insert("compaction.setup".into(), unopened("module_warming"));
+        let (status, answer) = surface_answer(&endpoint, &value).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        mc.failures.lock().unwrap().clear();
+    }
+    let (status, answer) = surface_answer(&endpoint, &value).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    answer
+}
+
+/// A run's first request that the plugin asks for again, after an answer it retries
+/// (the provider was away), is still its run's first: it is offered the plan change due
+/// at the run's start, not the surface in effect.
+#[tokio::test]
+async fn a_first_request_asked_again_after_a_retried_refusal_is_still_first() {
+    assert_eq!(
+        first_request_after_a_pending_change(false).await["install"],
+        true,
+        "the control: the run's first request is offered the change"
+    );
+    assert_eq!(
+        first_request_after_a_pending_change(true).await["install"],
+        true,
+        "the request asked again was not taken for its run's first"
+    );
+}
+
+/// A run's first request offered a plan change counts as gone out only once the plugin
+/// confirms the change: if it asks for the request again first (its render under the
+/// change failed and it reported that), the new ask is the run's first again and is
+/// offered the change again. After the confirmation, the run's next request is not first.
+#[tokio::test]
+async fn an_offered_change_is_offered_again_until_the_plugin_confirms_it() {
+    let (f, endpoint, _mc, value) = compacting_request(false).await;
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Changed system".into());
+    let mut plan = crate::pi_head::open::tests::head_plan(false, false, false);
+    plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    f.call(
+        &owner(),
+        "session.refresh",
+        json!({"generation": 1, "policy": "immediately", "plan": plan}),
+    )
+    .await
+    .unwrap();
+    let ask = |id: &str| {
+        let mut ask = value.clone();
+        ask["request_id"] = json!(id);
+        ask
+    };
+    let (_, offered) = surface_answer(&endpoint, &ask("first")).await;
+    assert_eq!(offered["install"], true, "{offered}");
+    let (_, again) = surface_answer(&endpoint, &ask("asked-again")).await;
+    assert_eq!(again["install"], true, "an unconfirmed offer was lost: {again}");
+    let (status, confirmed) = endpoint
+        .exchange(
+            endpoint.token(),
+            SURFACE_CONFIRM,
+            json!({"session_id": value["session_id"], "request_id": "confirm",
+                "generation": again["generation"], "verified": true}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    let (_, later) = surface_answer(&endpoint, &ask("later")).await;
+    assert_ne!(later["install"], true, "a later request of the run was offered it: {later}");
+}
