@@ -1,5 +1,6 @@
 use super::*;
 
+const FORMAT_TWO: &[u8] = br#"{"format":2,"claude_code":{"some_unknown_key":true}}"#;
 const LIVE: &[u8] =
     include_bytes!("../../../tests/fixtures/managed-settings-live-config-redacted.json");
 const DEPLOYMENT: &[u8] =
@@ -73,9 +74,8 @@ fn converter_splits_the_owner_fixture_exactly_and_keeps_rollback_bytes_private()
     rig.assert_converted_live();
 }
 
-#[test]
-fn converter_of_partial_config_writes_old_effective_values_and_preserves_card_facts() {
-    let input = json!({
+fn partial_config() -> Value {
+    json!({
         "agent_streams": {"enabled": false},
         "payer": {"declare": ["pi", "claude-code", "pi", "claude_code", "opencode"]},
         "opencode2": {
@@ -92,8 +92,12 @@ fn converter_of_partial_config_writes_old_effective_values_and_preserves_card_fa
                 "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE": "remove 3"
             }}
         }
-    });
-    let rig = Rig::new(document(&input).as_bytes());
+    })
+}
+
+#[test]
+fn converter_of_partial_config_writes_old_effective_values_and_preserves_card_facts() {
+    let rig = Rig::new(document(&partial_config()).as_bytes());
     rig.run().unwrap();
     let deployment: Value = serde_json::from_slice(&fs::read(&rig.deployment).unwrap()).unwrap();
     assert_eq!(
@@ -174,7 +178,7 @@ fn converter_leaves_omitted_fork_tools_to_the_settings_schema() {
 
 #[test]
 fn converter_ignores_missing_and_format_two_config() {
-    let rig = Rig::new(br#"{"format":2,"claude_code":{"some_unknown_key":true}}"#);
+    let rig = Rig::new(FORMAT_TWO);
     let format_two = fs::read(&rig.deployment).unwrap();
     rig.run().unwrap();
     assert_eq!(fs::read(&rig.deployment).unwrap(), format_two);
@@ -185,9 +189,8 @@ fn converter_ignores_missing_and_format_two_config() {
     assert_eq!(fs::read_dir(rig.root.path()).unwrap().count(), 0);
 }
 
-#[test]
-fn converter_refuses_unknown_auth_and_invalid_user_fields_before_any_write() {
-    for (input, at) in [
+fn refusal_cases() -> Vec<(Value, &'static str)> {
+    vec![
         (
             json!({"opencode2":{"hosts":{"auth":{"name":"secret-value"}}}}),
             "/opencode2/hosts/auth",
@@ -219,7 +222,12 @@ fn converter_refuses_unknown_auth_and_invalid_user_fields_before_any_write() {
             "/opencode2/enabled_providers/0",
         ),
         (json!({"payer":{"declare":["future"]}}), "/payer/declare/0"),
-    ] {
+    ]
+}
+
+#[test]
+fn converter_refuses_unknown_auth_and_invalid_user_fields_before_any_write() {
+    for (input, at) in refusal_cases() {
         let input = document(&input);
         let rig = Rig::new(input.as_bytes());
         let problem = rig.run().unwrap_err();
@@ -228,6 +236,67 @@ fn converter_refuses_unknown_auth_and_invalid_user_fields_before_any_write() {
         assert_eq!(fs::read_to_string(&rig.deployment).unwrap(), input);
         assert!(!rig.backup.exists());
         assert!(!rig.user.parent().unwrap().exists());
+    }
+}
+
+#[test]
+fn converter_records_samples_when_requested() {
+    let Some(output) = std::env::var_os("THALAMUS_RECORD_CONVERTER_SAMPLES") else {
+        return;
+    };
+    let output = std::path::PathBuf::from(output);
+    let mut cases = vec![
+        ("live".to_owned(), LIVE.to_vec(), None, true),
+        (
+            "partial".to_owned(),
+            document(&partial_config()).into_bytes(),
+            None,
+            true,
+        ),
+        ("empty".to_owned(), b"{}".to_vec(), None, true),
+        ("format-2".to_owned(), FORMAT_TWO.to_vec(), None, false),
+    ];
+    for (index, (input, pointer)) in refusal_cases().into_iter().enumerate() {
+        cases.push((
+            format!("refusal-{:02}", index + 1),
+            document(&input).into_bytes(),
+            Some(pointer),
+            false,
+        ));
+    }
+    for (name, input, refusal, converted) in cases {
+        let rig = Rig::new(&input);
+        let result = rig.run();
+        let dir = output.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("input.json"), &input).unwrap();
+        if let Some(pointer) = refusal {
+            let problem = result.unwrap_err();
+            assert_eq!(problem.problem.pointer, pointer);
+            assert_eq!(fs::read(&rig.deployment).unwrap(), input);
+            assert!(!rig.backup.exists() && !rig.user.exists());
+            fs::write(
+                dir.join("refusal.json"),
+                document(
+                    &json!({"pointer": problem.problem.pointer, "message": problem.to_string()}),
+                ),
+            )
+            .unwrap();
+        } else if converted {
+            result.unwrap();
+            for (path, filename) in [
+                (&rig.deployment, "deployment.json"),
+                (&rig.user, "user.jsonc"),
+                (&rig.backup, "backup.json"),
+            ] {
+                fs::copy(path, dir.join(filename)).unwrap();
+            }
+        } else {
+            result.unwrap();
+            assert_eq!(fs::read(&rig.deployment).unwrap(), input);
+            assert!(!rig.backup.exists() && !rig.user.exists());
+            fs::write(dir.join("untouched.json"), b"{\"nothing_written\":true}\n").unwrap();
+        }
     }
 }
 
