@@ -334,8 +334,10 @@ impl PlanTools for SessionLane {
 
     fn check_new_dispatch(&self, key: &str) -> Result<(), &'static str> {
         use crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT;
-        // The final response may submit a structured answer, but new provider calls
-        // must not run. Use the gateway's step number without waiting for storage.
+        // On the run's last allowed step a structured answer may still be submitted, but
+        // no new provider call may start. The step count comes from the gateway, which
+        // counts each request as it forwards it; the stored step record lands later, too
+        // late to stop a call the same response asks for.
         let limits = self
             .lane
             .runner
