@@ -504,6 +504,7 @@ mod tests {
             serde_json::Value::Object(
                 [
                     ("harness_delivery_handed", 1_u32),
+                    ("harness_delivery_landed_text", 1_u32),
                     ("harness_delivery_message", 1_u32),
                     ("harness_events", 1_u32),
                     ("harness_fact_events", 1_u32),
