@@ -226,9 +226,8 @@ fn part_digest(value: &Value) -> Option<&str> {
 /// `json` holds the JSON of every part the store holds: all of them are read when the
 /// store opens ([`Store::load_parts`]) and each new one when it is stored. So any code
 /// can decode a record row, whatever path read it, without asking the store first; a
-/// process that has just started reads records exactly as the one that wrote them. It is
-/// never emptied: a session's parts change only with its plan, so it holds a few per
-/// session, plus those a plan change replaced while this process ran.
+/// process that has just started reads records exactly as the one that wrote them. Parts
+/// removed on retirement are evicted from both caches.
 ///
 /// `decoded` holds decoded values by digest and type, and is emptied past
 /// [`CACHE_LIMIT`] entries; a value it no longer holds is decoded again from `json`.
@@ -281,10 +280,18 @@ where
         digest: OnceLock::from(digest.to_owned()),
     });
     let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
-    if cache.decoded.len() >= CACHE_LIMIT {
-        cache.decoded.clear();
+    // A snapshot can still read a part that retirement removed. It may use the value
+    // for its own read, but must not put that deleted content back in the cache.
+    if cache
+        .json
+        .get(digest)
+        .is_some_and(|current| Arc::ptr_eq(current, &json))
+    {
+        if cache.decoded.len() >= CACHE_LIMIT {
+            cache.decoded.clear();
+        }
+        cache.decoded.insert(key, inner.clone());
     }
-    cache.decoded.insert(key, inner.clone());
     Ok(Shared(inner))
 }
 
@@ -331,16 +338,18 @@ pub(crate) fn digests_in(row: &str) -> BTreeSet<String> {
 }
 
 impl Tx<'_> {
-    /// Decode `row` as `T`, reading first any part it names that isn't in memory.
+    /// Pin the parts while decoding in case retirement evicts them concurrently.
     pub(crate) fn decode_row<T: DeserializeOwned>(&self, row: &str) -> rusqlite::Result<T> {
         let mut loaded = HashMap::new();
         for digest in digests_in(row) {
-            let known = cache()
+            let cached = cache()
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .json
-                .contains_key(&digest);
-            if known {
+                .get(&digest)
+                .cloned();
+            if let Some(json) = cached {
+                loaded.insert(digest, json);
                 continue;
             }
             let json: Option<String> = self
@@ -390,6 +399,38 @@ impl Tx<'_> {
         }
         Ok(())
     }
+
+    pub(crate) fn reclaim_retired_parts(&self) -> rusqlite::Result<()> {
+        let removed = drop_unnamed_parts(self.tx)?;
+        if !removed.is_empty() {
+            let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
+            cache.json.retain(|digest, _| !removed.contains(digest));
+            cache
+                .decoded
+                .retain(|(digest, _), _| !removed.contains(digest));
+        }
+        Ok(())
+    }
+}
+
+fn drop_unnamed_parts(c: &rusqlite::Connection) -> rusqlite::Result<BTreeSet<String>> {
+    let mut named = BTreeSet::new();
+    let mut rows = c.prepare("SELECT record FROM harness_runner_session")?;
+    for row in rows.query_map([], |r| r.get::<_, String>(0))? {
+        named.extend(digests_in(&row?));
+    }
+    let stored: Vec<String> = c
+        .prepare("SELECT digest FROM harness_runner_session_part")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut delete = c.prepare("DELETE FROM harness_runner_session_part WHERE digest=?1")?;
+    let mut removed = BTreeSet::new();
+    for digest in stored.into_iter().filter(|d| !named.contains(d)) {
+        if delete.execute([&digest])? != 0 {
+            removed.insert(digest);
+        }
+    }
+    Ok(removed)
 }
 
 /// A record row longer than this that names no part was written before parts and still
@@ -449,25 +490,9 @@ impl Store {
     #[track_caller]
     pub(crate) fn drop_unnamed_parts(&self) -> Result<usize, Error> {
         let _timing = super::WriterTiming::at_open();
-        Ok(self.db.with_conn(|c| {
-            let mut named = BTreeSet::new();
-            let mut rows = c.prepare("SELECT record FROM harness_runner_session")?;
-            for row in rows.query_map([], |r| r.get::<_, String>(0))? {
-                named.extend(digests_in(&row?));
-            }
-            let stored: Vec<String> = c
-                .prepare("SELECT digest FROM harness_runner_session_part")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut dropped = 0;
-            for digest in stored.iter().filter(|d| !named.contains(*d)) {
-                dropped += c.execute(
-                    "DELETE FROM harness_runner_session_part WHERE digest=?1",
-                    [digest],
-                )?;
-            }
-            Ok(dropped)
-        })?)
+        Ok(self
+            .db
+            .with_conn(|c| drop_unnamed_parts(c).map(|dropped| dropped.len()))?)
     }
 }
 
@@ -475,6 +500,7 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::collections::BTreeMap;
 
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct Record {
@@ -501,6 +527,67 @@ mod tests {
                 )
             })
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retirement_reclaims_unreferenced_parts_and_evicts_them_from_memory() {
+        use crate::runner::stand_in::{fixture, owner};
+
+        let f = fixture();
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt":"hello","send_id":"first"}),
+        )
+        .await
+        .unwrap();
+        let reference = owner().session_ref().unwrap();
+        f.handover_finished(&reference).await;
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&reference).await;
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.launch.bootstrap.make_mut().system = Some(format!("private text at {reference}"));
+        let unique = session.launch.bootstrap.0.digest().unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&session, 1))
+            .unwrap();
+
+        let shared = session.launch.selections.0.digest().unwrap();
+        f.runner
+            .store
+            .write("live-peer", |tx| {
+                tx.put_session(
+                    &BTreeMap::from([("selections", session.launch.selections.clone())]),
+                    1,
+                )
+            })
+            .unwrap();
+        let in_db = |digest: &str| {
+            f.store
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM harness_runner_session_part WHERE digest=?1)",
+                        [digest],
+                        |row| row.get::<_, bool>(0),
+                    )
+                })
+                .unwrap()
+        };
+        assert!(in_db(&unique));
+        assert!(cache().lock().unwrap().json.contains_key(&unique));
+        f.runner
+            .retire(&reference, &mut session, f.runner.now())
+            .unwrap();
+
+        assert!(
+            !in_db(&unique),
+            "retirement left an unreferenced part on disk"
+        );
+        assert!(in_db(&shared), "retirement deleted a live session's part");
+        let cache = cache().lock().unwrap();
+        assert!(!cache.json.contains_key(&unique));
+        assert!(!cache.decoded.keys().any(|(digest, _)| digest == &unique));
     }
 
     #[test]

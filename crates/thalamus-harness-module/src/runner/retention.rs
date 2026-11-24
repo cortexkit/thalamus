@@ -252,6 +252,7 @@ pub(crate) fn retire_lifetime(
     session.ended_reason = Some(reason.into());
     session.senders = Default::default();
     session.frozen = Default::default();
+    *session.change = Default::default();
     tx.put_session(session, now)?;
     let mut sends: Vec<SendRecord> = tx.sends()?;
     for send in &mut sends {
@@ -267,6 +268,7 @@ pub(crate) fn retire_lifetime(
     // included, so a tombstone written first aborted every expiry after the first.
     tx.tombstone(&session.lineage, expired_at)?;
     tx.erase_content()?;
+    tx.erase_delivery_content(session.host.as_ref().map(|host| host.id.0.as_str()))?;
     if let Some(host) = &session.host {
         tx.erase_held_inbox(&host.id.0)?;
     }
@@ -277,6 +279,7 @@ pub(crate) fn retire_lifetime(
     if host_deleted {
         tx.cleanup_done(&session.lineage, "host")?;
     }
+    tx.reclaim_retired_parts()?;
     Ok(())
 }
 

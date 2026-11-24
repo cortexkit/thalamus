@@ -35,6 +35,124 @@ async fn a_lifetime_two_callers_both_saw_live_is_retired_once() {
     );
 }
 
+#[tokio::test]
+async fn retiring_a_session_erases_its_pending_plan_record() {
+    let f = fixture();
+    let mut first = send("hello", "first");
+    first["plan"] = worker_plan();
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Original system text".into());
+    f.call(&owner(), "session.send", first).await.unwrap();
+    let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    f.provider.texts.lock().unwrap().insert(
+        "prefrontal-core".into(),
+        "Pending private system text".into(),
+    );
+    let mut refresh = worker_plan();
+    refresh["system_text_items"][0]["params"]["role"] = json!("reviewer");
+    f.call(
+        &owner(),
+        "session.refresh",
+        json!({"plan": refresh, "policy": "notes_until_rebuild", "generation": 1,
+            "system_note": "Private plan note"}),
+    )
+    .await
+    .unwrap();
+
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    let pending = session.change.pending.as_ref().unwrap();
+    assert!(pending
+        .system
+        .as_ref()
+        .unwrap()
+        .contains("Pending private system text"));
+    assert_eq!(pending.system_note.as_deref(), Some("Private plan note"));
+    f.runner
+        .retire(&reference, &mut session, f.runner.now())
+        .unwrap();
+
+    let (record, _, _) = stored(&f.runner, &owner());
+    assert!(
+        record.unwrap().get("change").is_none(),
+        "pending plan remains in the stored session"
+    );
+}
+
+#[tokio::test]
+async fn retiring_a_session_erases_its_delivery_receipts() {
+    use thalamus_harness::ledger::{Receipt, ReceiptState, Timestamp};
+
+    let f = fixture();
+    f.call(&owner(), "session.send", send("private prompt", "first"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    let host = session.host.as_ref().unwrap().id.0.clone();
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    let rows = || {
+        let mut statement = conn
+            .prepare("SELECT receipt FROM harness_delivery WHERE session=?1")
+            .unwrap();
+        statement
+            .query_map([&host], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let original = rows().pop().unwrap();
+    let receipt: Receipt = serde_json::from_str(&original).unwrap();
+    assert!(matches!(receipt.state, ReceiptState::Landed { .. }));
+    assert_eq!(receipt.request.text, "private prompt");
+
+    // A previous host handle can disappear during relaunch. The delivery is still
+    // recognizable by the runner's ID, and a late admission must not bring it back.
+    let mut delayed = receipt.request.clone();
+    delayed.delivery_id.0.push_str(":delayed");
+    delayed.session.0 = "previous-host-handle".into();
+    f.ledger
+        .lock()
+        .unwrap()
+        .accept(delayed.clone(), Timestamp(1))
+        .unwrap();
+
+    f.runner
+        .retire(&reference, &mut session, f.runner.now())
+        .unwrap();
+    let tombstone = rows().pop().unwrap();
+    eprintln!(
+        "Receipt JSON per delivery: {} bytes active, {} bytes retired",
+        original.len(),
+        tombstone.len()
+    );
+    let retired: Receipt = serde_json::from_str(&tombstone).unwrap();
+    assert!(
+        retired.request.text.is_empty(),
+        "delivery receipt text remains after retirement"
+    );
+    assert_eq!(retired.request.delivery_id, receipt.request.delivery_id);
+    assert_eq!(retired.state, receipt.state);
+    assert_eq!(retired.host_metadata, receipt.host_metadata);
+
+    let mut ledger = f.ledger.lock().unwrap();
+    let past = ledger.record(&delayed.delivery_id).unwrap().unwrap();
+    assert!(past.request.text.is_empty());
+    assert!(matches!(past.state, ReceiptState::NotSent { .. }));
+    assert!(ledger.accept(delayed, Timestamp(2)).is_err());
+    let replay = ledger.accept(past.request, Timestamp(2)).unwrap();
+    assert!(!replay.created);
+    assert!(matches!(replay.receipt.state, ReceiptState::NotSent { .. }));
+}
+
 /// A send to a Pi head carrying `retention`.
 fn retained() -> Value {
     json!({"send_id": "kept", "prompt": "hello", "retention": 3600})

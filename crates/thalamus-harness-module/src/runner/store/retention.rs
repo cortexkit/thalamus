@@ -168,6 +168,82 @@ impl Store {
 }
 
 impl Tx<'_> {
+    /// Keep delivery IDs as admission fences, without keeping what was sent under them.
+    pub(crate) fn erase_delivery_content(&self, host_id: Option<&str>) -> rusqlite::Result<()> {
+        let table_exists = |name: &str| {
+            self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        // Removal replay can run before the ledger's tables have been migrated.
+        if !table_exists("harness_delivery")? {
+            return Ok(());
+        }
+        // Look up the runner's IDs as well as the current host's session: a relaunch can
+        // replace or lose the handle, but the old attempts still belong to this session.
+        let stem = format!(
+            "{}{session}",
+            super::super::DELIVERY_PREFIX,
+            session = self.session_ref
+        );
+        let deliveries = self
+            .tx
+            .prepare(
+                "SELECT id,state FROM harness_delivery WHERE id>=?1 AND id<?2
+             UNION SELECT id,state FROM harness_delivery WHERE ?3 IS NOT NULL AND session=?3",
+            )?
+            .query_map(
+                params![format!("{stem}:"), format!("{stem};"), host_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut settle = self.tx.prepare(
+            "UPDATE harness_delivery SET state=?2,receipt=json_set(receipt,'$.state',json(?3)) WHERE id=?1",
+        )?;
+        let mut scrub = self.tx.prepare(
+            "UPDATE harness_delivery SET receipt=json_remove(
+                json_set(receipt,'$.request.text','', '$.state',
+                    json(CASE WHEN json_extract(receipt,'$.state.reason.reason')='adapter_refused'
+                        THEN '{\"state\":\"not_sent\",\"reason\":{\"reason\":\"no_longer_current\"}}'
+                        ELSE json_extract(receipt,'$.state') END)),
+                '$.request.template','$.request.model','$.run_error','$.run_error_detail',
+                '$.not_forwarded','$.blocker_resolved') WHERE id=?1",
+        )?;
+        let mut emulated = table_exists("harness_emulated_steer")?
+            .then(|| {
+                self.tx.prepare(
+                    "UPDATE harness_emulated_steer
+                SET record=json_set(record,'$.bytes',json('[]'),'$.handed_over',json('true'))
+                WHERE delivery_id=?1",
+                )
+            })
+            .transpose()?;
+        for (id, state) in deliveries {
+            // In-flight rows must no longer be candidates for sending or landing by text.
+            // A handoff already underway might still turn up as native history later.
+            match state.as_str() {
+                "accepted" => settle.execute(params![
+                    id,
+                    "not_sent",
+                    r#"{"state":"not_sent","reason":{"reason":"no_longer_current"}}"#
+                ])?,
+                "handed_to_host" => settle.execute(params![
+                    id,
+                    "outcome_unknown",
+                    r#"{"state":"outcome_unknown"}"#
+                ])?,
+                _ => 0,
+            };
+            scrub.execute([&id])?;
+            if let Some(stmt) = &mut emulated {
+                stmt.execute([&id])?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn erase_held_inbox(&self, session_id: &str) -> rusqlite::Result<()> {
         self.tx.execute("DELETE FROM harness_adapter_checkpoint WHERE session=?1 AND adapter LIKE 'native-held:%'", [session_id])?;
         Ok(())
