@@ -17,7 +17,8 @@
 //! 2. takes the store's single-writer lease with
 //!    [`cortexkit_store::acquire_store_lease`], which is refused while the module
 //!    holds the store, and keeps it until the command ends;
-//! 3. checks the restored copy against the live store (same owner, same store id);
+//! 3. runs the module's placement guard, if any, before recovering interrupted installs
+//!    or checking the restored copy against the live store (same owner, same store id);
 //! 4. copies the file into `restore-undo/<UTC stamp>/` beside the live store, fsyncs
 //!    it, and migrates and verifies the copy under [`StoreLease::open_scratch`], or,
 //!    for a module whose store keeps a removals journal, under
@@ -83,6 +84,9 @@ pub const MOVED_ASIDE: [&str; 4] = [
 /// the file's alone.
 const JOURNALS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// Checks the live data directory under the writer lease before placement starts.
+pub type PlacementGuard = fn(&Path) -> Result<(), Refusal>;
+
 /// What a binary tells the command about its own store.
 pub struct Module<'a> {
     /// The binary's name, used in every printed line.
@@ -107,6 +111,9 @@ pub struct Module<'a> {
     /// the held lease. It must not open the high-water sidecar: that would rewrite it.
     #[allow(clippy::type_complexity)]
     pub migrate: &'a dyn Fn(Arc<SqliteStore>) -> Result<(), VerifyError>,
+    /// Refuse placement for module-specific state that can outlive the writer, such
+    /// as a surviving host. Runs under the writer lease before touching live files.
+    pub check_placement: Option<PlacementGuard>,
     /// The module's removals handler, when its store keeps a removals journal
     /// (`<dir>/removals/journal`). With one, the copy is opened with
     /// [`StoreLease::open_scratch_with_removals`]: every removal the LIVE journal
@@ -220,6 +227,7 @@ pub enum Refusal {
     /// adopted one, so this build cannot replay it.
     RemovalsHandlerRequired,
     ModuleRunning(String),
+    HostsMayBeAlive(String),
     StoreIdMismatch {
         restored: String,
         /// The store id the comparison was made against.
@@ -258,6 +266,7 @@ impl Refusal {
             Self::RemovalsOwnerMismatch(_) => "removals-owner-mismatch",
             Self::RemovalsHandlerRequired => "removals-handler-required",
             Self::ModuleRunning(_) => "module-running",
+            Self::HostsMayBeAlive(_) => "hosts-may-be-alive",
             Self::StoreIdMismatch { .. } => "store-id-mismatch",
             Self::InterruptedInstall(_) => "interrupted-install",
             Self::VerifyFailed(_) => "verify-failed",
@@ -302,6 +311,7 @@ impl fmt::Display for Refusal {
                 "the store keeps a removals journal, and this module has no way to replay it onto the copy"
             ),
             Self::ModuleRunning(detail) => write!(f, "the module holds its store; stop it first ({detail})"),
+            Self::HostsMayBeAlive(detail) => f.write_str(detail),
             Self::StoreIdMismatch {
                 restored,
                 live,
@@ -487,6 +497,9 @@ pub fn install(module: &Module<'_>, request: &Request, fault: Fault) -> Result<P
         Err(error) => return Err(Refusal::Io(format!("take the store lease: {error}"))),
     };
 
+    if let Some(check_placement) = module.check_placement {
+        check_placement(dir)?;
+    }
     recover_interrupted(module.binary, dir)?;
     let live_unreadable = check_live(module, &descriptor, &restored, dir)?;
 

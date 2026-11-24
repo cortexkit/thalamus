@@ -45,6 +45,7 @@ fn module(default_dir: &Path) -> Module<'static> {
         identifying_namespaces: &["demo"],
         chains: vec![("demo".into(), 1), (crate::NAMESPACE.into(), 1)],
         migrate: &migrate,
+        check_placement: None,
         removals: None,
     }
 }

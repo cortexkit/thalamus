@@ -149,6 +149,53 @@ fn a_live_holder_record_refuses_restore_without_changing_any_file() {
 }
 
 #[test]
+fn a_holder_left_after_the_precheck_refuses_placement_under_the_lease() {
+    use thalamus_high_water::restore_install::{self, Fault, Request};
+
+    let rig = rig();
+    super::holders::check(&rig.live).unwrap();
+    // An intervening module can leave a host behind and release its writer lease.
+    let descriptor = StorageDescriptor {
+        module_id: MODULE_ID.into(),
+        storage_namespace: "default".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: rig.live.join("store.db").display().to_string(),
+        },
+    };
+    let lease = cortexkit_store::acquire_store_lease(&descriptor).unwrap();
+    write_record(&rig, "late-host", Some("holder"));
+    drop(lease);
+    let before = snapshot(&rig.live);
+    let result = restore_install::install(
+        &super::module(rig.live.clone()),
+        &Request {
+            scratch: rig.restored.clone(),
+            into: rig.live.clone(),
+        },
+        Fault::None,
+    );
+    let refusal = result.expect_err("the installer placed a store beneath the late holder");
+    assert_eq!(refusal.code(), "hosts-may-be-alive");
+    assert!(refusal.to_string().contains("late-host"));
+    let after = snapshot(&rig.live);
+    let leases = |mut files: BTreeMap<PathBuf, Option<Vec<u8>>>| {
+        files.retain(|path, _| path.extension().is_some_and(|ext| ext == "lease"));
+        files
+    };
+    assert_ne!(
+        leases(before.clone()),
+        leases(after.clone()),
+        "the guard ran before lease acquisition"
+    );
+    let without_leases = |mut files: BTreeMap<PathBuf, Option<Vec<u8>>>| {
+        files.retain(|path, _| path.extension().is_none_or(|ext| ext != "lease"));
+        files
+    };
+    assert_eq!(without_leases(before), without_leases(after));
+}
+
+#[test]
 fn holder_records_with_every_process_proven_gone_allow_restore() {
     let rig = rig();
     let path = write_record(&rig, "opencode2", None);

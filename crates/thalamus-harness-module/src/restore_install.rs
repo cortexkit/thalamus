@@ -136,6 +136,10 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
         identifying_namespaces: &[ledger::HARNESS_LEDGER_NAMESPACE],
         chains: chain_versions(),
         migrate: &migrate,
+        check_placement: Some(|dir| {
+            holders::check(dir)
+                .map_err(|refusal| restore_install::Refusal::HostsMayBeAlive(refusal.to_string()))
+        }),
         // Every removal this module journals (expired or deleted runner sessions and
         // pruned head-backup streams) is replayed from the live journal onto the copy
         // before it is placed, so a backup taken before a removal does not bring the
