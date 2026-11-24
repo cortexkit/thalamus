@@ -2201,6 +2201,19 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                         let scoped = binding
                             .as_ref()
                             .is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                        if let Err((code, message)) = crate::agent_streams::admit_operator(
+                            crate::agent_streams::RESTORE_OPERATION,
+                            principal.as_ref(),
+                            scoped,
+                        ) {
+                            send(tx, error(&frame, code, &message)?).await?;
+                            continue;
+                        }
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
                         let (restorer, egress) = (serving.clone(), tx.clone());
                         event_jobs.spawn(async move {
                             let restorer = served_once_started(restorer)

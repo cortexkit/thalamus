@@ -47,6 +47,74 @@ mod tests {
     use subc_protocol::{Frame, FrameType};
     use subc_transport::write_frame;
 
+    async fn restore_while_starting(principal: serde_json::Value, count: usize) -> Frame {
+        let (_startup, watched) = tokio::sync::watch::channel(Serving::Starting);
+        let (mut client, mut server) = tokio::io::duplex(32 * 1024);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let task = tokio::spawn(async move {
+            serve_from(
+                &mut server,
+                &tx,
+                Arc::new(Health::default()),
+                watched,
+                &crate::drain::Drain::default(),
+                None,
+                None,
+            )
+            .await
+        });
+        let bind = json!({"op":"route.bind","route_channel":7,"epoch":1,
+            "principal":principal,"identity":{"harness":"ck","session":""},
+            "target":{"kind":"management_surface","module_id":crate::MODULE_ID}});
+        let frame = Frame::build(
+            FrameType::Request,
+            flags(),
+            0,
+            0,
+            1,
+            bind.to_string().into_bytes(),
+        )
+        .unwrap();
+        write_frame(&mut client, &frame).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+
+        let body = json!({"method":RESTORE_OPERATION}).to_string().into_bytes();
+        for id in 2..2 + count as u64 {
+            let frame = Frame::build(FrameType::Request, flags(), 7, 1, id, body.clone()).unwrap();
+            write_frame(&mut client, &frame).await.unwrap();
+        }
+        // A pong proves the reader got past the restores; a queued job cannot answer
+        // while startup is held, but an admission refusal must precede the pong.
+        let ping = Frame::build(FrameType::Ping, flags(), 0, 0, 0, Vec::new()).unwrap();
+        write_frame(&mut client, &ping).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(client);
+        task.await.unwrap().unwrap();
+        first
+    }
+
+    #[tokio::test]
+    async fn restore_refuses_non_operators_before_waiting_for_startup() {
+        let reply =
+            restore_while_starting(json!({"kind":"reserved","module_id":"prefrontal-core"}), 1)
+                .await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"], "caller_forbidden");
+    }
+
+    #[tokio::test]
+    async fn restore_cannot_exceed_the_management_queue_during_startup() {
+        let reply =
+            restore_while_starting(json!({"kind":"direct"}), crate::wire::QUEUE_CAPACITY + 1).await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"], "busy");
+    }
+
     #[tokio::test]
     async fn starting_stream_services_backs_up_an_agent_and_serves_restore() {
         let harness = crate::pi_head::HARNESS;
