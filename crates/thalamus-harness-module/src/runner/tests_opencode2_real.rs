@@ -3334,26 +3334,15 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
         .cloned()
         .expect("no Claude request");
 
-    // Tools only: bash goes and the system text stays, so the refresh carries no
-    // `system_note`; one would be refused.
+    // Tools only: bash goes and the system text stays. A `system_note` sent with it is
+    // accepted and ignored (llm-runner 0.9.6 §10.2): no note reaches the model.
     let tools_only = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
-    let refused = rig
-        .runner
-        .dispatch(
-            &binding,
-            json!({"method": "session.refresh", "params": {"plan": tools_only,
-                "policy": "notes_until_rebuild", "generation": 1, "system_note": SYSTEM_NOTE}})
-            .to_string()
-            .as_bytes(),
-        )
-        .await
-        .expect_err("a note for an unchanged system text was accepted");
-    assert_eq!(refused.detail.unwrap()["field"], "system_note");
     let reply = rig
         .call(
             &binding,
             "session.refresh",
-            json!({"plan": tools_only, "policy": "notes_until_rebuild", "generation": 1}),
+            json!({"plan": tools_only, "policy": "notes_until_rebuild", "generation": 1,
+                "system_note": SYSTEM_NOTE}),
         )
         .await;
     assert_eq!(reply["applies_from_next_run"], false, "{reply}");
