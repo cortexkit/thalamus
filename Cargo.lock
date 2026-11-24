@@ -2447,7 +2447,6 @@ dependencies = [
  "subtle",
  "tempfile",
  "thalamus-harness",
- "thalamus-harness-claude",
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
  "thalamus-high-water",

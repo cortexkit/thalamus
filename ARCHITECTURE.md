@@ -46,8 +46,8 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
 - **Hosts**, each behind the `runner::host::Host` trait. OpenCode 2 is `src/opencode2.rs`
   and `src/opencode2/`, over the `v2` client in `thalamus-harness-opencode`. Pi heads
   are `src/pi_head.rs`, `src/pi_head/` and `src/pi_hosted.rs`, over
-  `thalamus-harness-pi`. Claude Code is `src/claude_code/`, over
-  `thalamus-harness-claude`.
+  `thalamus-harness-pi`. Claude Code's process host, journal reader, and MCP server
+  are implemented in `src/claude_code/`.
 - **Plugin and extension**: code that runs inside the host process and asks the module
   for every model request's plan: `opencode2-plugin/thalamus/` and
   `pi-extension/thalamus/`. Claude Code has no such hook, so its requests go through a

@@ -2095,12 +2095,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1_smol"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
-
-[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2391,26 +2385,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "thalamus-harness-claude"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "rand 0.8.7",
- "serde",
- "serde_json",
- "sha2",
- "thalamus-harness",
- "tokio",
- "tokio-stream",
- "uuid",
-]
-
-[[package]]
 name = "thalamus-harness-module"
 version = "0.1.0"
 dependencies = [
@@ -2466,7 +2440,6 @@ dependencies = [
  "subtle",
  "tempfile",
  "thalamus-harness",
- "thalamus-harness-claude",
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
  "thalamus-high-water",
@@ -2856,7 +2829,6 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
- "sha1_smol",
  "wasm-bindgen",
 ]
 

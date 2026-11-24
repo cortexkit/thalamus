@@ -25,7 +25,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `thalamus-harness` | Host-independent parts: the adapter contract, the delivery ledger and the runner's base chain (`ledger/`), process identity, session-event v1 types and vectors, and the agent-data store. |
 | `thalamus-harness-opencode` | Launches private OpenCode 2 servers and checks their versions (`host`), and the client for the OpenCode 2 server's API (`v2`, over the loopback client in `http`). |
 | `thalamus-harness-pi` | Pi launch and stop ladder, the RPC client, and read-only readers of Pi's session journal (`content`, `history`). |
-| `thalamus-harness-claude` | Claude Code adapter: headless launch, stream-json protocol, session-file reader. |
+| `thalamus-harness-claude` | Standalone Claude Code adapter: headless launch, stream-json protocol, session-file reader. No module depends on it. |
 | `thalamus-high-water` | `store.high-water`: detects an older store put back in place and keeps never-reused numbers unused; also the shared `restore-install` command. |
 | `thalamus-host-supervisor` | The supervisor the module re-executes itself as to launch and own a host process, and the executable pin that keeps host launches working after a deploy replaces the binary. |
 | `thalamus-harness-codex` | Codex app-server protocol and host transport. No module depends on it. |
