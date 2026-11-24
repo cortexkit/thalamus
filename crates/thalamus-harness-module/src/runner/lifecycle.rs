@@ -557,7 +557,10 @@ impl Runner {
             }
             session.relaunch_failure = None;
             session.parked = false;
-            session.last_activity = self.now();
+            // A read is not activity for the session's expiry (llm-runner §9.1): its
+            // `last_activity` stays, so reads that wake a parked host can't keep it from
+            // expiring. The host's own idle clock, which decides when it parks again,
+            // restarts below ([`Self::host_activity`]).
             session = self
                 .write_patch(
                     reference,

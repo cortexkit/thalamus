@@ -40,6 +40,8 @@ mod prefrontal_aliases;
 mod projections;
 #[path = "tests_promote.rs"]
 mod promote_tests;
+#[path = "tests_read_wake.rs"]
+mod read_wake;
 #[path = "tests_recovery.rs"]
 mod recovery;
 #[path = "tests_retention.rs"]
