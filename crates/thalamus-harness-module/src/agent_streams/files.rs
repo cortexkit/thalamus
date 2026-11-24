@@ -6,8 +6,8 @@
 //! Claude Code doesn't until its compaction is built; a file that shrank, or whose bytes
 //! below the offset changed, is sent whole again as a `file_snapshot`, which is then
 //! checkpointed and trimmed to.
-use super::cursor::{IdChanges, Position, WINDOW};
-use super::frame::Kind;
+use super::cursor::{IdChanges, Partial, Position, WINDOW};
+use super::frame::{self, Kind};
 use super::hash;
 use super::sources::{Out, Produced, SourceError};
 use std::io::{Read, Seek, SeekFrom};
@@ -23,6 +23,7 @@ pub(crate) struct Input<'a> {
     /// Check the whole prefix below the offset, not only its last bytes.
     pub full_check: bool,
     pub budget: u64,
+    pub partial: Option<&'a Partial>,
 }
 
 pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
@@ -41,7 +42,7 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     let mut file = match std::fs::File::open(input.path) {
         Ok(file) => file,
         // A session that hasn't written its file yet has nothing to stream.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && input.partial.is_none() => {
             return Ok(Produced {
                 frames: Vec::new(),
                 caught_up: true,
@@ -59,6 +60,55 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
                         .map_err(|error| SourceError::Busy(error.to_string()))?
                         .hex())
     };
+    if let Some(partial) = input.partial {
+        let payload_len = partial.len.checked_sub(frame::HEADER_LEN as u64);
+        if let Some(payload_len) = payload_len {
+            // The admitted length and the previous source offset already record the
+            // append's end. A snapshot starts at zero; a file may have regrown since
+            // the snapshot started, so check its digest even if it looks unchanged now.
+            for (kind, start) in [(Kind::FileAppend, *offset), (Kind::FileSnapshot, 0)] {
+                if kind == Kind::FileAppend && rewritten {
+                    continue;
+                }
+                let Some(end) = start.checked_add(payload_len).filter(|end| *end <= len) else {
+                    continue;
+                };
+                let bytes = read_range(&mut file, start, end).map_err(busy)?;
+                let mut digest = hash::State::default();
+                digest.update(&frame::header(kind, payload_len));
+                digest.update(&bytes);
+                if digest.hex() != partial.sha256 {
+                    continue;
+                }
+                let snapshot = kind == Kind::FileSnapshot;
+                let after = if snapshot {
+                    position_after(&hash::State::default(), &bytes, &bytes)
+                } else {
+                    let state =
+                        hash::load(prefix).map_err(|error| SourceError::Busy(error.to_string()))?;
+                    append_position(&mut file, &state, *offset, &bytes).map_err(busy)?
+                };
+                return Ok(Produced {
+                    frames: vec![Out {
+                        kind,
+                        payload: bytes,
+                        after,
+                        ids: IdChanges::default(),
+                        snapshot,
+                    }],
+                    // Derive new bytes only after this frame has been fully admitted.
+                    caught_up: false,
+                });
+            }
+        }
+        return Err(SourceError::Unsupported {
+            code: "agent_stream_partial_frame_changed",
+            message: format!(
+                "the file no longer gives the frame partly admitted at {}",
+                partial.start
+            ),
+        });
+    }
     if rewritten {
         tracing::warn!(target: "agent_streams", path = %input.path.display(), offset, len,
             "a session file changed below what its stream holds; sending it whole");
@@ -105,15 +155,7 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     // written.
     let caught_up = upto == len;
     let state = hash::load(prefix).map_err(|error| SourceError::Busy(error.to_string()))?;
-    // The window after this frame: the last bytes before the new offset, which may reach
-    // back into what the stream already held.
-    let new_offset = *offset + bytes.len() as u64;
-    let window_bytes = if bytes.len() as u64 >= WINDOW {
-        bytes[bytes.len() - WINDOW as usize..].to_vec()
-    } else {
-        read_range(&mut file, new_offset.saturating_sub(WINDOW), new_offset).map_err(busy)?
-    };
-    let after = position_after(&state, &bytes, &window_bytes);
+    let after = append_position(&mut file, &state, *offset, &bytes).map_err(busy)?;
     Ok(Produced {
         frames: vec![Out {
             kind: Kind::FileAppend,
@@ -126,6 +168,21 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     })
 }
 
+fn append_position(
+    file: &mut std::fs::File,
+    state: &hash::State,
+    offset: u64,
+    bytes: &[u8],
+) -> std::io::Result<Position> {
+    // The new window may reach back into what the stream already held.
+    if bytes.len() as u64 >= WINDOW {
+        return Ok(position_after(state, bytes, bytes));
+    }
+    let end = offset + bytes.len() as u64;
+    let window = read_range(file, end.saturating_sub(WINDOW), end)?;
+    Ok(position_after(state, bytes, &window))
+}
+
 /// The position once `bytes` follow a prefix whose hash state is `state`; `window` is the
 /// file's last bytes before the new offset.
 fn position_after(state: &hash::State, bytes: &[u8], window: &[u8]) -> Position {
@@ -134,7 +191,7 @@ fn position_after(state: &hash::State, bytes: &[u8], window: &[u8]) -> Position 
     Position::File {
         offset: state.len(),
         prefix: hash::save(&state),
-        window: hash::digest_hex(window),
+        window: hash::digest_hex(&window[window.len().saturating_sub(WINDOW as usize)..]),
     }
 }
 
@@ -199,6 +256,7 @@ mod tests {
             position,
             full_check: false,
             budget,
+            partial: None,
         })
         .unwrap()
     }

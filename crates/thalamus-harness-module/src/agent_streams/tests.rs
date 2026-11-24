@@ -9,6 +9,7 @@ use super::restore::Replay;
 use super::sources::Source;
 use super::stand_in::StandInDoor;
 use super::*;
+use serde_json::Value;
 use std::time::Duration;
 
 /// The sessions a test streams, changed as it goes.
@@ -934,4 +935,52 @@ async fn a_message_with_parts_stops_its_stream_by_name() {
         driver.stopped("oc").map(|(code, _)| code).as_deref(),
         Some("agent_stream_record_parts")
     );
+}
+
+#[tokio::test]
+async fn a_file_append_resumes_after_restart_even_if_more_lines_arrive() {
+    struct Interrupt {
+        door: Arc<StandInDoor>,
+        refuse_at: u64,
+    }
+    #[async_trait::async_trait]
+    impl Transport for Interrupt {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+            if method == "session.admit" && params["fromOffset"].as_u64() == Some(self.refuse_at) {
+                return Err(DoorError::new("unavailable", "injected interrupted admit"));
+            }
+            self.door.call(method, params).await
+        }
+    }
+
+    let rig = rig(StandInDoor::uploading());
+    let session = "partial-append";
+    let path = rig.file_head(session, "partial.jsonl", 1);
+    append(&path, &[r#"{"first":true}"#]);
+    rig.driver(pacing(), false).settle().await;
+    let before = rig.stored(session);
+    let refuse_at = before.end + door::PAYLOAD_CAP as u64;
+    let line = format!("{{\"payload\":\"{}\"}}", "a".repeat(door::PAYLOAD_CAP));
+    append(&path, &[&line, r#"{"last_in_frame":true}"#]);
+    let interrupt = Arc::new(Interrupt {
+        door: rig.door.clone(),
+        refuse_at,
+    });
+    let mut interrupted = rig.driver_with(interrupt, pacing(), false);
+    interrupted.round().await;
+    let partial = rig.stored(session);
+    assert_eq!(partial.end, refuse_at);
+    assert_eq!(partial.position, before.position);
+    assert!(
+        partial.partial.is_some(),
+        "the admitted prefix must be on disk"
+    );
+    drop(interrupted);
+
+    append(&path, &[r#"{"after_restart":true}"#]);
+    let mut restarted = rig.driver(pacing(), false);
+    restarted.settle().await;
+    assert_eq!(restarted.stopped(session), None);
+    assert!(rig.stored(session).partial.is_none());
+    assert!(rig.replay(session).file == std::fs::read(&path).unwrap());
 }

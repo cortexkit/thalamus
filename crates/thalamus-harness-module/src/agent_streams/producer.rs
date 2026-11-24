@@ -619,7 +619,14 @@ impl Task {
         let budget = self.pacing.pass_budget;
         match stream.head.source.clone() {
             Source::File { path } => {
+                if cursor.partial.is_some() && stream.pending.is_some() {
+                    return Ok(Produced {
+                        frames: Vec::new(),
+                        caught_up: false,
+                    });
+                }
                 let position = cursor.position.clone();
+                let partial = cursor.partial.clone();
                 let full_check = stream.full_scan;
                 tokio::task::spawn_blocking(move || {
                     super::files::produce(super::files::Input {
@@ -627,6 +634,7 @@ impl Task {
                         position: &position,
                         full_check,
                         budget,
+                        partial: partial.as_ref(),
                     })
                 })
                 .await
