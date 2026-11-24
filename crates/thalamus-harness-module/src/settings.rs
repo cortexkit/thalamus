@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub(crate) mod review;
+
 pub(crate) type Env = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +119,7 @@ settings_object!(OpenCode {
         "type": "array", "uniqueItems": true,
         "items": optional(json!({"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"}), "OpenCode provider ID."),
     }), "Providers to enable, or omit to use the installed logins or launcher defaults."),
+    #[serde(deserialize_with = "unique_env")]
     env: Env = Env::new() => env,
 });
 settings_object!(Pi {
@@ -125,6 +128,7 @@ settings_object!(Pi {
     drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => drain,
     sessions_max: u32 = 6 => |value| positive(value, "Maximum number of on-demand Pi processes at once."),
     idle_stop_minutes: u32 = 2 => |value| positive(value, "Minutes before stopping an on-demand Pi with no active run or waiting message."),
+    #[serde(deserialize_with = "unique_env")]
     env: Env = Env::new() => env,
 });
 settings_object!(ClaudeCode {
@@ -201,8 +205,32 @@ fn env(value: &Env) -> Value {
     )
 }
 
+fn unique_env<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Env, D::Error> {
+    struct Unique;
+    impl<'de> serde::de::Visitor<'de> for Unique {
+        type Value = Env;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of unique variable names to strings")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut entries: M) -> Result<Env, M::Error> {
+            let mut env = Env::new();
+            while let Some((key, value)) = entries.next_entry()? {
+                if env.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "repeated environment variable name",
+                    ));
+                }
+            }
+            Ok(env)
+        }
+    }
+    deserializer.deserialize_map(Unique)
+}
+
 pub(crate) fn schema() -> Value {
-    let mut schema = Settings::schema();
+    let mut schema = field(Settings::schema(), "Agent Runner settings.");
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema
 }
@@ -223,6 +251,10 @@ pub(crate) fn read(path: &Path) -> Result<Settings, FileProblem> {
 }
 
 pub(crate) fn parse(text: &str) -> Result<Settings, Problem> {
+    parse_layer(text).map(|(_, settings)| settings)
+}
+
+pub(crate) fn parse_layer(text: &str) -> Result<(Value, Settings), Problem> {
     let json = subc_jsonc::jsonc_to_json(text).map_err(|_| Problem::new("", "invalid JSONC"))?;
     let value: Value =
         serde_json::from_str(&json).map_err(|_| Problem::new("", "invalid JSONC"))?;
@@ -231,6 +263,19 @@ pub(crate) fn parse(text: &str) -> Result<Settings, Problem> {
     // duplicate struct fields aren't silently collapsed by the JSON object parser.
     let settings = serde_json::from_str(&json)
         .map_err(|_| Problem::new("", "invalid or repeated settings field"))?;
+    check(&settings)?;
+    Ok((value, settings))
+}
+
+/// Approved views are already normalized; deserializing one must not invent defaults
+/// for keys that the daemon did not deliver.
+pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
+    validate(value)?;
+    let settings = serde_json::from_value(value.clone())
+        .map_err(|_| Problem::new("", "invalid effective settings"))?;
+    if serde_json::to_value(&settings).expect("settings serialize") != *value {
+        return Err(Problem::new("", "effective settings are not normalized"));
+    }
     check(&settings)?;
     Ok(settings)
 }

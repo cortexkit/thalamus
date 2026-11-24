@@ -9,6 +9,7 @@ use subc_protocol::{BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use thalamus_harness_module::MODULE_ID;
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     time::{timeout, Instant},
 };
@@ -31,7 +32,7 @@ impl Drop for Daemon {
     }
 }
 async fn rpc_frame(
-    stream: &mut TcpStream,
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     channel: u16,
     epoch: u32,
     corr: u64,
@@ -67,7 +68,13 @@ async fn rpc_frame(
     .await
     .expect("correlated daemon reply")
 }
-async fn rpc(stream: &mut TcpStream, channel: u16, epoch: u32, corr: u64, body: Value) -> Value {
+async fn rpc(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    body: Value,
+) -> Value {
     let (frame_type, body) = rpc_frame(stream, channel, epoch, corr, body).await;
     assert_eq!(
         frame_type,
@@ -373,6 +380,9 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         "unrequested registration EOF must exit nonzero so the daemon restarts the module"
     );
 }
+
+#[path = "real_daemon_e2e/config_gate.rs"]
+mod config_gate;
 
 #[cfg(test)]
 mod route_open_retry_tests {

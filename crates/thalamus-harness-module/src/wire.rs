@@ -374,12 +374,17 @@ async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
     nonce: Option<&subc_os::LaunchNonce>,
     manifest: ModuleManifest,
 ) -> Result<ModuleHelloAckBody, Error> {
+    let mut control_ops = vec![
+        subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into(),
+        config_gate::SCHEMA_OP.into(),
+    ];
+    if config_gate::DECLARE {
+        control_ops.push(subc_protocol::config::CONFIG_REVIEW_OP.into());
+    }
     let body = serde_json::to_vec(&ModuleHelloBody {
         manifest,
         protocol_ver: PROTOCOL_VERSION,
-        control_ops: Some(vec![
-            subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into()
-        ]),
+        control_ops: Some(control_ops),
         launch_nonce: nonce.map(|n| n.value().to_owned()),
     })?;
     let hello = Frame::build(FrameType::Hello, flags(), 0, 0, 1, body)?;
@@ -947,6 +952,7 @@ pub async fn run(connection_file_path: PathBuf, user_path: PathBuf) -> Result<()
     run_inner(connection_file_path, user_path, |_| {}, inherited).await
 }
 
+mod config_gate;
 pub(crate) mod disabled_hosts;
 mod registration;
 mod stream_services;
@@ -1101,6 +1107,7 @@ async fn run_inner(
         subc_client_rs::registration::install_claim_minter(claims.clone())?;
     }
     let (serving, watched) = tokio::sync::watch::channel(Serving::Starting);
+    let config_replies = config_gate::Replies::default();
     // The holders the start's preflight found silent, which its adoption doesn't wait on again.
     let silent = crate::holder::compat::SilentHolders::default();
     let mut serve = Box::pin(serve_from(
@@ -1110,13 +1117,34 @@ async fn run_inner(
         watched,
         &drain,
         claims.clone(),
+        Some(&config_replies),
     ));
     let root = module_data_root(&storage_descriptor(&ack)?)?;
     let deployment = crate::config::config_path(&root);
-    let config = match crate::config::converter::convert(&root, &deployment, &user_path)
-        .and_then(|()| crate::config::LaunchConfig::read(&deployment, &user_path))
-    {
-        Ok(config) => Arc::new(config),
+    let loaded = async {
+        // Convert the legacy settings before declaring the new file, so the daemon
+        // can capture the converted bytes on its first get.
+        crate::config::converter::convert(&root, &deployment, &user_path)?;
+        if config_gate::enabled(config_gate::DECLARE, &ack) {
+            config_replies.load(&tx, &deployment, &user_path).await
+        } else {
+            Ok((
+                crate::config::LaunchConfig::read(&deployment, &user_path)?,
+                None,
+            ))
+        }
+    };
+    let loaded = tokio::select! {
+        loaded = loaded => loaded,
+        result = &mut serve => {
+            writer_task.abort();
+            health.connected(false);
+            return registration::connection_result(result, registered_channel, drain.notice().is_some());
+        }
+        result = &mut writer_task => return result?,
+    };
+    let (config, config_report) = match loaded {
+        Ok((config, report)) => (Arc::new(config), report),
         Err(error) => {
             health.settings(Some(error.to_string()), Vec::new());
             serving.send_replace(Serving::Unavailable);
@@ -1406,7 +1434,22 @@ async fn run_inner(
         watcher,
         routing,
         stream_store,
-    ) = started?;
+    ) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            if let (None, Some(mut report)) = (&ended, config_report) {
+                config_gate::not_ready(&mut report);
+                tokio::select! {
+                    _ = config_replies.report(&tx, &report) => {},
+                    _ = &mut serve => {},
+                }
+            }
+            return Err(error);
+        }
+    };
+    let hosts_ready = runner.is_some()
+        && (config.pi.is_none() || pi.is_some())
+        && (config.claude_code.is_none() || claude_code.is_some());
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     let producer = match (&runner, stream_store) {
         (Some(runner), Some((store, restored))) if ended.is_none() => {
@@ -1436,6 +1479,20 @@ async fn run_inner(
             None
         }
     };
+    let mut ended = ended;
+    if let (None, Some(mut report)) = (&ended, config_report) {
+        if !(hosts_ready && producer.is_some()) {
+            config_gate::not_ready(&mut report);
+        }
+        // ACK waits for the runner and each configured host's service. Listed Pi
+        // heads attach independently; a failing head is reported on host health.
+        tokio::select! {
+            result = &mut serve => ended = Some(result),
+            result = config_replies.report(&tx, &report) => if let Err(error) = result {
+                health.settings(Some(error.to_string()), Vec::new());
+            },
+        }
+    }
     let result = match ended {
         Some(result) => result,
         None => tokio::select! {
@@ -1847,7 +1904,7 @@ async fn serve_with_services_and_drain<R: AsyncRead + Unpin>(
         None => Serving::Unavailable,
     };
     let (_serving, watched) = tokio::sync::watch::channel(serving);
-    serve_from(reader, tx, health, watched, drain, None).await
+    serve_from(reader, tx, health, watched, drain, None, None).await
 }
 
 /// What the control loop serves the `llm-runner/v1` surface and `events_get` from. A start
@@ -1918,6 +1975,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
     serving: tokio::sync::watch::Receiver<Serving>,
     drain: &crate::drain::Drain,
     claims: Option<Arc<registration::Claims>>,
+    config_replies: Option<&config_gate::Replies>,
 ) -> Result<(), Error> {
     let _close_claims = registration::CloseClaims(claims.clone());
     let mut subscriptions =
@@ -1936,9 +1994,11 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                 Some(frame) => frame,
                 None => return Ok(()),
             };
-            // Mint replies share channel 0 with control traffic. Resolve them
+            // Claim and config replies share channel 0 with control traffic. Resolve them
             // without stopping the reader that consumer authentication depends on.
-            if claims.as_ref().is_some_and(|claims| claims.receive(&frame)) {
+            if claims.as_ref().is_some_and(|claims| claims.receive(&frame))
+                || config_replies.is_some_and(|replies| replies.receive(&frame))
+            {
                 continue;
             }
             match frame.header.ty {
@@ -1961,6 +2021,14 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                         continue;
                     }
                     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
+                        if body["op"] == subc_protocol::config::CONFIG_CHANGED_OP {
+                            // Every field needs a replacement process. A hint never
+                            // authorizes a new view in the running process.
+                            if serde_json::from_value::<subc_protocol::config::ConfigChanged>(body).is_err() {
+                                tracing::warn!(target: "settings", "ignoring malformed config.changed");
+                            }
+                            continue;
+                        }
                         if matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) {
                             let channels: Vec<u16> = body["channels"]
                                 .as_array()
@@ -1999,6 +2067,22 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                     send(tx, pong).await?;
                 }
                 FrameType::Request if frame.header.channel == 0 => {
+                    if is_config_review(&frame) {
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let (egress, health) = (tx.clone(), health.clone());
+                        event_jobs.spawn(async move {
+                            let answer = control(&frame, &health).await
+                                .or_else(|e| error(&frame, "invalid_request", &e.to_string()));
+                            if let Ok(answer) = answer {
+                                let _ = send(&egress, answer).await;
+                            }
+                        });
+                        continue;
+                    }
                     let response = control(&frame, &health).await;
                     if response.is_ok() {
                         if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
@@ -2640,8 +2724,32 @@ pub(crate) fn event_request(
     }
 }
 
+fn is_config_review(frame: &Frame) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Op<'a> {
+        op: &'a str,
+    }
+    serde_json::from_slice::<Op<'_>>(&frame.body)
+        .is_ok_and(|op| op.op == subc_protocol::config::CONFIG_REVIEW_OP)
+}
+
 async fn control(frame: &Frame, health: &Health) -> Result<Frame, Error> {
     let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
+    match body["op"].as_str() {
+        Some(config_gate::SCHEMA_OP) => {
+            return reply(frame, FrameType::Response, config_gate::schema_reply()?);
+        }
+        Some(subc_protocol::config::CONFIG_REVIEW_OP) => {
+            let request =
+                serde_json::from_value::<subc_protocol::config::ConfigReviewRequest>(body)
+                    .map_err(|_| "invalid config.review snapshots")?;
+            let response =
+                tokio::task::spawn_blocking(move || crate::settings::review::review(request))
+                    .await?;
+            return reply(frame, FrameType::Response, serde_json::to_value(response)?);
+        }
+        _ => {}
+    }
     if body.get("op").and_then(|op| op.as_str()) == Some("route.bind") {
         // The scope field is daemon-supplied caller metadata, retained by the dispatch router.
         // Remove it before parsing the closed route-bind DTO so new metadata attributes from
@@ -2863,7 +2971,7 @@ mod runner_wire_tests {
             });
             // As at startup, both futures are polled by the same task.
             let (served, prepared) = tokio::join!(
-                serve_from(&mut server, &tx, health, watched, &drain, None),
+                serve_from(&mut server, &tx, health, watched, &drain, None, None),
                 hashing,
             );
             served.unwrap();

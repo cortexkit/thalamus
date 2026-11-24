@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Agent Runner settings.",
   "properties": {
     "carry_containment": {
       "default": true,
@@ -244,5 +245,9 @@
     }
   },
   "type": "object",
-  "unevaluatedProperties": false
+  "unevaluatedProperties": false,
+  "x-ck-apply": "module_restart",
+  "x-ck-layers": [
+    "user"
+  ]
 }

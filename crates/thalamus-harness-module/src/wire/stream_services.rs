@@ -126,6 +126,7 @@ mod tests {
                     watched,
                     &crate::drain::Drain::default(),
                     None,
+                    None,
                 )
                 .await
             }

@@ -394,7 +394,10 @@ async fn hello_announces_independent_identity_health_and_storage() {
     assert_eq!(hello.header.channel, 0);
     let body: subc_protocol::ModuleHelloBody = serde_json::from_slice(&hello.body).unwrap();
     assert_eq!(body.manifest.module_id, MODULE_ID);
-    assert_eq!(body.control_ops.unwrap(), ["health.check"]);
+    assert_eq!(
+        body.control_ops.unwrap(),
+        ["health.check", "config.schema", "config.review"]
+    );
     assert!(body.manifest.bindings.unwrap().storage.owns_schema);
     assert!(body.launch_nonce.is_none());
     let ack = ack(&scratch::scratch("hello").join("store.db"));

@@ -33,6 +33,7 @@ async fn mint_keeps_serving_control_and_fails_closed_when_the_connection_ends() 
             watched,
             &drain,
             Some(minter),
+            None,
         )
         .await
     });

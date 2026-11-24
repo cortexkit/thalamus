@@ -23,14 +23,50 @@ fn pi_on_demand_limits_are_optional_positive_settings() {
 #[test]
 fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     let generated = schema();
-    let committed: Value =
-        serde_json::from_str(include_str!("../../settings/thalamus-harness.schema.json")).unwrap();
+    let file = include_bytes!("../../settings/thalamus-harness.schema.json");
+    let committed: Value = serde_json::from_slice(file).unwrap();
     assert_eq!(generated, committed);
+    let vocabulary: Value = serde_json::from_str(subc_config::VOCABULARY_META_SCHEMA).unwrap();
+    let vocabulary = jsonschema::draft202012::new(&vocabulary).unwrap();
+    check_annotations(&generated, &vocabulary);
     let managed = subc_config::Schema::new(generated).unwrap();
     assert_eq!(
         managed.defaults(),
         serde_json::to_value(Settings::default()).unwrap()
     );
+    assert_eq!(
+        subc_config::raw_digest(file).as_str(),
+        "sha256:1ec8ae817665fc68883a0ce0d6c522d6f6c33fbf3ad0f536b04893b9c6d6ccdc"
+    );
+    assert_eq!(
+        managed.digest().unwrap().as_str(),
+        "sha256:423f881df5744df96f5dcdb68e21a1d761e505360fb0e2648c25b99a6626e332"
+    );
+}
+
+fn check_annotations(node: &Value, vocabulary: &jsonschema::Validator) {
+    vocabulary.validate(node).unwrap();
+    assert!(node["description"]
+        .as_str()
+        .is_some_and(|text| !text.is_empty()));
+    assert_eq!(node["x-ck-apply"], "module_restart");
+    assert_eq!(node["x-ck-layers"], json!(["user"]));
+    if node["type"] == "object" {
+        assert_eq!(node["unevaluatedProperties"], false);
+    }
+    if node.get("properties").is_none() {
+        assert!(node.get("default").is_some() || node["x-ck-required"] == false);
+    }
+    for key in ["properties", "patternProperties"] {
+        if let Some(properties) = node[key].as_object() {
+            for property in properties.values() {
+                check_annotations(property, vocabulary);
+            }
+        }
+    }
+    if let Some(items) = node.get("items") {
+        check_annotations(items, vocabulary);
+    }
 }
 
 #[test]
