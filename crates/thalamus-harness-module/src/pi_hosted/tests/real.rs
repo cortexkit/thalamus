@@ -436,6 +436,8 @@ impl Rig {
             home: self.home.clone(),
             commit: Some(self.commit.clone()),
             poll: Duration::from_millis(200),
+            sessions_max: crate::config::PiConfig::default().sessions_max,
+            idle_stop_minutes: crate::config::PiConfig::default().idle_stop_minutes,
             host,
             attach_within: ATTACH_WITHIN,
             vault_relay: self.relay.lock().unwrap().clone(),

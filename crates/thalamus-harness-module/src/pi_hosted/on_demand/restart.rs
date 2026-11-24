@@ -147,6 +147,14 @@ impl Supervisor {
             )
             .await
             {
+                Classification::Live(attached)
+                    if supervise::stdin_broken_at_handover(&attached.handed_ops).is_some() =>
+                {
+                    tracing::warn!(target: "pi_hosted", holder = %id,
+                        "the held Pi session cannot be adopted: an earlier stdin line may be partly written");
+                    self.stop_at_start(&attached, held_ends::HOST_STDIN_BROKEN)
+                        .await
+                }
                 Classification::Live(attached) if work => {
                     let launch = launch.expect("work requires a stored launch");
                     let working_dir = std::fs::canonicalize(&launch.project_root)
@@ -271,11 +279,16 @@ impl Supervisor {
         if !supervise::stop_held(attached, reason, &self.settings.secrets).await {
             return Err("the stopped holder and its processes are not proven gone".into());
         }
-        Ok(if reason == held_ends::PLUGIN_REPLACED {
-            reason
-        } else {
-            exit_reason(Some(attached))
-        })
+        Ok(
+            if matches!(
+                reason,
+                held_ends::PLUGIN_REPLACED | held_ends::HOST_STDIN_BROKEN
+            ) {
+                reason
+            } else {
+                exit_reason(Some(attached))
+            },
+        )
     }
 
     fn unknown_session(&self, found: &HolderRecord, reason: &str) {

@@ -250,12 +250,7 @@ impl PiHeadHost {
             surface,
         };
         let pending = match supervisor
-            .start(request, || {
-                crate::settings::read(&crate::settings::user_path())
-                    .unwrap_or_default()
-                    .pi
-                    .sessions_max
-            })
+            .start(request, || supervisor.sessions_max())
             .await?
         {
             Started::Existing(generation) => {

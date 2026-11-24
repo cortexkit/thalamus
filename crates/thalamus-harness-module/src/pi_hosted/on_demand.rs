@@ -78,6 +78,7 @@ pub struct Generation {
     holder: OnceLock<HolderRecord>,
     program_revision: OnceLock<String>,
     rpc: OnceLock<Arc<PiRpc>>,
+    broken_stdin: Arc<watch::Sender<Option<String>>>,
     pub(crate) open_metadata: OnceLock<OpenMetadata>,
     pub(crate) opening_credential: OnceLock<String>,
     pub(crate) reopen: Option<tokio::sync::Mutex<()>>,
@@ -107,6 +108,7 @@ impl Generation {
             holder: OnceLock::new(),
             program_revision: OnceLock::new(),
             rpc: OnceLock::new(),
+            broken_stdin: Arc::new(watch::Sender::new(None)),
             open_metadata: OnceLock::new(),
             opening_credential: OnceLock::new(),
             reopen: None,
@@ -141,6 +143,14 @@ impl Generation {
 
     pub fn rpc(&self) -> Option<Arc<PiRpc>> {
         self.rpc.get().cloned()
+    }
+
+    async fn wait_broken_stdin(&self) {
+        let _ = self
+            .broken_stdin
+            .subscribe()
+            .wait_for(Option::is_some)
+            .await;
     }
 
     pub(crate) fn check_open(&self, value: &Value) -> Result<(), &'static str> {
@@ -543,6 +553,10 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
+    pub(crate) fn sessions_max(&self) -> u32 {
+        self.settings.sessions_max
+    }
+
     pub(crate) fn data(&self) -> &Path {
         &self.settings.data
     }
@@ -809,10 +823,7 @@ impl Supervisor {
         let mut halt = self.halt.clone();
         loop {
             self.maintain_billing();
-            let minutes = crate::settings::read(&crate::settings::user_path())
-                .unwrap_or_default()
-                .pi
-                .idle_stop_minutes;
+            let minutes = self.settings.idle_stop_minutes;
             tokio::select! {
                 _ = halt.wait_for(|halt| *halt != Halt::Run) => break,
                 _ = self.park_idle(Duration::from_secs(u64::from(minutes) * 60)) => {},
@@ -1007,6 +1018,7 @@ impl Supervisor {
         if let Some(attached) = &attached {
             tokio::select! {
                 _ = halt.wait_for(|halt| *halt != Halt::Run) => {},
+                _ = generation.wait_broken_stdin() => { generation.retire("stdin_broken", false); },
                 _ = attached.wait_end() => { generation.retire("pi_holder_ended", false); },
                 waited = tokio::time::timeout_at(deadline, state.wait_for(|s| s.order.is_some() || s.phase == Phase::Retired)) => {
                     if waited.is_err() { generation.retire("startup_timeout", false); }
@@ -1023,6 +1035,7 @@ impl Supervisor {
             tokio::select! {
                 biased;
                 _ = state.wait_for(|s| s.phase == Phase::Retired) => {},
+                _ = generation.wait_broken_stdin() => { generation.retire("stdin_broken", false); },
                 _ = attached.wait_end() => { generation.retire("pi_holder_ended", false); },
                 _ = halt.wait_for(|halt| *halt != Halt::Run) => {},
             }
@@ -1111,7 +1124,11 @@ impl Supervisor {
             }
         }
         let recorded = *generation.recorded.borrow();
-        let reason = exit_reason(attached);
+        let reason = if stop == "stdin_broken" {
+            crate::runner::held_ends::HOST_STDIN_BROKEN
+        } else {
+            exit_reason(attached)
+        };
         if running && unexpected && recorded == Some(true) {
             // Finish the runner transition before removing the binding. Until then,
             // an observer must still see a holder-managed session, not a missing host.
@@ -1334,12 +1351,11 @@ impl Supervisor {
         attached: Arc<Attached>,
         events: tokio::sync::mpsc::UnboundedReceiver<super::HeldEvent>,
     ) {
-        let (broken, _) = watch::channel(None);
         let rpc = super::held_rpc(
             &generation.request.key,
             attached.clone(),
             events,
-            Arc::new(broken),
+            generation.broken_stdin.clone(),
         );
         let _ = self.settings.host.host_pi_hashed_identity(
             generation.id(),

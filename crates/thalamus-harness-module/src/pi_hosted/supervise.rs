@@ -73,6 +73,9 @@ pub(crate) struct Settings {
     /// the staging script placed for it; `None` for a build that names no commit.
     pub commit: Option<String>,
     pub poll: Duration,
+    /// Limits from the approved Pi configuration this module started with.
+    pub sessions_max: u32,
+    pub idle_stop_minutes: u32,
     /// The Pi host the heads' extensions attach to, which drives each Pi over its RPC
     /// pipe once attached.
     pub host: Arc<PiHeadHost>,
@@ -273,6 +276,8 @@ pub fn start(
     health: Arc<crate::health::Health>,
     runner: std::sync::Weak<crate::runner::Runner>,
     drain_max_minutes: u32,
+    sessions_max: u32,
+    idle_stop_minutes: u32,
 ) -> Hosted {
     let Some(hosted) = config else {
         let (listed, _) = read_records(&folder(&data));
@@ -294,6 +299,8 @@ pub fn start(
         home: home.into(),
         commit: build_commit(),
         poll: POLL,
+        sessions_max,
+        idle_stop_minutes,
         host,
         attach_within: ATTACH_WITHIN,
         vault_relay,

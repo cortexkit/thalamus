@@ -20,6 +20,37 @@ while IFS= read -r line; do
     esac
 done
 "#;
+const SESSION_LIMIT: u32 = 1;
+
+fn pi_that_closes_stdin_mid_line(rig: &SessionRig) {
+    let script = RESPONDING_PI.replace(
+        "      *)\n",
+        r#"      *'"type":"close_stdin_mid_line"'*)
+        printf '{"type":"response","id":"%s","command":"%s","success":true}\n' "$id" "$command"
+        /bin/dd bs=1 count=1 >/dev/null 2>&1
+        exec 0<&-
+        exec /bin/sleep 60 ;;
+      *)
+"#,
+    );
+    thalamus_harness::test_support::write_executable(
+        &rig.supervisor.settings.hosted.pi,
+        script.as_bytes(),
+    )
+    .unwrap();
+}
+
+async fn ready_to_break_stdin(generation: &Generation) -> Arc<PiRpc> {
+    let rpc = generation.rpc().unwrap();
+    rpc.call(json!({"type":"close_stdin_mid_line"}), WAIT)
+        .await
+        .unwrap();
+    rpc
+}
+
+fn long_stdin_line() -> Value {
+    json!({"type":"get_state", "ignored":"x".repeat(1 << 20)})
+}
 
 fn write_journal_prompt(generation: &Generation, finished: bool) {
     use std::io::Write;
@@ -148,6 +179,7 @@ impl SessionRig {
         let layout = Layout::new("demo");
         let (home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
         let mut settings = settings(&layout, &home, Some("012345678"));
+        settings.sessions_max = SESSION_LIMIT;
         std::fs::create_dir_all(layout.root.join("bin")).unwrap();
         std::fs::create_dir_all(layout.root.join("node")).unwrap();
         thalamus_harness::test_support::write_executable(
@@ -514,10 +546,7 @@ async fn pi_session_unlanded_prompt_wakes_after_its_holder_exits() {
     })
     .await;
 
-    let max = crate::settings::read(&crate::settings::user_path())
-        .unwrap_or_default()
-        .pi
-        .sessions_max;
+    let max = SESSION_LIMIT;
     let mut reservations = Vec::new();
     for index in 0..max {
         let key = format!("runner:room-reservation:{index}");
@@ -592,6 +621,28 @@ async fn pi_session_unlanded_prompt_wakes_after_its_holder_exits() {
     watcher.abort();
     assert!(watcher.await.unwrap_err().is_cancelled());
     rig.close().await;
+}
+
+#[tokio::test]
+async fn pi_session_with_broken_stdin_stops_and_ends_its_run() {
+    let rig = SessionRig::new();
+    pi_that_closes_stdin_mid_line(&rig);
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    let run = rig.status("first").await["run_id"].clone();
+    let rpc = ready_to_break_stdin(&first).await;
+    let send = tokio::spawn(async move { rpc.call(long_stdin_line(), WAIT).await });
+    let stopped = tokio::time::timeout(Duration::from_secs(8), first.wait_stopped()).await;
+    let was_live = alive(pid);
+    let ended = if matches!(stopped, Ok(true)) {
+        Some(open_tests::run_end(&rig.runner, &rig.binding, &run).await)
+    } else {
+        None
+    };
+    rig.close().await;
+    assert!(send.await.unwrap().is_err());
+    assert!(!was_live, "Pi survived a partially written stdin line");
+    assert_eq!(ended.unwrap()["reason"], "host_stdin_broken");
 }
 
 #[tokio::test]

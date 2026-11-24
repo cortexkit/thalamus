@@ -508,6 +508,8 @@ pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Se
         home: home.to_path_buf(),
         commit: commit.map(str::to_owned),
         poll: Duration::from_millis(100),
+        sessions_max: crate::config::PiConfig::default().sessions_max,
+        idle_stop_minutes: crate::config::PiConfig::default().idle_stop_minutes,
         host: std::sync::Arc::new(crate::pi_head::PiHeadHost::new(ledger).unwrap()),
         attach_within: Duration::from_secs(120),
         vault_relay: None,

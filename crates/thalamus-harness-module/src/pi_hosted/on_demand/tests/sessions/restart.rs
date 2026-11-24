@@ -149,6 +149,46 @@ async fn pi_session_restart_adopts_a_busy_holder_and_reopens_from_the_record() {
 }
 
 #[tokio::test]
+async fn pi_session_restart_stops_a_holder_with_a_partially_written_stdin_line() {
+    let rig = SessionRig::new();
+    pi_that_closes_stdin_mid_line(&rig);
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    let run = rig.status("first").await["run_id"].clone();
+    let rpc = ready_to_break_stdin(&first).await;
+    // A direct keyed holder write leaves the unknown op for handover without
+    // also notifying the old supervisor's ordinary RPC writer.
+    let op = "partly-written-at-handover";
+    assert!(rpc.replay_call(op, long_stdin_line()).await.is_err());
+    assert_eq!(
+        rpc.replay_op(op).await.unwrap().unwrap().state,
+        crate::holder::protocol::OpState::Unknown
+    );
+    let next = Restarted::new(&rig).await;
+    let hosted = start_with(next.settings(&rig));
+    next.host
+        .session_supervisor()
+        .unwrap()
+        .await_startup()
+        .await
+        .unwrap();
+    let was_live = alive(pid);
+    let adopted = next.host.session_generation(first.id()).is_some();
+    let ended = if !was_live {
+        Some(open_tests::run_end(&next.runner, &rig.binding, &run).await)
+    } else {
+        None
+    };
+    hosted.shutdown().await;
+    assert!(
+        !was_live,
+        "startup kept Pi after a partially written stdin line"
+    );
+    assert!(!adopted);
+    assert_eq!(ended.unwrap()["reason"], "host_stdin_broken");
+}
+
+#[tokio::test]
 async fn pi_session_restart_stops_idle_holder_and_sweeps_only_orphan_launch_folders() {
     let rig = SessionRig::new();
     let (first, pid, _) = rig.first_prompt().await;
