@@ -6,7 +6,7 @@ use super::*;
 /// Withdraw message `message` from the inbox of session `session` on `client`'s server,
 /// where OpenCode 2 keeps a handed prompt until a run takes it, if it waits there.
 /// Answers whether it waited there, or `None` when the server doesn't hold the session.
-pub(super) async fn withdraw_parked(
+async fn withdraw_parked(
     client: &Client,
     session: &str,
     message: &str,
@@ -47,8 +47,7 @@ impl crate::runner::held_ends::NextHost for NextServer {
     }
 }
 
-/// Prove a prompt is neither stored nor waiting to run. Used after an answered prompt
-/// error and before ending a departed server's runs, so both paths use the same proof.
+/// Prove a prompt is neither stored nor waiting to run before reporting it not sent.
 pub(super) async fn withdraw_unstored(
     client: &Client,
     session: &str,
@@ -65,16 +64,19 @@ pub(super) async fn withdraw_unstored(
         return Ok(false);
     }
     // An unknown session cannot prove that the server never stored the prompt.
-    if withdraw_parked(client, session, message)
+    let Some(parked) = withdraw_parked(client, session, message)
         .await
         .map_err(|error| error.to_string())?
-        .is_none()
-    {
+    else {
         return Ok(false);
-    }
+    };
     // Read again once it is withdrawn: anything that woke the session in between,
     // such as a person's attached terminal, would have run the prompt and stored it.
-    Ok(!stored().await?)
+    let absent = !stored().await?;
+    if absent && parked {
+        tracing::info!(target: "opencode2", %session, %message, "withdrew a handed prompt the server never ran");
+    }
+    Ok(absent)
 }
 
 /// The holders folders of the module instances whose endings fail

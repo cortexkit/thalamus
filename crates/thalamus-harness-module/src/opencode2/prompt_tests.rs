@@ -21,6 +21,17 @@ pub(super) async fn server(answers: Vec<(u16, Value)>) -> Server {
 }
 
 async fn server_mode(answers: Vec<(u16, Value)>, held: bool, forwarded: bool) -> Server {
+    let count = answers.len();
+    let mut answers = answers.into_iter();
+    server_replying(count, held, forwarded, move |_| answers.next().unwrap()).await
+}
+
+pub(super) async fn server_replying(
+    count: usize,
+    held: bool,
+    forwarded: bool,
+    mut answer: impl FnMut(&str) -> (u16, Value) + Send + 'static,
+) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let client = Arc::new(if held {
@@ -40,7 +51,7 @@ async fn server_mode(answers: Vec<(u16, Value)>, held: bool, forwarded: bool) ->
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();
     let task = tokio::spawn(async move {
-        for (status, body) in answers {
+        for _ in 0..count {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             loop {
@@ -63,13 +74,13 @@ async fn server_mode(answers: Vec<(u16, Value)>, held: bool, forwarded: bool) ->
                     }
                 }
             }
-            seen.lock().unwrap().push(
-                String::from_utf8_lossy(&request)
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .to_owned(),
-            );
+            let line = String::from_utf8_lossy(&request)
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned();
+            let (status, body) = answer(&line);
+            seen.lock().unwrap().push(line);
             if status == 0 {
                 continue;
             }
@@ -266,4 +277,78 @@ async fn a_holder_made_502_keeps_the_prompt_unknown_without_running_the_proof() 
         *server.asked.lock().unwrap(),
         ["POST /api/session/ses_prompt/prompt HTTP/1.1"]
     );
+}
+
+#[tokio::test]
+async fn inbox_withdrawal_cannot_prove_absence_if_the_prompt_landed() {
+    let root = tempfile::tempdir().unwrap();
+    let host = host(root.path(), false);
+    let message = "msg_raced";
+    let server = inbox_prompt_taken_on_wake(message).await;
+    let client = server.client.clone();
+    host.seams
+        .launch
+        .set(Box::new(move || Ok(client.clone())))
+        .ok()
+        .unwrap();
+    let result = host
+        .withdraw_unstored("head", &SessionId("ses_prompt".into()), message)
+        .await;
+    assert!(result.is_err(), "a landed prompt was reported unsent");
+    assert_eq!(
+        server.asked.lock().unwrap().last().unwrap(),
+        "GET /api/session/ses_prompt/message/msg_raced HTTP/1.1"
+    );
+}
+
+#[tokio::test]
+async fn failed_run_cannot_refuse_a_prompt_that_landed_during_inbox_withdrawal() {
+    let root = tempfile::tempdir().unwrap();
+    let host = host(root.path(), false);
+    let message = "msg_raced";
+    let server = inbox_prompt_taken_on_wake(message).await;
+    let client = server.client.clone();
+    host.seams
+        .launch
+        .set(Box::new(move || Ok(client.clone())))
+        .ok()
+        .unwrap();
+    let result = host
+        .refused_delivery("head", &SessionId("ses_prompt".into()), message, 1)
+        .await;
+    assert!(result.is_none(), "a landed prompt was refused: {result:?}");
+    assert_eq!(
+        server.asked.lock().unwrap().last().unwrap(),
+        "GET /api/session/ses_prompt/message/msg_raced HTTP/1.1"
+    );
+}
+
+async fn inbox_prompt_taken_on_wake(message: &'static str) -> Server {
+    let mut landed = false;
+    server_replying(8, false, false, move |line| {
+        let request = line.strip_suffix(" HTTP/1.1").unwrap();
+        let request = request.replace("/api/session/ses_prompt", "");
+        if request == "GET /inbox" {
+            assert!(!landed);
+            (200, json!({"data":[{"id":message}]}))
+        } else if request.starts_with("GET /message?") {
+            (
+                200,
+                json!({"data":[{"id":"msg_idle", "type":"idle", "outcome":"failed",
+                "time":{"created":2}, "error":{"type":"unknown", "message":"old failure"}}]}),
+            )
+        } else if request == format!("DELETE /inbox/{message}") {
+            landed = true;
+            (404, Value::Null)
+        } else if request == format!("GET /message/{message}") {
+            if landed {
+                (200, json!({"data":{"id":message, "type":"user"}}))
+            } else {
+                (404, Value::Null)
+            }
+        } else {
+            panic!("unexpected request: {line}");
+        }
+    })
+    .await
 }

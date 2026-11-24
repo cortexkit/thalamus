@@ -57,15 +57,14 @@ pub(crate) mod retry_observation;
 pub(crate) use endpoint::plugin_protocol;
 mod ended_runs;
 #[cfg(test)]
+pub(crate) mod auth_plugins;
 mod ended_tests;
 #[cfg(test)]
 mod missed_rows;
-#[cfg(test)]
-mod models_tests;
-use ended_runs::withdraw_parked;
-pub(crate) mod auth_plugins;
 pub(crate) mod ending;
 pub(crate) mod held;
+#[cfg(test)]
+mod models_tests;
 #[cfg(test)]
 mod replace_tests;
 
@@ -3405,14 +3404,12 @@ impl Host for Opencode2Host {
         if !refused {
             return None;
         }
-        client
-            .request(
-                "DELETE",
-                &format!("/api/session/{}/inbox/{message}", session.0),
-                None,
-            )
+        if !ended_runs::withdraw_unstored(&client, &session.0, message)
             .await
-            .ok()?;
+            .ok()?
+        {
+            return None;
+        }
         Some(crate::runner::read::opencode2_error(&last["error"]))
     }
 
@@ -3426,11 +3423,8 @@ impl Host for Opencode2Host {
             .filter(|attached| attached == session)
             .ok_or("session_not_held")?;
         let client = self.client().await.map_err(|error| error.to_string())?;
-        if withdraw_parked(&client, &session.0, message)
-            .await?
-            .ok_or("session_gone")?
-        {
-            tracing::info!(target: "opencode2", session = %session.0, %message, "withdrew a handed prompt the server never ran");
+        if !ended_runs::withdraw_unstored(&client, &session.0, message).await? {
+            return Err("prompt_withdrawal_unproven".into());
         }
         Ok(())
     }
