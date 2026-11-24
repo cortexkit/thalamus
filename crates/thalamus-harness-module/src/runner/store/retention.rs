@@ -168,7 +168,8 @@ impl Store {
 }
 
 impl Tx<'_> {
-    /// Keep delivery IDs as admission fences, without keeping what was sent under them.
+    /// Keep each delivery's row so a late accept of the same message is still refused,
+    /// without keeping what was sent under it.
     pub(crate) fn erase_delivery_content(&self, host_id: Option<&str>) -> rusqlite::Result<()> {
         let table_exists = |name: &str| {
             self.tx.query_row(

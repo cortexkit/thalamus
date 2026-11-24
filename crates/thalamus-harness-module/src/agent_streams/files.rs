@@ -63,9 +63,10 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     if let Some(partial) = input.partial {
         let payload_len = partial.len.checked_sub(frame::HEADER_LEN as u64);
         if let Some(payload_len) = payload_len {
-            // The admitted length and the previous source offset already record the
-            // append's end. A snapshot starts at zero; a file may have regrown since
-            // the snapshot started, so check its digest even if it looks unchanged now.
+            // The interrupted frame's recorded length and the source offset it started
+            // at give the append's end. A snapshot starts at zero; a
+            // file may have regrown since the snapshot started, so check its digest even
+            // if it looks unchanged now.
             for (kind, start) in [(Kind::FileAppend, *offset), (Kind::FileSnapshot, 0)] {
                 if kind == Kind::FileAppend && rewritten {
                     continue;
@@ -96,7 +97,7 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
                         ids: IdChanges::default(),
                         snapshot,
                     }],
-                    // Derive new bytes only after this frame has been fully admitted.
+                    // Read no new bytes until Engram holds all of this frame.
                     caught_up: false,
                 });
             }
