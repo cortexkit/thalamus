@@ -256,7 +256,7 @@ async fn seal_cost(turns: usize) -> [u64; 3] {
 
 /// The shutdown seal reads only the current lineage's live runs, and a run with its
 /// calls only when it seals it, and checks quiescence in SQL. Before, a session with 20
-/// finished turns decoded 60 runs, three per turn.
+/// finished turns decoded 80 runs, four per turn, and one with 2 turns 8.
 #[tokio::test]
 async fn the_shutdown_seal_decodes_no_finished_run() {
     let short = seal_cost(2).await;

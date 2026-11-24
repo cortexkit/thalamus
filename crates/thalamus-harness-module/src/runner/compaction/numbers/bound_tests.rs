@@ -14,8 +14,8 @@ fn kept(rig: &Rig) -> usize {
 
 /// Once a cut moves older messages out of the window, the check keeps no hash of them:
 /// its memory of a session grows with the window, not with every message the session
-/// had since the module started. Before, a cut kept every hash, so after one the check
-/// held at least as many as the whole history's (here 61 before the cut).
+/// had since the module started. Before, a cut kept every hash: 60 here both before and
+/// after the cut.
 #[tokio::test]
 async fn the_check_keeps_only_the_windows_messages_after_a_cut() {
     let shape = Shape::Opencode2;
