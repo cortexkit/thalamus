@@ -61,7 +61,7 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         // Pin the shipping bytes even when `test-support` enables the extra Pi groups.
         #[cfg(feature = "test-support")]
         let wire = wire.replace(
-            "\"head_sender\",\"turn_directives\",\"rich_ui_stamp\",\"system_text_default\",\"run_usage\",\"session_usage\",",
+            "\"plan_notes\",\"head_sender\",\"turn_directives\",\"rich_ui_stamp\",\"system_text_default\",\"run_usage\",\"session_usage\",",
             "",
         );
         wire.replace(STRUCTURED_GROUPS, "")
