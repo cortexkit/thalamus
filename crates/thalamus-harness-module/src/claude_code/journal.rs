@@ -2053,6 +2053,12 @@ impl Journal {
             .unwrap_or_default()
     }
 
+    pub fn has_tool_use_holder(&self, tool_use: &str, message: &str) -> bool {
+        self.tool_messages
+            .get(tool_use)
+            .is_some_and(|mids| mids.contains(message))
+    }
+
     /// The provider message ids of the answers whose rows, as the file holds them, make
     /// up a message equal to `message` (by Claude Code's content hash, so cache markers
     /// aside): which answer an assistant message a request carries is, while the request

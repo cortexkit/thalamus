@@ -2,6 +2,20 @@
 
 use super::*;
 
+impl Session {
+    /// Only observations that the journal can't answer still need the gateway's copy.
+    /// Remove individual holders, not the whole id: another response may use the same id.
+    pub(super) fn forget_journalled_tool_uses(&self, journal: &Journal) {
+        self.tool_uses
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|call, holders| {
+                holders.retain(|message| !journal.has_tool_use_holder(call, message));
+                !holders.is_empty()
+            });
+    }
+}
+
 /// A session's call keys ([`crate::claude_code::mcp::CallKeys`]): a call's key is the provider message
 /// id of the response that made its `tool_use` id, as the gateway saw the response
 /// stream, or, with that lost (a module restart), as the session file holds it.
@@ -25,10 +39,10 @@ impl SessionKeys {
             .cloned()
             .unwrap_or_default();
         let mut journal = session.journal.lock().await;
-        // A file not written yet holds nothing; the gateway's record may.
-        if journal.refresh().is_ok() {
-            holders.extend(journal.tool_use_holders(tool_use));
-        }
+        // An unreadable file doesn't erase the holders already indexed. They identify
+        // recorded calls for replay; a new call still needs a successful result check.
+        let _ = journal.refresh();
+        holders.extend(journal.tool_use_holders(tool_use));
         holders
     }
 }

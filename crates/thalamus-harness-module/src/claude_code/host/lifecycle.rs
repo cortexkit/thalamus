@@ -403,12 +403,71 @@ impl ClaudeCodeHost {
         }
     }
 
+    /// Interrupt the running turn or remember the stop until the handed prompt opens
+    /// its turn. Stop the turn's tool calls as well.
+    pub(super) async fn interrupt_session(
+        &self,
+        session: &Arc<Session>,
+    ) -> Result<(), InterruptError> {
+        let generation = {
+            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.alive && state.busy {
+                Some(state.generation)
+            } else {
+                if state.alive
+                    && state.prompts.values().any(|prompt| {
+                        prompt.generation == state.generation && prompt.ending.is_none()
+                    })
+                {
+                    state.interrupt_pending = true;
+                }
+                None
+            }
+        };
+        let interrupted = if let Some(generation) = generation {
+            self.interrupt_turn(session, generation).await
+        } else {
+            Ok(())
+        };
+        // The run's tool calls stop with it. Each runs in the module apart from the MCP
+        // request that asked for it, so Claude Code dropping that request stops none.
+        self.stop_calls(session).await;
+        interrupted
+    }
+
+    async fn interrupt_turn(
+        &self,
+        session: &Arc<Session>,
+        generation: u64,
+    ) -> Result<(), InterruptError> {
+        let request = format!("interrupt-{}", uuid::Uuid::new_v4());
+        tracing::info!(target: "claude_code", session = %session.reference, %request, "interrupting the running turn");
+        match self
+            .write_in_generation(session, &stream::interrupt_line(&request), Some(generation))
+            .await
+        {
+            // A process that stopped reading its input is stopped instead, which ends
+            // its turn as interrupted all the same.
+            Ok(()) | Err(WriteError::Stuck) => Ok(()),
+            Err(_) => Err(InterruptError::TransportUnavailable),
+        }
+    }
+
     /// Write `line` to `session`'s running process. A write that doesn't finish within
     /// [`WRITE_GRACE`], waiting for an earlier write included, belongs to a process that
     /// stopped reading its input: that process is stopped, since a half-written line
     /// would garble the next one, and its exit ends the turn it ran and every prompt it
     /// held.
     pub(super) async fn write(&self, session: &Arc<Session>, line: &str) -> Result<(), WriteError> {
+        self.write_in_generation(session, line, None).await
+    }
+
+    async fn write_in_generation(
+        &self,
+        session: &Arc<Session>,
+        line: &str,
+        generation: Option<u64>,
+    ) -> Result<(), WriteError> {
         if self.closing.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
             return Err(WriteError::NotRunning);
         }
@@ -422,7 +481,10 @@ impl ClaudeCodeHost {
             // output instead of running a child. Missing stdin is not their outcome.
             return Ok(());
         }
-        let live = session.running().ok_or(WriteError::NotRunning)?;
+        let live = session
+            .running()
+            .filter(|live| generation.is_none_or(|at| live.generation == at))
+            .ok_or(WriteError::NotRunning)?;
         let written = tokio::time::timeout(WRITE_GRACE, async {
             let mut stdin = live.stdin.lock().await;
             if self.closing.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
@@ -522,6 +584,7 @@ pub(super) fn install(
         state.generation += 1;
         state.alive = true;
         state.busy = false;
+        state.interrupt_pending = false;
         state.gateway_seen = false;
         state.policy_refusal = None;
         state.generation
@@ -587,7 +650,21 @@ async fn read_events(
             }
         }
         tracing::debug!(target: "claude_code", session = %session.reference, ?event, "Claude Code event");
-        session.mark(|state| apply(state, generation, event));
+        let mut interrupt = false;
+        session.mark(|state| {
+            if matches!(event, Event::TurnStarted) && state.generation == generation && state.alive
+            {
+                interrupt = std::mem::take(&mut state.interrupt_pending);
+            }
+            apply(state, generation, event);
+        });
+        if interrupt {
+            if let Some(host) = host.upgrade() {
+                if let Err(error) = host.interrupt_turn(&session, generation).await {
+                    tracing::debug!(target: "claude_code", session = %session.reference, ?error, "couldn't interrupt the opening turn");
+                }
+            }
+        }
     }
 }
 

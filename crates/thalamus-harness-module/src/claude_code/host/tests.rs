@@ -98,9 +98,18 @@ fn host() -> (tempfile::TempDir, Arc<ClaudeCodeHost>) {
 }
 
 fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
+    session_named(host, dir, "key", "ref")
+}
+
+fn session_named(
+    host: &ClaudeCodeHost,
+    dir: &std::path::Path,
+    key: &str,
+    reference: &str,
+) -> Arc<Session> {
     let id = uuid::Uuid::new_v4();
     let session = Arc::new(Session {
-        reference: "ref".into(),
+        reference: reference.into(),
         id,
         project: dir.to_path_buf(),
         model: "claude-haiku-5-5".into(),
@@ -133,8 +142,232 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
     host.sessions
         .lock()
         .unwrap()
-        .insert("key".into(), session.clone());
+        .insert(key.into(), session.clone());
     session
+}
+
+thread_local! {
+    static LOOKUP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn lookup_visit() {
+    LOOKUP_VISITS.set(LOOKUP_VISITS.get() + 1);
+}
+
+#[tokio::test]
+async fn hosted_session_lookups_probe_one_session_and_follow_replacement_and_detach() {
+    let (dir, host) = host();
+    for n in 0..40 {
+        session_named(&host, dir.path(), &format!("key-{n}"), &format!("ref-{n}"));
+    }
+    let old = session(&host, dir.path());
+    let live = session_named(&host, dir.path(), "key", "replacement");
+    LOOKUP_VISITS.set(0);
+    assert!(host.by_reference(&old.reference).is_none());
+    assert!(host.hosted(&old.id.to_string()).is_none());
+    assert!(Arc::ptr_eq(
+        &host.by_reference(&live.reference).unwrap(),
+        &live
+    ));
+    assert_eq!(
+        host.hosted(&live.id.to_string()).as_deref(),
+        Some("replacement")
+    );
+    assert_eq!(
+        LOOKUP_VISITS.get(),
+        2,
+        "a lookup inspected unrelated hosted sessions"
+    );
+    assert!(host.detach("key", &old.handle()).is_none());
+    host.detach("key", &live.handle()).unwrap();
+    assert!(host.by_reference(&live.reference).is_none());
+    assert!(host.hosted(&live.id.to_string()).is_none());
+    host.shutdown().await;
+    assert!(host.by_reference("ref-0").is_none());
+}
+
+fn attach_test_runner(host: &Arc<ClaudeCodeHost>) -> Arc<Runner> {
+    let f = crate::runner::stand_in::fixture();
+    let runner = Runner::with_hosts(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        std::collections::BTreeMap::from([(
+            crate::claude_code::HARNESS.to_owned(),
+            host.clone() as Arc<dyn Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    host.attach_runner(&runner);
+    runner
+}
+
+pub(super) static FAILED_INDEX_READS: Mutex<std::collections::BTreeSet<uuid::Uuid>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+#[tokio::test]
+async fn a_transient_index_read_failure_retries_the_idle_turn_pass() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let _runner = attach_test_runner(&host);
+    {
+        let mut state = session.state.lock().unwrap();
+        state.turns = 1;
+        state.dirty = true;
+    }
+    FAILED_INDEX_READS.lock().unwrap().insert(session.id);
+    host.sync(&session).await;
+    assert_eq!(session.state.lock().unwrap().stored_through, 0);
+    assert!(
+        tokio::time::timeout(Duration::ZERO, session.wake.notified())
+            .await
+            .is_err()
+    );
+
+    // No stdout, new rows or other wake event arrives; the next timed pass must finish.
+    host.sync(&session).await;
+    assert_eq!(session.state.lock().unwrap().stored_through, 1);
+}
+
+#[tokio::test]
+async fn an_unreadable_journal_retries_without_waking_its_own_follower() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let _runner = attach_test_runner(&host);
+    std::fs::create_dir(&session.file).unwrap();
+    host.sync(&session).await;
+    {
+        let state = session.state.lock().unwrap();
+        assert!(state.stuck);
+        assert!(state.dirty, "a timed retry is needed to recover");
+    }
+    assert!(
+        tokio::time::timeout(Duration::ZERO, session.wake.notified())
+            .await
+            .is_err(),
+        "the failed pass immediately woke the follower"
+    );
+}
+
+#[tokio::test]
+async fn journalled_tool_use_holders_are_released_from_the_gateway_cache() {
+    use crate::claude_code::gateway::GatewaySessions;
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let _runner = attach_test_runner(&host);
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
+    };
+    for (message, id) in [
+        ("msg_file", "toolu_file"),
+        ("msg_live", "toolu_live"),
+        ("msg_file", "toolu_split"),
+        ("msg_live", "toolu_split"),
+    ] {
+        host.tool_use("ref", message, id);
+    }
+    append_rows(
+        &session.file,
+        &[calls_row("msg_file", &["toolu_file", "toolu_split"])],
+    );
+    host.sync(&session).await;
+    let cached = session.tool_uses.lock().unwrap().clone();
+    assert!(
+        !cached.contains_key("toolu_file"),
+        "a journalled holder was retained"
+    );
+    assert_eq!(cached["toolu_split"], ["msg_live".to_owned()].into());
+    assert_eq!(
+        crate::claude_code::mcp::CallKeys::key(&keys, "toolu_file").await,
+        Ok("msg_file/toolu_file".to_owned())
+    );
+    assert_eq!(
+        crate::claude_code::mcp::CallKeys::key(&keys, "toolu_split").await,
+        Err(crate::claude_code::mcp::Unkeyed::Ambiguous)
+    );
+}
+
+#[tokio::test]
+async fn a_journalled_call_keeps_its_replay_key_when_refresh_fails() {
+    use super::super::mcp::CallKeys;
+    use crate::claude_code::gateway::GatewaySessions;
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let _runner = attach_test_runner(&host);
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
+    };
+    host.tool_use("ref", "msg_file", "toolu_file");
+    append_rows(&session.file, &[calls_row("msg_file", &["toolu_file"])]);
+    host.sync(&session).await;
+    assert!(session.tool_uses.lock().unwrap().is_empty());
+
+    // A temporarily shortened file can't stand in for the last successfully read rows.
+    std::fs::write(&session.file, "").unwrap();
+    assert_eq!(
+        keys.key("toolu_file").await,
+        Ok("msg_file/toolu_file".to_owned())
+    );
+    // A new dispatch still needs a readable file to know whether the tool ran already.
+    assert_eq!(keys.result_stored("msg_file/toolu_file").await, Err(()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancel_before_turn_open_is_sent_as_soon_as_the_turn_opens() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let executable = script(
+        dir.path(),
+        "claude",
+        r#"IFS= read -r prompt
+while [ ! -f open-turn ]; do sleep .02; done
+echo '{"type":"system","subtype":"init"}'
+IFS= read -r interrupt
+printf '%s\n' "$interrupt" > interrupt.json"#,
+    );
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    let generation = install(
+        &session,
+        started,
+        server,
+        registration,
+        Arc::downgrade(&host),
+    );
+    let prompt_id = delivery_uuid(&DeliveryId("llmr:before-open".into()));
+    host.write(&session, &stream::prompt_line(&prompt_id, "start", &[]))
+        .await
+        .unwrap();
+    session
+        .state
+        .lock()
+        .unwrap()
+        .register(prompt_id, generation);
+    assert!(!session.state.lock().unwrap().busy);
+    host.interrupt_session(&session).await.unwrap();
+    std::fs::write(dir.path().join("open-turn"), "").unwrap();
+    let interrupt = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(dir.path().join("interrupt.json")) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                    break value;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    host.shutdown().await;
+    assert_eq!(
+        interrupt.expect("no interrupt when the pending turn opened")["request"]["subtype"],
+        "interrupt"
+    );
 }
 
 /// While a turn runs, the follower reads the file at its busy pace, not in a tight loop.

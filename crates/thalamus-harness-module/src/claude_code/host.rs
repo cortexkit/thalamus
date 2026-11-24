@@ -346,10 +346,14 @@ impl std::fmt::Display for StartError {
 #[path = "host/managed_settings.rs"]
 mod managed_settings;
 
+mod sessions;
+
 #[derive(Default)]
 struct State {
     busy: bool,
     alive: bool,
+    /// An interrupt requested after handing a prompt over but before its turn opens.
+    interrupt_pending: bool,
     start_unavailable: bool,
     /// How many times a process was started for the session.
     generation: u64,
@@ -927,7 +931,7 @@ pub struct ClaudeCodeHost {
     tools: RwLock<Option<Tools>>,
     runner: OnceLock<Weak<Runner>>,
     version_checked: tokio::sync::Mutex<bool>,
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    sessions: Mutex<sessions::Sessions>,
     closing: AtomicBool,
     /// [`CLAUDE_CODE_BARRIER`], which tests shorten.
     barrier_bound: Mutex<Duration>,
@@ -958,7 +962,7 @@ impl ClaudeCodeHost {
             tools: RwLock::new(None),
             runner: OnceLock::new(),
             version_checked: tokio::sync::Mutex::new(false),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::default(),
             closing: AtomicBool::new(false),
             barrier_bound: Mutex::new(CLAUDE_CODE_BARRIER),
             forks: Arc::default(),
@@ -1176,11 +1180,7 @@ impl ClaudeCodeHost {
     /// The runner session hosted as Claude Code session `session_id` (the id Claude Code
     /// sends in `x-claude-code-session-id`), if this host hosts it.
     pub fn hosted(&self, session_id: &str) -> Option<String> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .find(|session| session.id.to_string() == session_id)
+        self.by_claude_id(session_id)
             .map(|session| session.reference.clone())
     }
 
@@ -1192,9 +1192,7 @@ impl ClaudeCodeHost {
             .sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .drain()
-            .map(|(_, session)| session)
-            .collect();
+            .take();
         for session in &sessions {
             session.closed.store(true, Ordering::SeqCst);
             session.wake.notify_one();
@@ -1482,40 +1480,19 @@ impl ClaudeCodeHost {
         }
     }
 
-    /// Stop `found`'s running turn with Claude Code's interrupt, and the turn's tool
-    /// calls with it.
-    async fn interrupt_session(&self, found: &Arc<Session>) -> Result<(), InterruptError> {
-        let running = {
-            let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.alive && state.busy
-        };
-        let interrupted = if running {
-            let request = format!("interrupt-{}", uuid::Uuid::new_v4());
-            tracing::info!(target: "claude_code", session = %found.reference, %request, "interrupting the running turn");
-            match self.write(found, &stream::interrupt_line(&request)).await {
-                // A process that stopped reading its input is stopped instead, which ends
-                // its turn as interrupted all the same.
-                Ok(()) | Err(WriteError::Stuck) => Ok(()),
-                Err(_) => Err(InterruptError::TransportUnavailable),
-            }
-        } else {
-            tracing::info!(target: "claude_code", session = %found.reference, "no turn runs; nothing to interrupt");
-            Ok(())
-        };
-        // The run's tool calls stop with it. Each runs in the module apart from the MCP
-        // request that asked for it, so Claude Code dropping that request stops none.
-        self.stop_calls(found).await;
-        interrupted
-    }
-
     /// The hosted session the runner names `session_ref`.
     fn by_reference(&self, session_ref: &str) -> Option<Arc<Session>> {
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .find(|session| session.reference == session_ref)
-            .cloned()
+            .by_reference(session_ref)
+    }
+
+    fn by_claude_id(&self, session_id: &str) -> Option<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_claude_id(session_id)
     }
 
     fn policy_refused(&self, session: &Session, why: &str) {
@@ -1969,7 +1946,10 @@ impl ClaudeCodeHost {
         let read_through = journal.read_through();
         // Lines another reader's refresh took in since the last pass are new to this pass.
         let grew = match read {
-            Ok(_) => journal.take_grown(),
+            Ok(_) => {
+                session.forget_journalled_tool_uses(&journal);
+                journal.take_grown()
+            }
             Err(error) => return self.hold_up(&runner, session, &error.to_string()),
         };
         // Checked on every pass, file grown or not: a journal entry that never comes is
@@ -2075,10 +2055,22 @@ impl ClaudeCodeHost {
                 {
                     *INDEX_READS.lock().unwrap().entry(session.id).or_default() += 1;
                 }
-                let mut stored = match runner.stored_entry_index(&session.reference) {
+                let index = runner.stored_entry_index(&session.reference);
+                #[cfg(test)]
+                let index = if tests::FAILED_INDEX_READS
+                    .lock()
+                    .unwrap()
+                    .remove(&session.id)
+                {
+                    Err("test: transient index read failure".into())
+                } else {
+                    index
+                };
+                let mut stored = match index {
                     Ok(stored) => stored,
                     Err(error) => {
                         tracing::warn!(target: "claude_code", session = %session.reference, %error, "the runner's entries couldn't be read");
+                        session.retry_later();
                         return;
                     }
                 };
@@ -2101,6 +2093,7 @@ impl ClaudeCodeHost {
                     Ok(None) => false,
                     Err(refusal) => {
                         tracing::warn!(target: "claude_code", session = %session.reference, error = %refusal.message, "the session's record couldn't be read");
+                        session.retry_later();
                         return;
                     }
                 };
@@ -2607,7 +2600,7 @@ impl ClaudeCodeHost {
             runner.refuse_step(&session.reference, UNREADABLE);
         }
         // Keep reading: a journal that comes back lifts this.
-        session.mark(|_| {});
+        session.retry_later();
     }
 
     /// Lift [`Self::hold_up`] once the journal reads again.
@@ -2813,12 +2806,7 @@ impl ClaudeCodeHost {
     /// crash of Claude Code would end it.
     pub(crate) fn kill_process(&self, session_ref: &str) {
         let session = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .find(|session| session.reference == session_ref)
-            .cloned()
+            .by_reference(session_ref)
             .expect("the session is hosted");
         let live = session.running().expect("Claude Code runs");
         process::signal(&live.owned, libc::SIGKILL);
@@ -3157,10 +3145,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
     fn session(&self, claude_session_id: &str) -> Option<super::gateway::HostedSession> {
-        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let session = sessions
-            .values()
-            .find(|session| session.id.to_string() == claude_session_id)?;
+        let session = self.by_claude_id(claude_session_id)?;
         let secret = session
             .launch_secret
             .lock()
@@ -3178,8 +3163,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .any(|session| session.reference == session_ref)
+            .has_reference(session_ref)
     }
 
     async fn account_for(
@@ -3516,14 +3500,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     }
 
     fn provider_answered(&self, session_ref: &str, status: u16, retry_after_secs: Option<f64>) {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .find(|session| session.reference == session_ref)
-            .cloned();
-        if let Some(session) = session {
+        if let Some(session) = self.by_reference(session_ref) {
             session
                 .state
                 .lock()
@@ -3533,14 +3510,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     }
 
     fn provider_refused_as_too_long(&self, session_ref: &str, message: &str) {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .find(|session| session.reference == session_ref)
-            .cloned();
-        if let Some(session) = session {
+        if let Some(session) = self.by_reference(session_ref) {
             session
                 .state
                 .lock()
@@ -3550,14 +3520,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     }
 
     fn tool_use(&self, session_ref: &str, message: &str, tool_use: &str) {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .find(|session| session.reference == session_ref)
-            .cloned();
-        if let Some(session) = session {
+        if let Some(session) = self.by_reference(session_ref) {
             session
                 .tool_uses
                 .lock()
@@ -3693,14 +3656,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     /// Pass the frame on, in order, to the session's forwarder ([`forward_live`]),
     /// starting it with the session's first frame.
     fn live(&self, session_ref: &str, frame: super::gateway::LiveFrame) {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .find(|session| session.reference == session_ref)
-            .cloned();
-        let Some(session) = session else {
+        let Some(session) = self.by_reference(session_ref) else {
             return;
         };
         // A response that ended cut short gives the waiter for its answer, if any, a time

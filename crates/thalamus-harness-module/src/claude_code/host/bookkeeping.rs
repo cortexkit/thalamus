@@ -118,6 +118,7 @@ impl State {
         }
         self.alive = false;
         self.busy = false;
+        self.interrupt_pending = false;
         self.opening.clear();
         self.turns += 1;
         let turn = self.turns;
