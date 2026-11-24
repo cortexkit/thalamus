@@ -1675,11 +1675,6 @@ impl Opencode2Host {
         }
     }
 
-    /// The sessions whose transcript the host keeps now.
-    pub(crate) async fn kept_transcripts(&self) -> Vec<String> {
-        self.transcripts.lock().await.held.keys().cloned().collect()
-    }
-
     /// An identified event was lost and its log couldn't account for it. Wait for
     /// this session's in-flight read before evicting, so that read cannot put stale
     /// text back. Other sessions and the global connection epoch are unchanged.

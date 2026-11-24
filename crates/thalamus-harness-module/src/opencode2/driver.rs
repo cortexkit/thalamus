@@ -310,7 +310,9 @@ impl Driver {
     /// the server again.
     async fn recover_all(self: &Arc<Self>, client: &Client) {
         let mut followed = Vec::new();
-        for native in self.host.kept_transcripts().await {
+        // Even a session whose transcript isn't kept needs the row ids from its log:
+        // a late row can list behind the first already-indexed row in its next pass.
+        for (_, _, native) in self.host.hosted_sessions() {
             if self.reconcile(client, &native).await {
                 followed.push(native);
             }
@@ -2587,7 +2589,7 @@ mod tests {
                 .unwrap()
                 .insert(format!("ses_live_{n}"), queue.clone());
         }
-        // No server answers here; with no kept transcript the driver reads no log.
+        // No server answers here; no session has a known event sequence to recover.
         let client = Client::new(thalamus_harness_opencode::http::ServerEndpoint {
             base_url: "http://127.0.0.1:9/".into(),
             password: "unused".into(),
@@ -2839,6 +2841,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn global_catch_up_recovers_late_row_ids_without_a_kept_transcript() {
+        let driver = catch_up_driver("opencode2-uncached-global-log");
+        driver.seqs.lock().unwrap().insert("ses_a".into(), 5.into());
+        let delivered = json!({"type": "session.inbox.delivered",
+            "durable": {"aggregateID": "ses_a", "seq": 6, "version": 1},
+            "data": {"sessionID": "ses_a", "messageID": "msg_late"}});
+        driver
+            .catch_up(&answering(log_reply(&[delivered], 6)).await, None)
+            .await;
+        assert!(driver.host.transcripts.lock().await.held.is_empty());
+        assert!(
+            driver
+                .named_rows
+                .lock()
+                .unwrap()
+                .get("ses_a")
+                .is_some_and(|rows| rows.contains("msg_late")),
+            "the next pass needs the log's row id to look behind the newest indexed row"
+        );
+    }
+
+    #[tokio::test]
     async fn a_scoped_catch_up_rereads_logged_rewrites_and_drops_unreadable_transcripts() {
         let rewrite = json!({"type": "session.message.content.updated",
             "durable": {"aggregateID": "ses_a", "seq": 6, "version": 1},
@@ -2932,6 +2956,17 @@ mod tests {
             &root,
         ));
         let driver = Driver::start(host.clone(), Weak::new());
+        for native in ["ses_a", "ses_b"] {
+            host.attach_session(
+                native,
+                super::super::Attached {
+                    session: super::super::SessionId(native.into()),
+                    reference: native.into(),
+                    directory: root.display().to_string(),
+                },
+                false,
+            );
+        }
         let rewrite = json!({"type": "session.message.content.updated",
             "durable": {"aggregateID": "ses_a", "seq": 6, "version": 1},
             "data": {"sessionID": "ses_a", "messageID": "msg_1", "content": []}});
