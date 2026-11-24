@@ -174,7 +174,7 @@ impl Endpoint {
             host.ledger(),
             Some(host.clone() as Arc<dyn crate::runner::host::Host>),
         );
-        tools.fence_pi_interrupts();
+        tools.fence_interrupts(crate::pi_head::HARNESS);
         host.set_interrupt_tools(&tools);
         Arc::new_cyclic(|this: &std::sync::Weak<Self>| {
             let endpoint = this.clone();
@@ -799,7 +799,7 @@ impl Endpoint {
                     .then_some("fresh");
                     let interrupt = self
                         .runner
-                        .pending_pi_interrupt(reference)
+                        .pending_interrupt(reference, crate::pi_head::HARNESS)
                         .map(|intent| intent.map(|_| "interrupt"))
                         .unwrap_or(Some("unknown"));
                     if let Some(why) = interrupt
@@ -995,7 +995,7 @@ impl Endpoint {
         let mut phases = crate::logging::StepPhases::new(session, true);
         if let Some(op_id) = self
             .runner
-            .pending_pi_interrupt(reference)
+            .pending_interrupt(reference, crate::pi_head::HARNESS)
             .map_err(|_| "shim_unavailable")?
         {
             self.host.wait_for_interrupt_abort(reference, &op_id).await;

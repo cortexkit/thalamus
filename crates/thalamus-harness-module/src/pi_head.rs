@@ -2421,6 +2421,10 @@ impl Host for PiHeadHost {
         self.holder_managed(content) && self.held_identity(content).is_some()
     }
 
+    fn interrupt_waits_for_calls(&self) -> bool {
+        true
+    }
+
     async fn interrupt_held(
         &self,
         key: &str,
@@ -2476,7 +2480,7 @@ impl Host for PiHeadHost {
                 .get()
                 .and_then(std::sync::Weak::upgrade)
             {
-                tools.wait_before_pi_interrupt(&reference, &session.0).await;
+                tools.wait_before_interrupt(&reference, &session.0).await;
             }
         }
         let mut handled = stops.lock().await;

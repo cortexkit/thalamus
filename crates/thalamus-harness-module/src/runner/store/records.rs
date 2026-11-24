@@ -889,6 +889,28 @@ impl Tx<'_> {
     pub(crate) fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
+    /// The oldest live send with an unsettled interrupt target. A held turn can have
+    /// any number of queued sends, so use the live-send index and project just one ID,
+    /// without decoding the queue's records into Rust.
+    pub(crate) fn pending_interrupt_delivery(&self) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .prepare_cached(
+                "SELECT json_extract(record,'$.delivery_id')
+                 FROM harness_runner_send INDEXED BY harness_runner_live_send
+                 WHERE session_ref=?1
+                   AND json_extract(record,'$.lineage')=(
+                       SELECT json_extract(record,'$.lineage')
+                       FROM harness_runner_session WHERE session_ref=?1)
+                   AND json_extract(record,'$.state')='accepted'
+                   AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending'
+                        OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)
+                   AND json_type(record,'$.interrupt_target')='object'
+                 ORDER BY seq LIMIT 1",
+            )?
+            .query_row([self.session_ref], |row| row.get(0))
+            .optional()
+    }
+
     /// [`Self::live_sends`] narrowed to `send_ids`, in the same order: for a caller that
     /// needs only a few sends, which decodes none of the others.
     pub(crate) fn live_sends_among<T: DeserializeOwned>(
@@ -1326,4 +1348,44 @@ fn stored_call(call: &Value) -> Value {
         record.insert("args".into(), Value::Null);
     }
     call
+}
+
+#[cfg(test)]
+mod interrupt_delivery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_interrupt_projects_one_id_past_unrelated_queued_sends() {
+        let fixture = crate::runner::stand_in::fixture();
+        let store = &fixture.runner.store;
+        store.write("waiting-turn", |tx| {
+            tx.put_session(&json!({"lineage": "current"}), 1)?;
+            // These rows carry only the projection's fields. Hydrating every queued
+            // send as a full send record would fail even though the ID is readable.
+            let insert = |id: &str, seq: u32, record: Value| {
+                tx.tx.execute(
+                    "INSERT INTO harness_runner_send(session_ref,send_id,seq,record) VALUES (?1,?2,?3,?4)",
+                    params![tx.session_ref, id, seq, record.to_string()],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            };
+            insert("old-line", 0, json!({"lineage":"old", "state":"accepted",
+                "interrupt_target":{}, "delivery_id":"old-stop"}))?;
+            for seq in 1..=256 {
+                insert(&format!("queued-{seq}"), seq, json!({
+                    "lineage":"current", "state":"accepted", "delivery":"queue"
+                }))?;
+            }
+            assert_eq!(tx.pending_interrupt_delivery()?, None);
+            insert("interrupt", 257, json!({"lineage":"current", "state":"accepted",
+                "interrupt_target":{}, "delivery_id":"the-stop"}))?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            store
+                .snapshot("waiting-turn", |tx| tx.pending_interrupt_delivery())
+                .unwrap(),
+            Some("the-stop".to_owned())
+        );
+    }
 }

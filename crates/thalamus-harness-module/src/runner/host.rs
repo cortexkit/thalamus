@@ -420,6 +420,12 @@ pub trait Host: Send + Sync {
     fn interrupts_before_delivery(&self) -> bool {
         false
     }
+    /// Whether interrupt delivery waits for the session's running module calls before
+    /// stopping its turn. While the stop is pending, the module fences new calls and
+    /// the turn's next model request so neither can start ahead of the stop.
+    fn interrupt_waits_for_calls(&self) -> bool {
+        false
+    }
     /// Whether the session the runner keeps under `content` runs on a host a holder keeps
     /// (`crate::holder`), which outlives the module. A start adopts such a host and never
     /// launches the session again, and its runs end only from the host's own evidence,

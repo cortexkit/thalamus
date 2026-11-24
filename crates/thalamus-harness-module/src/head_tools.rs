@@ -142,8 +142,8 @@ pub(crate) struct HeadTools {
     carrier: &'static str,
     calling: CallLanes,
     unnamed: notices::Unnamed,
-    /// Pi's interrupting sends fence new calls while waiting for already claimed ones.
-    pi_interrupts: std::sync::atomic::AtomicBool,
+    /// The harness served by a lane whose interrupting sends fence new calls.
+    interrupts_fenced: std::sync::OnceLock<&'static str>,
 }
 
 impl HeadTools {
@@ -170,7 +170,7 @@ impl HeadTools {
             carrier: crate::MODULE_ID,
             calling: Arc::default(),
             unnamed: Arc::default(),
-            pi_interrupts: std::sync::atomic::AtomicBool::new(false),
+            interrupts_fenced: std::sync::OnceLock::new(),
         });
         tools.resume();
         tools.keep_letting_go();
@@ -195,17 +195,15 @@ impl HeadTools {
         });
     }
 
-    pub(crate) fn fence_pi_interrupts(&self) {
-        self.pi_interrupts.store(true, Ordering::Relaxed);
+    pub(crate) fn fence_interrupts(&self, harness: &'static str) {
+        let _ = self.interrupts_fenced.set(harness);
     }
 
     /// A claim is inserted before this check, so the stop either sees the claim in its
     /// wait set or the claim sees the durable interrupt and never reaches the provider.
     pub(crate) fn interrupt_tool_answer(&self, reference: &str) -> Option<Value> {
-        if !self.pi_interrupts.load(Ordering::Relaxed) {
-            return None;
-        }
-        match self.runner.pending_pi_interrupt(reference) {
+        let harness = self.interrupts_fenced.get()?;
+        match self.runner.pending_interrupt(reference, harness) {
             Ok(None) => None,
             Ok(Some(_)) => Some(json!({"result": Outcome::ProviderError {
                 code: "call_not_run".into(),
@@ -216,10 +214,9 @@ impl HeadTools {
         }
     }
 
-    /// Wait on the provider calls already claimed by Pi. These are the same answers
-    /// the extension waits for; the call lane and the extension retain their normal
-    /// deadlines and the stop does not cancel or extend either one.
-    pub(crate) async fn wait_before_pi_interrupt(&self, reference: &str, session: &str) {
+    /// Wait on the session's already claimed calls. The caller and the tool lane keep
+    /// their own deadlines; the stop does not cancel or extend either one.
+    pub(crate) async fn wait_before_interrupt(&self, reference: &str, session: &str) {
         let mut answers = self.keyed_answers_of(reference);
         answers.extend(
             self.running

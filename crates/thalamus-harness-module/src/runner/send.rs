@@ -3177,19 +3177,27 @@ impl Runner {
         Ok(())
     }
 
-    /// The stop key of the interrupting send whose prompt hasn't been offered to Pi.
-    /// The intent is durable so that a recovered tool call or step sees the same fence.
-    pub(crate) fn pending_pi_interrupt(&self, reference: &str) -> Result<Option<String>, Error> {
-        if !super::declares_group(crate::pi_head::HARNESS, groups::INTERRUPT) {
+    /// The stop key of an interrupting send whose prompt hasn't been offered. The
+    /// tool and step routes already know the session's harness. Only hosts that both
+    /// wait on calls and declare interrupt delivery need a store read. The intent is
+    /// durable so a recovered call or step sees the same fence.
+    pub(crate) fn pending_interrupt(
+        &self,
+        reference: &str,
+        harness: &str,
+    ) -> Result<Option<String>, Error> {
+        if !self
+            .hosts
+            .get(harness)
+            .is_some_and(|host| host.interrupt_waits_for_calls())
+            || !super::declares_group(harness, groups::INTERRUPT)
+        {
             return Ok(None);
         }
-        self.store.snapshot(reference, |tx| {
-            Ok(tx
-                .live_sends::<SendRecord>()?
-                .into_iter()
-                .find(|send| send.interrupt_target.is_some())
-                .map(|send| format!("interrupt-send:{}", send.delivery_id)))
-        })
+        Ok(self
+            .store
+            .snapshot(reference, |tx| tx.pending_interrupt_delivery())?
+            .map(|delivery_id| format!("interrupt-send:{delivery_id}")))
     }
 
     /// Settle the stop while the caller holds the send gate, before offering the prompt.
