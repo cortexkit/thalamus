@@ -633,6 +633,7 @@ pub(crate) async fn request_withdraw<
     let body = withdraw_body(arguments);
     let mut attempts = 0;
     let mut backoff_ms = 1_000;
+    let mut route = route;
     loop {
         if !*pending {
             attempts += 1;
@@ -658,6 +659,16 @@ pub(crate) async fn request_withdraw<
                 tokio::time::sleep_until(next).await;
             }
             Err(Outcome::ProviderError { code, .. }) if !is_transient(&code) => return Err(code),
+            Err(
+                Outcome::DeadlineExceeded
+                | Outcome::OutcomeUnknown { .. }
+                | Outcome::ProviderUnavailable { .. },
+            ) if *pending || attempts < WITHDRAW_ATTEMPTS => {
+                // A failed transport may not mark its route closed. Clear it so the
+                // next attempt opens a new route and asks about the same call.
+                route = None;
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
             Err(_) if *pending => {
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }

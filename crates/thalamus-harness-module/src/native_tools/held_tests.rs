@@ -2,6 +2,44 @@ use super::*;
 use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry, LateResultsReply};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[tokio::test(start_paused = true)]
+async fn withdrawal_reopens_the_route_after_a_transport_failure() {
+    struct WithdrawRoute(Result<Value, Outcome>);
+
+    #[async_trait]
+    impl Route for WithdrawRoute {
+        async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
+            assert_eq!(
+                body,
+                json!({"name": "tool.withdraw", "arguments": {"call_key": "held-call"}})
+            );
+            self.0.clone()
+        }
+
+        async fn close(&self) {}
+    }
+
+    let existing: Arc<dyn Route> = Arc::new(WithdrawRoute(Err(Outcome::DeadlineExceeded)));
+    let answer = json!({"answer": "withdrawn"});
+    let opens = AtomicUsize::new(0);
+    let reply = request_withdraw(
+        Some(&existing),
+        || async {
+            opens.fetch_add(1, Ordering::SeqCst);
+            Ok(OpenedRoute {
+                route: Arc::new(WithdrawRoute(Ok(answer.clone()))),
+                pushes: mpsc::channel(1).1,
+            })
+        },
+        WithdrawArguments::new("held-call"),
+        &mut false,
+        None,
+    )
+    .await;
+    assert_eq!(reply, Ok(answer));
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+}
+
 struct Settled {
     kind: String,
 }
