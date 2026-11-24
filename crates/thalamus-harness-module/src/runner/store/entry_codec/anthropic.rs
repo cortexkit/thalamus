@@ -51,6 +51,13 @@ impl EntryCodec for Anthropic {
         true
     }
 
+    fn steer_frame<'a>(
+        &self,
+        value: &'a Value,
+    ) -> Option<(&'a str, cortexkit_role_llm_runner::attribution::HostFrame)> {
+        crate::claude_code::stream::prompt_text::steer_frame(value)
+    }
+
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
         #[cfg(test)]
         super::DECODES.set(super::DECODES.get() + 1);

@@ -765,9 +765,25 @@ impl Rig {
     /// [`Self::deliver_notice`], with `extra`'s members added to the send's record as the
     /// runner stores them: its display marks (`{"marks": {"speaks_for": ...}}`), say.
     pub fn deliver_with(&self, sender: &str, n: usize, extra: Value) {
+        self.deliver(sender, n, None, extra);
+    }
+
+    pub fn deliver_steer(&self, sender: &str, n: usize, words: &str) {
+        self.deliver(
+            sender,
+            n,
+            Some(words),
+            json!({"delivered": {"as": "step", "ref": mid(n)}}),
+        );
+    }
+
+    fn deliver(&self, sender: &str, n: usize, words: Option<&str>, extra: Value) {
         let delivery = format!("delivery_notice_{n}");
-        let receipt = json!({"state": {"state": "landed"},
+        let mut receipt = json!({"state": {"state": "landed"},
             "host_metadata": {"message_id": mid(n)}});
+        if let Some(words) = words {
+            receipt["request"]["text"] = json!(words);
+        }
         self._fixture
             .store
             .with_conn(|conn| {

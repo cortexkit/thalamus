@@ -299,7 +299,21 @@ async fn a_pi_native_empty_reply_is_not_a_runner_stand_in() {
     assert_eq!(entry["role"], "assistant");
     assert_eq!(entry["message"]["message"]["content"], json!([]));
     assert!(entry["message"].get("cortexkit_runner_entry").is_none());
+    assert!(entry.get("runner_entry").is_none());
     assert_eq!(rig.entry("pi-native-empty-answer").origin, "host");
+    let history = rig
+        .call(
+            "session.history",
+            json!({"from_mid":entry["mid"],"limit":1,"form":"display"}),
+        )
+        .await
+        .unwrap();
+    let display = &history["messages"][0];
+    assert_eq!(display["mid"], entry["mid"]);
+    assert_eq!(display["row"]["text"], "");
+    assert!(display["row"].get("runner_entry").is_none());
+    crate::runner::tests::record_runner_entry_sample("pi-native-read-entry.json", entry);
+    crate::runner::tests::record_runner_entry_sample("pi-native-display-entry.json", display);
     crate::runner::tests::record_host_parity_sample(
         "pi-session-read-display-empty-native.json",
         &read,

@@ -28,6 +28,14 @@ pub(crate) trait EntryCodec: Sync {
     /// out of its replies when its run rendered tags.
     fn exposed(&self, value: &Value, tag_rendered: bool) -> Value;
     fn describe(&self, value: &Value, tag_rendered: bool) -> Description;
+    /// A candidate wrapper and the enclosed words. Only a matching durable send can
+    /// establish that the host wrapped those words on the person's behalf.
+    fn steer_frame<'a>(
+        &self,
+        _value: &'a Value,
+    ) -> Option<(&'a str, cortexkit_role_llm_runner::attribution::HostFrame)> {
+        None
+    }
     /// Compaction host facts recoverable from this body alone, before excluding runner sends.
     /// `None` asks the harness's reader for facts that only its journal can identify.
     /// `Some(empty)` says this body can carry none, so no journal lookup is needed.

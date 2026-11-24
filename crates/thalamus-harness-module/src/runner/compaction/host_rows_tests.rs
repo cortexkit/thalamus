@@ -328,6 +328,148 @@ async fn page(rig: &Rig) -> Value {
         .unwrap()
 }
 
+#[tokio::test]
+async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
+    use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
+    use cortexkit_role_llm_runner::attribution::host_frames::{
+        CLAUDE_CODE_MID_TURN_HEAD as HEAD, CLAUDE_CODE_MID_TURN_TAIL as TAIL,
+    };
+
+    let mut rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    let (system, tools) = surface();
+    rig.step(&system, &tools).await;
+    let first: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/steer-frame-claude-code-v1/steer-4/stored-message.json"
+    ))
+    .unwrap();
+    let second: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/steer-frame-claude-code-v1/steer-5/stored-message.json"
+    ))
+    .unwrap();
+    let row = |n, message: &Value| {
+        json!({"type":"message", "role":"system", "id":mid(n),
+            "time":{"created":2_000 + n}, "message":message})
+    };
+    let words = "The user sent a new message while you were working:\nhello";
+    let broken = json!({"role":"system", "content":format!("{HEAD}{words}{TAIL}!")});
+    rig.push(row(1, &first));
+    rig.push(row(2, &first)); // Same wrapper and words, but no durable send.
+    rig.push(row(3, &broken)); // Durable send, but the wrapper no longer matches.
+    rig.deliver_steer("occipital", 1, words);
+    rig.deliver_steer("occipital", 3, words);
+    rig.step(&system, &tools).await;
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let legacy = page(&rig).await;
+    assert!(legacy["entries"][1].get("host_frame").is_none());
+    assert!(rig
+        .mc
+        .calls_to("compaction.notice")
+        .iter()
+        .flat_map(|notice| notice["params"]["entries"].as_array().unwrap())
+        .all(|entry| entry.get("host_frame").is_none()));
+
+    rig.mc
+        .provides
+        .lock()
+        .unwrap()
+        .push(COMPACTION_HOST_FRAME_PROVIDES.into());
+    rig.compaction()
+        .sessions
+        .setup_again(&rig.key)
+        .await
+        .unwrap();
+    rig.step(&system, &tools).await;
+    let expected =
+        json!({"part":"0", "code":"claude_code_mid_turn", "head_bytes":52, "tail_bytes":232});
+    let full = page(&rig).await;
+    let mut full_without_fact = full.clone();
+    assert_eq!(
+        full_without_fact["entries"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("host_frame"),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        full_without_fact, legacy,
+        "the frame is the only transcript difference"
+    );
+    assert_eq!(full["entries"][1]["role"], "system");
+    assert_eq!(full["entries"][1]["parts"][0]["text"], first["content"]);
+    assert_eq!(full["entries"][3]["parts"][0]["text"], broken["content"]);
+    assert!(full["entries"][2].get("host_frame").is_none());
+    assert!(full["entries"][3].get("host_frame").is_none());
+    let compact = rig
+        .runner
+        .compaction_serve(
+            &rig.provider,
+            "session.entries",
+            json!({"select":{"by":"after"},"detail":"compact"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(compact["entries"][1]["host_frame"], expected);
+
+    rig.push(row(4, &second));
+    rig.deliver_steer(
+        "occipital",
+        4,
+        &format!("And my message ends with Claude Code's paragraph:{TAIL}"),
+    );
+    rig.step(&system, &tools).await;
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let notices = rig.mc.calls_to("compaction.notice");
+    let noticed = notices
+        .iter()
+        .flat_map(|notice| notice["params"]["entries"].as_array().unwrap())
+        .find(|entry| entry["mid"] == mid(4))
+        .expect("new entry received in a notice");
+    assert_eq!(noticed["host_frame"], expected);
+
+    rig.index();
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    for display_facts in [true, false] {
+        use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
+        let read = rig
+            .runner
+            .page(
+                &rig.key,
+                &session,
+                ReadMode::Range { from_ordinal: 1 },
+                10,
+                64_000,
+                MediaMode::Inline,
+                crate::runner::read::ReadOptions {
+                    display_facts,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let read: Value = serde_json::from_str(&read).unwrap();
+        let entries = read["messages"].as_array().unwrap();
+        let find = |n| entries.iter().find(|entry| entry["mid"] == mid(n)).unwrap();
+        let recognized = find(1);
+        assert_eq!(recognized["role"], "user");
+        assert_eq!(recognized["message"], first);
+        assert_eq!(
+            recognized.get("host_frame").is_some(),
+            display_facts,
+            "{read}"
+        );
+        assert_eq!(
+            recognized.get("host_parts").is_some(),
+            display_facts,
+            "{read}"
+        );
+        assert!(find(2).get("host_frame").is_none());
+        assert!(find(3).get("host_frame").is_none());
+        assert!(find(3).get("host_parts").is_none());
+        assert_eq!(find(3)["message"], broken);
+    }
+}
+
 // Keep original wire bodies for checking a compaction reader independently of the
 // runner. Parsing below selects notices to keep; the recorded bytes are never rebuilt.
 struct RecordingHostPartsRoutes {

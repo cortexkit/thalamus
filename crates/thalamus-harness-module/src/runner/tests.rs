@@ -93,6 +93,20 @@ pub(super) fn record_host_parity_sample(name: &str, body: &Value) {
     std::fs::write(directory.join(name), encoded).unwrap();
 }
 
+pub(super) fn record_runner_entry_sample(name: &str, body: &Value) {
+    let Some(directory) = std::env::var_os("THALAMUS_RUNNER_ENTRY_SAMPLES") else {
+        return;
+    };
+    let text = serde_json::to_string_pretty(body).unwrap() + "\n";
+    assert!(
+        super::tests_claude_code_real::sample_has_private_data(&text).is_none(),
+        "personal data in {name}"
+    );
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join(name), text).unwrap();
+}
+
 #[test]
 fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     let value = describe();
@@ -233,6 +247,7 @@ async fn a_completed_run_without_a_host_reply_records_an_empty_final_assistant()
     let final_entry = read["messages"].as_array().unwrap().last().unwrap();
     assert_eq!(final_entry["role"], "assistant", "{read}");
     assert_eq!(final_entry["message"]["content"], json!([]));
+    assert!(final_entry.get("runner_entry").is_none());
     assert_eq!(result["final_message"]["mid"], final_entry["mid"]);
     assert_eq!(result["final_message"]["ordinal"], final_entry["ordinal"]);
     assert_ne!(result["final_message"]["mid"], read["messages"][0]["mid"]);
@@ -243,6 +258,33 @@ async fn a_completed_run_without_a_host_reply_records_an_empty_final_assistant()
             .starts_with("thalamus-final-"),
         "a new seal records the answer instead of using the legacy fallback: {result}"
     );
+    let opted_in = f
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal":final_entry["ordinal"],"limit":1,"include_display_facts":true}),
+        )
+        .await
+        .unwrap();
+    let opted_in = &opted_in["messages"][0];
+    assert_eq!(
+        opted_in["runner_entry"],
+        json!({"code":"host_stored_no_reply"})
+    );
+    assert_eq!(opted_in["message"], final_entry["message"]);
+    let history = f
+        .call(
+            &binding,
+            "session.history",
+            json!({"from_mid":final_entry["mid"],"limit":1,"form":"display"}),
+        )
+        .await
+        .unwrap();
+    let display = &history["messages"][0];
+    assert_eq!(display["row"]["runner_entry"], opted_in["runner_entry"]);
+    assert_eq!(display["row"]["text"], "");
+    record_runner_entry_sample("opencode2-read-entry.json", opted_in);
+    record_runner_entry_sample("opencode2-display-entry.json", display);
 
     // Compaction and request rendering read the native host transcript. The runner-only
     // answer therefore cannot become a compaction entry or Setup's newest cursor.

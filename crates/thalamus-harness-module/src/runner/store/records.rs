@@ -12,6 +12,16 @@ use serde_json::{json, Value};
 /// apps read it and this switch goes.
 pub(crate) const RECORDS_EMPTY_FINAL_ANSWER: bool = cfg!(test);
 
+impl super::entries::Entry {
+    pub(crate) fn runner_entry(&self) -> Option<cortexkit_role_llm_runner::display::RunnerEntry> {
+        use cortexkit_role_llm_runner::display::RunnerEntry;
+        // The index records ownership separately from the served body. The runner's
+        // tool-result rides are user entries; only the final stand-in is an assistant.
+        (self.origin == "runner" && self.role == "assistant")
+            .then(|| RunnerEntry::new(RunnerEntry::HOST_STORED_NO_REPLY).expect("pinned code"))
+    }
+}
+
 impl super::Store {
     /// The sweep's open-run and outstanding-send candidates, derived from committed
     /// rows so a drain can see work before the first sweep or between two visits.

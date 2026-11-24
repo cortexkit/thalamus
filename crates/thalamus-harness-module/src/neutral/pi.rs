@@ -233,6 +233,7 @@ pub fn inputs<'a>(
 ) -> InputsRef<'a> {
     InputsRef {
         host_parts: None,
+        host_frame: None,
         sent: false,
         notice: known.notices.get(mid),
         speaks_for: known.speaks_for.get(mid),

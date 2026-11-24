@@ -36,7 +36,7 @@ use cortexkit_role_compaction::part::{
     Attachment, AttachmentItem, FileMedia, Opaque, OutputFormat, Part, PartBody, Seal, ToolPart,
     ToolStatus, Transport,
 };
-use cortexkit_role_compaction::read::{Entry, Role, StepUsage};
+use cortexkit_role_compaction::read::{Entry, HostFrame, Role, StepUsage};
 use serde_json::Value;
 
 use super::session::mapped::{tool_parts, InputsRef};
@@ -213,6 +213,19 @@ pub fn entry(
                 entry = entry.with_generated_under(view.clone());
             }
         }
+        Role::System => {
+            if let Some(fact) = known.host_frames.get(mid) {
+                let frame = HostFrame::new(
+                    fact.part.to_string(),
+                    &fact.code,
+                    fact.head_bytes,
+                    fact.tail_bytes,
+                );
+                if frame.words(&entry).is_some() {
+                    entry = entry.with_host_frame(frame, true).map_err(unreadable)?;
+                }
+            }
+        }
         _ => {}
     }
     Ok(Some(entry))
@@ -230,6 +243,7 @@ pub fn inputs<'a>(
 ) -> InputsRef<'a> {
     InputsRef {
         host_parts: known.host_parts.get(mid),
+        host_frame: known.host_frames.get(mid),
         sent: false,
         notice: known.notices.get(mid),
         speaks_for: known.speaks_for.get(mid),

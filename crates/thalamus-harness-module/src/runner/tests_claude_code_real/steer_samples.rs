@@ -105,6 +105,16 @@ async fn real_claude_code_records_steer_frame_samples() {
             json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true, "media": "inline"}),
         )
         .await;
+    let display_page = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"from_ordinal": 1, "limit": 50, "form": "display"}),
+        )
+        .await;
+    let _: cortexkit_role_llm_runner::display::DisplayPage =
+        serde_json::from_value(display_page.clone()).unwrap();
+    let display_entries = entries(&display_page);
     let entries = entries(&page);
     let mut samples = Vec::new();
     for (id, client, mid, words) in landed {
@@ -117,14 +127,49 @@ async fn real_claude_code_records_steer_frame_samples() {
         assert_eq!(entry["send_id"], id, "{entry}");
         assert_eq!(entry["client_message_id"], client, "{entry}");
         assert_eq!(entry["message"]["role"], "system", "{entry}");
-        samples.push((id, words, entry));
+        assert_eq!(
+            entry["host_frame"],
+            json!({
+                "part": 0, "code": "claude_code_mid_turn", "head_bytes": 52, "tail_bytes": 232
+            })
+        );
+        assert!(entry.get("attribution").is_none());
+        assert_eq!(
+            entry["host_parts"],
+            json!([
+                {"part": "0#host_frame:head", "host_code": "claude_code_mid_turn"},
+                {"part": "0#host_frame:tail", "host_code": "claude_code_mid_turn"}
+            ])
+        );
+        let display = display_entries
+            .iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap();
+        let row = &display["row"];
+        assert_eq!(row["role"], "user");
+        assert_eq!(row["sender"], "occipital");
+        assert_eq!(row["text"], words);
+        assert_eq!(row["host_frame"], entry["host_frame"]);
+        assert_eq!(
+            display["part_keys"],
+            json!(["0#host_frame:head", "0", "0#host_frame:tail"])
+        );
+        assert_eq!(
+            row["parts"],
+            json!([
+                {"part": "0#host_frame:head", "type": "text", "text": STEER_WRAPPER, "host": true, "host_code": "claude_code_mid_turn"},
+                {"part": "0", "type": "text", "text": words},
+                {"part": "0#host_frame:tail", "type": "text", "text": STEER_TAIL, "host": true, "host_code": "claude_code_mid_turn"}
+            ])
+        );
+        samples.push((id, words, entry, display));
     }
     let (head, tail) = native_text(&samples[0].2["message"])
         .split_once(steers[0])
         .expect("the first steer must contain its original words");
     assert_eq!(head, STEER_WRAPPER);
     assert_eq!(tail, STEER_TAIL);
-    for (_, words, entry) in &samples {
+    for (_, words, entry, _) in &samples {
         assert_eq!(
             native_text(&entry["message"]),
             format!("{head}{words}{tail}")
@@ -153,17 +198,19 @@ fn write_samples(
     version: &str,
     head: &str,
     tail: &str,
-    samples: &[(String, &str, &Value)],
+    samples: &[(String, &str, &Value, &Value)],
 ) {
     let commit = std::env::var("THALAMUS_STEER_SAMPLES_BUILD_COMMIT")
         .expect("set THALAMUS_STEER_SAMPLES_BUILD_COMMIT to the commit built for this capture");
     assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
     let readme = format!(
-        "# Claude Code steer frames v1\n\n\
+        "# Claude Code steer frames v2\n\n\
          Captured with real Claude Code {version} on Linux and Thalamus build `{commit}`,\n\
          using a loopback model and synthetic messages. Each steer landed as a separate\n\
          message in the same running turn.\n\n\
          - `steer-N/read-entry.json`: the `session.read` entry with `include_display_facts: true`.\n\
+         - `steer-N/display-entry.json`: the `session.history` display entry; its row's text is\n\
+           only the person's words and the wrapper is two separately marked host parts.\n\
          - `steer-N/stored-message.json`: the same entry's native `message` as served,\n\
            a `role: system` message that retains Claude Code's wrapper.\n\
          - `head.txt`: the {head_len} UTF-8 bytes before the words, including its newline.\n\
@@ -173,6 +220,9 @@ fn write_samples(
          non-ASCII text, a copy of the opening line, a copy of the closing paragraph,\n\
          and slash-prefixed words. The host's command guard is not present in the\n\
          served message. No fields were removed from the read entries.\n\n\
+         The native entry is a `system` message. Its text takes no tag number under\n\
+         compaction W4.6, so `session.tag_read` cannot select it. A host frame changes\n\
+         no numbering.\n\n\
          To record a fresh set, run the ignored `real_claude_code_records_steer_frame_samples`\n\
          test with `THALAMUS_STEER_SAMPLES` pointing at an empty directory and\n\
          `THALAMUS_STEER_SAMPLES_BUILD_COMMIT` set to the full build commit.\n",
@@ -184,9 +234,10 @@ fn write_samples(
         ("head.txt".to_owned(), head.as_bytes().to_vec()),
         ("tail.txt".to_owned(), tail.as_bytes().to_vec()),
     ]);
-    for (id, _, entry) in samples {
+    for (id, _, entry, display) in samples {
         for (name, body) in [
             ("read-entry", *entry),
+            ("display-entry", *display),
             ("stored-message", &entry["message"]),
         ] {
             let mut bytes = serde_json::to_vec_pretty(body).unwrap();
@@ -202,6 +253,10 @@ fn write_samples(
     let mut sums = String::new();
     for (name, bytes) in files {
         use std::fmt::Write as _;
+        assert!(
+            super::pages::private(std::str::from_utf8(&bytes).unwrap()).is_none(),
+            "personal data in {name}"
+        );
         writeln!(sums, "{:x}  {name}", Sha256::digest(&bytes)).unwrap();
         let path = dir.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

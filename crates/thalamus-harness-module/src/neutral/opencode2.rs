@@ -151,6 +151,7 @@ pub fn entry(
 pub fn inputs<'a>(mid: &str, entry: Option<&Entry>, known: &'a Known) -> InputsRef<'a> {
     InputsRef {
         host_parts: None,
+        host_frame: None,
         sent: known.sent.contains(mid),
         notice: known.notices.get(mid),
         speaks_for: known.speaks_for.get(mid),

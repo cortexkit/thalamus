@@ -98,6 +98,12 @@ struct Fitted {
     bytes: usize,
 }
 
+struct HistoryRead {
+    entry: HistoryEntry,
+    role: String,
+    runner_entry: Option<display::RunnerEntry>,
+}
+
 /// What a test learns about the work the history reads on its thread did.
 #[cfg(test)]
 #[derive(Clone, Debug, Default)]
@@ -479,11 +485,10 @@ impl Runner {
             projected.map_err(|_| Refusal::transient("host display projection unavailable"))?;
         #[cfg(test)]
         PROBE.with(|probe| probe.borrow_mut().rows += 1);
-        // Claude Code's mid-turn message for a steer reads as its sender's own message
-        // (`steer_rows`), its row holding the steer's words alone.
+        // A recorded steer reads as its sender's own message with its wrapper marked.
         let steer = self.steer_row(reference, session, &row.role, &entry.mid, &entry.message)?;
         if let Some(steer) = &steer {
-            super::steer_rows::project(&mut row, steer);
+            row = steer.project(profile, &entry.message, limits)?;
         }
         if role == "user" || steer.is_some() {
             let facts = match steer {
@@ -681,16 +686,25 @@ impl Runner {
                 .history_run(reference, session, start..stop, forward, request)
                 .await?;
             let mut run = Vec::with_capacity(read.len());
-            for (entry, role) in read {
+            for HistoryRead {
+                entry,
+                role,
+                runner_entry,
+            } in read
+            {
                 let row = match request.form() {
-                    HistoryForm::Display => Some(self.display_row(
-                        reference,
-                        session,
-                        profile,
-                        &role,
-                        &entry,
-                        request.limits.as_ref(),
-                    )?),
+                    HistoryForm::Display => {
+                        let mut row = self.display_row(
+                            reference,
+                            session,
+                            profile,
+                            &role,
+                            &entry,
+                            request.limits.as_ref(),
+                        )?;
+                        row.runner_entry = runner_entry;
+                        Some(row)
+                    }
                     _ => None,
                 };
                 let bytes = match &row {
@@ -741,7 +755,7 @@ impl Runner {
         ordinals: std::ops::Range<u64>,
         forward: bool,
         request: &HistoryRequest,
-    ) -> Result<(Vec<(HistoryEntry, String)>, Option<Refusal>), Refusal> {
+    ) -> Result<(Vec<HistoryRead>, Option<Refusal>), Refusal> {
         let to = ordinals.end;
         let mut out = Vec::new();
         let mut blocked = None;
@@ -752,8 +766,8 @@ impl Runner {
             // The read serializer, so bytes, run envelopes and digests cannot drift
             // between `session.read` and `session.history`. History entries carry no
             // run stamp or display facts, but do carry the display marks of the send that
-            // wrote them, and its sender where the runner declares `message_senders`; a
-            // display row takes its run's stamp separately.
+            // wrote them, and its sender where the runner declares `message_senders`. The
+            // internal read for display rows also supplies the runner-entry provenance.
             let page = match self
                 .page(
                     reference,
@@ -823,11 +837,16 @@ impl Runner {
                     }
                 }
                 let role = message.role.clone().unwrap_or_default();
+                let runner_entry = message.runner_entry.clone();
                 let entry = HistoryEntry::from_read(message)
                     .ok_or_else(|| Refusal::transient("history entry has no creation time"))?;
                 #[cfg(test)]
                 PROBE.with(|probe| probe.borrow_mut().entries += 1);
-                out.push((entry, role));
+                out.push(HistoryRead {
+                    entry,
+                    role,
+                    runner_entry,
+                });
             }
         }
         Ok((out, blocked))

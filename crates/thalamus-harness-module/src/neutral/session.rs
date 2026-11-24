@@ -444,6 +444,7 @@ pub struct Compaction {
     setups: Mutex<HashMap<String, (String, bool)>>,
     /// Host-part support fixed by each session's Setup in this process, never stored.
     host_parts: Mutex<HashMap<String, bool>>,
+    host_frames: Mutex<HashMap<String, bool>>,
     /// Whether each session's provider declared at its Setup in this process that it takes
     /// entries whose part numbers can't be placed, served without them
     /// (`compaction-numbers-unknown/v1`). Never stored: the contract has the runner read
@@ -486,6 +487,7 @@ impl Compaction {
             statement_seqs: Mutex::new(HashMap::new()),
             setups: Mutex::new(HashMap::new()),
             host_parts: Mutex::new(HashMap::new()),
+            host_frames: Mutex::new(HashMap::new()),
             numbers_unknown: Mutex::new(HashMap::new()),
             provider_reads: std::sync::RwLock::new(None),
             wakes: Mutex::new(HashSet::new()),
@@ -611,6 +613,15 @@ impl Compaction {
         self.host_parts
             .lock()
             .expect("host parts")
+            .get(session_ref)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn host_frames_declared(&self, session_ref: &str) -> bool {
+        self.host_frames
+            .lock()
+            .expect("host frames")
             .get(session_ref)
             .copied()
             .unwrap_or(false)
@@ -812,6 +823,11 @@ impl Compaction {
             )
             .await
             .unwrap_or(false);
+        // Take a fresh answer on every Setup, including one after a provider restart.
+        let host_frames = route
+            .provides(cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES)
+            .await
+            .unwrap_or(false);
         let numbers_unknown = self
             .declares(
                 &facts.provider,
@@ -873,6 +889,10 @@ impl Compaction {
             .lock()
             .expect("host parts")
             .insert(session_ref.to_owned(), host_parts);
+        self.host_frames
+            .lock()
+            .expect("host frames")
+            .insert(session_ref.to_owned(), host_frames);
         self.numbers_unknown
             .lock()
             .expect("numbers unknown")
@@ -1682,6 +1702,8 @@ impl Compaction {
                 let was_dirty = stored.outbox.dirty;
                 let entries =
                     super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
+                let entries =
+                    super::host_frames_as_declared(entries, self.host_frames_declared(session_ref));
                 // A provider refused a read to ask again later is owed one notice once the
                 // runner can answer it, even when nothing changed ([`Self::wake`]).
                 let wake = self.wakes.lock().expect("wakes").contains(session_ref);
@@ -2624,6 +2646,8 @@ impl Compaction {
             .load(session_ref)
             .map_err(|e| Refusal::new("internal", e, None))?;
         let entries = super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
+        let entries =
+            super::host_frames_as_declared(entries, self.host_frames_declared(session_ref));
         let Some(served) = super::serve::serve(
             caller,
             method,

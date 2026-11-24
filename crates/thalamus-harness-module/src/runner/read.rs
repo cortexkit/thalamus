@@ -734,6 +734,7 @@ pub(super) struct Beside {
     pub(super) tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
     host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
+    host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
 }
 
 pub(super) fn claude_denied(call: &crate::bridge::shim_v4::ToolCallFacts) -> bool {
@@ -788,6 +789,10 @@ pub(super) struct Entry<'a> {
     /// display facts and the runner's switch is on (`runner::host_parts`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner_entry: Option<cortexkit_role_llm_runner::display::RunnerEntry>,
     /// When the host recorded an assistant message's finish, served only when the read
     /// asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1375,6 +1380,10 @@ impl Runner {
                 notices: beside.notices,
                 tool_times: beside.tool_times,
                 host_parts: beside.host_parts,
+                host_frame: beside.host_frame,
+                runner_entry: (options.display_facts || options.display_rows)
+                    .then(|| stored.runner_entry())
+                    .flatten(),
                 completed_at: completed_at.or(beside.completed_at),
                 created_at,
                 message: exposed.as_deref().unwrap_or(&row.raw),
@@ -1763,11 +1772,17 @@ impl Runner {
     ) -> Result<Beside, Refusal> {
         let mut beside = Beside::default();
         let mut sent = false;
-        // Claude Code's mid-turn message for a steer reads as its sender's own message
-        // (`steer_rows`): a user entry with that send's facts.
+        // A recorded steer reads as its sender's own message even without display facts.
         let steer = self.steer_row(session_ref, session, role, mid, message)?;
-        if steer.is_some() {
+        if let Some(steer) = &steer {
             beside.role = Some("user");
+            if options.display_facts {
+                let codec = super::store::entry_codec::for_session(session)
+                    .map_err(|_| Refusal::transient("host display projection unavailable"))?;
+                let row = steer.project(codec.profile(), message, None)?;
+                beside.host_parts = super::steer_rows::SteerRow::host_parts(&row);
+                beside.host_frame = row.host_frame;
+            }
         }
         if (options.display_facts || options.senders || options.marks)
             && (role == "user" || steer.is_some())
@@ -1793,7 +1808,10 @@ impl Runner {
         if !options.display_facts {
             return Ok(beside);
         }
-        beside.host_parts = self.host_parts_of(session_ref, session, mid, role, message, sent)?;
+        if beside.host_frame.is_none() {
+            beside.host_parts =
+                self.host_parts_of(session_ref, session, mid, role, message, sent)?;
+        }
         if session.harness == crate::claude_code::HARNESS {
             let facts = self.claude_display_facts(session_ref, mid)?;
             let unanswered = self.claude_unanswered(session_ref, mid, &facts)?;
@@ -2085,6 +2103,10 @@ impl Runner {
             notices: beside.notices,
             tool_times: beside.tool_times,
             host_parts: beside.host_parts,
+            host_frame: beside.host_frame,
+            runner_entry: (display_facts || options.display_rows)
+                .then(|| stored.runner_entry())
+                .flatten(),
             completed_at: completed_at.or(beside.completed_at),
             created_at,
             message: &placeholder,
@@ -2112,6 +2134,12 @@ impl Runner {
                 Some(json!({"limit": DESCRIPTOR_MESSAGE_MAX, "subject": {"kind": "message", "session": session_ref, "ordinal": ordinal}})),
             )
         })?;
+        if entry.host_frame.is_some() && served["content"] != base["content"] {
+            // A descriptor can replace an oversized text part. Its bytes no longer
+            // prove the wrapper, so don't publish a frame or its derived host keys.
+            entry.host_frame = None;
+            entry.host_parts.clear();
+        }
         let message =
             serde_json::value::to_raw_value(&served).map_err(|_| unreadable("entry_not_json"))?;
         entry.message = &message;

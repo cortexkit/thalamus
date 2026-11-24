@@ -42,6 +42,8 @@ pub struct Known {
     /// Raw journal-derived host facts, keyed as the served message's parts are. Each
     /// host's entry mapping chooses which facts belong on its compaction entries.
     pub host_parts: HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>,
+    /// Verified wrappers matched to a durable send, keyed by native message id.
+    pub host_frames: HashMap<String, cortexkit_role_llm_runner::attribution::HostFrame>,
     /// Message ids written by a runner send, including sends made before sender facts
     /// were recorded. Their words are never inferred to be a host continuation.
     pub sent: std::collections::HashSet<String>,
@@ -138,4 +140,17 @@ pub fn host_parts_as_declared(entries: &[Entry], declared: bool) -> std::borrow:
         entry.host_parts.clear();
     }
     std::borrow::Cow::Owned(legacy)
+}
+
+/// Apply the provider's independent host-frame declaration before measuring reply bytes.
+fn host_frames_as_declared(
+    mut entries: std::borrow::Cow<'_, [Entry]>,
+    declared: bool,
+) -> std::borrow::Cow<'_, [Entry]> {
+    if !declared && entries.iter().any(|entry| entry.host_frame.is_some()) {
+        for entry in entries.to_mut() {
+            entry.host_frame = None;
+        }
+    }
+    entries
 }

@@ -25,6 +25,7 @@ mod account_wait;
 mod aft_notices;
 mod agent_streams;
 mod attest;
+pub(super) use pages::private as sample_has_private_data;
 mod cache_ttl;
 mod child;
 mod compaction;
