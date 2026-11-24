@@ -45,6 +45,7 @@ use thalamus_harness_opencode::{
     v2::Client,
 };
 
+mod attachments;
 mod drain;
 pub mod driver;
 pub mod endpoint;
@@ -758,6 +759,19 @@ struct Attached {
 }
 
 /// How a content read reaches a running server: through its holder, or, for a test whose
+#[cfg(test)]
+thread_local! {
+    static NATIVE_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Attached {
+    fn names(&self, native: &str) -> bool {
+        #[cfg(test)]
+        NATIVE_COMPARISONS.with(|count| count.set(count.get() + 1));
+        self.session.0 == native
+    }
+}
+
 /// reads go to a stand-in server, directly.
 #[derive(Clone)]
 pub(crate) enum Reach {
@@ -884,7 +898,7 @@ pub struct Opencode2Host {
     shut_down: std::sync::atomic::AtomicBool,
     /// How the watcher keeps the server up; tests shorten it.
     watch: Mutex<Watch>,
-    attached: Mutex<BTreeMap<String, Attached>>,
+    attached: Mutex<attachments::Attachments>,
     /// Whether the driver has taken its first catch-up snapshot of `attached`. Both
     /// the snapshot and a new binding's check use the `attached` lock.
     caught_up: std::sync::atomic::AtomicBool,
@@ -1360,7 +1374,7 @@ impl Opencode2Host {
             wanted: std::sync::atomic::AtomicBool::new(false),
             shut_down: std::sync::atomic::AtomicBool::new(false),
             watch: Mutex::new(Watch::default()),
-            attached: Mutex::new(BTreeMap::new()),
+            attached: Mutex::default(),
             caught_up: std::sync::atomic::AtomicBool::new(false),
             transcripts: tokio::sync::Mutex::new(Transcripts::default()),
             limits: Mutex::new(BTreeMap::new()),
@@ -2655,8 +2669,7 @@ impl Opencode2Host {
         self.attached
             .lock()
             .unwrap()
-            .iter()
-            .find(|(_, attached)| attached.session.0 == native)
+            .by_native(native)
             .map(|(key, attached)| (key.clone(), attached.reference.clone()))
     }
 
@@ -2717,6 +2730,10 @@ impl Opencode2Host {
             return None;
         }
         held.record.host.as_ref()?.launched_at_ms
+    fn is_hosted(&self, native: &str) -> bool {
+        self.attached.lock().unwrap().contains_native(native)
+    }
+
     }
 
     /// Fork answers on this server's sessions.

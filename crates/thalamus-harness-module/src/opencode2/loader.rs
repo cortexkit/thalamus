@@ -33,9 +33,8 @@ impl Opencode2Host {
             .attached
             .lock()
             .unwrap()
-            .values()
-            .find(|s| s.session.0 == session)
-            .map(|s| s.directory.clone());
+            .by_native(session)
+            .map(|(_, s)| s.directory.clone());
         attached.or_else(|| {
             let flight = self.forks.flight(session)?;
             self.runner

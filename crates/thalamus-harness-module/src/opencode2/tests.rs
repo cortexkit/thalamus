@@ -783,6 +783,67 @@ fn an_existing_session_gets_one_startup_wake_in_either_order() {
     assert!(!late.attach_session("new-key", binding(), true));
 }
 
+#[test]
+fn looking_up_a_native_session_does_not_visit_unrelated_attachments() {
+    let root = tempfile::tempdir().unwrap();
+    let host = super::prompt_tests::host(root.path(), false);
+    let attachment = |native: String, reference: String| Attached {
+        session: SessionId(native),
+        reference,
+        directory: "/project".into(),
+    };
+    for n in 0..100 {
+        host.attach_session(
+            &format!("key-{n:03}"),
+            attachment(format!("ses_{n:03}"), format!("reference-{n:03}")),
+            false,
+        );
+    }
+    host.attach_session(
+        "zz-target",
+        attachment("ses_target".into(), "ref".into()),
+        false,
+    );
+    NATIVE_COMPARISONS.with(|count| count.set(0));
+    assert!(host.hosted("ses_missing").is_none());
+    assert_eq!(
+        host.hosted("ses_target"),
+        Some(("zz-target".into(), "ref".into()))
+    );
+    NATIVE_COMPARISONS.with(|count| {
+        assert!(
+            count.get() <= 1,
+            "two lookups inspected {} attachments",
+            count.get()
+        );
+    });
+    assert!(host.is_hosted("ses_target"));
+    host.attach_session(
+        "aa-alias",
+        attachment("ses_target".into(), "alias".into()),
+        false,
+    );
+    assert_eq!(
+        host.hosted("ses_target"),
+        Some(("aa-alias".into(), "alias".into()))
+    );
+    host.attach_session(
+        "aa-alias",
+        attachment("ses_other".into(), "new".into()),
+        false,
+    );
+    assert_eq!(
+        host.hosted("ses_target"),
+        Some(("zz-target".into(), "ref".into()))
+    );
+    host.attached.lock().unwrap().remove("zz-target");
+    assert!(!host.is_hosted("ses_target"));
+    assert_eq!(
+        host.hosted("ses_other"),
+        Some(("aa-alias".into(), "new".into()))
+    );
+}
+
 /// Stopping or deleting a session drops the transcript the host kept for it.
 #[tokio::test]
 async fn a_stopped_or_deleted_session_leaves_no_kept_transcript() {

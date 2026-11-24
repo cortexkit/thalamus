@@ -398,7 +398,7 @@ impl Driver {
             self.recover_all(client).await;
             return;
         };
-        if self.host.hosted(native).is_none() {
+        if !self.host.is_hosted(native) {
             return;
         }
         if !self.reconcile(client, native).await {
@@ -1444,7 +1444,7 @@ async fn follow(driver: Weak<Driver>) {
                 let Some(session) = event_session(&event) else {
                     continue;
                 };
-                if current.host.hosted(session).is_some() {
+                if current.host.is_hosted(session) {
                     current.event(session, &event);
                 }
             }
