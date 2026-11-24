@@ -2,7 +2,7 @@ use super::*;
 use crate::runner::{
     stand_in::{fixture, owner, Fixture},
     tests::send as send_params,
-    Delivered, NotDelivered,
+    Delivered, NotDelivered, SessionRecord,
 };
 use crate::session_events::{Bus, Notice};
 use serde_json::Value;

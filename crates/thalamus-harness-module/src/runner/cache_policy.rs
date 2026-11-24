@@ -325,15 +325,17 @@ impl Runner {
         {
             return Some(model);
         }
-        self.session(session_ref)
+        // Only the head selection, not the whole record: this is asked for every settled
+        // tool call of a session whose cache was touched.
+        self.store
+            .snapshot(session_ref, |tx| {
+                tx.session_projection::<(Option<super::head_selection::Choice>, serde::de::IgnoredAny)>(
+                    &["$.head_selection.current", "$.lineage"],
+                )
+            })
             .ok()
             .flatten()
-            .and_then(|session| {
-                session
-                    .head_selection
-                    .current
-                    .map(|choice| choice.run_model())
-            })
+            .and_then(|(current, _)| current.map(|choice| choice.run_model()))
     }
 
     /// Drops the session's cache facts, once it ended or expired: no later request can

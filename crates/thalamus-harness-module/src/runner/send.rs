@@ -790,7 +790,13 @@ impl Runner {
         send: &SendRecord,
         run: Option<&RunRecord>,
     ) -> Value {
-        reply_for(session, send, run, self.handed(send))
+        reply_for(
+            &session.harness,
+            &session.baseline,
+            send,
+            run,
+            self.handed(send),
+        )
     }
 
     /// Whether the send's prompt has left the ledger for the host: handed over, landed
@@ -4316,13 +4322,16 @@ mod launch_refusal_tests {
 /// Whether a `pending` reply in `session` names the send's `submission_id`: exactly when
 /// its harness declares `retract`, the one use of the id (llm-runner §9). Later answers
 /// report the delivery and its run, never the submission.
-fn names_submission(session: &SessionRecord) -> bool {
-    crate::runner::declares_group(&session.harness, groups::RETRACT)
+fn names_submission(harness: &str) -> bool {
+    crate::runner::declares_group(harness, groups::RETRACT)
 }
 
 /// The stored send-status projection, shared by status reads and transactional notices.
+/// Of the session it reads only its harness and baseline, so a notice can be built
+/// without decoding the session's whole record.
 pub(super) fn reply_for(
-    session: &SessionRecord,
+    harness: &str,
+    baseline: &Baseline,
     send: &SendRecord,
     run: Option<&RunRecord>,
     handed: bool,
@@ -4341,7 +4350,7 @@ pub(super) fn reply_for(
             reply = reply.with_run_id(&send.run_id);
         }
         if send.first {
-            reply = reply.with_baseline(session.baseline.clone());
+            reply = reply.with_baseline(baseline.clone());
         }
         return serde_json::to_value(reply).expect("send reply is JSON");
     }
@@ -4362,11 +4371,11 @@ pub(super) fn reply_for(
             || awaiting_ordered_steer)
     {
         let mut reply = json!({"state": "pending"});
-        if names_submission(session) {
+        if names_submission(harness) {
             reply["submission_id"] = json!(Runner::submission_id(send));
         }
         if send.first {
-            reply["baseline"] = json!(session.baseline);
+            reply["baseline"] = json!(baseline);
         }
         return reply;
     }
@@ -4381,7 +4390,7 @@ pub(super) fn reply_for(
         Some(run) if run.state == "pending" => {
             let reply = SendReply::new(cortexkit_role_llm_runner::send::states::PENDING)
                 .with_run_id(&run.run_id);
-            if names_submission(session) {
+            if names_submission(harness) {
                 reply.with_submission_id(Runner::submission_id(send))
             } else {
                 reply
@@ -4405,7 +4414,7 @@ pub(super) fn reply_for(
         }
     }
     if send.first {
-        reply = reply.with_baseline(session.baseline.clone());
+        reply = reply.with_baseline(baseline.clone());
     }
     serde_json::to_value(reply).expect("send reply is JSON")
 }

@@ -1040,8 +1040,44 @@ impl DisplayState {
 /// Whether a session's live model text is cleaned of tag markers: the same rule that
 /// sets a stored reply's cleaning bit (the session renders tags and does not answer its
 /// structured output as final text).
-fn cleans_model_text(record: &SessionRecord) -> bool {
-    record.cleans_replies()
+fn cleans_model_text(members: &IntakeMembers, tags_moved: bool) -> bool {
+    super::cleans_replies(
+        members.render_tags.unwrap_or(false) && !tags_moved,
+        members.compaction.is_some(),
+        members.frozen.as_deref().unwrap_or(&Map::new()),
+    )
+}
+
+/// The members of a session record live-text intake needs. A host streams a reply as
+/// many small batches, each taken under the session lock, so decoding the whole record
+/// (a head's holds its plan, hundreds of kilobytes) for each one would stretch every
+/// batch's hold by the size of the plan. Members absent from the record read as null,
+/// hence the options.
+#[derive(serde::Deserialize)]
+struct IntakeMembers {
+    lineage: String,
+    harness: String,
+    expired_at: Option<u64>,
+    render_tags: Option<bool>,
+    compaction: Option<serde::de::IgnoredAny>,
+    frozen: Option<super::Shared<Map<String, Value>>>,
+    project_root: String,
+    /// The host session id, which decides whether the session moved here without its
+    /// tag ledger ([`Runner::tags_moved`]).
+    native_id: Option<String>,
+}
+
+impl IntakeMembers {
+    const PATHS: &'static [&'static str] = &[
+        "$.lineage",
+        "$.harness",
+        "$.expired_at",
+        "$.render_tags",
+        "$.compaction",
+        "$.frozen",
+        "$.project_root",
+        "$.host.native_id",
+    ];
 }
 
 /// How many trailing characters, from a `§` to the end of the text, may still be a tag
@@ -1862,19 +1898,28 @@ impl Runner {
                 events = batch.batch.len(), "live event intake waited for the session lock");
         }
         let record = self
-            .session(session)
+            .store
+            .snapshot(session, |tx| {
+                tx.session_projection::<IntakeMembers>(IntakeMembers::PATHS)
+            })
             .map_err(super::window::unreadable!())?
             .ok_or("unknown_session")?;
         if record.expired_at.is_some() {
             return Err("expired");
         }
+        let tags_moved = match &record.native_id {
+            Some(native_id) => self
+                .tags_moved(&record.harness, &record.project_root, native_id)
+                .map_err(super::window::unreadable!())?,
+            None => false,
+        };
         if !batch.batch.is_empty() || batch.gap {
             self.host_activity(session);
         }
         // Every host sends canonical frames (`{kind, event}`): Pi's extension, and the
         // OpenCode 2 driver and the Claude Code host from their own streams. OpenCode 1's
         // plugin was the only one that sent its own events in its own shape.
-        self.ingest_canonical(session, &record, batch)
+        self.ingest_canonical(session, &record, tags_moved, batch)
     }
 
     /// Take a batch of canonical frames (`{kind, event}`) from an extension that reports
@@ -1924,7 +1969,8 @@ impl Runner {
     fn ingest_canonical(
         &self,
         session: &str,
-        record: &SessionRecord,
+        record: &IntakeMembers,
+        tags_moved: bool,
         batch: crate::bridge::shim_v4::EventBatch,
     ) -> Result<(), &'static str> {
         if batch.gap {
@@ -2013,7 +2059,7 @@ impl Runner {
                 .map_err(super::window::unreadable!())?;
             let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
             let state = states.entry(session.to_owned()).or_default();
-            state.clean_text = cleans_model_text(record);
+            state.clean_text = cleans_model_text(record, tags_moved);
             for event in shown {
                 state.canonical(event);
             }

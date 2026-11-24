@@ -119,6 +119,8 @@ mod tests_isolation;
 #[cfg(test)]
 mod tests_length_refusal;
 #[cfg(test)]
+mod tests_runner_costs;
+#[cfg(test)]
 mod tests_sweep_cost;
 #[cfg(test)]
 mod tests_sweep_sets;
@@ -3428,23 +3430,29 @@ impl Runner {
             .snapshot(session_ref, |tx| tx.session::<SessionRecord>())?;
         if let Some(record) = &mut record {
             if let Some(host) = &record.host {
-                // A version-one move did not carry the source's tag ledger. Tags
-                // assigned on this destination, including older local rows, cannot
-                // establish which addresses the model already saw on the source.
-                // An agent-data import marks the moved session by its agent-data
-                // reference, so the lookup uses that frozen reference, not this
-                // runner session's own key.
-                let reference = thalamus_harness::frozen_ref::frozen_ref(
-                    &record.harness,
-                    &record.project_root,
-                    &host.native_id.0,
-                );
-                if self.store.moved_tags(&reference)? {
+                if self.tags_moved(&record.harness, &record.project_root, &host.native_id.0)? {
                     record.render_tags = false;
                 }
             }
         }
         Ok(record)
+    }
+
+    /// Whether a session with this host session moved here without its source's tag
+    /// ledger, which turns its tag rendering off ([`Runner::session`]).
+    pub(crate) fn tags_moved(
+        &self,
+        harness: &str,
+        project_root: &str,
+        native_id: &str,
+    ) -> Result<bool, Refusal> {
+        // A version-one move did not carry the source's tag ledger. Tags assigned on
+        // this destination, including older local rows, cannot establish which
+        // addresses the model already saw on the source. An agent-data import marks the
+        // moved session by its agent-data reference, so the lookup uses that frozen
+        // reference, not this runner session's own key.
+        let reference = thalamus_harness::frozen_ref::frozen_ref(harness, project_root, native_id);
+        Ok(self.store.moved_tags(&reference)?)
     }
 
     /// The bound session's record, after the caller passed the owner check.

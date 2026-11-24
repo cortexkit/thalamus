@@ -1,6 +1,6 @@
 //! Transactional send-status notices. The outbox is shared with routing facts, but
 //! session sequence numbers live separately so pruning acknowledged notices cannot reuse an id.
-use super::{send, store::Tx, RunRecord, SendRecord, SendState, SessionRecord};
+use super::{send, store::Tx, Baseline, RunRecord, SendRecord, SendState};
 use crate::session_events::Notice;
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -47,16 +47,23 @@ fn wire_id(send: &SendRecord) -> String {
         .unwrap_or_else(|| send.send_id.clone())
 }
 
-/// What every send of one session reads alike to build its notice: the session's record
-/// and each send's run, each read once for a whole batch. A run that changes marks all of
-/// its sends (`Tx::flush`), and a long turn's run carries hundreds of sends (tool results
-/// they rode), so reading the session record per send made every write to such a run
-/// decode a record of several hundred kilobytes that many times, holding the store's
-/// writer for a quarter of a second.
+/// What every send of one session reads alike to build its notice: the session's harness
+/// and baseline, and each send's run without its tool calls, each read once for a whole
+/// batch. A run that changes marks all of its sends (`Tx::flush`), and a long turn's run
+/// carries hundreds of sends (tool results they rode), so this is read on every write to
+/// a run, inside the store's writer. Neither the whole session record (a head's holds its
+/// plan, several hundred kilobytes) nor the run's calls are read: a notice uses neither.
 #[derive(Default)]
 struct Shared {
-    session: Option<Option<SessionRecord>>,
+    session: Option<Option<NoticeSession>>,
     runs: HashMap<String, Option<RunRecord>>,
+}
+
+/// The members of a session record a send's notice reads ([`send::reply_for`]).
+#[derive(serde::Deserialize)]
+struct NoticeSession {
+    harness: String,
+    baseline: Baseline,
 }
 
 /// Record the notices of `ids`, sends of the transaction's session, in that order.
@@ -95,13 +102,14 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
         return Ok(());
     }
     if shared.session.is_none() {
-        shared.session = Some(tx.session::<SessionRecord>()?);
+        shared.session =
+            Some(tx.session_projection::<NoticeSession>(&["$.harness", "$.baseline"])?);
     }
     let Some(Some(session)) = &shared.session else {
         return Ok(());
     };
     if !shared.runs.contains_key(&send.run_id) {
-        let run = tx.run(&send.run_id)?;
+        let run = tx.run_summary(&send.run_id)?;
         shared.runs.insert(send.run_id.clone(), run);
     }
     let run = shared.runs[&send.run_id].as_ref();
@@ -116,7 +124,7 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
     let reply = if send.state == SendState::Retracted {
         json!({"state":"retracted"})
     } else {
-        send::reply_for(session, &send, run, handed)
+        send::reply_for(&session.harness, &session.baseline, &send, run, handed)
     };
     // The ledger can change before the runner reconciles delivery into send status.
     // These are useful wakeups too, without changing when send_status exposes delivery.

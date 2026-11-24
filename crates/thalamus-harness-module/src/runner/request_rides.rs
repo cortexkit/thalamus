@@ -254,7 +254,7 @@ fn ride_plan(
 /// `notes_supported` says whether the request's model takes turn notes, which decides the
 /// mode of a send that may go as one; `boundary` is the request's boundary.
 fn waiting_for_a_result(
-    session: &SessionRecord,
+    lineage: &str,
     sends: &[SendRecord],
     notes_supported: bool,
     describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
@@ -265,7 +265,7 @@ fn waiting_for_a_result(
         .iter()
         .enumerate()
         .filter(|(_, send)| {
-            send.lineage == session.lineage
+            send.lineage == lineage
                 && send.state == SendState::Accepted
                 && send.delivery.is_empty()
                 && send.prompt.is_some()
@@ -303,20 +303,26 @@ impl Runner {
     /// for the first time, on a model that takes turn notes or not: what
     /// [`Self::land_request_rides`] would find to land at such a request now.
     pub(crate) fn send_waits_for_a_result(&self, session_ref: &str) -> Result<bool, Error> {
-        let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
-            return Ok(false);
-        };
+        // Asked for every settled tool call: the live sends come first, as most calls
+        // find none, and then only the two members of the session's record the check
+        // reads, not the whole record (a head's holds its plan).
         let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         if sends.is_empty() {
             return Ok(false);
         }
+        let Some((lineage, harness)) = self.store.read(session_ref, |tx| {
+            tx.session_projection::<(String, String)>(&["$.lineage", "$.harness"])
+        })?
+        else {
+            return Ok(false);
+        };
         let boundary = Boundary::default()
             .with_tool_result()
             .with_run_in_progress();
-        let describe = self.delivery_describe(&session.harness);
+        let describe = self.delivery_describe(&harness);
         let now = self.now();
         Ok([false, true].into_iter().any(|notes| {
-            !waiting_for_a_result(&session, &sends, notes, &describe, boundary, now).is_empty()
+            !waiting_for_a_result(&lineage, &sends, notes, &describe, boundary, now).is_empty()
         }))
     }
 
@@ -624,8 +630,14 @@ impl Runner {
         let describe = self.delivery_describe(&session.harness);
         // Only sends still waiting can land.
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
-        let waiting =
-            waiting_for_a_result(session, &sends, notes_supported, &describe, boundary, now);
+        let waiting = waiting_for_a_result(
+            &session.lineage,
+            &sends,
+            notes_supported,
+            &describe,
+            boundary,
+            now,
+        );
         if waiting.is_empty() {
             return Ok(false);
         }

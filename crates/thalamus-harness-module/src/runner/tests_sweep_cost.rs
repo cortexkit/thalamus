@@ -193,6 +193,45 @@ pub(super) fn count_work<T>(name: &str, read: impl FnOnce() -> T) -> (T, usize) 
     (value, profile.counts.get(name).copied().unwrap_or(0))
 }
 
+/// The whole session records `read` decoded on this thread, and the bytes of every
+/// session read it decoded (whole records and projections alike).
+pub(super) fn session_decodes<T>(read: impl FnOnce() -> T) -> (T, usize, usize) {
+    PROFILE.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Profile::default());
+    });
+    let value = read();
+    let (records, bytes) = session_profile();
+    (value, records, bytes)
+}
+
+/// [`session_decodes`] for a future, which must run on this thread.
+pub(super) async fn session_decodes_async<F: std::future::Future>(
+    read: F,
+) -> (F::Output, usize, usize) {
+    PROFILE.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Profile::default());
+    });
+    let value = read.await;
+    let (records, bytes) = session_profile();
+    (value, records, bytes)
+}
+
+fn session_profile() -> (usize, usize) {
+    let profile = PROFILE.with_borrow_mut(|slot| slot.take().unwrap());
+    let records = profile
+        .decodes
+        .iter()
+        .filter(|(name, _)| name.ends_with("::SessionRecord"))
+        .map(|(_, (count, _))| count)
+        .sum();
+    (
+        records,
+        profile.decodes.values().map(|(_, bytes)| bytes).sum(),
+    )
+}
+
 pub(super) fn cache_hits<T>(read: impl FnOnce() -> T) -> (T, usize) {
     count_work("session projection cache hit", read)
 }

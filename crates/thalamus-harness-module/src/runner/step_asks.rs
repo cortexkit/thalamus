@@ -94,7 +94,7 @@ impl Runner {
             Ok(false) => {}
             Err(_) => return Some("unknown"),
         }
-        self.session_asks(session_ref)
+        self.session_asks(session_ref, None)
     }
 
     /// Why the first model request of the run a prompt starts must ask the module, when
@@ -104,7 +104,7 @@ impl Runner {
     /// `None` when the run starts with nothing to do at its first request, which then
     /// appends the prompt to the session's last request like any other.
     pub(crate) fn run_start_asks(&self, session_ref: &str) -> Option<&'static str> {
-        match self.session(session_ref) {
+        let managed = match self.session(session_ref) {
             Ok(Some(session)) => {
                 if self.run_start_owes_plan(session_ref, &session.change) {
                     return Some("plan");
@@ -123,10 +123,11 @@ impl Runner {
                         Err(_) => return Some("unknown"),
                     }
                 }
+                session.compaction.is_some()
             }
             Ok(None) | Err(_) => return Some("unknown"),
-        }
-        self.session_asks(session_ref)
+        };
+        self.session_asks(session_ref, Some(managed))
     }
 
     /// Whether a pending plan change has work at a run's first request: it applies there
@@ -189,14 +190,23 @@ impl Runner {
     }
 
     /// What makes the session's next request ask whether or not it carries a tool
-    /// result.
-    fn session_asks(&self, session_ref: &str) -> Option<&'static str> {
+    /// result. `managed` is whether the session's plan names a compaction provider, when
+    /// the caller already read its record.
+    fn session_asks(&self, session_ref: &str, managed: Option<bool>) -> Option<&'static str> {
         if let Some(compaction) = self.compaction() {
             // A session whose plan names a compaction provider is set up again by each
-            // module instance, at the first step that instance answers.
-            let managed = match self.session(session_ref) {
-                Ok(session) => session.is_some_and(|session| session.compaction.is_some()),
-                Err(_) => return Some("unknown"),
+            // module instance, at the first step that instance answers. Asked for every
+            // settled tool call, so it reads that one member, not the whole record.
+            let managed = match managed {
+                Some(managed) => managed,
+                None => match self.store.read(session_ref, |tx| {
+                    tx.session_projection::<(Option<serde::de::IgnoredAny>, serde::de::IgnoredAny)>(
+                        &["$.compaction", "$.lineage"],
+                    )
+                }) {
+                    Ok(members) => members.is_some_and(|(compaction, _)| compaction.is_some()),
+                    Err(_) => return Some("unknown"),
+                },
             };
             if managed && !compaction.sessions.set_up_here(session_ref) {
                 return Some("setup");
