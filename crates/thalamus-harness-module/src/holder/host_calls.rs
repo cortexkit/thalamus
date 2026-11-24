@@ -623,17 +623,20 @@ impl HostControl {
     /// host sent while the holder wasn't reading are lost, so whoever reads past the break
     /// must read the host's state in full.
     pub async fn follow_events(&self, path: &str, mut event: impl FnMut(Option<String>)) {
-        let mut connected_before = false;
+        let mut catch_up = false;
         loop {
-            match self
-                .send("GET", path, None, Some("text/event-stream"), false)
-                .await
+            // Headers can stall too, before there is a body to apply the idle bound to.
+            match tokio::time::timeout(
+                EVENTS_IDLE,
+                self.send("GET", path, None, Some("text/event-stream"), false),
+            )
+            .await
             {
-                Ok((response, _connection)) if response.status().is_success() => {
-                    if connected_before {
+                Ok(Ok((response, _connection))) if response.status().is_success() => {
+                    if catch_up {
                         event(None);
                     }
-                    connected_before = true;
+                    catch_up = true;
                     let mut body = response.into_body();
                     let mut lines = Lines::default();
                     let mut data: Vec<String> = Vec::new();
@@ -660,7 +663,9 @@ impl HostControl {
                         });
                     }
                 }
-                Ok(_) | Err(_) => {}
+                // Even the first subscription may have missed events while it stalled.
+                Err(_) => catch_up = true,
+                Ok(_) => {}
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -737,6 +742,61 @@ fn announced(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::Lines;
+
+    #[tokio::test]
+    async fn a_subscription_stalled_before_headers_reconnects_with_a_gap() {
+        use super::{HostControl, EVENTS_IDLE};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn subscription(listener: &TcpListener) -> TcpStream {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"GET /api/event HTTP/1.1\r\n"));
+            socket
+        }
+
+        async fn publish(mut socket: TcpStream) {
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ndata: ok\n\n")
+                .await
+                .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = HostControl::reaching(listener.local_addr().unwrap().to_string());
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let follow = tokio::spawn(async move {
+            control
+                .follow_events("/api/event", |event| send.send(event).unwrap())
+                .await;
+        });
+        publish(subscription(&listener).await).await;
+        assert_eq!(events.recv().await, Some(Some("ok".into())));
+
+        let mut stalled = subscription(&listener).await;
+        tokio::time::pause();
+        tokio::time::advance(EVENTS_IDLE).await;
+        tokio::time::resume();
+        let next = tokio::time::timeout(Duration::from_secs(3), subscription(&listener))
+            .await
+            .expect("a silent subscription must not block the next connection");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), stalled.read(&mut [0]))
+                .await
+                .expect("the old connection must close")
+                .unwrap(),
+            0
+        );
+        publish(next).await;
+        assert_eq!(events.recv().await, Some(None));
+        assert_eq!(events.recv().await, Some(Some("ok".into())));
+        follow.abort();
+    }
 
     /// One long event arriving in many small pieces, and many short events arriving in
     /// one piece, each cost work in proportion to their bytes: each byte is searched for a
