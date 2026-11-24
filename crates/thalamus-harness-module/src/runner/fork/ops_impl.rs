@@ -502,6 +502,7 @@ impl Runner {
         };
         for mut fork in records {
             let Some(host) = self.fork_host_of(&fork) else {
+                self.fork_retention_without_host(fork);
                 continue;
             };
             let forks = host.forks();
@@ -515,7 +516,9 @@ impl Runner {
                 }
                 // A question in flight at a restart carries on first, on its own claim and
                 // in the background, since its turn may run for minutes: this fork is
-                // finished by a later pass, once that question is answered.
+                // finished by a later pass, once that question is answered. One recovery
+                // runs at a time, and one that failed (its host unreachable, say) waits
+                // before the next pass starts another.
                 let in_flight = self
                     .store
                     .read(&fork.session_ref, |tx| {
@@ -524,12 +527,17 @@ impl Runner {
                     .is_ok_and(|asks| asks.iter().any(|(_, ask)| ask.flight.is_some()));
                 if in_flight {
                     if let Some(runner) = self.self_ref.upgrade() {
-                        let fork = fork.clone();
-                        tokio::spawn(async move {
-                            if let Some(host) = runner.fork_host_of(&fork) {
-                                let _ = runner.fork_recover(host, &fork).await;
-                            }
-                        });
+                        if forks.recover_start(&fork.fork_id, now) {
+                            let fork = fork.clone();
+                            let forks = forks.clone();
+                            tokio::spawn(async move {
+                                let failed = match runner.fork_host_of(&fork) {
+                                    Some(host) => runner.fork_recover(host, &fork).await.is_err(),
+                                    None => false,
+                                };
+                                forks.recover_ended(&fork.fork_id, forks.now_ms(), failed);
+                            });
+                        }
                     }
                     continue;
                 }
@@ -577,6 +585,51 @@ impl Runner {
                     .store
                     .write(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
             }
+        }
+    }
+
+    /// [`Self::fork_retention`] for a fork whose host this module no longer serves (its
+    /// harness was disabled, say). A fork billed by payer rows alone keeps nothing on any
+    /// host, so with no question in flight it is finished and its records go after the
+    /// hour its answers are kept, as any other fork's do. A fork whose child session is on
+    /// the OpenCode 2 server, or with a question in flight, stays as it is: only its host
+    /// can delete the child, which the billing roots file declares until then, or carry
+    /// the question on.
+    fn fork_retention_without_host(&self, mut fork: ForkRecord) {
+        if !billed_by_rows(&fork.child) {
+            return;
+        }
+        let now = state::clock_ms();
+        if fork.finished_at_ms.is_none() {
+            if !fork.revoked && fork.finished_at(now).is_none() {
+                return;
+            }
+            let in_flight = self
+                .store
+                .read(&fork.session_ref, |tx| {
+                    tx.fork_asks::<AskRecord>(&fork.fork_id)
+                })
+                .map(|asks| asks.iter().any(|(_, ask)| ask.flight.is_some()));
+            if !matches!(in_flight, Ok(false)) {
+                return;
+            }
+            fork.finished_at_ms = Some(now);
+            fork.child_deleted = true;
+            if self
+                .store
+                .write(&fork.session_ref, |tx| {
+                    tx.put_fork(&fork.fork_id, &fork.child, &fork)
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+        let finished = fork.finished_at_ms.unwrap_or_default();
+        if now.saturating_sub(finished) >= ANSWERS_KEPT_MS {
+            let _ = self
+                .store
+                .write(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
         }
     }
 

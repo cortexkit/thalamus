@@ -1196,14 +1196,9 @@ async fn opencode_step_usage_does_not_queue_a_second_payer_row() {
     assert!(rig.payer_rows().is_empty());
 }
 
-/// A stored answer to a question asked without tool-aware fields is answered from the
-/// store before any other question's interrupted attempt is carried on: that attempt
-/// needs the OpenCode 2 server, which here can't be reached, and the stored answer
-/// doesn't. A reused ask id is refused the same way, without the server.
-#[tokio::test]
-async fn a_stored_legacy_answer_replays_while_another_asks_recovery_cannot_reach_the_host() {
-    let rig = Rig::new(false).await;
-    let legacy = |run_id: &str| AskRecord {
+/// A question asked without tool-aware fields, in flight under run `run_id`.
+fn legacy_in_flight(run_id: &str) -> AskRecord {
+    AskRecord {
         question: "Question?".into(),
         effort: None,
         policy: AskPolicy::default(),
@@ -1221,7 +1216,17 @@ async fn a_stored_legacy_answer_replays_while_another_asks_recovery_cannot_reach
             reports: BTreeMap::new(),
             calls: BTreeMap::new(),
         }),
-    };
+    }
+}
+
+/// A stored answer to a question asked without tool-aware fields is answered from the
+/// store before any other question's interrupted attempt is carried on: that attempt
+/// needs the OpenCode 2 server, which here can't be reached, and the stored answer
+/// doesn't. A reused ask id is refused the same way, without the server.
+#[tokio::test]
+async fn a_stored_legacy_answer_replays_while_another_asks_recovery_cannot_reach_the_host() {
+    let rig = Rig::new(false).await;
+    let legacy = legacy_in_flight;
     let put = |ask_id: &str, ask: &AskRecord| {
         rig.runner
             .store
@@ -1266,5 +1271,102 @@ async fn a_stored_legacy_answer_replays_while_another_asks_recovery_cannot_reach
     assert_eq!(
         ask("Another question?").await.unwrap_err().code,
         errors::ASK_ID_REUSE
+    );
+}
+
+/// Wait, at most 30 seconds, until `done` holds.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "{what} never happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The watcher carries on a question in flight at a restart before it finishes the fork.
+/// A recovery that failed, here because the OpenCode 2 server can't be reached, isn't
+/// started again on every pass: the next waits two seconds, as a failed child delete
+/// does.
+#[tokio::test]
+async fn a_failed_fork_recovery_waits_before_the_watcher_starts_another() {
+    let rig = Rig::new(false).await;
+    let mut fork = rig.fork.clone();
+    fork.revoked = true;
+    rig.runner
+        .store
+        .write(&fork.session_ref, |tx| {
+            tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
+            tx.put_fork_ask(&fork.fork_id, "ask-b", &legacy_in_flight("run-b"))
+        })
+        .unwrap();
+    rig.forks.set_test_now_ms(5_000_000);
+    rig.runner.fork_retention().await;
+    assert_eq!(rig.forks.test_recover_starts(), 1);
+    until("the first recovery ending", || {
+        !rig.forks.test_recovering(&fork.fork_id)
+    })
+    .await;
+    let still: AskRecord = rig
+        .runner
+        .store
+        .read(&fork.session_ref, |tx| tx.fork_ask(&fork.fork_id, "ask-b"))
+        .unwrap()
+        .unwrap();
+    assert!(still.flight.is_some(), "the recovery didn't fail");
+
+    for _ in 0..3 {
+        rig.runner.fork_retention().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        rig.forks.test_recover_starts(),
+        1,
+        "a failed recovery was started again at once"
+    );
+    rig.forks.set_test_now_ms(5_000_000 + 2_000);
+    rig.runner.fork_retention().await;
+    assert_eq!(rig.forks.test_recover_starts(), 2, "the wait is over");
+}
+
+/// A fork whose host the module no longer serves is still cleaned up when nothing of it
+/// is kept on a host: a Claude Code fork, billed by payer rows alone, on a runner with no
+/// Claude Code host, is finished once revoked, and its records go after the hour its
+/// answers are kept.
+#[tokio::test]
+async fn a_fork_whose_host_is_gone_finishes_and_goes_when_no_host_keeps_anything_of_it() {
+    let rig = Rig::new(false).await;
+    let record = |fork_id: &str, finished_at_ms: Option<u64>| -> ForkRecord {
+        serde_json::from_value(json!({
+            "fork_id": fork_id, "session_ref": rig.fork.session_ref,
+            "principal": "prefrontal-core", "head": "head",
+            "child": format!("{}{fork_id}", super::claude_code::SESSION_PREFIX),
+            "prepared_at_ms": 0, "active_at_ms": 0, "revoked": true,
+            "finished_at_ms": finished_at_ms,
+        }))
+        .unwrap()
+    };
+    let revoked = record("fork_revoked", None);
+    let finished = record("fork_finished", Some(1));
+    rig.runner
+        .store
+        .write(&rig.fork.session_ref, |tx| {
+            tx.put_fork(&revoked.fork_id, &revoked.child, &revoked)?;
+            tx.put_fork(&finished.fork_id, &finished.child, &finished)
+        })
+        .unwrap();
+    assert!(rig.runner.fork_host_of(&revoked).is_none());
+
+    rig.runner.fork_retention().await;
+    let read = |fork_id: &str| -> Option<ForkRecord> {
+        rig.runner
+            .store
+            .read(&rig.fork.session_ref, |tx| tx.fork(fork_id))
+            .unwrap()
+    };
+    let now_revoked = read("fork_revoked").expect("its answers are kept an hour");
+    assert!(now_revoked.finished_at_ms.is_some(), "{now_revoked:?}");
+    assert!(
+        read("fork_finished").is_none(),
+        "a fork finished over an hour ago was kept"
     );
 }

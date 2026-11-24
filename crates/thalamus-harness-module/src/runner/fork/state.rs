@@ -248,6 +248,11 @@ pub(crate) struct Forks {
     children: Mutex<HashMap<String, Arc<Flight>>>,
     /// Per fork: its child session's failed deletes ([`Forks::delete_failed`]).
     delete_retries: Mutex<HashMap<String, DeleteRetry>>,
+    /// Per fork: its carried-on questions' failed recoveries ([`Forks::recover_failed`]).
+    recover_retries: Mutex<HashMap<String, RecoverRetry>>,
+    /// For an in-process test: how many recoveries the watcher started.
+    #[cfg(test)]
+    test_recover_starts: AtomicU64,
     /// The forks whose answers were found to have no payer row to bill them by, so that
     /// is logged once per fork.
     unbilled: Mutex<std::collections::HashSet<String>>,
@@ -279,6 +284,15 @@ struct DeleteRetry {
 /// [`DELETE_RETRY_MAX_MS`].
 const DELETE_RETRY_FIRST_MS: u64 = 2_000;
 const DELETE_RETRY_MAX_MS: u64 = 300_000;
+
+/// A fork's question carried on from before a restart, whose recovery the watcher started
+/// or saw fail: started, it isn't started again until it ends; failed, it waits as a failed
+/// child delete does, so a host that keeps failing isn't asked once every pass.
+enum RecoverRetry {
+    /// Started; the wait after the failure before it, if one failed.
+    Running { last_wait_ms: Option<u64> },
+    Waiting { next_at_ms: u64, wait_ms: u64 },
+}
 
 impl Forks {
     pub(crate) fn effort_models(&self, host: &str) -> Vec<super::effort::RecordedModel> {
@@ -408,7 +422,71 @@ impl Forks {
                 return set;
             }
         }
-        test_clock_ms().unwrap_or_else(|| crate::now().0)
+        clock_ms()
+    }
+
+    /// Whether the watcher may start recovering fork `fork_id`'s questions carried on
+    /// from before a restart at `now`: none is running, and the wait after the last
+    /// failed one is over. Answers `true` once, marking it started until
+    /// [`Self::recover_ended`].
+    pub(crate) fn recover_start(&self, fork_id: &str, now: u64) -> bool {
+        let mut retries = self
+            .recover_retries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let last_wait_ms = match retries.get(fork_id) {
+            Some(RecoverRetry::Running { .. }) => return false,
+            Some(RecoverRetry::Waiting { next_at_ms, .. }) if now < *next_at_ms => return false,
+            Some(RecoverRetry::Waiting { wait_ms, .. }) => Some(*wait_ms),
+            None => None,
+        };
+        retries.insert(fork_id.to_owned(), RecoverRetry::Running { last_wait_ms });
+        #[cfg(test)]
+        self.test_recover_starts.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// The recovery [`Self::recover_start`] started for fork `fork_id` ended at `now`,
+    /// `failed` or not. A failed one waits two seconds before the next, twice as long
+    /// after each later failure, never more than five minutes.
+    pub(crate) fn recover_ended(&self, fork_id: &str, now: u64, failed: bool) {
+        let mut retries = self
+            .recover_retries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !failed {
+            retries.remove(fork_id);
+            return;
+        }
+        let wait_ms = match retries.get(fork_id) {
+            Some(RecoverRetry::Running {
+                last_wait_ms: Some(last),
+            }) => last.saturating_mul(2).min(DELETE_RETRY_MAX_MS),
+            _ => DELETE_RETRY_FIRST_MS,
+        };
+        retries.insert(
+            fork_id.to_owned(),
+            RecoverRetry::Waiting {
+                next_at_ms: now.saturating_add(wait_ms),
+                wait_ms,
+            },
+        );
+    }
+
+    /// For an in-process test: how many recoveries the watcher started.
+    #[cfg(test)]
+    pub(crate) fn test_recover_starts(&self) -> u64 {
+        self.test_recover_starts.load(Ordering::SeqCst)
+    }
+
+    /// For an in-process test: whether a recovery the watcher started for fork `fork_id`
+    /// is still running.
+    #[cfg(test)]
+    pub(crate) fn test_recovering(&self, fork_id: &str) -> bool {
+        matches!(
+            self.recover_retries.lock().unwrap().get(fork_id),
+            Some(RecoverRetry::Running { .. })
+        )
     }
 
     /// Whether fork `fork_id`'s child session may be tried for deletion at `now`: it never
@@ -507,6 +585,12 @@ impl Forks {
 /// so the case writes the file and the module reads it on every fork operation.
 #[cfg(feature = "test-support")]
 pub(crate) const TEST_CLOCK_FILE: &str = "THALAMUS_TEST_FORK_CLOCK_FILE";
+
+/// The forks' clock, in Unix milliseconds: the wall clock, or the time a test set
+/// ([`TEST_CLOCK_FILE`]). [`Forks::now_ms`] reads it unless an in-process test stopped it.
+pub(crate) fn clock_ms() -> u64 {
+    test_clock_ms().unwrap_or_else(|| crate::now().0)
+}
 
 /// The time a test set for the forks' clock ([`TEST_CLOCK_FILE`]); `None` outside test
 /// builds, and while the file is missing or holds no number.
