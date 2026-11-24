@@ -170,6 +170,32 @@ fn setup_resends_even_an_empty_transcript_with_unchanged_conditions() {
     }
 }
 
+#[test]
+fn a_new_setup_restarts_the_wire_notice_count() {
+    let mut outbox = Outbox::default();
+    outbox.set_up(Named::of(&[]));
+    let mut observed = Vec::new();
+    for count in [1, 2, 3] {
+        if count == 3 {
+            // The answer to notice 2 can still be in flight when the session sets up again.
+            outbox.set_up(Named::of(&entries(2, "x")));
+            assert_ne!(
+                outbox.answered(Some(NoticeAnswer::SetupRequired)),
+                After::Setup
+            );
+        }
+        outbox.wrote();
+        let notice = outbox
+            .next(&entries(count, "x"), None, conditions(), None, false)
+            .unwrap();
+        observed.push(serde_json::to_value(notice).unwrap()["seq"].clone());
+        if count == 1 {
+            outbox.answered(Some(NoticeAnswer::Received));
+        }
+    }
+    assert_eq!(observed, [1, 2, 1].map(serde_json::Value::from));
+}
+
 /// The first notice after a Setup is a delta (contract N6): the provider read the
 /// session's entries when it was set up, so the notice carries the conditions and only
 /// the entries newer than the one Setup named.

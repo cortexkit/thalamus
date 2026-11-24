@@ -161,6 +161,7 @@ impl Outbox {
     /// (`named`). The notice itself always goes, with the runner's conditions, since the
     /// provider holds none from this Setup.
     pub(super) fn set_up(&mut self, named: Named) {
+        self.seq = 0;
         self.sent_newest = named.newest;
         self.sent_context = None;
         self.sent_running = named.running;
