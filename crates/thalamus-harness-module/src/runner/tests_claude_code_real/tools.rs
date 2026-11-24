@@ -652,6 +652,74 @@ async fn real_claude_code_checks_a_runs_first_request_against_the_tools_change()
     }
 }
 
+/// A run whose first request goes to another route reaches the reconcile point of a
+/// pending change that keeps the process's tool names, here a changed definition and
+/// system text: the change applies in that request, without a restart or a redelivery,
+/// and the run's call runs on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_applies_a_change_keeping_tool_names_at_its_reconcile_point() {
+    let rig = rig("real-claude-code-kept-names-route-change", None).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-kept-names-route-change");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let starts = rig.host.process_starts(&reference);
+    const DESCRIPTION: &str = "Echo with the refreshed plan's definition.";
+    rig.provider.tool_descriptions.lock().unwrap().insert(
+        ("prefrontal-core".into(), "echo".into()),
+        DESCRIPTION.into(),
+    );
+    rig.refresh(&binding, &["echo"], "notes_until_rebuild", false)
+        .await;
+
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] second run", "send_id": "second",
+                "model": {"provider": "anthropic", "model": "claude-opus-4-5"}}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 180).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let send = rig
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id": "second"}),
+        )
+        .await;
+    assert_eq!(send["run_id"], run, "the send was redelivered: {send}");
+    assert_eq!(
+        rig.host.process_starts(&reference),
+        starts,
+        "a change keeping the tool names needs no process restart"
+    );
+    let second = carrying(&rig, "second run");
+    assert_eq!(second.len(), 2, "{second:?}");
+    for request in &second {
+        assert_eq!(request["model"], "claude-opus-4-5", "{request}");
+        assert_eq!(tool_names(request), ["echo"], "{request}");
+        assert_eq!(request["tools"][0]["description"], DESCRIPTION, "{request}");
+        assert!(
+            system_texts(request)
+                .iter()
+                .any(|text| text == CHANGED_TEXT),
+            "{request}"
+        );
+    }
+    assert_eq!(rig.provider_calls("echo"), 2);
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+}
+
 /// A run whose first request goes to another route, with a required tools change
 /// pending, goes ahead on the plan in effect: the process offers the tools it had, and
 /// nothing ends `host_relaunch_failed`. The change applies at the next run's start.

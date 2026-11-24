@@ -13,7 +13,7 @@ async fn real_claude_code_tool_versions() {
     let binding = rig.binding("cc-tool-versions");
     let _gateway = rig.through_gateway().await;
     let harness = crate::claude_code::HARNESS;
-    rig.runner.enable_claude_code_tool_versions_for_test();
+    rig.runner.enable_tool_versions_for_test();
     let tools = Tools {
         provider: "prefrontal-core",
         versioned: "echo",
@@ -29,10 +29,9 @@ async fn real_claude_code_tool_versions() {
         harness,
         tools: &tools,
         plan: plan.clone(),
-        // The gateway sees a request that Claude Code has already built. An owner
-        // refresh can relist MCP tools; automatic discovery cannot put a definition
-        // on the request that reached the reconcile point.
-        installs_at_reconcile: false,
+        // The version keeps the tool's name, so the request that reached the reconcile
+        // point carries it: the gateway renders the new definition, and the call runs on it.
+        installs_at_reconcile: true,
     }
     .exercise(async |label, call| {
         let script = if call == tools.legacy {

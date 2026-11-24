@@ -847,10 +847,6 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_FORK_END,
 ];
 
-// Keep this off until the Claude Code gateway can install a newer minor tool definition
-// before the first model request at a boundary that would apply a deferred plan change.
-const TOOL_VERSIONS_CLAUDE_CODE: bool = false;
-
 /// Claude Code's groups: what its host serves end to end for a session it starts as its
 /// own headless `claude` process. Plan tools run through the module's MCP server and the
 /// plan's system text replaces Claude Code's own. A prompt goes in as a stdin line
@@ -2007,7 +2003,7 @@ pub struct Runner {
     /// test set it otherwise (`Runner::set_host_parts`).
     host_parts: std::sync::atomic::AtomicBool,
     #[cfg(test)]
-    claude_code_tool_versions_for_test: std::sync::atomic::AtomicBool,
+    tool_versions_for_test: std::sync::atomic::AtomicBool,
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
@@ -2407,7 +2403,7 @@ impl Runner {
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
             #[cfg(test)]
-            claude_code_tool_versions_for_test: Default::default(),
+            tool_versions_for_test: Default::default(),
             submitted: Mutex::default(),
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
@@ -2527,26 +2523,37 @@ impl Runner {
         self.host_parts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether sessions on `harness` serve llm-runner `tool_versions`
+    /// ([`host::Host::declares_tool_versions`]).
     pub(crate) fn tool_versions_on(&self, harness: &str) -> bool {
-        match harness {
-            crate::pi_head::HARNESS | crate::opencode2::HARNESS => true,
-            crate::claude_code::HARNESS => {
-                #[cfg(test)]
-                if self
-                    .claude_code_tool_versions_for_test
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return true;
-                }
-                TOOL_VERSIONS_CLAUDE_CODE
-            }
-            _ => false,
+        #[cfg(test)]
+        if self
+            .tool_versions_for_test
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
         }
+        self.hosts
+            .get(harness)
+            .is_some_and(|host| host.declares_tool_versions())
     }
 
+    /// Whether background catalog discovery runs for sessions on `harness`, and the
+    /// catalog requests it repeats are kept: the host serves `tool_versions` and can put a
+    /// discovered version on a session at the reconcile point
+    /// ([`host::Host::installs_discovered_tools`]).
+    pub(crate) fn discovers_tools_on(&self, harness: &str) -> bool {
+        self.tool_versions_on(harness)
+            && self
+                .hosts
+                .get(harness)
+                .is_some_and(|host| host.installs_discovered_tools())
+    }
+
+    /// Turns `tool_versions` on for every host, for tests of a host that ships it off.
     #[cfg(test)]
-    pub(crate) fn enable_claude_code_tool_versions_for_test(&self) {
-        self.claude_code_tool_versions_for_test
+    pub(crate) fn enable_tool_versions_for_test(&self) {
+        self.tool_versions_for_test
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 

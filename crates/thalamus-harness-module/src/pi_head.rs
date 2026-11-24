@@ -2344,6 +2344,13 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    fn declares_tool_versions(&self) -> bool {
+        true
+    }
+    /// The extension installs the run's surface on its first model request.
+    fn installs_discovered_tools(&self) -> bool {
+        true
+    }
     fn starts_tool_free_sessions() -> bool {
         true
     }

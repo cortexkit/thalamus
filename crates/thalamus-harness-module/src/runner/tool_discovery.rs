@@ -87,12 +87,6 @@ impl Candidate {
     }
 }
 
-/// Claude Code's process has already built the request by the time its gateway
-/// finds a reconcile point. Discovery needs an install path for that very request.
-pub(super) fn supports_install(harness: &str) -> bool {
-    matches!(harness, crate::opencode2::HARNESS | crate::pi_head::HARNESS)
-}
-
 fn version(definition: &Value) -> Option<ToolVersion> {
     definition["version"].as_str()?.parse().ok()
 }
@@ -184,7 +178,7 @@ fn replace_compatible(
 
 impl Runner {
     pub(super) fn discovers_tools(&self, session: &SessionRecord) -> bool {
-        supports_install(&session.harness) && self.tool_versions_on(&session.harness)
+        self.discovers_tools_on(&session.harness)
     }
 
     /// Queue a background read for a future fold. No caller waits for this task, and no

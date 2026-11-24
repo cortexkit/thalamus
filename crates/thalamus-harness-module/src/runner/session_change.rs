@@ -818,7 +818,7 @@ impl Runner {
             &RecordPatch::between(&read, &session),
             |tx, session| {
                 tx.save_tool_catalogs(
-                    &session.harness,
+                    self.discovers_tools_on(&session.harness),
                     session.baseline.applied_generation,
                     request.generation,
                     &admitted.tool_catalogs,

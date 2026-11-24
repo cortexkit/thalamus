@@ -2970,6 +2970,13 @@ impl Opencode2Host {
 
 #[async_trait]
 impl Host for Opencode2Host {
+    fn declares_tool_versions(&self) -> bool {
+        true
+    }
+    /// The plugin installs the run's surface on its first model request.
+    fn installs_discovered_tools(&self) -> bool {
+        true
+    }
     fn starts_sessions(&self) -> bool {
         Self::STARTS_SESSIONS
     }

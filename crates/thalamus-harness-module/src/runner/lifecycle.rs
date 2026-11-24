@@ -390,7 +390,7 @@ impl Runner {
                     tx.activate_setup_lifetime(&record.lineage)?;
                     tx.put_session(&record, self.now())?;
                     tx.save_tool_catalogs(
-                        &record.harness,
+                        self.discovers_tools_on(&record.harness),
                         record.baseline.applied_generation,
                         record.baseline.applied_generation,
                         &admitted.tool_catalogs,

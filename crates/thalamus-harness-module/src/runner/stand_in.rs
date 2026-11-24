@@ -366,6 +366,12 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn declares_tool_versions(&self) -> bool {
+        true
+    }
+    fn installs_discovered_tools(&self) -> bool {
+        true
+    }
     fn held_classification(&self, _key: &str) -> host::HeldClassification {
         *self.held_classification.lock().unwrap()
     }

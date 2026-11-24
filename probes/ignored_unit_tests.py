@@ -924,6 +924,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_refuses_a_removed_tool_and_relaunches_when_not_told",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_installed",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_checks_a_runs_first_request_against_the_tools_change",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_applies_a_change_keeping_tool_names_at_its_reconcile_point",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_goes_ahead_on_a_route_change_with_a_tools_change_pending",
     # The conformance kit's Claude Code defects: Claude Code's own ask for visible output
     # read as host text, each sender's send starting a row named for it, a run cut at its

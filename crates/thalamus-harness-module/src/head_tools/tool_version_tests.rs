@@ -796,7 +796,7 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
     let generation = session.baseline.applied_generation;
     store
         .write(&hosted.reference, |tx| {
-            tx.save_tool_catalogs(crate::pi_head::HARNESS, generation, generation, &[])
+            tx.save_tool_catalogs(true, generation, generation, &[])
         })
         .unwrap();
     assert!(hosted
@@ -821,7 +821,7 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
     );
 
     session.harness = crate::claude_code::HARNESS.to_owned();
-    hosted.runner.enable_claude_code_tool_versions_for_test();
+    hosted.runner.enable_tool_versions_for_test();
     store
         .write(&hosted.reference, |tx| {
             tx.put_session(&session, crate::now().0)

@@ -399,6 +399,20 @@ pub trait Host: Send + Sync {
     fn observes_offered_tools(&self) -> bool {
         false
     }
+    /// Whether the host serves llm-runner `tool_versions`: calls carry versioned pins, a
+    /// provider's new major version raises `tool_changed`, and a compatible new version is
+    /// taken at the reconcile point ([`Host::installs_discovered_tools`]).
+    fn declares_tool_versions(&self) -> bool {
+        false
+    }
+    /// Whether the host can put a compatible tool version, found by background catalog
+    /// discovery (`runner::tool_discovery`), on the session in the first model request of
+    /// the run that reaches the reconcile point. A version changes no tool name, so the
+    /// host needs nothing that request can't carry. Discovery runs, and the catalog
+    /// requests it repeats are kept, only on such hosts.
+    fn installs_discovered_tools(&self) -> bool {
+        false
+    }
     /// Whether a plan change that is due is put in effect between runs, at the idle
     /// boundary or before the send that starts the next run, rather than offered at that
     /// run's start (`run_start_surface`). Only for a host that `reinstalls_in_place`: the

@@ -1,0 +1,214 @@
+//! How a plan change that changes a Claude Code session's tools reaches its running
+//! process: what a request's tools say the process took, putting a change on the
+//! process in the request that reaches it, and taking a change back off.
+use super::*;
+
+/// A tool's description and schema, as a model request carries it.
+pub(super) type Definition = (Value, Value);
+
+/// The plan tools a main-thread request offers, as Claude Code `sent` it: by the names the
+/// model sees, each with its description and schema. Claude Code's own placeholder is left
+/// out; a tool from elsewhere keeps its name.
+pub(super) fn offered_tools(sent: &Value) -> std::collections::BTreeMap<String, Definition> {
+    sent["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            let name = tool["name"].as_str()?;
+            if name == gateway::PLACEHOLDER_TOOL {
+                return None;
+            }
+            let name = tool_names::model_name(name).unwrap_or(name);
+            Some((
+                name.to_owned(),
+                (tool["description"].clone(), tool["input_schema"].clone()),
+            ))
+        })
+        .collect()
+}
+
+/// The plan tool definitions `tools`, as the MCP server lists them and so as Claude Code
+/// offers them to the model.
+pub(super) fn plan_tools(tools: &Value) -> std::collections::BTreeMap<String, Definition> {
+    tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(mcp::listed)
+        .filter_map(|tool| {
+            Some((
+                tool["name"].as_str()?.to_owned(),
+                (tool["description"].clone(), tool["inputSchema"].clone()),
+            ))
+        })
+        .collect()
+}
+
+/// Whether every plan tool `tools` offers is one `listed` names: a process that listed
+/// `listed` calls each of them by a name it knows.
+pub(super) fn keeps_names(tools: &Value, listed: &Value) -> bool {
+    let listed = plan_tools(listed);
+    plan_tools(tools)
+        .keys()
+        .all(|name| listed.contains_key(name))
+}
+
+/// Whether a request offering `offered` shows its process took the change to `tools` from
+/// `previous`: it offers every one of the change's names, and nothing but those and the
+/// ones the change replaces. Claude Code 2.1.318 keeps removed tools and retained tools'
+/// saved definitions in later requests, so the gateway renders definitions from the
+/// applied plan; only membership is verified here.
+fn took(
+    offered: &std::collections::BTreeMap<String, Definition>,
+    tools: &Value,
+    previous: &Value,
+) -> bool {
+    let tools = plan_tools(tools);
+    let previous = plan_tools(previous);
+    tools.keys().all(|name| offered.contains_key(name))
+        && offered
+            .keys()
+            .all(|name| tools.contains_key(name) || previous.contains_key(name))
+}
+
+impl ClaudeCodeHost {
+    /// The first request of a run that starts with `change`'s tools put on the process
+    /// ([`ClaudeCodeHost::install_tools`]): what its tools say of them.
+    /// - It offers them: the change goes in effect, and the request is rendered from it.
+    /// - It offers the plan in effect's tools, for an `optional` change: the process
+    ///   didn't take the change, so the run goes ahead on the plan in effect, the MCP
+    ///   server and the tool lane go back to it, and the change stays pending.
+    /// - Otherwise nothing may go out on these tools: the run ends `error` with
+    ///   `host_relaunch_failed` before any request reaches the provider, the process is
+    ///   started again (on the change's tools for a `required` change, on the plan in
+    ///   effect's for an `optional` one) and the run's send goes to it again as a new run
+    ///   (`Host::redelivers_aborted_start`). Answers why the request is held.
+    pub(super) async fn installed_tools(
+        &self,
+        runner: &Runner,
+        session: &Arc<Session>,
+        request: &gateway::MainRequest<'_>,
+        change: Installing,
+    ) -> Result<Option<String>, crate::runner::Refusal> {
+        let reference = &session.reference;
+        let offered = offered_tools(request.sent);
+        if took(&offered, &change.tools, &change.previous) {
+            runner
+                .confirm_surface(reference, change.generation, true, "")
+                .await?;
+            *session.installing.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            // The lane is frozen again from the plan now in effect.
+            if let Some(tools) = self.mcp() {
+                tools.lane.plan_changed(&session.id.to_string());
+            }
+            tracing::info!(target: "claude_code", session = %reference, generation = change.generation,
+                "the run's first request offers the plan change's tools; the change is in effect");
+            return Ok(None);
+        }
+        let previous = offered.keys().eq(plan_tools(&change.previous).keys());
+        if !change.required && previous {
+            self.put_back(session, &change);
+            runner
+                .confirm_surface(
+                    reference,
+                    change.generation,
+                    false,
+                    "the run's first model request offered the tools in effect, not the change's",
+                )
+                .await?;
+            tracing::info!(target: "claude_code", session = %reference, generation = change.generation,
+                "Claude Code didn't take an optional plan change's tools; the run goes ahead on the plan in effect");
+            return Ok(None);
+        }
+        let why = format!(
+            "the run's first model request offers tools {:?}, not those of the plan being applied",
+            offered.keys().collect::<Vec<_>>()
+        );
+        if change.required {
+            // The process starts again on the change's tools before the send goes again.
+            if let Some(installing) = session
+                .installing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                installing.relaunch = true;
+            }
+            runner
+                .confirm_surface(reference, change.generation, false, &why)
+                .await?;
+        } else {
+            // The process starts again on the plan in effect's tools.
+            self.put_back(session, &change);
+            if let Some(launched) = session
+                .launched
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                launched.tools = Value::Null;
+            }
+            runner.abort_run_start(reference, &why).await?;
+            runner
+                .confirm_surface(reference, change.generation, false, &why)
+                .await?;
+        }
+        Ok(Some(why))
+    }
+
+    /// Take `change`'s tools off `session`: the MCP server lists the plan in effect's
+    /// tools again and the session's calls run in a lane of them, and Claude Code is told
+    /// its tools changed, without waiting for it to ask for them.
+    pub(super) fn put_back(&self, session: &Session, change: &Installing) {
+        *session.installing.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let Some(tools) = self.mcp() else {
+            return;
+        };
+        let claude_session = session.id.to_string();
+        tools
+            .lane
+            .register_plan(&claude_session, &plan_id(&change.previous));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                tools
+                    .server
+                    .list_changed(&claude_session, mcp::RELIST_WAIT)
+                    .await;
+            });
+        }
+    }
+
+    /// Put `tools`, which keep every name the process lists and are now in effect, on
+    /// `session` for the request being rendered: the session's calls run in a lane of
+    /// them, and Claude Code is told its tools changed. Nothing waits for it to ask for the
+    /// list: it calls a kept name as before, and the lane refuses a removed one
+    /// (`tool_not_selected`). Once it has asked, its launch is recorded as listing them.
+    pub(super) fn install_in_request(&self, session: &Arc<Session>, tools: &Value) {
+        let Some(mcp) = self.mcp() else {
+            return;
+        };
+        let claude_session = session.id.to_string();
+        mcp.lane.register_plan(&claude_session, &plan_id(tools));
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (session, tools) = (session.clone(), tools.clone());
+        runtime.spawn(async move {
+            if mcp
+                .server
+                .list_changed(&claude_session, mcp::RELIST_WAIT)
+                .await
+            {
+                if let Some(launched) = session
+                    .launched
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_mut()
+                {
+                    launched.tools = tools;
+                }
+            }
+        });
+    }
+}

@@ -2120,7 +2120,7 @@ impl Runner {
                 tx.activate_setup_lifetime(&session.lineage)?;
                 tx.put_session(&session, now)?;
                 tx.save_tool_catalogs(
-                    &session.harness,
+                    self.discovers_tools_on(&session.harness),
                     session.baseline.applied_generation,
                     session.baseline.applied_generation,
                     &tool_catalogs,
@@ -2789,7 +2789,7 @@ impl Runner {
                 }
                 if let Some((catalog, requests)) = &plan_catalogs {
                     tx.save_tool_catalogs(
-                        &session.harness,
+                        self.discovers_tools_on(&session.harness),
                         session.baseline.applied_generation,
                         session.baseline.applied_generation,
                         requests,

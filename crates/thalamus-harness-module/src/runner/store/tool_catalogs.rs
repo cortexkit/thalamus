@@ -122,14 +122,17 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Keep the catalog requests a plan's admission made, for background discovery to
+    /// repeat. `keeps` is whether discovery runs for the session's host
+    /// (`Runner::discovers_tools_on`); otherwise nothing is written.
     pub(crate) fn save_tool_catalogs(
         &self,
-        harness: &str,
+        keeps: bool,
         applied: u64,
         generation: u64,
         catalogs: &[Catalog],
     ) -> rusqlite::Result<()> {
-        if !super::super::tool_discovery::supports_install(harness) {
+        if !keeps {
             return Ok(());
         }
         self.tx.execute(
