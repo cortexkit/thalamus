@@ -211,8 +211,11 @@ async fn only_a_notes_change_refuses_its_removals_before_it_applies() {
 }
 
 /// A runner without `plan_notes` takes neither the policy nor the `system_note` member.
-/// Pi heads don't declare the group: the stand-in's session, moved onto a Pi head under
-/// the Pi heads module's runner, is refused both.
+/// Pi heads don't declare the group in shipping builds: the stand-in's session, moved onto
+/// a Pi head under the Pi heads module's runner, is refused both. The real-host test build
+/// declares plan notes on Pi, so the test runs only without `test-support`; once Pi ships
+/// the group, it needs a host that lacks it.
+#[cfg(not(feature = "test-support"))]
 #[tokio::test]
 async fn a_runner_without_plan_notes_refuses_the_policy_and_the_note() {
     let (f, reference) = idle_session().await;
