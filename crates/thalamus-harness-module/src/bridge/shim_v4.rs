@@ -737,8 +737,8 @@ mod tests {
         assert!(reply.get("session_token").is_none());
         // The Pi endpoint admits the window open (a Pi step reopens the window while
         // Magic Context's first view, announced at Setup by version, hasn't arrived) and
-        // the pre-user route (a message the person types into Pi passes the session's
-        // pre-user hooks).
+        // the pre-user route (a message the person types into Pi passes the plan's
+        // `pre_user` step transforms, which may rewrite it before Pi sees it).
         assert!(pi_route(OPEN));
         assert!(pi_route(PRE_USER));
         assert!(pi_route(PI_ROUTING));

@@ -1360,7 +1360,8 @@ async fn run_inner(
             health.opencode2(host);
         }
         // From here on, keep the opened resources even if startup fails: hosted
-        // processes may already be running, and only the shared stop path seals their runs.
+        // processes may already be running, and only the orderly stop below ends their
+        // runs as interrupted and stops each host through its holder.
         let mut start_error = None;
         let (opencode2, opencode2_host) = match (&runner, opencode2) {
             (Some(runner), Some(host)) => match crate::opencode2::start(runner, host.clone()).await

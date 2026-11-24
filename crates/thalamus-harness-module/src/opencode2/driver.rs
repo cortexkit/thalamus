@@ -310,8 +310,9 @@ impl Driver {
     /// the server again.
     async fn recover_all(self: &Arc<Self>, client: &Client) {
         let mut followed = Vec::new();
-        // Even a session whose transcript isn't kept needs the row ids from its log:
-        // a late row can list behind the first already-indexed row in its next pass.
+        // Even a session whose transcript isn't kept needs the row ids from its log: a
+        // row stored late can sort before the first row already indexed, and its next
+        // pass must still find that row's id.
         for (_, _, native) in self.host.hosted_sessions() {
             if self.reconcile(client, &native).await {
                 followed.push(native);

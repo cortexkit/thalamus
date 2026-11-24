@@ -772,8 +772,9 @@ impl Attached {
     }
 }
 
-/// How a content read reaches a running server: through its holder, or, for a test whose
-/// reads go to a stand-in server, directly.
+/// How a content read reaches a running server: through its holder (the process that
+/// keeps the OpenCode server across module restarts and relays the module's calls to
+/// it), or, for a test whose reads go to a stand-in server, directly.
 #[derive(Clone)]
 pub(crate) enum Reach {
     Held(HolderEndpoint),
