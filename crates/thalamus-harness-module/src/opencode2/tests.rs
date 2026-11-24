@@ -181,7 +181,7 @@ async fn a_model_list_that_cant_be_read_leaves_the_model_unknown_not_unselectabl
         route.ok()
     );
     host.limits.lock().unwrap().insert(
-        (model.provider.clone(), model.id.clone()),
+        ModelInFolder::new("/work", &model.provider, &model.id),
         (200_000, 32_000),
     );
     assert_eq!(

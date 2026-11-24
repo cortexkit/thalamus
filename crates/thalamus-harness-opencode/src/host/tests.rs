@@ -779,10 +779,31 @@ impl Fixture {
 }
 
 #[test]
+fn launch_disables_automations_using_the_versions_config_schema() {
+    let older = launch_settings(None, "2.3.2").unwrap();
+    let newer = launch_settings(None, "2.4.1").unwrap();
+    assert!(older.get("automations").is_none());
+    assert_eq!(older["experimental"]["automations"], false);
+    assert_eq!(newer["experimental"]["automations"], false);
+    assert_eq!(newer["automations"], false);
+}
+
+#[test]
+fn launch_keeps_assistant_parts_inline_on_both_pinned_versions() {
+    for version in ["2.3.2", "2.4.1"] {
+        let settings = launch_settings(None, version).unwrap();
+        assert_eq!(settings["experimental"]["part_rows"], false, "{version}");
+    }
+    let legacy = launch_settings(None, "2.0.26").unwrap();
+    assert!(legacy["experimental"].get("part_rows").is_none());
+}
+
+#[test]
 fn version_output_is_accepted_only_in_its_measured_form() {
     let parse = |text: &str| parse_version_output(text).map_err(|e| e.to_string());
     assert_eq!(parse("opencode v2.0.26\n").unwrap(), "2.0.26");
     assert_eq!(parse("opencode v2.3.2\n").unwrap(), "2.3.2");
+    assert_eq!(parse("opencode v2.4.1\n").unwrap(), "2.4.1");
     // OpenCode 1 printed a bare version; no OpenCode 1 build is accepted in any form.
     for refused in [
         "2.0.26",
@@ -790,6 +811,9 @@ fn version_output_is_accepted_only_in_its_measured_form() {
         "opencode v1.18.35",
         "opencode v2.0.27",
         "opencode v2.3.1",
+        "opencode v2.4.0",
+        "opencode v2.4.2",
+        "2.4.1",
         "",
         "opencode v",
     ] {
@@ -877,7 +901,7 @@ fn launch_settings_preserve_tool_output_limits() {
     let mut bridge = fixture.bridge();
     let limits = serde_json::json!({"max_bytes":3_000_000,"max_lines":300_000});
     bridge.providers["tool_output"] = limits.clone();
-    let settings = launch_settings(Some(&bridge)).unwrap();
+    let settings = launch_settings(Some(&bridge), "2.3.2").unwrap();
     assert_eq!(settings["tool_output"], limits);
 }
 
@@ -886,13 +910,13 @@ fn launch_settings_preserve_tool_output_limits() {
 fn own_compaction_turns_off_the_hosts_compaction() {
     let fixture = Fixture::new(serde_json::json!({}));
     let mut bridge = fixture.bridge();
-    assert!(launch_settings(Some(&bridge))
+    assert!(launch_settings(Some(&bridge), "2.3.2")
         .unwrap()
         .get("compaction")
         .is_none());
     bridge.own_compaction = true;
     assert_eq!(
-        launch_settings(Some(&bridge)).unwrap()["compaction"],
+        launch_settings(Some(&bridge), "2.3.2").unwrap()["compaction"],
         serde_json::json!({"auto": false})
     );
 }
@@ -1831,9 +1855,11 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
             plugin: None,
         }],
     };
-    assert!(login(&executable, &state_dir, &config, &mut Vec::new())
-        .unwrap()
-        .is_empty());
+    assert!(
+        login(&executable, &state_dir, &config, "2.3.2", &mut Vec::new())
+            .unwrap()
+            .is_empty()
+    );
     let seen_text = fs::read_to_string(&seen).unwrap();
     let lines: Vec<&str> = seen_text.lines().collect();
     assert_eq!(
@@ -1854,18 +1880,22 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     assert!(!state_dir.join("login-opencode.json").exists());
     // A login that ran is recorded and not run again; one added later runs on its own.
     fs::remove_file(&seen).unwrap();
-    assert!(login(&executable, &state_dir, &config, &mut Vec::new())
-        .unwrap()
-        .is_empty());
+    assert!(
+        login(&executable, &state_dir, &config, "2.3.2", &mut Vec::new())
+            .unwrap()
+            .is_empty()
+    );
     assert!(!seen.exists(), "a login that succeeded is not run again");
     config.logins.push(Login {
         provider: "openai".into(),
         method: "native-claude-vault".into(),
         plugin: None,
     });
-    assert!(login(&executable, &state_dir, &config, &mut Vec::new())
-        .unwrap()
-        .is_empty());
+    assert!(
+        login(&executable, &state_dir, &config, "2.3.2", &mut Vec::new())
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         fs::read_to_string(&seen).unwrap().lines().next().unwrap(),
         "auth login openai --method native-claude-vault --standalone",
@@ -1874,7 +1904,7 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     config.logins.truncate(1);
     config.logins[0].method = "browser".into();
     for _ in 0..2 {
-        let failed = login(&executable, &state_dir, &config, &mut Vec::new()).unwrap();
+        let failed = login(&executable, &state_dir, &config, "2.3.2", &mut Vec::new()).unwrap();
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(
             failed[0].contains("login for anthropic with browser failed"),
@@ -1927,9 +1957,11 @@ fn a_login_loads_the_vault_accessor_before_the_auth_plugins() {
                 plugin: None,
             }],
         };
-        assert!(login(&executable, &state_dir, &config, &mut Vec::new())
-            .unwrap()
-            .is_empty());
+        assert!(
+            login(&executable, &state_dir, &config, "2.3.2", &mut Vec::new())
+                .unwrap()
+                .is_empty()
+        );
         fs::read_to_string(&seen).unwrap()
     };
     assert_eq!(
@@ -1965,12 +1997,12 @@ fn the_server_loads_the_vault_accessor_first_and_lists_nothing_new_without_one()
     let mut config = fixture.config.clone();
     config.plugins = vec![auth.clone()];
     let written = |config: &HostConfig| {
-        serde_json::to_string(&server_settings(config, Some(&bridge)).unwrap())
+        serde_json::to_string(&server_settings(config, Some(&bridge), "2.3.2").unwrap())
     };
     assert_eq!(
         written(&config).unwrap(),
         format!(
-            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false}},"plugin":["{}","{}"]}}"#,
+            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false,"part_rows":false}},"plugin":["{}","{}"]}}"#,
             uri(&auth),
             uri(&bridge.plugin)
         ),
@@ -1980,7 +2012,7 @@ fn the_server_loads_the_vault_accessor_first_and_lists_nothing_new_without_one()
     assert_eq!(
         written(&config).unwrap(),
         format!(
-            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false}},"plugin":["{}","{}","{}"]}}"#,
+            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false,"part_rows":false}},"plugin":["{}","{}","{}"]}}"#,
             uri(&accessor),
             uri(&auth),
             uri(&bridge.plugin)
@@ -2046,7 +2078,7 @@ fn login_outcomes_name_plugins_and_retry_failures_across_starts() {
             .collect(),
     };
     let mut outcomes = Vec::new();
-    let failures = login(&executable, &state_dir, &config, &mut outcomes).unwrap();
+    let failures = login(&executable, &state_dir, &config, "2.3.2", &mut outcomes).unwrap();
     assert_eq!(failures.len(), 1);
     assert_eq!(outcomes.len(), 3);
     assert!(outcomes[0].signed_in);
@@ -2063,7 +2095,7 @@ fn login_outcomes_name_plugins_and_retry_failures_across_starts() {
     assert!(adopted.iter().all(|outcome| outcome.provider != "bad"));
     let mut resumed = Vec::new();
     assert_eq!(
-        login(&executable, &state_dir, &config, &mut resumed)
+        login(&executable, &state_dir, &config, "2.3.2", &mut resumed)
             .unwrap()
             .len(),
         1
@@ -2081,9 +2113,11 @@ fn login_outcomes_name_plugins_and_retry_failures_across_starts() {
     assert_eq!(done, serde_json::json!([["a", "vault"], ["b", "vault"]]));
     write_executable(&executable, b"#!/bin/sh\nexit 0\n".as_slice()).unwrap();
     let mut recovered = Vec::new();
-    assert!(login(&executable, &state_dir, &config, &mut recovered)
-        .unwrap()
-        .is_empty());
+    assert!(
+        login(&executable, &state_dir, &config, "2.3.2", &mut recovered)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(recovered.len(), 3);
     assert!(recovered.iter().all(|outcome| outcome.signed_in));
 }
@@ -2124,8 +2158,8 @@ fn login_leaves_retired_timestamp_sidecars_untouched() {
                 .collect(),
         };
         let mut outcomes = Vec::new();
-        let failed =
-            login(&executable, &state_dir, &config, &mut outcomes).unwrap_or_else(|error| {
+        let failed = login(&executable, &state_dir, &config, "2.3.2", &mut outcomes)
+            .unwrap_or_else(|error| {
                 panic!("display-only {scenario} sidecar blocked the login pass: {error}")
             });
         assert!(failed.is_empty(), "{scenario}: {failed:?}");

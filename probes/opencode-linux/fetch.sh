@@ -1,19 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Pin OpenCode 2.3.2's glibc x64 Linux package.
-url=https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.3.2.tgz
-archive_sha256=845468e35aa5a2b574945a0b96675e64c604f5279ced9aa7245068d8c0b6f6bb
-binary_sha256=e6543f6e5c39c40971ba38afd1819ac852c29ac735b5a89065d3d148d47f27ad
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-if [[ $# -gt 1 ]]; then
-    echo "Usage: $0 [destination-directory]" >&2
+if [[ $# -gt 2 ]]; then
+    echo "Usage: $0 [destination-directory] [2.3.2|2.4.1]" >&2
     exit 2
 fi
+# Accept only the checksummed glibc x64 Linux releases.
+version=${2:-2.3.2}
+case "$version" in
+    2.3.2)
+        archive_sha256=845468e35aa5a2b574945a0b96675e64c604f5279ced9aa7245068d8c0b6f6bb
+        binary_sha256=e6543f6e5c39c40971ba38afd1819ac852c29ac735b5a89065d3d148d47f27ad
+        ;;
+    2.4.1)
+        archive_integrity=sha512-FYQAnneVlLmqy862674vvRVkj8yHuZAFHJGV3UCGQxo8aKG58IHPKrspbxruVajnIEpb0t8PeO63H/oW4vJG5A==
+        archive_sha256=9dbef68f231a311b56441c73c7bec01f6d87ebe44523ad14a7ba4716ff5c2031
+        binary_sha256=ec93043f18f8a6b4d8e71ec9260e292ba6f91b66b142782135d40f0b58b0c152
+        ;;
+    *) echo "Unsupported OpenCode version: $version" >&2; exit 2 ;;
+esac
+url="https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-$version.tgz"
 if [[ $(uname -s) == Darwin ]]; then
-    default="$HOME/Work/Projects/CortexKit-scratch/opencode-linux-2.3.2"
+    default="$HOME/Work/Projects/CortexKit-scratch/opencode-linux-$version"
 else
-    default="$root/target/opencode-linux-2.3.2"
+    default="$root/target/opencode-linux-$version"
 fi
 destination=${1:-$default}
 mkdir -p "$destination"
@@ -22,22 +33,28 @@ stage="$(mktemp -d "$destination/.fetch.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
 verify() {
-    python3 - "$1" "$2" <<'PY'
-import hashlib, pathlib, sys
+    python3 - "$1" "$2" "${3:-}" <<'PY'
+import base64, hashlib, pathlib, sys
 path = pathlib.Path(sys.argv[1])
-actual = hashlib.sha256(path.read_bytes()).hexdigest()
+data = path.read_bytes()
+actual = hashlib.sha256(data).hexdigest()
 if actual != sys.argv[2]:
     sys.exit(f"SHA-256 mismatch: {path}: expected {sys.argv[2]}, got {actual}")
 print(f"SHA-256 {actual}  {path}")
+if sys.argv[3]:
+    actual = 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode('ascii')
+    if actual != sys.argv[3]:
+        sys.exit(f"Registry integrity mismatch: {path}: expected {sys.argv[3]}, got {actual}")
+    print(f"{actual}  {path}")
 PY
 }
 
 echo "Downloading $url"
 curl --fail --location --retry 3 --output "$stage/package.tgz" "$url"
-verify "$stage/package.tgz" "$archive_sha256"
+verify "$stage/package.tgz" "$archive_sha256" "${archive_integrity:-}"
 tar -xzf "$stage/package.tgz" -C "$stage" package/bin/opencode
 verify "$stage/package/bin/opencode" "$binary_sha256"
 chmod 755 "$stage/package/bin/opencode"
 mv -f "$stage/package/bin/opencode" "$destination/opencode"
 # Never execute the Linux binary while staging it on a Mac.
-echo "Staged Linux x64 OpenCode 2.3.2: $destination/opencode"
+echo "Staged Linux x64 OpenCode $version: $destination/opencode"

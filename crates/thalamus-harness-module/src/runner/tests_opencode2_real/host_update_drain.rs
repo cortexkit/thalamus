@@ -38,8 +38,8 @@ async fn drain(bound: bool) {
     }
     let long = stalled(&rig, &running, "long-draining-turn").await;
     let old = held_record(&rig).host.unwrap().identity;
-    // The Linux probe pins a single OpenCode executable. Change the launch environment
-    // rather than pretending to cover version migration with two copies of the same image.
+    // Each run uses one OpenCode executable. Change the launch environment to exercise a
+    // replacement that does not migrate the database.
     rig.config
         .hosts
         .env
@@ -90,9 +90,18 @@ async fn drain(bound: bool) {
     assert_eq!(resumed_result["state"], "completed", "{resumed_result}");
     let launched_at = held_record(&rig).host.unwrap().launched_at_ms.unwrap();
     assert!(status_of(&rig, &waiting, &resumed).started_at.unwrap() >= launched_at);
+    let state = rig.root.join("opencode2-server");
+    let api = crate::opencode2::server_endpoint(&state.to_string_lossy())
+        .unwrap()
+        .client()
+        .unwrap();
+    let info: Value = serde_json::from_slice(&api.get_bytes("/api/info").await.unwrap()).unwrap();
+    let version = info["version"]
+        .as_str()
+        .expect("the destination host's version");
     assert!(
-        !rig.root
-            .join("opencode2-server/data/opencode/opencode.db.before-2.3.2")
+        !state
+            .join(format!("data/opencode/opencode.db.before-{version}"))
             .exists(),
         "an environment-only launch update must not make a rollback copy"
     );

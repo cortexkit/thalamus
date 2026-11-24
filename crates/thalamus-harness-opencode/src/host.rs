@@ -36,7 +36,7 @@ pub enum HostLane {
 }
 
 /// Exact executable versions this module accepts.
-pub const ACCEPTED: &[&str] = &["2.0.26", "2.3.2"];
+pub const ACCEPTED: &[&str] = &["2.0.26", "2.3.2", "2.4.1"];
 
 /// Whether `version` is exactly an accepted one. Any other version, including a newer patch,
 /// is refused until its routes, plugin loader and process behaviour have been checked against
@@ -917,6 +917,7 @@ fn login(
     executable: &Path,
     state_dir: &Path,
     config: &HostConfig,
+    version: &str,
     outcomes: &mut Vec<LoginOutcome>,
 ) -> Result<Vec<String>, HostError> {
     let done_file = state_dir.join(LOGINS_DONE);
@@ -960,11 +961,9 @@ fn login(
     // is removed first, since they are created only if absent.
     let _ = fs::remove_file(&login_config);
     let mut file = private_file(&login_config)?;
-    serde_json::to_writer(
-        &mut file,
-        &serde_json::json!({"plugin": plugins, "experimental": {"automations": false}}),
-    )
-    .map_err(|e| HostError::Health(e.to_string()))?;
+    let mut settings = serde_json::json!({"plugin": plugins});
+    disable_automations(&mut settings, version);
+    serde_json::to_writer(&mut file, &settings).map_err(|e| HostError::Health(e.to_string()))?;
     file.sync_all()?;
     drop(file);
     let output_file = state_dir.join("login-output.txt");
@@ -1153,7 +1152,7 @@ fn prepare_spawn(config: HostConfig, probed: Probed) -> Result<HostHandle, HostE
 }
 
 /// The `file://` URI OpenCode's `plugin` setting takes, percent-encoding all but a safe set.
-fn file_uri(path: &Path) -> Result<String, HostError> {
+pub fn file_uri(path: &Path) -> Result<String, HostError> {
     let path = path
         .to_str()
         .ok_or_else(|| HostError::Health("plugin path is not UTF-8".into()))?;
@@ -1170,15 +1169,33 @@ fn file_uri(path: &Path) -> Result<String, HostError> {
     Ok(format!("file://{encoded}"))
 }
 
+fn disable_automations(settings: &mut serde_json::Value, version: &str) {
+    settings["experimental"] = serde_json::json!({"automations": false});
+    // OpenCode 2.4 defaults automations on and ignores the old switch. Earlier versions
+    // do not recognize the top-level key, so only write it for the newer config schema.
+    if version.starts_with("2.4.") {
+        settings["automations"] = serde_json::json!(false);
+    }
+}
+
 /// The private configuration file for one launch. It takes the legacy keys (`plugin`,
 /// `provider`, `model`, `enabled_providers`), which OpenCode 2 migrates, and `compaction`
 /// and `plugins`, its switches for host compaction and built-ins.
-fn launch_settings(bridge: Option<&BridgeLaunch>) -> Result<serde_json::Value, HostError> {
+fn launch_settings(
+    bridge: Option<&BridgeLaunch>,
+    version: &str,
+) -> Result<serde_json::Value, HostError> {
     let mut settings = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
         "enabled_providers": [],
-        "experimental": {"automations": false},
     });
+    disable_automations(&mut settings, version);
+    // Keep assistant parts in their message row so the stream producer can read it.
+    // OpenCode 2.4 defaults to separate rows. A message it already split stays split,
+    // and the producer still refuses that message by name rather than stream half of it.
+    if version.starts_with("2.3.") || version.starts_with("2.4.") {
+        settings["experimental"]["part_rows"] = serde_json::json!(false);
+    }
     let Some(launch) = bridge else {
         return Ok(settings);
     };
@@ -1237,6 +1254,7 @@ fn prepare_tree(
     config: &HostConfig,
     bridge: Option<&BridgeLaunch>,
     resume: bool,
+    version: &str,
 ) -> Result<Tree, HostError> {
     private_dir(&config.inventory_dir)?;
     sweep_sync(&config.inventory_dir)?;
@@ -1298,7 +1316,7 @@ fn prepare_tree(
     private_dir(&state_dir.join("tmp"))?;
     let config_path = state_dir.join("opencode.json");
     let mut file = private_file(&config_path)?;
-    let mut settings = server_settings(config, bridge)?;
+    let mut settings = server_settings(config, bridge, version)?;
     if !config.auth.is_empty() {
         let path = state_dir.join("data/opencode/auth.json");
         if !path.exists() {
@@ -1527,7 +1545,7 @@ fn prepare_held_sync(
     plugin_dir: PathBuf,
     accessor_dir: Option<PathBuf>,
 ) -> Result<HeldLaunch, HostError> {
-    let tree = prepare_tree(&config, Some(&bridge), resume)?;
+    let tree = prepare_tree(&config, Some(&bridge), resume, &probed.version)?;
     let mut command = Command::new(&tree.executable);
     host_environment(&mut command, &tree, &config);
     if let Some(native) = &bridge.resume_session {
@@ -1549,6 +1567,7 @@ fn prepare_held_sync(
             &tree.executable,
             &tree.state_dir,
             &config,
+            &probed.version,
             &mut login_outcomes,
         )? {
             tracing::warn!(target: "opencode-host", %failure,
@@ -1670,8 +1689,9 @@ where
 fn server_settings(
     config: &HostConfig,
     bridge: Option<&BridgeLaunch>,
+    version: &str,
 ) -> Result<serde_json::Value, HostError> {
-    let mut settings = launch_settings(bridge)?;
+    let mut settings = launch_settings(bridge, version)?;
     if let Some(list) = settings["plugin"].as_array_mut() {
         // OpenCode runs each hook in plugin order. The bridge freezes the system text
         // a model step sends, so it must run after every plugin that adds to it (an
@@ -1754,7 +1774,7 @@ fn prepare_spawn_mode(
         use std::os::unix::process::CommandExt;
         let Probed { version } = probed;
         let owner = read_identity(std::process::id())?.ok_or(HostError::ChildExited)?;
-        let tree = prepare_tree(&config, bridge.as_ref(), resume)?;
+        let tree = prepare_tree(&config, bridge.as_ref(), resume, &version)?;
         let state_dir = tree.state_dir.clone();
         let executable = tree.executable.clone();
         let inventory_dir = tree.inventory_dir.clone();
@@ -1818,7 +1838,13 @@ fn prepare_spawn_mode(
         // a resume for any login added since that hasn't run in this folder yet.
         let mut login_outcomes = Vec::new();
         if !config.logins.is_empty() {
-            login(&executable, &state_dir, &config, &mut login_outcomes)?;
+            login(
+                &executable,
+                &state_dir,
+                &config,
+                &version,
+                &mut login_outcomes,
+            )?;
         }
         let inherited_fds: Vec<_> = token_fd.iter().map(AsRawFd::as_raw_fd).collect();
         let spawned = identity::OwnedChild::spawn_watched_with(

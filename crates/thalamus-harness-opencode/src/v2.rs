@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const BUDGET: Duration = Duration::from_secs(10);
+/// The time available for the initial model read and one retry, including readiness.
+pub const MODEL_READ_BUDGET: Duration = BUDGET.saturating_mul(2);
 /// The largest page of messages one reply may carry; a larger page is asked again for
 /// fewer messages.
 const PAGE_BYTES: usize = 16 * 1024 * 1024;

@@ -222,6 +222,7 @@ pub(crate) fn launch_facts(config: &Config, relay: bool) -> std::io::Result<Valu
             .collect::<Vec<_>>(),
         "native_tools": false,
         "own_compaction": true,
+        "part_rows": false,
         "auth_plugins": auth_plugins,
         "vault_accessor": relay,
         "auth": config.hosts.auth,
@@ -884,12 +885,10 @@ pub struct Opencode2Host {
     /// what is new and holds only the window. Memory only, within a byte budget; the
     /// server keeps the messages.
     transcripts: tokio::sync::Mutex<Transcripts>,
-    /// The context window and output limit of each model the server offers, by
-    /// (provider, model).
-    limits: Mutex<BTreeMap<(String, String), (u64, u64)>>,
-    /// The input kinds (`text`, `image`, `pdf`, ...) each model the server offers takes,
-    /// by (provider, model).
-    inputs: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// The context window and output limit of each model the server offers in a folder.
+    limits: Mutex<BTreeMap<ModelInFolder, (u64, u64)>>,
+    /// The input kinds (`text`, `image`, `pdf`, ...) each model takes in a folder.
+    inputs: Mutex<BTreeMap<ModelInFolder, Vec<String>>>,
     /// The runner, for the files a delivery's send attached.
     runner: OnceLock<std::sync::Weak<crate::runner::Runner>>,
     /// Per session, the turns OpenCode failed or interrupted itself, oldest first. OpenCode
@@ -1378,57 +1377,55 @@ impl Opencode2Host {
         model: &OpenModel,
         directory: &str,
     ) -> Result<Option<(u64, u64)>, crate::runner::host::ModelsUnknown> {
-        let wanted = (model.provider.clone(), model.id.clone());
+        let wanted = ModelInFolder::new(directory, &model.provider, &model.id);
         if let Some(limits) = self.limits.lock().unwrap().get(&wanted) {
             return Ok(Some(*limits));
         }
-        if !self.learn_models(directory).await {
-            return Err(crate::runner::host::ModelsUnknown);
-        }
+        self.learn_models(directory, &model.provider).await?;
         Ok(self.limits.lock().unwrap().get(&wanted).copied())
     }
 
     /// The input kinds the server says `model` takes in `directory`, when it says.
     async fn input_in(&self, model: &OpenModel, directory: &str) -> Option<Vec<String>> {
-        let wanted = (model.provider.clone(), model.id.clone());
+        let wanted = ModelInFolder::new(directory, &model.provider, &model.id);
         if let Some(input) = self.inputs.lock().unwrap().get(&wanted) {
             return Some(input.clone());
         }
-        self.learn_models(directory).await;
+        self.learn_models(directory, &model.provider).await.ok()?;
         self.inputs.lock().unwrap().get(&wanted).cloned()
     }
 
-    /// Learn the limits and input kinds of every model the server offers in `directory`.
-    /// Answers whether the server's list was read; a list that couldn't be read teaches
-    /// nothing, and is logged.
-    ///
-    /// A failed read is tried once more at once. OpenCode 2.3.0 answers a location's model
-    /// list only after that location's plugins have loaded, and gives up on a first request
-    /// that waited too long for them; the next request, once they have loaded, succeeds.
-    async fn learn_models(&self, directory: &str) -> bool {
-        let client = match self.client().await {
-            Ok(client) => client,
-            Err(error) => {
-                tracing::warn!(target: "opencode2", %directory, %error,
-                    "the server's model list couldn't be read: the server can't be reached");
-                return false;
-            }
+    /// Learn from a folder's catalog only after its plugins have settled. The private
+    /// launch file describes the server we reached, including when a failed sign-in plugin
+    /// update left the earlier configuration in place.
+    async fn learn_models(
+        &self,
+        directory: &str,
+        provider: &str,
+    ) -> Result<(), crate::runner::host::ModelsUnknown> {
+        let read = async {
+            let client = self.client().await.map_err(|error| error.to_string())?;
+            let settings = std::fs::read(self.state_dir.join("opencode.json"))
+                .map_err(|error| error.to_string())?;
+            let settings: Value =
+                serde_json::from_slice(&settings).map_err(|error| error.to_string())?;
+            let plugins = settings["plugin"]
+                .as_array()
+                .ok_or("no launch plugin list")?;
+            read_models(
+                &client,
+                directory,
+                plugins,
+                provider,
+                thalamus_harness_opencode::v2::MODEL_READ_BUDGET,
+            )
+            .await
         };
-        let models = match client.models(directory).await {
-            Ok(models) => models,
-            Err(first) => match client.models(directory).await {
-                Ok(models) => {
-                    tracing::info!(target: "opencode2", %directory, error = %first,
-                        "the server's model list was read on a second try");
-                    models
-                }
-                Err(error) => {
-                    tracing::warn!(target: "opencode2", %directory, %error, first = %first,
-                        "the server's model list couldn't be read");
-                    return false;
-                }
-            },
-        };
+        let models = read.await.map_err(|error| {
+            tracing::warn!(target: "opencode2", %directory, %provider, %error,
+                "the server's model list couldn't be read");
+            crate::runner::host::ModelsUnknown
+        })?;
         let mut limits = self.limits.lock().unwrap();
         let mut inputs = self.inputs.lock().unwrap();
         for info in models {
@@ -1437,7 +1434,7 @@ impl Opencode2Host {
             };
             let ids = [info["id"].as_str(), info["modelID"].as_str()];
             for id in ids.into_iter().flatten() {
-                let wanted = (provider.to_owned(), id.to_owned());
+                let wanted = ModelInFolder::new(directory, provider, id);
                 if let (Some(context), Some(output)) = (
                     info["limit"]["context"].as_u64(),
                     info["limit"]["output"].as_u64(),
@@ -1453,7 +1450,7 @@ impl Opencode2Host {
                 }
             }
         }
-        true
+        Ok(())
     }
 
     /// The attached session `key`'s folder, when it is attached as `session`.
@@ -2837,6 +2834,80 @@ pub(crate) const STOP_WITHIN: std::time::Duration = TERM_GRACE
     .saturating_add(thalamus_host_supervisor::REAP_MARGIN)
     .saturating_add(thalamus_host_supervisor::NOTICE_MARGIN);
 
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct ModelInFolder {
+    directory: String,
+    provider: String,
+    id: String,
+}
+
+impl ModelInFolder {
+    fn new(directory: &str, provider: &str, id: &str) -> Self {
+        Self {
+            directory: directory.into(),
+            provider: provider.into(),
+            id: id.into(),
+        }
+    }
+}
+
+async fn read_models(
+    client: &Client,
+    directory: &str,
+    configured: &[Value],
+    provider: &str,
+    budget: std::time::Duration,
+) -> Result<Vec<Value>, String> {
+    let poll = async {
+        let mut first_error = None;
+        loop {
+            let read = async {
+                let listing = client.plugins(directory).await?;
+                let plugins = listing["data"]
+                    .as_array()
+                    .ok_or(thalamus_harness_opencode::http::ClientError::InvalidResponse)?;
+                // Configured entries are canonical file URIs. Match the inventory by
+                // source path: a plugin that failed to load may not have declared its id.
+                let settled = configured.iter().all(|uri| {
+                    plugins.iter().any(|plugin| {
+                        matches!(
+                            plugin["state"]["status"].as_str(),
+                            Some("active" | "failed")
+                        ) && plugin["source"]["path"].as_str().is_some_and(|path| {
+                            launcher::file_uri(std::path::Path::new(path))
+                                .is_ok_and(|path| *uri == path)
+                        })
+                    })
+                });
+                if !settled {
+                    return Ok::<_, thalamus_harness_opencode::http::ClientError>(None);
+                }
+                let models = client.models(directory).await?;
+                // A plugin can finish setup before it registers its provider. Absence
+                // is definitive only once that provider has models in the catalog.
+                Ok(models
+                    .iter()
+                    .any(|row| row["providerID"] == provider)
+                    .then_some(models))
+            };
+            match read.await {
+                Ok(Some(models)) => return Ok(models),
+                Ok(None) => first_error = None,
+                Err(error) => {
+                    if let Some(first) = first_error.replace(error.to_string()) {
+                        return Err(format!("{error} (first read: {first})"));
+                    }
+                    continue;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    tokio::time::timeout(budget, poll).await.map_err(|_| {
+        "the plugins or provider did not become ready within the model read budget".to_owned()
+    })?
+}
+
 /// OpenCode 2's built-in tools, every one removed from the server: a session is offered
 /// only the tools its plan names, which run in the module.
 /// The ids are OpenCode's `opencode.tool.*` plugins. `artifact` and `automation` are
@@ -2849,15 +2920,19 @@ pub const BUILTINS: &[&str] = &[
     "glob",
     "grep",
     "image-generate",
+    "machine",
     "patch",
     "question",
     "read",
     "schedule",
     "automation",
+    "session-interrupt",
+    "session-search",
     "shell",
     "skill",
     "subagent",
     "todo",
+    "video-generate",
     "webfetch",
     "websearch",
     "write",

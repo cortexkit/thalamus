@@ -13,7 +13,7 @@ if [[ -n ${KIT_CASES:-} ]]; then
 fi
 
 # KIT_HOST=claude-code runs the kit's sessions on Claude Code; HOST_BINARY is then Claude
-# Code 2.1.331 (probes/claude-code-linux/fetch.sh) instead of OpenCode 2.3.2.
+# Code 2.1.331 (probes/claude-code-linux/fetch.sh) instead of OpenCode 2.3.2 or 2.4.1.
 if [[ $# -lt 2 || $# -gt 3 || $(uname -s) != Linux ]]; then
     echo "Usage (Linux only): PI_BIN=PI_BINARY [KIT_HOST=claude-code] $0 SUBCONSCIOUS_REPOSITORY HOST_BINARY [DAEMON_PIN]" >&2
     exit 2
@@ -26,13 +26,19 @@ export KIT_HOST="${KIT_HOST:-opencode2}"
 case "$KIT_HOST" in
 opencode2)
     export THALAMUS_OPENCODE2_BIN="$host_binary"
-    host_version="opencode v2.3.2"
+    case $("$host_binary" --version) in
+        'opencode v2.3.2'|'opencode v2.4.1') ;;
+        *) echo "Expected OpenCode 2.3.2 or 2.4.1: $host_binary" >&2; exit 2 ;;
+    esac
     real_tests=runner::tests_opencode2_real::
     real_label=OpenCode
     ;;
 claude-code)
     export THALAMUS_CLAUDE_CODE_BIN="$host_binary"
-    host_version="2.1.331 (Claude Code)"
+    case $("$host_binary" --version) in
+        '2.1.331 (Claude Code)') ;;
+        *) echo "Expected Claude Code 2.1.331: $host_binary" >&2; exit 2 ;;
+    esac
     real_tests=runner::tests_claude_code_real::
     real_label=Claude-Code
     ;;
@@ -52,7 +58,6 @@ if [[ ${3:-$pin} != "$pin" ]]; then
     exit 2
 fi
 [[ $(git -C "$repository" rev-parse "$pin^{commit}") == "$pin" ]]
-[[ $("$host_binary" --version) == "$host_version" ]]
 # The restart-survival step also runs real Pi and Claude Code. Both are checked here, so a
 # missing one stops the script before the kit's long run instead of after it. Claude Code
 # 2.1.331 is staged by its fetch script, which checks the download against its pinned
@@ -69,8 +74,9 @@ bash "$root/probes/claude-code-linux/fetch.sh" "$claude_code_dir"
 THALAMUS_CLAUDE_CODE_BIN="$claude_code_dir/claude"
 export THALAMUS_CLAUDE_CODE_BIN
 if [[ $KIT_HOST == claude-code ]]; then
-    opencode_dir="$root/target/opencode-linux-2.3.2"
-    bash "$root/probes/opencode-linux/fetch.sh" "$opencode_dir"
+    opencode_version=${KIT_OPENCODE_VERSION:-2.3.2}
+    opencode_dir="$root/target/opencode-linux-$opencode_version"
+    bash "$root/probes/opencode-linux/fetch.sh" "$opencode_dir" "$opencode_version"
     THALAMUS_OPENCODE2_BIN="$opencode_dir/opencode"
     export THALAMUS_OPENCODE2_BIN
 fi

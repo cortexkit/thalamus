@@ -18,7 +18,7 @@
 //! `probes/harness-llm-runner-conformance/linux-kit.sh` stages:
 //! - `THALAMUS_SUBCONSCIOUS_ROOT`: a subconscious checkout at the daemon pin in
 //!   `Cargo.toml`, and optionally `THALAMUS_SUBCONSCIOUS_BIN`, its `ck-subc` build;
-//! - `THALAMUS_OPENCODE2_BIN`: OpenCode 2.3.2;
+//! - `THALAMUS_OPENCODE2_BIN`: OpenCode 2.3.2 or 2.4.1;
 //! - `THALAMUS_CLAUDE_CODE_BIN`: Claude Code 2.1.331, as `probes/claude-code-linux/fetch.sh`
 //!   stages it;
 //! - `PI_BIN`: Pi 1.5.2.
@@ -95,11 +95,11 @@ impl Hosts {
     /// folder for the private homes those checks run with, so none reads or writes the
     /// person's own.
     async fn staged(scratch: &Path) -> Self {
-        let opencode2 = staged("THALAMUS_OPENCODE2_BIN", "OpenCode 2.3.2");
-        assert_eq!(
-            version(&opencode2, &scratch.join("opencode2")),
-            "opencode v2.3.2",
-            "{}",
+        let opencode2 = staged("THALAMUS_OPENCODE2_BIN", "OpenCode 2.3.2 or 2.4.1");
+        let reported = version(&opencode2, &scratch.join("opencode2"));
+        assert!(
+            matches!(reported.as_str(), "opencode v2.3.2" | "opencode v2.4.1"),
+            "{} reported {reported}",
             opencode2.display()
         );
         let claude_code = staged(
