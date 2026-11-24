@@ -187,11 +187,11 @@ impl Runner {
                 tx.fork_ask(&fork.fork_id, &request.ask_id)
             })
         };
-        // A stored tool-aware answer never needs the host, even if another ask on
-        // the same fork was interrupted by a restart.
-        if let Some(stored) =
-            read_ask()?.filter(|ask: &AskRecord| ask.policy.enabled() || policy.enabled())
-        {
+        // A stored answer, or a refusal of a reused ask id, never needs the host: it is
+        // answered before any other ask's interrupted attempt is carried on, which can wait
+        // on the host or on that attempt's turn. An ask still in flight answers nothing
+        // here and is decided below, once recovery has had its turn.
+        if let Some(stored) = read_ask()? {
             if let Some(answer) = AskRecord::replay(&stored, &request, &policy)? {
                 return Ok(answer);
             }

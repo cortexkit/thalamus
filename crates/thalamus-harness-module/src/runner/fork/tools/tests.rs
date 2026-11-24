@@ -1195,3 +1195,76 @@ async fn opencode_step_usage_does_not_queue_a_second_payer_row() {
     assert!(stored.reports[&1].payer.is_none());
     assert!(rig.payer_rows().is_empty());
 }
+
+/// A stored answer to a question asked without tool-aware fields is answered from the
+/// store before any other question's interrupted attempt is carried on: that attempt
+/// needs the OpenCode 2 server, which here can't be reached, and the stored answer
+/// doesn't. A reused ask id is refused the same way, without the server.
+#[tokio::test]
+async fn a_stored_legacy_answer_replays_while_another_asks_recovery_cannot_reach_the_host() {
+    let rig = Rig::new(false).await;
+    let legacy = |run_id: &str| AskRecord {
+        question: "Question?".into(),
+        effort: None,
+        policy: AskPolicy::default(),
+        attempts: 1,
+        answer: None,
+        run_id: None,
+        flight: Some(FlightRecord {
+            attempt: 1,
+            run_id: run_id.into(),
+            question_mid: "question".into(),
+            admission: None,
+            effort_hint: None,
+            effort_change: None,
+            steps: 0,
+            reports: BTreeMap::new(),
+            calls: BTreeMap::new(),
+        }),
+    };
+    let put = |ask_id: &str, ask: &AskRecord| {
+        rig.runner
+            .store
+            .write(&rig.fork.session_ref, |tx| {
+                tx.put_fork_ask(&rig.fork.fork_id, ask_id, ask)
+            })
+            .unwrap();
+    };
+    // Ask A was answered.
+    put("ask-a", &legacy("run-a"));
+    let mut reply = ForkReply::failed(RunUsage::new());
+    reply.text = "Answer.".into();
+    reply.finish = ReplyFinish::EndTurn;
+    rig.runner
+        .fork_answered(
+            rig.runner.fork_host(HARNESS).unwrap(),
+            &rig.fork,
+            "ask-a",
+            "run-a",
+            &mut decide_reply("question", reply),
+        )
+        .unwrap();
+    // Ask B was in flight when the last instance stopped.
+    put("ask-b", &legacy("run-b"));
+
+    let ask = |question: &str| {
+        let params = json!({"fork_id": rig.fork.fork_id, "ask_id": "ask-a", "question": question});
+        let runner = rig.runner.clone();
+        let owner = rig.owner.clone();
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                runner.fork_ask(&owner, &params),
+            )
+            .await
+            .expect("the stored answer waited on the host")
+        }
+    };
+    let answer = ask("Question?").await.unwrap();
+    assert_eq!(answer["answer"], "Answer.", "{answer}");
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    assert_eq!(
+        ask("Another question?").await.unwrap_err().code,
+        errors::ASK_ID_REUSE
+    );
+}
