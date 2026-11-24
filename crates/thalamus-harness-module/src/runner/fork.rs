@@ -311,6 +311,13 @@ fn principal(binding: &Binding) -> Option<String> {
     }
 }
 
+/// Whether `principal` is among a plan's fork `callers`, matched as the same module.
+fn listed(callers: &[String], principal: &str) -> bool {
+    callers
+        .iter()
+        .any(|caller| crate::module_identity::same_module(caller, principal))
+}
+
 /// `params` as a strict request: a member outside `allowed` is refused by name before
 /// anything else is read, as the group's new request types require.
 fn strict<T: serde::de::DeserializeOwned>(params: &Value, allowed: &[&str]) -> Result<T, Refusal> {
@@ -760,5 +767,7 @@ mod opencode2;
 mod ops_impl;
 pub(crate) mod pi;
 
+#[cfg(test)]
+pub(crate) mod stand_in;
 #[cfg(test)]
 mod tests;

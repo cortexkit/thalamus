@@ -816,20 +816,27 @@ impl Runner {
             .expect("accepted plan")
             .plan_identity
             .clone();
-        self.write_patch(
-            &session_ref,
-            &RecordPatch::between(&read, &session),
-            |tx, session| {
-                tx.save_tool_catalogs(
-                    self.discovers_tools_on(&session.harness),
-                    session.baseline.applied_generation,
-                    request.generation,
-                    &admitted.tool_catalogs,
-                )?;
-                tx.put_output_ref_catalog(&catalog, &admitted.reference_slots)
-            },
-        )?
-        .ok_or_else(|| Refusal::transient("session vanished while a plan change was fetched"))?;
+        // The plan's fork callers are written with the generation's acceptance, so only a
+        // newly accepted generation changes them; a repeat answered above writes nothing.
+        let (_, revoked) = self
+            .write_patch(
+                &session_ref,
+                &RecordPatch::between(&read, &session),
+                |tx, session| {
+                    tx.save_tool_catalogs(
+                        self.discovers_tools_on(&session.harness),
+                        session.baseline.applied_generation,
+                        request.generation,
+                        &admitted.tool_catalogs,
+                    )?;
+                    tx.put_output_ref_catalog(&catalog, &admitted.reference_slots)?;
+                    Self::fork_callers_accepted(tx, &session.harness, &request.plan)
+                },
+            )?
+            .ok_or_else(|| {
+                Refusal::transient("session vanished while a plan change was fetched")
+            })?;
+        self.fork_revoked(&session.harness, &revoked);
         // Who may read the session changed with this write: an open subscription is woken
         // to check its reader against the new plan, and one the plan dropped ends here.
         self.store.window_changed(&session_ref);
@@ -936,22 +943,25 @@ impl Runner {
                 refetch: request.refetch.clone(),
             },
         );
-        self.write_patch(
-            session_ref,
-            &RecordPatch::between(read, &session),
-            |tx, _| {
-                tx.copy_tool_catalogs(
-                    old_generation,
-                    request.generation,
-                    read.baseline.applied_generation,
-                )?;
-                if let Some(old_catalog) = old_catalog {
-                    tx.copy_output_ref_catalog(old_catalog, &identity)?;
-                }
-                Ok(())
-            },
-        )?
-        .ok_or_else(|| Refusal::transient("session vanished while effort was selected"))?;
+        // As for a fetched change: the fork callers follow the newly accepted generation.
+        let (_, revoked) = self
+            .write_patch(
+                session_ref,
+                &RecordPatch::between(read, &session),
+                |tx, _| {
+                    tx.copy_tool_catalogs(
+                        old_generation,
+                        request.generation,
+                        read.baseline.applied_generation,
+                    )?;
+                    if let Some(old_catalog) = old_catalog {
+                        tx.copy_output_ref_catalog(old_catalog, &identity)?;
+                    }
+                    Self::fork_callers_accepted(tx, &read.harness, &request.plan)
+                },
+            )?
+            .ok_or_else(|| Refusal::transient("session vanished while effort was selected"))?;
+        self.fork_revoked(&read.harness, &revoked);
         self.store.window_changed(session_ref);
         Ok(answer)
     }

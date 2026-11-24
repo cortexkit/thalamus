@@ -18,17 +18,17 @@ impl Runner {
         let session_ref = binding.session_ref()?;
         // Admission reads the newest accepted plan's `fork_callers`; the session's owner is
         // admitted only when listed.
+        let refused = |caller: &str| {
+            tracing::info!(target: "runner", session = %session_ref, %caller,
+                "fork prepare refused: the caller isn't among the plan's fork callers");
+            Err(not_admitted())
+        };
         let callers = self
             .store
             .read(&session_ref, |tx| tx.fork_callers())?
             .unwrap_or_default();
-        if !callers
-            .iter()
-            .any(|caller| crate::module_identity::same_module(caller, &principal))
-        {
-            tracing::info!(target: "runner", session = %session_ref, caller = %principal,
-                "fork prepare refused: the caller isn't among the plan's fork callers");
-            return Err(not_admitted());
+        if !listed(&callers, &principal) {
+            return refused(&principal);
         }
         let host = self.fork_host(binding.harness()).ok_or_else(unsupported)?;
         let forks = host.forks();
@@ -119,8 +119,21 @@ impl Runner {
                 .write(&session_ref, |tx| tx.remove_fork(&fork_id));
             let _ = self.publish_billing(None);
         };
-        self.store
-            .write(&session_ref, |tx| tx.put_fork(&fork_id, &child, &record))?;
+        // The caller is checked again in the transaction that stores the fork. The host's
+        // model was read since the first check, and a refresh that dropped the caller
+        // meanwhile revoked only the forks stored by then: its sweep and this insert are
+        // ordered by the store, so either the sweep finds this fork or this check finds
+        // the new list.
+        let stored = self.store.write(&session_ref, |tx| {
+            if !listed(&tx.fork_callers()?.unwrap_or_default(), &record.principal) {
+                return Ok(false);
+            }
+            tx.put_fork(&fork_id, &child, &record)?;
+            Ok(true)
+        })?;
+        if !stored {
+            return refused(&record.principal);
+        }
         if let Some(payer) = self.payer() {
             payer.observe_fork(&record);
         }
@@ -1011,55 +1024,67 @@ impl Runner {
         }
     }
 
-    /// An accepted refresh's `plan` names the fork callers from now on. A principal it
-    /// drops loses every fork it prepared on the session, permanently: adding it back
-    /// later revives none (llm-runner `fork_answer.revocation`).
+    /// A refresh newly accepting a generation of `plan` names the session's fork callers
+    /// from now on, written in the transaction `tx` that accepts the generation. A
+    /// principal it drops loses every fork it prepared on the session, permanently: adding
+    /// it back later revives none (llm-runner `fork_answer.revocation`). Answers the forks
+    /// it revoked, whose questions in flight [`Self::fork_revoked`] stops once the
+    /// transaction commits. A repeat of an accepted generation is answered from what was
+    /// stored and never reaches this, so an older plan can't put back a caller a later one
+    /// removed.
+    pub(in crate::runner) fn fork_callers_accepted(
+        tx: &crate::runner::store::Tx<'_>,
+        harness: &str,
+        plan: &Map<String, Value>,
+    ) -> rusqlite::Result<Vec<String>> {
+        if !declares_group(harness, groups::FORK_ANSWER) {
+            return Ok(Vec::new());
+        }
+        let Ok(callers) = fork_answer::plan_callers(plan) else {
+            return Ok(Vec::new());
+        };
+        tx.put_fork_callers(&callers)?;
+        let mut revoked = Vec::new();
+        for mut fork in tx.session_forks::<ForkRecord>()? {
+            if !fork.revoked && !listed(&callers, &fork.principal) {
+                fork.revoked = true;
+                tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
+                revoked.push(fork.fork_id);
+            }
+        }
+        Ok(revoked)
+    }
+
+    /// Stop the questions in flight on forks a refresh revoked
+    /// ([`Self::fork_callers_accepted`]).
+    pub(in crate::runner) fn fork_revoked(&self, harness: &str, revoked: &[String]) {
+        let Some(host) = self.fork_host(harness) else {
+            return;
+        };
+        for fork_id in revoked {
+            if let Some(flight) = host.forks().flying(fork_id) {
+                if let Some(run) = flight.tool_run.get() {
+                    run.close(tools::RunClose::Stopped);
+                }
+            }
+        }
+    }
+
+    /// Accept `plan`'s fork callers as a refresh's newly accepted generation would, for
+    /// tests that don't go through `session.refresh`.
+    #[cfg(test)]
     pub(in crate::runner) fn fork_refreshed(&self, binding: &Binding, plan: &Value) {
-        if !declares_group(binding.harness(), groups::FORK_ANSWER) {
-            return;
-        }
-        let Some(callers) = plan
-            .as_object()
-            .and_then(|plan| fork_answer::plan_callers(plan).ok())
-        else {
+        let Some(plan) = plan.as_object() else {
             return;
         };
-        let Ok(session_ref) = binding.session_ref() else {
-            return;
-        };
-        let written = self.store.write(&session_ref, |tx| {
-            tx.put_fork_callers(&callers)?;
-            let mut revoked = Vec::new();
-            for mut fork in tx.session_forks::<ForkRecord>()? {
-                if !fork.revoked
-                    && !callers
-                        .iter()
-                        .any(|caller| crate::module_identity::same_module(caller, &fork.principal))
-                {
-                    fork.revoked = true;
-                    tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
-                    revoked.push(fork.fork_id);
-                }
-            }
-            Ok(revoked)
-        });
-        match written {
-            Ok(revoked) => {
-                if let Some(host) = self.fork_host(binding.harness()) {
-                    for fork_id in revoked {
-                        if let Some(flight) = host.forks().flying(&fork_id) {
-                            if let Some(run) = flight.tool_run.get() {
-                                run.close(tools::RunClose::Stopped);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(target: "runner", session = %session_ref, %error,
-                    "a refresh's fork callers couldn't be recorded");
-            }
-        }
+        let session_ref = binding.session_ref().expect("a session route");
+        let revoked = self
+            .store
+            .write(&session_ref, |tx| {
+                Self::fork_callers_accepted(tx, binding.harness(), plan)
+            })
+            .expect("the fork callers are written");
+        self.fork_revoked(binding.harness(), &revoked);
     }
 
     /// Whether OpenCode session `native` is a fork's child session, by the stored forks.

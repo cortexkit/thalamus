@@ -3137,12 +3137,11 @@ impl Runner {
         let answered = self
             .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
             .await;
-        // An accepted plan names the session's fork callers: an admitting one when none
-        // are recorded yet, a refresh from now on.
+        // An accepted plan names the session's fork callers when none are recorded yet. A
+        // refresh writes its callers itself, with the acceptance of a new generation, so a
+        // repeat of an older one changes nothing (`Runner::fork_callers_accepted`).
         if let (Ok(_), Some(plan)) = (&answered, &fork_plan) {
-            if method == ops::SESSION_REFRESH {
-                self.fork_refreshed(binding, plan);
-            } else {
+            if method != ops::SESSION_REFRESH {
                 self.fork_admitted(binding, plan);
             }
         }

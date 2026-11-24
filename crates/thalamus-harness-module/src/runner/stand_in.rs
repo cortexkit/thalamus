@@ -195,6 +195,8 @@ pub(crate) struct StandInHost {
     /// Run once by the next report of what the host stored that finds messages to hand
     /// over, after it has read them and before it hands them over.
     pub during_next_report: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The forks the host serves, once a test sets them; unset, it serves none.
+    pub forks: std::sync::OnceLock<Arc<crate::runner::fork::stand_in::StandInForks>>,
 }
 
 impl StandInHost {
@@ -248,6 +250,7 @@ impl StandInHost {
             runner: Mutex::new(None),
             during_next_state: Mutex::new(None),
             during_next_report: Mutex::new(None),
+            forks: std::sync::OnceLock::new(),
         })
     }
     /// The runner whose sessions this host reports to.
@@ -462,6 +465,11 @@ impl host::Host for StandInHost {
     }
     fn reinstalls_in_place(&self) -> bool {
         self.in_place.load(Ordering::SeqCst)
+    }
+    fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
+        self.forks
+            .get()
+            .map(|forks| forks.as_ref() as &dyn crate::runner::fork::ForkHost)
     }
     fn steer_handoff(&self) -> host::SteerHandoff {
         if self.delivered_steers.load(Ordering::SeqCst) {

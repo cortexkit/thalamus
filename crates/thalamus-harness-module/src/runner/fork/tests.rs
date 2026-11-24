@@ -385,3 +385,125 @@ fn a_failing_child_delete_backs_off_and_is_logged_once_per_reason() {
     assert!(forks.delete_due("fork_1", now));
     assert_eq!(forks.delete_done("fork_2"), None);
 }
+
+/// A stand-in session whose plan lets `callers` prepare forks, with its first turn
+/// answered, so it has sent a request a fork could be based on.
+async fn forkable(callers: Value) -> (crate::runner::stand_in::Fixture, Binding, String) {
+    let f = crate::runner::stand_in::fixture();
+    let owner = crate::runner::stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    let mut params = crate::runner::tests::send("hello", "first");
+    params["plan"] = crate::runner::tests::worker_plan();
+    params["plan"]["fork_callers"] = callers;
+    f.call(&owner, "session.send", params).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(&reference).await;
+    (f, owner, reference)
+}
+
+/// A refresh of generation `generation` whose plan lets `callers` prepare forks.
+fn refresh_with_callers(callers: Value, generation: u64) -> Value {
+    let mut plan = crate::runner::tests::worker_plan();
+    plan["fork_callers"] = callers;
+    json!({"plan": plan, "policy": "immediately", "generation": generation})
+}
+
+/// A refresh's fork callers take effect when its generation is newly accepted, and only
+/// then. A verbatim repeat of an older generation is answered from what was stored and
+/// writes nothing (llm-runner §10.2): it neither puts back a caller a later generation
+/// removed nor revokes the forks of a caller that later generation added.
+#[tokio::test]
+async fn a_repeated_older_refresh_leaves_the_fork_callers_and_forks_as_they_are() {
+    let (f, owner, reference) = forkable(json!(["prefrontal-core"])).await;
+    let older = refresh_with_callers(json!(["prefrontal-core"]), 1);
+    let first = f
+        .call(&owner, "session.refresh", older.clone())
+        .await
+        .unwrap();
+    f.call(
+        &owner,
+        "session.refresh",
+        refresh_with_callers(json!(["someone-else"]), 2),
+    )
+    .await
+    .unwrap();
+    let callers = || {
+        f.runner
+            .store
+            .read(&reference, |tx| tx.fork_callers())
+            .unwrap()
+    };
+    assert_eq!(callers(), Some(vec!["someone-else".to_owned()]));
+    // A fork the caller generation 2 added prepared since.
+    let fork: ForkRecord = serde_json::from_value(json!({
+        "fork_id": "fork_added", "session_ref": reference, "principal": "someone-else",
+        "head": "head", "child": "ses_forkadded", "prepared_at_ms": 1, "active_at_ms": 1
+    }))
+    .unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.put_fork(&fork.fork_id, &fork.child, &fork)
+        })
+        .unwrap();
+
+    let repeat = f.call(&owner, "session.refresh", older).await.unwrap();
+    assert_eq!(repeat, first, "a repeat is answered as it was the first time");
+    assert_eq!(
+        callers(),
+        Some(vec!["someone-else".to_owned()]),
+        "the repeat put back a caller generation 2 removed"
+    );
+    let stored: ForkRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.fork("fork_added"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !stored.revoked,
+        "the repeat revoked a fork of a caller generation 2 added"
+    );
+}
+
+/// A prepare checks its caller again where it stores the fork. A refresh that drops the
+/// caller while the prepare waits on the host for the head's model revokes the forks
+/// stored by then; the waiting prepare stores none and is refused, so no fork of a
+/// dropped caller outlives its revocation.
+#[tokio::test]
+async fn a_refresh_dropping_the_caller_while_a_prepare_waits_refuses_that_prepare() {
+    let (f, owner, reference) = forkable(json!(["prefrontal-core"])).await;
+    let forks = Arc::new(super::stand_in::StandInForks::default());
+    assert!(f.host.forks.set(forks.clone()).is_ok());
+    // A listed caller is prepared a fork.
+    let first = f.call(&owner, ops::SESSION_FORK_PREPARE, json!({})).await;
+    assert!(first.is_ok(), "{first:?}");
+    let (asked, on_asked) = tokio::sync::oneshot::channel();
+    let (resume, on_resume) = tokio::sync::oneshot::channel();
+    *forks.pause_next_model.lock().unwrap() = Some((asked, on_resume));
+
+    let prepare = f.call(&owner, ops::SESSION_FORK_PREPARE, json!({}));
+    let meanwhile = async {
+        on_asked.await.unwrap();
+        f.call(
+            &owner,
+            "session.refresh",
+            refresh_with_callers(json!(["someone-else"]), 1),
+        )
+        .await
+        .unwrap();
+        resume.send(()).unwrap();
+    };
+    let (prepared, ()) = tokio::join!(prepare, meanwhile);
+    let refused = prepared.expect_err("a fork was prepared for a dropped caller");
+    assert_eq!(refused.code, errors::SCOPE_OWNER_MISMATCH);
+    let stored: Vec<ForkRecord> = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.session_forks())
+        .unwrap();
+    // Only the fork prepared before the refresh, which the refresh revoked.
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert!(stored[0].revoked, "{stored:?}");
+}
