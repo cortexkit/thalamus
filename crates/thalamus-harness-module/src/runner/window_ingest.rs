@@ -373,14 +373,9 @@ impl Runner {
             messages
         };
         let mut deliveries = self.entry_deliveries(&sends).map_err(unreadable!())?;
-        let limit_marker = |message: &Value| {
-            session.harness == crate::pi_head::HARNESS
-                && (crate::pi_head::structured::empty_abort(message)
-                    || (message["message"]["stopReason"] == "error"
-                        && message["message"]["content"]
-                            .as_array()
-                            .is_some_and(Vec::is_empty)))
-        };
+        let entry_host = self.host_for(&session).ok();
+        let limit_marker =
+            |message: &Value| entry_host.is_some_and(|host| host.is_limit_stop_entry(message));
         let (mut current, fresh_users, mut active_run, limit_stop) = self
             .store
             .snapshot(session_ref, |tx| {
@@ -431,7 +426,7 @@ impl Runner {
                     .any(|message| limit_marker(&message.message))
                 {
                     tx.step_refusal()?
-                        .filter(|refusal| refusal.pi_limit_stop(&session))
+                        .filter(super::StepRefusal::stops_at_run_limit)
                 } else {
                     None
                 };
@@ -525,8 +520,8 @@ impl Runner {
                 .is_some_and(|stop| current.as_deref() == Some(&stop.run_id))
                 && limit_marker(&m.message)
             {
-                // Pi records the refused continuation as an empty assistant entry.
-                // Preserve that native row without making it the run's last model step.
+                // Preserve the host's stopped attempt without making it the run's
+                // last model step: the request did not reach the model.
                 None
             } else if let Some(parent) = entry.parent_mid {
                 messages.get(parent).cloned()

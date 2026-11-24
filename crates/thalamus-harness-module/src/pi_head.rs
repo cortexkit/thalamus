@@ -2344,6 +2344,22 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    fn starts_tool_free_sessions() -> bool {
+        true
+    }
+
+    fn waits_for_limit_stop_record(&self) -> bool {
+        true
+    }
+
+    fn is_limit_stop_entry(&self, entry: &Value) -> bool {
+        structured::empty_abort(entry)
+            || (entry["message"]["stopReason"] == "error"
+                && entry["message"]["content"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty))
+    }
+
     #[cfg(unix)]
     fn journal_ordered_submits(&self, reference: &str, launch: Option<&Launch>) -> bool {
         match launch {

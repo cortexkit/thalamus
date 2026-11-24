@@ -353,6 +353,15 @@ pub trait Host: Send + Sync {
     /// its child sessions, such as summarizers.
     fn starts_sessions(&self) -> bool;
 
+    /// Whether sessions started from a send can run with no tools even if existing
+    /// sessions on this host cannot. Routing asks before a host instance exists.
+    fn starts_tool_free_sessions() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Prefer another hosted harness for summarizer children to avoid starting an
     /// extra process on this host for each child.
     fn prefers_off_host_summarizers(&self) -> bool {
@@ -580,6 +589,20 @@ pub trait Host: Send + Sync {
         _session: &SessionId,
     ) -> std::collections::HashMap<String, StepLimitRefusal> {
         std::collections::HashMap::new()
+    }
+
+    /// Whether this host writes each tool result after the reply and tries another
+    /// request after its tool calls were refused at a limit. The runner waits for
+    /// the turn to end and reads the host's stored results before ending the run.
+    fn waits_for_limit_stop_record(&self) -> bool {
+        false
+    }
+
+    /// Whether `entry` can be the host's own record of an attempt stopped before it
+    /// reached the model. When a recorded limit refusal names the run, the entry is
+    /// retained in history but is not one of that run's model responses. No I/O.
+    fn is_limit_stop_entry(&self, _entry: &Value) -> bool {
+        false
     }
     /// Bring the runner up to date with what the host stored for the session since its
     /// last look, before an operation reads or writes it: new messages, and messages a

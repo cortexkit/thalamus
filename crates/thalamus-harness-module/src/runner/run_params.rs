@@ -16,6 +16,9 @@
 use super::read::Row;
 use super::*;
 
+pub(crate) const MAX_STEPS_REACHED: &str = "max_steps_reached";
+pub(crate) const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
+
 /// The run limits a single send asks for: an output-token cap and a maximum number of
 /// model steps. Absent fields mean the send asks for no such limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

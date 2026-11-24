@@ -166,6 +166,8 @@ const PI_LIMIT: HarnessLimit = HarnessLimit {
     pairs: &[("anthropic.messages", "oauth")],
     providers: &["anthropic"],
     starts_sessions: crate::pi_head::PiHeadHost::STARTS_SESSIONS,
+    starts_tool_free_sessions:
+        <crate::pi_head::PiHeadHost as crate::runner::host::Host>::starts_tool_free_sessions,
 };
 
 /// Claude Code's gateway can send with a subscription or the company key routing chose.
@@ -173,6 +175,7 @@ const CLAUDE_CODE_LIMIT: HarnessLimit = HarnessLimit {
     pairs: &[("anthropic.messages", "oauth"), GATEWAY_PAIR],
     providers: &["anthropic"],
     starts_sessions: crate::claude_code::host::ClaudeCodeHost::STARTS_SESSIONS,
+    starts_tool_free_sessions: <crate::claude_code::host::ClaudeCodeHost as crate::runner::host::Host>::starts_tool_free_sessions,
 };
 
 /// A harness's account limits and whether it starts a session from a send.
@@ -180,6 +183,7 @@ struct HarnessLimit {
     pairs: &'static [(&'static str, &'static str)],
     providers: &'static [&'static str],
     starts_sessions: bool,
+    starts_tool_free_sessions: fn() -> bool,
 }
 
 /// Every harness has a limit: an unlisted harness would inherit the gateway pair,
@@ -192,6 +196,7 @@ const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
             pairs: OPENCODE2_PAIRS,
             providers: OPENCODE2_PROVIDERS,
             starts_sessions: crate::opencode2::Opencode2Host::STARTS_SESSIONS,
+            starts_tool_free_sessions: <crate::opencode2::Opencode2Host as crate::runner::host::Host>::starts_tool_free_sessions,
         },
     ),
     (crate::pi_head::HARNESS, PI_LIMIT),
@@ -244,9 +249,9 @@ fn routing_declarations(
     let harness_limits: serde_json::Map<String, serde_json::Value> = limits
         .map(|(harness, limit)| {
             let mut groups = crate::runner::declared_host_groups(harness);
-            // Listed Pi heads cannot drop their tools, so the generic Pi describe
-            // omits this group. Routing's one-off tasks use new, on-demand sessions.
-            if cfg!(feature = "test-support") && *harness == crate::pi_head::HARNESS {
+            // One-off tasks start a new session. A host may support no tools there
+            // even if its build-wide role.describe can't promise that for existing sessions.
+            if cfg!(feature = "test-support") && (limit.starts_tool_free_sessions)() {
                 groups.push(cortexkit_role_llm_runner::capabilities::NO_TOOLS);
             }
             let entry = serde_json::json!({

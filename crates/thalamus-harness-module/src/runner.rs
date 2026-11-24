@@ -2057,14 +2057,12 @@ pub(crate) struct StepRefusal {
 }
 
 impl StepRefusal {
-    /// Pi was refused a continuation of a finished reply, not a model response.
-    fn pi_limit_stop(&self, session: &SessionRecord) -> bool {
-        session.harness == crate::pi_head::HARNESS
-            && matches!(
-                self.reason.as_str(),
-                crate::opencode2::endpoint::MAX_STEPS_REACHED
-                    | crate::opencode2::endpoint::OUTPUT_LIMIT_REACHED
-            )
+    /// The refusal stopped a continuation of a finished reply at a run limit.
+    fn stops_at_run_limit(&self) -> bool {
+        matches!(
+            self.reason.as_str(),
+            run_params::MAX_STEPS_REACHED | run_params::OUTPUT_LIMIT_REACHED
+        )
     }
 
     fn run_error(&self, session: &SessionRecord) -> cortexkit_role_llm_runner::run::RunError {

@@ -1076,9 +1076,9 @@ impl Endpoint {
             Value::Null
         };
         let refused = if limits["cut"] == true {
-            Some(crate::opencode2::endpoint::OUTPUT_LIMIT_REACHED)
+            Some(crate::runner::run_params::OUTPUT_LIMIT_REACHED)
         } else if limits["reached"] == true {
-            Some(crate::opencode2::endpoint::MAX_STEPS_REACHED)
+            Some(crate::runner::run_params::MAX_STEPS_REACHED)
         } else {
             None
         };

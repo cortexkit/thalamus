@@ -1583,6 +1583,10 @@ impl Runner {
         // A refused model step ends only the run it belonged to. A record whose run is no
         // longer waiting (it ended, or the lineage moved on) is dropped unused.
         let refusal = self.store.read(session_ref, |tx| tx.step_refusal())?;
+        let waits_for_limit_stop = self.host_for(&session)?.waits_for_limit_stop_record();
+        let limit_stop = refusal
+            .as_ref()
+            .filter(|refusal| waits_for_limit_stop && refusal.stops_at_run_limit());
         let waiting = |run: &RunRecord| {
             run.lineage == session.lineage && matches!(run.state.as_str(), "active" | "pending")
         };
@@ -1615,7 +1619,7 @@ impl Runner {
         }
         let refusal_error = refusal
             .as_ref()
-            .filter(|refusal| refusal_live && !refusal.pi_limit_stop(&session))
+            .filter(|_| refusal_live && limit_stop.is_none())
             .map(|refusal| (refusal.run_id.clone(), refusal.run_error(&session)));
         let mut refusal_reported = false;
         // Receipt reconciliation reads only the message named by an uncertain handoff.
@@ -2999,25 +3003,23 @@ impl Runner {
                     let waiting = open_calls
                         .get(&run.run_id)
                         .is_some_and(|calls| !calls.is_empty());
-                    // Pi also writes each result separately. It receives each refusal
-                    // before attempting its next step, which stops its turn. Do not
-                    // end the run while Pi is still recording those refusals.
-                    let pi_still_running = session.harness == crate::pi_head::HARNESS
+                    let no_ending =
+                        !host_endings.contains_key(&run.run_id) && idle_stall_ms.is_none();
+                    // A host that tries a continuation after receiving the refusals
+                    // writes those results before its turn ends. Wait for that record.
+                    let waiting_for_host = no_ending
+                        && waits_for_limit_stop
                         && (state != host::HostState::Idle
-                            || (refusal.as_ref().is_some_and(|refusal| {
-                                refusal.run_id == run.run_id && refusal.pi_limit_stop(&session)
-                            }) && self
-                                .store
-                                .read(session_ref, |tx| {
-                                    // Intake leaves the empty abort row outside the run.
-                                    // The RPC idle event can arrive before that intake.
-                                    tx.newest_entry_run(&session.lineage)
-                                })?
-                                .is_some_and(|run| run.is_some())));
-                    if (waiting || pi_still_running)
-                        && !host_endings.contains_key(&run.run_id)
-                        && idle_stall_ms.is_none()
-                    {
+                            || (limit_stop.is_some_and(|stop| stop.run_id == run.run_id)
+                                && self
+                                    .store
+                                    .read(session_ref, |tx| {
+                                        // The idle report can arrive before intake stores
+                                        // the stopped attempt outside the run.
+                                        tx.newest_entry_run(&session.lineage)
+                                    })?
+                                    .is_some_and(|run| run.is_some())));
+                    if no_ending && (waiting || waiting_for_host) {
                         None
                     } else {
                         Some((
@@ -3202,9 +3204,7 @@ impl Runner {
                 ended => ended,
             };
             if let Some((terminal, error)) = ended {
-                if refusal.as_ref().is_some_and(|refusal| {
-                    refusal.run_id == run.run_id && refusal.pi_limit_stop(&session)
-                }) {
+                if limit_stop.is_some_and(|stop| stop.run_id == run.run_id) {
                     refusal_reported = true;
                 }
                 // A run a caller cancelled ends `cancelled` even when the host reports
