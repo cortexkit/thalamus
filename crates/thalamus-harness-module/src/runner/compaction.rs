@@ -116,7 +116,7 @@ pub(crate) struct Handed {
 /// the writes that come in meanwhile are covered by one more pass once it ends, not by
 /// a read of the transcript for each.
 #[derive(Default)]
-pub(crate) struct NoticeRuns(pub(crate) Mutex<HashMap<String, bool>>);
+pub(crate) struct NoticeRuns(pub(crate) Mutex<HashMap<String, bool>>, tokio::sync::Notify);
 
 /// How long a notice that failed before reaching the provider waits before it is tried
 /// again, the first time; each failure after doubles the wait, up to
@@ -1396,6 +1396,7 @@ impl Runner {
                         Some(again) if failed || *again => *again = false,
                         _ => {
                             runs.remove(&session_ref);
+                            compaction.notices.1.notify_waiters();
                             return;
                         }
                     }
@@ -1410,14 +1411,72 @@ impl Runner {
         });
     }
 
+    /// Join the per-session worker rather than starting a competing notice. A dirty
+    /// outbox without a worker can be left by a failed call; try it once at the next
+    /// ride. The ride's timer bounds the wait, not the worker's life.
+    async fn notices_before_ride(self: &Arc<Self>, session_ref: &str) -> bool {
+        let Some(compaction) = self.compaction() else {
+            return true;
+        };
+        let mut tried = false;
+        loop {
+            let finished = compaction.notices.1.notified();
+            let running = compaction
+                .notices
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(session_ref);
+            if running {
+                tried = true;
+                finished.await;
+            } else {
+                match compaction.sessions.has_owed_notice(session_ref) {
+                    Ok(false) => return true,
+                    Ok(true) if !tried => {
+                        tried = true;
+                        self.compaction_wrote(session_ref);
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+
     /// Send the session's compaction provider the notice it is owed, asking the host
     /// for a marker when one is due: what a stored batch of entries starts.
     pub(crate) async fn compaction_notify(&self, session_ref: &str) -> Result<(), Refusal> {
+        use crate::neutral::notices::After;
+
+        let mut set_up = false;
+        let mut setup_next = false;
+        loop {
+            match self.compaction_notice_pass(session_ref, setup_next).await? {
+                After::Idle => return Ok(()),
+                After::SendNext => setup_next = false,
+                // A provider that still doesn't know the session after the pass's one
+                // Setup is left for the next step, rather than called in a loop.
+                After::Setup if set_up => return Ok(()),
+                After::Setup => {
+                    set_up = true;
+                    setup_next = true;
+                }
+            }
+        }
+    }
+
+    async fn compaction_notice_pass(
+        &self,
+        session_ref: &str,
+        setup: bool,
+    ) -> Result<crate::neutral::notices::After, Refusal> {
+        use crate::neutral::notices::After;
+
         let Some(session) = self.session(session_ref)? else {
-            return Ok(());
+            return Ok(After::Idle);
         };
         if !self.implements_compaction_for(&session.harness) || session.compaction.is_none() {
-            return Ok(());
+            return Ok(After::Idle);
         }
         // The notice owed is stored first, before anything here that can fail reads the
         // host or the transcript, so such a failure delays the notice but never loses it.
@@ -1426,23 +1485,24 @@ impl Runner {
         // newest entry, and the next write after it sends the notice. A write that comes
         // while that Setup is answered is past what Setup named; the step sends its
         // notice once Setup is answered ([`Self::compaction_step`]).
-        if !self
-            .compaction()
-            .expect("checked by implements_compaction_for")
-            .sessions
-            .owe_notice(session_ref)
-            .await
-            .map_err(unavailable)?
+        if !setup
+            && !self
+                .compaction()
+                .expect("checked by implements_compaction_for")
+                .sessions
+                .owe_notice(session_ref)
+                .await
+                .map_err(unavailable)?
         {
-            return Ok(());
+            return Ok(After::Idle);
         }
         // A session whose host isn't running has no transcript to read: its notice
         // waits, stored, for the session's next write.
         if session.host.is_none() {
-            return Ok(());
+            return Ok(After::Idle);
         }
         let Some(mut facts) = self.compaction_facts(&session).await? else {
-            return Ok(());
+            return Ok(After::Idle);
         };
         let route = self.compaction_route(&session, &facts)?;
         let (rows, entries, window) = self.compaction_transcript(session_ref, &session).await?;
@@ -1511,16 +1571,23 @@ impl Runner {
                     %error, "the host didn't take a compaction marker; asked again later"),
             }
         }
+        if setup {
+            let outcome = compaction
+                .sessions
+                .setup(session_ref, &facts, route.as_ref(), &entries, self.now())
+                .await
+                .map_err(unavailable)?;
+            return Ok(
+                if outcome == crate::neutral::provider::SetupOutcome::Ready {
+                    After::SendNext
+                } else {
+                    After::Idle
+                },
+            );
+        }
         compaction
             .sessions
-            .wrote(
-                session_ref,
-                &facts,
-                route.as_ref(),
-                &entries,
-                None,
-                self.now(),
-            )
+            .send_notice(session_ref, &facts, route.as_ref(), &entries)
             .await
             .map_err(unavailable)
     }
@@ -1958,7 +2025,10 @@ impl Runner {
         if !self.implements_compaction_for(&session.harness) {
             return Err(refuse(self, unavailable("this host can't render a view")));
         }
-        let route = self.timed_route(session_ref, self.compaction_route(&session, &facts)?);
+        let route = self.ordered_ride_route(
+            session_ref,
+            self.timed_route(session_ref, self.compaction_route(&session, &facts)?),
+        );
         // A session moved here from another host has its provider's first view waiting
         // to be installed before its first step; a step never runs without it.
         let installing = span("moved_view");
@@ -2518,6 +2588,7 @@ impl Runner {
             return Ok(());
         };
         let route = self.compaction_route(&session, &facts)?;
+        let route = self.ordered_ride_route(session_ref, route);
         let (rows, entries, _) = self.compaction_transcript(session_ref, &session).await?;
         facts.fills = step_fills(&session.harness, &rows);
         let outcome = compaction

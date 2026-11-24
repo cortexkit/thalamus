@@ -132,7 +132,7 @@ async fn run_status(f: &Fixture, run_id: &str) -> Value {
 /// when the provider stated none. The refusal is kept in the session's stored
 /// compaction state. The calls are recorded as samples
 /// (`test-vectors/length-refusal-v1`).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_length_refusal_ends_context_overflow_and_rides_once_with_the_providers_count() {
     let mut recordings = Vec::new();
     for (message, body, count) in [

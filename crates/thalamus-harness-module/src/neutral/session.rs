@@ -1465,9 +1465,13 @@ impl Compaction {
         Ok(managed)
     }
 
-    /// The transcript changed durably: entries were written, or from `changed_from` on
-    /// they differ from what the provider was told (a revert, a branch switch). Sends
-    /// notices until none is owed, one at a time.
+    pub(crate) fn has_owed_notice(&self, session_ref: &str) -> Result<bool, String> {
+        let stored = self.read(session_ref)?;
+        Ok(stored.outbox.in_flight || stored.outbox.dirty)
+    }
+
+    /// Send notices for test transcripts, which the caller keeps fixed for the pass.
+    #[cfg(test)]
     pub async fn wrote(
         &self,
         session_ref: &str,
@@ -1486,8 +1490,24 @@ impl Compaction {
             }
             self.save(session_ref, &mut stored)?;
         }
-        self.send_notices(session_ref, facts, route, entries, now_ms)
-            .await
+        let mut set_up = false;
+        loop {
+            match self.send_notice(session_ref, facts, route, entries).await? {
+                After::Idle => return Ok(()),
+                After::SendNext => {}
+                After::Setup => {
+                    if set_up
+                        || self
+                            .setup(session_ref, facts, route, entries, now_ms)
+                            .await?
+                            != SetupOutcome::Ready
+                    {
+                        return Ok(());
+                    }
+                    set_up = true;
+                }
+            }
+        }
     }
 
     /// Whether `provider` declares separate note counts
@@ -1662,119 +1682,101 @@ impl Compaction {
             .map(|(generation, _)| generation.clone())
     }
 
-    async fn send_notices(
+    /// Send one notice. The next action must read the transcript again: the provider
+    /// can take long enough to answer for a write or rewrite to change the entries.
+    pub(crate) async fn send_notice(
         &self,
         session_ref: &str,
         facts: &Facts,
         route: &dyn Route,
         entries: &[Entry],
-        now_ms: u64,
-    ) -> Result<(), String> {
+    ) -> Result<After, String> {
         let notes_declared = self.notes_declared(&facts.provider, route).await;
-        // A pass asks for Setup at most once (contract W5.1). A provider that answers
-        // `setup_required` again right after one is left for the session's next step.
-        let mut set_up_here = false;
-        loop {
-            let notice = {
-                let _guard = self.lock(session_ref).lock_owned().await;
-                let mut stored = self.load(session_ref)?;
-                if !stored.setup.ready {
-                    // A session the provider doesn't manage gets Setup first, which the
-                    // step path calls. Setup names the newest entry, and a success marks a
-                    // notice owed, which the session's next write sends, or the step itself
-                    // when a write came while Setup was answered ([`Self::take_set_up`]).
-                    return Ok(());
-                }
-                // Taken before the outbox is changed below, so a stamp that can't be
-                // reserved leaves no notice marked in flight. A pass that finds nothing to
-                // send leaves a gap in the stamps, which the provider doesn't mind.
-                let order = self.statement_order(session_ref)?;
-                let applied = stored.views.applied_name();
-                let conditions = facts.notice_conditions(
-                    entries,
-                    stored.views.moved.as_ref(),
-                    &self.steps.of(session_ref),
-                    stored.setup.signed_floor,
-                    notes_declared.unwrap_or(stored.setup.notes_tokens),
-                );
-                let counting = self.counts.counting(&facts.model);
-                let speaks_for = stored.setup.entry_speaks_for;
-                let was_dirty = stored.outbox.dirty;
-                let entries =
-                    super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
-                let entries =
-                    super::host_frames_as_declared(entries, self.host_frames_declared(session_ref));
-                // A provider refused a read to ask again later is owed one notice once the
-                // runner can answer it, even when nothing changed ([`Self::wake`]).
-                let wake = self.wakes.lock().expect("wakes").contains(session_ref);
-                stored.outbox.wake = wake;
-                if !stored.setup.render_failed {
-                    stored.outbox.withhold_render_failed();
-                }
-                let notice =
-                    stored
-                        .outbox
-                        .next(&entries, applied, conditions, Some(&counting), speaks_for);
-                // Any notice that goes wakes the provider.
-                if wake && notice.is_some() {
-                    self.wakes.lock().expect("wakes").remove(session_ref);
-                }
-                // Suppressing a redundant write also settles its stored obligation.
-                if notice.is_some() || was_dirty != stored.outbox.dirty {
-                    self.save(session_ref, &mut stored)?;
-                }
-                let Some(mut notice) = notice else {
-                    return Ok(());
-                };
-                // Put on the notice, not on the conditions the outbox keeps: the outbox
-                // compares those with the ones it sent last to find a notice with nothing
-                // new, and a stamp differs on every notice.
-                if let Some((epoch, seq)) = order {
-                    notice.conditions.statement_epoch = Some(epoch);
-                    notice.conditions.statement_seq = Some(seq);
-                }
-                (notice, wake)
+        let notice = {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            let mut stored = self.load(session_ref)?;
+            if !stored.setup.ready {
+                // A session the provider doesn't manage gets Setup first, which the
+                // step path calls. Setup names the newest entry, and a success marks a
+                // notice owed, which the session's next write sends, or the step itself
+                // when a write came while Setup was answered ([`Self::take_set_up`]).
+                return Ok(After::Idle);
+            }
+            // Taken before the outbox is changed below, so a stamp that can't be
+            // reserved leaves no notice marked in flight. A pass that finds nothing to
+            // send leaves a gap in the stamps, which the provider doesn't mind.
+            let order = self.statement_order(session_ref)?;
+            let applied = stored.views.applied_name();
+            let conditions = facts.notice_conditions(
+                entries,
+                stored.views.moved.as_ref(),
+                &self.steps.of(session_ref),
+                stored.setup.signed_floor,
+                notes_declared.unwrap_or(stored.setup.notes_tokens),
+            );
+            let counting = self.counts.counting(&facts.model);
+            let speaks_for = stored.setup.entry_speaks_for;
+            let was_dirty = stored.outbox.dirty;
+            let entries =
+                super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
+            let entries =
+                super::host_frames_as_declared(entries, self.host_frames_declared(session_ref));
+            // A provider refused a read to ask again later is owed one notice once the
+            // runner can answer it, even when nothing changed ([`Self::wake`]).
+            let wake = self.wakes.lock().expect("wakes").contains(session_ref);
+            stored.outbox.wake = wake;
+            if !stored.setup.render_failed {
+                stored.outbox.withhold_render_failed();
+            }
+            let notice =
+                stored
+                    .outbox
+                    .next(&entries, applied, conditions, Some(&counting), speaks_for);
+            // Any notice that goes wakes the provider.
+            if wake && notice.is_some() {
+                self.wakes.lock().expect("wakes").remove(session_ref);
+            }
+            // Suppressing a redundant write also settles its stored obligation.
+            if notice.is_some() || was_dirty != stored.outbox.dirty {
+                self.save(session_ref, &mut stored)?;
+            }
+            let Some(mut notice) = notice else {
+                return Ok(After::Idle);
             };
-            let (notice, woke) = notice;
-            let started = std::time::Instant::now();
-            let (answer, clear_absence) = provider::notice_observed(route, &notice).await;
-            if clear_absence {
-                self.away.answered(session_ref, &facts.provider);
+            // Put on the notice, not on the conditions the outbox keeps: the outbox
+            // compares those with the ones it sent last to find a notice with nothing
+            // new, and a stamp differs on every notice.
+            if let Some((epoch, seq)) = order {
+                notice.conditions.statement_epoch = Some(epoch);
+                notice.conditions.statement_seq = Some(seq);
             }
-            // A wake the provider may not have taken is owed again.
-            if woke && answer.is_none() {
-                self.wakes
-                    .lock()
-                    .expect("wakes")
-                    .insert(session_ref.to_owned());
-            }
-            tracing::info!(target: "compaction", session = session_ref,
+            (notice, wake)
+        };
+        let (notice, woke) = notice;
+        let started = std::time::Instant::now();
+        let (answer, clear_absence) = provider::notice_observed(route, &notice).await;
+        if clear_absence {
+            self.away.answered(session_ref, &facts.provider);
+        }
+        // A wake the provider may not have taken is owed again.
+        if woke && answer.is_none() {
+            self.wakes
+                .lock()
+                .expect("wakes")
+                .insert(session_ref.to_owned());
+        }
+        tracing::info!(target: "compaction", session = session_ref,
                 elapsed_ms = crate::logging::elapsed_ms(started), answered = answer.is_some(),
                 "compaction notice round trip");
-            let after = {
-                let _guard = self.lock(session_ref).lock_owned().await;
-                let mut stored = self.load(session_ref)?;
-                let after = stored.outbox.answered(answer);
-                if after == After::Setup {
-                    stored.setup.ready = false;
-                }
-                self.save(session_ref, &mut stored)?;
-                after
-            };
-            match after {
-                After::Idle => return Ok(()),
-                After::SendNext => continue,
-                After::Setup => {
-                    if std::mem::replace(&mut set_up_here, true)
-                        || self
-                            .setup(session_ref, facts, route, entries, now_ms)
-                            .await?
-                            != SetupOutcome::Ready
-                    {
-                        return Ok(());
-                    }
-                }
+        {
+            let _guard = self.lock(session_ref).lock_owned().await;
+            let mut stored = self.load(session_ref)?;
+            let after = stored.outbox.answered(answer);
+            if after == After::Setup {
+                stored.setup.ready = false;
             }
+            self.save(session_ref, &mut stored)?;
+            Ok(after)
         }
     }
 

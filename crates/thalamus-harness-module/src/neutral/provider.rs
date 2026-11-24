@@ -44,6 +44,11 @@ pub enum CallError {
 pub trait Route: Send + Sync {
     async fn call(&self, body: Vec<u8>, deadline: Duration) -> Result<Vec<u8>, CallError>;
 
+    /// Whether the runner finished sending earlier notices before this route can ride.
+    async fn notices_before_ride(&self) -> bool {
+        true
+    }
+
     /// Whether the provider this route reaches lists `capability` in its manifest's
     /// `capabilities.provides`, as the daemon's catalog lists it now; an error when the
     /// catalog can't be read. A route that reaches no catalog knows of no declaration.
@@ -140,7 +145,34 @@ pub struct RideOutcome {
 
 pub async fn ride(route: &dyn Route, request: &RideRequest) -> RideOutcome {
     let deadline = Duration::from_millis(request.deadline_ms);
-    match answer::<RideAnswer>(route, ops::COMPACTION_RIDE, request, deadline).await {
+    let started = tokio::time::Instant::now();
+    let bound = started + deadline;
+    let reply = tokio::time::timeout_at(bound, async {
+        if !route.notices_before_ride().await {
+            return Err(CallError::Failed(
+                "an earlier compaction notice is still owed".into(),
+            ));
+        }
+        let remaining = bound.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(CallError::Failed(
+                "no time left to ride after notices".into(),
+            ));
+        }
+        let mut request = request.clone();
+        request.deadline_ms = request
+            .deadline_ms
+            .saturating_sub(started.elapsed().as_millis() as u64);
+        let answer_budget = Duration::from_millis(request.deadline_ms);
+        answer::<RideAnswer>(route, ops::COMPACTION_RIDE, &request, answer_budget).await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(CallError::Failed(
+            "the compaction ride budget expired".into(),
+        ))
+    });
+    match reply {
         Ok(RideAnswer::View { view }) => RideOutcome {
             view: Some(view),
             setup_required: false,

@@ -144,6 +144,108 @@ fn notices_with(rig: &Rig, event: &str) -> Vec<Value> {
         .collect()
 }
 
+#[tokio::test]
+async fn a_rewrite_during_an_unanswered_notice_is_sent_with_the_new_transcript() {
+    let rig = cut_session(Shape::Opencode2, Kind::Plain).await;
+    let base = rig.stored().views.base.clone().unwrap();
+    let cut = row_of(&rig, &base.through);
+    let (entered, in_transit) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *rig.mc.notice_gate.lock().unwrap() = Some((entered, released));
+
+    rig.prompt();
+    rig.index();
+    rig.runner.compaction_wrote(&rig.key);
+    tokio::time::timeout(std::time::Duration::from_secs(2), in_transit)
+        .await
+        .expect("the first notice entered the transport")
+        .unwrap();
+
+    undo(&rig, rig.next() - cut).await;
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let (entries, _) = rig
+        .runner
+        .compaction_entries(&rig.key, &session)
+        .await
+        .unwrap();
+    let newest = &entries.last().unwrap().mid;
+    assert_ne!(newest, &base.through);
+    release.send(()).unwrap();
+
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some(notice) = notices_with(&rig, "transcript_changed").into_iter().next() {
+                break notice;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the rewrite notice went out after the first notice");
+    assert_eq!(notice["newest"]["mid"], *newest, "{notice}");
+    let survivor = entries.last().unwrap().ordinal;
+    assert!(
+        notice["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|entry| {
+                entry["ordinal"]
+                    .as_u64()
+                    .is_some_and(|ordinal| ordinal <= survivor)
+            }),
+        "{notice}"
+    );
+}
+
+#[tokio::test]
+async fn compaction_rides_send_the_owed_notice_first() {
+    for after_refusal in [false, true] {
+        let mut rig = cut_session(Shape::Opencode2, Kind::Plain).await;
+        let (entered, in_transit) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        *rig.mc.notice_gate.lock().unwrap() = Some((entered, released));
+        rig.prompt();
+        rig.index();
+        rig.runner.compaction_wrote(&rig.key);
+        tokio::time::timeout(std::time::Duration::from_secs(2), in_transit)
+            .await
+            .expect("the notice entered the transport")
+            .unwrap();
+
+        let (system, tools) = surface();
+        let mc = rig.mc.clone();
+        let mut ride = std::pin::pin!(async {
+            if after_refusal {
+                rig.runner
+                    .ride_after_length_refusal(&rig.key, Some(500))
+                    .await
+                    .unwrap();
+            } else {
+                rig.step(&format!("{system}\nnew system instruction"), &tools)
+                    .await;
+            }
+        });
+        assert!(
+            futures_util::poll!(&mut ride).is_pending(),
+            "the ride overran its notice (after refusal: {after_refusal})"
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), ride)
+            .await
+            .expect("the ride proceeded when the notice arrived");
+        let calls = mc.calls.lock().unwrap();
+        let methods: Vec<_> = calls
+            .iter()
+            .map(|call| call["method"].as_str().unwrap())
+            .collect();
+        assert!(
+            methods.starts_with(&["compaction.notice", "compaction.ride"]),
+            "{methods:?}"
+        );
+    }
+}
+
 /// An undo that removes the applied view's cut and the message before it. The step that
 /// follows, the notice and two pages of the provider's rebuild read the session from its
 /// start only for a plain session's render. The notice reports the change from at or

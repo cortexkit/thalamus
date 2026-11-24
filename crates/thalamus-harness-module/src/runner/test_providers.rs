@@ -6,6 +6,9 @@ use crate::neutral::provider::{CallError, Route};
 use crate::neutral::route::SessionRoutes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::oneshot;
+
+pub(crate) type NoticeGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[derive(Default)]
 pub(crate) struct Mc {
@@ -33,6 +36,8 @@ pub(crate) struct Mc {
     pub provides: Mutex<Vec<String>>,
     /// While set, the catalog can't be read.
     pub catalog_down: AtomicBool,
+    /// Hold the next notice before the provider receives it.
+    pub notice_gate: Mutex<Option<NoticeGate>>,
 }
 
 impl Mc {
@@ -98,6 +103,13 @@ struct SessionRoute {
 impl Route for SessionRoute {
     async fn call(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {
         let call: Value = serde_json::from_slice(&body).unwrap();
+        if call["method"] == "compaction.notice" {
+            let gate = self.mc.notice_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
         if let Some(error) = self
             .mc
             .failures

@@ -17,6 +17,7 @@ use crate::neutral::setup::{request, rules, Session};
 struct Canned {
     reply: Result<Value, CallError>,
     sent: Mutex<Vec<(Value, Duration)>>,
+    notice_wait: Duration,
 }
 
 impl Canned {
@@ -24,6 +25,7 @@ impl Canned {
         Self {
             reply,
             sent: Mutex::new(Vec::new()),
+            notice_wait: Duration::ZERO,
         }
     }
     fn sent(&self) -> Vec<(Value, Duration)> {
@@ -41,6 +43,13 @@ impl Route for Canned {
         self.reply
             .clone()
             .map(|value| serde_json::to_vec(&value).unwrap())
+    }
+
+    async fn notices_before_ride(&self) -> bool {
+        if !self.notice_wait.is_zero() {
+            tokio::time::sleep(self.notice_wait).await;
+        }
+        true
     }
 }
 
@@ -136,7 +145,7 @@ async fn a_notice_to_a_provider_that_lost_the_session_asks_for_setup() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_ride_waits_its_own_deadline_and_anything_but_a_view_keeps_the_current_one() {
     let view = View::seal(4, Vec::new());
     let route = Canned::new(Ok(json!({"answer": "view", "view": view})));
@@ -158,6 +167,24 @@ async fn a_ride_waits_its_own_deadline_and_anything_but_a_view_keeps_the_current
             (None, setup_required)
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn notice_wait_uses_the_ride_budget_and_exhaustion_sends_no_ride() {
+    let mut route = Canned::new(Ok(json!({"answer": "nothing"})));
+    route.notice_wait = Duration::from_secs(3);
+    let request = ride_request();
+    ride(&route, &request).await;
+    let (body, deadline) = route.sent().remove(0);
+    assert_eq!(body["params"]["deadline_ms"], 12_000);
+    assert_eq!(deadline, Duration::from_secs(12));
+
+    let mut route = Canned::new(Ok(json!({"answer": "nothing"})));
+    route.notice_wait = Duration::from_secs(16);
+    let started = tokio::time::Instant::now();
+    assert!(ride(&route, &request).await.view.is_none());
+    assert_eq!(started.elapsed(), Duration::from_secs(15));
+    assert!(route.sent().is_empty());
 }
 
 #[tokio::test]

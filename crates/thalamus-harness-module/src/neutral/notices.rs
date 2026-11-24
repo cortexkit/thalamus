@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use super::counts::{carries_counts, strip_counts, Counting};
 
-/// A session's notice state, kept with the session so a restart neither repeats a
-/// sequence number nor loses a change.
+/// A session's notice state, kept with the session so a restart does not lose a pending notice.
+/// The next successful Setup restarts the notice sequence.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Outbox {
     /// The last notice's `seq`; 0 before the first.

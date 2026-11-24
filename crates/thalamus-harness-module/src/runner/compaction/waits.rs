@@ -61,6 +61,42 @@ impl Runner {
             session_ref: session_ref.to_owned(),
         })
     }
+
+    pub(super) fn ordered_ride_route(
+        &self,
+        session_ref: &str,
+        route: Box<dyn Route>,
+    ) -> Box<dyn Route> {
+        Box::new(OrderedRide {
+            inner: route,
+            runner: self.self_ref.clone(),
+            session_ref: session_ref.to_owned(),
+        })
+    }
+}
+
+struct OrderedRide {
+    inner: Box<dyn Route>,
+    runner: std::sync::Weak<Runner>,
+    session_ref: String,
+}
+
+#[async_trait]
+impl Route for OrderedRide {
+    async fn call(&self, body: Vec<u8>, deadline: Duration) -> Result<Vec<u8>, CallError> {
+        self.inner.call(body, deadline).await
+    }
+
+    async fn provides(&self, capability: &str) -> Result<bool, String> {
+        self.inner.provides(capability).await
+    }
+
+    async fn notices_before_ride(&self) -> bool {
+        match self.runner.upgrade() {
+            Some(runner) => runner.notices_before_ride(&self.session_ref).await,
+            None => false,
+        }
+    }
 }
 
 /// A step's provider route, timing its Setup and ride calls ([`Runner::timed_route`]).
