@@ -126,7 +126,7 @@ pub(crate) struct HeadTools {
     /// has none recorded.
     host: Option<Arc<dyn crate::runner::host::Host>>,
     /// Each session's lane, by native session id.
-    lanes: Mutex<BTreeMap<String, Frozen>>,
+    lanes: Mutex<BTreeMap<String, Arc<Frozen>>>,
     /// Each session's tools' execution modes, by native session id, read from the daemon
     /// once for each lane ([`HeadTools::execution_mode`]).
     modes: Mutex<BTreeMap<String, Arc<durable::Modes>>>,
@@ -271,7 +271,7 @@ impl HeadTools {
                     continue;
                 }
                 self.modes.lock().unwrap().remove(&session);
-                lanes.remove(&session).map(|frozen| frozen.lane)
+                lanes.remove(&session).map(|frozen| frozen.lane.clone())
             };
             if let Some(lane) = lane {
                 self.away.forget(&session);
@@ -341,30 +341,46 @@ impl HeadTools {
 
     /// The session's tool lane, frozen from its committed tool surface. A change to
     /// that surface or the session's scope replaces the lane for new calls only.
-    async fn lane(&self, reference: &str, session: &str) -> Result<Arc<Lane>, &'static str> {
-        let read = || {
+    async fn lane(
+        &self,
+        reference: &str,
+        session: &str,
+    ) -> Result<(Arc<Lane>, SessionRecord), &'static str> {
+        self.lane_reading(reference, session, || {
             self.runner
                 .session(reference)
                 .map_err(|_| "shim_unavailable")?
                 .ok_or("session_missing")
-        };
+        })
+        .await
+    }
+
+    async fn lane_reading(
+        &self,
+        reference: &str,
+        session: &str,
+        read: impl Fn() -> Result<SessionRecord, &'static str>,
+    ) -> Result<(Arc<Lane>, SessionRecord), &'static str> {
         loop {
-            let record = {
+            let cached = {
                 let mut lanes = self.lanes.lock().unwrap();
-                if self.runner.rescoped(reference) {
-                    // Calls already sent keep their old lane for cancellation.
-                    lanes.remove(session);
-                    self.modes.lock().unwrap().remove(session);
-                }
-                let record = read()?;
-                if let Some(frozen) = lanes
-                    .get(session)
-                    .filter(|frozen| frozen.matches(reference, &record))
-                {
-                    return Ok(frozen.lane.clone());
-                }
-                record
+                self.clear_rescoped(&mut lanes, reference, session);
+                lanes.get(session).cloned()
             };
+            // Decoding the session and comparing its frozen tool definitions can both
+            // be expensive. Neither should make other sessions wait on this map.
+            let record = read()?;
+            if let Some(frozen) = cached.as_ref().filter(|f| f.matches(reference, &record)) {
+                let mut lanes = self.lanes.lock().unwrap();
+                if !self.clear_rescoped(&mut lanes, reference, session)
+                    && lanes
+                        .get(session)
+                        .is_some_and(|current| Arc::ptr_eq(current, frozen))
+                {
+                    return Ok((frozen.lane.clone(), record));
+                }
+                continue;
+            }
             let provider = self.runner.plan_provider().ok_or("lane_disabled")?;
             let scope = record.launch.scope.clone().ok_or("lane_disabled")?;
             let definitions = record.frozen.get(HOST_TOOLS);
@@ -386,7 +402,6 @@ impl HeadTools {
                 session,
             )
             .await;
-            let mut lanes = self.lanes.lock().unwrap();
             // The host may have installed a different surface while the lane opened.
             // Don't publish the lane unless it still matches the committed session.
             let current = read()?;
@@ -396,11 +411,18 @@ impl HeadTools {
             {
                 continue;
             }
-            if let Some(current) = lanes
-                .get(session)
-                .filter(|frozen| frozen.matches(reference, &current))
+            let definitions = definitions.cloned();
+            let mut lanes = self.lanes.lock().unwrap();
+            if self.clear_rescoped(&mut lanes, reference, session)
+                || match (cached.as_ref(), lanes.get(session)) {
+                    (Some(before), Some(after)) => !Arc::ptr_eq(before, after),
+                    (None, None) => false,
+                    _ => true,
+                }
             {
-                return Ok(current.lane.clone());
+                // Another caller replaced the cached lane while we were reading. Let
+                // its lane stand until we can check it against a fresh session record.
+                continue;
             }
             let lane = frozen.map_err(|error| match error.away_module() {
                 Some(module) if self.away.waits(session, module) => {
@@ -410,19 +432,34 @@ impl HeadTools {
             })?;
             let previous = lanes.insert(
                 session.into(),
-                Frozen {
+                Arc::new(Frozen {
                     reference: reference.to_owned(),
                     scope,
                     generation: record.baseline.applied_generation,
-                    definitions: definitions.cloned(),
+                    definitions,
                     lane: lane.clone(),
-                },
+                }),
             );
             if previous.is_some() {
                 self.modes.lock().unwrap().remove(session);
             }
-            return Ok(lane);
+            return Ok((lane, current));
         }
+    }
+
+    fn clear_rescoped(
+        &self,
+        lanes: &mut BTreeMap<String, Arc<Frozen>>,
+        reference: &str,
+        session: &str,
+    ) -> bool {
+        if !self.runner.rescoped(reference) {
+            return false;
+        }
+        // Calls already sent keep their old lane for cancellation.
+        lanes.remove(session);
+        self.modes.lock().unwrap().remove(session);
+        true
     }
 
     /// One plan tool call: started, waited on again, or stopped. The runner's committed
@@ -669,7 +706,7 @@ impl HeadTools {
         session: &str,
         value: &Value,
     ) -> Result<Admitted, &'static str> {
-        let lane = self.lane(reference, session).await.map_err(|reason| {
+        let (lane, record) = self.lane(reference, session).await.map_err(|reason| {
             if reason == crate::runner::steps::RECOVERING && value["call_key"].as_str().is_none() {
                 "tool_catalog_unavailable"
             } else {
@@ -684,11 +721,6 @@ impl HeadTools {
         if !value["args"].is_object() {
             return Err("invalid_request");
         }
-        let record = self
-            .runner
-            .session(reference)
-            .map_err(|_| "shim_unavailable")?
-            .ok_or("session_missing")?;
         if record.ended_reason.is_some() || record.expired_at.is_some() {
             return Err("session_not_served");
         }

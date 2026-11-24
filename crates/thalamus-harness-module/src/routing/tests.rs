@@ -1,4 +1,38 @@
 use super::*;
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_run_releases_its_no_choice_log_key() {
+    let fake = Fake::new();
+    *fake.module.lock().unwrap() = None;
+    let relay = Relay::new(fake.clone());
+    for run in ["finished", "live"] {
+        assert_eq!(
+            relay
+                .account_for("s", run, "anthropic", "opus", None, || 100)
+                .await,
+            Value::Null
+        );
+    }
+    relay.release("s", "finished", None);
+    {
+        let logs = relay.no_choice_logged.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[&("s".into(), "live".into())].load(Ordering::Relaxed));
+    }
+
+    *fake.module.lock().unwrap() = Some("router".into());
+    fake.account_pending.store(true, Ordering::Relaxed);
+    let mut ask =
+        std::pin::pin!(relay.account_for("s", "asking", "anthropic", "opus", None, || 100));
+    assert!(futures_util::poll!(&mut ask).is_pending());
+    relay.release("s", "asking", None);
+    assert_eq!(ask.await, Value::Null);
+    assert_eq!(
+        relay.no_choice_logged.lock().unwrap().len(),
+        1,
+        "a late answer must not add a finished run back to the map"
+    );
+}
 use std::collections::VecDeque;
 
 mod fork_of;

@@ -63,7 +63,9 @@ impl Runner {
                 tx.retire_late_results(calls, now)?;
                 retire_lifetime(tx, session, expired_at, reason, now)
             },
-        )
+        )?;
+        crate::routing::Relay::session_retired(&self.store, session_ref);
+        Ok(())
     }
 
     pub(super) fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {

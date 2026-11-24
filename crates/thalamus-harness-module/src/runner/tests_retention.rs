@@ -5,6 +5,28 @@ use crate::runner::stand_in::{fixture, owner};
 #[path = "tests_retention/withdrawals.rs"]
 mod withdrawals;
 
+#[tokio::test]
+async fn retirement_forgets_the_sessions_last_routing_admission() {
+    let f = fixture();
+    f.call(&owner(), "session.send", send("hello there", "first"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    let relay = crate::routing::Relay::new(crate::routing::tests::Fake::new());
+    f.runner.set_routing(relay.clone());
+    let _ = relay
+        .account_for(&reference, "r", "anthropic", "opus", None, || 100)
+        .await;
+    assert!(relay.latest_admission(&reference).is_some());
+
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    f.runner.retire(&reference, &mut session, 1_000).unwrap();
+    assert!(
+        relay.latest_admission(&reference).is_none(),
+        "a retired session cannot supply a fork account"
+    );
+}
+
 /// Two callers that both read the session before either expired it (the sweep, and a
 /// send that arrived meanwhile) retire its lifetime once. The second finds the cleanup
 /// the first started, inside its own removal transaction, and leaves the session as the

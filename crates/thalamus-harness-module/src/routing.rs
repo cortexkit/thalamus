@@ -884,8 +884,9 @@ pub(crate) struct Relay {
     /// The stop's drain deadline, which the sending task reads.
     stopping: tokio::sync::watch::Sender<DrainDeadline>,
     counters: Arc<Counters>,
-    // Retain keys after run end so late replies cannot log the same run again.
-    no_choice_logged: Mutex<BTreeSet<(String, String)>>,
+    /// Give each active run one log flag. In-flight questions keep the flag after run
+    /// end without putting the run back into the map when their replies arrive.
+    no_choice_logged: Mutex<BTreeMap<(String, String), Arc<AtomicBool>>>,
     hint_wait_warned: Mutex<BTreeSet<String>>,
     /// The held admissions routing has been told of as `account_limit_exhausted`, by
     /// admission id, until their run releases them. A run ending on a rate limit routing
@@ -968,7 +969,7 @@ impl Relay {
             worker: Mutex::new(Some(worker)),
             stopping,
             counters,
-            no_choice_logged: Mutex::new(BTreeSet::new()),
+            no_choice_logged: Mutex::new(BTreeMap::new()),
             hint_wait_warned: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(BTreeSet::new()),
             account_events: Mutex::new(BTreeMap::new()),
@@ -1372,6 +1373,14 @@ impl Relay {
         now: impl Fn() -> u64,
     ) -> Selection {
         let counters = &self.counters.account_for;
+        let run_key = (session.to_owned(), run.to_owned());
+        let no_choice_logged = self
+            .no_choice_logged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(run_key.clone())
+            .or_default()
+            .clone();
         counters.total.fetch_add(1, Ordering::Relaxed);
         let mut expired = false;
         // Where an attempt's headers came from, in routing's own words: `upstream` is a
@@ -1543,11 +1552,22 @@ impl Relay {
                         }
                         let mut admissions =
                             self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-                        let list = admissions.entry((session.into(), run.into())).or_default();
-                        self.latest
+                        let list = admissions.entry(run_key.clone()).or_default();
+                        let runs = self
+                            .no_choice_logged
                             .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(session.into(), admitted.clone());
+                            .unwrap_or_else(|p| p.into_inner());
+                        // An answer still in flight when its run ends or its session
+                        // retires cannot install a new fork-account pin.
+                        if runs
+                            .get(&run_key)
+                            .is_some_and(|flag| Arc::ptr_eq(flag, &no_choice_logged))
+                        {
+                            self.latest
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(session.into(), admitted.clone());
+                        }
                         if !list.iter().any(|a| a.id == id) {
                             list.push(admitted);
                         }
@@ -1665,13 +1685,7 @@ impl Relay {
             outcome, account_id, credential_id, warm_hint_present = warm_credential.is_some(), routing_code = refused.as_deref(),
             admission_id = %id,
             "account request answered");
-        if admission.choice().is_null()
-            && self
-                .no_choice_logged
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert((session.into(), run.into()))
-        {
+        if admission.choice().is_null() && !no_choice_logged.swap(true, Ordering::Relaxed) {
             tracing::info!(target: "routing", session_ref = session, run_id = run, outcome, "account selection returned no choice");
         }
         Selection {
@@ -2344,10 +2358,13 @@ impl Relay {
 
     fn release(&self, session: &str, run: &str, end: Option<&RunEnd>) {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let run_key = (session.to_owned(), run.to_owned());
+        self.no_choice_logged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&run_key);
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-        let released = admissions
-            .remove(&(session.into(), run.into()))
-            .unwrap_or_default();
+        let released = admissions.remove(&run_key).unwrap_or_default();
         let mut ending = None;
         if let (Some(last), Some(end)) = (released.last(), end) {
             let limit_reported = self
@@ -2401,6 +2418,28 @@ impl Relay {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&admission.id);
+        }
+    }
+
+    /// Forget a retired session's fork-account pin. Keep last choices for sessions
+    /// that can still be used as fork bases after a run ends.
+    pub(crate) fn session_retired(store: &crate::runner::store::Store, session: &str) {
+        let relay = store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(relay) = relay {
+            let mut runs = relay
+                .no_choice_logged
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            runs.retain(|(found, _), _| found != session);
+            relay
+                .latest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(session);
         }
     }
 }

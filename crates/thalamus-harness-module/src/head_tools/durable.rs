@@ -1263,7 +1263,7 @@ impl HeadTools {
                 _ => Resend::MovedOn,
             };
         }
-        let Ok(lane) = self.lane(reference, &handle.native_id.0).await else {
+        let Ok((lane, _)) = self.lane(reference, &handle.native_id.0).await else {
             return Resend::Later;
         };
         let target = target.unwrap_or_else(|| self.notice_target(reference));

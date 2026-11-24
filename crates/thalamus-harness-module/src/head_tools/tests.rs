@@ -159,6 +159,29 @@ struct Hosted {
 
 const SESSION: &str = "head-tools-session";
 
+#[tokio::test]
+async fn lane_reads_the_session_without_holding_the_shared_lane_map() {
+    let hosted = hosted().await;
+    let reads = std::cell::Cell::new(0);
+    let read = || {
+        assert!(
+            hosted.tools.lanes.try_lock().is_ok(),
+            "the session read must not block tool lanes of other sessions"
+        );
+        reads.set(reads.get() + 1);
+        Ok(hosted.runner.session(&hosted.reference).unwrap().unwrap())
+    };
+    for expected in [2, 1] {
+        reads.set(0);
+        hosted
+            .tools
+            .lane_reading(&hosted.reference, SESSION, read)
+            .await
+            .unwrap();
+        assert_eq!(reads.get(), expected);
+    }
+}
+
 async fn hosted() -> Hosted {
     hosted_with(|provider| Arc::new(Slow(provider))).await
 }
