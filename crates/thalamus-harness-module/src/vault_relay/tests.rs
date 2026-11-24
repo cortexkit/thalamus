@@ -1337,6 +1337,45 @@ mod relay {
     }
 
     #[tokio::test]
+    async fn scoped_lookup_uses_the_current_listing_after_the_last_auth_watch_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let mut client = Client::connect(&relay.launch(), "anthropic-auth").await;
+        let watch = client.watch("auth.watch_scoped").await;
+        eventually("the vault watch opened", || {
+            vault.open_watches(Service::Claustrum) == 1
+        })
+        .await;
+        vault.notify(Service::Claustrum, stand_in::NOTICES[0]);
+        assert_eq!(client.event().await["id"], watch);
+        client.stop(watch).await;
+        eventually("the last vault watch closed", || {
+            vault.open_watches(Service::Claustrum) == 0
+        })
+        .await;
+
+        let mut listing: Value = serde_json::from_str(&stand_in::listing()).unwrap();
+        let changed: Value = serde_json::from_str(stand_in::NOTICES[1]).unwrap();
+        listing["result"]["view"] = changed["view"].clone();
+        *vault.listing.lock().unwrap() = listing.to_string();
+        client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .call(
+                    "credential.get_scoped",
+                    json!({"credential_id": "oauth:anthropic"})
+                )
+                .await
+                .unwrap(),
+            stand_in::receipt("oauth:anthropic"),
+            "the closed watch's revision must not override a current listing"
+        );
+    }
+
+    #[tokio::test]
     async fn a_new_vault_view_invalidates_a_previously_shared_credential() {
         let dir = tempfile::tempdir().unwrap();
         let (relay, vault) = start(dir.path());

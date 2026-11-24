@@ -80,18 +80,25 @@ pub const STATUS_NOT_FOUND: &str =
 /// two watches.
 pub(crate) struct Shared {
     vault: Arc<dyn Vault>,
-    listing: Mutex<Option<Arc<Listing>>>,
-    /// The newest `view` a vault watch notice named: a listing with another view is
-    /// out of date.
-    newest_view: Arc<Mutex<Option<String>>>,
+    shares: Arc<Mutex<Shares>>,
     listing_read: tokio::sync::Mutex<()>,
     auth: Arc<Fanout>,
     usage: Arc<Fanout>,
 }
 
+#[derive(Default)]
+struct Shares {
+    listing: Option<Arc<Listing>>,
+    /// A hint only while the watch that sent it is open.
+    newest_view: Option<String>,
+    /// Advance on watch loss so an outstanding read cannot restore an old listing.
+    generation: u64,
+}
+
 /// One listing of the module's whole reach, as the shares are decided from it.
 pub(crate) struct Listing {
     at: Instant,
+    generation: u64,
     view: Option<String>,
     /// `None` when the vault refused the listing.
     rows: Option<Vec<Row>>,
@@ -125,25 +132,31 @@ impl Listing {
 
 impl Shared {
     pub(crate) fn new(vault: Arc<dyn Vault>) -> Arc<Self> {
-        let newest_view: Arc<Mutex<Option<String>>> = Arc::default();
-        let seen = newest_view.clone();
+        let shares: Arc<Mutex<Shares>> = Arc::default();
+        let watched = shares.clone();
         let auth = Fanout::new(
             Service::Claustrum,
             vault.clone(),
-            Box::new(move |body| {
+            Box::new(move |notice| {
+                let mut shares = watched.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(body) = notice else {
+                    shares.generation += 1;
+                    shares.newest_view = None;
+                    shares.listing = None;
+                    return;
+                };
                 let view = serde_json::from_slice::<serde_json::Value>(body)
                     .ok()
                     .and_then(|notice| notice["view"].as_str().map(str::to_owned));
                 if view.is_some() {
-                    *seen.lock().unwrap_or_else(|p| p.into_inner()) = view;
+                    shares.newest_view = view;
                 }
             }),
         );
         let usage = Fanout::new(Service::Insula, vault.clone(), Box::new(|_| {}));
         Arc::new(Self {
             vault,
-            listing: Mutex::new(None),
-            newest_view,
+            shares,
             listing_read: tokio::sync::Mutex::new(()),
             auth,
             usage,
@@ -156,22 +169,25 @@ impl Shared {
     }
 
     fn cached(&self) -> Option<Arc<Listing>> {
-        self.listing
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.shares().listing.clone()
+    }
+
+    fn shares(&self) -> std::sync::MutexGuard<'_, Shares> {
+        self.shares.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn fresh(&self, listing: &Listing) -> bool {
-        let newest = self.newest_view.lock().unwrap_or_else(|p| p.into_inner());
+        let shares = self.shares();
         listing.at.elapsed() < LISTING_FRESH_FOR
-            && newest
+            && listing.generation == shares.generation
+            && shares
+                .newest_view
                 .as_ref()
                 .is_none_or(|view| listing.view.as_ref() == Some(view))
     }
 
     /// Keep the listing in `body` (a `credential.list_scoped` reply) for share decisions.
-    fn remember(&self, body: &[u8]) -> Arc<Listing> {
+    fn remember(&self, body: &[u8], generation: u64) -> Option<Arc<Listing>> {
         let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         let rows = value["result"]["credentials"].as_array().map(|rows| {
             rows.iter()
@@ -180,11 +196,16 @@ impl Shared {
         });
         let listing = Arc::new(Listing {
             at: Instant::now(),
+            generation,
             view: value["result"]["view"].as_str().map(str::to_owned),
             rows,
         });
-        *self.listing.lock().unwrap_or_else(|p| p.into_inner()) = Some(listing.clone());
-        listing
+        let mut shares = self.shares();
+        if generation != shares.generation {
+            return None;
+        }
+        shares.listing = Some(listing.clone());
+        Some(listing)
     }
 
     /// A listing read now, or by a read that started after this call did.
@@ -194,11 +215,16 @@ impl Shared {
         if let Some(listing) = self.cached().filter(|listing| listing.at >= asked) {
             return Ok(listing);
         }
-        let body = self
-            .vault
-            .call(Service::Claustrum, LIST_REQUEST.to_vec())
-            .await?;
-        Ok(self.remember(&body))
+        loop {
+            let generation = self.shares().generation;
+            let body = self
+                .vault
+                .call(Service::Claustrum, LIST_REQUEST.to_vec())
+                .await?;
+            if let Some(listing) = self.remember(&body, generation) {
+                return Ok(listing);
+            }
+        }
     }
 
     /// A listing fresh enough to decide shares by.
@@ -523,6 +549,7 @@ async fn list(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
     let Some(plugin) = plugin else {
         return Answer::Reply(NOT_FOUND.as_bytes().to_vec());
     };
+    let generation = shared.shares().generation;
     let body = match shared
         .vault
         .call(Service::Claustrum, LIST_REQUEST.to_vec())
@@ -531,7 +558,7 @@ async fn list(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
         Ok(body) => body,
         Err(failure) => return from_failure(failure),
     };
-    shared.remember(&body);
+    let _ = shared.remember(&body, generation);
     match share_of_listing(&body, plugin) {
         Some(share) => Answer::Reply(share),
         // A refusal lists nothing, and goes to the plugin as the vault wrote it.

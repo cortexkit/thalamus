@@ -58,15 +58,14 @@ struct State {
     newest: Option<Arc<[u8]>>,
 }
 
-/// Called with every notice body before it is handed out.
-type OnNotice = Box<dyn Fn(&[u8]) + Send + Sync>;
+/// Called with each notice before fanout, or with `None` when its watch closes.
+type OnWatch = Box<dyn Fn(Option<&[u8]>) + Send + Sync>;
 
 /// One service's shared watch.
 pub struct Fanout {
     service: Service,
     vault: Arc<dyn Vault>,
-    /// Called with every notice before it is handed out.
-    on_notice: OnNotice,
+    on_watch: OnWatch,
     state: Mutex<State>,
 }
 
@@ -96,11 +95,11 @@ pub fn watch_request(service: Service) -> &'static [u8] {
 }
 
 impl Fanout {
-    pub fn new(service: Service, vault: Arc<dyn Vault>, on_notice: OnNotice) -> Arc<Self> {
+    pub fn new(service: Service, vault: Arc<dyn Vault>, on_watch: OnWatch) -> Arc<Self> {
         Arc::new(Self {
             service,
             vault,
-            on_notice,
+            on_watch,
             state: Mutex::new(State::default()),
         })
     }
@@ -144,21 +143,26 @@ impl Fanout {
         let mut state = self.state();
         state.subscribers.remove(&id);
         if state.subscribers.is_empty() {
-            if let Some((_, task)) = state.watch.take() {
+            if let Some(task) = self.clear_watch(&mut state) {
                 task.abort();
             }
-            state.newest = None;
         }
     }
 
     /// Close the shared watch and drop every plugin's, as a stopping relay does.
     pub fn close(&self) {
         let mut state = self.state();
-        if let Some((_, task)) = state.watch.take() {
+        if let Some(task) = self.clear_watch(&mut state) {
             task.abort();
         }
         state.subscribers.clear();
+    }
+
+    fn clear_watch(&self, state: &mut State) -> Option<tokio::task::AbortHandle> {
+        let (_, task) = state.watch.take()?;
         state.newest = None;
+        (self.on_watch)(None);
+        Some(task)
     }
 
     async fn run(self: Arc<Self>, number: u64) {
@@ -186,12 +190,12 @@ impl Fanout {
     /// Hand `body` to every plugin watching; `false` when this watch is no longer the
     /// open one.
     fn deliver(&self, number: u64, body: Vec<u8>) -> bool {
-        (self.on_notice)(&body);
-        let notice: Arc<[u8]> = body.into();
         let mut state = self.state();
         if state.watch.as_ref().map(|(open, _)| *open) != Some(number) {
             return false;
         }
+        (self.on_watch)(Some(&body));
+        let notice: Arc<[u8]> = body.into();
         state.newest = Some(notice.clone());
         // A plugin that let its events pile up is dropped; it sees its watch lost.
         state.subscribers.retain(|_, subscriber| {
@@ -200,6 +204,10 @@ impl Fanout {
                 .try_send(Event::Notice(notice.clone()))
                 .is_ok()
         });
+        if state.subscribers.is_empty() {
+            let _ = self.clear_watch(&mut state);
+            return false;
+        }
         true
     }
 
@@ -208,8 +216,7 @@ impl Fanout {
         if state.watch.as_ref().map(|(open, _)| *open) != Some(number) {
             return;
         }
-        state.watch = None;
-        state.newest = None;
+        let _ = self.clear_watch(&mut state);
         for (_, subscriber) in state.subscribers.drain() {
             let _ = subscriber.events.try_send(Event::End(ending.clone()));
         }
