@@ -42,6 +42,7 @@ mod not_delivered;
 mod notices;
 pub(super) mod pages;
 mod parity;
+mod payer_refusal_sample;
 mod queue_controls;
 mod refusal_fallback_probe;
 mod rendering;

@@ -5,9 +5,9 @@ use super::*;
 use crate::claude_code::gateway::tests::Reply;
 use std::time::{Duration, Instant};
 
-const ORIGINAL: &str = "claude-fable-5-2";
+pub(super) const ORIGINAL: &str = "claude-fable-5-2";
 const TARGET: &str = "claude-opus-4-8";
-const CREDIT: &str = "standin-refusal-credit";
+pub(super) const CREDIT: &str = "standin-refusal-credit";
 // Sample recording needs a Fable model whose context and output limits the host lists.
 const SAMPLE_MODEL: &str = "claude-fable-5";
 
@@ -84,7 +84,7 @@ fn executable_tap(root: &Path, sdk: bool, aliases: bool, choice: Option<&str>) -
     path
 }
 
-enum Answer {
+pub(super) enum Answer {
     Normal(&'static str),
     Refuse {
         model: &'static str,
@@ -93,7 +93,7 @@ enum Answer {
     },
 }
 
-fn reply(label: &str, answer: Answer) -> Reply {
+pub(super) fn reply(label: &str, answer: Answer) -> Reply {
     let (served_model, text, stop, details, read, write) = match answer {
         Answer::Normal(model) => (model, "Stand-in answer.", "end_turn", Value::Null, 0, 12),
         Answer::Refuse {

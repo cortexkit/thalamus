@@ -721,6 +721,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resumes_after_a_module_restart",
     "thalamus-harness-module runner::tests_claude_code_real::not_delivered::real_claude_code_no_stdin_twice_reads_not_delivered_and_never_writes_the_prompt",
     "thalamus-harness-module runner::tests_claude_code_real::refusal_fallback_probe::real_claude_code_refusal_fallback_probe",
+    # THALAMUS_PAYER_REFUSAL_SAMPLES names the output directory for an unedited Claude Code
+    # transcript and the payer rows from its refusal and retry against a loopback model.
+    "thalamus-harness-module runner::tests_claude_code_real::payer_refusal_sample::real_claude_code_records_refusal_and_retry_payer_sample",
     # Measurement probe: streamed dispatch order with and without readOnlyHint, and three
     # ways to end the next request, including raw journal/result/read evidence and --resume.
     "thalamus-harness-module runner::tests_claude_code_real::structured_output_probe::real_claude_code_structured_output_dispatch_and_turn_endings",
