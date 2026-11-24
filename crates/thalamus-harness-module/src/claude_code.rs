@@ -27,8 +27,8 @@ pub const HARNESS: &str = "claude-code";
 pub struct Config {
     /// The Claude Code executable: the platform package's native `claude` binary.
     pub executable: PathBuf,
-    /// The version `executable` is, which must be [`process::PINNED_VERSION`]; the
-    /// executable itself is asked again before a session's process starts.
+    /// The release declared by the deployment. The executable is checked separately
+    /// before launch so it can be swapped for another supported release during rollback.
     pub version: String,
     /// The mod Claude Code loads (`claude-code-plugin/thalamus`, staged with the module).
     /// Without it, Claude Code's own injections (the project's instruction files, the
@@ -42,16 +42,16 @@ pub struct Config {
 }
 
 impl Config {
-    /// Refuse a configuration naming a version other than the pinned one, or a relative
+    /// Refuse a configuration naming an unsupported version, or a relative
     /// executable path, each by name. A problem with the plugin isn't refused here: it
     /// costs Claude Code sessions only, never the module's other hosts
     /// ([`Config::plugin_problem`]).
     pub fn check(&self) -> Result<(), String> {
-        if self.version != process::PINNED_VERSION {
+        if !process::SUPPORTED_VERSIONS.contains(&self.version.as_str()) {
             return Err(format!(
                 "claude_code.version is {:?}; this module runs Claude Code {} only",
                 self.version,
-                process::PINNED_VERSION
+                process::SUPPORTED_VERSIONS.join(" or ")
             ));
         }
         if !self.executable.is_absolute() {
@@ -88,13 +88,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_configuration_naming_another_version_is_refused() {
+    fn a_configuration_naming_an_unsupported_version_is_refused() {
         let config = |version: &str| Config {
             executable: "/opt/claude".into(),
             version: version.into(),
             plugin: None,
             fork_tools: false,
         };
+        assert!(config("2.1.330").check().is_ok());
         assert!(config("2.1.331").check().is_ok());
         assert!(config("2.1.318").check().unwrap_err().contains("2.1.331"));
         let relative = Config {

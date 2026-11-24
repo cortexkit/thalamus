@@ -16,9 +16,12 @@ use std::time::Duration;
 use thalamus_harness::process_identity::{self as identity, OwnedAsyncChild, OwnedProcess};
 use tokio::io::AsyncReadExt;
 
-/// The one Claude Code version the host runs: the session file's request journal and the
-/// stream-json events it reads are internal to Claude Code and change between releases.
+/// The Claude Code version staged for new installs.
 pub const PINNED_VERSION: &str = "2.1.331";
+
+/// Releases whose journal and stream-json shapes the host understands. Keep the last
+/// release accepted so the executable alone can be swapped back.
+pub const SUPPORTED_VERSIONS: &[&str] = &["2.1.330", PINNED_VERSION];
 
 /// How long `claude --version` may take.
 const VERSION_GRACE: Duration = Duration::from_secs(20);
@@ -288,7 +291,7 @@ pub fn parse_version(output: &str) -> Option<&str> {
     output.trim().strip_suffix(" (Claude Code)")
 }
 
-/// Refuse `executable` unless it is Claude Code [`PINNED_VERSION`], asked under the same
+/// Refuse `executable` unless it is one of [`SUPPORTED_VERSIONS`], asked under the same
 /// private environment the sessions run under (in `folder`).
 pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), String> {
     prepare_folder(folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
@@ -315,10 +318,11 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), Strin
     .map_err(|_| "claude --version didn't answer".to_owned())??;
     let text = String::from_utf8_lossy(&output.1);
     match parse_version(&text) {
-        Some(PINNED_VERSION) if output.0.success() => Ok(()),
+        Some(version) if output.0.success() && SUPPORTED_VERSIONS.contains(&version) => Ok(()),
         _ => Err(format!(
-            "{} is not Claude Code {PINNED_VERSION} (it says {:?})",
+            "{} is not a supported Claude Code version ({}, it says {:?})",
             executable.display(),
+            SUPPORTED_VERSIONS.join(" or "),
             text.trim()
         )),
     }
@@ -1020,5 +1024,27 @@ pub(crate) mod tests {
         }
         assert_eq!(parse_version("2.1.331 (Claude Code)\n"), Some("2.1.331"));
         assert_eq!(parse_version("2.1.319"), None);
+    }
+
+    #[tokio::test]
+    async fn the_executable_must_report_a_supported_version_and_exit_successfully() {
+        let folder = tempfile::tempdir().unwrap();
+        for (line, status, accepted) in [
+            ("2.1.330 (Claude Code)", 0, true),
+            ("2.1.331 (Claude Code)", 0, true),
+            ("2.1.331 (Claude Code)", 1, false),
+            ("2.1.329 (Claude Code)", 0, false),
+            ("2.1.332 (Claude Code)", 0, false),
+            ("2.1.3300 (Claude Code)", 0, false),
+            ("2.1.331", 0, false),
+        ] {
+            let executable = script(
+                folder.path(),
+                "claude",
+                &format!("echo '{line}'\nexit {status}"),
+            );
+            let result = check_version(&executable, &folder.path().join("probe")).await;
+            assert_eq!(result.is_ok(), accepted, "{line}; {status}: {result:?}");
+        }
     }
 }

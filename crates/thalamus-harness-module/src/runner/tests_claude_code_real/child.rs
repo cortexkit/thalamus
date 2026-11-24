@@ -140,13 +140,13 @@ async fn real_claude_code_tool_free_child_answers_two_plain_turns_with_a_long_re
             request["tools"]
         );
         // The same fixed-block allowance as the agent-session injection test, with
-        // the pinned billing version and SDK line checked as in the empty-plan test.
+        // the executable's billing version and SDK line checked as in the empty-plan test.
         let system = system_texts(request);
         assert_eq!(system.len(), 3, "{system:?}");
         assert!(
             system[0].starts_with(&format!(
                 "x-anthropic-billing-header: cc_version={}.",
-                crate::claude_code::process::PINNED_VERSION
+                real_claude_version()
             )),
             "{system:?}"
         );

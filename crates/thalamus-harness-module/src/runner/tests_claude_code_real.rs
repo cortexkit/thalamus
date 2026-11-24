@@ -1,4 +1,4 @@
-//! The runner driving real Claude Code 2.1.326 sessions against a stand-in
+//! The runner driving real Claude Code sessions against a stand-in
 //! Anthropic server: the host starts one headless `claude` per session, delivers prompts
 //! and steers on stdin, stops a turn with Claude Code's interrupt, resumes a session after
 //! a module restart, and serves the session's history from Claude Code's own session file.
@@ -82,6 +82,26 @@ struct Rig {
 }
 
 const SYSTEM: &str = "Frozen Claude Code system";
+
+/// Select wire expectations from the executable, not the deployment pin: both
+/// supported releases run under the same configuration.
+fn real_claude_version() -> &'static str {
+    use crate::claude_code::process::{parse_version, SUPPORTED_VERSIONS};
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let executable = std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
+            .expect("set THALAMUS_CLAUDE_CODE_BIN to a supported Claude Code executable");
+        let output = std::process::Command::new(executable)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let version = parse_version(&text).unwrap();
+        assert!(SUPPORTED_VERSIONS.contains(&version), "{version}");
+        version.to_owned()
+    })
+}
 
 fn model() -> Value {
     json!({"provider": "anthropic", "model": "claude-haiku-5-5"})
@@ -1854,7 +1874,7 @@ async fn real_claude_code_runs_a_plan_with_no_system_text() {
     assert!(
         system[0].starts_with(&format!(
             "x-anthropic-billing-header: cc_version={}.",
-            crate::claude_code::process::PINNED_VERSION
+            real_claude_version()
         )),
         "{system:?}"
     );
@@ -1872,9 +1892,9 @@ async fn real_claude_code_runs_a_plan_with_no_system_text() {
 }
 
 /// Kit cases `max_output_tokens_caps_response` and `finish_reason_output_cap`: a run held
-/// to an output cap of 3 whose answer stops at `max_tokens`. Claude Code 2.1.318 then asks
+/// to an output cap of 3 whose answer stops at `max_tokens`. Claude Code then asks
 /// the model to go on, with a user message of its own whose text is exactly
-/// [`crate::claude_code::gateway::OUTPUT_CAP_CONTINUATION`]. That request never reaches
+/// [`crate::claude_code::gateway::OUTPUT_CAP_CONTINUATION`], wrapped in 2.1.331. That request never reaches
 /// the model: the provider was asked once, and the run ends `completed` at the cap, its
 /// one step finished `length`. On the next turn Claude Code merges that continuation and
 /// the interrupt marker the held request left in front of the person's prompt; neither
@@ -1908,23 +1928,14 @@ async fn real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on() {
         )
         .await;
     let status = settle(&rig.runner, &binding, &run, 120).await;
-    // Every request Claude Code wrote after the capped answer, forwarded or held.
-    let mut written: Vec<Value> = crate::claude_code::gateway::FORWARDED
+    let held: Vec<Value> = crate::claude_code::gateway::HELD
         .lock()
         .unwrap()
         .iter()
-        .filter(|(session, _, _)| *session == reference)
-        .filter_map(|(_, body, _)| serde_json::from_slice(body).ok())
+        .filter(|(session, _)| *session == reference)
+        .filter_map(|(_, body)| serde_json::from_slice(body).ok())
         .collect();
-    written.extend(
-        crate::claude_code::gateway::HELD
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(session, _)| *session == reference)
-            .filter_map(|(_, body)| serde_json::from_slice(body).ok()),
-    );
-    let continuations: Vec<Value> = written
+    let continuations: Vec<Value> = held
         .iter()
         .filter(|body| body["messages"].to_string().contains("one two three"))
         .map(|body| body["messages"].as_array().unwrap().last().unwrap().clone())
@@ -1935,15 +1946,20 @@ async fn real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on() {
     // ended instead is the fact to read, so the message leads with it.
     assert!(
         !continuations.is_empty(),
-        "Claude Code never went on, and its run ended {status}: {written:?}"
+        "no continuation was held, and the run ended {status}: {held:?}"
     );
+    let continuation = match real_claude_version() {
+        "2.1.330" => OUTPUT_CAP_CONTINUATION.to_owned(),
+        "2.1.331" => format!("<system-reminder>\n{OUTPUT_CAP_CONTINUATION}\n</system-reminder>"),
+        version => panic!("no cap continuation expectation for {version}"),
+    };
     for last in &continuations {
         assert_eq!(last["role"], "user", "{last}");
         // One text block, which Claude Code marks for caching as the request's last.
         let blocks = last["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 1, "{last}");
         assert_eq!(blocks[0]["type"], "text", "{last}");
-        assert_eq!(blocks[0]["text"], OUTPUT_CAP_CONTINUATION, "{last}");
+        assert_eq!(blocks[0]["text"], continuation, "{last}");
     }
     let sent = received(&routed);
     assert_eq!(

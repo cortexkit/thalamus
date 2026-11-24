@@ -279,9 +279,11 @@ pub use crate::claude_code::journal::held_continuation::CONTINUATION as OUTPUT_C
 
 /// Whether `sent`, a main-thread request as Claude Code wrote it, is Claude Code going on
 /// with an answer that stopped at `max_tokens`: its last message is a user message holding
-/// only [`OUTPUT_CAP_CONTINUATION`], exactly. A person's prompt of the same words is no
+/// only Claude Code's continuation, in either form `held_continuation::is_continuation`
+/// accepts. A person's prompt of the same words is no
 /// such request: Claude Code sends its per-turn `role: system` message after a prompt.
 pub fn continues_cut_answer(sent: &Value) -> bool {
+    use crate::claude_code::journal::held_continuation::is_continuation;
     let Some(last) = sent["messages"]
         .as_array()
         .and_then(|messages| messages.last())
@@ -292,9 +294,9 @@ pub fn continues_cut_answer(sent: &Value) -> bool {
         return false;
     }
     match &last["content"] {
-        Value::String(text) => text == OUTPUT_CAP_CONTINUATION,
+        Value::String(text) => is_continuation(text),
         Value::Array(blocks) => matches!(blocks.as_slice(),
-            [block] if block["type"] == "text" && block["text"] == OUTPUT_CAP_CONTINUATION),
+            [block] if block["type"] == "text" && block["text"].as_str().is_some_and(is_continuation)),
         _ => false,
     }
 }

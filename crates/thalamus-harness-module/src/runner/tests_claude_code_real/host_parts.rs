@@ -337,9 +337,14 @@ async fn real_claude_code_marks_its_ask_for_visible_output_as_host_text() {
         .iter()
         .map(|block| block["text"].as_str().unwrap())
         .collect();
+    let reminder = match real_claude_version() {
+        "2.1.330" => NO_VISIBLE_OUTPUT.to_owned(),
+        "2.1.331" => format!("<system-reminder>\n{NO_VISIBLE_OUTPUT}\n</system-reminder>"),
+        version => panic!("no visible-output wire expectation for {version}"),
+    };
     assert_eq!(
         texts,
-        ["think, say nothing\n", NO_VISIBLE_OUTPUT],
+        ["think, say nothing\n", reminder.as_str()],
         "{messages:?}"
     );
     let result = rig

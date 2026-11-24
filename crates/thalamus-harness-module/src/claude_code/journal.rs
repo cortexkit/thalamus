@@ -463,6 +463,8 @@ pub struct Journal {
     ambiguous: std::collections::HashSet<Hash>,
     last_main_refusal: Option<String>,
     continuation_rows: std::collections::HashSet<u64>,
+    /// Candidate wrapped safety notes, stored as request blobs instead of bare rows.
+    wrapped_safety_blobs: std::collections::HashSet<Hash>,
     /// The session's history before its newest compaction boundary, frozen as each
     /// boundary is read ([`Self::settle`]): what the requests after it no longer carry.
     settled: Result<Vec<Settled>, JournalError>,
@@ -835,6 +837,7 @@ impl Journal {
             ambiguous: Default::default(),
             last_main_refusal: None,
             continuation_rows: Default::default(),
+            wrapped_safety_blobs: Default::default(),
             settled: Ok(Vec::new()),
             settled_index: SettledIndex::default(),
             #[cfg(test)]
@@ -1041,6 +1044,9 @@ impl Journal {
                     });
                     self.open_index.found(&hash);
                     if role == "user" {
+                        if host_parts::is_wrapped_safety_note(&entry["message"]["content"]) {
+                            self.wrapped_safety_blobs.insert(hash);
+                        }
                         self.take_marker_blob(hash, &entry["message"]["content"], span);
                     }
                     if role == "assistant" {
@@ -2779,10 +2785,29 @@ impl Journal {
                         .is_some_and(|hash| !self.ambiguous.contains(&hash));
                 Ok(facts)
             }
-            None => Ok(crate::bridge::shim_v4::StepFacts {
-                mid: mid.into(),
-                ..Default::default()
-            }),
+            None => {
+                // Since 2.1.331 the retry request names a blob with the wrapped note,
+                // not the bare companion row. Its content alone does not prove that
+                // it continues the turn: the block must trace back to that native row.
+                let continues_turn = if self
+                    .hash_for_mid(mid)
+                    .is_some_and(|hash| self.wrapped_safety_blobs.contains(&hash))
+                {
+                    self.host_blocks(mid)?.iter().any(|block| {
+                        block.code
+                            == Some(
+                                cortexkit_role_llm_runner::display::host_codes::SAFETY_STOP_NOTE,
+                            )
+                    })
+                } else {
+                    false
+                };
+                Ok(crate::bridge::shim_v4::StepFacts {
+                    mid: mid.into(),
+                    continues_turn,
+                    ..Default::default()
+                })
+            }
         }
     }
 
@@ -2990,27 +3015,41 @@ impl Journal {
         {
             return Ok(untraced);
         }
+        let expected = hex(hash);
         let mut traced: Option<Vec<Option<&'static str>>> = None;
         for stretch in &self.marker_stretches {
             let mut rows = Vec::with_capacity(stretch.len());
+            let mut wrapped = Vec::new();
             for span in stretch {
                 let line = Self::read_line(file, *span)?;
-                rows.push((
-                    self.host_rows.get(&span.offset).copied(),
-                    as_blocks(&line["message"]["content"]),
-                ));
+                let origin = self.host_rows.get(&span.offset).copied();
+                if let Some(block) = host_parts::wrapped_note(&line, origin) {
+                    wrapped.push((rows.len(), block));
+                }
+                rows.push((origin, as_blocks(&line["message"]["content"])));
             }
-            for start in 0..rows.len() {
-                for end in start + 1..=rows.len() {
-                    let merged = host_parts::merged(rows[start..end].to_vec());
-                    let (origins, content): (Vec<_>, Vec<_>) = merged.into_iter().unzip();
-                    if message_hash(&json!({"role": "user", "content": content})) != hex(hash) {
-                        continue;
-                    }
-                    match &traced {
-                        Some(earlier) if *earlier != origins => return Ok(untraced),
-                        Some(_) => {}
-                        None => traced = Some(origins),
+            // Try the raw rows as well as the own-note rendering: a resumed session
+            // can contain requests from either Claude Code version.
+            let wire = (!wrapped.is_empty()).then(|| {
+                let mut wire = rows.clone();
+                for (at, block) in wrapped {
+                    wire[at].1 = vec![block];
+                }
+                wire
+            });
+            for rows in std::iter::once(rows).chain(wire) {
+                for start in 0..rows.len() {
+                    for end in start + 1..=rows.len() {
+                        let merged = host_parts::merged(rows[start..end].to_vec());
+                        let (origins, content): (Vec<_>, Vec<_>) = merged.into_iter().unzip();
+                        if message_hash(&json!({"role": "user", "content": content})) != expected {
+                            continue;
+                        }
+                        match &traced {
+                            Some(earlier) if *earlier != origins => return Ok(untraced),
+                            Some(_) => {}
+                            None => traced = Some(origins),
+                        }
                     }
                 }
             }

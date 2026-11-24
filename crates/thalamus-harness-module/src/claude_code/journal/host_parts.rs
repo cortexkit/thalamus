@@ -21,7 +21,8 @@
 //!   answer of reasoning alone. It writes them as a `user` row of its own marked `isMeta`,
 //!   with no `promptSource`, whose content is exactly those words ([`host_row`]), and
 //!   leaves the answer of reasoning alone out of every later request, so its words merge
-//!   into the user message before that answer.
+//!   into the user message before that answer. Since 2.1.331 the row is still bare, but
+//!   Claude Code marks it `ownNote` and wraps the text in a system reminder on the wire.
 //! - The safety-stop note Claude Code writes after a refusal, whose four texts the
 //!   contract pins (`host_codes::SAFETY_STOP_NOTE_TEXTS`, llm-runner §4.7). Its row must
 //!   carry `isMeta`, `turnCompanion` and a `refusedMessageId` naming the refused answer
@@ -68,6 +69,36 @@ pub const NO_VISIBLE_OUTPUT: &str = "[Your previous response had no visible outp
 /// vocabulary open, and names only the interrupt markers' codes.
 pub const NO_VISIBLE_OUTPUT_CODE: &str = "no_visible_output";
 
+fn reminder_text(text: &str) -> Option<&str> {
+    text.strip_prefix("<system-reminder>\n")?
+        .strip_suffix("\n</system-reminder>")
+}
+
+/// A wrapped safety note occupies its own user message in the retry request. The text
+/// identifies a candidate only; the journal still checks which row produced the block.
+pub(super) fn is_wrapped_safety_note(content: &Value) -> bool {
+    matches!(content.as_array().map(Vec::as_slice), Some([block])
+        if matches!(image_note::block_of(block), Block::Text(text)
+            if reminder_text(text).is_some_and(|bare| host_codes::SAFETY_STOP_NOTE_TEXTS.contains(&bare))))
+}
+
+/// The request rendering of one of the native notes Claude Code stores bare, when its
+/// row says `ownNote`. Take the host code from the journal, never from a person's text.
+pub(super) fn wrapped_note(entry: &Value, origin: Option<&str>) -> Option<Value> {
+    if entry["ownNote"] != true
+        || !matches!(
+            origin,
+            Some(NO_VISIBLE_OUTPUT_CODE | host_codes::SAFETY_STOP_NOTE)
+        )
+    {
+        return None;
+    }
+    let text = entry["message"]["content"].as_str()?;
+    Some(
+        serde_json::json!({"type": "text", "text": format!("<system-reminder>\n{text}\n</system-reminder>")}),
+    )
+}
+
 /// One block a reader keeps that the host wrote: its position in the message as it is
 /// served, and the contract's code for it (`display::host_codes`) when it has one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +122,13 @@ fn marker_code(text: &str, merged: bool) -> Option<&'static str> {
         text if host_codes::SAFETY_STOP_NOTE_TEXTS.contains(&text) => {
             Some(host_codes::SAFETY_STOP_NOTE)
         }
-        _ => None,
+        text => match reminder_text(text) {
+            Some(NO_VISIBLE_OUTPUT) => Some(NO_VISIBLE_OUTPUT_CODE),
+            Some(bare) if host_codes::SAFETY_STOP_NOTE_TEXTS.contains(&bare) => {
+                Some(host_codes::SAFETY_STOP_NOTE)
+            }
+            _ => None,
+        },
     }
 }
 

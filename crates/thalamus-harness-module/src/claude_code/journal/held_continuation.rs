@@ -17,7 +17,7 @@
 //!
 //! - two adjacent whole text blocks of a user message ([`image_note::TEXT_MEMBERS`]), the
 //!   first exactly `CONTINUATION` and a line feed, the second exactly the interrupt marker
-//!   and a line feed;
+//!   and a line feed. The continuation can be in either form [`is_continuation`] accepts;
 //! - a text block follows them: the person's prompt, which the merge put after them.
 //!
 //! A continuation Claude Code sends on its own (an answer cut at `max_tokens` with no cap
@@ -32,6 +32,17 @@ use serde_json::Value;
 /// requests (`real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on` proves
 /// it again on the real binary).
 pub const CONTINUATION: &str = "Output token limit hit. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.";
+
+/// Whether `text` is [`CONTINUATION`] as Claude Code sends it in a model request: bare
+/// (through 2.1.330) or, from 2.1.331, wrapped in a system reminder, exactly. Its session
+/// file holds the bare text in both versions.
+pub fn is_continuation(text: &str) -> bool {
+    text == CONTINUATION
+        || text
+            .strip_prefix("<system-reminder>\n")
+            .and_then(|rest| rest.strip_suffix("\n</system-reminder>"))
+            == Some(CONTINUATION)
+}
 
 /// The host-text rules version (`runner::host::Launch::host_text_rules`) from which a
 /// Claude Code session's held continuations are taken out. A session recorded with an
@@ -55,7 +66,7 @@ pub fn plan(blocks: &[Block<'_>]) -> Vec<usize> {
         let pair = matches!(
             (&blocks[at], &blocks[at + 1], &blocks[at + 2]),
             (Block::Text(first), Block::Text(second), Block::Text(_))
-                if first.strip_suffix('\n') == Some(CONTINUATION)
+                if first.strip_suffix('\n').is_some_and(is_continuation)
                     && second.strip_suffix('\n') == Some(INTERRUPTED_MARKER)
         );
         if pair {
@@ -100,6 +111,36 @@ mod tests {
 
     fn line(text: &str) -> String {
         format!("{text}\n")
+    }
+
+    #[test]
+    fn the_wrapped_output_cap_continuation_must_match_exactly() {
+        assert!(is_continuation(CONTINUATION));
+        assert!(is_continuation(&format!(
+            "<system-reminder>\n{CONTINUATION}\n</system-reminder>"
+        )));
+        for near in [
+            format!("<system-reminder>\n {CONTINUATION}\n</system-reminder>"),
+            format!("<system-reminder>{CONTINUATION}\n</system-reminder>"),
+            format!("<system-reminder>\n{CONTINUATION}</system-reminder>"),
+            "<system-reminder>\nand next?\n</system-reminder>".to_owned(),
+        ] {
+            assert!(!is_continuation(&near), "{near}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_held_continuation_and_its_interrupt_are_removed_together() {
+        let wrapped = format!("<system-reminder>\n{CONTINUATION}\n</system-reminder>\n");
+        let interrupted = line(INTERRUPTED_MARKER);
+        assert_eq!(
+            plan(&[
+                Block::Text(&wrapped),
+                Block::Text(&interrupted),
+                Block::Text("and next?")
+            ]),
+            [0, 1]
+        );
     }
 
     /// The turn after a held continuation, as a real 2.1.318 sends its user message: the

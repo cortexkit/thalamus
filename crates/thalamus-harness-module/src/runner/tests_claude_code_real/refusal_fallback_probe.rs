@@ -249,11 +249,17 @@ async fn safety_note_reads(rig: &Rig, binding: &crate::runner::Binding) -> (Valu
     assert_eq!(part["part"], "0", "{row}");
     assert_eq!(part["host"], true, "{row}");
     assert_eq!(part["host_code"], "safety_stop_note", "{row}");
+    let text = part["text"].as_str().unwrap();
+    let bare = match real_claude_version() {
+        "2.1.330" => text,
+        "2.1.331" => text
+            .strip_prefix("<system-reminder>\n")
+            .and_then(|text| text.strip_suffix("\n</system-reminder>"))
+            .unwrap_or_else(|| panic!("not a wrapped safety note: {row}")),
+        version => panic!("no safety-note wire expectation for {version}"),
+    };
     assert!(
-        part["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("Your response above was stopped by a safety classifier —"),
+        bare.starts_with("Your response above was stopped by a safety classifier —"),
         "{row}"
     );
     (note.clone(), row.clone())
@@ -490,6 +496,15 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
             "the retry's request waited for a run start"
         );
         let (note, row) = safety_note_reads(&rig, &binding).await;
+        let note_mid = note["mid"].as_str().unwrap();
+        assert_eq!(
+            owners
+                .iter()
+                .find(|(mid, _)| mid == note_mid)
+                .and_then(|(_, owner)| owner.as_deref()),
+            Some(run),
+            "the host's safety note must belong to the measured run: {owners:?}"
+        );
         if record {
             record_safety_note_citation(&rig, &routed, &binding, &note, &row).await;
         }

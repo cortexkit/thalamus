@@ -625,7 +625,7 @@ fn bodies_from(rig: &Rig, from: usize) -> Vec<String> {
 /// characters after the accepted `cc_version`, which Claude Code derives from its first
 /// message) written as `xxx`: what two requests of one session share apart from their
 /// messages.
-fn outside_messages(body: &str) -> String {
+fn outside_messages(body: &str, version: &str) -> String {
     #[derive(serde::Deserialize)]
     struct Body<'a> {
         #[serde(borrow)]
@@ -633,10 +633,7 @@ fn outside_messages(body: &str) -> String {
     }
     let messages = serde_json::from_str::<Body>(body).unwrap().messages.get();
     let mut out = body.replacen(messages, "[]", 1);
-    let version = format!(
-        "cc_version={}.",
-        crate::claude_code::process::PINNED_VERSION
-    );
+    let version = format!("cc_version={version}.");
     let mut from = 0;
     while let Some(at) = out[from..].find(&version) {
         let start = from + at + version.len();
@@ -647,23 +644,25 @@ fn outside_messages(body: &str) -> String {
 }
 
 #[test]
-fn outside_messages_excludes_only_messages_and_the_pinned_billing_suffix() {
-    let body = |suffix: &str, tail: &str, model: &str| {
+fn outside_messages_excludes_only_messages_and_the_tested_billing_suffix() {
+    let body = |version: &str, suffix: &str, tail: &str, model: &str| {
         format!(
-            r#"{{"messages":[{{"role":"user","content":"{suffix}"}}],"system":[{{"type":"text","text":"x-anthropic-billing-header: cc_version={}.{suffix}; cc_entrypoint={tail};"}}],"model":"{model}"}}"#,
-            crate::claude_code::process::PINNED_VERSION
+            r#"{{"messages":[{{"role":"user","content":"{suffix}"}}],"system":[{{"type":"text","text":"x-anthropic-billing-header: cc_version={version}.{suffix}; cc_entrypoint={tail};"}}],"model":"{model}"}}"#,
         )
     };
-    let before = outside_messages(&body("985", "sdk-cli", "m"));
-    let after = outside_messages(&body("242", "sdk-cli", "m"));
-    assert_eq!(before, after);
-    assert!(before.contains("cc_version="));
-    assert!(before.contains(crate::claude_code::process::PINNED_VERSION));
-    assert_ne!(before, outside_messages(&body("242", "other", "m")));
-    assert_ne!(before, outside_messages(&body("242", "sdk-cli", "other")));
-    let other_version =
-        body("242", "sdk-cli", "m").replace(crate::claude_code::process::PINNED_VERSION, "0.0.0");
-    assert_ne!(before, outside_messages(&other_version));
+    for version in ["2.1.330", "2.1.331"] {
+        let outside =
+            |suffix, tail, model| outside_messages(&body(version, suffix, tail, model), version);
+        let before = outside("985", "sdk-cli", "m");
+        assert_eq!(before, outside("242", "sdk-cli", "m"));
+        assert!(before.contains(&format!("cc_version={version}.xxx")));
+        assert_ne!(before, outside("242", "other", "m"));
+        assert_ne!(before, outside("242", "sdk-cli", "other"));
+        assert_ne!(
+            before,
+            outside_messages(&body("0.0.0", "242", "sdk-cli", "m"), version)
+        );
+    }
 }
 
 /// The request's bytes up to and with the first cache marker on its messages: the prefix
@@ -693,8 +692,8 @@ fn assert_prefix_holds(earlier: &str, later: &str, when: &str) {
         panic!("{when}: message {at} changed\n was: {was}\n now: {now}");
     }
     assert_eq!(
-        outside_messages(earlier),
-        outside_messages(later),
+        outside_messages(earlier, real_claude_version()),
+        outside_messages(later, real_claude_version()),
         "{when}: the request changed outside its messages"
     );
 }
@@ -1358,19 +1357,9 @@ async fn uncompacted_requests(label: &str) -> Vec<String> {
         .collect()
 }
 
-/// The capture [`real_claude_code_without_a_compaction_provider_forwards_as_before`]
-/// compares with, recorded on Claude Code 2.1.331 with that test's capture override.
-/// Its four raw requests match `uncompacted-requests-2.1.330.json` in the same directory
-/// except for the `cc_version` value (including its three-character suffix) in the
-/// `x-anthropic-billing-header` system block.
-const UNCOMPACTED_CAPTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.331.json"
-);
-
 /// A Claude Code session whose plan names no compaction provider is forwarded exactly as
 /// in the recorded baseline: every request the stand-in model receives equals,
-/// byte for byte, the recorded request ([`UNCOMPACTED_CAPTURE`]). With
+/// byte for byte, the recorded request from the same Claude Code version. With
 /// `THALAMUS_CC_CAPTURE_TO` naming a file, the
 /// test writes what it received there instead, which is how the capture was taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1386,8 +1375,12 @@ async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
         .unwrap();
         return;
     }
-    let captured: Vec<String> =
-        serde_json::from_str(&std::fs::read_to_string(UNCOMPACTED_CAPTURE).unwrap()).unwrap();
+    let capture = match real_claude_version() {
+        "2.1.330" => include_str!("uncompacted-requests-2.1.330.json"),
+        "2.1.331" => include_str!("uncompacted-requests-2.1.331.json"),
+        version => panic!("no request capture for {version}"),
+    };
+    let captured: Vec<String> = serde_json::from_str(capture).unwrap();
     assert_eq!(received.len(), captured.len());
     for (at, (now, was)) in received.iter().zip(&captured).enumerate() {
         assert_eq!(now, was, "request {at} differs from the capture");

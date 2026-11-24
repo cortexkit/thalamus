@@ -529,14 +529,24 @@ const BILLING_HEADER_TAIL: &str = "; cc_entrypoint=sdk-cli;";
 /// `--system-prompt-file`, before the file's text.
 const SDK_LINE: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
-/// Whether `text` is the accepted Claude Code version's billing line: its fixed head,
-/// a build tag of letters and digits, and its fixed tail.
+/// Whether `text` is the billing line of a Claude Code version the module starts
+/// (`process::SUPPORTED_VERSIONS`): its fixed head, that version, a build tag of letters
+/// and digits, and its fixed tail. Each session's process passed the same list at start,
+/// so a line naming another version is a shape this gateway doesn't know.
 fn billing_header(text: &str) -> bool {
-    text.strip_prefix(BILLING_HEADER_HEAD)
-        .and_then(|rest| rest.strip_prefix(crate::claude_code::process::PINNED_VERSION))
-        .and_then(|rest| rest.strip_prefix('.'))
-        .and_then(|rest| rest.strip_suffix(BILLING_HEADER_TAIL))
-        .is_some_and(|tag| !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric()))
+    let Some(rest) = text.strip_prefix(BILLING_HEADER_HEAD) else {
+        return false;
+    };
+    crate::claude_code::process::SUPPORTED_VERSIONS
+        .iter()
+        .any(|version| {
+            rest.strip_prefix(version)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .and_then(|rest| rest.strip_suffix(BILLING_HEADER_TAIL))
+                .is_some_and(|tag| {
+                    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+        })
 }
 
 /// Where the plan's system text goes in a request whose plan text is empty: after the
@@ -1037,22 +1047,25 @@ mod tests {
     }
 
     #[test]
-    fn billing_header_accepts_only_the_pinned_version_and_unchanged_shape() {
+    fn billing_header_accepts_only_supported_versions_and_unchanged_shape() {
+        for version in crate::claude_code::process::SUPPORTED_VERSIONS {
+            for suffix in ["126", "aB09", "0", "longerSuffix123"] {
+                assert!(billing_header(&format!(
+                    "{BILLING_HEADER_HEAD}{version}.{suffix}{BILLING_HEADER_TAIL}"
+                )));
+            }
+        }
         let head = format!(
             "x-anthropic-billing-header: cc_version={}.",
             crate::claude_code::process::PINNED_VERSION
         );
-        for suffix in ["126", "aB09", "0", "longerSuffix123"] {
-            assert!(billing_header(&format!(
-                "{head}{suffix}{BILLING_HEADER_TAIL}"
-            )));
-        }
         for suffix in ["", "a.b", "a-b", "a_b", "a b", "é", "126\n"] {
             assert!(!billing_header(&format!(
                 "{head}{suffix}{BILLING_HEADER_TAIL}"
             )));
         }
         for refused in [
+            format!("{BILLING_HEADER_HEAD}2.1.329.126{BILLING_HEADER_TAIL}"),
             format!(" {head}126{BILLING_HEADER_TAIL}"),
             format!("{head}126{BILLING_HEADER_TAIL} "),
             format!("{head}126; cc_entrypoint=cli;"),

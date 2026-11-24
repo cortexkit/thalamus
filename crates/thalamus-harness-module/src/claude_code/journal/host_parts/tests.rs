@@ -107,6 +107,51 @@ fn a_safety_stop_note_names_the_refused_answer_before_it() {
 }
 
 #[test]
+fn a_wrapped_safety_note_continues_only_its_refused_turn() {
+    let note = host_codes::SAFETY_STOP_NOTE_TEXT;
+    let wire = format!("<system-reminder>\n{note}\n</system-reminder>");
+    let wrapped = user(json!([text(&wire)]));
+    let display_notice = json!({"type": "system", "subtype": "informational",
+        "isSidechain": false, "parentUuid": "a-refused", "uuid": "display",
+        "content": "Fable 5.2's safeguards stopped the response above · continuing once with that noted"});
+    let mut companion = safety_companion(note);
+    companion["ownNote"] = json!(true);
+    companion["parentUuid"] = json!("display");
+    let mut wrong_refusal = companion.clone();
+    wrong_refusal["refusedMessageId"] = json!("msg_other");
+    let mut no_own_note = companion.clone();
+    no_own_note.as_object_mut().unwrap().remove("ownNote");
+    for (native, later, expected) in [
+        (companion.clone(), None, true),
+        (wrong_refusal, None, false),
+        (no_own_note, None, false),
+        (prompt("p", &wire), None, false),
+        (companion, Some(prompt("later", &wire)), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = vec![
+            refused_answer(),
+            display_notice.clone(),
+            native,
+            blob(&wrapped),
+        ];
+        lines.extend(later);
+        lines.push(request("retry", &[&wrapped]));
+        let (journal, mids) = journal(&dir, &lines, 0);
+        assert_eq!(mids.len(), 1);
+        let facts = journal.entry_facts(&mids[0]).unwrap();
+        assert_eq!(facts.continues_turn, expected, "{lines:?}");
+        let parts = journal.host_blocks(&mids[0]).unwrap();
+        assert_eq!(
+            parts,
+            expected
+                .then_some(coded(0, host_codes::SAFETY_STOP_NOTE))
+                .as_slice()
+        );
+    }
+}
+
+#[test]
 fn a_safety_stop_note_needs_exact_whole_text_and_native_companion_fields() {
     for note in host_codes::SAFETY_STOP_NOTE_TEXTS {
         let row = safety_companion(note);
@@ -626,13 +671,32 @@ fn the_ask_for_visible_output_is_claude_codes_meta_row_and_nothing_like_it() {
 /// not. A person's prompt of the same words merged the same way is not marked either.
 #[test]
 fn claude_codes_ask_for_visible_output_is_marked_and_never_the_persons_words() {
+    assert_ask_for_visible_output_origin(asked_again("n1"), NO_VISIBLE_OUTPUT);
+}
+
+#[test]
+fn claude_codes_wrapped_ask_for_visible_output_needs_its_native_row() {
+    let mut row = asked_again("n1");
+    row["ownNote"] = json!(true);
+    row["version"] = json!("2.1.331");
+    let wire = "<system-reminder>\n[Your previous response had no visible output. Please continue and produce a user-visible response.]\n</system-reminder>";
+    assert_ask_for_visible_output_origin(row.clone(), wire);
+    row["message"]["content"] = json!(wire);
+    assert_eq!(host_row(&row), None, "the journal stores the bare note");
+    for near in [
+        wire.replacen(">\n", ">", 1),
+        format!("{wire} "),
+        wire.replace("Please", "please"),
+    ] {
+        assert_eq!(marker_code(&near, true), None, "{near:?}");
+    }
+}
+
+fn assert_ask_for_visible_output_origin(row: Value, wire: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let asked = user(json!([
-        text("think, say nothing\n"),
-        text(NO_VISIBLE_OUTPUT)
-    ]));
+    let asked = user(json!([text("think, say nothing\n"), text(wire)]));
     let reply = json!({"role": "assistant", "content": [text("Shown now.")]});
-    let typed = user(json!([text("and now?\n"), text(NO_VISIBLE_OUTPUT)]));
+    let typed = user(json!([text("and now?\n"), text(wire)]));
     let lines = [
         prompt("p1", "think, say nothing"),
         json!({"type": "api-request", "id": "r0", "base": null, "keep": 0,
@@ -640,11 +704,11 @@ fn claude_codes_ask_for_visible_output_is_marked_and_never_the_persons_words() {
         json!({"type": "assistant", "uuid": "a-thought",
             "message": {"id": "msg_thought", "role": "assistant", "model": "claude-haiku-5-5",
                 "content": [{"type": "thinking", "thinking": "only thinking", "signature": "s"}]}}),
-        asked_again("n1"),
+        row,
         blob(&asked),
         answer("msg_1", "Shown now."),
         prompt("p2", "and now?"),
-        prompt("p3", NO_VISIBLE_OUTPUT),
+        prompt("p3", wire),
         blob(&typed),
         request("r1", &[&asked, &reply, &typed]),
     ];

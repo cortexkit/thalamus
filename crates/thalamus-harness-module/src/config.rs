@@ -206,7 +206,7 @@ impl Deployment {
             hosted.check()?;
         }
         if let Some(claude) = &deployment.claude_code {
-            if claude.version != crate::claude_code::process::PINNED_VERSION {
+            if !crate::claude_code::process::SUPPORTED_VERSIONS.contains(&claude.version.as_str()) {
                 return Err(Problem::new(
                     "/claude_code/version",
                     "Claude Code release is not supported",
