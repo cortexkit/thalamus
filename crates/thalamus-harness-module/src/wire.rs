@@ -374,11 +374,12 @@ async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
     nonce: Option<&subc_os::LaunchNonce>,
     manifest: ModuleManifest,
 ) -> Result<ModuleHelloAckBody, Error> {
-    let mut control_ops = vec![
-        subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into(),
-        config_gate::SCHEMA_OP.into(),
-    ];
+    // Until the daemon and its approvers accept these settings (`config_gate::DECLARE`),
+    // the module offers none of the gate's ops, so a daemon that sees them never treats
+    // this build as taking part in the gate.
+    let mut control_ops = vec![subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into()];
     if config_gate::DECLARE {
+        control_ops.push(config_gate::SCHEMA_OP.into());
         control_ops.push(subc_protocol::config::CONFIG_REVIEW_OP.into());
     }
     let body = serde_json::to_vec(&ModuleHelloBody {
