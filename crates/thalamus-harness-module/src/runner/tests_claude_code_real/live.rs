@@ -736,8 +736,8 @@ async fn real_claude_code_a_senders_message_names_it_when_it_starts() {
 /// Kit case `message_senders_rows_name_their_sender`: a plan sender starts a run, then sends
 /// again into it while its model step is held, so Claude Code carries the second send into
 /// the running turn. Each of the two sends has a `message_started` whose display row, read
-/// by that `mid`, is a user row holding the send's words as one text part, naming the
-/// sender and the send's `client_message_id`.
+/// by that `mid`, is a user row holding the send's words as one person-written text part,
+/// naming the sender and the send's `client_message_id`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
@@ -811,17 +811,18 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
     }
     // The steer joined the turn as Claude Code's own mid-turn message, which the model got
     // and the history keeps as it is; apps read it as the phone's message, its row holding
-    // the words alone.
+    // the words alone in row.text and the wrapper in two host-marked parts.
     let steered = rows
         .iter()
         .find(|entry| entry["row"]["text"] == join)
         .unwrap();
-    assert_eq!(
-        steered["row"]["parts"].as_array().unwrap().len(),
-        1,
-        "{steered}"
-    );
-    assert_eq!(steered["row"]["parts"][0]["part"], "0", "{steered}");
+    let parts = steered["row"]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 3, "{steered}");
+    assert_eq!(parts[1], json!({"part":"0", "type":"text", "text":join}));
+    for part in [&parts[0], &parts[2]] {
+        assert_eq!(part["host"], true, "{steered}");
+        assert_eq!(part["host_code"], "claude_code_mid_turn", "{steered}");
+    }
     let mid = steered["mid"].clone();
     for media in ["inline", "descriptors"] {
         let read = rig
@@ -840,6 +841,7 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
         assert_eq!(entry["sender"], "occipital", "{entry}");
         assert_eq!(entry["send_id"], "two-2", "{entry}");
         assert_eq!(entry["client_message_id"], "client-join", "{entry}");
+        assert_eq!(entry["host_frame"], steered["row"]["host_frame"], "{entry}");
         assert_eq!(
             entry["message"]["role"], "system",
             "stored as sent: {entry}"

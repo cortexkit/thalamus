@@ -328,46 +328,50 @@ async fn page(rig: &Rig) -> Value {
         .unwrap()
 }
 
-#[tokio::test]
-async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
-    use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
+fn steer_row(n: usize, message: &Value) -> Value {
+    json!({"type":"message", "role":"system", "id":mid(n),
+        "time":{"created":2_000 + n}, "message":message})
+}
+
+fn push_steer_rows(rig: &Rig) -> (Value, Value) {
     use cortexkit_role_llm_runner::attribution::host_frames::{
         CLAUDE_CODE_MID_TURN_HEAD as HEAD, CLAUDE_CODE_MID_TURN_TAIL as TAIL,
     };
+    let first: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/steer-frame-claude-code-v1/steer-4/stored-message.json"
+    ))
+    .unwrap();
+    let words = "The user sent a new message while you were working:\nhello";
+    let broken = json!({"role":"system", "content":format!("{HEAD}{words}{TAIL}!")});
+    rig.push(steer_row(1, &first));
+    rig.push(steer_row(2, &first)); // The wrapper matches, but no send landed at this row.
+    rig.push(steer_row(3, &broken)); // A send landed here, but the wrapper differs.
+    rig.deliver_steer("occipital", 1, words);
+    rig.deliver_steer("occipital", 3, words);
+    (first, broken)
+}
+
+#[tokio::test]
+async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
+    use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
+    use cortexkit_role_llm_runner::attribution::host_frames::CLAUDE_CODE_MID_TURN_TAIL as TAIL;
 
     let mut rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
     rig.mc.unrecorded.store(false, Ordering::Relaxed);
     let (system, tools) = surface();
     rig.step(&system, &tools).await;
-    let first: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/steer-frame-claude-code-v1/steer-4/stored-message.json"
-    ))
-    .unwrap();
-    let second: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/steer-frame-claude-code-v1/steer-5/stored-message.json"
-    ))
-    .unwrap();
-    let row = |n, message: &Value| {
-        json!({"type":"message", "role":"system", "id":mid(n),
-            "time":{"created":2_000 + n}, "message":message})
-    };
-    let words = "The user sent a new message while you were working:\nhello";
-    let broken = json!({"role":"system", "content":format!("{HEAD}{words}{TAIL}!")});
-    rig.push(row(1, &first));
-    rig.push(row(2, &first)); // Same wrapper and words, but no durable send.
-    rig.push(row(3, &broken)); // Durable send, but the wrapper no longer matches.
-    rig.deliver_steer("occipital", 1, words);
-    rig.deliver_steer("occipital", 3, words);
+    let (first, broken) = push_steer_rows(&rig);
     rig.step(&system, &tools).await;
     rig.runner.compaction_notify(&rig.key).await.unwrap();
     let legacy = page(&rig).await;
     assert!(legacy["entries"][1].get("host_frame").is_none());
-    assert!(rig
-        .mc
-        .calls_to("compaction.notice")
+    let legacy_notices = rig.mc.calls_to("compaction.notice");
+    let legacy_steer = legacy_notices
         .iter()
         .flat_map(|notice| notice["params"]["entries"].as_array().unwrap())
-        .all(|entry| entry.get("host_frame").is_none()));
+        .find(|entry| entry["mid"] == mid(1))
+        .expect("legacy provider received the steer entry");
+    assert!(legacy_steer.get("host_frame").is_none());
 
     rig.mc
         .provides
@@ -411,7 +415,11 @@ async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
         .unwrap();
     assert_eq!(compact["entries"][1]["host_frame"], expected);
 
-    rig.push(row(4, &second));
+    let second: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/steer-frame-claude-code-v1/steer-5/stored-message.json"
+    ))
+    .unwrap();
+    rig.push(steer_row(4, &second));
     rig.deliver_steer(
         "occipital",
         4,
@@ -426,11 +434,17 @@ async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
         .find(|entry| entry["mid"] == mid(4))
         .expect("new entry received in a notice");
     assert_eq!(noticed["host_frame"], expected);
+}
 
+#[tokio::test]
+async fn claude_steer_reads_keep_mismatched_or_unrecorded_wrapper_whole() {
+    use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
+
+    let rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
+    let (first, broken) = push_steer_rows(&rig);
     rig.index();
     let session = rig.runner.session(&rig.key).unwrap().unwrap();
     for display_facts in [true, false] {
-        use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
         let read = rig
             .runner
             .page(

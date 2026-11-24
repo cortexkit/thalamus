@@ -1,10 +1,13 @@
 use super::{as_module, entries, model, plan, real_claude_version, settle, Rig};
 use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
+use crate::runner::test_providers::{attach_to_runner, Mc};
+use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
 
@@ -38,9 +41,17 @@ async fn real_claude_code_records_steer_frame_samples() {
         &json!({"cc-samples": steps}),
     )
     .await;
+    let mc = Arc::new(Mc::default());
+    mc.provides
+        .lock()
+        .unwrap()
+        .push(COMPACTION_HOST_FRAME_PROVIDES.into());
+    attach_to_runner(&rig.runner, &rig.store, &mc);
+    let _gateway = rig.through_gateway().await;
     let binding = rig.binding("cc-steer-samples");
     let mut session_plan = plan();
     session_plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    session_plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
     let ready = rig
         .turn(
             &binding,
@@ -176,8 +187,31 @@ async fn real_claude_code_records_steer_frame_samples() {
         );
     }
 
+    let mids: Vec<_> = samples
+        .iter()
+        .map(|(_, _, entry, _)| &entry["mid"])
+        .collect();
+    let provider = super::compaction::provider(&binding);
+    let compaction = rig
+        .call(
+            &provider,
+            "session.entries",
+            json!({"select":{"by":"mids", "mids":mids}, "detail":"full"}),
+        )
+        .await;
+    let typed: cortexkit_role_compaction::read::ReadPage =
+        serde_json::from_value(compaction.clone()).unwrap();
+    assert_eq!(typed.entries.len(), samples.len(), "{compaction}");
+    for (mapped, (_, words, entry, _)) in typed.entries.iter().zip(&samples) {
+        assert_eq!(mapped.mid, entry["mid"].as_str().unwrap());
+        assert_eq!(mapped.role, cortexkit_role_compaction::read::Role::System);
+        let frame = mapped.host_frame.as_ref().expect("declared host frame");
+        assert_eq!(frame.part, "0");
+        assert_eq!(frame.words(mapped), Some(*words));
+    }
+
     if let Some(dir) = std::env::var_os("THALAMUS_STEER_SAMPLES") {
-        write_samples(Path::new(&dir), version, head, tail, &samples);
+        write_samples(Path::new(&dir), version, head, tail, &samples, &compaction);
     }
 }
 
@@ -199,6 +233,7 @@ fn write_samples(
     head: &str,
     tail: &str,
     samples: &[(String, &str, &Value, &Value)],
+    compaction: &Value,
 ) {
     let commit = std::env::var("THALAMUS_STEER_SAMPLES_BUILD_COMMIT")
         .expect("set THALAMUS_STEER_SAMPLES_BUILD_COMMIT to the commit built for this capture");
@@ -213,6 +248,8 @@ fn write_samples(
            only the person's words and the wrapper is two separately marked host parts.\n\
          - `steer-N/stored-message.json`: the same entry's native `message` as served,\n\
            a `role: system` message that retains Claude Code's wrapper.\n\
+         - `compaction-entries.json`: a full `session.entries` page for all six steers,\n\
+           served to a provider declaring `compaction-host-frame/v1` at Setup.\n\
          - `head.txt`: the {head_len} UTF-8 bytes before the words, including its newline.\n\
          - `tail.txt`: the {tail_len} UTF-8 bytes after the words, starting with two newlines.\n\
          - `SHA256SUMS`: SHA-256 digests of all the other files in this directory.\n\n\
@@ -233,6 +270,10 @@ fn write_samples(
         ("README.md".to_owned(), readme.into_bytes()),
         ("head.txt".to_owned(), head.as_bytes().to_vec()),
         ("tail.txt".to_owned(), tail.as_bytes().to_vec()),
+        (
+            "compaction-entries.json".to_owned(),
+            (serde_json::to_string_pretty(compaction).unwrap() + "\n").into_bytes(),
+        ),
     ]);
     for (id, _, entry, display) in samples {
         for (name, body) in [
