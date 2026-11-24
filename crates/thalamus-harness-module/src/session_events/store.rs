@@ -29,11 +29,9 @@ impl Bodies {
         Ok(Arc::new(Self(store)))
     }
     pub(super) fn prune(&self, now: u64) -> Result<(), Error> {
-        self.0.with_conn(|conn| {
-            conn.execute("DELETE FROM harness_event_body WHERE retained_at < ?1", [now.saturating_sub(MAX_AGE_MS)])?;
-            // The count bound removes only published bodies: an unpublished body is the
-            // publisher's copy of record (`Publisher::enqueue`), so a burst during a bus
-            // outage waits here until it goes out, or until it is too old to matter.
+        self.0.with_conn_fenced(|conn| {
+            // Both bounds leave the publisher's only copy of unsent notices intact.
+            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND retained_at < ?1", [now.saturating_sub(MAX_AGE_MS)])?;
             conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)", [MAX_BODIES])?;
             Ok(())
         })?;
@@ -47,7 +45,7 @@ impl Bodies {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        self.0.with_conn(|conn| {
+        self.0.with_conn_fenced(|conn| {
             conn.execute("INSERT OR IGNORE INTO harness_event_body(event_key,event_name,body,digest,session_ref,agent,scope,retained_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![notice.event_key, notice.event_name, notice.body, notice.digest, notice.session_ref, notice.agent, scope, now])?;
             Ok(())
         })?;
@@ -55,15 +53,14 @@ impl Bodies {
     }
     pub(super) fn save(&self, notice: &Notice, now: u64) -> Result<Notice, Error> {
         self.insert(notice, now)?;
-        self.prune(now)?;
-        self.load(&notice.event_key)?
+        self.load(&notice.event_key, 0)?
             .map(|(notice, _)| notice)
             .ok_or_else(|| "body_not_retained".into())
     }
     /// Remove an unpublished body that will never be published (a step hint older than
     /// one already sent), so a later read of the unpublished bodies doesn't queue it again.
     pub(super) fn forget(&self, key: &str) -> Result<(), Error> {
-        self.0.with_conn(|conn| {
+        self.0.with_conn_fenced(|conn| {
             conn.execute(
                 "DELETE FROM harness_event_body WHERE event_key=?1 AND published_at IS NULL",
                 [key],
@@ -72,8 +69,8 @@ impl Bodies {
         })?;
         Ok(())
     }
-    fn load(&self, key: &str) -> Result<Option<(Notice, Option<u64>)>, Error> {
-        let row = self.0.with_conn(|conn| conn.query_row("SELECT event_name,body,digest,session_ref,agent,scope,published_at FROM harness_event_body WHERE event_key=?1", [key], |r| Ok((
+    fn load(&self, key: &str, retained_since: u64) -> Result<Option<(Notice, Option<u64>)>, Error> {
+        let row = self.0.with_read(|conn| conn.query_row("SELECT event_name,body,digest,session_ref,agent,scope,published_at FROM harness_event_body WHERE event_key=?1 AND retained_at>=?2", params![key, retained_since], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<u64>>(6)?
         ))).optional())?;
         row.map(
@@ -99,7 +96,7 @@ impl Bodies {
     /// publishing it is found here, as is one the memory queue had no room for and one
     /// the bus took but whose publish mark failed.
     pub(super) fn unpublished(&self, limit: usize) -> Result<Vec<Notice>, Error> {
-        let keys = self.0.with_conn(|conn| {
+        let keys = self.0.with_read(|conn| {
             let mut statement = conn.prepare("SELECT event_key FROM harness_event_body WHERE published_at IS NULL ORDER BY retained_at, rowid LIMIT ?1")?;
             let keys = statement
                 .query_map([limit], |r| r.get::<_, String>(0))?
@@ -108,14 +105,14 @@ impl Bodies {
         })?;
         let mut notices = Vec::with_capacity(keys.len());
         for key in keys {
-            if let Some((notice, _)) = self.load(&key)? {
+            if let Some((notice, _)) = self.load(&key, 0)? {
                 notices.push(notice);
             }
         }
         Ok(notices)
     }
     pub(super) fn published(&self, key: &str, now: u64) -> Result<(), Error> {
-        self.0.with_conn(|conn| {
+        self.0.with_conn_fenced(|conn| {
             conn.execute("UPDATE harness_event_body SET published_at=COALESCE(published_at,?2) WHERE event_key=?1", params![key, now])?;
             Ok(())
         })?;
@@ -130,9 +127,8 @@ impl Bodies {
         if request.version.is_some_and(|v| v != 1) {
             return Err(not_visible());
         }
-        self.prune(now).map_err(|_| not_visible())?;
         let (notice, published_at) = self
-            .load(&request.event_key)
+            .load(&request.event_key, now.saturating_sub(MAX_AGE_MS))
             .map_err(|_| not_visible())?
             .ok_or_else(not_visible)?;
         if !visible_to(&notice, caller) {

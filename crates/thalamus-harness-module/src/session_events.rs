@@ -280,10 +280,7 @@ impl Publisher {
         // original keys, so a consumer that deduplicates by key recognizes one the bus
         // did deliver. More than the queue holds wait in the store and are read back as
         // the queue drains.
-        let notices: VecDeque<Notice> = match bodies
-            .prune(crate::now().0)
-            .and_then(|()| bodies.unpublished(BUFFER_CAPACITY))
-        {
+        let notices: VecDeque<Notice> = match bodies.unpublished(BUFFER_CAPACITY) {
             Ok(notices) => notices.into(),
             Err(_) => {
                 failure_reporter.report("body_replay_failed");
@@ -316,10 +313,21 @@ impl Publisher {
     pub fn start_with_bus(self: &Arc<Self>, bus: Arc<live::LiveBus>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut next_prune = tokio::time::Instant::now();
             loop {
                 let Some(publisher) = weak.upgrade() else {
                     break;
                 };
+                if tokio::time::Instant::now() >= next_prune {
+                    let bodies = publisher.bodies.clone();
+                    if !tokio::task::spawn_blocking(move || bodies.prune(crate::now().0))
+                        .await
+                        .is_ok_and(|result| result.is_ok())
+                    {
+                        publisher.failure_reporter.report("body_prune_failed");
+                    }
+                    next_prune = tokio::time::Instant::now() + Duration::from_secs(60);
+                }
                 let connection = tokio::time::timeout(BUS_TIMEOUT, bus.maintain())
                     .await
                     .unwrap_or(Err("connect_timeout"));
@@ -427,13 +435,6 @@ impl Publisher {
         true
     }
     pub(crate) async fn flush_one(&self, bus: &dyn Bus) {
-        let bodies = self.bodies.clone();
-        if !tokio::task::spawn_blocking(move || bodies.prune(crate::now().0))
-            .await
-            .is_ok_and(|result| result.is_ok())
-        {
-            self.failure_reporter.report("body_prune_failed");
-        }
         if !self.refill().await {
             return;
         }

@@ -647,10 +647,78 @@ fn manifest_declares_no_compaction_bus_event() {
 }
 
 #[test]
+fn events_get_hides_expired_bodies_without_pruning() {
+    let (_root, store, publisher) = fixture();
+    let expired = notice();
+    publisher.bodies.insert(&expired, 1).unwrap();
+    publisher.bodies.published(&expired.event_key, 1).unwrap();
+    let retained = |key: &str| {
+        store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM harness_event_body WHERE event_key=?1)",
+                    [key],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap()
+    };
+    let owner = stamp(Some("agent-a"), None);
+    let mut missing = request(&expired);
+    missing.event_key.push_str("-missing");
+    let now = store::MAX_AGE_MS + 2;
+    for (query, caller) in [
+        (missing, viewer(Some(&owner))),
+        (request(&expired), viewer(None)),
+        (request(&expired), viewer(Some(&owner))),
+    ] {
+        assert!(publisher.bodies.get(&query, caller, now).is_err());
+        assert!(retained(&expired.event_key), "events_get pruned a body");
+    }
+}
+
+#[tokio::test]
+async fn flushing_leaves_age_pruning_to_maintenance_and_keeps_unpublished_bodies() {
+    let (_root, store, publisher) = fixture();
+    let mut expired = notice();
+    expired.event_key.push_str("-published");
+    publisher.bodies.insert(&expired, 1).unwrap();
+    publisher.bodies.published(&expired.event_key, 1).unwrap();
+    let unpublished = notice();
+    publisher.bodies.insert(&unpublished, 1).unwrap();
+    publisher.enqueue(idle(7));
+    publisher.flush_one(&FakeBus::default()).await;
+
+    let keys = || {
+        store
+            .with_conn(|conn| {
+                let mut rows =
+                    conn.prepare("SELECT event_key FROM harness_event_body ORDER BY event_key")?;
+                let keys = rows
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                keys
+            })
+            .unwrap()
+    };
+    assert!(
+        keys().contains(&expired.event_key),
+        "flush pruned an old body"
+    );
+    publisher.bodies.prune(crate::now().0).unwrap();
+    assert!(!keys().contains(&expired.event_key));
+    assert!(
+        keys().contains(&unpublished.event_key),
+        "age pruning deleted a replay entry"
+    );
+}
+
+#[test]
 fn event_namespace_does_not_raise_old_ledger_floor_and_retention_is_bounded() {
     let (root, store, publisher) = fixture();
     let n = notice();
     publisher.bodies.save(&n, 1).unwrap();
+    publisher.bodies.published(&n.event_key, 1).unwrap();
     let old = Ledger::open(store.clone(), HoldLimit(60_000)).unwrap();
     assert_eq!(store.migrate("harness_events", &[]).unwrap().recorded, 1);
     publisher.bodies.prune(store::MAX_AGE_MS + 2).unwrap();
