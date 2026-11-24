@@ -137,6 +137,10 @@ pub trait PlanTools: Send + Sync {
     async fn structured(&self, _call: &Value) -> Result<Option<Value>, &'static str> {
         Ok(None)
     }
+    /// Check whether a new keyed provider call may dispatch after [`Self::structured`] declines it.
+    fn check_new_dispatch(&self, _key: &str) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// One step of the call `call` names (`call_id`, the `call_key` [`Self::key`] gave,
     /// and for [`CallStep::Start`] `tool` and `args`). Answers the call's settled reply,
     /// `{"result": <outcome>}`, or `{"pending": true}` while it still runs (the server then
@@ -872,6 +876,9 @@ impl Admitted {
             }
             return Ok(PreparedCall::Structured(answer));
         }
+        if let Some(key) = &new_key {
+            self.tools.check_new_dispatch(key)?;
+        }
         // No new call runs unless the session's tool list includes its tool. The tool
         // definition also says how long the call may run.
         let tool = match self.tools.list().await {
@@ -923,7 +930,7 @@ impl Admitted {
         }
         // The stream's first bytes go out at once: Claude Code gives a request a minute to
         // its first byte.
-        let _ = frames.send(Bytes::from_static(b": running\n\n")).await;
+        let _ = frames.try_send(Bytes::from_static(b": running\n\n"));
         let deadline = tokio::time::Instant::now() + bound;
         let every = keepalive();
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -942,14 +949,18 @@ impl Admitted {
                 _ = ticks.tick() => {
                     // Claude Code counts a progress notification as the call being alive;
                     // without a progress token, a comment at least keeps the stream moving.
-                    // A stream that closed takes nothing more.
+                    // Progress may be dropped. Keep one slot for the final answer and
+                    // never let a stalled reader stop polling cancellation or the deadline.
+                    if frames.capacity() <= 1 {
+                        continue;
+                    }
                     sent += 1;
                     let frame = match &progress {
                         Some(token) => event(&json!({"jsonrpc": "2.0", "method": "notifications/progress",
                             "params": {"progressToken": token, "progress": sent}})),
                         None => Bytes::from_static(b": running\n\n"),
                     };
-                    let _ = frames.send(frame).await;
+                    let _ = frames.try_send(frame);
                 }
             }
         };
@@ -961,14 +972,10 @@ impl Admitted {
             }
             End::Bound => {
                 let _ = self.tools.step(CallStep::Stop, &call).await;
-                let _ = frames
-                    .send(event(&rpc_result(&id, reply::refusal("deadline"))))
-                    .await;
+                let _ = frames.try_send(event(&rpc_result(&id, reply::refusal("deadline"))));
             }
             End::Settled(answer) => {
-                let _ = frames
-                    .send(event(&rpc_result(&id, reply::result(&answer, &tool))))
-                    .await;
+                let _ = frames.try_send(event(&rpc_result(&id, reply::result(&answer, &tool))));
             }
         }
     }

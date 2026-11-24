@@ -4,6 +4,43 @@
 //! and where both stand from request to request. They use the parent module's rig.
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3"]
+async fn real_claude_code_reads_and_resumes_a_deep_project_journal() {
+    let mut rig = Rig::start("cc-deep-project").await;
+    let mut binding = rig.binding("cc-deep");
+    let project = rig.root.join("deep-segment-0123456789/".repeat(13));
+    std::fs::create_dir_all(&project).unwrap();
+    binding.set_folder(&project);
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"[[script:cc-echo]] first deep turn", "send_id":"deep-first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let reference = binding.session_ref().unwrap();
+    assert!(rig.runner.stored_entry_index(&reference).unwrap().len() >= 2);
+    let before = rig.requests().len();
+    rig.restart().await;
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt":"[[script:cc-echo]] second deep turn", "send_id":"deep-second",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let requests = rig.requests();
+    assert!(requests[before]["messages"]
+        .to_string()
+        .contains("first deep turn"));
+    assert!(requests[before]["messages"]
+        .to_string()
+        .contains("second deep turn"));
+}
+
 /// The folder Claude Code session `reference` runs in: its session file sits in
 /// `<folder>/config/projects/<project slug>/`.
 fn session_folder(rig: &Rig, reference: &str) -> PathBuf {

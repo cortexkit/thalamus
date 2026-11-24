@@ -87,6 +87,51 @@ async fn real_claude_code_structured_submit_ends_without_another_model_request()
     sample("submit-passed", &status, &result);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3"]
+async fn real_claude_code_structured_submit_takes_precedence_at_the_step_limit() {
+    let rig = Rig::start("cc-submit-at-limit").await;
+    let routed = rig.route_through_gateway().await;
+    for (label, calls, ending) in [
+        (
+            "cc_ordinary_limit",
+            vec![("echo", json!({"text":"ordinary"}))],
+            "max_steps",
+        ),
+        (
+            "cc_submit_limit",
+            vec![
+                ("echo", json!({"text":"before"})),
+                ("submit_result", json!({"n":42})),
+                ("echo", json!({"text":"after"})),
+            ],
+            "completed",
+        ),
+    ] {
+        let binding = rig.binding(label);
+        routed.answer([tool_reply(label, &calls)]);
+        let run = rig
+            .start_run(
+                &binding,
+                json!({"send_id":label, "prompt":"Use one model step.",
+                    "plan":plan(), "model":model(), "structured_output":member("submit_tool"),
+                    "stop_when":{"max_steps":1}}),
+            )
+            .await;
+        let status = settle(&rig.runner, &binding, &run, 20).await;
+        assert_eq!(status["state"], ending, "{status}");
+        if ending == "completed" {
+            let output = &status["structured_output"];
+            assert_eq!(output["value"], json!({"n":42}), "{output}");
+            let siblings = output["skipped_siblings"].as_array().unwrap();
+            assert_eq!(siblings.len(), 1, "{output}");
+            assert_eq!(siblings[0]["tool_call_id"], "toolu_cc_submit_limit_2");
+        }
+        assert!(rig.echo_keys().is_empty(), "a final-step echo ran");
+    }
+    assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
+}
+
 async fn run_case(
     rig: &Rig,
     binding: &super::super::Binding,

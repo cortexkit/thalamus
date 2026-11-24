@@ -741,6 +741,56 @@ async fn claude_codes_cancel_stops_the_call_in_the_lane() {
     );
 }
 
+#[tokio::test]
+async fn a_stalled_response_does_not_block_cancellation_or_deadline() {
+    set_keepalive_for_test(TEST_KEEPALIVE);
+    for cancel in [true, false] {
+        let server = Server::new();
+        let fake = Fake::new(vec![echo_tool()], None, json!({}));
+        let token = server.admit("s1", fake.clone());
+        let admission = server.admitted(&token).unwrap();
+        let id = json!(42);
+        let (registration, stopped) = admission.register(&id).unwrap();
+        let (frames, mut body) = tokio::sync::mpsc::channel(8);
+        let bound = if cancel {
+            Duration::from_secs(5)
+        } else {
+            TEST_KEEPALIVE * 20
+        };
+        let mut running = tokio::spawn(admission.clone().run(
+            registration,
+            id,
+            json!({"call_id":"held", "tool":"echo", "args":{"text":"hello"}}),
+            echo_tool(),
+            bound,
+            Some(json!(1)),
+            frames,
+            stopped,
+            None,
+        ));
+        // Keep the receiver open without taking a single frame. The producer reaches
+        // the response buffer's capacity before the deadline or the cancel.
+        if cancel {
+            tokio::time::sleep(TEST_KEEPALIVE * 16).await;
+            assert!(!fake.kinds().is_empty());
+            admission.stop("42");
+        }
+        if tokio::time::timeout(Duration::from_secs(2), &mut running)
+            .await
+            .is_err()
+        {
+            running.abort();
+            panic!("the full response blocked the tool's stop (explicit cancel: {cancel})");
+        }
+        assert_eq!(fake.kinds().last(), Some(&CallStep::Stop));
+        let mut response = String::new();
+        while let Some(frame) = body.recv().await {
+            response.push_str(std::str::from_utf8(&frame).unwrap());
+        }
+        assert_eq!(response.contains("deadline"), !cancel, "{response}");
+    }
+}
+
 struct WaitingForKey {
     lane: Arc<Fake>,
     finding_key: tokio::sync::Notify,

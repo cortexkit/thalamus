@@ -315,26 +315,6 @@ impl PlanTools for SessionLane {
             .tool_call_record(&self.reference, &key)
             .map_err(|_| "shim_unavailable")?
             .is_some();
-        // A call the run's last allowed step makes never runs: the run ends there
-        // (`stop_when.max_steps`), and the model is told the call wasn't run. The call's
-        // step comes from the gateway's numbering of the run's responses, so nothing of
-        // that step needs to be stored yet.
-        if !recorded {
-            let limits = self
-                .lane
-                .runner
-                .run_limits(&self.reference)
-                .map_err(|_| "shim_unavailable")?;
-            if let (Some(max), Some(step)) = (limits.max_steps, self.keys.step_of(&key)) {
-                if step >= max {
-                    let refusal = super::reply::refusal(
-                        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT,
-                    );
-                    self.keys.refused_at_step_limit(&key, &refusal["content"]);
-                    return Err(crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT);
-                }
-            }
-        }
         // A call with no record whose result Claude Code already stored ran before: it
         // is never sent again.
         if !recorded
@@ -350,6 +330,25 @@ impl PlanTools for SessionLane {
             key: Some(key),
             recorded,
         })
+    }
+
+    fn check_new_dispatch(&self, key: &str) -> Result<(), &'static str> {
+        use crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT;
+        // The final response may submit a structured answer, but new provider calls
+        // must not run. Use the gateway's step number without waiting for storage.
+        let limits = self
+            .lane
+            .runner
+            .run_limits(&self.reference)
+            .map_err(|_| "shim_unavailable")?;
+        if let (Some(max), Some(step)) = (limits.max_steps, self.keys.step_of(key)) {
+            if step >= max {
+                let refusal = super::reply::refusal(NOT_EXECUTED_AT_STEP_LIMIT);
+                self.keys.refused_at_step_limit(key, &refusal["content"]);
+                return Err(NOT_EXECUTED_AT_STEP_LIMIT);
+            }
+        }
+        Ok(())
     }
 
     fn dispatched(&self, key: &str) {

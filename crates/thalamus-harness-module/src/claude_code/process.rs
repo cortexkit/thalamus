@@ -115,15 +115,37 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
-/// Where Claude Code keeps session `session` of project `project`: its config folder's
-/// `projects/<project path with every character but ASCII letters and digits made '-'>/
-/// <session id>.jsonl`, as 2.1.318 names it.
+/// Where Claude Code 2.1.331 keeps a project's session journal.
 pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathBuf {
-    let slug: String = project
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+    const SLUG_PREFIX: usize = 200;
+    let project = project.to_string_lossy();
+    // The CLI's JavaScript replacement and signed hash both use UTF-16 code units.
+    let mut slug: String = project
+        .encode_utf16()
+        .take(SLUG_PREFIX)
+        .map(|unit| match unit {
+            48..=57 | 65..=90 | 97..=122 => char::from(unit as u8),
+            _ => '-',
+        })
         .collect();
+    if project.encode_utf16().nth(SLUG_PREFIX).is_some() {
+        let mut hash = project
+            .encode_utf16()
+            .fold(0i32, |hash, unit| {
+                hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+            })
+            .unsigned_abs();
+        let mut digits = Vec::new();
+        loop {
+            digits.push(char::from_digit(hash % 36, 36).unwrap());
+            hash /= 36;
+            if hash == 0 {
+                break;
+            }
+        }
+        slug.push('-');
+        slug.extend(digits.into_iter().rev());
+    }
     config_dir(folder)
         .join("projects")
         .join(slug)
@@ -348,6 +370,8 @@ pub struct StderrTail {
     kept: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     first: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     reader: tokio::task::JoinHandle<()>,
+    #[cfg(test)]
+    before_first_snapshot: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl StderrTail {
@@ -381,6 +405,8 @@ impl StderrTail {
             kept,
             first,
             reader,
+            #[cfg(test)]
+            before_first_snapshot: None,
         }
     }
 
@@ -395,9 +421,17 @@ impl StderrTail {
     pub async fn finish_with_first(mut self, wait: Duration) -> (String, String) {
         let _ = tokio::time::timeout(wait, &mut self.reader).await;
         self.reader.abort();
-        let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
-        let (front, back) = kept.as_slices();
-        let tail = String::from_utf8_lossy(&[front, back].concat()).into_owned();
+        // Aborting does not preempt a reader already updating the buffers. Release the
+        // tail's lock before taking the first-line lock, which the reader takes first.
+        let tail = {
+            let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+            let (front, back) = kept.as_slices();
+            String::from_utf8_lossy(&[front, back].concat()).into_owned()
+        };
+        #[cfg(test)]
+        if let Some(check) = self.before_first_snapshot.take() {
+            check();
+        }
         let first = self.first.lock().unwrap_or_else(|p| p.into_inner());
         (tail, String::from_utf8_lossy(&first).trim_end().to_owned())
     }
@@ -1024,6 +1058,35 @@ pub(crate) mod tests {
         }
         assert_eq!(parse_version("2.1.331 (Claude Code)\n"), Some("2.1.331"));
         assert_eq!(parse_version("2.1.319"), None);
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_timeout_does_not_take_tail_then_first_line_locks() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut tail = StderrTail::follow(reader);
+        writer.write_all(b"reason\nremainder\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tail.kept.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Stderr is still open. Abort doesn't preempt a reader that has its first-line
+        // lock and is about to take the tail lock. Teardown must not take the inverse pair.
+        let kept = tail.kept.clone();
+        tail.before_first_snapshot = Some(Box::new(move || {
+            assert!(
+                kept.try_lock().is_ok(),
+                "the tail lock is still held by teardown"
+            );
+        }));
+        assert_eq!(
+            tail.finish_with_first(Duration::from_millis(1)).await,
+            ("reason\nremainder\n".into(), "reason".into())
+        );
+        drop(writer);
     }
 
     #[tokio::test]

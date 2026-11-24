@@ -730,6 +730,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::structured_output_probe::real_claude_code_empty_end_turn_completes",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output_probe::real_claude_code_module_interrupt_does_not_report_host_exit",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_ends_without_another_model_request",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_takes_precedence_at_the_step_limit",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_gates_plain_and_read_only_siblings",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_failed_absent_and_follow_up",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_final_text_uses_per_run_system_text",
@@ -863,6 +864,7 @@ LOCAL_HOST_BINARY = {
     # its reconcile point (across a restart and a --resume relaunch), a request without
     # its plan text held, and the first run after the deploy sent as before.
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_sends_its_launch_system_text_as_exactly_one_system_block",
+    "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_reads_and_resumes_a_deep_project_journal",
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_records_where_its_control_message_stands",
     "thalamus-harness-module runner::tests_claude_code_real::effort_cache::real_claude_code_records_its_requests_across_effort_changes",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_compacted_effort_change_runs_at_the_new_effort",
