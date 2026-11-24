@@ -1044,6 +1044,58 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Option<T>> {
         self.tx.query_row("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.ordered.proof_id')=?2 AND json_extract(record,'$.ordered.proof_id') IS NOT NULL",params![self.session_ref,proof],|row|row.get::<_,String>(0)).optional()?.map(|raw|parse(&raw,Kind::Send)).transpose()
     }
+    /// Whether every run of the session, of any lineage, ended in a state a quiescent
+    /// session allows and holds no call. Checked in SQL: the startup recovery and the
+    /// shutdown seal ask it of every session, and decoding each run (with its steers) made
+    /// them read the session's whole history; SQLite still reads each run's row.
+    pub(crate) fn runs_settled(&self) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1 AND (\
+             COALESCE(json_extract(summary,'$.state') IN ('completed','interrupted','cancelled',\
+             'error','max_steps','context_ceiling','retracted'),0)=0 \
+             OR COALESCE(json_array_length(summary,'$.held_calls'),0)>0))",
+            [self.session_ref],
+            |row| row.get(0),
+        )
+    }
+
+    /// What a recovered session's `resume` event lists: the ids of the sends still holding
+    /// their prompt, oldest first, and of the calls left `indeterminate`, in run and call
+    /// order, exactly as decoding every send and run would find them. Read in SQL, so no
+    /// send, run or call is decoded into the runner; SQLite still reads each send and call
+    /// row of the session, so the cost follows the session's length, at a small constant.
+    pub(crate) fn resume_lists(&self) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+        let unhanded = self
+            .tx
+            .prepare(
+                "SELECT json_extract(record,'$.send_id') FROM harness_runner_send \
+                 WHERE session_ref=?1 AND json_type(record,'$.prompt')='text' ORDER BY seq",
+            )?
+            .query_map([self.session_ref], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // A run's calls are in the call table once its record says so (every run this
+        // build writes); a record from before then holds them inline.
+        let indeterminate = self
+            .tx
+            .prepare(
+                "SELECT id FROM (\
+                 SELECT r.seq AS seq, c.slot AS slot, json_extract(c.record,'$.tool_call_id') AS id, \
+                 json_extract(c.record,'$.outcome') AS outcome \
+                 FROM harness_runner_run r JOIN harness_runner_call c \
+                 ON c.session_ref=r.session_ref AND c.run_id=r.run_id \
+                 WHERE r.session_ref=?1 AND json_extract(r.record,'$.calls_external')=1 \
+                 UNION ALL \
+                 SELECT r.seq, CAST(j.key AS INTEGER), json_extract(j.value,'$.tool_call_id'), \
+                 json_extract(j.value,'$.outcome') \
+                 FROM harness_runner_run r, json_each(r.record,'$.calls') j \
+                 WHERE r.session_ref=?1 AND json_extract(r.record,'$.calls_external') IS NOT 1) \
+                 WHERE outcome='indeterminate' ORDER BY seq, slot",
+            )?
+            .query_map([self.session_ref], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((unhanded, indeterminate))
+    }
+
     pub(crate) fn live_runs<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq",Kind::Run)
     }

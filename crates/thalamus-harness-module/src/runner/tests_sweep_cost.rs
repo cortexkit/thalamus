@@ -193,6 +193,20 @@ pub(super) fn count_work<T>(name: &str, read: impl FnOnce() -> T) -> (T, usize) 
     (value, profile.counts.get(name).copied().unwrap_or(0))
 }
 
+/// [`count_work`] for a future, which must run on this thread.
+pub(super) async fn count_work_async<F: std::future::Future>(
+    name: &str,
+    read: F,
+) -> (F::Output, usize) {
+    PROFILE.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Profile::default());
+    });
+    let value = read.await;
+    let profile = PROFILE.with_borrow_mut(|slot| slot.take().unwrap());
+    (value, profile.counts.get(name).copied().unwrap_or(0))
+}
+
 /// The whole session records `read` decoded on this thread, and the bytes of every
 /// session read it decoded (whole records and projections alike).
 pub(super) fn session_decodes<T>(read: impl FnOnce() -> T) -> (T, usize, usize) {

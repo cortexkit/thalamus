@@ -1590,6 +1590,14 @@ impl Store {
             Ok(())
         })
     }
+    /// Whether the store keeps a change signal for `session_ref`.
+    #[cfg(test)]
+    pub(crate) fn has_signal(&self, session_ref: &str) -> bool {
+        self.signals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(session_ref)
+    }
     pub fn moved_tags(&self, reference: &str) -> Result<bool, Error> {
         Ok(self
             .db
@@ -1604,9 +1612,24 @@ impl Store {
             .clone()
     }
     /// A receiver of `session_ref`'s change signal. It sees every bump made after it was
-    /// created, so a reader that subscribes before reading never misses an append.
+    /// created, so a reader that subscribes before reading never misses an append. It
+    /// subscribes under the map's lock, so [`Store::forget_unread_signals`] never drops
+    /// the sender between its lookup and the subscription.
     pub fn changes(&self, session_ref: &str) -> watch::Receiver<u64> {
-        self.sender(session_ref).subscribe()
+        self.signals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
+    }
+    /// Drop the change signal of each session `forget` names that no reader receives: a
+    /// later reader or change makes a fresh one.
+    pub(crate) fn forget_unread_signals(&self, forget: impl Fn(&String) -> bool) {
+        self.signals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|session, sender| !forget(session) || sender.receiver_count() > 0);
     }
     pub(super) fn window_changed(&self, session_ref: &str) {
         self.sender(session_ref)
@@ -2334,6 +2357,11 @@ impl Store {
         })?)
     }
 
+    /// The sessions the watcher, startup recovery and the shutdown seal visit: each whose
+    /// current lineage has a window, and each expired one whose cleanup hasn't finished.
+    /// An expired session whose cleanup finished has nothing left to do, and the store
+    /// keeps its record for good, so listing it would make every pass visit every session
+    /// ever expired. A session written again is still found through [`Store::written`].
     pub fn session_refs(&self) -> Result<Vec<String>, Error> {
         #[cfg(test)]
         let _cost = super::tests_sweep_cost::work("session_refs backstop SQL");
@@ -2341,7 +2369,7 @@ impl Store {
             // Leave malformed records to per-session recovery: decoding one bad
             // record here would prevent every other session from recovering.
             let mut query =
-                c.prepare("SELECT session_ref FROM harness_runner_session s WHERE CASE WHEN json_valid(record) THEN (json_extract(record,'$.expired_at') IS NOT NULL OR EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage'))) ELSE 1 END ORDER BY session_ref")?;
+                c.prepare("SELECT session_ref FROM harness_runner_session s WHERE CASE WHEN json_valid(record) THEN ((json_extract(record,'$.expired_at') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_cleanup c WHERE c.session_ref=s.session_ref AND c.lineage=json_extract(s.record,'$.lineage') AND c.compaction=0 AND c.shim=0 AND c.host=0)) OR EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage'))) ELSE 1 END ORDER BY session_ref")?;
             let refs = query
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -15,6 +15,7 @@ use thalamus_harness::{
 };
 
 mod dead_lines;
+mod recovery_pick;
 mod reseal;
 
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -386,10 +387,13 @@ impl Runner {
     async fn seal_shutdown_runs(&self, only: Option<&str>) -> Result<(), Error> {
         for session_ref in self.store.session_refs()? {
             if let Some(harness) = only {
-                let record = self
-                    .store
-                    .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())?;
-                if record.is_none_or(|record| record.harness != harness) {
+                let record = self.store.snapshot(&session_ref, |tx| {
+                    tx.session_projection::<(String, serde::de::IgnoredAny)>(&[
+                        "$.harness",
+                        "$.lineage",
+                    ])
+                })?;
+                if record.is_none_or(|(of, _)| of != harness) {
                     continue;
                 }
             }
@@ -397,9 +401,12 @@ impl Runner {
             self.observe_locked(&session_ref, &mut _guard).await;
             let now = self.now();
             self.store.write(&session_ref, |tx| {
-                let Some(session) = tx.session::<SessionRecord>()? else { return Ok(()); };
-                for mut run in tx.runs::<RunRecord>()? {
-                    if run.lineage == session.lineage && !run.terminal() && run.state != "pending" {
+                // The current lineage's runs the host took, found by their summaries. Only
+                // a run being sealed is read with its calls, so the seal's budget isn't
+                // spent reading every run the session ever had.
+                for live in tx.live_runs::<RunRecord>()? {
+                    if live.state == "active" {
+                        let Some(mut run) = tx.run::<RunRecord>(&live.run_id)? else { continue };
                         run.state = "interrupted".into();
                         run.reason = Some(RUNNER_SHUTDOWN.into());
                         run.ended_at = Some(now);
@@ -880,6 +887,8 @@ impl Runner {
             self.recovery_changed.notify_waiters();
         }
         let mut attempted = BTreeSet::new();
+        // Where the pass's walk over pending sessions stopped ([`Recovery::next_candidate`]).
+        let mut cursor: Option<String> = None;
         let mut jobs = FuturesUnordered::new();
         loop {
             let queues_changed = self.outbox_changed();
@@ -887,31 +896,26 @@ impl Runner {
             queues_changed.as_mut().enable();
             let mut queue_deadline = None;
             while jobs.len() < RECOVERY_CONCURRENCY {
-                let candidates = {
-                    let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-                    let eligible = |key: &&String| {
-                        state.pending.contains(*key)
-                            && !attempted.contains(*key)
-                            && state.retries.get(*key).is_none_or(|retry| {
-                                retry.next_attempt <= tokio::time::Instant::now()
-                            })
-                    };
-                    state
-                        .priority
-                        .iter()
-                        .filter(eligible)
-                        .chain(
-                            state
-                                .pending
-                                .iter()
-                                .filter(eligible)
-                                .filter(|key| !state.priority.contains(key)),
-                        )
-                        .cloned()
-                        .collect::<Vec<_>>()
-                };
+                // Sessions this pick found waiting on their outbox.
+                let mut waiting = BTreeSet::new();
                 let mut next = None;
-                for candidate in candidates {
+                loop {
+                    let found = self
+                        .recovery
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .next_candidate(
+                            &attempted,
+                            &waiting,
+                            cursor.as_ref(),
+                            tokio::time::Instant::now(),
+                        );
+                    let Some((candidate, prioritized)) = found else {
+                        break;
+                    };
+                    if !prioritized {
+                        cursor = Some(candidate.clone());
+                    }
                     if let Some(deadline) = self
                         .outbox_recovery_deadline(&candidate, super::outbox::DRAIN_BOUND)
                         .await
@@ -920,6 +924,7 @@ impl Runner {
                             queue_deadline
                                 .map_or(deadline, |old: tokio::time::Instant| old.min(deadline)),
                         );
+                        waiting.insert(candidate);
                     } else {
                         next = Some(candidate);
                         break;
@@ -1023,14 +1028,10 @@ impl Runner {
             return Ok(());
         }
         let declared_before = billing::declared_part(&session);
+        // Read before the write and in SQL: decoding every send and run here held the
+        // store's writer for as long as the session's history.
+        let (unhanded, indeterminate) = self.store.snapshot(session_ref, |tx| tx.resume_lists())?;
         self.store.write(session_ref, |tx| {
-                let sends: Vec<SendRecord> = tx.sends()?;
-                let runs: Vec<RunRecord> = tx.runs()?;
-                let unhanded: Vec<_> = sends.iter().filter(|send| send.prompt.is_some())
-                    .map(|send| &send.send_id).collect();
-                let indeterminate: Vec<_> = runs.iter().flat_map(|run| &run.calls)
-                    .filter(|call| call.outcome == "indeterminate")
-                    .map(|call| &call.tool_call_id).collect();
                 tx.event(json!({"event":"resume", "replays":"stored_transcript_and_receipts",
                     "redoes":{"host_admission":session.launch.native_id, "unhanded_sends":unhanded}, "indeterminate":indeterminate}));
                 Ok(())
@@ -3827,6 +3828,7 @@ impl Runner {
             }
             self.settle_media_backfill();
             let listed: BTreeSet<&String> = refs.iter().collect();
+            self.forget_unlisted_sessions(&listed);
             self.sweep_skips
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

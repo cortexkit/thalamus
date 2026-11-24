@@ -741,7 +741,6 @@ impl Runner {
             }
             self.store.snapshot(reference, |tx| {
                 let (_, transport) = tx.transport()?;
-                let runs: Vec<super::read::RunMeta> = tx.run_summaries()?;
                 let restored = match restored {
                     Some(restored) => restored,
                     None => tx
@@ -754,18 +753,7 @@ impl Runner {
                     && transport["refusal"].is_null()
                     && tx.window_is_open()?
                     && !tx.window_session_is_legacy()?
-                    && runs.iter().all(|run| {
-                        matches!(
-                            run.state.as_str(),
-                            "completed"
-                                | "interrupted"
-                                | "cancelled"
-                                | "error"
-                                | "max_steps"
-                                | "context_ceiling"
-                                | "retracted"
-                        ) && run.held_calls.is_empty()
-                    })
+                    && tx.runs_settled()?
                     && !tx.has_unsettled_sends()?
                     && !tx.commands_pending()?
                     && !tx.sources_in_flight()?

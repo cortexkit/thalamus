@@ -35,6 +35,7 @@ mod dispatched_calls;
 mod event_publish;
 mod events;
 pub mod export;
+mod forget_sessions;
 // Fork answers on hosts that declare the llm-runner `fork_answer` capability.
 pub(crate) mod answers;
 mod deferred_interrupts;

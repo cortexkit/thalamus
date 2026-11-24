@@ -134,3 +134,235 @@ async fn step_asks_reads_no_whole_session_record() {
     );
     assert_eq!(bytes, small_bytes, "session bytes decoded per step_asks");
 }
+
+/// A session with `turns` finished turns.
+async fn with_turns(rig: &stand_in::Fixture, owner: &Binding, turns: usize) -> String {
+    let reference = owner.session_ref().unwrap();
+    for n in 0..turns {
+        rig.call(
+            owner,
+            "session.send",
+            tests::send("hello", &format!("send-{n}")),
+        )
+        .await
+        .unwrap();
+        rig.handover_finished(&reference).await;
+        rig.observe(&reference).await;
+        rig.host.answer(&rig.host.only(), "done");
+        rig.observe(&reference).await;
+    }
+    reference
+}
+
+/// What one start's recovery of a session with `turns` finished turns decoded: sends,
+/// runs and calls.
+async fn recovery_cost(turns: usize) -> [u64; 3] {
+    let mut rig = stand_in::fixture();
+    with_turns(
+        &rig,
+        &owner_named(&format!("costs-recovery-{turns}")),
+        turns,
+    )
+    .await;
+    rig.restart();
+    let _ = store::records::take_cost();
+    rig.runner.recover().await.unwrap();
+    store::records::take_cost().decoded
+}
+
+/// Startup recovery writes a `resume` event naming the session's unhanded sends and
+/// indeterminate calls. Those lists are read in SQL before the write, and whether the
+/// session is quiescent is checked in SQL too, so recovering a session decodes no send,
+/// run or call however long its history. Before, a session with 20 finished turns
+/// decoded 20 sends and 80 runs (four per run), one send and one run per turn of them
+/// inside the `resume` write, which holds the store's writer.
+#[tokio::test]
+async fn startup_recovery_decodes_no_send_or_run_for_its_resume_event() {
+    let short = recovery_cost(2).await;
+    let long = recovery_cost(20).await;
+    println!("recovery decodes [sends, runs, calls]: 2 turns {short:?}, 20 turns {long:?}");
+    assert_eq!(long, short, "sends, runs and calls decoded");
+}
+
+/// The `resume` event's lists are what decoding every send and run found: the sends
+/// still holding their prompt, and the calls left `indeterminate`, in run order, from
+/// any run of any state.
+#[tokio::test]
+async fn the_resume_lists_match_the_decoded_records() {
+    let rig = stand_in::fixture();
+    let owner = owner_named("costs-resume-lists");
+    let reference = with_turns(&rig, &owner, 3).await;
+    let decoded = |tx: &store::Tx<'_>| -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+        let sends: Vec<SendRecord> = tx.sends()?;
+        let runs: Vec<RunRecord> = tx.runs()?;
+        Ok((
+            sends
+                .iter()
+                .filter(|send| send.prompt.is_some())
+                .map(|send| send.send_id.clone())
+                .collect(),
+            runs.iter()
+                .flat_map(|run| &run.calls)
+                .filter(|call| call.outcome == "indeterminate")
+                .map(|call| call.tool_call_id.clone())
+                .collect(),
+        ))
+    };
+    rig.runner
+        .store
+        .write(&reference, |tx| {
+            let runs: Vec<RunRecord> = tx.runs()?;
+            for (n, mut run) in runs.into_iter().enumerate() {
+                for (slot, outcome) in ["indeterminate", "succeeded", "indeterminate"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    run.calls
+                        .push(cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+                            format!("call-{n}-{slot}").as_str(),
+                            "read",
+                            json!({}),
+                            outcome,
+                            0,
+                        ));
+                }
+                tx.put_run(&run.run_id.clone(), &run)?;
+            }
+            let mut sends: Vec<SendRecord> = tx.sends()?;
+            let mut send = sends.remove(1);
+            send.prompt = Some("kept".into());
+            tx.put_send(&send.send_id.clone(), &send)
+        })
+        .unwrap();
+    let (expected, found) = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| Ok((decoded(tx)?, tx.resume_lists()?)))
+        .unwrap();
+    assert_eq!(expected.0.len(), 1, "{expected:?}");
+    assert_eq!(expected.1.len(), 6, "{expected:?}");
+    assert_eq!(found, expected);
+}
+
+/// What the shutdown seal decoded for a session with `turns` finished turns: sends,
+/// runs and calls.
+async fn seal_cost(turns: usize) -> [u64; 3] {
+    let rig = stand_in::fixture();
+    with_turns(&rig, &owner_named(&format!("costs-seal-{turns}")), turns).await;
+    let _ = store::records::take_cost();
+    rig.runner.shutdown().await.unwrap();
+    store::records::take_cost().decoded
+}
+
+/// The shutdown seal reads only the current lineage's live runs, and a run with its
+/// calls only when it seals it, and checks quiescence in SQL. Before, a session with 20
+/// finished turns decoded 60 runs, three per turn.
+#[tokio::test]
+async fn the_shutdown_seal_decodes_no_finished_run() {
+    let short = seal_cost(2).await;
+    let long = seal_cost(20).await;
+    println!("seal decodes [sends, runs, calls]: 2 turns {short:?}, 20 turns {long:?}");
+    assert_eq!(long, short, "sends, runs and calls decoded");
+}
+
+/// Expire a session and finish its cleanup; answers the expired session.
+async fn expired_and_cleaned(rig: &stand_in::Fixture, owner: &Binding) -> String {
+    let reference = with_turns(rig, owner, 1).await;
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.retention = Some(30);
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    rig.runner.sweep().await;
+    rig.clock.store(
+        session.last_activity + 30_000,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    for _ in 0..5 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        rig.runner.sweep().await;
+    }
+    let expired = rig.runner.session(&reference).unwrap().unwrap();
+    assert!(expired.expired_at.is_some(), "the session expired");
+    // The stand-in has no Astrocyte, so the host's part of the cleanup stays pending:
+    // settle every cleanup receipt, as a finished cleanup leaves them.
+    rig.runner
+        .store
+        .write(&reference, |tx| {
+            for component in ["compaction", "shim", "host"] {
+                tx.cleanup_done(&expired.lineage, component)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for _ in 0..3 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        rig.runner.sweep().await;
+    }
+    assert!(rig
+        .runner
+        .cleanup_complete(&reference, &expired.lineage)
+        .unwrap());
+    reference
+}
+
+/// An expired session whose cleanup finished has nothing left to do, so the watcher's
+/// backstop passes no longer list or visit it: the work of a pass doesn't grow with
+/// every session ever expired. Before, such a session was visited by every pass, 3
+/// times in 180 seconds, each visit taking its send gate and lock and decoding its
+/// record twice.
+#[tokio::test(start_paused = true)]
+async fn an_expired_session_whose_cleanup_finished_is_not_visited_again() {
+    let rig = stand_in::fixture();
+    let reference = expired_and_cleaned(&rig, &owner_named("costs-expired-visits")).await;
+    let visits = || {
+        rig.runner
+            .sweep_sets
+            .lock()
+            .unwrap()
+            .visits
+            .get(&reference)
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = visits();
+    for _ in 0..180 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        rig.runner.sweep().await;
+    }
+    assert!(!rig
+        .runner
+        .store
+        .session_refs()
+        .unwrap()
+        .contains(&reference));
+    assert_eq!(visits() - before, 0, "visits in 180 seconds");
+}
+
+/// Once a session is no longer listed for visits, the watcher's next pass drops its
+/// session lock, send gate and change signal, as nothing holds them: the maps don't
+/// keep an entry for every session ever touched. Before, all three stayed for the life
+/// of the process.
+#[tokio::test(start_paused = true)]
+async fn the_entries_of_an_expired_cleaned_session_are_dropped() {
+    let rig = stand_in::fixture();
+    let reference = expired_and_cleaned(&rig, &owner_named("costs-expired-entries")).await;
+    for _ in 0..61 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        rig.runner.sweep().await;
+    }
+    let lock = rig.runner.locks.lock().unwrap().contains_key(&reference);
+    let gate = rig
+        .runner
+        .send_gates
+        .lock()
+        .unwrap()
+        .contains_key(&reference);
+    let signal = rig.runner.store.has_signal(&reference);
+    assert_eq!(
+        (lock, gate, signal),
+        (false, false, false),
+        "lock, send gate, signal kept"
+    );
+}
