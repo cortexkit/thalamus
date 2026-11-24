@@ -883,14 +883,19 @@ async fn pushing_lane() -> (tempfile::TempDir, Arc<FakeAft>, Arc<Lane>, SessionH
     (root, provider, lane, session)
 }
 
+/// A request whose reply is lost may have run, so it is never sent again. A request the
+/// daemon refused `module_reloading` was never forwarded (llm-runner §14.5), so it is sent
+/// once more on a reopened route, and a second refusal stands.
 #[tokio::test]
-async fn a_complete_request_with_a_lost_reply_or_unattributed_error_is_never_retried() {
-    for (mode, expected) in [
+async fn a_lost_reply_is_never_retried_and_module_reloading_is_retried_once() {
+    for (mode, expected, sent, opens) in [
         (
             6,
             Outcome::OutcomeUnknown {
                 code: "provider_route_closed".into(),
             },
+            1,
+            2,
         ),
         (
             7,
@@ -899,6 +904,8 @@ async fn a_complete_request_with_a_lost_reply_or_unattributed_error_is_never_ret
                 message: "provider refused".into(),
                 detail: Value::Null,
             },
+            2,
+            3,
         ),
     ] {
         let (_root, provider, lane, session) = pushing_lane().await;
@@ -922,12 +929,12 @@ async fn a_complete_request_with_a_lost_reply_or_unattributed_error_is_never_ret
                 .iter()
                 .filter(|(_, body)| body["name"] == "bash")
                 .count(),
-            1
+            sent
         );
         assert_eq!(
             provider.opens.lock().unwrap().len(),
-            2,
-            "only catalog and execution routes open"
+            opens,
+            "the catalog route, the execution route, and one reopening per resend"
         );
         lane.close().await;
     }

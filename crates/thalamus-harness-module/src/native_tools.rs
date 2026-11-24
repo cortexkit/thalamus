@@ -56,7 +56,8 @@ pub enum Outcome {
     OutcomeUnknown {
         code: String,
     },
-    /// The head tool lane must take this call up after the announced reconnect.
+    /// The head tool lane must recover this call after the announced reconnect: from a
+    /// result the provider kept for it, or by sending it again when the tool is safe to repeat.
     #[serde(skip)]
     UpgradeCutoff,
     SessionScopeMissing,
