@@ -94,7 +94,9 @@ impl<'a> LiveCall<'a> {
             .as_str()
             .expect("the live tool call id");
         assert!(
-            started["call_key"].as_str().is_some_and(|key| !key.is_empty()),
+            started["call_key"]
+                .as_str()
+                .is_some_and(|key| !key.is_empty()),
             "{started}"
         );
         let mut finishes = frames
