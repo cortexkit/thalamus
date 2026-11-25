@@ -3826,12 +3826,9 @@ impl Runner {
     /// [`SWEEP_PASS`] to catch anything the others missed. The first sweep after a start
     /// visits every session at once.
     pub async fn sweep(&self) {
-        // Landed receipt text conversion (`Store::scrub_landed_receipt_text`) is off: its
-        // worklist query re-parses every unconverted receipt on each sweep and blocked
-        // this runtime thread for about a minute per call on a live store of 37,000
-        // receipts, so the module missed health checks and route binds. Receipts keep
-        // their stored text, as before the conversion existed, until it scans in bounded
-        // steps.
+        if let Err(error) = self.store.scrub_landed_receipt_text() {
+            tracing::warn!(target: "runner", %error, "landed receipt text conversion will retry on the next sweep");
+        }
         if let Err(error) = self.recover_pending().await {
             tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "session recovery scan will retry from the watcher");
         }

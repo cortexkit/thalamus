@@ -20,8 +20,6 @@ macro_rules! receipt_text_not_in_use {
 }
 
 impl Store {
-    // Not called from the sweep while its worklist scan is unbounded; its tests still run.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::runner) fn scrub_landed_receipt_text(&self) -> Result<usize, Error> {
         use thalamus_harness::ledger::delivery_text_sha256;
 
