@@ -10,13 +10,13 @@ use serde_json::{json, Value};
 use super::rig::{error, json_file, private_dir};
 
 pub fn executable() -> PathBuf {
-    let path = PathBuf::from(std::env::var_os("PI_BIN").expect("PI_BIN names Pi 1.6.0"));
+    let path = PathBuf::from(std::env::var_os("PI_BIN").expect("PI_BIN names Pi 1.6.1"));
     let path = path
         .canonicalize()
         .expect("PI_BIN resolves to the Pi binary");
     let version = Command::new(&path).arg("--version").output().unwrap();
     assert!(version.status.success());
-    assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), "1.6.0");
+    assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), "1.6.1");
     path
 }
 

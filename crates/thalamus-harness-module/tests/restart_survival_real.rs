@@ -114,12 +114,11 @@ impl Hosts {
         )
         .await
         .unwrap_or_else(|error| panic!("{error}"));
-        let pi = staged("PI_BIN", "Pi 1.5.2");
-        // The one Pi release the module starts hosted heads from and lets heads attach
-        // from (`SUPPORTED_PI_VERSIONS` in src/pi_head/open.rs).
+        let pi = staged("PI_BIN", "Pi 1.6.1");
+        // Exercise the pinned host; the runtime also admits the rollback release.
         assert_eq!(
             version(&pi, &scratch.join("pi")),
-            "1.6.0",
+            "1.6.1",
             "{}",
             pi.display()
         );

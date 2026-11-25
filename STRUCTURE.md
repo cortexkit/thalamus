@@ -9,7 +9,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 |---|---|
 | `crates/` | The Rust workspace (below). |
 | `opencode2-plugin/thalamus/` | The plugin the module loads into its shared OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against OpenCode 2.3.0's published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` is the compaction view library built to WebAssembly, which stays JavaScript. |
-| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.6.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The extension has a lockfile because its tests import Pi itself. |
+| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.6.1's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The extension has a lockfile because its tests import Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip the text Claude Code adds to each request. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
 | `scripts/` | `gate.sh` (the landing gate) and `check-cortexkit-layout.sh`. |
@@ -155,8 +155,9 @@ stand-in model. Each needs its pinned version:
 - **OpenCode 2.4.1:** `probes/opencode-linux/fetch.sh <folder> 2.4.1` fetches the Linux
   build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`. The
   script's default is 2.3.2, the older version the module still accepts.
-- **Pi 1.6.0:** `npm ci` in `pi-extension/thalamus`, then
-  `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`.
+- **Pi 1.6.1:** `npm ci` in `pi-extension/thalamus`, then
+  `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. Hosted heads still
+  accept Pi 1.6.0 for rollback.
 - **Claude Code 2.1.332:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To test that 2.1.331 can resume a session
   written by 2.1.332 without losing its mid-turn message, also run

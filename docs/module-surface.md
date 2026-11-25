@@ -213,9 +213,10 @@ without that configuration refuses with `transient` and
 `thalamus-harness` and harness `pi`, and every route a Pi head's session opens
 attests `thalamus-harness`.
 
-Every head attaches through its holder's plugin connection; there is no discovery file
-or direct attach listener. A Pi without a holder link remains unattached. A head attaches only from
-Pi 1.6.0, and only with Pi's compaction and cache warming switched off.
+Every head attaches to the module through the holder process that runs Pi; there is no
+discovery file or direct attach listener. A Pi without a connection to its holder stays
+unattached. Hosted heads use Pi 1.6.1 and also accept 1.6.0 for rollback. In both
+versions, Pi's compaction and cache warming must be switched off.
 
 A Pi tool call the module keys is keyed `<Pi session id>/<assistant entry id>/<call id>`,
 by the module and the extension alike. A call a session moved in from another runner
