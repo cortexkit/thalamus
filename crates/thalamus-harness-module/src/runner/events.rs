@@ -16,6 +16,8 @@ use thalamus_harness::{
 
 mod dead_lines;
 mod recovery_pick;
+#[cfg(test)]
+mod relaunch_open_id_tests;
 mod reseal;
 
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -4985,34 +4987,4 @@ fn after_wait(at: std::time::Instant, now: u64) -> Next {
     Next::At(Some(now.saturating_add(
         u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
     )))
-}
-
-#[cfg(test)]
-mod relaunch_open_id_tests {
-    use super::*;
-    use crate::native_tools::{All, Allow, Selection};
-
-    fn selection(allow: Allow) -> Selection {
-        Selection {
-            preset: Some("head".into()),
-            params: None,
-            allow,
-            module_id: "core".into(),
-        }
-    }
-
-    /// The same launch keeps its id across retries; narrowing its tools gives a new one.
-    #[test]
-    fn a_relaunch_with_other_tools_gets_another_open_id() {
-        let all = [selection(Allow::All(All::All))];
-        let named = [selection(Allow::Names(vec!["ask".into()]))];
-        assert_eq!(
-            relaunch_open_id("s", 1, 2, &all),
-            relaunch_open_id("s", 1, 2, &all)
-        );
-        assert_ne!(
-            relaunch_open_id("s", 1, 2, &all),
-            relaunch_open_id("s", 1, 2, &named)
-        );
-    }
 }
