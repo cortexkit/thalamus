@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHeadConnector } from "../head/connect.ts";
 import { callKey, registerPlanTools } from "../head/tools.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
 import type { ExtensionAPI, SessionEntry, ToolInfo } from "../host.ts";
-import type { ConfirmBody, DivergedBody, PiToolOrder, StepRefusedBody, SurfaceBody, ToolCallKey, ToolExecuteBody } from "../wire.ts";
+import type { ConfirmBody, DivergedBody, OpenBody, PiToolOrder, StepRefusedBody, SurfaceBody, ToolCallKey, ToolExecuteBody } from "../wire.ts";
 import { fakePi } from "./fake-pi.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
@@ -14,11 +15,12 @@ const tool = (name: string, description = `${name} tool`) => ({ name, descriptio
 // answers the run-start surface with `surface()` and each confirmation with
 // `confirm(request)`. `override` replaces the system prompt Pi reports once the run's
 // options are set, as another extension could.
-function rig({ surface, confirm, override, model }: {
+function rig({ surface, confirm, override, model, toolConnection }: {
   surface?: (request: SurfaceBody) => unknown;
   confirm?: (request: ConfirmBody) => unknown;
   override?: string;
   model?: { provider: string; id: string };
+  toolConnection?: HeadSession["connection"];
 } = {}) {
   const pi = fakePi();
   // The tool definitions the extension registered, which the tests call as Pi would.
@@ -52,7 +54,7 @@ function rig({ surface, confirm, override, model }: {
     outageMs: () => 0,
   };
   const initial = { surface_generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
-  const plan = registerPlanTools(pi, { session: (id) => (id === "s" ? fake<HeadSession>({ connection, initial }) : undefined), confirmRetryMs: 0 });
+  const plan = registerPlanTools(pi, { session: (id) => (id === "s" ? fake<HeadSession>({ connection: toolConnection ?? connection, initial }) : undefined), confirmRetryMs: 0 });
   let systemPrompt: string | undefined;
   const ctx = {
     sessionManager: { getSessionId: () => "s" },
@@ -261,6 +263,50 @@ test("a_keyed_call_names_its_key_on_every_request_for_it", async () => {
   }
 });
 
+const unknownContent = [{ type: "text", text: "this call may have run; check its effects before repeating it" }];
+
+for (const fault of ["outage", "undecodable reply", "module refusal"] as const) {
+  test(`a keyed Pi tool handles ${fault} on the module's link`, async (t) => {
+    let clock = 0;
+    const requests: { path: string; text: string }[] = [];
+    const connection = createHeadConnector({
+      link: { origin: "http://module.test", token: "a".repeat(64) },
+      outageMs: 25, retryMs: 10, now: () => clock, sleep: async (ms) => { clock += ms; },
+      fetchImpl: async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        const text = String(init?.body);
+        const envelope = { protocol_version: 4, request_id: JSON.parse(text).request_id };
+        if (path === "/pi/open") return Response.json({ ...envelope, lineage: "test", first_ordinal: 0, session_token: "b".repeat(64) });
+        requests.push({ path, text });
+        if (fault === "outage") return new Response(null, { status: 503 });
+        if (fault === "module refusal") return Response.json({ ...envelope, accepted: false, reason: "thalamus_unavailable" });
+        if (path === "/pi/tools/execute") return Response.json({ ...envelope, pending: true });
+        return new Response("{invalid");
+      },
+    });
+    t.after(() => connection.close());
+    await connection.open(fake<OpenBody>({ session_id: "s" }));
+    const r = rig({ toolConnection: connection });
+    r.ctx.sessionManager = { ...r.ctx.sessionManager, ...journal([reply("r1", null, ["c1"])]) };
+    await r.start();
+    const result = r.definitions.get("read").execute("c1", {}, undefined, undefined, r.ctx);
+    if (fault === "module refusal") {
+      await assert.rejects(result, { code: "thalamus_unavailable" });
+      assert.deepEqual(requests.map(({ path }) => path), ["/pi/tools/execute"]);
+    } else {
+      assert.deepEqual((await result).content, unknownContent);
+      if (fault === "outage") {
+        assert.equal(clock, 25, "the adapter waited out the whole outage window");
+        assert.deepEqual(requests.map(({ path }) => path), Array(3).fill("/pi/tools/execute"));
+        assert.equal(new Set(requests.map(({ text }) => text)).size, 1, "recovery only sent the same keyed request");
+      } else {
+        assert.deepEqual(requests.map(({ path }) => path), ["/pi/tools/execute", "/pi/tools/wait"]);
+      }
+    }
+    assert.ok(requests.every(({ text }) => JSON.parse(text).call_key === "s/r1/c1"));
+  });
+}
+
 // A call's own reply limit counts only time the module could answer: a call the module
 // still runs (`pending`) across an outage is not ended by its limit while the outage
 // lasts, and is still ended by it once the module answers again and the limit passes.
@@ -291,7 +337,7 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
   });
   const plan = registerPlanTools(pi, { session: () => fake<HeadSession>({ connection, initial: { surface_generation: 0, tools: [limited] } }),
     loadSchema: async () => fake({}), now: () => clock });
-  const ctx = { sessionManager: { getSessionId: () => "s" }, ui: { notify() {} }, abort() {} };
+  const ctx = { sessionManager: { getSessionId: () => "s", ...journal([reply("r1", null, ["c1"])]) }, ui: { notify() {} }, abort() {} };
   plan.attached("s");
   const result = await definitions.get("read").execute("c1", {}, undefined, undefined, ctx);
   assert.deepEqual(result.content, [{ type: "text", text: "done" }], "the outage didn't use up the call's limit");
@@ -303,7 +349,7 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
     setToolOrder: () => {},
     tool: async () => ({ pending: true }),
     waitTool: async () => { waits += 1; clock += 20_000; return { pending: true }; },
-    cancelTool: async (request: unknown) => { cancels.push(request); return { accepted: true }; },
+    cancelTool: async (request: unknown) => { cancels.push(request); return new Promise(() => {}); },
     outageMs: () => 0,
   });
   const other = fakePi();
@@ -313,6 +359,7 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
   other.getActiveTools = () => ["read"];
   registerPlanTools(other, { session: () => fake<HeadSession>({ connection: reachable, initial: { surface_generation: 0, tools: [limited] } }),
     loadSchema: async () => fake({}), now: () => clock }).attached("s");
-  await assert.rejects(registered.get("read").execute("c1", {}, undefined, undefined, ctx), /deadline/);
-  assert.equal(cancels.length, 1, "the call was cancelled at its limit");
+  assert.deepEqual((await registered.get("read").execute("c1", {}, undefined, undefined, ctx)).content, unknownContent);
+  assert.deepEqual(cancels, [{ call_id: "c1", call_key: "s/r1/c1" }],
+    "the call was cancelled by its key without waiting for the cancel reply");
 });

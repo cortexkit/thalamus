@@ -6,6 +6,7 @@ import { argumentCheck, loadPiSchema } from "./arguments.ts";
 import type { PiSchema } from "./arguments.ts";
 import type { Asks } from "./asks.ts";
 import type { HeadSession } from "./bootstrap.ts";
+import { toolReplyLost } from "./connect.ts";
 import type { EntryReader } from "./step.ts";
 import type { AgentMessage, ExtensionAPI, ExtensionContext, ToolDefinition } from "../host.ts";
 import type { ConfirmAnswer, PlanTool, SurfaceAnswer } from "../wire.ts";
@@ -22,6 +23,9 @@ type DeclaredTool = { name: string; parameters?: unknown };
 // on the module's answer. The module enforces each tool's own limit first.
 const UNDECLARED_CALL_MS = 10 * 60_000;
 const REPLY_MARGIN_MS = 30_000;
+// Use the module's warning for a lost call outcome (LOST in
+// crates/thalamus-harness-module/src/head_tools/durable.rs).
+export const TOOL_OUTCOME_UNKNOWN = "this call may have run; check its effects before repeating it";
 // One tool request's wait. The module answers each `execute` or `wait` within its own
 // slice (under a minute), `pending` while the call still runs, so no request outlives
 // the runtime's own fetch limit (Node gives up after 300 s without a reply) however long
@@ -252,6 +256,7 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
               const remaining = remainingMs();
               if (remaining <= 0) {
                 cancel();
+                if (key !== undefined) return piResult(TOOL_OUTCOME_UNKNOWN);
                 throw new Error("deadline");
               }
               reply = await current.connection.waitTool(ids, Math.min(TOOL_REQUEST_MS, remaining));
@@ -270,6 +275,11 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
             // and the model reads this text as the error result.
             if (outcome?.outcome === "provider_unavailable") throw new Error(`provider_unavailable: ${tool.module_id ?? "unknown"}`);
             throw new Error(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
+          } catch (error) {
+            if (key !== undefined && !settled && !signal?.aborted && toolReplyLost(error)) {
+              return piResult(TOOL_OUTCOME_UNKNOWN);
+            }
+            throw error;
           } finally {
             signal?.removeEventListener("abort", cancel);
             if (!settled) asks?.toolSettled(sessionId, "tool_answer_unknown");

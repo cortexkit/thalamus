@@ -975,6 +975,71 @@ test("a provider route closing mid-call tells the model to check before repeatin
   });
 });
 
+const toolOutcomeUnknown = "this call may have run; check its effects before repeating it";
+
+for (const fault of ["outage", "undecodable reply"] as const) {
+  test(`a keyed OpenCode tool returns an unknown result after an ${fault}`, async () => {
+    const ctx = context();
+    let clock = 0;
+    const requests: { path: string; text: string }[] = [];
+    const call = createClient({ url: "http://module.test", token: "token" }, async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (path === "/oc2/surface") return Response.json(plan);
+      requests.push({ path, text: String(init?.body) });
+      if (fault === "outage") return new Response(null, { status: 503 });
+      if (path === "/oc2/tools/execute") return Response.json({ pending: true });
+      return new Response("{invalid");
+    }, { outageMs: 25, retryMs: 10, now: () => clock, sleep: async (ms) => { clock += ms; } });
+    const thalamus = createThalamus({ call, now: () => clock });
+    await thalamus.prompt(ctx, delivered("ses_1"));
+    const board = ctx.registered.get(registryKey("board"))!;
+    const result = await board.execute({}, { sessionID: "ses_1", id: "call_1", messageID: "msg_1" });
+    assert.deepEqual(result, { content: toolOutcomeUnknown });
+    assert.ok(requests.every(({ text }) => JSON.parse(text).call_key === "msg_1/call_1"));
+    if (fault === "outage") {
+      assert.equal(clock, 25, "the adapter waited out the whole outage window");
+      assert.deepEqual(requests.map(({ path }) => path), Array(3).fill("/oc2/tools/execute"));
+      assert.equal(new Set(requests.map(({ text }) => text)).size, 1, "recovery only sent the same keyed request");
+    } else {
+      assert.deepEqual(requests.map(({ path }) => path), ["/oc2/tools/execute", "/oc2/tools/wait"]);
+    }
+  });
+}
+
+for (const reply of ["unknown outcome", "relay loss", "undecodable reply", "refusal", "failure before send"] as const) {
+  test(`an OpenCode fork gives the model a tool result after ${reply}`, async () => {
+    const ctx = context();
+    const requests: Record<string, unknown>[] = [];
+    const call = createClient({ url: "http://module.test", token: "token" }, async (url, init) => {
+      assert.equal(new URL(String(url)).pathname, "/oc2/tools/execute");
+      requests.push(JSON.parse(String(init?.body)));
+      if (reply === "relay loss") throw new TypeError("connection reset");
+      if (reply === "undecodable reply") return new Response("{invalid");
+      if (reply === "refusal") return Response.json({ accepted: false, reason: "tool_not_selected" });
+      return Response.json({ result: { outcome: "outcome_unknown", code: "provider_route_closed" } });
+    });
+    const thalamus = createThalamus({ call });
+    await thalamus.hydrate(ctx, [{ session_id: "ses_fork", tools: plan.tools, allowed: ["board"] }]);
+    thalamus.adoptForks([["ses_fork", { run_id: "run_fork", question: "msg_q", step: 1 }]]);
+    const board = ctx.registered.get(registryKey("board"))!;
+    const input = reply === "failure before send" ? { toJSON() { throw new SyntaxError("cannot encode tool arguments"); } } : { path: "a" };
+    const result = await board.execute(input, { sessionID: "ses_fork", id: "call_1", messageID: "msg_1" });
+    if (reply === "failure before send") {
+      assert.deepEqual(result, { content: "This tool isn't available on a quick question." });
+      assert.equal(requests.length, 0);
+      return;
+    }
+    assert.deepEqual(result, { content: reply === "refusal" ? "This tool isn't available on a quick question." : toolOutcomeUnknown });
+    assert.equal(requests.length, 1);
+    const { request_id, ...relayed } = requests[0]!;
+    assert.equal(typeof request_id, "string");
+    assert.deepEqual(relayed, {
+      session_id: "ses_fork", call_id: "call_1", message_id: "msg_1", tool: "board", args: { path: "a" },
+      run_id: "run_fork", step: 1,
+    });
+  });
+}
+
 test("a tool call still running in the module is asked for again until it settles, and is stopped by its key", async () => {
   const ctx = context();
   let waits = 0;

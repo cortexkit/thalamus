@@ -65,6 +65,9 @@ import type {
 // the module's answer. The module enforces each tool's own limit first.
 const UNDECLARED_CALL_MS = 10 * 60_000;
 const REPLY_MARGIN_MS = 30_000;
+// Use the module's warning for a lost call outcome (LOST in
+// crates/thalamus-harness-module/src/head_tools/durable.rs).
+const TOOL_OUTCOME_UNKNOWN = "this call may have run; check its effects before repeating it";
 const ROUTE_MS = 10_000;
 // The plugin bound (design "Plugins wait"). The plugin's link is the holder's listener,
 // which stays the same while module instances come and go behind it, so waiting for the
@@ -316,10 +319,11 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     const signal = AbortSignal.timeout(Math.max(1, Math.ceil(ms)));
     let response: Response;
     const sent = performance.now();
+    const headers = { ...extra?.(), authorization: `Bearer ${link.token}`, "content-type": "application/json" };
     try {
       response = await fetchImpl(link.url + path, {
         method: "POST",
-        headers: { ...extra?.(), authorization: `Bearer ${link.token}`, "content-type": "application/json" },
+        headers,
         body: text,
         signal,
       });
@@ -338,7 +342,7 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
       const body = await response.text();
       const body_us = microsSince(reading);
       const parsing = performance.now();
-      const answer = JSON.parse(body);
+      const answer = decodeReply(body);
       if (answer !== null && typeof answer === "object") {
         observe?.(answer);
         const exchange: Exchange = { headers_us, body_us, parse_us: microsSince(parsing), chars: body.length };
@@ -388,7 +392,7 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
           return { accepted: true, queued: true };
         }
         if (retry === "once") throw error;
-        if (now() >= deadline()) throw failure("thalamus_unavailable");
+        if (now() >= deadline()) throw outageFailure(failure("thalamus_unavailable"));
         await sleep(Math.min(pause, Math.max(0, deadline() - now())));
       }
     }
@@ -543,6 +547,21 @@ function outageFailure<T>(error: T): T {
 }
 function isOutage(error: unknown) {
   return error !== null && typeof error === "object" && (error as { [OUTAGE]?: boolean })[OUTAGE] === true;
+}
+
+// A syntax error reading the reply can hide an executed call. A preparation error
+// before the request was sent cannot, and neither error should be retried as an outage.
+const undecodableReplies = new WeakSet<Error>();
+function decodeReply(body: string) {
+  try {
+    return JSON.parse(body);
+  } catch (error) {
+    if (error instanceof SyntaxError) undecodableReplies.add(error);
+    throw error;
+  }
+}
+function toolReplyLost(error: unknown) {
+  return isOutage(error) || (error instanceof Error && undecodableReplies.has(error));
 }
 
 function deadline(tool: PlanTool, args: unknown) {
@@ -739,11 +758,18 @@ export function createThalamus({
         const fork = session_id === undefined ? undefined : forkRuns.get(session_id);
         if (fork) {
           if (!fork.step) return toolResult(FORK_TOOL_REFUSAL);
-          const answer = await call("/oc2/tools/execute", {
-            session_id, call_id, message_id: context?.messageID, tool: tool.name, args: input ?? {},
-            run_id: fork.run_id, step: fork.step,
-          }, UNDECLARED_CALL_MS + REPLY_MARGIN_MS).catch(() => undefined);
-          return toolResult(answer?.result?.outcome === "completed" ? answer.result.result : FORK_TOOL_REFUSAL);
+          try {
+            const answer = await call("/oc2/tools/execute", {
+              session_id, call_id, message_id: context?.messageID, tool: tool.name, args: input ?? {},
+              run_id: fork.run_id, step: fork.step,
+            }, UNDECLARED_CALL_MS + REPLY_MARGIN_MS);
+            if (answer?.accepted === false) return toolResult(FORK_TOOL_REFUSAL);
+            if (answer?.result?.outcome === "completed") return toolResult(answer.result.result);
+            if (answer?.result?.outcome === "outcome_unknown") return toolResult(TOOL_OUTCOME_UNKNOWN);
+            return toolResult(FORK_TOOL_REFUSAL);
+          } catch (error) {
+            return toolResult(toolReplyLost(error) ? TOOL_OUTCOME_UNKNOWN : FORK_TOOL_REFUSAL);
+          }
         }
         // The call's durable key: OpenCode 2 has no id of its own for a call, and a model
         // may reuse a call id in a later step, so the key names the assistant message too.
@@ -789,6 +815,7 @@ export function createThalamus({
             const remaining = until + ((call.outageMs?.() ?? 0) - away) - now();
             if (remaining <= 0) {
               cancel();
+              if (call_key !== undefined) return toolResult(TOOL_OUTCOME_UNKNOWN);
               throw failure("deadline");
             }
             reply = await call("/oc2/tools/wait", { session_id, call_id, call_key },
@@ -807,6 +834,11 @@ export function createThalamus({
             throw Object.assign(new Error(outcome.message), outcome);
           }
           throw failure(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
+        } catch (error) {
+          if (call_key !== undefined && posted && !settled && !context?.signal?.aborted && toolReplyLost(error)) {
+            return toolResult(TOOL_OUTCOME_UNKNOWN);
+          }
+          throw error;
         } finally {
           // A call whose answer never came (a deadline, a cancel, the module away) may
           // have left something waiting that nobody said.

@@ -18,7 +18,7 @@
 // extension no longer keeps is refused, never replaced by a newer request.
 import type { ForkRoute } from "./routing.ts";
 import type { HeadConnection } from "./connect.ts";
-import { piResult } from "./tools.ts";
+import { piResult, TOOL_OUTCOME_UNKNOWN } from "./tools.ts";
 import type { AgentMessage, AssistantMessage, ExtensionAPI, ExtensionContext, PiModel, ToolCallBlock, ToolResultMessage } from "../host.ts";
 import type { ForkRun, ForkTake, ToolOutcome, TurnNote } from "../wire.ts";
 import type { HeldPlanNote } from "./plan-notes.ts";
@@ -283,7 +283,10 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
         for (const call of calls) {
           stop.signal.throwIfAborted();
           const outcome = await link.forkTool({ ...run, step, name: call.name, tool_call_id: call.id, arguments: call.arguments },
-            (take.tool_wait_ms ?? 0) + 5_000);
+            (take.tool_wait_ms ?? 0) + 5_000).catch(() => {
+              stop.signal.throwIfAborted();
+              return undefined;
+            });
           suffix.push(toolResult(call, outcome, now()));
         }
         // The module marks its last grant with the answer-now text. It, not the local
@@ -396,9 +399,9 @@ function userMessage(text: string, timestamp: number): AgentMessage {
   return { role: "user", content: [{ type: "text", text }], timestamp } as unknown as AgentMessage;
 }
 
-function toolResult(call: ToolCallBlock, outcome: ToolOutcome, timestamp: number): ToolResultMessage {
-  const isError = outcome.outcome !== "completed";
-  const result = piResult(outcome.outcome === "completed" ? outcome.result : outcome);
+function toolResult(call: ToolCallBlock, outcome: ToolOutcome | undefined, timestamp: number): ToolResultMessage {
+  const isError = outcome?.outcome !== "completed";
+  const result = piResult(outcome?.outcome === "completed" ? outcome.result : outcome ?? TOOL_OUTCOME_UNKNOWN);
   return { role: "toolResult", toolCallId: call.id, toolName: call.name, content: result.content, isError, timestamp };
 }
 

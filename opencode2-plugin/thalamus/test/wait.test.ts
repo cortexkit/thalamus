@@ -219,6 +219,7 @@ test("a tool call's own reply limit doesn't count an outage", async () => {
   let clock = 0;
   let away = 0;
   let waits = 0;
+  const cancels: unknown[] = [];
   const limited = { ...plan, tools: [{ name: "board", description: "The board.", input_schema: { type: "object" }, reply: { max_ms: 1_000 } }] };
   const registered = new Map<string, { execute(input: unknown, context: unknown): Promise<unknown> }>();
   const ctx = fake<HostContext>({
@@ -232,9 +233,13 @@ test("a tool call's own reply limit doesn't count an outage", async () => {
     },
   });
   const make = (outage: boolean) => {
-    const call = fake<ModuleCall>(async (path: string) => {
+    const call = fake<ModuleCall>(async (path: string, body: unknown) => {
       if (path === "/oc2/surface") return limited;
       if (path === "/oc2/tools/execute") return { pending: true };
+      if (path === "/oc2/tools/cancel") {
+        cancels.push(body);
+        return new Promise(() => {});
+      }
       if (path === "/oc2/tools/wait") {
         // Each wait spans 20 s of the clock, all of it while the module was away when the
         // outage is on, until the fourth answers.
@@ -256,5 +261,8 @@ test("a tool call's own reply limit doesn't count an outage", async () => {
   registered.clear();
   const reachable = createThalamus({ call: make(false), now: () => clock });
   await reachable.prompt(ctx, fake<SessionPrompt>({ sessionID: "ses_2", prompt: { text: "x" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
-  await assert.rejects(registered.get(registryKey("board"))!.execute({}, { sessionID: "ses_2", id: "c1", messageID: "m1" }), { code: "deadline" });
+  const result = await registered.get(registryKey("board"))!.execute({}, { sessionID: "ses_2", id: "c1", messageID: "m1" });
+  assert.deepEqual(result, { content: "this call may have run; check its effects before repeating it" });
+  assert.deepEqual(cancels, [{ session_id: "ses_2", call_id: "c1", call_key: "m1/c1" }],
+    "the call was cancelled by its key without waiting for the cancel reply");
 });

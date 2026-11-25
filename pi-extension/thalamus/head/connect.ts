@@ -107,6 +107,25 @@ export function isOutage(error: unknown) {
   return error !== null && typeof error === "object" && (error as { [OUTAGE]?: boolean })[OUTAGE] === true;
 }
 
+// Distinguish an unreadable reply from a decoded module refusal, even if the refusal
+// has the same error code. Only the unreadable reply can hide a dispatched call.
+const undecodableReplies = new WeakSet<Error>();
+function undecodableReply<T extends Error>(error: T): T {
+  undecodableReplies.add(error);
+  return error;
+}
+function decodeReply(text: string) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) undecodableReply(error);
+    throw error;
+  }
+}
+export function toolReplyLost(error: unknown) {
+  return isOutage(error) || (error instanceof Error && undecodableReplies.has(error));
+}
+
 // Where one answered request's time went, in microseconds: from sending it to the
 // response's headers, reading the response's body, and parsing it; `chars` is the
 // answer's length as read. `holder` is what the holder process in front of the module
@@ -161,7 +180,7 @@ async function post(credentials: Credentials, request: Prepared,
       const headers_us = microsSince(sent);
       const reading = performance.now();
       const reader = response.body?.getReader();
-      if (!reader) throw failure("invalid_head_reply");
+      if (!reader) throw undecodableReply(failure("invalid_head_reply"));
       const chunks: Uint8Array[] = [];
       let size = 0;
       try {
@@ -175,7 +194,7 @@ async function post(credentials: Credentials, request: Prepared,
           const { done, value } = read;
           if (done) break;
           size += value.byteLength;
-          if (size > MAX_BYTES) throw failure("invalid_head_reply");
+          if (size > MAX_BYTES) throw undecodableReply(failure("invalid_head_reply"));
           chunks.push(value);
         }
       } finally {
@@ -184,7 +203,7 @@ async function post(credentials: Credentials, request: Prepared,
       const text = Buffer.concat(chunks).toString("utf8");
       const body_us = microsSince(reading);
       const parsing = performance.now();
-      const reply = JSON.parse(text);
+      const reply = decodeReply(text);
       if (reply !== null && typeof reply === "object") {
         observe?.(reply);
         const exchange: Exchange = { headers_us, body_us, parse_us: microsSince(parsing), chars: text.length };
@@ -192,7 +211,7 @@ async function post(credentials: Credentials, request: Prepared,
         if (held !== undefined && forwarded !== undefined) exchange.holder = { body_us: held, forward_us: forwarded };
         exchanges.set(reply, exchange);
       }
-      if (reply?.protocol_version !== 4 || reply.request_id !== request.requestId) throw failure("invalid_head_reply");
+      if (reply?.protocol_version !== 4 || reply.request_id !== request.requestId) throw undecodableReply(failure("invalid_head_reply"));
       if (reply.accepted === false) {
         const error: CodedError & { field?: string } = failure(/^[a-z][a-z0-9_]{0,63}$/.test(reply.reason ?? "") ? reply.reason : "invalid_head_reply");
         if (reply.detail?.field === "plan.compaction_item") error.field = "plan.compaction_item";
@@ -397,7 +416,7 @@ export function createHeadConnector({
           return { accepted: true, queued: true };
         }
         if (retry === "once") throw error;
-        if (now() >= requestDeadline()) throw failure("thalamus_unavailable");
+        if (now() >= requestDeadline()) throw outageFailure(failure("thalamus_unavailable"));
         if (budget !== undefined && now() >= budget) throw failure("deadline");
         await sleep(Math.min(pause, Math.max(0, requestDeadline() - now()), budget === undefined ? Infinity : budget - now()));
       }

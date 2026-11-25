@@ -44,20 +44,26 @@ test("the head's finished answer joins the base only when it is stored by prepar
 
 // A head with one kept request, a module that hands out one question, and a model that
 // answers it; what each was given.
-async function forked({ take, keptAt = 100, systemText, reply }: { take?: Partial<ForkTake>; keptAt?: number; systemText?: string; reply?: Record<string, unknown> } = {}) {
+async function forked({ take, keptAt = 100, systemText, reply, firstReply, relay }: {
+  take?: Partial<ForkTake>;
+  keptAt?: number;
+  systemText?: string;
+  reply?: Record<string, unknown>;
+  firstReply?: Record<string, unknown>;
+  relay?: Partial<HeadConnection>;
+} = {}) {
   const pi = fakePi();
   const commands = pi.commands;
   Object.assign(pi, { getThinkingLevel: () => "high", getSettings: () => ({}) });
   const answers: ForkAnswerBody[] = [];
-  let answered!: () => void;
-  const done = new Promise<void>((resolve) => { answered = resolve; });
   const fullTake: ForkTake = {
     fork_id: "fork_1", attempt: 1, session: "pi-fork-1", head: "ses", based_at_ms: 150, at: "u1",
     model: { provider: MODEL.provider, id: MODEL.id }, question: "what now?", branch: [], ...take,
   };
   const connection = fake<HeadConnection>({
     forkTake: async () => fullTake,
-    forkAnswer: async (body: ForkAnswerBody) => { answers.push(body); answered(); return {}; },
+    forkAnswer: async (body: ForkAnswerBody) => { answers.push(body); return {}; },
+    ...relay,
   });
   let now = keptAt;
   const forks = registerForks(pi, {
@@ -75,9 +81,10 @@ async function forked({ take, keptAt = 100, systemText, reply }: { take?: Partia
     sessionManager: manager, model: MODEL,
     modelRegistry: {
       streamSimple(model: unknown, context: { messages: AgentMessage[] }, options: Record<string, unknown>) {
+        const specific = calls.length === 0 && firstReply ? firstReply : reply;
         calls.push({ model, context, options });
         route = forks.route("pi-fork-1");
-        return { result: async () => ({ role: "assistant", content: [{ type: "text", text: "answer" }], stopReason: "stop", ...reply }) };
+        return { result: async () => ({ role: "assistant", content: [{ type: "text", text: "answer" }], stopReason: "stop", ...specific }) };
       },
     },
   };
@@ -85,7 +92,7 @@ async function forked({ take, keptAt = 100, systemText, reply }: { take?: Partia
   await pi.emit("context_with_system", { type: "context_with_system", messages: sent }, ctx);
   now = 1_000;
   await commands.get("thalamus-fork")!.handler("fork_1 1", ctx);
-  await Promise.race([done, new Promise((resolve) => setTimeout(resolve, 1000))]);
+  await forks.settled();
   return { answers, calls, sent, route, connection, forks };
 }
 
@@ -105,6 +112,33 @@ test("a fork asks the model once with the kept request and the question, naming 
   assert.equal(answers.length, 1);
   assert.deepEqual((answers[0] as { message: { content: unknown } }).message.content, [{ type: "text", text: "answer" }]);
   assert.ok(!("effort_applied" in answers[0]!), "no effort asked, none reported");
+});
+
+test("a Pi fork pairs a failed tool relay with an unknown result and asks the model again", async () => {
+  const reports: number[] = [];
+  const relayed: unknown[] = [];
+  let steps = 0;
+  const toolCall = { type: "toolCall", id: "c1", name: "board", arguments: { path: "a" } };
+  const { calls, answers } = await forked({
+    take: { run_id: "run_1", fork_tools: true, tool_calls: true },
+    firstReply: { content: [toolCall], stopReason: "toolUse" },
+    relay: {
+      forkStep: async () => ({ step: ++steps }),
+      forkReport: async ({ step }) => { reports.push(step); return { accepted: true }; },
+      forkTool: async (body) => { relayed.push(body); throw new TypeError("connection reset"); },
+    },
+  });
+  assert.deepEqual(relayed, [{ fork_id: "fork_1", run_id: "run_1", step: 1,
+    name: "board", tool_call_id: "c1", arguments: { path: "a" } }]);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1]!.context.messages.at(-1), {
+    role: "toolResult", toolCallId: "c1", toolName: "board", isError: true, timestamp: 1000,
+    content: [{ type: "text", text: "this call may have run; check its effects before repeating it" }],
+  });
+  assert.deepEqual(reports, [1, 2]);
+  assert.deepEqual(answers, [{ fork_id: "fork_1", attempt: 1, run_id: "run_1", message: {
+    role: "assistant", stopReason: "stop", content: [{ type: "text", text: "answer" }],
+  } }]);
 });
 
 test("a lowered fork effort is asked of the auth plugin, and reported only as the auth plugin says", async () => {
