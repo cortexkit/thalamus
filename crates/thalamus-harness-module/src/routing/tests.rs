@@ -1793,6 +1793,85 @@ async fn record_route_fact_success_samples() {
     }
 }
 
+// Writes the exact bus bodies the relay publishes for a request whose account a plugin
+// reports out of its 7-day Fable pool, then reports the refused attempt itself: the
+// admission's start, the limit, and nothing for an outcome the relay doesn't forward.
+#[tokio::test(start_paused = true)]
+#[ignore = "records synthetic route fact samples"]
+async fn record_route_fact_limit_samples() {
+    let Some(output) = std::env::var_os("THALAMUS_ROUTE_FACT_SAMPLE_DIR") else {
+        eprintln!("THALAMUS_ROUTE_FACT_SAMPLE_DIR is not set; no samples recorded");
+        return;
+    };
+    let output = std::path::PathBuf::from(output);
+    let fake = Fake::new();
+    success_capability(&fake);
+    *fake.answer.lock().unwrap() = Ok(json!({"account": {
+        "account_id": "account-synthetic-001", "credential_id": "oauth:anthropic:synthetic"
+    }}));
+    let store = scratch_store("limit");
+    let relay = Relay::open(fake, store.clone(), None).unwrap();
+    let publisher =
+        crate::fact_events::Publisher::open(store, crate::session_events::ROUTE_FACT).unwrap();
+    publisher.set_running_for_test(true);
+    relay.attach_events(&publisher);
+    let selection = relay
+        .select_with_hint(
+            "session-synthetic-001",
+            "run-synthetic-001",
+            "anthropic",
+            "claude-fable-5-2",
+            None,
+            None,
+            None,
+            Some("admission-synthetic-limit".into()),
+            || 100,
+        )
+        .await;
+    assert_eq!(
+        selection.admission.choice()["account_id"],
+        "account-synthetic-001"
+    );
+    relay.report(
+        "session-synthetic-001", 7,
+        &json!({"account_id": "account-synthetic-001", "credential_id": "oauth:anthropic:synthetic",
+            "outcome": "exhausted", "window": "7d", "pool": "fable", "resets_at": 1795788000000u64}),
+    );
+    relay.report(
+        "session-synthetic-001",
+        8,
+        &json!({"account_id": "account-synthetic-001", "credential_id": "oauth:anthropic:synthetic",
+            "outcome": "failed", "status": 429, "model": "claude-fable-5-2", "kind": "billing"}),
+    );
+    let bus = CapturedRouteFacts::default();
+    assert!(publisher.flush_batch(&bus).await);
+    let sent = bus.0.lock().unwrap();
+    let mut kinds = Vec::new();
+    for notice in sent.iter() {
+        let decoded: Value = serde_json::from_str(&notice.body).unwrap();
+        let kind = decoded["params"]["kind"]
+            .as_str()
+            .unwrap_or("none")
+            .to_owned();
+        if kind == "account_limit_exhausted" {
+            assert_eq!(decoded["params"]["pool"], "fable");
+            assert_eq!(decoded["params"]["limit_window"], "seven_day");
+            assert_eq!(decoded["params"]["resets_at_ms"], 1795788000000u64);
+        }
+        std::fs::write(output.join(format!("{kind}.json")), notice.body.as_bytes()).unwrap();
+        println!("BUS_ROUTE_FACT_SAMPLE {kind} {}", notice.body);
+        kinds.push(kind);
+    }
+    assert!(
+        kinds.iter().any(|kind| kind == "account_limit_exhausted"),
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds.iter().any(|kind| kind == "attempt"),
+        "a failed outcome is not forwarded: {kinds:?}"
+    );
+}
+
 async fn assert_filtered_route_fact(sample: &str, headers: Value, expected_headers: Value) {
     let fake = Fake::new();
     route_stream(&fake, false);
