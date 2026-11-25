@@ -98,6 +98,8 @@ pub struct Driver {
     /// For tests: simulate an earlier driver that never checked for changed replies.
     #[cfg(test)]
     pub(crate) skip_reply_checks: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    retake_pause: Mutex<Option<provisional::RetakePause>>,
     /// For tests: `true` keeps the event stream down (it is left, and not connected
     /// again until this is `false`), and how many times it connected.
     #[cfg(test)]
@@ -148,6 +150,8 @@ impl Driver {
             newest_replies: Mutex::new(HashMap::new()),
             #[cfg(test)]
             skip_reply_checks: Default::default(),
+            #[cfg(test)]
+            retake_pause: Default::default(),
             live: Mutex::new(HashMap::new()),
             #[cfg(test)]
             stream_down: tokio::sync::watch::channel(false).0,
@@ -591,6 +595,17 @@ impl Driver {
         let Some(client) = self.host.running_client().await else {
             return Ok((Activity::Idle, false));
         };
+        Box::pin(self.pass_on_server(runner, client, native, reference, quiet)).await
+    }
+
+    async fn pass_on_server(
+        &self,
+        runner: Arc<Runner>,
+        client: Arc<Client>,
+        native: &str,
+        reference: String,
+        quiet: bool,
+    ) -> Result<(Activity, bool), Failure> {
         let read =
             |error: thalamus_harness_opencode::http::ClientError| Failure::Read(error.to_string());
         let stored = |detail: String| Failure::Ingest { detail, at: None };
@@ -605,12 +620,6 @@ impl Driver {
             .cloned()
             .unwrap_or_default();
         let launched_at_ms = self.host.launched_at_ms(&client).await;
-        // A newest reply that changed on the server since it was stored is taken in again
-        // first, so the read below and every read after it find the line as the server
-        // holds it ([`provisional`]).
-        let retaken =
-            Box::pin(self.check_newest_reply(&runner, &client, native, &reference, read_at))
-                .await?;
         let record = runner
             .session(&reference)
             .map_err(|refusal| stored(format!("{refusal:?}")))?
@@ -734,6 +743,12 @@ impl Driver {
             ))
             .await?
         };
+        // OpenCode can finish a cut reply as it starts the next turn. Check it after
+        // listing the new rows, so a pass that sees the next answer takes in the settled
+        // cut reply before that answer takes its place as the newest stored reply.
+        let retaken =
+            Box::pin(self.check_newest_reply(&runner, &client, native, &reference, read_at))
+                .await?;
         // The host's kept transcript takes what the pass read, so a step's read of the
         // window needs nothing from the server. After an undo this also drops the removed
         // messages from it, in the same pass that cuts them from the runner's line.
@@ -776,7 +791,17 @@ impl Driver {
                 .or_default()
                 .0 += 1;
         }
-        let mut lineage = record.lineage;
+        // A retake can copy the kept prefix to a new line. The ids we listed are the
+        // same, but intake must write to the line the retake left current.
+        let mut lineage = if retaken {
+            runner
+                .session(&reference)
+                .map_err(|refusal| stored(format!("{refusal:?}")))?
+                .ok_or_else(|| stored("session_missing".into()))?
+                .lineage
+        } else {
+            record.lineage
+        };
         // The runner keeps only the messages that survived the undo: in place, cutting the
         // removed ones from the end of its history line, when the server confirms they
         // are exactly its newest entries; else by copying the survivors to a new line.

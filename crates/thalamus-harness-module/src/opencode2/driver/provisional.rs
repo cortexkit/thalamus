@@ -9,9 +9,9 @@
 //! the digest of the earlier body, and every read of the reply after it was refused, so
 //! each of the session's turns failed.
 //!
-//! So until a session's newest reply is known final, each pass first reads it back from
-//! the server, and a reply stored before it was final that no longer matches its digest is
-//! taken in again, with every message stored after it, in one history rewrite that raises
+//! So until a session's newest reply is known final, each pass reads it back from the
+//! server before storing new rows. A reply stored before it was final that no longer
+//! matches its digest is taken in again with the messages after it, in one rewrite that raises
 //! the session's history version ([`Runner::replace_after_prefix`]); the messages keep the
 //! runs and deliveries they were stored with. A reply counts as stored before it was final
 //! when the server still holds it unfinished, when this driver saw it stored or taken in
@@ -21,6 +21,16 @@
 //! also runs once for each session after the driver starts, which repairs a reply that an
 //! earlier build pinned to a body the server has since changed.
 use super::*;
+
+#[cfg(test)]
+mod tests;
+
+/// Let a test read after the replacement commits but before the pass goes on.
+#[cfg(test)]
+pub(super) struct RetakePause {
+    published: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
 
 /// What the driver knows of a session's newest stored reply ([`Driver::newest_replies`]).
 /// A session with no entry has a newest reply not checked since the driver started.
@@ -114,13 +124,22 @@ impl Driver {
             steps: Vec::new(),
             refusal: None,
         };
+        // Drain reads of the old kept transcript before publishing the new digest.
+        // Another pass for this session cannot feed its window until this pass ends;
+        // reads that refill it in the meantime go back to the server.
+        self.host.events_missed(native).await;
         runner
             .replace_after_prefix(reference, newest.kept, batch, Default::default(), read_at)
             .await
             .map_err(|error| handing_failure(error.to_string(), Some(newest.mid.clone())))?;
-        // A pass replaces only rows after the first already-indexed row it meets.
-        // That can leave the retaken reply's old body in the kept transcript.
-        self.host.events_missed(native).await;
+        #[cfg(test)]
+        {
+            let pause = self.retake_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.published.send(()).unwrap();
+                pause.resume.await.unwrap();
+            }
+        }
         tracing::warn!(target: "opencode2", session = %native, reference = %reference,
             message = %newest.mid, finished, after = newest.after.len(),
             "a reply stored before it was final changed on the server; took it in again with the messages after it");
