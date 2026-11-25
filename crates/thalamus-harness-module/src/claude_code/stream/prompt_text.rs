@@ -59,7 +59,8 @@ fn framed_words(text: &str) -> Option<&str> {
     (!words.is_empty()).then_some(words)
 }
 
-/// Claude Code's merged carrier puts all results before the words. Skip those results
+/// Claude Code 2.1.332 puts a mid-turn message into the user message that carries the
+/// step's tool results, after all of them. Skip those results
 /// without looking inside them: a tool's output is never a person's steer.
 fn after_results(blocks: &[Value]) -> Option<(usize, &[Value])> {
     let part = blocks
