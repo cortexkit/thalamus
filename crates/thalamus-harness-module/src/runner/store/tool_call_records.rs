@@ -350,9 +350,15 @@ impl Tx<'_> {
                 params![self.session_ref, key],
                 |r| r.get(0),
             )?;
-            // A result that comes for an earlier sending of the call after this outcome
-            // is ignored; one already stored goes now.
+            // A result for the current sending can still become a notice after an
+            // unknown answer. Preserve evidence the feed already acknowledged, unless
+            // that evidence was itself the expired entry that supplied the answer.
+            let preserve_current =
+                outcome["outcome"] == "outcome_unknown" && outcome["detail"]["cause"] != "expired";
             for sent in 1..=dispatches {
+                if sent == dispatches && preserve_current {
+                    continue;
+                }
                 thalamus_harness::ledger::forget_late_in(
                     self.tx,
                     &provider,

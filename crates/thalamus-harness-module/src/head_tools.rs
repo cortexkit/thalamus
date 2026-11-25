@@ -610,6 +610,7 @@ impl HeadTools {
         // result, which decides how a queued send may go out (`runner::dispatched_calls`).
         runner.plan_call_dispatched(&reference, &key);
         tokio::spawn(async move {
+            let late_ready = Arc::new(tokio::sync::Notify::new());
             let dispatch = |module: &str, pin: &str| {
                 transport
                     .record_call_dispatch(&reference, &key, module, pin)
@@ -627,6 +628,7 @@ impl HeadTools {
                         log: None,
                         cancelled: Some(&cancelled),
                         upgrade: Some(&runner.daemon_upgrade),
+                        late_ready: Some(late_ready.clone()),
                     },
                     args,
                 )
@@ -640,6 +642,7 @@ impl HeadTools {
                 other => json!(other),
             };
             let _ = settled.send(Some(json!({"result": result})));
+            late_ready.notify_one();
             // The host collects the answer with its next request; one it never asks for
             // again is dropped after a while, unless the key now names a newer call.
             tokio::time::sleep(UNCOLLECTED).await;

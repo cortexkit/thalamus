@@ -7,12 +7,10 @@ use tokio::sync::watch;
 pub(crate) const CAUSE: &str = "daemon_upgrade";
 
 pub(crate) fn unknown() -> serde_json::Value {
-    serde_json::json!({
-        "outcome": "outcome_unknown",
-        "code": "result_lost",
-        "detail": {"cause": CAUSE},
-        "message": "A CortexKit daemon upgrade cut this call off. It may have run; check before running it again."
-    })
+    serde_json::json!(crate::native_tools::Outcome::unknown(
+        "result_lost",
+        serde_json::json!({"cause": CAUSE})
+    ))
 }
 
 type Dispatch = (String, String, u64);
@@ -59,12 +57,13 @@ impl Upgrade {
         state.reconnecting || state.generation != sent
     }
 
-    pub(crate) async fn wait_clear(&self) {
-        let _ = self
-            .state
-            .subscribe()
-            .wait_for(|state| !state.reconnecting)
-            .await;
+    pub(crate) async fn wait_clear(&self, deadline: tokio::time::Instant) -> bool {
+        let mut state = self.state.subscribe();
+        let cleared =
+            tokio::time::timeout_at(deadline, state.wait_for(|state| !state.reconnecting))
+                .await
+                .is_ok_and(|answer| answer.is_ok());
+        cleared
     }
 
     pub(crate) fn hold(

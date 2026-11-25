@@ -3,6 +3,7 @@
 //! extension (`toolResult` and `deadline` in opencode2-plugin/thalamus/index.ts,
 //! `piResult` and `deadline` in pi-extension/thalamus/head/tools.ts), so the model reads
 //! a plan tool's result the same way on every host.
+use crate::native_tools::{Outcome, OUTCOME_UNKNOWN_MESSAGE};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -42,6 +43,11 @@ pub(super) fn refusal(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
+/// A keyed call whose outcome the server could not retrieve from the lane.
+pub(super) fn lost_lane(cause: &str) -> Value {
+    json!({"result": Outcome::unknown("result_lost", json!({"cause": cause}))})
+}
+
 /// The lane's settled `answer` to a call of `tool`, as MCP's tool result.
 pub(super) fn result(answer: &Value, tool: &Value) -> Value {
     if answer["accepted"] == false {
@@ -54,6 +60,11 @@ pub(super) fn result(answer: &Value, tool: &Value) -> Value {
 pub(crate) fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
     match outcome["outcome"].as_str() {
         Some("completed") => completed(&outcome["result"]),
+        Some("outcome_unknown") => {
+            let mut outcome = outcome.clone();
+            outcome["message"] = json!(OUTCOME_UNKNOWN_MESSAGE);
+            refusal(&outcome.to_string())
+        }
         Some("provider_unavailable") => {
             let provider = provider
                 .or(outcome["provider"].as_str())
@@ -67,6 +78,14 @@ pub(crate) fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
 
 /// A provider's result: text and images in order, and its structured content as given.
 fn completed(result: &Value) -> Value {
+    let mut answer = completed_content(result);
+    if result["isError"] == true {
+        answer["isError"] = json!(true);
+    }
+    answer
+}
+
+fn completed_content(result: &Value) -> Value {
     if let Some(text) = result.as_str() {
         return json!({"content": [{"type": "text", "text": text}]});
     }

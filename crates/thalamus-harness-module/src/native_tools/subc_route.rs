@@ -244,6 +244,28 @@ impl Route for Transport {
         self.closed.load(Ordering::Acquire)
     }
     async fn request(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
+        self.request_body(body, budget, false).await
+    }
+    async fn request_tool(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
+        self.request_body(body, budget, true).await
+    }
+    async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self
+            .consumer
+            .close_handle(&self.handle, Default::default())
+            .await;
+        self.consumer.close().await;
+    }
+}
+
+impl Transport {
+    async fn request_body(
+        &self,
+        body: Value,
+        budget: Duration,
+        tool: bool,
+    ) -> Result<Value, Outcome> {
         if self.is_closed() {
             return Err(Outcome::unavailable_for(&self.module_id));
         }
@@ -265,31 +287,49 @@ impl Route for Transport {
             tokio::pin!(reply);
             tokio::select! {
                 result = &mut reply => {
-                    if result.as_ref().err().is_some_and(|error| error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::Deadline)) {
+                    let deadline = result.as_ref().err().is_some_and(|error| error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::Deadline));
+                    let _ = answer.send(result);
+                    if deadline {
                         cancel.cancel().await;
                     }
-                    let _ = answer.send(result);
                 }
                 _ = cancellation => { cancel.cancel().await; }
             }
         });
-        let result = waiting.await.map_err(|_| Outcome::unavailable())?;
+        let result = waiting.await.map_err(|_| {
+            if tool {
+                Outcome::unknown(
+                    "provider_route_closed",
+                    json!({"cause": "reply_channel_closed"}),
+                )
+            } else {
+                Outcome::unavailable()
+            }
+        })?;
         cancel_on_drop.0.take();
         if result.as_ref().err().is_some_and(|error| {
             error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::RouteEnded)
         }) {
             self.closed.store(true, Ordering::Release);
         }
-        let bytes = result.map_err(call_failure)?;
-        serde_json::from_slice(&bytes).map_err(|_| Outcome::unavailable())
-    }
-    async fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        let _ = self
-            .consumer
-            .close_handle(&self.handle, Default::default())
-            .await;
-        self.consumer.close().await;
+        let bytes = result
+            .map_err(call_failure)
+            .map_err(|outcome| match outcome {
+                Outcome::DeadlineExceeded if tool => {
+                    Outcome::unknown("deadline_exceeded", json!({"cause": "deadline"}))
+                }
+                other => other,
+            })?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            if tool {
+                Outcome::unknown(
+                    "invalid_provider_reply",
+                    json!({"cause": "undecodable_reply"}),
+                )
+            } else {
+                Outcome::unavailable()
+            }
+        })
     }
 }
 
@@ -305,9 +345,14 @@ fn call_failure(error: subc_client_rs::CallError) -> Outcome {
         // GOODBYE, not an advisory route.closed JSON push, retires the SDK route.
         // Keep its typed error code; an unlabelled end still means unknown outcome,
         // never permission to retry an in-flight tool call.
-        subc_client_rs::CallError::OutcomeUnknown(_) => Outcome::OutcomeUnknown {
-            code: error.code().unwrap_or("provider_route_closed").to_owned(),
-        },
+        subc_client_rs::CallError::OutcomeUnknown(_) => Outcome::unknown(
+            error.code().unwrap_or("provider_route_closed"),
+            json!({"cause": if error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::RouteEnded) {
+                "route_closed"
+            } else {
+                "transport"
+            }}),
+        ),
         _ => Outcome::unavailable(),
     }
 }

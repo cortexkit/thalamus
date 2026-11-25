@@ -26,6 +26,7 @@ struct Yielding {
     serves_yield: bool,
     /// Whether `work` carries the `call.yield/v1` tag.
     tagged: bool,
+    pending_withdrawal: AtomicBool,
     requests: std::sync::Mutex<Vec<Value>>,
     late: std::sync::Mutex<Vec<LateEntry>>,
     /// Ends a waiting call: `true` hands it back, `false` gives its ordinary result.
@@ -39,6 +40,7 @@ impl Yielding {
             answer,
             serves_yield: true,
             tagged: true,
+            pending_withdrawal: AtomicBool::new(false),
             requests: Default::default(),
             late: Default::default(),
             end: tokio::sync::watch::channel(None).0,
@@ -68,7 +70,7 @@ impl Yielding {
                 "schema_digest": "b".repeat(64), "capabilities": tags,
                 "result_format": "tool-result/v1",
                 "input_schema": {"type": "object", "properties": {}},
-                "reply": {"max_ms": 600_000}}]})
+                "reply": {"max_ms": if self.pending_withdrawal.load(Ordering::SeqCst) { 1000 } else { 600_000 }}}]})
     }
 
     /// A terminal late result for call `key`, in the harness module's custody under the
@@ -132,6 +134,13 @@ impl Route for YieldingRoute {
                 }))
             }
             Some("late_results.ack") => Ok(json!({})),
+            Some("tool.withdraw") if provider.pending_withdrawal.load(Ordering::SeqCst) => {
+                Err(Outcome::ProviderError {
+                    code: "withdraw_pending".into(),
+                    message: "stop not confirmed".into(),
+                    detail: json!({"retry_after_ms": 1000}),
+                })
+            }
             _ => Ok(json!({"answer": "unknown_call"})),
         }
     }
@@ -273,7 +282,8 @@ impl Rig {
                     tool_call_id: "call_1",
                     call_key: key,
                     record: None,
-                    log: Some(log.as_ref()),
+                    log: Some(log),
+                    late_ready: None,
                 },
                 json!({}),
             )
@@ -298,6 +308,60 @@ impl Rig {
         .expect("the hand-back never finished")
         .unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sent_tool_deadline_is_unknown() {
+    let rig = rig(Yielding::new(Answer::NotYieldable)).await;
+    let call = rig.start("silent").await;
+    let answer = json!(call.await.unwrap());
+    assert_eq!(answer["outcome"], "outcome_unknown", "{answer}");
+    assert_eq!(answer["detail"]["cause"], "deadline");
+    assert_eq!(
+        answer["message"],
+        "this call may have run; check its effects before repeating it"
+    );
+    assert_eq!(rig.yielding.named("work").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_reply_without_a_late_result_settles_at_the_tool_deadline() {
+    let rig = rig(Yielding::new(Answer::NotYieldable)).await;
+    let call = rig.start("held-forever").await;
+    rig.yielding.end.send_replace(Some(true));
+    let answer = json!(tokio::time::timeout(Duration::from_secs(601), call)
+        .await
+        .expect("the held reply outlived the tool deadline")
+        .unwrap());
+    assert!(rig.log.held.load(Ordering::SeqCst));
+    assert!(rig.lane.held_calls().is_empty());
+    assert_eq!(answer["outcome"], "outcome_unknown", "{answer}");
+    assert_eq!(answer["detail"]["cause"], "held_deadline");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_permanently_pending_withdrawal_releases_the_tool_and_stops_retrying() {
+    let provider = Yielding::new(Answer::NotYieldable);
+    provider.pending_withdrawal.store(true, Ordering::SeqCst);
+    let rig = rig(provider).await;
+    let call = rig.start("pending-stop").await;
+    rig.yielding.end.send_replace(Some(true));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert!(rig.log.held.load(Ordering::SeqCst));
+    rig.lane.cancel("pending-stop").await;
+    let answer = json!(tokio::time::timeout(Duration::from_secs(7), call)
+        .await
+        .expect("withdrawal held up the tool after its deadline and grace")
+        .unwrap());
+    assert_eq!(answer["outcome"], "outcome_unknown", "{answer}");
+    assert_eq!(answer["detail"]["cause"], "withdraw_deadline");
+    let before = rig.yielding.named("tool.withdraw").len();
+    assert!(
+        before > 0 && before < 8,
+        "{before} requests before the answer"
+    );
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(rig.yielding.named("tool.withdraw").len(), 8);
 }
 
 #[tokio::test(start_paused = true)]

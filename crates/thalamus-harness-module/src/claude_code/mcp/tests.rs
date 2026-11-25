@@ -799,6 +799,68 @@ struct WaitingForKey {
     structured_calls: AtomicU64,
 }
 
+struct BlockedStop {
+    stopping: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl PlanTools for BlockedStop {
+    async fn list(&self) -> Result<Vec<Value>, &'static str> {
+        Ok(vec![echo_tool()])
+    }
+
+    async fn step(&self, step: CallStep, _: &Value) -> Result<Value, &'static str> {
+        if step == CallStep::Stop {
+            self.stopping.notify_one();
+            self.release.notified().await;
+            Ok(json!({"accepted": true}))
+        } else {
+            std::future::pending().await
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_keyed_mcp_call_answers_unknown_before_waiting_on_stop() {
+    let server = Server::new();
+    let lane = Arc::new(BlockedStop {
+        stopping: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let token = server.admit("s1", lane.clone());
+    let admission = server.admitted(&token).unwrap();
+    let id = json!(42);
+    let (registration, stopped) = admission.register(&id).unwrap();
+    let (frames, mut body) = tokio::sync::mpsc::channel(2);
+    let running = tokio::spawn(admission.run(
+        registration,
+        id,
+        json!({"call_id":"held", "call_key":"msg/held", "tool":"echo", "args":{}}),
+        echo_tool(),
+        Duration::from_secs(1),
+        None,
+        frames,
+        stopped,
+        Some("msg/held".to_owned()),
+    ));
+    assert_eq!(body.recv().await.unwrap(), ": running\n\n");
+    lane.stopping.notified().await;
+    let frame = body.try_recv().expect("final result before Stop returns");
+    let events = events(std::str::from_utf8(&frame).unwrap());
+    assert_eq!(events[0]["result"]["isError"], true);
+    let text = events[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let outcome: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(outcome["outcome"], "outcome_unknown");
+    assert_eq!(
+        outcome["message"],
+        "this call may have run; check its effects before repeating it"
+    );
+    assert!(body.recv().await.is_none());
+    lane.release.notify_one();
+    running.await.unwrap();
+}
+
 #[async_trait::async_trait]
 impl PlanTools for WaitingForKey {
     async fn key(&self, _tool_use: &str) -> Result<CallKey, &'static str> {
@@ -1143,6 +1205,14 @@ fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
     );
     assert_eq!(
         reply::result(&done(json!({"output": "out"})), &tool),
+        json!({"content": [{"type": "text", "text": "out"}]})
+    );
+    assert_eq!(
+        reply::result(&done(json!({"output": "failed", "isError": true})), &tool),
+        reply::refusal("failed")
+    );
+    assert_eq!(
+        reply::result(&done(json!({"output": "out", "isError": false})), &tool),
         json!({"content": [{"type": "text", "text": "out"}]})
     );
     assert_eq!(

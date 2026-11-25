@@ -182,7 +182,11 @@ impl Provider for FakeAft {
                     7,
                     1,
                     request.header.corr,
-                    answer.to_string().into_bytes(),
+                    if body["name"] == "bash" && state == 8 {
+                        b"not a JSON reply".to_vec()
+                    } else {
+                        answer.to_string().into_bytes()
+                    },
                 )
                 .unwrap();
                 if write_frame(&mut owner, &response).await.is_err() {
@@ -388,9 +392,10 @@ async fn daemon_route_close_settles_held_call_without_waiting_for_deadline() {
         write_frame(&mut owner, &push).await.unwrap();
         assert_eq!(
             held.await.unwrap(),
-            Err(Outcome::OutcomeUnknown {
-                code: "provider_route_closed".into()
-            })
+            Err(Outcome::unknown(
+                "provider_route_closed",
+                json!({"cause": "route_closed"})
+            ))
         );
         assert!(opened.route.is_closed());
     })
@@ -947,9 +952,7 @@ async fn a_lost_reply_is_never_retried_and_module_reloading_is_retried_once() {
     for (mode, expected, sent, opens) in [
         (
             6,
-            Outcome::OutcomeUnknown {
-                code: "provider_route_closed".into(),
-            },
+            Outcome::unknown("provider_route_closed", json!({"cause": "transport"})),
             1,
             2,
         ),
@@ -994,6 +997,31 @@ async fn a_lost_reply_is_never_retried_and_module_reloading_is_retried_once() {
         );
         lane.close().await;
     }
+}
+
+#[tokio::test]
+async fn an_undecodable_reply_to_a_sent_tool_is_unknown() {
+    io_watchdog(async {
+        let (_root, provider, lane, session) = pushing_lane().await;
+        provider.mode.store(8, Ordering::SeqCst);
+        let answer = json!(
+            lane.execute(
+                NoticeTarget::Runner(Arc::new(Recording::default())),
+                session,
+                "bash",
+                "bad-reply",
+                json!({})
+            )
+            .await
+        );
+        assert_eq!(answer["outcome"], "outcome_unknown", "{answer}");
+        assert_eq!(answer["detail"]["cause"], "undecodable_reply");
+        assert_eq!(
+            answer["message"],
+            "this call may have run; check its effects before repeating it"
+        );
+    })
+    .await;
 }
 
 async fn run_bash(

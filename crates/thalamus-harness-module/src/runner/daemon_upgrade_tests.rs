@@ -10,8 +10,7 @@ use subc_protocol::manifest::ExecutionMode;
 use tokio::sync::Semaphore;
 
 const KEY: &str = "reply/call";
-const WARNING: &str =
-    "A CortexKit daemon upgrade cut this call off. It may have run; check before running it again.";
+const WARNING: &str = "this call may have run; check its effects before repeating it";
 
 struct CallRig {
     fixture: Fixture,
@@ -179,9 +178,7 @@ impl CallRig {
 }
 
 fn route_ended() -> Outcome {
-    Outcome::OutcomeUnknown {
-        code: "provider_route_closed".into(),
-    }
+    Outcome::unknown("provider_route_closed", json!({"cause": "route_closed"}))
 }
 
 fn reloading() -> Outcome {
@@ -253,6 +250,23 @@ async fn daemon_upgrade_closes_an_unanswerable_call_and_the_turn_continues() {
         .answer(&rig.session, "continued after unknown tool outcome");
     rig.fixture.observe(&rig.reference).await;
     assert_eq!(rig.status().await["state"], "completed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_daemon_upgrade_that_never_clears_releases_the_tool_waiter() {
+    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+    let waiter = rig.start(true).await;
+    rig.cut(&waiter).await;
+    let reply = tokio::time::timeout(Duration::from_secs(121), waiter)
+        .await
+        .expect("the tool outlived its deadline while waiting for reconnect")
+        .unwrap();
+    assert_eq!(reply["result"]["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["result"]["detail"]["cause"], "daemon_upgrade");
+    assert_eq!(rig.sent_keys(), [KEY]);
+    let status = rig.status().await;
+    assert_eq!(status["state"], "active", "{status}");
+    assert!(status["held_calls"].as_array().is_none_or(Vec::is_empty));
 }
 
 #[tokio::test(start_paused = true)]
@@ -356,7 +370,8 @@ async fn unannounced_daemon_route_close_keeps_the_normal_unknown_outcome() {
     rig.release();
     assert_eq!(
         answer(waiter).await,
-        json!({"outcome":"outcome_unknown", "code":"provider_route_closed"})
+        json!({"outcome":"outcome_unknown", "code":"provider_route_closed",
+            "detail":{"cause":"route_closed"}, "message": WARNING})
     );
     assert_eq!(rig.record().state, CallState::Done);
     assert_eq!(rig.sent_keys(), [KEY]);

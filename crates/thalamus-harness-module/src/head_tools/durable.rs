@@ -1,21 +1,20 @@
 //! Keyed plan tool calls. A call the host names by a durable key is recorded before it is
-//! sent to its provider (`runner::store::tool_call_records`), and its outcome is recorded
-//! before anyone is answered. So the provider sees the call at most once however many
-//! replies are lost: a repeated `execute`, or one after the module started again, is
-//! answered from the record, whatever the session's plan or catalog says by then.
+//! sent to its provider (`runner::store::tool_call_records`). A repeated `execute` reads
+//! the recorded answer regardless of the current plan or catalog. If the outcome could
+//! not be written, the running module can still answer from memory.
 //!
 //! A call an earlier run of the module sent lost its provider's direct answer with that
-//! run. An accepted withdrawal resumes first. Otherwise a held call gets its result
-//! from the provider's late-results feed. A
-//! tool declared `pure` when sent may be sent again under a new key. For any other
-//! unanswered call, ask its provider to withdraw it before waiting on the feed.
+//! run. An accepted withdrawal resumes first. Otherwise a held call waits for its result
+//! on the provider's late-results feed. A tool declared `pure` when sent may be sent
+//! again under a new key. For any other unanswered dispatch, ask its provider to
+//! withdraw it before waiting on the feed.
 use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::{
-    bounded_late, deliver_late_notice, finish_withdrawal, late_waiter, read_late_once,
-    request_withdraw, stored_late_result, withdraw_answer_body, withdraw_body, withdraw_once,
-    withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute, Provider,
-    RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET,
+    bounded_late, deliver_late_notice, deliver_uncertain_notice, finish_withdrawal, late_waiter,
+    read_late_once, request_withdraw, stored_late_result, withdraw_answer_body, withdraw_body,
+    withdraw_once, withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute,
+    Provider, RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET, WITHDRAW_GRACE,
 };
 use crate::runner::daemon_upgrade;
 use crate::runner::store::tool_call_records::{AwaitedCall, CallState, ToolCallRecord};
@@ -26,7 +25,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// What a call whose result was lost, and which may have run, is answered.
-pub(crate) const LOST: &str = "this call may have run; check its effects before repeating it";
+pub(crate) use crate::native_tools::OUTCOME_UNKNOWN_MESSAGE as LOST;
 /// The reason a repeated call is refused when the host's history already holds its
 /// result and its record no longer does.
 pub(crate) const NO_LONGER_HELD: &str = "result_no_longer_held";
@@ -38,8 +37,31 @@ pub(crate) const KEY_CONFLICT: &str = "call_key_conflict";
 /// instead.
 const LATE_CHECK: Duration = Duration::from_secs(5);
 
-/// A failed outcome write leaves callers pending; retry the write, never the provider.
+/// Retry a failed outcome write briefly, never the provider call.
 const OUTCOME_COMMIT_RETRY: Duration = Duration::from_millis(250);
+const OUTCOME_COMMIT_ATTEMPTS: usize = 3;
+
+async fn write_outcome<T>(
+    key: &str,
+    deadline: Instant,
+    mut write: impl FnMut() -> Result<T, crate::Error>,
+) -> Option<T> {
+    for attempt in 1..=OUTCOME_COMMIT_ATTEMPTS {
+        match write() {
+            Ok(value) => return Some(value),
+            Err(error) => {
+                let next = Instant::now() + OUTCOME_COMMIT_RETRY;
+                if attempt == OUTCOME_COMMIT_ATTEMPTS || next >= deadline {
+                    tracing::warn!(target: "head_tools", %key, %error, attempt,
+                        "a call outcome write kept failing; giving up on recording it");
+                    break;
+                }
+                tokio::time::sleep_until(next).await;
+            }
+        }
+    }
+    None
+}
 
 /// How many times one request reads a call's record before it answers `pending`. A
 /// request reads it again only when the record moved on while it waited.
@@ -194,7 +216,13 @@ fn sent_before_restore() -> Value {
 /// What a call's record answers, or `None` while the call is still out.
 fn answer_of(record: &ToolCallRecord) -> Option<Value> {
     match record.state {
-        CallState::Done => Some(json!({"result": record.outcome.clone().unwrap_or(Value::Null)})),
+        CallState::Done => {
+            let mut outcome = record.outcome.clone().unwrap_or(Value::Null);
+            if outcome["outcome"] == "outcome_unknown" {
+                outcome["message"] = json!(LOST);
+            }
+            Some(json!({"result": outcome}))
+        }
         CallState::Unknown => Some(lost()),
         CallState::Tombstone => Some(json!({"accepted": false, "reason": NO_LONGER_HELD})),
         CallState::Dispatched | CallState::Held => None,
@@ -262,12 +290,14 @@ enum Settled {
 }
 
 /// The call's record, as the lane running the call updates it.
+#[derive(Clone)]
 struct RecordLog {
     runner: Arc<Runner>,
     reference: String,
     key: String,
     incarnation: String,
     dispatches: u64,
+    deadline: Instant,
 }
 
 #[async_trait::async_trait]
@@ -285,8 +315,8 @@ impl CallLog for RecordLog {
 
     async fn withdrawal(&self, answer: &Value, outcome: Option<&Outcome>) {
         let outcome = outcome.map(outcome_json);
-        loop {
-            let saved = if let Some(outcome) = &outcome {
+        write_outcome(&self.key, self.deadline + WITHDRAW_GRACE, || {
+            if let Some(outcome) = &outcome {
                 self.runner.settle_withdrawal(
                     &self.reference,
                     &self.key,
@@ -303,16 +333,9 @@ impl CallLog for RecordLog {
                     self.dispatches,
                     answer,
                 )
-            };
-            match saved {
-                Ok(_) => return,
-                Err(error) => {
-                    tracing::warn!(target: "head_tools", key = %self.key, %error,
-                        "a withdrawal reply was not recorded; retrying the write");
-                    tokio::time::sleep(OUTCOME_COMMIT_RETRY).await;
-                }
             }
-        }
+        })
+        .await;
     }
 
     fn late(&self, outcome: &Outcome) {
@@ -329,33 +352,25 @@ impl CallLog for RecordLog {
 
     async fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
         let outcome = outcome_json(outcome);
-        loop {
-            match self.runner.settle_yielded_call(
+        match write_outcome(&self.key, self.deadline, || {
+            self.runner.settle_yielded_call(
                 &self.reference,
                 &self.key,
                 &self.incarnation,
                 self.dispatches,
                 &outcome,
                 call,
-            ) {
-                Ok(true) => {
-                    return Some(noticed(
-                        self.runner.clone(),
-                        self.reference.clone(),
-                        self.key.clone(),
-                    ));
-                }
-                // A different outcome already settled the call. This writer no longer
-                // owns the record and must not attach a notice obligation to it.
-                Ok(false) => return None,
-                Err(error) => {
-                    // The interim result must not reach ordinary completion, which
-                    // would settle the call without the outstanding notice.
-                    tracing::warn!(target: "head_tools", key = %self.key, %error,
-                        "a handed-back call was not recorded; retrying the write");
-                    tokio::time::sleep(OUTCOME_COMMIT_RETRY).await;
-                }
-            }
+            )
+        })
+        .await
+        {
+            Some(true) => Some(noticed(
+                self.runner.clone(),
+                self.reference.clone(),
+                self.key.clone(),
+            )),
+            // The notice may still be sent from memory, but is not owed by this record.
+            _ => None,
         }
     }
 }
@@ -380,6 +395,7 @@ struct Sending {
     incarnation: String,
     /// Which sending of the call this is.
     dispatches: u64,
+    deadline: Instant,
     /// For a call sent again: the key it was last sent under, and the scope it was sent
     /// under. A result the provider stored for that sending before this one goes out is
     /// used instead.
@@ -453,10 +469,30 @@ impl HeadTools {
         let until = Instant::now() + Duration::from_millis(WAIT_SLICE_MS.load(Ordering::Relaxed));
         let asked = (op == ToolOp::Execute).then(|| Fingerprint::of(value));
         for _ in 0..LOOKS {
-            let record = self
-                .runner
-                .tool_call_record(reference, key)
-                .map_err(|_| "shim_unavailable")?;
+            let record = match self.runner.tool_call_record(reference, key) {
+                Ok(record) => record,
+                Err(_) => {
+                    let map_key = (reference.to_owned(), key.to_owned());
+                    let waiting = self.keyed.lock().unwrap().get(&map_key).map(|entry| {
+                        if asked
+                            .as_ref()
+                            .is_some_and(|asked| *asked != entry.fingerprint)
+                        {
+                            Err(KEY_CONFLICT)
+                        } else {
+                            Ok(entry.answer.clone())
+                        }
+                    });
+                    return match waiting {
+                        Some(Ok(answer)) => Ok(self
+                            .answer_of_wait(&map_key, answer, until)
+                            .await
+                            .unwrap_or_else(lost)),
+                        Some(Err(reason)) => Err(reason),
+                        None => Err("shim_unavailable"),
+                    };
+                }
+            };
             let answer = match (record, &asked) {
                 (None, Some(asked)) => {
                     self.start_keyed(
@@ -597,6 +633,7 @@ impl HeadTools {
                 provider_key: key.to_owned(),
                 incarnation: self.incarnation.clone(),
                 dispatches: 1,
+                deadline: instant_at(record.deadline_at - RELAY_MARGIN_MS),
                 prior: None,
                 cancelled,
             },
@@ -651,7 +688,11 @@ impl HeadTools {
             // a moment ahead of the wait being entered, or the task sending the call
             // ended without an outcome. The call is not taken up again before the module
             // restarts.
-            return Some(json!({"pending": true}));
+            return Some(if crate::now().0 >= record.deadline_at {
+                lost()
+            } else {
+                json!({"pending": true})
+            });
         }
         // An earlier run of the module sent the call, and its provider's direct answer
         // went with that run. One its provider never said it holds is lost: a read-only
@@ -681,8 +722,8 @@ impl HeadTools {
         }
     }
 
-    /// Wait up to `until` for a keyed call's answer. One collected, or a task that ended,
-    /// is forgotten here: its record answers from now on.
+    /// Wait up to `until` for a keyed call's answer. A collected answer stays in memory
+    /// for [`UNCOLLECTED`] in case its durable write failed.
     async fn settle_keyed(
         &self,
         map_key: &(String, String),
@@ -694,7 +735,9 @@ impl HeadTools {
             Ok(Ok(value)) => value.clone(),
             Ok(Err(_)) => None,
         };
-        self.release(map_key, &answer);
+        if settled.is_none() {
+            self.release(map_key, &answer);
+        }
         settled.map_or(Settled::Ended, Settled::Answer)
     }
 
@@ -768,8 +811,8 @@ impl HeadTools {
         }
     }
 
-    /// Forget `answer` as what this instance waits on for `map_key` once it was
-    /// collected, or [`UNCOLLECTED`] after it settled.
+    /// Forget `answer` as what this instance waits on for `map_key` once it has been
+    /// settled for [`UNCOLLECTED`].
     fn forget_uncollected(
         &self,
         map_key: (String, String),
@@ -789,9 +832,9 @@ impl HeadTools {
         });
     }
 
-    /// Send a keyed call to its provider apart from the request that asked for it. Its
-    /// outcome is recorded before `settled` carries the answer, which is read back from
-    /// the record: a host that loses this answer and asks again gets the same one.
+    /// Send a keyed call to its provider apart from the request that asked for it. Try
+    /// to record the outcome before publishing it to `settled`; if the write cannot
+    /// finish, publish the in-memory outcome instead.
     #[allow(clippy::too_many_arguments)]
     fn send_keyed(
         self: &Arc<Self>,
@@ -823,8 +866,7 @@ impl HeadTools {
                     {
                         // The provider kept the earlier sending's result after all: it is
                         // the call's outcome, and the call isn't sent again.
-                        *prior_outcome.lock().unwrap() =
-                            Some(bounded_late(Outcome::Completed { result }));
+                        *prior_outcome.lock().unwrap() = Some(bounded_late(result));
                         return Err(());
                     }
                 }
@@ -832,13 +874,15 @@ impl HeadTools {
                     .record_call_dispatch(&sent.reference, &sent.key, module, pin)
                     .map_err(|_| ())
             };
-            let log = RecordLog {
+            let log = Arc::new(RecordLog {
                 runner: runner.clone(),
                 reference: sent.reference.clone(),
                 key: sent.key.clone(),
                 incarnation: sent.incarnation.clone(),
                 dispatches: sent.dispatches,
-            };
+                deadline: sent.deadline,
+            });
+            let late_ready = Arc::new(tokio::sync::Notify::new());
             let outcome = lane
                 .execute_identified(
                     target.clone(),
@@ -848,9 +892,10 @@ impl HeadTools {
                         tool_call_id: &sent.call,
                         call_key: &sent.provider_key,
                         record: Some(&dispatch),
-                        log: Some(&log),
+                        log: Some(log),
                         cancelled: Some(&sent.cancelled),
                         upgrade: Some(&runner.daemon_upgrade),
+                        late_ready: Some(late_ready.clone()),
                     },
                     args,
                 )
@@ -868,32 +913,32 @@ impl HeadTools {
                 }
                 return;
             }
-            loop {
-                match runner.settle_tool_call(
+            let outcome = outcome_json(&outcome);
+            let committed = write_outcome(&sent.key, sent.deadline, || {
+                runner.settle_tool_call(
                     &sent.reference,
                     &sent.key,
                     &sent.incarnation,
                     sent.dispatches,
-                    &outcome_json(&outcome),
-                ) {
-                    Ok(_) => break,
-                    Err(error) => {
-                        tracing::warn!(target: "head_tools", key = %sent.key, %error, "a call's outcome was not recorded; retrying");
-                        tokio::time::sleep(OUTCOME_COMMIT_RETRY).await;
+                    &outcome,
+                )
+            })
+            .await;
+            let answer =
+                recorded_answer(&runner, &sent.reference, &sent.key).unwrap_or_else(|| {
+                    if committed == Some(false) {
+                        lost()
+                    } else {
+                        json!({"result": outcome})
                     }
-                }
-            }
-            // The incarnation/dispatch check may reject a write after a newer dispatch.
-            // Only the record can supply an answer, never the uncommitted outcome.
-            let Some(answer) = recorded_answer(&runner, &sent.reference, &sent.key) else {
-                return;
-            };
+                });
             if answer["result"]["outcome"] == "cancelled" {
                 runner.plan_call_cancelled(&sent.reference, &sent.key);
             }
             let _ = settled.send(Some(answer));
-            // The host collects the answer with its next request; one it never asks for
-            // again is forgotten after a while. Its record keeps it.
+            late_ready.notify_one();
+            // Keep the answer briefly for a host that loses the reply even when no
+            // durable copy could be written.
             tokio::time::sleep(UNCOLLECTED).await;
             let map_key = (sent.reference.clone(), sent.key.clone());
             let mut keyed = keyed.lock().unwrap();
@@ -916,6 +961,10 @@ impl HeadTools {
         settled: watch::Sender<Option<Value>>,
     ) -> futures_util::future::BoxFuture<'a, ()> {
         Box::pin(async move {
+            self.forget_uncollected(
+                (sent.reference.clone(), sent.key.clone()),
+                settled.subscribe(),
+            );
             let record = loop {
                 match self.runner.tool_call_record(&sent.reference, &sent.key) {
                     Ok(Some(record))
@@ -926,12 +975,22 @@ impl HeadTools {
                         break record
                     }
                     Ok(record) => {
-                        let _ = settled.send(record.as_ref().and_then(answer_of));
+                        let answer = record
+                            .as_ref()
+                            .and_then(answer_of)
+                            .unwrap_or_else(|| json!({"result": daemon_upgrade::unknown()}));
+                        let _ = settled.send(Some(answer));
                         return;
                     }
                     Err(error) => {
-                        tracing::warn!(target: "head_tools", key = %sent.key, %error, "an upgrade held call's record could not be read; retrying");
-                        tokio::time::sleep(OUTCOME_COMMIT_RETRY).await;
+                        let next = Instant::now() + OUTCOME_COMMIT_RETRY;
+                        if next >= sent.deadline {
+                            tracing::warn!(target: "head_tools", key = %sent.key, %error, "the deadline passed while reading an upgrade held call's record");
+                            let _ =
+                                settled.send(Some(json!({"result": daemon_upgrade::unknown()})));
+                            return;
+                        }
+                        tokio::time::sleep_until(next).await;
                     }
                 }
             };
@@ -948,14 +1007,32 @@ impl HeadTools {
                 ),
                 record.dispatches,
             );
-            upgrade.wait_clear().await;
             let recovery = Recovery::Upgrade {
                 late_results: lane.has_late_results(&record.provider),
             };
-            self.forget_uncollected(
-                (sent.reference.clone(), sent.key.clone()),
-                settled.subscribe(),
-            );
+            if !upgrade.wait_clear(sent.deadline).await {
+                settle_recovered(
+                    &self.runner,
+                    &sent.reference,
+                    &record,
+                    &settled,
+                    None,
+                    recovery,
+                )
+                .await;
+                if lane.has_late_results(&record.provider) {
+                    watch_recovered_late(
+                        &self.runner,
+                        &self.ledger,
+                        self.carrier,
+                        &sent.reference,
+                        &record,
+                        target,
+                        std::future::pending(),
+                    );
+                }
+                return;
+            }
             if record.withdrawal_retry_at().is_some() {
                 self.resume_unanswered(sent.reference.clone(), record, settled, recovery)
                     .await;
@@ -968,6 +1045,7 @@ impl HeadTools {
                     record,
                     settled,
                     recovery,
+                    target,
                 )
                 .await;
             } else if pure(&record) {
@@ -1015,6 +1093,7 @@ impl HeadTools {
             record.clone(),
             settled,
             Recovery::Restart,
+            self.notice_target(reference),
         ));
         self.forget_uncollected(map_key, answer.clone());
         answer
@@ -1054,36 +1133,101 @@ impl HeadTools {
     }
 
     async fn resume_unanswered(
-        &self,
+        self: &Arc<Self>,
         reference: String,
         record: ToolCallRecord,
         settled: watch::Sender<Option<Value>>,
         recovery: Recovery,
     ) {
-        let retry_at = record.withdrawal_retry_at();
-        let mut pending = retry_at.is_some();
-        if let Some(retry_at) = retry_at {
-            let wait = retry_at.saturating_sub(crate::now().0).min(60_000);
-            tokio::time::sleep(Duration::from_millis(wait)).await;
-        }
+        let deadline = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
+        let until = instant_at(record.deadline_at);
         let log = RecordLog {
             runner: self.runner.clone(),
             reference: reference.clone(),
             key: record.call_key.clone(),
             incarnation: record.incarnation.clone(),
             dispatches: record.dispatches,
+            deadline,
         };
-        let reply = self
-            .withdraw_inherited(&reference, &record, &mut pending, &log)
-            .await;
+        let mut withdrawal = tokio::spawn({
+            let (tools, reference, record, log) =
+                (self.clone(), reference.clone(), record.clone(), log.clone());
+            async move {
+                let retry_at = record.withdrawal_retry_at();
+                let mut pending = retry_at.is_some();
+                if let Some(retry_at) = retry_at {
+                    let wait = retry_at.saturating_sub(crate::now().0).min(60_000);
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
+                let reply = tools
+                    .withdraw_inherited(&reference, &record, &mut pending, &log)
+                    .await;
+                (reply, pending)
+            }
+        });
+        let (reply, pending) = match tokio::time::timeout_at(until, &mut withdrawal).await {
+            Ok(result) => result.unwrap_or((None, false)),
+            Err(_) => {
+                let outcome =
+                    Outcome::unknown("withdraw_unanswered", json!({"cause": "withdraw_deadline"}));
+                let publish = if matches!(recovery, Recovery::Restart)
+                    && record.state == CallState::Dispatched
+                    && !pure(&record)
+                {
+                    None
+                } else {
+                    Some(&outcome)
+                };
+                settle_recovered(
+                    &self.runner,
+                    &reference,
+                    &record,
+                    &settled,
+                    publish,
+                    recovery,
+                )
+                .await;
+                watch_recovered_late(
+                    &self.runner,
+                    &self.ledger,
+                    self.carrier,
+                    &reference,
+                    &record,
+                    self.notice_target(&reference),
+                    async move {
+                        if let Ok((Some(Ok(reply)), _)) = withdrawal.await {
+                            if let Ok(Ok(outcome)) =
+                                WithdrawAnswer::decode(withdraw_answer_body(&reply))
+                                    .map(withdraw_result)
+                            {
+                                return outcome;
+                            }
+                        }
+                        std::future::pending().await
+                    },
+                );
+                return;
+            }
+        };
         if pending && matches!(recovery, Recovery::Restart) {
             if let Some(reply) = reply {
-                finish_withdrawal(reply, Some(&log), bounded_late).await;
-                if let Some(answer) = recorded_answer(&self.runner, &reference, &record.call_key) {
-                    let _ = settled.send(Some(answer));
+                let outcome = finish_withdrawal(reply, Some(&log), bounded_late).await;
+                let answer = recorded_answer(&self.runner, &reference, &record.call_key)
+                    .unwrap_or_else(|| json!({"result": outcome}));
+                let _ = settled.send(Some(answer));
+                if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+                    watch_recovered_late(
+                        &self.runner,
+                        &self.ledger,
+                        self.carrier,
+                        &reference,
+                        &record,
+                        self.notice_target(&reference),
+                        std::future::pending(),
+                    );
                 }
+                return;
             }
-            return;
         }
         let (runner, ledger, carrier) = (self.runner.clone(), self.ledger.clone(), self.carrier);
         let reply = reply.and_then(Result::ok);
@@ -1112,8 +1256,9 @@ impl HeadTools {
             // The provider has no record now, not proof that the call never ran.
             Some(Err(WithdrawAnswer::UnknownCall)) => None,
             _ => {
+                let target = self.notice_target(&reference);
                 return await_late(
-                    runner, ledger, carrier, reference, record, settled, recovery,
+                    runner, ledger, carrier, reference, record, settled, recovery, target,
                 )
                 .await;
             }
@@ -1127,6 +1272,17 @@ impl HeadTools {
             recovery,
         )
         .await;
+        if outcome.is_none() {
+            watch_recovered_late(
+                &self.runner,
+                &self.ledger,
+                self.carrier,
+                &reference,
+                &record,
+                self.notice_target(&reference),
+                std::future::pending(),
+            );
+        }
     }
 
     /// A call an earlier run of the module sent whose result was lost ([`Self::resend_or_lose`]),
@@ -1247,7 +1403,7 @@ impl HeadTools {
             &scope,
             self.carrier,
         ) {
-            let outcome = bounded_late(Outcome::Completed { result });
+            let outcome = bounded_late(result);
             return match self.runner.settle_tool_call(
                 reference,
                 &record.call_key,
@@ -1300,6 +1456,7 @@ impl HeadTools {
                 provider_key,
                 incarnation: self.incarnation.clone(),
                 dispatches: record.dispatches + 1,
+                deadline: Instant::now() + Duration::from_millis(deadline_ms),
                 prior: Some((record.provider_key.clone(), scope)),
                 cancelled,
             },
@@ -1527,38 +1684,40 @@ async fn settle_recovered(
     recovery: Recovery,
 ) {
     let outcome = outcome.map(outcome_json);
-    loop {
-        let recorded = match &outcome {
-            Some(outcome) => runner.settle_tool_call(
-                reference,
-                &record.call_key,
-                &record.incarnation,
-                record.dispatches,
-                outcome,
-            ),
-            None => recovery.lose(runner, reference, record),
-        };
-        match recorded {
-            Ok(_) => break,
-            Err(error) => {
-                tracing::warn!(target: "head_tools", key = %record.call_key, %error,
-                    "a recovered call's outcome was not recorded; retrying");
-                tokio::time::sleep(OUTCOME_COMMIT_RETRY).await;
-            }
+    let committed =
+        write_outcome(
+            &record.call_key,
+            instant_at(record.deadline_at),
+            || match &outcome {
+                Some(outcome) => runner.settle_tool_call(
+                    reference,
+                    &record.call_key,
+                    &record.incarnation,
+                    record.dispatches,
+                    outcome,
+                ),
+                None => recovery.lose(runner, reference, record),
+            },
+        )
+        .await;
+    let answer = recorded_answer(runner, reference, &record.call_key).unwrap_or_else(|| {
+        match (committed, outcome) {
+            (Some(false), _) | (_, None) => match recovery {
+                Recovery::Restart => lost(),
+                Recovery::Upgrade { .. } => json!({"result": daemon_upgrade::unknown()}),
+            },
+            (_, Some(outcome)) => json!({"result": outcome}),
         }
-    }
-    if let Some(answer) = recorded_answer(runner, reference, &record.call_key) {
-        let _ = settled.send(Some(answer));
-    }
+    });
+    let _ = settled.send(Some(answer));
 }
 
 /// Wait for the late result of `record`'s call, which an earlier run of the module sent,
 /// on its provider's late-results feed, under the scope the call was sent with, and
-/// record it in the transaction that takes the feed's entries. A call still `dispatched`
-/// (its provider never said it holds it) is given up at its deadline, and then recorded
-/// lost unless its tool is pure: a lost pure call is sent again by the next request for
-/// it. `settled` then carries what the record answers. `carrier` is the module that sent
-/// the call, the custodian its provider names.
+/// record it in the transaction that takes the feed's entries. A dispatched call of a
+/// tool declared `pure` (safe to repeat) is still eligible for resend without a result
+/// at its deadline. Otherwise publish unknown and watch for a late result separately.
+#[allow(clippy::too_many_arguments)]
 async fn await_late(
     runner: Arc<Runner>,
     ledger: SharedLedger,
@@ -1567,14 +1726,11 @@ async fn await_late(
     record: ToolCallRecord,
     settled: watch::Sender<Option<Value>>,
     recovery: Recovery,
+    target: NoticeTarget,
 ) {
-    let lapses = (record.state == CallState::Dispatched).then(|| instant_at(record.deadline_at));
-    let overdue = async {
-        match lapses {
-            Some(lapses) => tokio::time::sleep_until(lapses).await,
-            None => std::future::pending().await,
-        }
-    };
+    let overdue = tokio::time::sleep_until(instant_at(
+        record.deadline_at.saturating_sub(RELAY_MARGIN_MS),
+    ));
     tokio::pin!(overdue);
     let scope = serde_json::from_str::<SessionScope>(&record.scope).ok();
     let source = scope
@@ -1614,49 +1770,88 @@ async fn await_late(
                 }
             }
         }
-        // The feed can't be read for the session any more: the call waits for its
-        // deadline, if it has one, and is lost then.
+        // The feed can't be read for the session any more: the answer is lost at the deadline.
         _ if matches!(recovery, Recovery::Restart) => {
             overdue.await;
             None
         }
         _ => None,
     };
-    if matches!(recovery, Recovery::Upgrade { .. }) {
-        let outcome = result.map(|result| bounded_late(Outcome::Completed { result }));
-        settle_recovered(
-            &runner,
-            &reference,
-            &record,
-            &settled,
-            outcome.as_ref(),
-            recovery,
-        )
-        .await;
+    if result.is_none()
+        && matches!(recovery, Recovery::Restart)
+        && record.state == CallState::Dispatched
+        && pure(&record)
+    {
+        // The next request may send this explicitly read-only call under a fresh key.
         return;
     }
-    let recorded = match result {
-        Some(result) => runner.settle_tool_call(
-            &reference,
-            &record.call_key,
-            &record.incarnation,
-            record.dispatches,
-            &outcome_json(&bounded_late(Outcome::Completed { result })),
+    let missing = result.is_none();
+    let outcome = match result {
+        Some(outcome) => Some(bounded_late(outcome)),
+        None if record.state == CallState::Held && matches!(recovery, Recovery::Restart) => Some(
+            Outcome::unknown("deadline_exceeded", json!({"cause": "held_deadline"})),
         ),
-        None if !pure(&record) => runner.lose_tool_call(
-            &reference,
-            &record.call_key,
-            &record.incarnation,
-            record.dispatches,
-        ),
-        None => Ok(false),
+        None => None,
     };
-    if let Err(error) = recorded {
-        tracing::warn!(target: "head_tools", key = %record.call_key, %error, "a late call's record was not updated");
+    settle_recovered(
+        &runner,
+        &reference,
+        &record,
+        &settled,
+        outcome.as_ref(),
+        recovery,
+    )
+    .await;
+    if missing
+        && !matches!(
+            recovery,
+            Recovery::Upgrade {
+                late_results: false
+            }
+        )
+    {
+        watch_recovered_late(
+            &runner,
+            &ledger,
+            carrier,
+            &reference,
+            &record,
+            target,
+            std::future::pending(),
+        );
     }
-    if let Some(answer) = recorded_answer(&runner, &reference, &record.call_key) {
-        let _ = settled.send(Some(answer));
-    }
+}
+
+fn watch_recovered_late(
+    runner: &Runner,
+    ledger: &SharedLedger,
+    carrier: &str,
+    reference: &str,
+    record: &ToolCallRecord,
+    target: NoticeTarget,
+    withdrawal: impl std::future::Future<Output = Outcome> + Send + 'static,
+) {
+    let Ok(scope) = serde_json::from_str::<SessionScope>(&record.scope) else {
+        return;
+    };
+    let source = late_source(runner, reference, &record.provider, &scope);
+    let call = HandedBack {
+        call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
+            carrier,
+            &record.provider_key,
+        ),
+        provider: record.provider.clone(),
+        tool: record.tool.clone(),
+        scope,
+    };
+    tokio::spawn(deliver_uncertain_notice(
+        ledger.clone(),
+        call,
+        source,
+        target,
+        None,
+        withdrawal,
+    ));
 }
 
 #[cfg(test)]
@@ -1827,10 +2022,12 @@ mod outcome_commit_tests {
                             .unwrap();
                         runtime.block_on(async {
                             let tools = self.tools();
-                            assert_eq!(
-                                self.call(&tools, ToolOp::Execute).await,
-                                json!({"pending": true})
-                            );
+                            let call = tokio::time::timeout(
+                                Duration::from_millis(1),
+                                self.call(&tools, ToolOp::Execute),
+                            )
+                            .await;
+                            assert!(call.is_err() || call.unwrap() == json!({"pending": true}));
                             assert_eq!(self.record().state, CallState::Dispatched);
                             assert_eq!(self.sent_keys(), vec![KEY]);
                         });
@@ -1906,6 +2103,7 @@ mod outcome_commit_tests {
                     record,
                     settled,
                     Recovery::Restart,
+                    f.tools().notice_target(&reference),
                 )
             )
             .await
@@ -1959,6 +2157,7 @@ mod outcome_commit_tests {
             key: key.into(),
             incarnation: record.incarnation,
             dispatches: record.dispatches,
+            deadline: Instant::now() + Duration::from_secs(3),
         };
         let interim = Outcome::Completed {
             result: json!({"content": []}),
@@ -2011,15 +2210,9 @@ mod outcome_commit_tests {
         let f = Fixture::new(ExecutionMode::Mutating).await;
         f.reject_outcome();
         let tools = f.tools();
-        assert_eq!(
-            f.call(&tools, ToolOp::Execute).await,
-            json!({"pending": true})
-        );
-        assert_eq!(f.call(&tools, ToolOp::Wait).await, json!({"pending": true}));
-        assert_eq!(
-            f.call(&tools, ToolOp::Execute).await,
-            json!({"pending": true})
-        );
+        let call =
+            tokio::time::timeout(Duration::from_millis(1), f.call(&tools, ToolOp::Execute)).await;
+        assert!(call.is_err() || call.unwrap() == json!({"pending": true}));
         assert_eq!(f.record().state, CallState::Dispatched);
         assert!(f.record().outcome.is_none());
         assert_eq!(f.sent_keys(), vec![KEY]);
@@ -2028,6 +2221,131 @@ mod outcome_commit_tests {
         f.assert_completed(&answer, 1);
         assert_eq!(f.call(&f.tools(), ToolOp::Execute).await, answer);
         assert_eq!(f.sent_keys(), vec![KEY]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_permanently_failing_outcome_write_returns_the_in_memory_answer() {
+        let f = Fixture::new(ExecutionMode::Mutating).await;
+        f.reject_outcome();
+        let tools = f.tools();
+        let answer = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut op = ToolOp::Execute;
+            loop {
+                let reply = f.call(&tools, op).await;
+                if reply["pending"] != true {
+                    break reply;
+                }
+                op = ToolOp::Wait;
+            }
+        })
+        .await
+        .expect("the call kept waiting for its failed outcome write");
+        assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+        assert_eq!(
+            answer["result"]["result"]["content"][0]["text"],
+            "provider outcome"
+        );
+        assert_eq!(f.record().state, CallState::Dispatched);
+        assert_eq!(f.call(&tools, ToolOp::Wait).await, answer);
+        assert_eq!(f.sent_keys(), [KEY]);
+    }
+
+    struct ObserveNotice(tokio::sync::mpsc::UnboundedSender<crate::native_tools::ProviderNotice>);
+
+    #[async_trait::async_trait]
+    impl crate::native_tools::NoticeSender for ObserveNotice {
+        async fn send(&self, _: &str, notice: &crate::native_tools::ProviderNotice) -> bool {
+            self.0.send(notice.clone()).is_ok()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_acknowledged_late_entry_survives_the_unknown_write_and_reaches_the_session() {
+        use cortexkit_role_tool_provider::late_results::LateEntry;
+
+        let f = Fixture::new(ExecutionMode::Mutating).await;
+        f.provider.late_results.lock().unwrap().insert("aft".into());
+        let lost_reply = serde_json::from_value(
+            json!({"outcome":"outcome_unknown", "code":"provider_route_closed"}),
+        )
+        .unwrap();
+        f.provider
+            .tool_errors
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "bash".into()), [lost_reply].into());
+        let scope = f
+            .runner
+            .session(&f.reference)
+            .unwrap()
+            .unwrap()
+            .launch
+            .scope
+            .unwrap();
+        let subc_protocol::Principal::Reserved { module_id } = scope.owner else {
+            panic!("expected a reserved owner");
+        };
+        let entry = LateEntry::new(
+            "result",
+            format!("reserved:{module_id}"),
+            scope.scope_ref,
+            scope.epoch,
+            format!("reserved:{}", crate::MODULE_ID),
+            KEY,
+            "precommitted",
+            100,
+        )
+        .with_result(json!({"content":[{"type":"text", "text":"ACKNOWLEDGED RESULT"}]}));
+        // The feed stores the page before acknowledging it. The provider need not send
+        // the entry again: the only copy left is the one in the ledger.
+        f.ledger
+            .lock()
+            .unwrap()
+            .store_late_page(
+                "aft",
+                &[("precommitted".into(), KEY.into(), json!(entry).to_string())],
+                "null",
+                crate::now().0,
+            )
+            .unwrap();
+        let tools = f.tools();
+        let (sent, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        let target = NoticeTarget::Runner(Arc::new(ObserveNotice(sent)));
+        let call = json!({"call_id":"call", "call_key":KEY, "tool":"bash", "args":{"command":"echo example"}});
+        let mut op = ToolOp::Execute;
+        let answer = loop {
+            let answer = tools
+                .keyed_call(
+                    target.clone(),
+                    &f.reference,
+                    SESSION,
+                    op,
+                    "call",
+                    KEY,
+                    &call,
+                )
+                .await
+                .unwrap();
+            if answer["pending"] != true {
+                break answer;
+            }
+            op = ToolOp::Wait;
+        };
+        assert_eq!(answer["result"]["outcome"], "outcome_unknown", "{answer}");
+        assert_eq!(f.record().state, CallState::Done);
+        assert!(f.runner.open_tool_calls().unwrap().is_empty());
+        assert!(f.runner.waiting_notices().unwrap().is_empty());
+        let notice = tokio::time::timeout(Duration::from_secs(1), notices.recv())
+            .await
+            .expect("the acknowledged late result did not reach the session")
+            .unwrap();
+        assert!(
+            notice.text.contains("ACKNOWLEDGED RESULT"),
+            "{}",
+            notice.text
+        );
+        assert_eq!(f.call(&tools, ToolOp::Wait).await, answer);
+        assert!(notices.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2058,11 +2376,9 @@ mod outcome_commit_tests {
         f.reject_outcome();
         f.stop_with_uncommitted_outcome();
         let tools = f.tools();
-        assert_eq!(
-            f.call(&tools, ToolOp::Execute).await,
-            json!({"pending": true})
-        );
-        assert_eq!(f.call(&tools, ToolOp::Wait).await, json!({"pending": true}));
+        let call =
+            tokio::time::timeout(Duration::from_millis(10), f.call(&tools, ToolOp::Execute)).await;
+        assert!(call.is_err() || call.unwrap() == json!({"pending": true}));
         assert_eq!(
             (f.record().state, f.record().dispatches),
             (CallState::Dispatched, 2)

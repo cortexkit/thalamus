@@ -508,9 +508,16 @@ fn tool_result(id: &str, outcome: Outcome) -> Value {
     let mut block = json!({"type": "tool_result", "tool_use_id": id});
     let Outcome::Completed { result } = outcome else {
         block["is_error"] = json!(true);
-        block["content"] = json!(json!(outcome).to_string());
+        let mut outcome = json!(outcome);
+        if outcome["outcome"] == "outcome_unknown" {
+            outcome["message"] = json!(crate::native_tools::OUTCOME_UNKNOWN_MESSAGE);
+        }
+        block["content"] = json!(outcome.to_string());
         return block;
     };
+    if result["isError"] == true {
+        block["is_error"] = json!(true);
+    }
     block["content"] = if let Some(text) = result.as_str().or_else(|| result["output"].as_str()) {
         json!(text)
     } else if let Some(parts) = result["content"].as_array() {

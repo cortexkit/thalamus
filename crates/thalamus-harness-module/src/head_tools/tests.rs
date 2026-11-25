@@ -1360,11 +1360,13 @@ async fn a_withdrawal_that_finds_the_call_ran_or_gets_no_answer_does_not_claim_i
         ),
         (
             Some(json!({"answer": "already_started", "outcome": "unknown"})),
-            json!({"outcome": "outcome_unknown", "code": "withdraw_already_started"}),
+            json!({"outcome": "outcome_unknown", "code": "withdraw_already_started",
+                "message": super::durable::LOST}),
         ),
         (
             None,
-            json!({"outcome": "outcome_unknown", "code": "withdraw_unanswered"}),
+            json!({"outcome": "outcome_unknown", "code": "withdraw_unanswered",
+                "detail": {"cause": "withdraw_unanswered"}, "message": super::durable::LOST}),
         ),
     ]
     .into_iter()

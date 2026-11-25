@@ -540,7 +540,7 @@ impl Call {
             body["preset"] = json!(preset);
         }
         let mut request = std::pin::pin!(
-            route.request(body, run.deadline.saturating_duration_since(Instant::now()))
+            route.request_tool(body, run.deadline.saturating_duration_since(Instant::now()))
         );
         let mut sent = false;
         // Close can take responsibility for withdrawal only once the request has

@@ -650,7 +650,7 @@ fn event(message: &Value) -> Bytes {
 enum End {
     /// Claude Code cancelled the call, or its session was released: nothing is sent.
     Stopped,
-    /// The call's own bound passed: it is stopped, and Claude Code is told so.
+    /// The call's own deadline passed: answer Claude Code before asking the lane to stop.
     Bound,
     /// The lane answered.
     Settled(Value),
@@ -937,14 +937,25 @@ impl Admitted {
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         let mut sent = 0u64;
         let mut step = self.step(CallStep::Start, &call);
+        let keyed = call["call_key"].is_string();
+        let mut may_have_run = keyed && new_key.is_none();
         let end = loop {
             tokio::select! {
                 biased;
                 _ = &mut stopped => break End::Stopped,
                 _ = tokio::time::sleep_until(deadline) => break End::Bound,
                 reply = &mut step => match reply {
-                    Ok(reply) if reply["pending"] == true => step = self.step(CallStep::Wait, &call),
+                    Ok(reply) if reply["pending"] == true => {
+                        may_have_run = keyed;
+                        step = self.step(CallStep::Wait, &call);
+                    }
+                    Ok(reply) if may_have_run && reply["reason"] == "unknown_call" => {
+                        break End::Settled(reply::lost_lane("unknown_call"));
+                    }
                     Ok(reply) => break End::Settled(reply),
+                    Err(reason @ ("shim_unavailable" | "session_missing")) if may_have_run => {
+                        break End::Settled(reply::lost_lane(reason));
+                    }
                     Err(reason) => break End::Settled(json!({"accepted": false, "reason": reason})),
                 },
                 _ = ticks.tick() => {
@@ -972,8 +983,14 @@ impl Admitted {
                 let _ = self.tools.step(CallStep::Stop, &call).await;
             }
             End::Bound => {
+                let final_result = if keyed {
+                    reply::result(&reply::lost_lane("deadline"), &tool)
+                } else {
+                    reply::refusal("deadline")
+                };
+                let _ = frames.try_send(event(&rpc_result(&id, final_result)));
+                drop(frames);
                 let _ = self.tools.step(CallStep::Stop, &call).await;
-                let _ = frames.try_send(event(&rpc_result(&id, reply::refusal("deadline"))));
             }
             End::Settled(answer) => {
                 let _ = frames.try_send(event(&rpc_result(&id, reply::result(&answer, &tool))));

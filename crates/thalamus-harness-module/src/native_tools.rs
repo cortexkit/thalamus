@@ -35,6 +35,12 @@ pub fn empty_catalog() -> Value {
     json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})
 }
 pub const DISCOVERY_MS: u64 = 30_000;
+pub(crate) const OUTCOME_UNKNOWN_MESSAGE: &str =
+    "this call may have run; check its effects before repeating it";
+
+fn unknown_message() -> String {
+    OUTCOME_UNKNOWN_MESSAGE.into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -55,6 +61,10 @@ pub enum Outcome {
     Cancelled,
     OutcomeUnknown {
         code: String,
+        #[serde(default = "unknown_message")]
+        message: String,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        detail: Value,
     },
     /// The head tool lane must recover this call after the announced reconnect: from a
     /// result the provider kept for it, or by sending it again when the tool is safe to repeat.
@@ -63,6 +73,14 @@ pub enum Outcome {
     SessionScopeMissing,
 }
 impl Outcome {
+    pub(crate) fn unknown(code: impl Into<String>, detail: Value) -> Self {
+        Self::OutcomeUnknown {
+            code: code.into(),
+            message: unknown_message(),
+            detail,
+        }
+    }
+
     fn unavailable_for(module_id: &str) -> Self {
         Self::ProviderUnavailable {
             provider: module_id.into(),
@@ -134,6 +152,17 @@ impl OpenSessionError {
 #[async_trait]
 pub trait Route: Send + Sync {
     async fn request(&self, body: Value, timeout: Duration) -> Result<Value, Outcome>;
+    /// Execute a tool rather than issuing a control request on the route.
+    async fn request_tool(&self, body: Value, timeout: Duration) -> Result<Value, Outcome> {
+        self.request(body, timeout)
+            .await
+            .map_err(|outcome| match outcome {
+                Outcome::DeadlineExceeded => {
+                    Outcome::unknown("deadline_exceeded", json!({"cause": "deadline"}))
+                }
+                other => other,
+            })
+    }
     async fn close(&self);
     fn is_closed(&self) -> bool {
         false
@@ -481,7 +510,8 @@ pub struct ProviderNotice {
 mod call_yield;
 pub(crate) mod late_events;
 pub(crate) use call_yield::{
-    deliver_late_notice, hand_back, HandedBack, NoticeDone, PERSON_MESSAGE, URGENT_NOTICE,
+    deliver_late_notice, deliver_uncertain_notice, hand_back, HandedBack, NoticeDone,
+    PERSON_MESSAGE, URGENT_NOTICE,
 };
 
 /// List call `call_key` of session `session`, sent to `module_id` on `route`, as a waiting
@@ -566,10 +596,12 @@ pub(crate) struct CallIdentity<'a> {
     pub call_key: &'a str,
     pub record: Option<&'a DispatchRecorder<'a>>,
     /// The call's durable record, when the caller keeps one (`head_tools`).
-    pub log: Option<&'a dyn CallLog>,
+    pub log: Option<Arc<dyn CallLog>>,
     /// A stop accepted since the host first claimed this key, even before the lane existed.
     pub cancelled: Option<&'a std::sync::Mutex<bool>>,
     pub upgrade: Option<&'a crate::runner::daemon_upgrade::Upgrade>,
+    /// Released when the host's answer is published, before sending a late notice.
+    pub late_ready: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// A call's durable record, as the lane running the call updates it.
@@ -594,10 +626,11 @@ pub(crate) trait CallLog: Send + Sync {
     }
 }
 
-/// Budget per request, and limit on transient refusals before the provider accepts
-/// the withdrawal. An accepted withdrawal has no attempt limit.
+/// Budget per request and limits on withdrawal reconciliation.
 pub(crate) const WITHDRAW_BUDGET: Duration = Duration::from_secs(10);
 const WITHDRAW_ATTEMPTS: u32 = 3;
+const WITHDRAW_PENDING_ATTEMPTS: u32 = 8;
+pub(crate) const WITHDRAW_GRACE: Duration = Duration::from_millis(RELAY_MARGIN_MS);
 
 /// Send one withdrawal, closing a route opened just for this request.
 pub(crate) async fn withdraw_once(
@@ -619,8 +652,8 @@ pub(crate) fn withdraw_body(arguments: WithdrawArguments) -> Value {
 }
 
 /// Ask for a call's withdrawal on its existing route, or open one to the same provider
-/// under the call's scope. After `withdraw_pending`, keep asking until an answer or
-/// terminal refusal, even if the route goes away in the meantime.
+/// under the call's scope. A pending withdrawal gets more attempts than a transient
+/// refusal, but cannot hold a reconciliation task open forever.
 pub(crate) async fn request_withdraw<
     F: std::future::Future<Output = Result<OpenedRoute, Outcome>>,
 >(
@@ -635,10 +668,11 @@ pub(crate) async fn request_withdraw<
     let mut backoff_ms = 1_000;
     let mut route = route;
     loop {
-        if !*pending {
-            attempts += 1;
-        }
-        let sent = withdraw_once(route, open(), body.clone()).await;
+        attempts += 1;
+        let sent =
+            tokio::time::timeout(WITHDRAW_BUDGET, withdraw_once(route, open(), body.clone()))
+                .await
+                .unwrap_or(Err(Outcome::DeadlineExceeded));
         match sent {
             Ok(answer) => return Ok(answer),
             Err(Outcome::ProviderError {
@@ -656,9 +690,13 @@ pub(crate) async fn request_withdraw<
                         None,
                     ).await;
                 }
+                if attempts >= WITHDRAW_PENDING_ATTEMPTS {
+                    break;
+                }
                 tokio::time::sleep_until(next).await;
             }
             Err(Outcome::ProviderError { code, .. }) if !is_transient(&code) => return Err(code),
+            Err(_) if *pending && attempts >= WITHDRAW_PENDING_ATTEMPTS => break,
             Err(
                 Outcome::DeadlineExceeded
                 | Outcome::OutcomeUnknown { .. }
@@ -682,6 +720,9 @@ pub(crate) async fn request_withdraw<
             backoff_ms = (backoff_ms * 2).min(60_000);
         }
     }
+    tracing::warn!(target: "native_tools", call_key = %body["arguments"]["call_key"], attempts,
+        "the provider never settled the withdrawal; giving up");
+    Err(WITHDRAW_PENDING.to_owned())
 }
 
 /// Relays may wrap the answer body in `result`. A completed answer's own `result`
@@ -728,23 +769,19 @@ pub(crate) async fn finish_withdrawal(
                 Ok(Err(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. })) => {
                     Outcome::Cancelled
                 }
-                Ok(Err(WithdrawAnswer::AlreadyStarted { .. })) => Outcome::OutcomeUnknown {
-                    code: "withdraw_already_started".into(),
-                },
-                Ok(Err(WithdrawAnswer::UnknownCall)) => Outcome::OutcomeUnknown {
-                    code: "withdraw_unknown_call".into(),
-                },
-                _ => Outcome::OutcomeUnknown {
-                    code: "withdraw_unclassified".into(),
-                },
+                Ok(Err(WithdrawAnswer::AlreadyStarted { .. })) => {
+                    Outcome::unknown("withdraw_already_started", Value::Null)
+                }
+                Ok(Err(WithdrawAnswer::UnknownCall)) => {
+                    Outcome::unknown("withdraw_unknown_call", Value::Null)
+                }
+                _ => Outcome::unknown("withdraw_unclassified", Value::Null),
             };
             (answer.clone(), outcome)
         }
         Err(why) => (
             json!({"unanswered": why}),
-            Outcome::OutcomeUnknown {
-                code: "withdraw_unanswered".into(),
-            },
+            Outcome::unknown("withdraw_unanswered", json!({"cause": why})),
         ),
     };
     let outcome = bound(outcome);
@@ -1175,8 +1212,8 @@ fn same_late_source(a: &Arc<dyn LateSource>, b: &Arc<dyn LateSource>) -> bool {
 /// Why one read of a late-results feed through one source failed.
 #[derive(Debug)]
 pub(crate) struct LateReadError {
-    /// The failure as a tool call's outcome, for callers that only need that.
-    outcome: Outcome,
+    /// The tool outcome for diagnostics, boxed to keep the feed's error path small.
+    outcome: Box<Outcome>,
     /// `open` when the route to the provider could not be opened, `read` when the
     /// request on it failed.
     stage: &'static str,
@@ -1187,7 +1224,9 @@ pub(crate) struct LateReadError {
 impl From<Outcome> for LateReadError {
     fn from(outcome: Outcome) -> Self {
         let code = match &outcome {
-            Outcome::ProviderError { code, .. } | Outcome::OutcomeUnknown { code } => code.clone(),
+            Outcome::ProviderError { code, .. } | Outcome::OutcomeUnknown { code, .. } => {
+                code.clone()
+            }
             Outcome::ProviderUnavailable { .. } => "provider_unavailable".into(),
             Outcome::DeadlineExceeded => "deadline_exceeded".into(),
             Outcome::Cancelled => "cancelled".into(),
@@ -1195,7 +1234,7 @@ impl From<Outcome> for LateReadError {
             Outcome::Completed { .. } | Outcome::UpgradeCutoff => "unexpected_outcome".into(),
         };
         Self {
-            outcome,
+            outcome: Box::new(outcome),
             stage: "read",
             code,
         }
@@ -2183,14 +2222,17 @@ impl LateFeed {
     }
 }
 
-fn held_result(entry: &cortexkit_role_tool_provider::late_results::LateEntry) -> Option<Value> {
-    let text = match entry.kind.as_str() {
-        "result" => return Some(entry.result.clone().unwrap_or_else(|| json!({"content":[{"type":"text","text":format!("The provider retained only the call outcome: {}.", entry.outcome.as_deref().unwrap_or("unknown"))}]}))),
-        "not_started" => "The call never ran.",
-        "expired" => "The call's answer expired.",
-        _ => return None,
-    };
-    Some(json!({"content":[{"type":"text","text":text}],"isError":true}))
+fn held_result(entry: &cortexkit_role_tool_provider::late_results::LateEntry) -> Option<Outcome> {
+    match entry.kind.as_str() {
+        "result" => Some(Outcome::Completed {
+            result: entry.result.clone().unwrap_or_else(|| json!({"content":[{"type":"text","text":format!("The provider retained only the call outcome: {}.", entry.outcome.as_deref().unwrap_or("unknown"))}]})),
+        }),
+        "not_started" => Some(Outcome::Completed {
+            result: json!({"content":[{"type":"text","text":"The call never ran."}],"isError":true}),
+        }),
+        "expired" => Some(Outcome::unknown("result_lost", json!({"cause": "expired"}))),
+        _ => None,
+    }
 }
 
 /// The late result stored for held call `call_key` from `provider`, if one is: only that
@@ -2203,7 +2245,7 @@ pub(crate) fn stored_late_result(
     call_key: &str,
     scope: &crate::management::SessionScope,
     carrier: &str,
-) -> Option<Value> {
+) -> Option<Outcome> {
     let stored = ledger
         .lock()
         .ok()
@@ -2216,7 +2258,7 @@ pub(crate) fn matching_late_result(
     stored: &[String],
     scope: &crate::management::SessionScope,
     carrier: &str,
-) -> Option<Value> {
+) -> Option<Outcome> {
     let owner = match &scope.owner {
         subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
         _ => String::new(),
@@ -2526,6 +2568,7 @@ impl Lane {
                 log: None,
                 cancelled: None,
                 upgrade: None,
+                late_ready: None,
             },
             args,
         )
@@ -2579,7 +2622,10 @@ impl OwnerLane {
     ) -> Value {
         let result = self.await_held_result(route, session, call_id).await;
         self.forget_late(call_id);
-        result
+        match result {
+            Outcome::Completed { result } => result,
+            other => json!(other),
+        }
     }
     /// Withdraw held call `call_id` from its provider with `tool.withdraw`, as a stop of a
     /// call whose first reply held it must be (tool-provider §5): the held reply was the
@@ -2591,30 +2637,56 @@ impl OwnerLane {
     /// call stopped, and the call ends `outcome_unknown`. The answer is recorded with
     /// the call when the caller keeps a record of it.
     async fn withdraw(
-        &self,
+        self: &Arc<Self>,
         route: &Arc<dyn Route>,
         session: &SessionHandle,
         tool: &CatalogTool,
-        call_id: &str,
-        log: Option<&dyn CallLog>,
+        identity: &CallIdentity<'_>,
+        deadline: tokio::time::Instant,
+        target: NoticeTarget,
     ) -> Outcome {
-        let mut pending = false;
-        let reply = request_withdraw(
-            Some(route),
-            || self.open_for(session),
-            WithdrawArguments::new(call_id),
-            &mut pending,
-            log,
-        )
-        .await;
+        let owner = self.clone();
+        let (call, opened, handle, log) = (
+            identity.call_key.to_owned(),
+            route.clone(),
+            session.clone(),
+            identity.log.clone(),
+        );
+        let mut withdrawal = tokio::spawn(async move {
+            request_withdraw(
+                Some(&opened),
+                || owner.open_for(&handle),
+                WithdrawArguments::new(call),
+                &mut false,
+                log.as_deref(),
+            )
+            .await
+        });
+        let reply = match tokio::time::timeout_at(deadline + WITHDRAW_GRACE, &mut withdrawal).await
+        {
+            Ok(reply) => reply.unwrap_or_else(|_| Err("withdraw_task_lost".into())),
+            Err(_) => {
+                self.watch_late(route, session, tool, identity, target, Some(withdrawal));
+                return Outcome::unknown(
+                    "withdraw_unanswered",
+                    json!({"cause": "withdraw_deadline"}),
+                );
+            }
+        };
+        let call_id = identity.call_key;
+        let log = identity.log.as_deref();
         let outcome = finish_withdrawal(reply, log, |outcome| bounded(tool, outcome)).await;
+        let unknown = matches!(outcome, Outcome::OutcomeUnknown { .. });
+        if unknown {
+            self.watch_late(route, session, tool, identity, target, None);
+        }
         self.held
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(call_id);
         // A result the provider kept before the withdrawal stays stored for the caller's
         // record to take ([`CallLog::late`]); with no record it goes now.
-        if log.is_none() {
+        if log.is_none() && !unknown {
             self.forget_late(call_id);
         }
         outcome
@@ -2634,7 +2706,7 @@ impl OwnerLane {
         route: &Arc<dyn Route>,
         session: &SessionHandle,
         call_id: &str,
-    ) -> Value {
+    ) -> Outcome {
         let waiter = late_feed(&self.ledger, &self.module_id).wait(
             call_id,
             Arc::new(RouteSource {
@@ -2662,6 +2734,59 @@ impl OwnerLane {
             }
             waiter.woken().await;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn watch_late(
+        &self,
+        route: &Arc<dyn Route>,
+        session: &SessionHandle,
+        tool: &CatalogTool,
+        identity: &CallIdentity<'_>,
+        target: NoticeTarget,
+        withdrawal: Option<tokio::task::JoinHandle<Result<Value, String>>>,
+    ) {
+        let source = self.late_results.then(|| {
+            Arc::new(RouteSource {
+                route: Some(route.clone()),
+                provider: self.provider.clone(),
+                module_id: self.module_id.clone(),
+                bind: tool_bind(&session.native_id.0, Some(&self.bind)),
+                scope: self.scope.clone(),
+            }) as Arc<dyn LateSource>
+        });
+        if source.is_none() && withdrawal.is_none() {
+            return;
+        }
+        let call = HandedBack {
+            call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
+                &self.carrier,
+                identity.call_key,
+            ),
+            provider: self.module_id.clone(),
+            tool: tool.name.clone(),
+            scope: self.scope.clone(),
+        };
+        let withdrawal_result = async move {
+            if let Some(withdrawal) = withdrawal {
+                if let Ok(Ok(reply)) = withdrawal.await {
+                    if let Ok(Ok(outcome)) =
+                        WithdrawAnswer::decode(withdraw_answer_body(&reply)).map(withdraw_result)
+                    {
+                        return outcome;
+                    }
+                }
+            }
+            std::future::pending().await
+        };
+        tokio::spawn(call_yield::deliver_uncertain_notice(
+            self.ledger.clone(),
+            call,
+            source,
+            target,
+            identity.late_ready.clone(),
+            withdrawal_result,
+        ));
     }
     fn freeze(
         context: OwnerContext,
@@ -2836,7 +2961,7 @@ impl OwnerLane {
                 )
             });
         let generation = identity.upgrade.map(|upgrade| upgrade.generation());
-        let mut outbound = route.request(body, budget);
+        let mut outbound = route.request_tool(body, budget);
         let mut started = false;
         let send = std::future::poll_fn(|cx| {
             if !started {
@@ -2882,7 +3007,14 @@ impl OwnerLane {
             ended = reply.is_some(), "a call's request ended");
         let result = match reply {
             None => Err(Outcome::Cancelled),
-            Some(Ok(Err(Outcome::OutcomeUnknown { .. })))
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err(Outcome::unknown(
+                "deadline_exceeded",
+                json!({"cause": "deadline"}),
+            )),
+        };
+        let result = match result {
+            Err(Outcome::OutcomeUnknown { .. })
                 if identity
                     .upgrade
                     .zip(generation)
@@ -2890,8 +3022,7 @@ impl OwnerLane {
             {
                 Err(Outcome::UpgradeCutoff)
             }
-            Some(Ok(result)) => result,
-            Some(Err(_)) => Err(Outcome::DeadlineExceeded),
+            other => other,
         };
         ToolReply {
             result,
@@ -2901,7 +3032,7 @@ impl OwnerLane {
     }
 
     pub async fn execute(
-        &self,
+        self: &Arc<Self>,
         runner: impl Into<NoticeTarget>,
         session: SessionHandle,
         name: &str,
@@ -2962,6 +3093,7 @@ impl OwnerLane {
         } else {
             let pin = tool.schema_pin().encode().expect("validated frozen pin");
             let budget = Duration::from_millis(Self::deadline(tool, &args));
+            let deadline = tokio::time::Instant::now() + budget;
             if identity
                 .record
                 .is_some_and(|record| record(&self.module_id, &pin).is_err())
@@ -2986,7 +3118,7 @@ impl OwnerLane {
                         tool,
                         &identity,
                         body.clone(),
-                        budget,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
                         &mut cancelled,
                     )
                     .await;
@@ -2997,30 +3129,35 @@ impl OwnerLane {
                 }
                 // The daemon refused before forwarding the request. Only that refusal
                 // permits another sending under the original key.
-                self.forget_route(&route).await;
+                let original = reply;
                 if retried {
-                    break reply;
+                    self.forget_route(&route).await;
+                    break original;
                 }
                 let reopened = async {
+                    self.forget_route(&route).await;
                     if let Some(upgrade) = identity.upgrade {
-                        upgrade.wait_clear().await;
+                        if !upgrade.wait_clear(deadline).await {
+                            return None;
+                        }
                     }
-                    self.execution_route(session.clone()).await
+                    Some(self.execution_route(session.clone()).await)
                 };
                 let reopened = tokio::select! {
                     biased;
-                    _ = &mut cancelled => Err(Outcome::Cancelled),
-                    reopened = reopened => reopened,
+                    _ = &mut cancelled => Some(Err(Outcome::Cancelled)),
+                    reopened = tokio::time::timeout_at(deadline, reopened) => reopened.ok().flatten(),
                 };
                 match reopened {
-                    Ok(open) => {
+                    Some(Ok(open)) if tokio::time::Instant::now() < deadline => {
                         route = open;
                         retried = true;
                     }
-                    Err(outcome) => {
+                    Some(Err(outcome)) => {
                         self.leave(call_id);
                         return outcome;
                     }
+                    _ => break original,
                 }
             };
             match result {
@@ -3036,7 +3173,7 @@ impl OwnerLane {
                             &session,
                             tool,
                             call_id,
-                            identity.log,
+                            identity.log.as_deref(),
                             &result,
                         )
                         .await
@@ -3045,7 +3182,7 @@ impl OwnerLane {
                         // request, so the stop reaches the call only by withdrawing it.
                         match held_reason(tool, value) {
                             Some(_) => {
-                                self.withdraw(&route, &session, tool, call_id, identity.log)
+                                self.withdraw(&route, &session, tool, &identity, deadline, target)
                                     .await
                             }
                             None => Outcome::Cancelled,
@@ -3061,23 +3198,29 @@ impl OwnerLane {
                                 crate::now().0,
                             ),
                         );
-                        if let Some(log) = identity.log {
+                        if let Some(log) = &identity.log {
                             log.held();
                         }
                         tokio::select! {
                             biased;
                             // The held reply ended the request, so a CANCEL no longer
                             // reaches the call: it is withdrawn.
-                            _ = &mut cancelled => self.withdraw(&route, &session, tool, call_id, identity.log).await,
-                            result = self.await_held_result(&route, &session, call_id) => {
-                                let outcome = bounded(tool, Outcome::Completed { result });
-                                match identity.log {
-                                    // Recorded with the call, in the write that takes
-                                    // the feed's stored entries for it.
-                                    Some(log) => log.late(&outcome),
-                                    None => self.forget_late(call_id),
+                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target).await,
+                            result = tokio::time::timeout_at(deadline, self.await_held_result(&route, &session, call_id)) => {
+                                match result {
+                                    Ok(outcome) => {
+                                        let outcome = bounded(tool, outcome);
+                                        match &identity.log {
+                                            Some(log) => log.late(&outcome),
+                                            None => self.forget_late(call_id),
+                                        }
+                                        outcome
+                                    }
+                                    Err(_) => {
+                                        self.watch_late(&route, &session, tool, &identity, target, None);
+                                        Outcome::unknown("deadline_exceeded", json!({"cause": "held_deadline"}))
+                                    }
                                 }
-                                outcome
                             }
                         }
                     } else {
@@ -3085,6 +3228,10 @@ impl OwnerLane {
                     }
                 }
                 Err(_) if stopped => Outcome::Cancelled,
+                Err(outcome @ Outcome::OutcomeUnknown { .. }) => {
+                    self.watch_late(&route, &session, tool, &identity, target, None);
+                    outcome
+                }
                 Err(outcome) => outcome,
             }
         };

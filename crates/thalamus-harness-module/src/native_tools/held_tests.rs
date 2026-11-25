@@ -77,7 +77,7 @@ async fn applying_each_late_kind_drops_the_held_call() {
     for (kind, expected) in [
         ("result", "late answer"),
         ("not_started", "never ran"),
-        ("expired", "answer expired"),
+        ("expired", OUTCOME_UNKNOWN_MESSAGE),
     ] {
         let (_root, ledger) = tests::freeze_ledger();
         let lane = Lane::freeze(
@@ -116,10 +116,15 @@ async fn applying_each_late_kind_drops_the_held_call() {
         };
         let route: Arc<dyn Route> = Arc::new(Settled { kind: kind.into() });
         let result = entry.await_held(&route, &session, "held-call").await;
-        assert!(result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(expected));
+        if kind == "expired" {
+            assert_eq!(result["outcome"], "outcome_unknown");
+            assert_eq!(result["message"], expected);
+        } else {
+            assert!(result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected));
+        }
         assert!(lane.held_calls().is_empty());
     }
 }

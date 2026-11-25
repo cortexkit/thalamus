@@ -350,7 +350,7 @@ pub(crate) async fn deliver_late_notice(
         waiter.woken().await;
     };
     drop(waiter);
-    let outcome = bounded_late(Outcome::Completed { result });
+    let outcome = bounded_late(result);
     let notice = ProviderNotice {
         send_id: format!("call_yield:{key}"),
         text: notice_text(&call.tool, &key, &outcome),
@@ -369,22 +369,72 @@ pub(crate) async fn deliver_late_notice(
     }
 }
 
+/// An unknown answer settles the call, but a later provider result is still useful to
+/// the session. Do not keep a feed route or a session alive indefinitely to get it.
+pub(crate) async fn deliver_uncertain_notice(
+    ledger: SharedLedger,
+    call: HandedBack,
+    source: Option<Arc<dyn LateSource>>,
+    target: NoticeTarget,
+    ready: Option<Arc<tokio::sync::Notify>>,
+    withdrawal: impl std::future::Future<Output = Outcome>,
+) {
+    const NOTICE_WINDOW: Duration = Duration::from_secs(300);
+    let key = &call.call.call_key;
+    let deliver = async {
+        let from_feed = async {
+            let waiter = source.map(|source| late_waiter(&ledger, &call.provider, key, source));
+            loop {
+                if let Some(result) = stored_late_result(
+                    &ledger,
+                    &call.provider,
+                    key,
+                    &call.scope,
+                    &call.call.carrier,
+                ) {
+                    return result;
+                }
+                if let Some(waiter) = &waiter {
+                    waiter.woken().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        let outcome = tokio::select! {
+            outcome = from_feed => outcome,
+            outcome = withdrawal => outcome,
+        };
+        if let Some(ready) = ready {
+            ready.notified().await;
+        }
+        let (_, body) = notice_content(&bounded_late(outcome));
+        let notice = ProviderNotice {
+            send_id: format!("late_tool_result:{key}"),
+            text: format!("[LATE TOOL RESULT]\nThe `{}` call {key} was answered as outcome_unknown. The provider later reported:\n\n{body}", call.tool),
+            wakes: true,
+        };
+        if target.send(&call.provider, &notice).await {
+            if let Ok(mut ledger) = ledger.lock() {
+                let _ = ledger.forget_late(&call.provider, key);
+            }
+        } else {
+            tracing::warn!(target: "native_tools", provider = %call.provider, call_key = %key,
+                "the session refused the late tool result notice");
+        }
+    };
+    if tokio::time::timeout(NOTICE_WINDOW, deliver).await.is_err() {
+        tracing::warn!(target: "native_tools", provider = %call.provider, call_key = %key,
+            "the late tool result notice window ended; giving up");
+    }
+}
+
 /// The notice text a handed-back call's late result reaches the model with. It names the
 /// call and says the work went on, so the model doesn't start the same work again. The
 /// reason the call was handed back is not kept with it, so the text says only that a new
 /// message went in, which is true of either reason.
 pub(crate) fn notice_text(tool: &str, call_key: &str, outcome: &Outcome) -> String {
-    let (failed, body) = match outcome {
-        Outcome::Completed { result } => {
-            let body = result.get("result").unwrap_or(result);
-            (body["isError"] == true, content_text(body))
-        }
-        Outcome::ProviderError { message, .. } => (true, message.clone()),
-        other => (
-            true,
-            serde_json::to_string(other).unwrap_or_else(|_| "The call failed.".to_owned()),
-        ),
-    };
+    let (failed, body) = notice_content(outcome);
     let ending = if failed {
         "has now ended with an error:"
     } else {
@@ -395,6 +445,20 @@ pub(crate) fn notice_text(tool: &str, call_key: &str, outcome: &Outcome) -> Stri
          back early so a new message could go in. It kept running, and {ending}\n\n\
          {body}\n</system-reminder>"
     )
+}
+
+fn notice_content(outcome: &Outcome) -> (bool, String) {
+    match outcome {
+        Outcome::Completed { result } => {
+            let body = result.get("result").unwrap_or(result);
+            (body["isError"] == true, content_text(body))
+        }
+        Outcome::ProviderError { message, .. } => (true, message.clone()),
+        other => (
+            true,
+            serde_json::to_string(other).unwrap_or_else(|_| "The call failed.".to_owned()),
+        ),
+    }
 }
 
 /// A result's content as text: its text parts joined by newlines, each other part named
