@@ -1662,6 +1662,17 @@ impl Runner {
             {
                 continue;
             }
+            // Do not settle an unfinished offer or let a later prompt pass it. A
+            // receipt past acceptance can still be read while the host call finishes:
+            // the host may need an observation to serve the model's first step.
+            if self.delivery_offer_in_flight(&send.delivery_id)
+                && self
+                    .receipts
+                    .record(&DeliveryId(send.delivery_id.clone()))?
+                    .is_none_or(|receipt| receipt.state == ReceiptState::Accepted)
+            {
+                break;
+            }
             if let Some(ordered) = send.ordered.as_mut().filter(|_| send.delivery.is_empty()) {
                 if ordered.expires_at_ms.is_some_and(|at| now >= at) {
                     send.state = SendState::Expired;
@@ -1961,9 +1972,19 @@ impl Runner {
                         // The host claims the delivery before its model loop sees it, so a
                         // steer requeued meanwhile (its run ended) is withdrawn, never
                         // handed. Once offered, it is not offered again.
-                        let handed = self
-                            .session_io(session_ref, guard, host.hand_over(&session.key, request))
-                            .await?;
+                        let Some(handed) = self
+                            .offer_delivery(
+                                session_ref,
+                                guard,
+                                &session.key,
+                                host.as_ref(),
+                                request,
+                                super::delivery::Offer::Unhanded,
+                            )
+                            .await?
+                        else {
+                            break;
+                        };
                         if matches!(handed, Err(host::HandoverError::HostNotReady)) {
                             host_not_ready = true;
                         }
@@ -2121,14 +2142,20 @@ impl Runner {
                             }
                             send.interrupt_target = None;
                         }
-                        tried = true;
-                        let handed = self
-                            .session_io(
+                        let Some(handed) = self
+                            .offer_delivery(
                                 session_ref,
                                 guard,
-                                self.host_for(&session)?.hand_over(&session.key, request),
+                                &session.key,
+                                self.host_for(&session)?.as_ref(),
+                                request,
+                                super::delivery::Offer::Unrecorded,
                             )
-                            .await?;
+                            .await?
+                        else {
+                            break;
+                        };
+                        tried = true;
                         if matches!(handed, Err(host::HandoverError::HostNotReady)) {
                             host_not_ready = true;
                         }
@@ -2209,7 +2236,7 @@ impl Runner {
                 changed_sends.push(index);
             }
             // A queued send waits in the ledger while a turn runs; offer it again once
-            // the host is idle. The ledger keeps the handoff idempotent.
+            // the host is idle, provided no other pass is still offering it.
             if receipt.state == ReceiptState::Accepted
                 && (state == host::HostState::Idle
                     || (send.delivery == "steer"
@@ -2226,14 +2253,19 @@ impl Runner {
                 {
                     send.routing_checked = Some(send.delivery_id.clone());
                 }
-                let handed = self
-                    .session_io(
+                let Some(handed) = self
+                    .offer_delivery(
                         session_ref,
                         guard,
-                        self.host_for(&session)?
-                            .hand_over(&session.key, receipt.request.clone()),
+                        &session.key,
+                        self.host_for(&session)?.as_ref(),
+                        receipt.request.clone(),
+                        super::delivery::Offer::Unhanded,
                     )
-                    .await?;
+                    .await?
+                else {
+                    break;
+                };
                 if matches!(handed, Err(host::HandoverError::HostNotReady)) {
                     host_not_ready = true;
                 }

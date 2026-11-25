@@ -131,6 +131,61 @@ async fn reply_returns_while_host_deliver_is_blocked_then_the_run_starts() {
 }
 
 #[tokio::test]
+async fn observation_cannot_record_a_competing_handover_outcome() {
+    use crate::runner::SendRecord;
+    use thalamus_harness::{contract::DeliveryId, ledger::ReceiptState};
+
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let (entered, release) = pause_delivery(&f);
+    let reply = f
+        .runner
+        .send(&binding, send("only the owner offers this", "first"))
+        .await
+        .unwrap();
+    entered.await.unwrap();
+    let send: SendRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| {
+            let run: RunRecord = tx.run(reply["run_id"].as_str().unwrap())?.unwrap();
+            tx.send(&run.send_id)
+        })
+        .unwrap()
+        .unwrap();
+    let id = DeliveryId(send.delivery_id);
+
+    // The host has not accepted the owner's offer yet. Any offer made by the
+    // observation would record a permanent refusal for that same delivery.
+    *f.host.not_sent_error.lock().unwrap() = Some("attachment_unreadable".into());
+    tokio::time::timeout(Duration::from_secs(5), f.observe(&reference))
+        .await
+        .expect("observation waited for an in-flight hand-over");
+    let receipt_while_paused = f.runner.receipts.record(&id).unwrap();
+    *f.host.not_sent_error.lock().unwrap() = None;
+    release.send(()).unwrap();
+    handover_finished(&f).await;
+
+    assert!(
+        receipt_while_paused.is_none(),
+        "observation recorded a competing outcome: {:?}",
+        receipt_while_paused.map(|receipt| receipt.state)
+    );
+    let receipt = f.runner.receipts.record(&id).unwrap().unwrap();
+    assert!(matches!(receipt.state, ReceiptState::Landed { .. }));
+    f.observe(&reference).await;
+    let status = f
+        .runner
+        .send_status(&binding, &json!({"send_id": "first"}))
+        .await
+        .unwrap();
+    assert_eq!(status["run_id"], reply["run_id"]);
+    assert_eq!(status["delivered"]["as"], "turn");
+    assert_eq!(prompts(&f, "only the owner offers this"), 1);
+}
+
+#[tokio::test]
 async fn retract_before_ledger_accept_prevents_handoff() {
     let f = fixture();
     let binding = owner();

@@ -4,6 +4,62 @@ use cortexkit_role_llm_runner::{
     delivery_order::{self as order, Boundary, DeliveryOrder, Mode, PlanSender},
     send::{Delivery, SendRequest},
 };
+use thalamus_harness::ledger::{DeliveryRequest, Receipt, ReceiptState};
+
+#[derive(Clone, Copy)]
+pub(super) enum Offer {
+    Unrecorded,
+    Unhanded,
+}
+
+struct DeliveryOffer<'a> {
+    runner: &'a Runner,
+    id: String,
+}
+
+impl Drop for DeliveryOffer<'_> {
+    fn drop(&mut self) {
+        self.runner.delivery_offers.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl Runner {
+    pub(super) fn delivery_offer_in_flight(&self, id: &str) -> bool {
+        self.delivery_offers.lock().unwrap().contains(id)
+    }
+
+    /// Claim the offer before releasing the session lock. A competing pass must not
+    /// infer refusal from a missing receipt while the adapter is still accepting it.
+    pub(super) async fn offer_delivery(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        key: &str,
+        host: &dyn host::Host,
+        request: DeliveryRequest,
+        offer: Offer,
+    ) -> Result<Option<Result<Receipt, host::HandoverError>>, crate::Error> {
+        let id = request.delivery_id.0.clone();
+        if !self.delivery_offers.lock().unwrap().insert(id.clone()) {
+            return Ok(None);
+        }
+        let _flight = DeliveryOffer { runner: self, id };
+        // Preflight can release the session lock too. Check what the ledger holds now,
+        // not what the caller saw before preflight ran.
+        if let Some(receipt) = self
+            .receipts
+            .record(&request.delivery_id)?
+            .filter(|receipt| {
+                matches!(offer, Offer::Unrecorded) || receipt.state != ReceiptState::Accepted
+            })
+        {
+            return Ok(Some(Ok(receipt)));
+        }
+        self.session_io(session_ref, guard, host.hand_over(key, request))
+            .await
+            .map(Some)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct OrderedSend {

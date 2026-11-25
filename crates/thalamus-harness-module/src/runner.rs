@@ -1999,6 +1999,7 @@ pub struct Runner {
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
+    delivery_offers: Mutex<std::collections::BTreeSet<String>>,
     /// The parts each session's signed floor leaves out of a request rendered without a
     /// compaction view, kept while nothing they were read from can change
     /// ([`signed_floor::FloorDrops`]).
@@ -2401,6 +2402,7 @@ impl Runner {
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
+            delivery_offers: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
             message_numbers: Default::default(),
             hook_times: Default::default(),

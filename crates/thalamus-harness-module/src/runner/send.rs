@@ -3056,15 +3056,18 @@ impl Runner {
         {
             // A delivery refusal is not a send refusal: the send is durable and its
             // receipt says what happened.
-            let _ = self
-                .session_io(
+            let _handed = self
+                .offer_delivery(
                     session_ref,
                     guard,
-                    self.host_for(&session)?.hand_over(&session.key, request),
+                    &session.key,
+                    self.host_for(&session)?.as_ref(),
+                    request,
+                    delivery::Offer::Unrecorded,
                 )
                 .await;
             #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
-            if super::crash_hook::handoff_matches(&send_id) {
+            if !matches!(_handed, Ok(None)) && super::crash_hook::handoff_matches(&send_id) {
                 super::crash_hook::wait_after_handoff(&run_id, &send_id).await;
             }
         }
@@ -3166,15 +3169,18 @@ impl Runner {
             {
                 return Ok(());
             }
-            let _ = self
-                .session_io(
+            let _handed = self
+                .offer_delivery(
                     session_ref,
                     &mut guard,
-                    self.host_for(&session)?.hand_over(&session.key, request),
+                    &session.key,
+                    self.host_for(&session)?.as_ref(),
+                    request,
+                    delivery::Offer::Unrecorded,
                 )
                 .await?;
             #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
-            if super::crash_hook::handoff_matches(send_id) {
+            if _handed.is_some() && super::crash_hook::handoff_matches(send_id) {
                 super::crash_hook::wait_after_handoff(&run.run_id, send_id).await;
             }
         }
