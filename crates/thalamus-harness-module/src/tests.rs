@@ -689,6 +689,7 @@ fn manifest_declares_this_runner_to_routing() {
                 "deepseek",
                 "cerebras",
                 "openrouter",
+                "opencode",
                 "opencode-go",
                 "ollama-cloud",
             ]
@@ -724,6 +725,7 @@ fn routing_gateway_declaration_narrows_every_harness() {
         "deepseek",
         "cerebras",
         "openrouter",
+        "opencode",
         "opencode-go",
         "ollama-cloud"
     ]);
@@ -754,6 +756,7 @@ fn routing_gateway_declaration_narrows_every_harness() {
             "explicit_providers": old_providers,
             "starts_sessions": true,
             "capabilities": ["plans", "fork_answer", "submit_tool", "final_text", "output_cap", "one_off"],
+            "exclude": crate::wire::OPENCODE_ZEN_EXCLUDE_FOR_TESTS,
         })
     );
     assert_eq!(

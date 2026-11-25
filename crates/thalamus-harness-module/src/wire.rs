@@ -157,6 +157,7 @@ const OPENCODE2_PROVIDERS: &[&str] = &[
     "deepseek",
     "cerebras",
     "openrouter",
+    "opencode",
     "opencode-go",
     "ollama-cloud",
 ];
@@ -165,6 +166,7 @@ const OPENCODE2_PROVIDERS: &[&str] = &[
 const PI_LIMIT: HarnessLimit = HarnessLimit {
     pairs: &[("anthropic.messages", "oauth")],
     providers: &["anthropic"],
+    exclude: &[],
     starts_sessions: crate::pi_head::PiHeadHost::STARTS_SESSIONS,
     starts_tool_free_sessions:
         <crate::pi_head::PiHeadHost as crate::runner::host::Host>::starts_tool_free_sessions,
@@ -174,14 +176,18 @@ const PI_LIMIT: HarnessLimit = HarnessLimit {
 const CLAUDE_CODE_LIMIT: HarnessLimit = HarnessLimit {
     pairs: &[("anthropic.messages", "oauth"), GATEWAY_PAIR],
     providers: &["anthropic"],
+    exclude: &[],
     starts_sessions: crate::claude_code::host::ClaudeCodeHost::STARTS_SESSIONS,
     starts_tool_free_sessions: <crate::claude_code::host::ClaudeCodeHost as crate::runner::host::Host>::starts_tool_free_sessions,
 };
 
-/// A harness's account limits and whether it starts a session from a send.
+/// A harness's account limits and whether it starts a session from a send. `exclude`
+/// lists route keys (`provider/model`) the harness can't serve although a pair and a
+/// provider above would admit them.
 struct HarnessLimit {
     pairs: &'static [(&'static str, &'static str)],
     providers: &'static [&'static str],
+    exclude: &'static [&'static str],
     starts_sessions: bool,
     starts_tool_free_sessions: fn() -> bool,
 }
@@ -195,6 +201,7 @@ const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
         HarnessLimit {
             pairs: OPENCODE2_PAIRS,
             providers: OPENCODE2_PROVIDERS,
+            exclude: opencode_zen::OPENCODE_ZEN_EXCLUDE,
             starts_sessions: crate::opencode2::Opencode2Host::STARTS_SESSIONS,
             starts_tool_free_sessions: <crate::opencode2::Opencode2Host as crate::runner::host::Host>::starts_tool_free_sessions,
         },
@@ -207,6 +214,8 @@ const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
 pub(crate) const PI_PAIRS_FOR_TESTS: &[(&str, &str)] = PI_LIMIT.pairs;
 #[cfg(test)]
 pub(crate) const OPENCODE2_PAIRS_FOR_TESTS: &[(&str, &str)] = OPENCODE2_PAIRS;
+#[cfg(test)]
+pub(crate) const OPENCODE_ZEN_EXCLUDE_FOR_TESTS: &[&str] = opencode_zen::OPENCODE_ZEN_EXCLUDE;
 
 /// The harnesses routing may select this runner for: OpenCode 2, the default; Pi heads,
 /// whose relay lives in the Pi extension; and Claude Code, whose gateway asks routing for
@@ -254,12 +263,15 @@ fn routing_declarations(
             if cfg!(feature = "test-support") && (limit.starts_tool_free_sessions)() {
                 groups.push(cortexkit_role_llm_runner::capabilities::NO_TOOLS);
             }
-            let entry = serde_json::json!({
+            let mut entry = serde_json::json!({
                 "pairs": pair_values(limit.pairs),
                 "explicit_providers": limit.providers,
                 "starts_sessions": limit.starts_sessions,
                 "capabilities": routing_capabilities(&groups, limit.starts_sessions),
             });
+            if !limit.exclude.is_empty() {
+                entry["exclude"] = serde_json::json!(limit.exclude);
+            }
             ((*harness).to_owned(), entry)
         })
         .collect();
@@ -954,6 +966,7 @@ pub async fn run(connection_file_path: PathBuf, user_path: PathBuf) -> Result<()
 
 mod config_gate;
 pub(crate) mod disabled_hosts;
+mod opencode_zen;
 mod registration;
 mod stream_services;
 #[cfg(feature = "test-support")]

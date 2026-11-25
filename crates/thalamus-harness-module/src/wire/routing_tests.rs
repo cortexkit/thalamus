@@ -91,10 +91,18 @@ fn routing_harness_limits_pin_opencode2_only() {
                 {"wire_api": "google.code_assist", "auth_method": "antigravity"},
             ],
             "explicit_providers": [
-                "anthropic", "openai", "google", "deepseek", "cerebras", "openrouter", "opencode-go", "ollama-cloud",
+                "anthropic", "openai", "google", "deepseek", "cerebras", "openrouter", "opencode", "opencode-go", "ollama-cloud",
             ],
+            "exclude": super::opencode_zen::OPENCODE_ZEN_EXCLUDE,
         }})
     );
+    // The Zen exclude keeps the free Chat Completions models and drops the paid ones and
+    // the free ones OpenCode drives with another wire API, which go out without a key.
+    let exclude = super::opencode_zen::OPENCODE_ZEN_EXCLUDE;
+    assert!(exclude.contains(&"opencode/gpt-6.2-sol"));
+    assert!(exclude.contains(&"opencode/minimax-m3-free"));
+    assert!(!exclude.contains(&"opencode/deepseek-v4.1-flash-free"));
+    assert!(exclude.iter().all(|route| route.starts_with("opencode/")));
 }
 
 #[tokio::test]
@@ -140,10 +148,14 @@ async fn routing_hello_runner_entry_bytes() {
         );
         // Keep the bytes from the frame rather than reserializing the parsed object.
         let raw = &tail[..stream.byte_offset()];
+        // Record before comparing, so a deliberate change can be recorded and then checked.
+        if let Some(output) = std::env::var_os("THALAMUS_RECORD_ROUTING_RUNNER") {
+            std::fs::write(PathBuf::from(output).join(name), raw).unwrap();
+        }
         #[cfg(unix)]
         if harnesses.is_none() {
             let shipping =
-                include_str!("../../test-vectors/routing-pi-limits-v1/all-harnesses.json");
+                include_str!("../../test-vectors/routing-opencode-zen-v1/all-harnesses.json");
             if cfg!(feature = "test-support") {
                 let mut expected: Value = serde_json::from_str(shipping).unwrap();
                 expected["harness_limits"]["pi"]["capabilities"]
@@ -154,9 +166,6 @@ async fn routing_hello_runner_entry_bytes() {
             } else {
                 assert_eq!(raw, shipping);
             }
-        }
-        if let Some(output) = std::env::var_os("THALAMUS_RECORD_ROUTING_RUNNER") {
-            std::fs::write(PathBuf::from(output).join(name), raw).unwrap();
         }
     }
 }
