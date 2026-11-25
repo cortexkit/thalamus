@@ -50,7 +50,6 @@ fn pi_describe_lists_exactly_the_head_groups() {
         panic!("Pi describe is invalid: {problems:?}");
     }
     let declared = [
-        #[cfg(feature = "test-support")]
         "plan_notes",
         "head_sender",
         "turn_directives",
@@ -63,9 +62,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "user_commands",
         "streaming",
         "retention",
-        #[cfg(feature = "test-support")]
         "max_steps",
-        #[cfg(feature = "test-support")]
         "max_output_tokens",
         "plans",
         "adopt",

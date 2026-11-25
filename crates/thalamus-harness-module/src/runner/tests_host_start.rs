@@ -66,12 +66,7 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
             "opencode2-cleared",
             describe_opencode2_with(true).to_string(),
         ),
-        // A test build also declares Pi's groups still waiting on the sign-in plugin
-        // (`plan_notes`, `max_steps`, `max_output_tokens`), so Pi's pins run only in the
-        // shipping build, whose bytes they record.
-        #[cfg(not(feature = "test-support"))]
         ("pi", describe_pi_with(false).to_string()),
-        #[cfg(not(feature = "test-support"))]
         ("pi-cleared", describe_pi_with(true).to_string()),
         ("claude-code", describe_claude_code().to_string()),
         ("fallback", describe().to_string()),

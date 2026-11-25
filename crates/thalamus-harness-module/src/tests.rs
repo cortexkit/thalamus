@@ -776,12 +776,16 @@ fn routing_gateway_declaration_narrows_every_harness() {
 }
 
 fn pi_routing_capabilities() -> Vec<&'static str> {
-    let mut expected = vec!["plans", "fork_answer", "submit_tool", "final_text"];
-    if cfg!(feature = "test-support") {
-        expected.push("output_cap");
-        if cfg!(unix) {
-            expected.push("one_off");
-        }
+    let mut expected = vec![
+        "plans",
+        "fork_answer",
+        "submit_tool",
+        "final_text",
+        "output_cap",
+    ];
+    // Only a test build declares tool-free sessions on Pi (`routing_declarations`).
+    if cfg!(feature = "test-support") && cfg!(unix) {
+        expected.push("one_off");
     }
     expected
 }

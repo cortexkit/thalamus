@@ -143,13 +143,13 @@ async fn routing_hello_runner_entry_bytes() {
         #[cfg(unix)]
         if harnesses.is_none() {
             let shipping =
-                include_str!("../../test-vectors/routing-pi-structured-v1/all-harnesses.json");
+                include_str!("../../test-vectors/routing-pi-limits-v1/all-harnesses.json");
             if cfg!(feature = "test-support") {
                 let mut expected: Value = serde_json::from_str(shipping).unwrap();
                 expected["harness_limits"]["pi"]["capabilities"]
                     .as_array_mut()
                     .unwrap()
-                    .extend([json!("output_cap"), json!("one_off")]);
+                    .push(json!("one_off"));
                 assert_eq!(runner, expected);
             } else {
                 assert_eq!(raw, shipping);

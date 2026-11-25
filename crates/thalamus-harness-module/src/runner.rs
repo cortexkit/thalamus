@@ -343,12 +343,8 @@ pub const OPS: &[&str] = &[
 /// checks at attach. Reads serve the apps and Magic Context; run and send status let
 /// any owner follow a turn.
 pub const GROUPS_PI: &[&str] = &[
-    // Plan notes on Pi go out only through an auth plugin that places them
-    // (pi-extension/thalamus/head/plan-notes.ts). Shipping builds declare the group once
-    // that plugin release is live and readers pass the samples; the real-host test build
-    // (`test-support`) serves it now. Plain unit tests keep Pi without it, the runner
-    // that shows how a host lacking `plan_notes` refuses the policy.
-    #[cfg(feature = "test-support")]
+    // Plan notes on Pi go out through anthropic-auth, which places them in the request
+    // it signs (pi-extension/thalamus/head/plan-notes.ts hands them over).
     groups::PLAN_NOTES,
     // Groups the shared runner serves on Pi as on the other hosts, proved on real Pi
     // (`pi_hosted/tests/real/shared_groups.rs`), whose readers passed the recorded samples.
@@ -365,11 +361,9 @@ pub const GROUPS_PI: &[&str] = &[
     groups::USER_COMMANDS,
     groups::STREAMING,
     groups::RETENTION,
-    // Only the real-host test build declares these groups until clients have been
-    // checked against the Pi wire samples.
-    #[cfg(feature = "test-support")]
+    // A run's step limit stops Pi's turn; its output cap reaches anthropic-auth through
+    // the routing handle, which lowers the request's `max_tokens` before signing.
     groups::MAX_STEPS,
-    #[cfg(feature = "test-support")]
     groups::MAX_OUTPUT_TOKENS,
     groups::PLANS,
     groups::ADOPT,

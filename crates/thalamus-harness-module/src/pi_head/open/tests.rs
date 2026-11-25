@@ -6717,15 +6717,38 @@ async fn real_pi_head_a_waiting_plan_change_reaches_the_model_as_a_plan_note() {
         .unwrap()
         .insert("prefrontal-core".into(), "Changed Pi system".into());
     const NOTE: &str = "PLAN_NOTE: you now review code.";
-    let accepted = call_as(
-        &runner,
-        &core,
-        "session.refresh",
-        json!({"plan": changed_plan(plan), "policy": "notes_until_rebuild", "generation": 1,
-            "system_note": NOTE}),
-    )
-    .await
-    .unwrap_or_else(|refusal| panic!("session.refresh refused: {refusal:?}"));
+    // Samples for the plan owner's readers: set THALAMUS_RECORD_PI_PLAN_NOTES to a folder
+    // to write Pi's describe, a refresh refused for its missing note, and the accepted one.
+    let record = std::env::var_os("THALAMUS_RECORD_PI_PLAN_NOTES").map(std::path::PathBuf::from);
+    let write = |name: &str, body: &Value| {
+        if let Some(dir) = &record {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(name), serde_json::to_vec_pretty(body).unwrap()).unwrap();
+        }
+    };
+    let describe = call_as(&runner, &core, "role.describe", json!({}))
+        .await
+        .unwrap_or_else(|refusal| panic!("role.describe refused: {refusal:?}"));
+    write("pi-describe.reply.json", &describe);
+    let missing = json!({"plan": changed_plan(plan.clone()), "policy": "notes_until_rebuild",
+        "generation": 1});
+    let refused = call_as(&runner, &core, "session.refresh", missing.clone())
+        .await
+        .expect_err("a system-text change without its note is refused");
+    assert_eq!(refused.code, "invalid_params", "{refused:?}");
+    assert_eq!(refused.detail.as_ref().unwrap()["field"], "system_note");
+    write("refresh-missing-note.request.json", &missing);
+    write(
+        "refresh-missing-note.refusal.json",
+        &json!({"code": refused.code, "message": refused.message, "detail": refused.detail}),
+    );
+    let request = json!({"plan": changed_plan(plan), "policy": "notes_until_rebuild",
+        "generation": 1, "system_note": NOTE});
+    let accepted = call_as(&runner, &core, "session.refresh", request.clone())
+        .await
+        .unwrap_or_else(|refusal| panic!("session.refresh refused: {refusal:?}"));
+    write("refresh-notes-until-rebuild.request.json", &request);
+    write("refresh-notes-until-rebuild.reply.json", &accepted);
     assert_eq!(accepted["applies_from_next_run"], false, "{accepted}");
 
     let before = captures(port).len();
