@@ -24,9 +24,17 @@ impl Failure {
             .as_str()
             .or_else(|| reply["ended"].as_str())
             .unwrap_or("resume_unavailable");
+        Self {
+            reason: reason.into(),
+            permanent: Self::is_permanent_reason(reason),
+        }
+    }
+
+    /// Classify a host refusal's reason, including when read back from a stored failure.
+    pub(super) fn is_permanent_reason(reason: &str) -> bool {
         // Every operator fault a host launch can answer is permanent here too, so a code
         // added to that list can't leave a restart retrying a relaunch that can't succeed.
-        let permanent = super::send::OPERATOR_FAULTS.contains(&reason)
+        super::send::OPERATOR_FAULTS.contains(&reason)
             || matches!(
                 reason,
                 "plan_stale"
@@ -52,10 +60,6 @@ impl Failure {
                     | "native_preset_invalid"
                     | "native_tool_name_collision"
                     | "scope_not_carrier"
-            );
-        Self {
-            reason: reason.into(),
-            permanent,
-        }
+            )
     }
 }

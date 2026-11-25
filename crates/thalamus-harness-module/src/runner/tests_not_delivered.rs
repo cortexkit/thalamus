@@ -783,6 +783,61 @@ async fn a_send_queued_behind_a_failed_relaunch_keeps_its_prompt_and_run_and_lan
     assert_eq!(landed["delivered"]["as"], "turn", "{landed}");
 }
 
+#[tokio::test]
+async fn sweep_does_not_retry_a_permanently_failed_relaunch_with_a_queued_send() {
+    let mut f = fixture();
+    let reference = key();
+    send_and_wait_for_handover(&f, send("first turn", "first")).await;
+    f.observe(&reference).await;
+    f.host.answer(&f.host.only(), "first answer");
+    f.observe(&reference).await;
+    assert!(f.runner.begin_intake(&reference));
+    send_and_wait_for_handover(&f, send("queued prompt", "queued")).await;
+    let queued = stored_send(&f, "queued");
+    assert!(receipt_of(&f, &queued.delivery_id).is_none());
+
+    let refusal = json!({"error": "project_root_missing"});
+    f.host.forget();
+    *f.host.refuse.lock().unwrap() = Some(refusal.clone());
+    f.restart();
+    f.runner.recover().await.unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert!(session.parked);
+    assert_eq!(
+        session.relaunch_failure.as_deref(),
+        Some("project_root_missing")
+    );
+
+    let mut sweeps_with_attempts = [0, 0];
+    for (after_restart, count) in sweeps_with_attempts.iter_mut().enumerate() {
+        if after_restart == 1 {
+            f.restart();
+            f.runner.expect_recovery();
+        }
+        for _ in 0..3 {
+            // The stand-in consumes the refusal even when the launch fails.
+            *f.host.refuse.lock().unwrap() = Some(refusal.clone());
+            f.runner.sweep().await;
+            *count += usize::from(f.host.refuse.lock().unwrap().take().is_none());
+        }
+        assert!(f.runner.recovery_ready(&reference).is_ok());
+    }
+    assert_eq!(
+        sweeps_with_attempts,
+        [0, 0],
+        "sweeps that attempted a relaunch, before and after restarting"
+    );
+
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert!(session.parked && session.ended_reason.is_none());
+    let kept = stored_send(&f, "queued");
+    assert!(kept.state == crate::runner::SendState::Accepted);
+    assert_eq!(kept.delivery_id, queued.delivery_id);
+    assert_eq!(kept.prompt.as_deref(), Some("queued prompt"));
+    assert!(kept.delivered.is_none() && kept.not_delivered.is_none());
+    assert!(receipt_of(&f, &kept.delivery_id).is_none());
+}
+
 /// A prompt written to the host with no answer read stays `unknown` at the reconcile
 /// deadline and is never handed over again, also after a module and a host restart.
 #[tokio::test]

@@ -1024,7 +1024,15 @@ impl Runner {
         if session.ended_reason.is_some() {
             return Ok(());
         }
-        if session.parked && self.quiescent(session_ref) {
+        // A recorded permanent failure already settled recovery. Leave queued sends
+        // for the next host instead of retrying the launch after every restart.
+        if session.parked
+            && (session
+                .relaunch_failure
+                .as_deref()
+                .is_some_and(super::recovery::Failure::is_permanent_reason)
+                || self.quiescent(session_ref))
+        {
             return Ok(());
         }
         let declared_before = billing::declared_part(&session);
@@ -4103,7 +4111,15 @@ impl Runner {
                 Some(session.restore_recovery.unwrap_or(false)),
             );
         if outstanding || unquiet {
-            if session.parked() && self.awaken_guarded(session_ref, &mut _guard).await.is_err() {
+            // A queued send is still outstanding, but only a foreground wake should
+            // retry a relaunch that failed for good.
+            if session.parked()
+                && !session
+                    .relaunch_failure
+                    .as_deref()
+                    .is_some_and(super::recovery::Failure::is_permanent_reason)
+                && self.awaken_guarded(session_ref, &mut _guard).await.is_err()
+            {
                 return (Next::Now, false);
             }
             self.observe_locked(session_ref, &mut _guard).await;
