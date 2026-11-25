@@ -465,6 +465,62 @@ fn daemon_catalog_gives_each_tools_declared_execution_mode() {
     );
 }
 
+/// The cached catalog keeps only what the module reads, so a provider's tool schemas never
+/// sit in memory, and every reader answers the same on it as on the whole catalog.
+#[test]
+fn cached_catalog_drops_schemas_and_reads_the_same() {
+    let whole = json!([
+        {
+            "module_id": "aft",
+            "nonce_verified": true,
+            "capabilities": {"provides": ["tool-result/v1", "system-text-default/v1"], "requires": []},
+            "roles": [{
+                "role": "tool_provider",
+                "tools": [
+                    {"name": "read", "description": "Read a file", "execution_mode": "pure",
+                     "schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                    {"name": "bash", "execution_mode": "unfenceable", "schema": {"type": "object"}},
+                ],
+                "identity_scope": [],
+            }],
+        },
+        {"module_id": "prefrontal", "roles": [{"role": "management_surface"}]},
+        {"module_id": "broken"},
+    ]);
+    let kept = subc_route::kept_catalog(whole.as_array().unwrap().clone());
+    let whole = json!({"modules": whole});
+    let text = kept.to_string();
+    assert!(
+        !text.contains("schema") && !text.contains("description"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("nonce_verified") && !text.contains("requires"),
+        "{text}"
+    );
+    assert_eq!(
+        subc_route::declared_execution_modes(&kept),
+        subc_route::declared_execution_modes(&whole)
+    );
+    assert_eq!(
+        subc_route::providers_of(&kept, "tool-result/v1").ok(),
+        subc_route::providers_of(&whole, "tool-result/v1").ok()
+    );
+    assert_eq!(
+        subc_route::system_text_default_providers(&kept).ok(),
+        subc_route::system_text_default_providers(&whole).ok()
+    );
+    // `broken` has no roles list, so both refuse the catalog alike.
+    assert!(subc_route::provider_modules(&kept).is_err());
+    assert!(subc_route::provider_modules(&whole).is_err());
+    let roles = json!({"modules": kept["modules"].as_array().unwrap()[..2]});
+    let whole_roles = json!({"modules": whole["modules"].as_array().unwrap()[..2]});
+    assert_eq!(
+        subc_route::provider_modules(&roles).unwrap(),
+        subc_route::provider_modules(&whole_roles).unwrap()
+    );
+}
+
 #[tokio::test]
 async fn native_allow_filter_drops_unknown_names() {
     let (_root, ledger) = freeze_ledger();

@@ -53,6 +53,44 @@ pub(super) async fn execution_modes(
 
 type CatalogSnapshot = Option<Result<Value, Outcome>>;
 
+/// The part of the daemon catalog the module reads: each module's id, the capabilities it
+/// provides, its role names, and each tool provider's tool names and execution modes.
+/// Everything else in an entry, tool schemas above all, is dropped before the snapshot is
+/// cached, so the cache holds a few kilobytes instead of every provider's parsed schemas.
+/// Each entry is converted on its own, so only one module's schemas are parsed at a time.
+pub(super) fn kept_catalog<T: serde::Serialize>(modules: Vec<T>) -> Value {
+    let kept: Vec<Value> = modules
+        .into_iter()
+        .filter_map(|module| serde_json::to_value(module).ok())
+        .map(|module| {
+            let roles: Option<Vec<Value>> = module["roles"].as_array().map(|roles| {
+                roles
+                    .iter()
+                    .map(|role| {
+                        let tools: Vec<Value> = role["tools"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|tool| {
+                                json!({"name": tool["name"], "execution_mode": tool["execution_mode"]})
+                            })
+                            .collect();
+                        json!({"role": role["role"], "tools": tools})
+                    })
+                    .collect()
+            });
+            // A module without a roles list keeps none, so `provider_modules` still
+            // refuses such a catalog as it did on the whole entry.
+            json!({
+                "module_id": module["module_id"],
+                "capabilities": {"provides": module["capabilities"]["provides"]},
+                "roles": roles,
+            })
+        })
+        .collect();
+    json!({"modules": kept})
+}
+
 #[derive(Default)]
 pub(crate) struct CatalogCache {
     watched: Mutex<Option<watch::Receiver<CatalogSnapshot>>>,
@@ -85,7 +123,7 @@ impl CatalogCache {
                                     .catalog_list()
                                     .await
                                     .map_err(call_failure)
-                                    .map(|catalog| json!({"modules": catalog.modules}));
+                                    .map(|catalog| kept_catalog(catalog.modules));
                                 let failed = answer.is_err();
                                 updated.send_replace(Some(answer));
                                 if failed {
