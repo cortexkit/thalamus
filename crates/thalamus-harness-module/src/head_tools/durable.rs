@@ -1728,9 +1728,17 @@ async fn await_late(
     recovery: Recovery,
     target: NoticeTarget,
 ) {
-    let overdue = tokio::time::sleep_until(instant_at(
-        record.deadline_at.saturating_sub(RELAY_MARGIN_MS),
-    ));
+    // A held call's answer is its provider's terminal late entry, and the provider owns
+    // when that comes (a person may take minutes to consent), so while the feed can be
+    // read only a call still `dispatched` gives up at its deadline.
+    let deadline = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
+    let lapses = (record.state == CallState::Dispatched).then_some(deadline);
+    let overdue = async {
+        match lapses {
+            Some(lapses) => tokio::time::sleep_until(lapses).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::pin!(overdue);
     let scope = serde_json::from_str::<SessionScope>(&record.scope).ok();
     let source = scope
@@ -1770,9 +1778,10 @@ async fn await_late(
                 }
             }
         }
-        // The feed can't be read for the session any more: the answer is lost at the deadline.
+        // The feed can't be read for the session any more, so no answer can arrive, held
+        // or not: the answer is lost at the deadline.
         _ if matches!(recovery, Recovery::Restart) => {
-            overdue.await;
+            tokio::time::sleep_until(deadline).await;
             None
         }
         _ => None,
@@ -1789,7 +1798,7 @@ async fn await_late(
     let outcome = match result {
         Some(outcome) => Some(bounded_late(outcome)),
         None if record.state == CallState::Held && matches!(recovery, Recovery::Restart) => Some(
-            Outcome::unknown("deadline_exceeded", json!({"cause": "held_deadline"})),
+            Outcome::unknown("deadline_exceeded", json!({"cause": "late_feed_unavailable"})),
         ),
         None => None,
     };

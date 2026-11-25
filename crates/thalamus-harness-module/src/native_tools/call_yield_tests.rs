@@ -324,19 +324,30 @@ async fn a_sent_tool_deadline_is_unknown() {
     assert_eq!(rig.yielding.named("work").len(), 1);
 }
 
+/// A held reply is not the call's answer, and the provider owns when the answer comes (a
+/// person may take minutes to consent), so the call waits past its reply deadline for the
+/// provider's late result.
 #[tokio::test(start_paused = true)]
-async fn a_held_reply_without_a_late_result_settles_at_the_tool_deadline() {
+async fn a_held_reply_waits_past_the_tool_deadline_for_its_late_result() {
     let rig = rig(Yielding::new(Answer::NotYieldable)).await;
-    let call = rig.start("held-forever").await;
+    let mut call = rig.start("held-long").await;
     rig.yielding.end.send_replace(Some(true));
-    let answer = json!(tokio::time::timeout(Duration::from_secs(601), call)
-        .await
-        .expect("the held reply outlived the tool deadline")
-        .unwrap());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(601), &mut call)
+            .await
+            .is_err(),
+        "the held call was settled before its provider answered"
+    );
     assert!(rig.log.held.load(Ordering::SeqCst));
-    assert!(rig.lane.held_calls().is_empty());
-    assert_eq!(answer["outcome"], "outcome_unknown", "{answer}");
-    assert_eq!(answer["detail"]["cause"], "held_deadline");
+    rig.yielding.finish("held-long", "Consented and ran.");
+    let answer = tokio::time::timeout(Duration::from_secs(60), call)
+        .await
+        .expect("the late result never settled the held call")
+        .unwrap();
+    let Outcome::Completed { result } = answer else {
+        panic!("the held call did not complete with its late result: {answer:?}");
+    };
+    assert!(result.to_string().contains("Consented and ran."), "{result}");
 }
 
 #[tokio::test(start_paused = true)]

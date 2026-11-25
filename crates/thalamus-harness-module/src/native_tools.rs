@@ -3206,21 +3206,18 @@ impl OwnerLane {
                             // The held reply ended the request, so a CANCEL no longer
                             // reaches the call: it is withdrawn.
                             _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target).await,
-                            result = tokio::time::timeout_at(deadline, self.await_held_result(&route, &session, call_id)) => {
-                                match result {
-                                    Ok(outcome) => {
-                                        let outcome = bounded(tool, outcome);
-                                        match &identity.log {
-                                            Some(log) => log.late(&outcome),
-                                            None => self.forget_late(call_id),
-                                        }
-                                        outcome
-                                    }
-                                    Err(_) => {
-                                        self.watch_late(&route, &session, tool, &identity, target, None);
-                                        Outcome::unknown("deadline_exceeded", json!({"cause": "held_deadline"}))
-                                    }
+                            // A held call's answer is the provider's terminal late entry
+                            // (a result, `not_started` or `expired`), and the provider owns
+                            // when it comes: a person may take minutes to consent. The
+                            // reply deadline was met by the held reply itself, so the wait
+                            // here has no deadline of its own.
+                            outcome = self.await_held_result(&route, &session, call_id) => {
+                                let outcome = bounded(tool, outcome);
+                                match &identity.log {
+                                    Some(log) => log.late(&outcome),
+                                    None => self.forget_late(call_id),
                                 }
+                                outcome
                             }
                         }
                     } else {
