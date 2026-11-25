@@ -5,7 +5,8 @@
 //! ([`Compat::problems`], [`Compat::verdict`]):
 //! - a protocol the candidate doesn't serve, or no protocols recorded, needs a terminal
 //!   placement, which ends every holder before the candidate starts;
-//! - a host the candidate doesn't configure needs a terminal placement too;
+//! - a host the candidate doesn't configure needs a terminal placement too, except for
+//!   on-demand Pi sessions, which startup reconciles from their stored sessions;
 //! - a host the candidate would replace (its plugin digest or digest algorithm differs)
 //!   allows a restart: the candidate's start stops that host alone through its holder and
 //!   launches it fresh, so that host's turns end at the restart and every other host's go
@@ -34,7 +35,7 @@ pub struct Decision {
     pub placement: Placement,
     /// Protocols the candidate doesn't serve: each needs a terminal placement.
     pub protocols: Vec<String>,
-    /// Hosts the candidate doesn't configure: each needs a terminal placement.
+    /// Held hosts with neither a candidate digest nor on-demand recovery need a terminal placement.
     pub digests: Vec<String>,
     /// Hosts the candidate would replace (another plugin, or digests computed another
     /// way): they allow a restart, at which the candidate's start stops each of them alone
@@ -91,9 +92,21 @@ pub fn check(holders: &Path, candidate: &Compat) -> Result<Decision, String> {
                 .flagged
                 .push(format!("{}{reason}", crate::holder::compat::DRAIN_PREFIX)),
             Verdict::Replace(reason) => decision.replaced.push(reason),
-            Verdict::NotConfigured => decision
-                .digests
-                .push(format!("{}: no candidate launch digest", found.host_id)),
+            Verdict::NotConfigured => {
+                // Startup uses the stored session, not a configured launch, to reattach
+                // a busy Pi worker or stop an idle one. Staging still checks its protocols.
+                #[cfg(unix)]
+                if found.pi.is_some()
+                    && crate::pi_hosted::sessions::is_session_holder(&found.host_id)
+                    && path.file_stem().and_then(|stem| stem.to_str())
+                        == Some(found.host_id.as_str())
+                {
+                    continue;
+                }
+                decision
+                    .digests
+                    .push(format!("{}: no candidate launch digest", found.host_id));
+            }
             Verdict::Leave(reason) => decision.unmeasured.push(reason),
         }
     }

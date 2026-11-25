@@ -79,6 +79,58 @@ fn staging_restarts_on_a_plugin_algorithm_or_launch_change_naming_what_it_replac
     assert!(unconfigured.replaced.is_empty(), "{unconfigured:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn staging_restarts_with_an_on_demand_pi_session_missing_from_candidate_digests() {
+    let (dir, opencode, mut compat) = fixture();
+    save(dir.path(), &opencode);
+    let pi = |id: &str, head: &str| {
+        let mut record = opencode.clone();
+        record.host_id = id.into();
+        record.host.as_mut().unwrap().kind = "pi".into();
+        record.pi = Some(record::PiEntry {
+            head: head.into(),
+            session_file: dir.path().join(format!("{head}.jsonl")),
+            launch_token_hash: "token-hash".into(),
+        });
+        record.plugin.protocols_in_use = [crate::pi_head::open::plugin_protocol()].into();
+        record
+    };
+    for head in ["agauth", "antauth"] {
+        let record = pi(&format!("pi-{head}"), head);
+        compat.digests.insert(
+            record.host_id.clone(),
+            Digests {
+                algorithm: crate::holder::digest::ALGORITHM.into(),
+                launch: record.launch_digest.clone(),
+                plugin: record.plugin.digest.clone(),
+            }
+            .into(),
+        );
+        save(dir.path(), &record);
+    }
+    let mut worker = pi(
+        "pi-session.5eb34efbdf8b1cf470d72734b379550bf3185c25",
+        "worker",
+    );
+    assert!(!compat.digests.contains_key(&worker.host_id));
+    save(dir.path(), &worker);
+
+    let decision = check(dir.path(), &compat).unwrap();
+    assert_eq!(decision.placement, Placement::Restart, "{decision:?}");
+    assert!(decision.digests.is_empty(), "{decision:?}");
+    assert!(decision.replaced.is_empty(), "{decision:?}");
+    assert!(decision.flagged.is_empty(), "{decision:?}");
+
+    worker.holder.protocol = "future-holder".into();
+    save(dir.path(), &worker);
+    let decision = check(dir.path(), &compat).unwrap();
+    assert_eq!(decision.placement, Placement::Terminal, "{decision:?}");
+    assert!(decision.digests.is_empty(), "{decision:?}");
+    assert_eq!(decision.protocols.len(), 1, "{decision:?}");
+    assert!(decision.protocols[0].contains("holder protocol future-holder"));
+}
+
 /// A protocol the candidate doesn't serve needs a terminal placement, which ends every
 /// holder before the candidate starts, rather than refusing the card.
 #[test]
