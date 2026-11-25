@@ -1820,7 +1820,19 @@ fn anthropic_live_outcome(
     use store::tool_call_records::CallState;
     let settled =
         record.filter(|record| matches!(record.state, CallState::Done | CallState::Tombstone));
-    let (outcome, bytes) = super::tool_calls::anthropic_outcome(settled, Some(stored), permission);
+    let outcome = super::tool_calls::anthropic_outcome(settled, Some(stored), permission);
+    let bytes = match settled {
+        Some(record) if record.state == CallState::Done => {
+            // A settled withdrawal records its normalized outcome as well as the raw
+            // withdrawal reply. Only the outcome can be rendered as a tool result.
+            record.outcome.as_ref().map_or(0, |outcome| {
+                let result =
+                    crate::claude_code::mcp::outcome_result(outcome, Some(&record.provider));
+                anthropic_result_content_bytes(&result["content"])
+            })
+        }
+        _ => anthropic_result_content_bytes(&stored["content"]),
+    };
     let stopped = record.is_some_and(|record| record.withdrawal.is_some())
         || run.is_some_and(|run| run.cancel_requested || run.state == "cancelled");
     let outcome = match outcome {
@@ -1830,7 +1842,22 @@ fn anthropic_live_outcome(
         outcomes::FAILED => live::ERROR,
         _ => live::INTERRUPTED,
     };
-    (outcome, bytes.unwrap_or(0))
+    (outcome, bytes)
+}
+
+/// Like `display::anthropic_messages`, keep a string verbatim or concatenate the text
+/// blocks with no separators. Attachments and JSON framing aren't display content.
+fn anthropic_result_content_bytes(content: &Value) -> u64 {
+    match content {
+        Value::String(text) => text.len() as u64,
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .map(|text| text.len() as u64)
+            .sum(),
+        _ => 0,
+    }
 }
 
 impl Runner {
@@ -2139,8 +2166,7 @@ fn finish_cut_calls(
             "a call refused at its run's step limit had no result stored when the run ended; it finishes denied with the run");
         let mut finished = json!({"type": "tool_finished", "mid": call["mid"],
             "tool_call_id": id, "outcome": cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
-            "output_bytes": refusal.map_or(0, |refusal| serde_json::to_vec(&refusal.content)
-                .expect("a refusal is JSON").len() as u64),
+            "output_bytes": refusal.map_or(0, |refusal| anthropic_result_content_bytes(&refusal.content)),
             "call_key": key});
         if let Some(refusal) = refusal {
             finished["finished_at"] = json!(refusal.at_ms);
@@ -2280,6 +2306,87 @@ pub(super) fn record_legacy_message(
 mod display_state_tests {
     use super::*;
     use crate::bridge::shim_v4::WindowIngest;
+    use store::tool_call_records::{CallState, ToolCallRecord};
+
+    fn settled_anthropic_call(outcome: Value) -> ToolCallRecord {
+        ToolCallRecord {
+            call_key: "reply/call".into(),
+            tool_call_id: "call".into(),
+            provider: "relay".into(),
+            tool: "say".into(),
+            state: CallState::Done,
+            outcome: Some(outcome),
+            incarnation: String::new(),
+            schema_pin: String::new(),
+            args_digest: String::new(),
+            args: None,
+            execution_mode: None,
+            scope: String::new(),
+            deadline_at: 0,
+            provider_key: "reply/call".into(),
+            dispatches: 1,
+            withdrawal: None,
+        }
+    }
+
+    #[test]
+    fn anthropic_tool_finished_counts_recorded_text() {
+        let stored = json!({"type":"tool_result", "content":"a different result"});
+        for result in [
+            json!("sent"),
+            json!({"content":[{"type":"text", "text":"sent"}]}),
+        ] {
+            let record = settled_anthropic_call(json!({"outcome":"completed", "result":result}));
+            assert_eq!(
+                anthropic_live_outcome(Some(&record), &stored, None, None),
+                ("ok", 4)
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_tool_finished_counts_stored_text_blocks_without_separators() {
+        let stored = json!({"type":"tool_result", "content":[
+            {"type":"text", "text":"sent"},
+            {"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"aGk="}},
+            {"type":"text", "text":"é🙂"}
+        ]});
+        let mut tombstone = settled_anthropic_call(Value::Null);
+        tombstone.state = CallState::Tombstone;
+        tombstone.outcome = None;
+        for record in [None, Some(&tombstone)] {
+            assert_eq!(
+                anthropic_live_outcome(record, &stored, None, None),
+                ("ok", 10)
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_tool_finished_counts_error_text() {
+        let stored = json!({"type":"tool_result", "is_error":true, "content":"échec"});
+        assert_eq!(
+            anthropic_live_outcome(None, &stored, None, None),
+            ("error", 6)
+        );
+        let record =
+            settled_anthropic_call(json!({"outcome":"provider_unavailable", "provider":"relay"}));
+        assert_eq!(
+            anthropic_live_outcome(Some(&record), &stored, None, None),
+            ("error", "provider_unavailable: relay".len() as u64)
+        );
+    }
+
+    #[test]
+    fn anthropic_tool_finished_counts_the_outcome_text_of_a_settled_withdrawal() {
+        let stored = json!({"type":"tool_result", "is_error":true, "content":"stopped"});
+        let mut record = settled_anthropic_call(json!({"outcome":"completed", "result":"sent"}));
+        record.withdrawal = Some(json!({"answer":"completed", "result":"sent"}));
+        assert_eq!(
+            anthropic_live_outcome(Some(&record), &stored, None, None),
+            ("cancelled", 4)
+        );
+    }
 
     /// A Pi reply streams before Pi stores it, so its words go out under a `live_id`. A
     /// subscriber that asked for live ids gets them as they come, then moves them to the

@@ -242,7 +242,7 @@ async fn a_run_at_its_step_limit_ends_after_its_refused_calls_row_comes() {
     let finished = finished_before_the_end(&seen, "msg_late", "toolu_late");
     assert_eq!(
         finished["output_bytes"],
-        serde_json::to_vec(&content).unwrap().len(),
+        NOT_EXECUTED_AT_STEP_LIMIT.len(),
         "{finished}"
     );
     assert!(finished.get("finished_at").is_none(), "{finished}");
@@ -297,11 +297,9 @@ async fn a_run_at_its_step_limit_ends_with_its_turn_when_its_refused_calls_row_n
     follow(&rig, &mut subscription, &mut seen).await;
 
     let finished = finished_before_the_end(&seen, "msg_never", "toolu_never");
-    let answered = json!([{"type": "text",
-        "text": crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT}]);
     assert_eq!(
         finished["output_bytes"],
-        serde_json::to_vec(&answered).unwrap().len(),
+        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT.len(),
         "{finished}"
     );
     assert_eq!(finished["finished_at"], refused_at, "{finished}");

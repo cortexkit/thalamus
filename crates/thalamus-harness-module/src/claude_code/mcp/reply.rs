@@ -47,12 +47,15 @@ pub(super) fn result(answer: &Value, tool: &Value) -> Value {
     if answer["accepted"] == false {
         return refusal(answer["reason"].as_str().unwrap_or("tool_refused"));
     }
-    let outcome = &answer["result"];
+    outcome_result(&answer["result"], tool["module_id"].as_str())
+}
+
+/// A settled outcome as MCP's tool result, also used to measure a recorded reply's text.
+pub(crate) fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
     match outcome["outcome"].as_str() {
         Some("completed") => completed(&outcome["result"]),
         Some("provider_unavailable") => {
-            let provider = tool["module_id"]
-                .as_str()
+            let provider = provider
                 .or(outcome["provider"].as_str())
                 .unwrap_or("unknown");
             refusal(&format!("provider_unavailable: {provider}"))

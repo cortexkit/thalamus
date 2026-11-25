@@ -35,6 +35,18 @@ type Identify = (message: AgentMessage, ctx: ExtensionContext) => string | undef
 
 const display = (frame: Frame) => frame.kind === "display";
 
+// Pi stores the tool's content on the result message. Like the Pi display row,
+// count its text blocks concatenated in order, without separators or attachments.
+function resultContentBytes(result: unknown): number {
+  const content = (result as { content?: unknown } | null | undefined)?.content;
+  if (typeof content === "string") return Buffer.byteLength(content, "utf8");
+  if (!Array.isArray(content)) return 0;
+  const text = (content as ({ type?: unknown; text?: unknown } | null)[])
+    .flatMap((part) => part?.type === "text" && typeof part.text === "string" ? [part.text] : [])
+    .join("");
+  return Buffer.byteLength(text, "utf8");
+}
+
 // Pi gives a message its entry id only when it stores it, at the message's end, so
 // a reply streams before it has one. Its live text goes out under a temporary
 // `live_id` meanwhile, and its `message_started` waits for the stored id, then names
@@ -64,7 +76,7 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
       event.arguments_truncated = false;
     }
     if (Object.hasOwn(item.event, "_result")) {
-      event.output_bytes = Buffer.byteLength(JSON.stringify(_result ?? null), "utf8");
+      event.output_bytes = resultContentBytes(_result);
     }
     return { ...item, event };
   }

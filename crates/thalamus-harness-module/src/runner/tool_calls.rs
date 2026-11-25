@@ -130,8 +130,7 @@ fn record_bytes(record: &ToolCallRecord) -> Option<u64> {
         .map(|answer| answer.to_string().len() as u64)
 }
 
-/// What became of a Claude Code call, and the size of the result that says so, from the
-/// first of these that tells:
+/// What became of a Claude Code call, from the first of these that tells:
 /// - its record, while the record holds the call's outcome (`succeeded` when its provider
 ///   completed it unstopped, else `failed`) or the call is out or may have run
 ///   (`indeterminate`, no result);
@@ -149,7 +148,7 @@ pub(super) fn anthropic_outcome(
     record: Option<&ToolCallRecord>,
     stored: Option<&Value>,
     permission: Option<&crate::bridge::shim_v4::PermissionDecisionFacts>,
-) -> (&'static str, Option<u64>) {
+) -> &'static str {
     use super::store::tool_call_records::CallState as Recorded;
     match record.map(|record| (record, record.state)) {
         Some((record, Recorded::Done)) => {
@@ -158,34 +157,43 @@ pub(super) fn anthropic_outcome(
                     .outcome
                     .as_ref()
                     .is_some_and(|outcome| outcome["outcome"] == "completed");
-            let outcome = if succeeded {
+            if succeeded {
                 outcomes::SUCCEEDED
             } else {
                 outcomes::FAILED
-            };
-            (outcome, record_bytes(record))
+            }
         }
         Some((_, Recorded::Dispatched | Recorded::Held | Recorded::Unknown)) => {
-            (outcomes::INDETERMINATE, None)
+            outcomes::INDETERMINATE
         }
         Some((_, Recorded::Tombstone)) | None => {
             let Some(stored) = stored else {
-                return (outcomes::INDETERMINATE, None);
+                return outcomes::INDETERMINATE;
             };
-            let bytes = serde_json::to_vec(&stored["content"])
-                .expect("a stored result is JSON")
-                .len() as u64;
             let refused = permission.is_some_and(|permission| permission.decision != "accept")
                 || gate_refusal(stored).is_some();
-            let outcome = if refused {
+            if refused {
                 outcomes::NOT_EXECUTED
             } else if stored["is_error"] == true {
                 outcomes::FAILED
             } else {
                 outcomes::SUCCEEDED
-            };
-            (outcome, Some(bytes))
+            }
         }
+    }
+}
+
+/// `run.tool_calls` measures the result in its stored encoding, not as display text.
+fn anthropic_result_bytes(record: Option<&ToolCallRecord>, stored: Option<&Value>) -> Option<u64> {
+    use super::store::tool_call_records::CallState as Recorded;
+    match record.map(|record| (record, record.state)) {
+        Some((record, Recorded::Done)) => record_bytes(record),
+        Some((_, Recorded::Dispatched | Recorded::Held | Recorded::Unknown)) => None,
+        Some((_, Recorded::Tombstone)) | None => stored.map(|stored| {
+            serde_json::to_vec(&stored["content"])
+                .expect("a stored result is JSON")
+                .len() as u64
+        }),
     }
 }
 
@@ -482,10 +490,11 @@ impl Runner {
             let (outcome, bytes) = if running && call.stored.is_none() {
                 (outcomes::INDETERMINATE, None)
             } else {
-                anthropic_outcome(
-                    record.as_ref(),
-                    call.stored.as_ref().map(|(_, block)| block),
-                    permission,
+                let record = record.as_ref();
+                let stored = call.stored.as_ref().map(|(_, block)| block);
+                (
+                    anthropic_outcome(record, stored, permission),
+                    anthropic_result_bytes(record, stored),
                 )
             };
             let mut listed = RunToolCall::new(

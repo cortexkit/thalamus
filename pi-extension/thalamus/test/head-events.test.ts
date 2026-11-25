@@ -345,12 +345,33 @@ test("tool_hooks_use_native_call_ids_and_do_not_finish_on_partial_results", asyn
   });
   assert.deepEqual(r.frames().at(-1).event, {
     type: "tool_finished", mid: "a", tool_call_id: "pi-call", outcome: "error",
-    output_bytes: 74,
+    output_bytes: 9,
   });
   assert.equal(types(r.frames()).filter((type) => type === "tool_finished").length, 1);
   assert.equal(JSON.stringify(r.posts).includes("partial"), false);
   r.events.close();
 });
+
+for (const { name, content, bytes } of [
+  { name: "a single text block", content: [{ type: "text", text: "sent" }], bytes: 4 },
+  { name: "multiple text blocks without separators", content: [
+    { type: "text", text: "sent" },
+    { type: "image", data: "aGk=", mimeType: "image/png" },
+    { type: "text", text: "é🙂" },
+  ], bytes: 10 },
+]) {
+  test(`tool_finished counts ${name} in UTF-8`, async () => {
+    const r = rig(), message = assistant();
+    r.events.agentStart();
+    r.ids.set(message, "a");
+    r.events.messageStart({ message });
+    r.events.toolEnd({ toolCallId: "pi-call", toolName: "say", args: {},
+      result: { content, details: { ignored: true } } });
+    await r.drain();
+    assert.equal(r.frames().find((item) => item.event.type === "tool_finished")?.event.output_bytes, bytes);
+    r.events.close();
+  });
+}
 
 test("user_and_tool_result_text_never_enters_assistant_display", async () => {
   const r = rig(), reply = assistant();

@@ -48,6 +48,7 @@ mod reply;
 
 pub use crate::runner::structured::SubmitOrder;
 pub use lane::{CallKeys, ModuleLane, Unkeyed, AMBIGUOUS, NOT_FOUND, NO_LONGER_HELD};
+pub(crate) use reply::outcome_result;
 
 /// The text a call of a tool the session's plan doesn't name is refused with, unrun. The
 /// runner's reader of Claude Code's stored results recognises it
