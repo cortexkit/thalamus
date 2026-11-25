@@ -72,6 +72,9 @@ pub enum RpcError {
     Timeout,
     /// Pi answered `success: false`; this is its own error text.
     Refused(String),
+    /// Pi answered a delivery with `disposition: "handled"`; it did not take the input
+    /// into a turn or queue it.
+    InputHandled,
     /// Pi carried out the command, but its answer was too long to read in full.
     Unreadable,
 }
@@ -83,6 +86,9 @@ impl std::fmt::Display for RpcError {
             Self::Closed => f.write_str("Pi's RPC pipe is closed"),
             Self::Timeout => f.write_str("Pi didn't answer in time"),
             Self::Refused(error) => write!(f, "Pi refused the command: {error}"),
+            Self::InputHandled => {
+                f.write_str("a Pi extension took the input without starting a turn")
+            }
             Self::Unreadable => f.write_str("Pi's answer was too long to read"),
         }
     }
@@ -392,13 +398,26 @@ impl PiRpc {
         images: &[Value],
         steer: bool,
     ) -> Result<(), RpcError> {
-        self.call_with_subject(
-            Self::delivery_command(message, images, steer),
-            HANDOFF_DEADLINE,
-            Some(delivery),
+        Self::delivery_result(
+            self.call_with_subject(
+                Self::delivery_command(message, images, steer),
+                HANDOFF_DEADLINE,
+                Some(delivery),
+            )
+            .await,
         )
-        .await
-        .map(drop)
+    }
+
+    /// Delivery text cannot invoke an extension command. A successful `handled` reply
+    /// therefore means an input hook consumed it before Pi could start or queue a turn.
+    /// Do not apply this to non-delivery RPCs such as extension commands.
+    pub(crate) fn delivery_result(result: Result<Value, RpcError>) -> Result<(), RpcError> {
+        let data = result?;
+        if data["disposition"] == "handled" {
+            Err(RpcError::InputHandled)
+        } else {
+            Ok(())
+        }
     }
 
     /// Replays use the same command shape as first handoffs. The holder hashes the

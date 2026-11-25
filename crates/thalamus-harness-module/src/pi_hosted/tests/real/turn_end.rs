@@ -1,5 +1,200 @@
 use super::*;
 
+const REFUSED_INPUT: &str = "EXTENSION_REFUSED_INPUT";
+const REFUSED_REPLAY: &str = "EXTENSION_REFUSED_REPLAY";
+const REFUSAL_DETAIL: &str = "a Pi extension took the input without starting a turn";
+
+fn refuse_input(rig: &Rig) {
+    let extension = rig
+        .home
+        .join("auth/node_modules/@cortexkit/pi-anthropic-auth/index.js");
+    std::fs::write(
+        extension,
+        format!(
+            r#"export default function (pi) {{
+  pi.on("input", (event, ctx) => {{
+    if (event.text !== {prompt} &&
+        !(event.text === {replay} && event.streamingBehavior !== "steer")) return;
+    ctx.ui.notify("A test extension refused the input.", "error");
+    return {{ action: "handled" }};
+  }});
+}}"#,
+            prompt = json!(REFUSED_INPUT),
+            replay = json!(REFUSED_REPLAY),
+        ),
+    )
+    .unwrap();
+}
+
+async fn refused_send(
+    runner: &crate::runner::Runner,
+    owner: &crate::runner::Binding,
+    params: Value,
+) -> Value {
+    let send_id = params["send_id"].clone();
+    open_tests::call_as(runner, owner, "session.send", params)
+        .await
+        .unwrap();
+    wait_for_refused_send(runner, owner, send_id).await
+}
+
+async fn wait_for_refused_send(
+    runner: &crate::runner::Runner,
+    owner: &crate::runner::Binding,
+    send_id: Value,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = open_tests::call_as(
+            runner,
+            owner,
+            "session.send_status",
+            json!({"send_id":send_id}),
+        )
+        .await
+        .unwrap();
+        assert!(status.get("delivered").is_none(), "{status}");
+        if status["state"] == "not_delivered" {
+            assert_eq!(status["reason"], "host_refused", "{status}");
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the refused send never ended: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn assert_refusal_result(
+    runner: &crate::runner::Runner,
+    owner: &crate::runner::Binding,
+    status: &Value,
+) {
+    assert!(status["run_id"].is_string(), "{status}");
+    let result = open_tests::call_as(
+        runner,
+        owner,
+        "run.result",
+        json!({"run_id": status["run_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["state"], "error", "{result}");
+    assert_eq!(result["error"]["class"], "host_refused", "{result}");
+    assert_eq!(result["error"]["message"], REFUSAL_DETAIL, "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_handled_input_ends_a_listed_head_send() {
+    let rig = rig_with_commit("012345678".into()).await;
+    refuse_input(&rig);
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let baseline = open_tests::captures(rig.mock.1).len();
+    let status = refused_send(
+        &runner,
+        &core,
+        json!({"send_id":"refused-head-prompt", "prompt":REFUSED_INPUT}),
+    )
+    .await;
+    assert_refusal_result(&runner, &core, &status).await;
+    assert_eq!(open_tests::captures(rig.mock.1).len(), baseline);
+    assert!(!std::fs::read_to_string(&rig.session_file)
+        .unwrap()
+        .contains(REFUSED_INPUT));
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_handled_input_ends_an_on_demand_worker_send() {
+    let rig = rig_with_commit("012345678".into()).await;
+    refuse_input(&rig);
+    let (hosted, owner) = on_demand::start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let baseline = open_tests::captures(rig.mock.1).len();
+    let status = refused_send(
+        &runner,
+        &owner,
+        json!({"send_id":"refused-worker-prompt", "prompt":REFUSED_INPUT,
+            "plan":open_tests::head_plan(false, false, false),
+            "model":{"provider":"probe","model":"probe"}}),
+    )
+    .await;
+    assert_refusal_result(&runner, &owner, &status).await;
+    assert_eq!(open_tests::captures(rig.mock.1).len(), baseline);
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_handled_input_refuses_a_steer_and_a_steer_replayed_after_stop() {
+    let rig = rig_with_commit("012345678".into()).await;
+    refuse_input(&rig);
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id":"stalled", "prompt":"ENDING_TURN STALL_TURN"}),
+    )
+    .await;
+    rig.requested("ENDING_TURN").await;
+    let refused = refused_send(
+        &runner,
+        &core,
+        json!({"send_id":"refused-steer", "prompt":REFUSED_INPUT, "delivery":"steer"}),
+    )
+    .await;
+    assert_eq!(refused["run_id"], turn["run_id"], "{refused}");
+    let active = open_tests::call_as(
+        &runner,
+        &core,
+        "run.status",
+        json!({"run_id":turn["run_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(active["state"], "active", "{active}");
+
+    open_tests::call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id":"refused-replay", "prompt":REFUSED_REPLAY, "delivery":"steer"}),
+    )
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pi_state(&rig, &runner).await["pendingMessageCount"] != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "Pi did not queue the steer for replay"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    open_tests::call_as(
+        &runner,
+        &core,
+        "run.cancel",
+        json!({"run_id":turn["run_id"]}),
+    )
+    .await
+    .unwrap();
+    let replay = wait_for_refused_send(&runner, &core, json!("refused-replay")).await;
+    assert_ne!(replay["run_id"], turn["run_id"], "{replay}");
+    assert_refusal_result(&runner, &core, &replay).await;
+    assert!(rig.models_asked_for(REFUSED_INPUT).is_empty());
+    assert!(rig.models_asked_for(REFUSED_REPLAY).is_empty());
+    hosted.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_extension_abort_does_not_end_its_process() {

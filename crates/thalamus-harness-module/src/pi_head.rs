@@ -1346,22 +1346,14 @@ impl PiHeadHost {
                         }
                     }
                 }
-                Err(RpcError::Refused(error)) => {
+                Err(error @ (RpcError::Refused(_) | RpcError::InputHandled)) => {
                     // Pi didn't take the message, so it never lands.
                     tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
                         "Pi refused a message the runner sent; it is recorded as not delivered");
                     if let Some(current) = attached.lock().unwrap().get_mut(&key) {
                         current.handed.remove(&id);
                     }
-                    let refused = ledger.lock().unwrap().transition(
-                        &delivery,
-                        ReceiptState::NotSent {
-                            reason: NotSentReason::AdapterRefused {
-                                refusal: DeliverError::NotAdmitted,
-                            },
-                        },
-                        crate::now(),
-                    );
+                    let refused = Self::record_rpc_refusal(&ledger, &delivery, &error);
                     if let Err(error) = refused {
                         tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
                             "a message Pi refused could not be recorded as not delivered");
@@ -1382,6 +1374,36 @@ impl PiHeadHost {
             }
         });
         Ok(handed)
+    }
+
+    fn record_rpc_refusal(
+        ledger: &SharedLedger,
+        delivery: &DeliveryId,
+        error: &RpcError,
+    ) -> Result<Receipt, LedgerError> {
+        let mut ledger = ledger.lock().unwrap();
+        if *error == RpcError::InputHandled {
+            // Pi's reply proves the words were consumed without reaching the model.
+            // An extension can display a warning at any time. Pi sends the warning
+            // without an input command ID, so it may have nothing to do with the refusal.
+            ledger.refuse_for_good(
+                delivery,
+                DeliverError::NotAdmitted,
+                cortexkit_role_llm_runner::errors::causes::HOST_POLICY_REFUSED,
+                Some(&error.to_string()),
+                crate::now(),
+            )
+        } else {
+            ledger.transition(
+                delivery,
+                ReceiptState::NotSent {
+                    reason: NotSentReason::AdapterRefused {
+                        refusal: DeliverError::NotAdmitted,
+                    },
+                },
+                crate::now(),
+            )
+        }
     }
 
     fn delivery_images(&self, delivery: &str) -> Result<Vec<Value>, crate::Error> {

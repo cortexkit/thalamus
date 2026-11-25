@@ -6,6 +6,32 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::AsyncReadExt;
 
 #[test]
+fn only_an_explicit_handled_disposition_proves_input_was_consumed() {
+    assert_eq!(
+        PiRpc::delivery_result(Ok(json!({"disposition":"handled"}))),
+        Err(RpcError::InputHandled)
+    );
+    for data in [
+        json!({"disposition":"started"}),
+        json!({"disposition":"queued"}),
+        json!({"disposition":"future"}),
+        json!({}),
+        Value::Null,
+    ] {
+        assert_eq!(PiRpc::delivery_result(Ok(data)), Ok(()));
+    }
+    for error in [
+        RpcError::Timeout,
+        RpcError::Closed,
+        RpcError::NotWritten,
+        RpcError::Unreadable,
+        RpcError::Refused("handled".into()),
+    ] {
+        assert_eq!(PiRpc::delivery_result(Err(error.clone())), Err(error));
+    }
+}
+
+#[test]
 fn text_only_delivery_commands_keep_the_pre_image_holder_fingerprint_shape() {
     assert_eq!(
         PiRpc::delivery_command("text", &[], false),

@@ -294,19 +294,17 @@ impl PiHeadHost {
             }
             let send = |index: usize, result: Result<Value, RpcError>| {
                 let id = &replay.members[index];
-                if let Err(RpcError::Refused(error)) = result {
+                if let Err(error @ (RpcError::Refused(_) | RpcError::InputHandled)) =
+                    PiRpc::delivery_result(result)
+                {
                     if let Some(current) = attached.lock().unwrap().get_mut(&key) {
                         current.handed.remove(id);
                     }
-                    let _ = ledger.lock().unwrap().transition(
-                        &DeliveryId(id.clone()),
-                        ReceiptState::NotSent {
-                            reason: NotSentReason::AdapterRefused {
-                                refusal: DeliverError::NotAdmitted,
-                            },
-                        },
-                        crate::now(),
-                    );
+                    let refused =
+                        Self::record_rpc_refusal(&ledger, &DeliveryId(id.clone()), &error);
+                    if let Err(error) = refused {
+                        tracing::warn!(target:"pi_head",session=%reference,delivery=%id,%error,"a refused replay could not be recorded as not delivered");
+                    }
                     tracing::warn!(target:"pi_head",session=%reference,delivery=%id,%error,"Pi refused a replayed held steer");
                 } else if let Some(handed) = attached
                     .lock()
