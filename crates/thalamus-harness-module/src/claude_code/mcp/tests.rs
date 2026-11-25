@@ -823,6 +823,7 @@ impl PlanTools for BlockedStop {
 
 #[tokio::test(start_paused = true)]
 async fn a_keyed_mcp_call_answers_unknown_before_waiting_on_stop() {
+    set_keepalive_for_test(TEST_KEEPALIVE);
     let server = Server::new();
     let lane = Arc::new(BlockedStop {
         stopping: tokio::sync::Notify::new(),
@@ -846,7 +847,12 @@ async fn a_keyed_mcp_call_answers_unknown_before_waiting_on_stop() {
     ));
     assert_eq!(body.recv().await.unwrap(), ": running\n\n");
     lane.stopping.notified().await;
-    let frame = body.try_recv().expect("final result before Stop returns");
+    // Keep-alive comments come first (the period is set short above, and is
+    // process-wide, so other tests in this file shorten it too).
+    let mut frame = body.try_recv().expect("final result before Stop returns");
+    while frame.starts_with(b":") {
+        frame = body.try_recv().expect("final result before Stop returns");
+    }
     let events = events(std::str::from_utf8(&frame).unwrap());
     assert_eq!(events[0]["result"]["isError"], true);
     let text = events[0]["result"]["content"][0]["text"].as_str().unwrap();
