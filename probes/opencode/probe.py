@@ -209,6 +209,14 @@ class Mock(BaseHTTPRequestHandler):
                 "reasoning_content": "Weigh the request before answering it.",
                 "content": "Thought it through."}
             answer["usage"] = {"prompt_tokens": 1, "completion_tokens": 400, "total_tokens": 401}
+        elif "SAY_LIVE_TURN" in text:
+            if not any(m.get("tool_call_id") == "call_say" for m in messages):
+                answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                    "tool_calls": [{"id": "call_say", "type": "function", "function": {
+                        "name": "say", "arguments": '{"text":"The build passed.","reply_to":"handoff_1"}'}}]}
+                answer["choices"][0]["finish_reason"] = "tool_calls"
+            else:
+                answer["choices"][0]["message"]["content"] = "Done."
         elif "TWO_TOOLS" in asked:
             # Two calls in the current turn, followed by an ordinary model answer:
             # the next request must include both tool results.

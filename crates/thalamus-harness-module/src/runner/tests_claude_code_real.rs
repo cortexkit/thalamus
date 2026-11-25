@@ -50,6 +50,7 @@ mod queue_controls;
 mod refusal_fallback_probe;
 mod rendering;
 mod retention;
+mod say_live;
 mod selection;
 mod send_answers_early;
 mod steer_samples;

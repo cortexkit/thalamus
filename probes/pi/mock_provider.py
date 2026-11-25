@@ -13,6 +13,7 @@ sent, and answers from markers in the newest user text:
   finish. A release that comes before the reply reaches its hold is kept for it.
 - `TOOL_TURN`: while the newest message is that user text, the answer is a `bash` tool call
   (`printf PROBE_TOOL`); once a tool result follows it the answer is plain text `PROBE_DONE`.
+- `SAY_LIVE_TURN`: call the plan's `say` tool, then answer `Done.` after its result.
 - `STREAM_TOOL_INPUT`: a `bash` tool call in three chunks, held after the second until
   `POST /release`, then `PROBE_DONE` after the tool result.
 - `EDIT_TURN`: while the newest message is that user text, the answer is an `edit` tool
@@ -149,6 +150,14 @@ class Mock(BaseHTTPRequestHandler):
             if not has_tool_result:
                 delta["tool_calls"] = [{"index": 0, "id": "call_head_fixture", "type": "function",
                                         "function": {"name": "head_fixture_image", "arguments": "{}"}}]
+                finish = "tool_calls"
+        if "SAY_LIVE_TURN" in newest_user:
+            if has_tool_result:
+                delta["content"] = "Done."
+            else:
+                delta = {"role": "assistant", "content": None, "tool_calls": [{
+                    "index": 0, "id": "call_say", "type": "function",
+                    "function": {"name": "say", "arguments": '{"text":"The build passed.","reply_to":"handoff_1"}'}}]}
                 finish = "tool_calls"
         if "TOOL_TURN" in newest_user and messages and messages[-1].get("role") == "user":
             command = "printf PROBE_TOOL"
