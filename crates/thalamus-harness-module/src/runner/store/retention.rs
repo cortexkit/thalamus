@@ -5,6 +5,12 @@ const LANDED_TEXT_BATCH: i64 = 200;
 
 // An aborted run can still send its original prompt again before the run's ending
 // commits. Missing run records do not prove that a send is safe to scrub.
+//
+// `+d.id` drops the column's text affinity. With plain `d.id`, SQLite applies that
+// affinity to the `json_extract` side, which then no longer matches the expression index
+// `harness_send_notice_delivery`. The planner then scans every send record once per
+// receipt, which on a live store (37,000 receipts, 52,000 sends) held a core for minutes
+// per sweep. `the_receipt_worklist_searches_sends_by_index` pins the plan.
 macro_rules! receipt_text_not_in_use {
     () => {
         "NOT EXISTS (SELECT 1 FROM harness_agent_fence f WHERE f.session = d.session) \
@@ -12,12 +18,31 @@ macro_rules! receipt_text_not_in_use {
              SELECT 1 FROM harness_runner_send s INDEXED BY harness_send_notice_delivery \
              LEFT JOIN harness_runner_run r ON r.session_ref = s.session_ref \
                  AND r.run_id = json_extract(s.record,'$.run_id') \
-             WHERE json_extract(s.record,'$.delivery_id') = d.id \
+             WHERE json_extract(s.record,'$.delivery_id') = +d.id \
              AND json_extract(s.record,'$.state') = 'accepted' \
              AND COALESCE(json_extract(r.record,'$.state'),'pending') IN ('pending','active') \
          )"
     };
 }
+
+/// The next batch of landed receipts whose text no run can still send again.
+pub(in crate::runner) const LANDED_TEXT_WORKLIST: &str = concat!(
+    "SELECT d.id, d.receipt -> '$.request.text' FROM harness_delivery d \
+     INDEXED BY harness_delivery_landed_text \
+     WHERE d.state = 'landed' AND json_extract(d.receipt,'$.request.text_sha256') IS NULL \
+     AND json_type(d.receipt,'$.request.text') = 'text' AND d.receipt -> '$.request.text' <> '\"\"' AND ",
+    receipt_text_not_in_use!(),
+    " ORDER BY d.id LIMIT ?1"
+);
+
+/// Replace one landed receipt's text with its digest, rechecked under the writer.
+pub(in crate::runner) const LANDED_TEXT_CONVERT: &str = concat!(
+    "UPDATE harness_delivery AS d SET receipt=json_set(receipt,'$.request.text','', \
+         '$.request.text_sha256',?3) \
+     WHERE d.id = ?1 AND d.state = 'landed' AND d.receipt -> '$.request.text' = ?2 \
+     AND json_extract(d.receipt,'$.request.text_sha256') IS NULL AND ",
+    receipt_text_not_in_use!()
+);
 
 impl Store {
     pub(in crate::runner) fn scrub_landed_receipt_text(&self) -> Result<usize, Error> {
@@ -27,14 +52,7 @@ impl Store {
         // from it even across restarts. Empty text includes retired tombstones.
         // Read the JSON string rather than SQL text to preserve embedded NULs.
         let pending = self.db.with_read(|conn| {
-            let mut query = conn.prepare_cached(concat!(
-                "SELECT d.id, d.receipt -> '$.request.text' FROM harness_delivery d \
-                 INDEXED BY harness_delivery_landed_text \
-                 WHERE d.state = 'landed' AND json_extract(d.receipt,'$.request.text_sha256') IS NULL \
-                 AND json_type(d.receipt,'$.request.text') = 'text' AND d.receipt -> '$.request.text' <> '\"\"' AND ",
-                receipt_text_not_in_use!(),
-                " ORDER BY d.id LIMIT ?1"
-            ))?;
+            let mut query = conn.prepare_cached(LANDED_TEXT_WORKLIST)?;
             let rows = query.query_map([LANDED_TEXT_BATCH], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -53,13 +71,7 @@ impl Store {
         // Recheck the prompt and its eligibility under the writer: retirement or a
         // session move may have changed the receipt or the send since the read.
         Ok(self.db.with_conn_fenced(|tx| {
-            let mut update = tx.prepare(concat!(
-                "UPDATE harness_delivery AS d SET receipt=json_set(receipt,'$.request.text','', \
-                     '$.request.text_sha256',?3) \
-                 WHERE d.id = ?1 AND d.state = 'landed' AND d.receipt -> '$.request.text' = ?2 \
-                 AND json_extract(d.receipt,'$.request.text_sha256') IS NULL AND ",
-                receipt_text_not_in_use!()
-            ))?;
+            let mut update = tx.prepare(LANDED_TEXT_CONVERT)?;
             let mut changed = 0;
             for (id, raw, digest) in pending {
                 changed += update.execute(params![id, raw, digest])?;

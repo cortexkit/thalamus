@@ -134,7 +134,7 @@ impl Drop for WriteWatch {
     }
 }
 
-mod retention;
+pub(in crate::runner) mod retention;
 pub(crate) mod retention_fence;
 // Entry storage is installed but does not replace the legacy session record yet.
 pub(crate) mod call_identity;

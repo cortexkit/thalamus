@@ -318,6 +318,38 @@ async fn sweep_keeps_landed_text_until_the_accepted_sends_run_ends() {
     }
 }
 
+/// The receipt worklist runs on every sweep. Each statement must find a receipt's sends
+/// through the delivery index, never by scanning every send once per receipt.
+#[tokio::test]
+async fn the_receipt_worklist_searches_sends_by_index() {
+    use crate::runner::store::retention::{LANDED_TEXT_CONVERT, LANDED_TEXT_WORKLIST};
+
+    let f = fixture();
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    for statement in [LANDED_TEXT_WORKLIST, LANDED_TEXT_CONVERT] {
+        let mut explain = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {statement}"))
+            .unwrap();
+        let nulls = vec![None::<String>; explain.parameter_count()];
+        let plan = explain
+            .query_map(rusqlite::params_from_iter(nulls), |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.starts_with("SEARCH s USING INDEX harness_send_notice_delivery")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN s")),
+            "{plan:#?}"
+        );
+    }
+}
+
 /// A send to a Pi head carrying `retention`.
 fn retained() -> Value {
     json!({"send_id": "kept", "prompt": "hello", "retention": 3600})
