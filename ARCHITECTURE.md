@@ -80,8 +80,9 @@ The module:
   [session events](docs/harness-session-events.md);
 - declare a `routing/v1` runner entry and relay each account choice to routing
   (`route.account_for`);
-- call tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls, and
-  step-transform providers for `pre_user` hooks.
+- call tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls,
+  step-transform providers for `pre_user` hooks, and Fusiform (`catalog.get`,
+  `catalog.status`) for whether a model keeps its prompt cache across effort changes.
 
 For a Pi head, it also asks Prefrontal core for the head's plan when the head attaches
 (`runner_head.attach`). Flags, configuration and health are in the
@@ -139,8 +140,8 @@ folder, so the fork keeps it when the server is replaced. The plugin keeps reque
 in memory, and OpenCode unloads a session folder's plugins after an idle hour, so a head
 it keeps no request of (idle that long, or not run since the server was replaced) has
 its base rendered in full from its stored messages and the plan its last request went
-out under, as that head's own next request is. Tools are refused, and nothing is written
-to the head.
+out under, as that head's own next request is. Tools are refused unless `fork_tools` is
+enabled and the ask allows read-only head tools, and nothing is written to the head.
 
 ## A Pi head
 
@@ -233,8 +234,6 @@ A Pi head runs the same runner with a different host:
 - **Billing.** Each session's folder is listed for Astrocyte in `claude-code/roots.json`
   before Claude Code first starts, and a finished session's folder is deleted only after
   Astrocyte has read it.
-- **Not yet.** Live text streaming and the other capabilities OpenCode 2 declares are
-  being built.
 
 ## Compaction
 
@@ -258,9 +257,11 @@ each such session the runner:
   entry, the applied view and the most one page of a read holds (512 entries, 1 MiB),
   with no content. An OpenCode 2 or Claude Code session names no `child_harness`:
   the provider's child sessions (its summarizers) run on the session's own harness.
-  Pi's host can't yet start a session from a send, so its Setup names another hosted
-  harness that can, preferring OpenCode 2, then any other in name order. If none can,
-  Setup names none and the runner logs a warning without refusing the session;
+  Pi's summarizers run off the Pi host when they can: its Setup names another hosted
+  harness that can start sessions, OpenCode 2 first, then any other in name order, or
+  else Pi itself when Pi can start sessions (`pi.hosted_heads` configured, on Unix). If
+  no harness can, Setup names none and the runner logs a warning without refusing the
+  session;
 - sends a **notice** after each durable change to the transcript, one at a time, with
   the entries written or changed since the last one. The first notice after a Setup
   carries only what is newer than the entry Setup named or changed since: the provider

@@ -36,8 +36,8 @@ Inside `crates/thalamus-harness-module/src/`:
 
 | Path | What it holds |
 |---|---|
-| `main.rs`, `cli.rs`, `config.rs` | Command line, offline commands and the module's configuration, its `pi` section included. |
-| `wire.rs`, `health.rs`, `logging.rs` | Daemon handshake and manifest, frame loop, health and logs. |
+| `main.rs`, `cli.rs`, `config.rs`, `settings.rs`, `settings/` | Command line, offline commands, deployment configuration, and the person's settings, which the daemon's config gate shows for approval before the module uses them. |
+| `wire.rs`, `wire/`, `health.rs`, `logging.rs` | Daemon handshake and manifest, the config gate's settings operations, stream-service wiring, frame loop, health and logs. |
 | `runner.rs`, `runner/` | The llm-runner role: admission, sends, runs, reads, subscriptions, plan changes, retention, forks (`runner/fork*`), session exports (`runner/export.rs`) and stop everything (`runner/stop_all.rs`); `runner/store/` holds its records and the message index. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
 | `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the shared server, the driver that ingests its messages, and the endpoint its plugin calls. |
@@ -89,13 +89,12 @@ From the development machine (the launcher compiles nothing locally):
 scripts/gate-parallel.sh <full commit sha> [path to a subconscious checkout]
 ```
 
-The sibling defaults to `~/Work/Projects/CortexKit/subconscious`. Five Linux jobs
+The sibling defaults to `~/Work/Projects/CortexKit/subconscious`, holding the daemon
+commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`. Five Linux jobs
 reuse detached worktrees at
-`${GATE_PART_ROOT:-$HOME/Work/Projects/CortexKit-scratch}/thalamus-gatepart-<part>`.
-Keep these folder names stable: the server retains each folder's build output
-between commits. The launcher preflights **every** destination and the sibling root
-before changing any checkout; it refuses foreign, attached, dirty or symlinked
-destinations and untracked files that the checkout would overwrite.
+`${GATE_PART_ROOT:-$HOME/Work/Projects/CortexKit-scratch}/thalamus-gatepart-<part>` so
+build outputs stay warm; the launcher preflights every destination and the sibling root
+before changing any checkout.
 
 | Part | Checks | vCPUs | Memory (GiB) | Network |
 | --- | --- | ---: | ---: | --- |
@@ -105,107 +104,47 @@ destinations and untracked files that the checkout would overwrite.
 | `daemon` | Complete real-daemon suite against the pinned sibling | 8 | 9 | yes |
 | `plugins` | npm installs, typechecks, all CI Node and Python unit suites | 2 | 3 | yes |
 
-Only `daemon` sends the sibling. The repository scan that lists tests through Cargo
-stays with the workspace tests so it reuses their executables. With the five folders
-warm the gate takes about 7 minutes; from new folders or on busy servers about 20. The
-serial gate takes about 25.
+Logs are retained in the `lint` part's worktree, under `.cortexkit/gate-logs/`. Success requires exit
+zero and exactly one `GATE_PART_OK <part> <full sha>` in each job's log; `LINUX_GATE_OK <sha>`
+is the launcher's last line only after every part passes.
 
-The launcher submits every part in parallel, waits for all jobs even after a
-failure, and reports each result, elapsed time and log path. Logs are retained in
-the lint worktree's `.cortexkit/gate-logs/`. Success requires exit zero **and**
-exactly one `GATE_PART_OK <part> <full sha>` in each job's own log. Missing,
-duplicate, malformed, foreign-part or foreign-commit markers, submission failures
-and nonzero exits all name the failed part and prevent the whole-gate marker.
-`LINUX_GATE_OK <sha>` is the launcher's last line only after every part passed.
-
-The original serial invocation is still available on the Linux build server:
-
-```sh
-scripts/gate.sh <full commit sha> <path to a subconscious checkout>
-```
-
-Run it on a 16-core Linux machine from a clean checkout of exactly that commit. The
-subconscious checkout must hold the daemon commit pinned in `Cargo.toml`'s
-`[workspace.metadata.subc-test-daemon]`. In order, it runs:
-
-1. `cargo fmt --all -- --check`;
-2. `cargo tree --locked --depth 0` for every `probes/*/Cargo.lock`;
-3. `cargo clippy --locked --workspace --all-targets -- -D warnings`;
-   also `cargo clippy --locked -p thalamus-harness-module --tests --features restart-survival-real -- -D warnings`;
-4. `cargo check --locked --all-targets --target x86_64-pc-windows-gnu -p thalamus-high-water`;
-5. `cargo test --locked --workspace --lib --bins --tests`, then one holder case whose
-   module image is built with a test-only hold point in the keeper (it holds the keeper
-   between letting its host run and acknowledging the start, so the test can end it there):
-   `cargo test --locked -p thalamus-harness-module --features keeper-test-seams --test host_supervisor -- holders::a_keeper_lost_before_its_start_acknowledgement_leaves_no_host_running`;
-6. `cargo nextest run --locked -p <crate> -E 'kind(test)' --run-ignored=all` for each
-   crate with `tests/real_daemon_e2e.rs`, with `THALAMUS_SUBCONSCIOUS_ROOT` set to the
-   pinned daemon tree;
-7. `npm ci` and `npm run typecheck` in `pi-extension/thalamus` and
-   `opencode2-plugin/thalamus`, then every `node --test` line in `ci.yml`;
-8. `python3 probes/ckdev_test_names.py`, `python3 probes/ignored_unit_tests.py`,
-   `python3 probes/file_sizes.py` and `python3 probes/no_duplicate_subc.py`;
-9. every `python3 -m unittest` line in `ci.yml` except the pin-reachability one.
-
-Its last line, `LINUX_GATE_OK <sha>`, is printed only when every step passed.
-An optional third argument selects one of the five parts instead; it checks the
-same commit/cleanliness preconditions and prints only its part's pass marker.
-Without that argument, the command order and serial output are unchanged.
-`probes/pin_reachability.py` fetches from GitHub, so the gate leaves it out; run it
-where the network is reachable.
+`scripts/gate.sh <full commit sha> <path to a subconscious checkout> [part]` runs the same
+checks serially on a 16-core Linux machine (or one named part) from a clean checkout:
+`cargo fmt`, `cargo tree --locked` on `probes/*/Cargo.lock`, Clippy (`--all-targets` and
+`thalamus-harness-module` with `--features restart-survival-real`), Windows check on
+`thalamus-high-water`, workspace tests, the `keeper-test-seams` `host_supervisor`
+start-gap test, `cargo nextest` on `real_daemon_e2e` with `THALAMUS_SUBCONSCIOUS_ROOT`,
+npm typechecks and `node --test` suites, repository probes (`ckdev_test_names.py`,
+`ignored_unit_tests.py`, `file_sizes.py`, `no_duplicate_subc.py`), and the Python unit
+suites in `ci.yml`. `probes/pin_reachability.py` fetches from GitHub, so run it where
+the network is reachable.
 
 ### The conformance kit
 
-A build is placed only after `probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha>`
-printed `KIT_SHARDS_OK <sha>` for its commit. It runs every case of the pinned
-llm-runner conformance kit against a real OpenCode 2 under a real daemon, split over
-parallel build-server jobs, and passes only when every case ran once, each failure is
-listed in `known-adapter-gaps.txt` and the module never exited abnormally. Run it on
-the development machine; it submits the jobs itself. Its six jobs take about half an hour.
+A build is placed on a computer only after
+`KIT_LOADER=1 KIT_OPENCODE_VERSION=2.4.1 probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha>`
+printed `KIT_SHARDS_OK <sha> loader=on opencode=2.4.1` for its commit. It runs every case
+of the pinned llm-runner conformance kit against a real OpenCode 2 under a real daemon,
+with the OpenCode plugin behind its loader as production runs it, split over parallel
+build-server jobs, and passes only when every case ran once, each failure is listed in
+`known-adapter-gaps.txt` and the module never exited abnormally. Without
+`KIT_OPENCODE_VERSION` the shards fetch OpenCode 2.3.2, not the version the live server
+runs. Run it on the development machine; it submits its jobs itself, about half an hour.
 
 ### CI
 
-`.github/workflows/ci.yml` runs on pushes to `master` and `train/**`, on pull requests,
-on manual dispatch and when another workflow calls it. From the lint step on, each
-check step runs even when an earlier one failed:
-
-```sh
-cargo fmt --all -- --check
-python3 -m unittest discover -s probes -p test_linux_resource_watchdog.py -v
-scripts/check-cortexkit-layout.sh
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --lib --bins --locked
-cargo test --locked -p thalamus-harness-module --features keeper-test-seams --test host_supervisor -- \
-  holders::a_keeper_lost_before_its_start_acknowledgement_leaves_no_host_running
-
-npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
-npm run --prefix pi-extension/thalamus typecheck
-node --test pi-extension/thalamus/test/*.test.ts probes/pi-step-cost/*.test.mjs
-npm ci --ignore-scripts --no-audit --no-fund --prefix opencode2-plugin/thalamus
-npm run --prefix opencode2-plugin/thalamus typecheck
-node --test opencode2-plugin/thalamus/test/*.test.ts
-node --test claude-code-plugin/thalamus/test/*.test.mjs
-
-THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout> \
-  cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked
-
-python3 probes/pin_reachability.py
-python3 -m unittest probes/test_pin_reachability.py
-python3 probes/no_external_path_deps.py
-python3 probes/ignored_unit_tests.py
-python3 probes/file_sizes.py
-python3 probes/ckdev_test_names.py
-python3 -m unittest probes/test_rollback_floor_check.py
-python3 -m unittest probes/test_process_signal_refusals.py
-python3 -m unittest discover -s probes/opencode -p 'test_*.py'
-python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py probes/test_file_sizes.py
-python3 -m unittest discover -s probes/harness-llm-runner-conformance -p 'test_kit_shards.py'
-```
-
-The Node suites use Node 24. The real-daemon tests build `ck-subc` in the subconscious
-checkout with `cargo build --locked --bin ck-subc`; building it once first turns those
-builds into cache hits. The daemon refuses to publish its connection file under a
-directory another user can write to, so the data home and its parents must not be
-group- or world-writable.
+`.github/workflows/ci.yml` runs on pushes to `master` and `train/**`, pull requests,
+`workflow_dispatch` and `workflow_call`: formatting, watchdog unit tests, layout check,
+Clippy, workspace tests, the `keeper-test-seams` start-gap test, `npm ci` / typecheck /
+Node 24 suites for `pi-extension/thalamus`, `opencode2-plugin/thalamus` and
+`claude-code-plugin/thalamus`, `cargo nextest` across `kind(test)` with
+`THALAMUS_SUBCONSCIOUS_ROOT` set to the pinned subconscious checkout, and all Python
+probes and unit suites (`pin_reachability.py`, `no_external_path_deps.py`,
+`ignored_unit_tests.py`, `file_sizes.py`, `ckdev_test_names.py`, `test_rollback_floor_check.py`,
+`test_process_signal_refusals.py`, `probes/opencode`, `test_scan_controls.py`,
+`test_kit_shards.py`). Building `ck-subc` first in the subconscious checkout makes the
+real-daemon tests cache hits, and the data home and its parents must not be group- or
+world-writable.
 
 ### Tests that need a real host
 
@@ -213,8 +152,9 @@ Tests marked `#[ignore]` that name `THALAMUS_OPENCODE2_BIN`, `PI_BIN` or
 `THALAMUS_CLAUDE_CODE_BIN` drive a real OpenCode 2, Pi or Claude Code with a loopback
 stand-in model. Each needs its pinned version:
 
-- **OpenCode 2.3.2:** `probes/opencode-linux/fetch.sh <folder>` fetches the Linux build
-  and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`.
+- **OpenCode 2.4.1:** `probes/opencode-linux/fetch.sh <folder> 2.4.1` fetches the Linux
+  build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`. The
+  script's default is 2.3.2, the older version the module still accepts.
 - **Pi 1.6.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`.
 - **Claude Code 2.1.331:** `probes/claude-code-linux/fetch.sh <folder>`; set
@@ -227,17 +167,9 @@ THALAMUS_OPENCODE2_BIN=<opencode> cargo test --locked -p thalamus-harness-module
   runner::tests_opencode2_real -- --ignored
 ```
 
-The module's feature-gated tests need `--features test-support`.
-
-The OpenCode 2 server and hosted Pi heads run under a holder, which is the module's own
-image in its holder mode, and a test binary can't run as one. A unit test that launches a
+The module's feature-gated tests need `--features test-support`. A unit test that launches a
 held host builds `ck-thalamus-harness` into the same target folder once per test process;
-to skip that build, build it first and name it in `THALAMUS_TEST_HOLDER_IMAGE`:
-
-```sh
-cargo build --locked -p thalamus-harness-module --bin ck-thalamus-harness
-THALAMUS_TEST_HOLDER_IMAGE=$PWD/target/debug/ck-thalamus-harness cargo test ...
-```
+build it first and name it in `THALAMUS_TEST_HOLDER_IMAGE` to skip that build.
 
 ### What the probes guard
 
