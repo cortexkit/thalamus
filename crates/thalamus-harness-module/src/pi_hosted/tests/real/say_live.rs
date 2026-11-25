@@ -38,15 +38,16 @@ async fn real_pi_say_live_and_read() {
     )
     .await
     .unwrap();
+    call.record("pi", &read);
     let messages = read["messages"].as_array().unwrap();
     let holder = messages
         .iter()
         .position(|entry| entry["mid"] == call.started["mid"])
         .unwrap_or_else(|| panic!("no stored tool call: {read}"));
     let id = &call.started["tool_call_id"];
-    let stored = messages[holder]["message"]["content"]
+    let stored = messages[holder]["message"]["message"]["content"]
         .as_array()
-        .unwrap()
+        .unwrap_or_else(|| panic!("no content in the stored assistant message: {read}"))
         .iter()
         .find(|part| part["type"] == "toolCall" && part["id"] == *id)
         .unwrap_or_else(|| panic!("the assistant message has no matching call: {read}"));
@@ -56,7 +57,7 @@ async fn real_pi_say_live_and_read() {
         .iter()
         .enumerate()
         .skip(holder + 1)
-        .map(|(at, entry)| (at, &entry["message"]))
+        .map(|(at, entry)| (at, &entry["message"]["message"]))
         .find(|(_, message)| message["role"] == "toolResult" && message["toolCallId"] == *id)
         .unwrap_or_else(|| panic!("no matching result after the call: {read}"));
     assert_eq!(result["toolName"], "say", "{result}");
@@ -66,9 +67,20 @@ async fn real_pi_say_live_and_read() {
         json!([{"type": "text", "text": "sent"}]),
         "{result}"
     );
-    say_live::check_closing(&messages[result_at + 1..]);
+    let closing = messages[result_at + 1..].iter().any(|entry| {
+        let message = &entry["message"]["message"];
+        message["role"] == "assistant"
+            && message["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part["type"] == "text" && part["text"] == say_live::CLOSING_TEXT)
+            })
+    });
+    assert!(
+        closing,
+        "no closing assistant text after the result: {read}"
+    );
 
-    call.record("pi", &read);
     hosted.shutdown().await;
     call.check_output_bytes();
 }
