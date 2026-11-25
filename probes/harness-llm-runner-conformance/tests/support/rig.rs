@@ -3121,8 +3121,6 @@ fn declared_groups_are_exactly_the_runner_advertised_ones() {
             "call_identity",
             "held_calls",
             "run_cancel_by_interrupt",
-            "submit_streamed_siblings",
-            "structured_output_per_session",
             "head_sender",
             "refresh_relaunch",
             "rich_ui_stamp",
