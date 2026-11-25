@@ -1,5 +1,5 @@
-//! Handing waiting calls back on the person's steer (llm-runner `call_yield`) or the scope
-//! owner's urgent message (`notice_yield`), and stopping everything a session runs
+//! Handing waiting calls back on the person's steer (llm-runner `call_yield`) or a marked
+//! sender's urgent message (`notice_yield`), and stopping everything a session runs
 //! (`stop_all`), on OpenCode 2 and Pi heads.
 use super::*;
 use crate::runner::stand_in::{binding_as, fixture, owner, Fixture};
@@ -219,34 +219,29 @@ fn urgent_plan() -> Value {
     plan
 }
 
-/// A plan's `yields` mark belongs to `notice_yield`, and only on the sender entry of the
-/// scope's owner, which composes the plan: OpenCode 2, Pi and Claude Code heads take it
-/// there, and refuse it on any other entry or under no scope owner, even `false`. A runner
-/// without the group refuses it on every entry. Each refusal names the entry's member.
+/// On heads declaring `notice_yield`, a scope owner can mark any sender entry. Without
+/// a scope owner or without the group, even `yields: false` is refused by field name.
 #[test]
-fn only_the_scope_owners_own_sender_entry_takes_the_yields_mark() {
+fn scoped_plans_on_heads_declaring_notice_yield_accept_marks_on_any_sender() {
     let owner = Principal::Reserved {
         module_id: "prefrontal-core".into(),
     };
     let refused_at = |field: &str| Some(json!({ "field": field }));
-    let marked = json!({"senders": [{"module": "peer"},
-        {"module": "prefrontal-core", "yields": true}]});
-    let marked = marked.as_object().unwrap();
     for groups in [GROUPS_OPENCODE2, GROUPS_PI, GROUPS_CLAUDE_CODE] {
-        delivery::check_yields_owner(marked, groups, Some(&owner)).unwrap();
-        let senders = delivery::validate_senders(marked, groups).unwrap();
-        assert!(!senders[0].yields && senders[1].yields);
-        for yields in [true, false] {
-            let other = json!({"senders": [{"module": "prefrontal-core"},
-                {"module": "peer", "yields": yields}]});
-            let refusal =
-                delivery::check_yields_owner(other.as_object().unwrap(), groups, Some(&owner))
-                    .unwrap_err();
-            assert_eq!(refusal.code, errors::INVALID_PARAMS);
-            assert_eq!(refusal.detail, refused_at("plan.senders[1].yields"));
+        for (unmarked, marked) in [("peer", "prefrontal-core"), ("prefrontal-core", "peer")] {
+            for yields in [true, false] {
+                let plan = json!({"senders": [{"module": unmarked},
+                    {"module": marked, "yields": yields}]});
+                let plan = plan.as_object().unwrap();
+                delivery::check_yields_owner(plan, groups, Some(&owner)).unwrap();
+                let senders = delivery::validate_senders(plan, groups).unwrap();
+                assert!(!senders[0].yields);
+                assert_eq!(senders[1].yields, yields);
+                let unscoped = delivery::check_yields_owner(plan, groups, None).unwrap_err();
+                assert_eq!(unscoped.code, errors::INVALID_PARAMS);
+                assert_eq!(unscoped.detail, refused_at("plan.senders[1].yields"));
+            }
         }
-        let unscoped = delivery::check_yields_owner(marked, groups, None).unwrap_err();
-        assert_eq!(unscoped.detail, refused_at("plan.senders[1].yields"));
     }
     for groups in [GROUPS] {
         for yields in [true, false] {
@@ -259,75 +254,58 @@ fn only_the_scope_owners_own_sender_entry_takes_the_yields_mark() {
     }
 }
 
-/// A session's first send whose plan marks another sender's entry `yields` is refused
-/// naming that entry, before the plan's providers are asked for anything or anything is
-/// written.
+/// A first send stores the scope owner's `yields` grant to another module.
 #[tokio::test]
-async fn a_first_send_whose_plan_marks_another_senders_yields_is_refused_before_anything_is_written(
-) {
+async fn a_first_send_stores_the_non_owner_yields_grant() {
     let f = fixture();
     let mut plan = person_plan();
     plan["senders"][1]["yields"] = json!(true);
-    let before = writes(&f);
-    let refusal = f
-        .call(
-            &owner(),
-            "session.send",
-            json!({"prompt": "work on it", "send_id": "first", "plan": plan}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.code, errors::INVALID_PARAMS);
-    assert_eq!(
-        refusal.detail,
-        Some(json!({"field": "plan.senders[1].yields"}))
-    );
-    assert_eq!(writes(&f), before, "the refused send wrote");
-    assert!(
-        f.provider.requests.lock().unwrap().is_empty(),
-        "the refused plan was fetched"
-    );
-    assert!(f
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "work on it", "send_id": "first", "plan": plan}),
+    )
+    .await
+    .unwrap();
+    assert_stored_yields_grant(&f, "peer");
+}
+
+/// A head started from its host stores the same grant as one started by a first send.
+#[tokio::test]
+async fn a_host_started_head_stores_the_non_owner_yields_grant() {
+    let f = fixture();
+    let mut plan = person_plan();
+    plan["senders"][1]["yields"] = json!(true);
+    f.call(
+        &owner(),
+        HOST_START_EXTENSION,
+        json!({"send_id": "start", "plan": plan,
+            "model": {"provider": "anthropic", "model": "claude-opus-5-5"}}),
+    )
+    .await
+    .unwrap();
+    assert_stored_yields_grant(&f, "peer");
+}
+
+fn assert_stored_yields_grant(f: &Fixture, module: &str) {
+    let session = f
         .runner
         .session(&owner().session_ref().unwrap())
         .unwrap()
-        .is_none());
-}
-
-/// A head started from its host (`harness.host_start`) applies its plan as a first send
-/// does: a plan marking another sender's entry `yields` is refused naming that entry,
-/// before the plan is fetched or anything is written.
-#[tokio::test]
-async fn a_host_started_head_whose_plan_marks_another_senders_yields_is_refused() {
-    let f = fixture();
-    let mut plan = person_plan();
-    plan["senders"][1]["yields"] = json!(true);
-    let before = writes(&f);
-    let refusal = f
-        .call(
-            &owner(),
-            HOST_START_EXTENSION,
-            json!({"send_id": "start", "plan": plan,
-                "model": {"provider": "anthropic", "model": "claude-opus-5-5"}}),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.code, errors::INVALID_PARAMS);
-    assert_eq!(
-        refusal.detail,
-        Some(json!({"field": "plan.senders[1].yields"}))
-    );
-    assert_eq!(writes(&f), before, "the refused start wrote");
+        .unwrap();
     assert!(
-        f.provider.requests.lock().unwrap().is_empty(),
-        "the refused plan was fetched"
+        session
+            .senders
+            .iter()
+            .any(|s| s.module == module && s.yields),
+        "no yields grant for {module} in {:?}",
+        session.senders
     );
 }
 
-/// A plan change marking another sender's entry `yields` is refused naming that entry,
-/// before the plan is fetched or anything is written. The owner's own mark is taken.
+/// The scope owner can grant `yields` to both itself and another module on refresh.
 #[tokio::test]
-async fn a_refresh_whose_plan_marks_another_senders_yields_is_refused_before_it_is_fetched() {
+async fn a_refresh_stores_the_owner_and_non_owner_yields_grants() {
     let f = fixture();
     let reference = owner().session_ref().unwrap();
     started(&f).await;
@@ -335,36 +313,17 @@ async fn a_refresh_whose_plan_marks_another_senders_yields_is_refused_before_it_
     f.observe(&reference).await;
     let mut plan = urgent_plan();
     plan["senders"][1]["yields"] = json!(true);
-    let fetched = f.provider.requests.lock().unwrap().len();
-    let before = writes(&f);
-    let refusal = f
+    let accepted = f
         .call(
             &owner(),
             "session.refresh",
             json!({"plan": plan, "policy": "immediately", "generation": 1}),
         )
         .await
-        .unwrap_err();
-    assert_eq!(refusal.code, errors::INVALID_PARAMS);
-    assert_eq!(
-        refusal.detail,
-        Some(json!({"field": "plan.senders[1].yields"}))
-    );
-    assert_eq!(writes(&f), before, "the refused change wrote");
-    assert_eq!(
-        f.provider.requests.lock().unwrap().len(),
-        fetched,
-        "the refused plan was fetched"
-    );
-    let accepted = f
-        .call(
-            &owner(),
-            "session.refresh",
-            json!({"plan": urgent_plan(), "policy": "immediately", "generation": 1}),
-        )
-        .await
         .unwrap();
     assert_eq!(accepted["accepted_generation"], 1, "{accepted}");
+    assert_stored_yields_grant(&f, "peer");
+    assert_stored_yields_grant(&f, "prefrontal-core");
 }
 
 /// Send `send` as `sender` and check it is refused naming `yield`, with nothing written.
@@ -398,7 +357,7 @@ fn urgent(delivery: Value) -> Value {
 /// plan that doesn't mark it), with any other delivery, or not a boolean, it is refused
 /// naming `yield` before anything is written.
 #[tokio::test]
-async fn only_the_marked_owners_steer_may_carry_yield() {
+async fn only_a_marked_senders_steer_may_carry_yield() {
     // Under a plan marking nobody, not even the owner may.
     let unmarked = fixture();
     started(&unmarked).await;
@@ -425,6 +384,55 @@ async fn only_the_marked_owners_steer_may_carry_yield() {
     let mut malformed = urgent(json!("steer"));
     malformed["yield"] = json!("true");
     refused_yield(&f, "prefrontal-core", malformed).await;
+}
+
+/// An urgent steer by the attested non-owner that the plan marks hands back a waiting call.
+#[tokio::test]
+async fn a_marked_non_owner_senders_urgent_steer_hands_back_a_waiting_call() {
+    let f = fixture();
+    let mut plan = person_plan();
+    plan["senders"][1]["yields"] = json!(true);
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "work on it", "send_id": "first", "plan": plan}),
+    )
+    .await
+    .unwrap();
+    f.provider
+        .call_yield
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into());
+    let host = f.host.only();
+    let provider = f.runner.plan_provider().unwrap();
+    let route = Arc::new(Yields::default());
+    let key = "msg_1/call_1";
+    let _listed = crate::native_tools::list_waiting_for_test(
+        &provider,
+        &host,
+        "prefrontal-core",
+        key,
+        route.clone(),
+    );
+    f.call(
+        &binding_as("peer"),
+        "session.send",
+        urgent(json!(["steer"])),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while route.0.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the marked sender's urgent steer did not ask for a hand-back");
+    assert_eq!(
+        route.0.lock().unwrap().as_slice(),
+        [json!({"name": "tool.yield", "arguments": {"call_key": key, "reason": "urgent_notice"}})]
+    );
 }
 
 /// The owner's urgent steer, once stored, asks the provider of each call the session waits

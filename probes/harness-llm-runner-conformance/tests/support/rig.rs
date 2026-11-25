@@ -1601,11 +1601,13 @@ impl LlmRunnerSubject for Subject {
         };
         Some((carrier, owner))
     }
+    /// The non-owner urgent-steer test opens a separate daemon route as this module.
+    /// The owner's route still sends the opening plan that grants this module `yields`.
     fn plan_sender(&self) -> Option<cortexkit_role_llm_runner_conformance::PlanSenderIdentity> {
         Some(
             cortexkit_role_llm_runner_conformance::PlanSenderIdentity::new(
-                stamp("conformance-sender"),
-                "conformance-sender",
+                stamp(SCOPE_CARRIER),
+                SCOPE_CARRIER,
             ),
         )
     }

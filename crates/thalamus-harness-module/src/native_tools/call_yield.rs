@@ -1,9 +1,9 @@
 //! Handing a waiting call back when the person writes (llm-runner `call_yield`,
-//! tool-provider `call-yield/v1`) or the scope owner sends an urgent message (llm-runner
+//! tool-provider `call-yield/v1`) or a marked sender sends an urgent message (llm-runner
 //! `notice_yield`), and the notice its later result becomes.
 //!
 //! A long tool call (a `work` wait, a consult, a room wait) would otherwise keep the
-//! person's message, or the owner's urgent one, out of the turn until the call ends. While
+//! person's message, or the urgent one, out of the turn until the call ends. While
 //! a call that can hand back waits on its provider, it is listed here under its session.
 //! When either message arrives, the runner asks each listed call's provider to hand it
 //! back (`tool.yield`), giving the reason. A provider that accepts answers the call within
@@ -21,7 +21,7 @@ use cortexkit_role_tool_provider::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The `tool.yield` reason for a hand-back the scope owner asked for with an urgent
+/// The `tool.yield` reason for a hand-back a marked sender asked for with an urgent
 /// message (llm-runner `notice_yield`). The provider contract's reasons are an open
 /// vocabulary and name only `person_message`; the runner contract names this one.
 pub(crate) const URGENT_NOTICE: &str = "urgent_notice";
@@ -210,7 +210,7 @@ pub(super) fn interim(reply: &Value) -> Value {
 
 /// Ask the provider of every call of session `session` still waiting, and not asked
 /// before, to hand it back now (`tool.yield`) for `reason`: `person_message` because the
-/// person wrote, `urgent_notice` because the scope owner sent an urgent message. The asks
+/// person wrote, `urgent_notice` because a marked sender sent an urgent message. The asks
 /// go out in parallel on a task of their own, so nothing waits on them: each provider has
 /// five seconds to answer. A call whose provider accepts ends
 /// on its own request once the provider answers it; one refused, unknown or unanswered
@@ -305,7 +305,7 @@ async fn ask(call: &Waiting, reason: &str) -> Option<YieldAnswer> {
     serde_json::from_value(answer).ok()
 }
 
-/// A call handed back early for a message (the person's steer or the owner's urgent one),
+/// A call handed back early for a message (the person's steer or a marked sender's urgent one),
 /// with what its late result needs to reach the session as a notice. Stored with the call
 /// ([`CallLog::yielded`]), so the result is still recognized after a restart.
 #[derive(Clone, Debug)]

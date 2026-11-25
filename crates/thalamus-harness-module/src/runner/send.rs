@@ -84,7 +84,7 @@ const ACCEPTED_FIELDS: &[&str] = &[
     // Display marks, refused by `message_marks` unless the runner declares the group.
     "speaks_for",
     "notice",
-    // The scope owner's urgent hand-back, refused by `delivery::prepare` unless the runner
+    // A sender's urgent hand-back, refused by `delivery::prepare` unless the runner
     // declares `notice_yield` and the sender and delivery qualify.
     "yield",
     // A notice's keep mark, refused by `message_marks` unless the runner declares
@@ -1304,7 +1304,7 @@ impl Runner {
                 let policy = Box::new(delivery::PreparedPolicy::new(
                     &session, request, &object, urgent,
                 ));
-                // The person's own steer, or the scope owner's urgent message, asks the
+                // The person's own steer, or a marked sender's urgent message, asks the
                 // session's waiting calls to hand back (`call_yield`, `notice_yield`). That
                 // goes out only once the send is stored, on a task of its own: the reply
                 // never waits on a provider, and no provider is called under the session's

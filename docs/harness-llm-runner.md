@@ -298,10 +298,11 @@ out through anthropic-auth, which places it in the request it signs.
   delivers it. A queued message, a notice, a relayed peer message or a message from an
   unmarked sender never hands a call back. Stop still reaches the provider as a cancel.
 - **Urgent hand-back** (`notice_yield`, both hosts). The session's scope owner, which
-  composes the plan, may mark its own sender entry `yields: true`; the mark on any other
-  entry is refused `invalid_params` naming `plan.senders[i].yields`, whether the plan comes
-  with the session's first send, a `session.refresh` or a Pi head's start, before the
-  plan's providers are asked for anything. A send carrying `yield: true` from that sender,
+  composes the plan, may mark any sender entry `yields: true`, including another module's.
+  Without a scope owner or without `notice_yield`, even `yields: false` is refused
+  `invalid_params` naming `plan.senders[i].yields`, whether the plan comes with the session's
+  first send, a `session.refresh` or a Pi head's start, before the plan's providers are
+  asked for anything. A send carrying `yield: true` from an attested, marked sender,
   steering first (`"steer"`, or a list starting with it), hands back the session's waiting
   calls exactly as the person's steer does, with `tool.yield` reason `urgent_notice`; it
   may also carry `notice: true` or `speaks_for`. From any other sender, or with any other

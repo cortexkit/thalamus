@@ -233,8 +233,8 @@ impl Runner {
                         super::GROUPS_PI,
                         self.declares_cache_policy(crate::pi_head::HARNESS),
                     )?;
-                    // Only the scope owner's own sender entry may carry `yields`
-                    // (`notice_yield`), refused before the plan is fetched or stored.
+                    // Check the scoped plan's `yields` grants before fetching or storing
+                    // the plan.
                     super::delivery::check_yields_owner(
                         &selected.plan,
                         super::GROUPS_PI,

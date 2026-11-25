@@ -482,7 +482,7 @@ pub const GROUPS_PI: &[&str] = &[
     // in at the next step boundary, and the call's later result arrives as a notice from
     // the provider naming it.
     groups::CALL_YIELD,
-    // The scope owner's urgent message (`yield: true` from the sender entry its plan
+    // An urgent message (`yield: true` from a sender entry the scope owner's plan
     // marks `yields`) hands them back the same way, with reason `urgent_notice`.
     groups::NOTICE_YIELD,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
@@ -773,7 +773,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // in at the next step boundary, and the call's later result arrives as a notice from
     // the provider naming it.
     groups::CALL_YIELD,
-    // The scope owner's urgent message (`yield: true` from the sender entry its plan
+    // An urgent message (`yield: true` from a sender entry the scope owner's plan
     // marks `yields`) hands them back the same way, with reason `urgent_notice`.
     groups::NOTICE_YIELD,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool

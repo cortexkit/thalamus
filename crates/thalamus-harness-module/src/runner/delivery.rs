@@ -385,7 +385,7 @@ impl PartNumbers for UncheckedPartNumbers {
 /// asked only when the send uses a template. The send is checked against the groups and
 /// delivery modes of its session's harness, `describe` naming those modes
 /// ([`Runner::delivery_describe`]). Answers the send's text, its legacy delivery,
-/// its ordered delivery if it has one, and whether it is the scope owner's urgent message
+/// its ordered delivery if it has one, and whether it is a marked sender's urgent message
 /// that hands back the session's waiting calls (llm-runner `notice_yield`).
 pub(super) fn prepare(
     binding: &Binding,
@@ -405,10 +405,9 @@ pub(super) fn prepare(
             .transpose()?
             .unwrap_or_default(),
     };
-    // The scope owner of the session, or of the session this send creates: only its own
-    // sender entry may carry `yields`, and only a sender so marked may send `yield: true`.
-    // Both checks come from the contract crate, against the route's attested sender, and
-    // refuse before anything is written.
+    // The scope owner of the session, or of the session this send creates, can grant
+    // `yields` to any sender. The contract crate checks the plan and the route's attested
+    // sender before anything is written.
     let scope_owner = match session {
         Some(session) => session.launch.scope.as_ref().map(|scope| &scope.owner),
         None => binding.stamp.as_ref().map(|stamp| &stamp.owner),
@@ -481,12 +480,11 @@ fn module_of(principal: &Principal) -> Option<&str> {
     }
 }
 
-/// Whether `request`, from the caller `binding` attests, is the scope owner's urgent
-/// message (llm-runner `notice_yield`), by the contract crate's own check: `yield: true`
+/// Whether `request`, from the caller `binding` attests, is an urgent message
+/// (llm-runner `notice_yield`), by the contract crate's own check: `yield: true`
 /// is taken only on a runner declaring the group, from a sender that `senders` (the
-/// session's plan senders) marks `yields`, steering first; and a plan the send carries may
-/// mark `yields` only on the entry of `scope_owner`. Anything else is refused naming
-/// `yield`, or the plan's entry.
+/// session's plan senders) marks `yields`, steering first. A plan the send carries may
+/// mark any sender if the session has a scope owner. Invalid marks are refused by field.
 fn notice_yield(
     binding: &Binding,
     request: &SendRequest,
@@ -566,11 +564,9 @@ pub(super) fn check_notice_yield(
     .map(|_| ())
 }
 
-/// Refuse a plan whose `yields` mark (llm-runner `notice_yield`) sits on any sender entry
-/// but the one of `scope_owner`, the scope owner that composed the plan, naming the entry
-/// (`plan.senders[i].yields`). A runner without the group refuses every `yields`, even
-/// `false`. Called wherever a plan is admitted (a session's creation, a refresh, a Pi
-/// head's start), before its providers are asked for anything or it is stored.
+/// Check that a `yields` mark (llm-runner `notice_yield`) has a scope owner to grant it.
+/// Without a scope owner or without the group, refuse even `false` by its field name
+/// (`plan.senders[i].yields`). Called before a plan is fetched from providers or stored.
 pub(super) fn check_yields_owner(
     plan: &Map<String, Value>,
     groups: &[&str],
@@ -662,9 +658,8 @@ pub(super) fn validate_senders(
     // A sender's `person` mark says it carries the person's own messages, whose steer
     // hands back the session's waiting calls. It belongs to `call_yield`: a runner without
     // that group refuses the member by its indexed name, even `false`, before decoding.
-    // The `yields` mark, which lets the scope owner's urgent messages hand them back too,
-    // belongs to `notice_yield` the same way; who may carry it needs the scope owner,
-    // which [`check_yields_owner`] checks.
+    // The `yields` mark lets a sender's urgent messages hand them back too. It belongs
+    // to `notice_yield` and requires a scope owner, checked by [`check_yields_owner`].
     cortexkit_role_llm_runner::call_yield::check_plan(plan, groups).map_err(Refusal::invalid)?;
     // A plan may name senders only on a runner that declares `delivery_order`.
     order::check_plan(plan, groups).map_err(Refusal::invalid)?;
@@ -676,7 +671,7 @@ pub(super) fn validate_senders(
 
 /// For a send that follows up on `session`, the host session whose waiting calls the send
 /// hands back, if it does, and the reason the providers are given: `urgent_notice` for the
-/// scope owner's urgent message (`urgent`, as [`prepare`] admitted it: llm-runner
+/// marked sender's urgent message (`urgent`, as [`prepare`] admitted it: llm-runner
 /// `notice_yield`), else `person_message` for the person's own steer ([`person_steer`]).
 /// Either asks through the same hand-back. The record is taken and given back by value so
 /// that the async send path calling this never borrows it: an async function keeps a local

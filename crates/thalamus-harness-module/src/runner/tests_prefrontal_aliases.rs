@@ -170,8 +170,8 @@ async fn prefrontal_plan_readers_senders_and_fork_callers_accept_aliases() {
 }
 
 #[test]
-fn prefrontal_plan_yields_accepts_either_scope_owner_without_rewriting() {
-    for owner in ["prefrontal", "prefrontal-core"] {
+fn prefrontal_plan_yields_accepts_any_scope_owner_without_rewriting() {
+    for owner in ["prefrontal", "prefrontal-core", "other"] {
         for listed in ["prefrontal", "prefrontal-core"] {
             let plan = json!({"senders": [{"module": listed, "yields": true}]});
             delivery::check_yields_owner(
@@ -181,12 +181,6 @@ fn prefrontal_plan_yields_accepts_either_scope_owner_without_rewriting() {
             )
             .unwrap();
             assert_eq!(plan["senders"][0]["module"], listed);
-            assert!(delivery::check_yields_owner(
-                plan.as_object().unwrap(),
-                GROUPS_OPENCODE2,
-                Some(&reserved("other"))
-            )
-            .is_err());
         }
     }
 }

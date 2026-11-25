@@ -528,8 +528,8 @@ impl Runner {
         if let Some(answer) = standing(&session, &request, &identity)? {
             return Ok(answer);
         }
-        // Only the scope owner's own sender entry may carry `yields` (`notice_yield`),
-        // refused before the plan is fetched or stored.
+        // Only a scoped plan can grant `yields` (`notice_yield`). Check before fetching
+        // or storing the plan.
         super::delivery::check_yields_owner(
             &request.plan,
             groups,
