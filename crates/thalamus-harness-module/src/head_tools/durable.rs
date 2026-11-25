@@ -1797,9 +1797,12 @@ async fn await_late(
     let missing = result.is_none();
     let outcome = match result {
         Some(outcome) => Some(bounded_late(outcome)),
-        None if record.state == CallState::Held && matches!(recovery, Recovery::Restart) => Some(
-            Outcome::unknown("deadline_exceeded", json!({"cause": "late_feed_unavailable"})),
-        ),
+        None if record.state == CallState::Held && matches!(recovery, Recovery::Restart) => {
+            Some(Outcome::unknown(
+                "deadline_exceeded",
+                json!({"cause": "late_feed_unavailable"}),
+            ))
+        }
         None => None,
     };
     settle_recovered(

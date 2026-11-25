@@ -347,7 +347,10 @@ async fn a_held_reply_waits_past_the_tool_deadline_for_its_late_result() {
     let Outcome::Completed { result } = answer else {
         panic!("the held call did not complete with its late result: {answer:?}");
     };
-    assert!(result.to_string().contains("Consented and ran."), "{result}");
+    assert!(
+        result.to_string().contains("Consented and ran."),
+        "{result}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
