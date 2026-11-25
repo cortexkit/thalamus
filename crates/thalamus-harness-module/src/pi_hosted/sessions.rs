@@ -204,7 +204,7 @@ fn ensure_agent(data: &Path, before_publish: impl FnOnce()) -> Result<PathBuf, S
         ),
         (
             "auth.json",
-            r#"{"anthropic":{"type":"api_key","key":"common-auth-placeholder-anthropic"}}"#,
+            r#"{"anthropic":{"type":"api_key","key":"common-auth-placeholder.anthropic"}}"#,
         ),
     ] {
         OpenOptions::new()

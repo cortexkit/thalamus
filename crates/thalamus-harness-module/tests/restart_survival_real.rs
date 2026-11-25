@@ -924,7 +924,7 @@ impl Rig {
             agent.join("auth.json"),
             // The placeholder key anthropic-auth replaces with the real credential at run
             // time; `pi-head add` refuses an agent folder without it.
-            json!({"anthropic": {"type": "api_key", "key": "common-auth-placeholder-anthropic"}})
+            json!({"anthropic": {"type": "api_key", "key": "common-auth-placeholder.anthropic"}})
                 .to_string(),
         )
         .unwrap();

@@ -8,7 +8,7 @@ use crate::config::HostedHeadsConfig;
 use serde_json::json;
 use std::time::Duration;
 
-const PLACEHOLDER: &str = "common-auth-placeholder-anthropic";
+const PLACEHOLDER: &str = "common-auth-placeholder.anthropic";
 
 fn args(list: &[&str]) -> Vec<OsString> {
     list.iter().map(OsString::from).collect()
@@ -198,6 +198,18 @@ fn add_checks_the_session_file_and_agent_folder_by_name() {
         "vault placeholder",
     );
     checked(quiet.clone(), json!({}), "vault placeholder");
+    // anthropic-auth matches its placeholder exactly and refuses every prompt on a
+    // near miss, so a hyphenated key or an extra field must be refused here too.
+    checked(
+        quiet.clone(),
+        json!({"anthropic": {"type": "api_key", "key": "common-auth-placeholder-anthropic"}}),
+        "vault placeholder",
+    );
+    checked(
+        quiet.clone(),
+        json!({"anthropic": {"type": "api_key", "key": PLACEHOLDER, "expires": 1}}),
+        "vault placeholder",
+    );
     std::fs::remove_file(&auth).unwrap();
     refused("demo", &layout.session_file, "auth.json");
 

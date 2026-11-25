@@ -118,12 +118,15 @@ fn record_path(folder: &Path, name: &str) -> Result<PathBuf, String> {
 
 /// anthropic-auth's vault placeholder in a Pi `auth.json`: an API-key entry whose key is
 /// the placeholder anthropic-auth replaces with a vault credential on each request. It
-/// is not a credential itself.
+/// is not a credential itself. The match is exact because anthropic-auth's own input
+/// check is: any other key, even one that looks like a placeholder, makes it refuse every
+/// prompt as the head's own Claude login, and Pi then starts no turn.
+pub(crate) const AUTH_PLACEHOLDER: &str = "common-auth-placeholder.anthropic";
+
 fn is_auth_placeholder(entry: &Value) -> bool {
-    entry["type"] == "api_key"
-        && entry["key"]
-            .as_str()
-            .is_some_and(|key| key.starts_with("common-auth-placeholder"))
+    entry.as_object().is_some_and(|fields| fields.len() == 2)
+        && entry["type"] == "api_key"
+        && entry["key"] == AUTH_PLACEHOLDER
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {

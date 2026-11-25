@@ -86,7 +86,7 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
     json_file(
         &agent.join("auth.json"),
         &json!({
-            "anthropic":{"type":"api_key","key":"common-auth-placeholder-anthropic"}
+            "anthropic":{"type":"api_key","key":"common-auth-placeholder.anthropic"}
         }),
     )?;
     json_file(
