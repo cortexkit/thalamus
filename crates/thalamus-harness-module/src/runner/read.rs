@@ -735,6 +735,7 @@ pub(super) struct Beside {
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
     host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
     host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
+    host_frames: Vec<cortexkit_role_llm_runner::attribution::HostFrame>,
 }
 
 pub(super) fn claude_denied(call: &crate::bridge::shim_v4::ToolCallFacts) -> bool {
@@ -791,6 +792,8 @@ pub(super) struct Entry<'a> {
     pub host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub host_frames: Vec<cortexkit_role_llm_runner::attribution::HostFrame>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_entry: Option<cortexkit_role_llm_runner::display::RunnerEntry>,
     /// When the host recorded an assistant message's finish, served only when the read
@@ -1381,6 +1384,7 @@ impl Runner {
                 tool_times: beside.tool_times,
                 host_parts: beside.host_parts,
                 host_frame: beside.host_frame,
+                host_frames: beside.host_frames,
                 runner_entry: (options.display_facts || options.display_rows)
                     .then(|| stored.runner_entry())
                     .flatten(),
@@ -1782,6 +1786,7 @@ impl Runner {
                 let row = steer.project(codec.profile(), message, None)?;
                 beside.host_parts = super::steer_rows::SteerRow::host_parts(&row);
                 beside.host_frame = row.host_frame;
+                beside.host_frames = row.host_frames.unwrap_or_default();
             }
         }
         if (options.display_facts || options.senders || options.marks)
@@ -1808,7 +1813,7 @@ impl Runner {
         if !options.display_facts {
             return Ok(beside);
         }
-        if beside.host_frame.is_none() {
+        if beside.host_frame.is_none() && beside.host_frames.is_empty() {
             beside.host_parts =
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
         }
@@ -2104,6 +2109,7 @@ impl Runner {
             tool_times: beside.tool_times,
             host_parts: beside.host_parts,
             host_frame: beside.host_frame,
+            host_frames: beside.host_frames,
             runner_entry: (display_facts || options.display_rows)
                 .then(|| stored.runner_entry())
                 .flatten(),
@@ -2139,6 +2145,22 @@ impl Runner {
             // prove the wrapper, so don't publish a frame or its derived host keys.
             entry.host_frame = None;
             entry.host_parts.clear();
+        }
+        if !entry.host_frames.is_empty() && served["content"] != base["content"] {
+            // A descriptor can replace one oversized text without replacing its
+            // neighbors. Reproject against the served bytes to keep only valid frames.
+            let codec = super::store::entry_codec::for_session(session)
+                .map_err(|_| unreadable("entry_codec_unavailable"))?;
+            let row = cortexkit_role_llm_runner::display::project_with_facts(
+                codec.profile(),
+                &served,
+                None,
+                &cortexkit_role_llm_runner::display::ProjectionFacts::default()
+                    .with_host_frames(&entry.host_frames),
+            )
+            .map_err(|_| unreadable("entry_unprojectable"))?;
+            entry.host_parts = super::steer_rows::SteerRow::host_parts(&row);
+            entry.host_frames = row.host_frames.unwrap_or_default();
         }
         let message =
             serde_json::value::to_raw_value(&served).map_err(|_| unreadable("entry_not_json"))?;

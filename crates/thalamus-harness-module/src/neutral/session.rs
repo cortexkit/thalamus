@@ -444,7 +444,7 @@ pub struct Compaction {
     setups: Mutex<HashMap<String, (String, bool)>>,
     /// Host-part support fixed by each session's Setup in this process, never stored.
     host_parts: Mutex<HashMap<String, bool>>,
-    host_frames: Mutex<HashMap<String, bool>>,
+    host_frames: Mutex<HashMap<String, super::HostFrameDeclarations>>,
     /// Whether each session's provider declared at its Setup in this process that it takes
     /// entries whose part numbers can't be placed, served without them
     /// (`compaction-numbers-unknown/v1`). Never stored: the contract has the runner read
@@ -618,13 +618,13 @@ impl Compaction {
             .unwrap_or(false)
     }
 
-    fn host_frames_declared(&self, session_ref: &str) -> bool {
+    fn host_frames_declared(&self, session_ref: &str) -> super::HostFrameDeclarations {
         self.host_frames
             .lock()
             .expect("host frames")
             .get(session_ref)
             .copied()
-            .unwrap_or(false)
+            .unwrap_or_default()
     }
 
     /// The session's state, to be changed and saved ([`Self::save`]) under its lock.
@@ -824,10 +824,15 @@ impl Compaction {
             .await
             .unwrap_or(false);
         // Take a fresh answer on every Setup, including one after a provider restart.
-        let host_frames = route
+        let single = route
             .provides(cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES)
             .await
             .unwrap_or(false);
+        let list = super::SERVE_HOST_FRAME_LISTS
+            && route
+                .provides(cortexkit_role_compaction::COMPACTION_HOST_FRAMES_PROVIDES)
+                .await
+                .unwrap_or(false);
         let numbers_unknown = self
             .declares(
                 &facts.provider,
@@ -889,10 +894,10 @@ impl Compaction {
             .lock()
             .expect("host parts")
             .insert(session_ref.to_owned(), host_parts);
-        self.host_frames
-            .lock()
-            .expect("host frames")
-            .insert(session_ref.to_owned(), host_frames);
+        self.host_frames.lock().expect("host frames").insert(
+            session_ref.to_owned(),
+            super::HostFrameDeclarations { single, list },
+        );
         self.numbers_unknown
             .lock()
             .expect("numbers unknown")

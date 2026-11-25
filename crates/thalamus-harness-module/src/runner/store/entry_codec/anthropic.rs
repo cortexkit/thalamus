@@ -53,11 +53,17 @@ impl EntryCodec for Anthropic {
         true
     }
 
-    fn steer_frame<'a>(
+    fn steer_frames<'a>(
         &self,
         value: &'a Value,
-    ) -> Option<(&'a str, cortexkit_role_llm_runner::attribution::HostFrame)> {
-        crate::claude_code::stream::prompt_text::steer_frame(value)
+        list: bool,
+    ) -> Vec<(&'a str, cortexkit_role_llm_runner::attribution::HostFrame)> {
+        use crate::claude_code::stream::prompt_text;
+        if list {
+            prompt_text::steer_frames(value)
+        } else {
+            prompt_text::steer_frame(value).into_iter().collect()
+        }
     }
 
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {

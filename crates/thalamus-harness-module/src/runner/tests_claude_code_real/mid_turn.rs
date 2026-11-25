@@ -188,12 +188,13 @@ pub(super) async fn assert_read(
         if part == 0 { "system" } else { "user" },
         "{entry}"
     );
-    let frame = &entry["host_frame"];
+    let frames = &entry["host_frames"];
     assert_eq!(
-        *frame,
-        json!({"part": part, "code":"claude_code_mid_turn", "head_bytes":52, "tail_bytes":232}),
+        *frames,
+        json!([{"part": part, "code":"claude_code_mid_turn", "head_bytes":52, "tail_bytes":232}]),
         "{entry}"
     );
+    assert!(entry.get("host_frame").is_none(), "{entry}");
     let display = rig
         .call(
             binding,
@@ -209,7 +210,8 @@ pub(super) async fn assert_read(
     assert_eq!(row["role"], "user", "{row}");
     assert_eq!(row["sender"], sender, "{row}");
     assert_eq!(row["text"], words, "{row}");
-    assert_eq!(row["host_frame"], *frame, "{row}");
+    assert_eq!(row["host_frames"], *frames, "{row}");
+    assert!(row.get("host_frame").is_none(), "{row}");
     let parts = row["parts"].as_array().unwrap();
     assert_eq!(parts.len(), part + 3, "{row}");
     for result in &parts[..part] {

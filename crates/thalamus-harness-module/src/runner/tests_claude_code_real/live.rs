@@ -850,8 +850,11 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
         assert_eq!(entry["sender"], "occipital", "{entry}");
         assert_eq!(entry["send_id"], "two-2", "{entry}");
         assert_eq!(entry["client_message_id"], "client-join", "{entry}");
-        assert_eq!(entry["host_frame"], steered["row"]["host_frame"], "{entry}");
-        assert_eq!(entry["host_frame"]["part"], frame_part, "{entry}");
+        assert_eq!(
+            entry["host_frames"], steered["row"]["host_frames"],
+            "{entry}"
+        );
+        assert_eq!(entry["host_frames"][0]["part"], frame_part, "{entry}");
         assert_eq!(
             entry["message"]["role"],
             if frame_part == 0 { "system" } else { "user" },

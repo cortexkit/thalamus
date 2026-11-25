@@ -1184,6 +1184,7 @@ impl Runner {
         let mut journal_mids = Vec::new();
         let mut candidates = Vec::new();
         let mut frames = Vec::new();
+        let list = self.serve_host_frame_lists();
         for row in &rows {
             let Some(mid) = row["id"].as_str() else {
                 continue;
@@ -1193,18 +1194,19 @@ impl Runner {
                 Some(parts) if !parts.is_empty() => candidates.push(mid),
                 Some(_) => {}
             }
-            if let Some((words, frame)) = codec.steer_frame(&row["message"]) {
-                frames.push((mid, words, frame));
+            let found = codec.steer_frames(&row["message"], list);
+            if !found.is_empty() {
+                frames.push((mid, found));
             }
         }
         if !frames.is_empty() {
             known.host_frames = self.store.read(session_ref, |tx| {
                 let mut recorded = HashMap::new();
-                for (mid, words, frame) in frames {
-                    let facts = tx.message_send_facts(mid)?;
-                    if let Some(steer) = super::steer_rows::SteerRow::recorded(words, frame, facts)
+                for (mid, candidates) in frames {
+                    if let Some(steer) =
+                        super::steer_rows::SteerRow::recorded(tx, mid, candidates, list)?
                     {
-                        recorded.insert(mid.to_owned(), steer.frame);
+                        recorded.insert(mid.to_owned(), steer.frames);
                     }
                 }
                 Ok(recorded)

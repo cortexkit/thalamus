@@ -183,22 +183,33 @@ pub fn entry(
         _ => return Err(unreadable("message content is malformed")),
     };
     let mut entry = Entry::new(ordinal, mid, role.clone(), written_at, parts);
-    if let Some(fact) = known.host_frames.get(mid) {
-        let frame = HostFrame::new(
-            fact.part.to_string(),
-            &fact.code,
-            fact.head_bytes,
-            fact.tail_bytes,
-        );
-        if frame.words(&entry).is_some() {
-            entry = entry.with_host_frame(frame, true).map_err(unreadable)?;
+    if let Some(facts) = known.host_frames.get(mid) {
+        let verified = |fact: &cortexkit_role_llm_runner::attribution::HostFrame| {
+            let frame = HostFrame::new(
+                fact.part.to_string(),
+                &fact.code,
+                fact.head_bytes,
+                fact.tail_bytes,
+            );
+            frame.words(&entry).is_some().then_some(frame)
+        };
+        match facts {
+            super::FrameFacts::Single(fact) => {
+                if let Some(frame) = verified(fact) {
+                    entry = entry.with_host_frame(frame, true).map_err(unreadable)?;
+                }
+            }
+            super::FrameFacts::List(facts) => {
+                let frames = facts.iter().filter_map(verified).collect();
+                entry = entry.with_host_frames(frames, true).map_err(unreadable)?;
+            }
         }
     }
     match role {
         Role::User => {
             // A frame marks the person's own words. Do not classify the entire carrier,
             // including the tool results, as another sender's notice.
-            if entry.host_frame.is_none() {
+            if entry.host_frames().is_empty() {
                 if let Some(notice) = known.notices.get(mid) {
                     entry = entry.with_notice(notice.clone());
                 }
@@ -245,7 +256,7 @@ pub fn inputs<'a>(
 ) -> InputsRef<'a> {
     InputsRef {
         host_parts: known.host_parts.get(mid),
-        host_frame: known.host_frames.get(mid),
+        host_frames: known.host_frames.get(mid),
         sent: false,
         notice: known.notices.get(mid),
         speaks_for: known.speaks_for.get(mid),

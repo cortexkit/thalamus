@@ -1,7 +1,7 @@
 use super::{as_module, entries, model, plan, real_claude_version, settle, Rig};
 use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
 use crate::runner::test_providers::{attach_to_runner, Mc};
-use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
+use cortexkit_role_compaction::{COMPACTION_HOST_FRAMES_PROVIDES, COMPACTION_HOST_FRAME_PROVIDES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -15,6 +15,13 @@ use tokio::time::{sleep, Instant};
 #[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_steer_frame_samples() {
     let version = real_claude_version();
+    let legacy_dir = std::env::var_os("THALAMUS_STEER_SAMPLES");
+    let legacy = legacy_dir.is_some();
+    let (member, provides) = if legacy {
+        ("host_frame", COMPACTION_HOST_FRAME_PROVIDES)
+    } else {
+        ("host_frames", COMPACTION_HOST_FRAMES_PROVIDES)
+    };
     let part = usize::from(version == "2.1.332");
     let stored_role = if part == 0 { "system" } else { "user" };
     let part_key = part.to_string();
@@ -45,11 +52,12 @@ async fn real_claude_code_records_steer_frame_samples() {
         &json!({"cc-samples": steps}),
     )
     .await;
+    // THALAMUS_STEER_SAMPLES records the legacy single-member fixture format.
+    rig.runner
+        .legacy_host_frames
+        .store(legacy, std::sync::atomic::Ordering::Relaxed);
     let mc = Arc::new(Mc::default());
-    mc.provides
-        .lock()
-        .unwrap()
-        .push(COMPACTION_HOST_FRAME_PROVIDES.into());
+    mc.provides.lock().unwrap().push(provides.into());
     attach_to_runner(&rig.runner, &rig.store, &mc);
     let _gateway = rig.through_gateway().await;
     let binding = rig.binding("cc-steer-samples");
@@ -142,12 +150,11 @@ async fn real_claude_code_records_steer_frame_samples() {
         assert_eq!(entry["send_id"], id, "{entry}");
         assert_eq!(entry["client_message_id"], client, "{entry}");
         assert_eq!(entry["message"]["role"], stored_role, "{entry}");
-        assert_eq!(
-            entry["host_frame"],
-            json!({
-                "part": part, "code": "claude_code_mid_turn", "head_bytes": 52, "tail_bytes": 232
-            })
-        );
+        let fact = json!({
+            "part": part, "code": "claude_code_mid_turn", "head_bytes": 52, "tail_bytes": 232
+        });
+        let expected = if legacy { fact } else { json!([fact]) };
+        assert_eq!(entry[member], expected);
         assert!(entry.get("attribution").is_none());
         assert_eq!(
             entry["host_parts"],
@@ -164,7 +171,7 @@ async fn real_claude_code_records_steer_frame_samples() {
         assert_eq!(row["role"], "user");
         assert_eq!(row["sender"], "occipital");
         assert_eq!(row["text"], words);
-        assert_eq!(row["host_frame"], entry["host_frame"]);
+        assert_eq!(row[member], entry[member]);
         let keys = display["part_keys"].as_array().unwrap();
         assert_eq!(keys.len(), part + 3);
         if part != 0 {
@@ -225,13 +232,23 @@ async fn real_claude_code_records_steer_frame_samples() {
             .unwrap()
             .get("notice")
             .is_none());
-        let frame = mapped.host_frame.as_ref().expect("declared host frame");
+        let [frame] = mapped.host_frames() else {
+            panic!("expected one verified frame: {mapped:?}");
+        };
         assert_eq!(frame.part, part_key);
         assert_eq!(frame.words(mapped), Some(*words));
     }
 
-    if let Some(dir) = std::env::var_os("THALAMUS_STEER_SAMPLES") {
+    if let Some(dir) = legacy_dir {
         write_samples(Path::new(&dir), version, head, tail, &samples, &compaction);
+    } else if version == "2.1.331" {
+        let (_, _, entry, display) = &samples[0];
+        super::mid_turn_samples::record_host_frame_bodies(
+            "one-frame-2.1.331",
+            entry,
+            display,
+            &compaction["entries"][0],
+        );
     }
 }
 

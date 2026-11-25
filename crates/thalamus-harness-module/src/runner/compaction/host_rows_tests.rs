@@ -352,6 +352,243 @@ fn push_steer_rows(rig: &Rig) -> (Value, Value) {
 }
 
 #[tokio::test]
+async fn claude_steer_gate_off_keeps_legacy_wire_bytes() {
+    use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
+    use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
+    use serde_json::value::RawValue;
+    use sha2::{Digest, Sha256};
+
+    #[derive(serde::Deserialize)]
+    struct Page {
+        messages: Vec<Box<RawValue>>,
+    }
+    let mut rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
+    rig.runner.legacy_host_frames.store(true, Ordering::Relaxed);
+    rig.mc
+        .provides
+        .lock()
+        .unwrap()
+        .push(COMPACTION_HOST_FRAME_PROVIDES.into());
+    push_steer_rows(&rig);
+    use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
+    rig.push(steer_row(
+        4,
+        &json!({"role":"user", "content":[
+            {"type":"tool_result", "tool_use_id":"t", "content":"result"},
+            {"type":"text", "text":format!("{STEER_WRAPPER}first{STEER_TAIL}\n")},
+            {"type":"text", "text":format!("{STEER_WRAPPER}second{STEER_TAIL}")}
+        ]}),
+    ));
+    rig.deliver_steer("occipital", 4, "first");
+    rig.deliver_steer_at("occipital", 4, 5, json!({"text":"second"}));
+    let (system, tools) = surface();
+    rig.step(&system, &tools).await;
+    rig.index();
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let read = rig
+        .runner
+        .page(
+            &rig.key,
+            &session,
+            ReadMode::Range { from_ordinal: 1 },
+            10,
+            64_000,
+            MediaMode::Inline,
+            crate::runner::read::ReadOptions {
+                display_facts: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let display = rig
+        .runner
+        .history(
+            &rig.provider,
+            &json!({"from_mid":mid(1), "limit":10, "form":"display"}),
+        )
+        .await
+        .unwrap();
+    let compaction = page(&rig).await;
+    let selected = |page: &str, n| {
+        let page: Page = serde_json::from_str(page).unwrap();
+        page.messages
+            .into_iter()
+            .find(|wire| serde_json::from_str::<Value>(wire.get()).unwrap()["mid"] == mid(n))
+            .unwrap()
+    };
+    let hash = |wire: &str| format!("{:x}", Sha256::digest(wire.as_bytes()));
+    // Captured before list support: the single-frame carrier and the unmarked
+    // two-send carrier, in read, display, then compaction wire order.
+    for (n, expected) in [
+        (
+            1,
+            [
+                "4e6be49a2c11305c8644760bdb681e9df0eb489e35319fa3b87be73579ccbefa",
+                "d21a8d2c9b9d7ca0e38e7866b49d67135f0115d91b4a187de4d8485ec29b20bb",
+                "ea858ca6d42bd7ecef49bc8c007956dd026d08e5680755c5ebe5a4fbefbd0d93",
+            ],
+        ),
+        (
+            4,
+            [
+                "998ce0fa2387597f43ca9dbc862ee93eae794a4d04a3a687b470506344905fe6",
+                "5e7fc6628c72fac82743e5810c953f1059cd353cae17005c2b49d12a5c5deaca",
+                "7cedea29ea4d1a668745dc1bbe841eda13511932fef83eb002fc69e2d12eaee6",
+            ],
+        ),
+    ] {
+        let mapped = compaction["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == mid(n))
+            .unwrap();
+        let actual = [
+            hash(selected(&read, n).get()),
+            hash(selected(&display, n).get()),
+            hash(&mapped.to_string()),
+        ];
+        assert_eq!(actual, expected, "changed legacy wire bytes for {}", mid(n));
+    }
+}
+
+#[tokio::test]
+async fn claude_merged_steer_reads_two_host_frames() {
+    use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
+    use cortexkit_role_compaction::{
+        COMPACTION_HOST_FRAMES_PROVIDES, COMPACTION_HOST_FRAME_PROVIDES,
+    };
+    let mut rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
+    let message = json!({"role":"user", "content":[
+        {"type":"tool_result", "tool_use_id":"t", "content":"result"},
+        {"type":"text", "text":format!("{STEER_WRAPPER}first {STEER_TAIL}\n")},
+        {"type":"text", "text":format!("{STEER_WRAPPER}second{STEER_TAIL}")}
+    ]});
+    rig.push(steer_row(1, &message));
+    rig.deliver_steer_at("occipital", 1, 10, json!({"text":"second"}));
+    rig.deliver_steer("occipital", 1, "first ");
+    let mut broken = message.clone();
+    broken["content"][2]["text"] = json!(format!("{STEER_WRAPPER}second{STEER_TAIL}!"));
+    rig.push(steer_row(2, &broken));
+    rig.deliver_steer("occipital", 2, "first ");
+    rig.deliver_steer_at("occipital", 2, 20, json!({"text":"second"}));
+    let mut repeated = message.clone();
+    repeated["content"][2]["text"] = json!(format!("{STEER_WRAPPER}first {STEER_TAIL}"));
+    rig.push(steer_row(3, &repeated));
+    rig.deliver_steer("occipital", 3, "first ");
+    let (system, tools) = surface();
+    rig.step(&system, &tools).await;
+    rig.index();
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let read = rig
+        .runner
+        .page(
+            &rig.key,
+            &session,
+            cortexkit_role_llm_runner::read::ReadMode::Range { from_ordinal: 1 },
+            10,
+            64_000,
+            cortexkit_role_llm_runner::read::MediaMode::Inline,
+            crate::runner::read::ReadOptions {
+                display_facts: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let read: Value = serde_json::from_str(&read).unwrap();
+    let messages = read["messages"].as_array().unwrap();
+    let at = |n| {
+        messages
+            .iter()
+            .find(|entry| entry["mid"] == mid(n))
+            .unwrap()
+    };
+    let expected = json!([
+        {"part":1, "code":"claude_code_mid_turn", "head_bytes":52, "tail_bytes":233},
+        {"part":2, "code":"claude_code_mid_turn", "head_bytes":52, "tail_bytes":232},
+    ]);
+    assert_eq!(at(1)["host_frames"], expected);
+    assert!(at(1).get("host_frame").is_none());
+    assert_eq!(at(1)["message"], message);
+    for (n, original) in [(2, broken), (3, repeated)] {
+        assert_eq!(at(n)["host_frames"], json!([expected[0]]), "{}", at(n));
+        assert_eq!(at(n)["message"], original);
+    }
+
+    let display = rig
+        .runner
+        .history(
+            &rig.provider,
+            &json!({"from_mid":mid(2), "limit":1, "form":"display"}),
+        )
+        .await
+        .unwrap();
+    let display: Value = serde_json::from_str(&display).unwrap();
+    let row = &display["messages"][0]["row"];
+    assert_eq!(row["host_frames"], json!([expected[0]]));
+    assert_eq!(row["text"], "first ");
+    assert_eq!(
+        row["parts"][4],
+        json!({"part":"2", "type":"text", "text":at(2)["message"]["content"][2]["text"]})
+    );
+
+    let base_caps = rig.mc.provides.lock().unwrap().clone();
+    for (single, list) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut caps = base_caps.clone();
+        for (enabled, cap) in [
+            (single, COMPACTION_HOST_FRAME_PROVIDES),
+            (list, COMPACTION_HOST_FRAMES_PROVIDES),
+        ] {
+            if enabled {
+                caps.push(cap.into());
+            }
+        }
+        *rig.mc.provides.lock().unwrap() = caps;
+        rig.compaction()
+            .sessions
+            .setup_again(&rig.key)
+            .await
+            .unwrap();
+        rig.step(&system, &tools).await;
+        for detail in ["full", "compact"] {
+            let compaction = rig
+                .runner
+                .compaction_serve(
+                    &rig.provider,
+                    "session.entries",
+                    json!({"select":{"by":"mids", "mids":[mid(1), mid(2)]}, "detail":detail}),
+                )
+                .await
+                .unwrap();
+            let multi = &compaction["entries"][0];
+            let partial = &compaction["entries"][1];
+            assert_eq!(multi["mid"], mid(1));
+            assert_eq!(partial["mid"], mid(2));
+            assert_eq!(multi.get("host_frames").is_some(), list, "{multi}");
+            assert!(multi.get("host_frame").is_none(), "{multi}");
+            assert_eq!(partial.get("host_frames").is_some(), list, "{partial}");
+            assert_eq!(
+                partial.get("host_frame").is_some(),
+                single && !list,
+                "{partial}"
+            );
+            if list {
+                assert_eq!(
+                    multi["host_frames"],
+                    json!([
+                        {"part":"1", "code":"claude_code_mid_turn", "head_bytes":52, "tail_bytes":233},
+                        {"part":"2", "code":"claude_code_mid_turn", "head_bytes":52, "tail_bytes":232},
+                    ])
+                );
+                assert_eq!(partial["host_frames"], json!([multi["host_frames"][0]]));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn claude_merged_steer_requires_the_matching_step_and_is_not_a_compaction_notice() {
     use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
     use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
@@ -405,17 +642,19 @@ async fn claude_merged_steer_requires_the_matching_step_and_is_not_a_compaction_
     let read: Value = serde_json::from_str(&read).unwrap();
     let rows = read["messages"].as_array().unwrap();
     let at = |n| rows.iter().find(|entry| entry["mid"] == mid(n)).unwrap();
-    assert_eq!(at(1)["host_frame"]["part"], 1, "{read}");
+    assert_eq!(at(1)["host_frames"][0]["part"], 1, "{read}");
     assert_eq!(at(1)["sender"], "occipital", "{read}");
     assert_eq!(at(1)["message"], message, "{read}");
     for n in 2..5 {
-        assert!(at(n).get("host_frame").is_none(), "{read}");
+        assert!(at(n).get("host_frames").is_none(), "{read}");
     }
 }
 
 #[tokio::test]
 async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
-    use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
+    use cortexkit_role_compaction::{
+        COMPACTION_HOST_FRAMES_PROVIDES, COMPACTION_HOST_FRAME_PROVIDES,
+    };
     use cortexkit_role_llm_runner::attribution::host_frames::CLAUDE_CODE_MID_TURN_TAIL as TAIL;
 
     let mut rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
@@ -477,6 +716,17 @@ async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
         .unwrap();
     assert_eq!(compact["entries"][1]["host_frame"], expected);
 
+    rig.mc
+        .provides
+        .lock()
+        .unwrap()
+        .push(COMPACTION_HOST_FRAMES_PROVIDES.into());
+    rig.compaction()
+        .sessions
+        .setup_again(&rig.key)
+        .await
+        .unwrap();
+    rig.step(&system, &tools).await;
     let second: Value = serde_json::from_str(include_str!(
         "../../../test-vectors/steer-frame-claude-code-v1/steer-5/stored-message.json"
     ))
@@ -492,10 +742,12 @@ async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
     let notices = rig.mc.calls_to("compaction.notice");
     let noticed = notices
         .iter()
-        .flat_map(|notice| notice["params"]["entries"].as_array().unwrap())
+        .filter_map(|notice| notice["params"]["entries"].as_array())
+        .flatten()
         .find(|entry| entry["mid"] == mid(4))
         .expect("new entry received in a notice");
-    assert_eq!(noticed["host_frame"], expected);
+    assert!(noticed.get("host_frame").is_none());
+    assert_eq!(noticed["host_frames"], json!([expected]));
 }
 
 #[tokio::test]
@@ -530,7 +782,7 @@ async fn claude_steer_reads_keep_mismatched_or_unrecorded_wrapper_whole() {
         assert_eq!(recognized["role"], "user");
         assert_eq!(recognized["message"], first);
         assert_eq!(
-            recognized.get("host_frame").is_some(),
+            recognized.get("host_frames").is_some(),
             display_facts,
             "{read}"
         );
@@ -539,8 +791,8 @@ async fn claude_steer_reads_keep_mismatched_or_unrecorded_wrapper_whole() {
             display_facts,
             "{read}"
         );
-        assert!(find(2).get("host_frame").is_none());
-        assert!(find(3).get("host_frame").is_none());
+        assert!(find(2).get("host_frames").is_none());
+        assert!(find(3).get("host_frames").is_none());
         assert!(find(3).get("host_parts").is_none());
         assert_eq!(find(3)["message"], broken);
     }
@@ -593,9 +845,9 @@ async fn claude_steer_read_attributes_a_digest_only_receipt_to_the_sender() {
     let find = |n| entries.iter().find(|entry| entry["mid"] == mid(n)).unwrap();
     assert_eq!(find(1)["role"], "user");
     assert_eq!(find(1)["message"], message);
-    assert_eq!(find(1)["host_frame"]["code"], "claude_code_mid_turn");
+    assert_eq!(find(1)["host_frames"][0]["code"], "claude_code_mid_turn");
     assert_eq!(find(2)["role"], "system");
-    assert!(find(2).get("host_frame").is_none());
+    assert!(find(2).get("host_frames").is_none());
 }
 
 // Keep original wire bodies for checking a compaction reader independently of the

@@ -18,6 +18,7 @@
 //! off always gives back the text sent, whatever it was.
 use cortexkit_role_llm_runner::attribution::host_frames::{
     CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
+    CLAUDE_CODE_MID_TURN_TAIL_FOLLOWED,
 };
 use cortexkit_role_llm_runner::attribution::HostFrame;
 use serde_json::Value;
@@ -86,8 +87,8 @@ fn steer_parts(message: &Value) -> Option<(usize, &str, &str)> {
     Some((part, text, framed_words(text)?))
 }
 
-/// Multiple sends still belong to the running turn even though readers cannot attribute
-/// more than one framed part. Claude Code may add one LF at the seam between two texts.
+/// Multiple sends still belong to the running turn. Claude Code may add one LF at
+/// the seam between two texts.
 pub(crate) fn is_merged_steer(message: &Value) -> bool {
     if message["role"] != "user" {
         return false;
@@ -110,6 +111,37 @@ pub(crate) fn steer_frame(message: &Value) -> Option<(&str, HostFrame)> {
     let (part, text, words) = steer_parts(message)?;
     let fact = HostFrame::verified(u32::try_from(part).ok()?, CLAUDE_CODE_MID_TURN, text)?;
     Some((words, fact))
+}
+
+/// Read-side candidates, not delivery proof. Check each trailing part separately
+/// so a broken wrapper cannot hide another send on the same tool-result message.
+pub(crate) fn steer_frames(message: &Value) -> Vec<(&str, HostFrame)> {
+    if message["role"] != "user" {
+        return steer_frame(message).into_iter().collect();
+    }
+    let Some((start, blocks)) = message["content"].as_array().and_then(|b| after_results(b)) else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, block)| {
+            let text = text_of(block)?;
+            let framed = text.strip_prefix(STEER_WRAPPER)?;
+            let words = if i + 1 < blocks.len() {
+                framed.strip_suffix(CLAUDE_CODE_MID_TURN_TAIL_FOLLOWED)
+            } else {
+                None
+            }
+            .or_else(|| framed.strip_suffix(STEER_TAIL))?;
+            if words.is_empty() {
+                return None;
+            }
+            let frame =
+                HostFrame::verified(u32::try_from(start + i).ok()?, CLAUDE_CODE_MID_TURN, text)?;
+            Some((words, frame))
+        })
+        .collect()
 }
 
 /// The text to write to Claude Code for a person's prompt or steer `text`: with one

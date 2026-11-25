@@ -765,7 +765,7 @@ impl Rig {
     /// [`Self::deliver_notice`], with `extra`'s members added to the send's record as the
     /// runner stores them: its display marks (`{"marks": {"speaks_for": ...}}`), say.
     pub fn deliver_with(&self, sender: &str, n: usize, extra: Value) {
-        self.deliver(sender, n, None, extra);
+        self.deliver(sender, n, n, None, extra);
     }
 
     pub fn deliver_steer(&self, sender: &str, n: usize, words: &str) {
@@ -773,16 +773,21 @@ impl Rig {
     }
 
     pub fn deliver_steer_request(&self, sender: &str, n: usize, request: Value) {
+        self.deliver_steer_at(sender, n, n, request);
+    }
+
+    pub fn deliver_steer_at(&self, sender: &str, n: usize, id: usize, request: Value) {
         self.deliver(
             sender,
             n,
+            id,
             Some(request),
             json!({"delivered": {"as": "step", "ref": mid(n)}}),
         );
     }
 
-    fn deliver(&self, sender: &str, n: usize, request: Option<Value>, extra: Value) {
-        let delivery = format!("delivery_notice_{n}");
+    fn deliver(&self, sender: &str, n: usize, id: usize, request: Option<Value>, extra: Value) {
+        let delivery = format!("delivery_notice_{id}");
         let mut receipt = json!({"state": {"state": "landed"},
             "host_metadata": {"message_id": mid(n)}});
         if let Some(request) = request {
@@ -801,7 +806,7 @@ impl Rig {
             .unwrap();
         let session = self.runner.session(&self.key).unwrap().unwrap();
         let mut send = json!({
-            "send_id": format!("notice_{n}"), "lineage": session.lineage, "fields": {},
+            "send_id": format!("notice_{id}"), "lineage": session.lineage, "fields": {},
             "delivery": "prompt",
             "ordered": {"modes": [], "sender": sender, "dedupe_key": null,
                 "expires_at_ms": null, "landed_as": null, "tool_result": null},
@@ -813,7 +818,7 @@ impl Rig {
             .extend(extra.as_object().unwrap().clone());
         self.runner
             .store
-            .write(&self.key, |tx| tx.put_send(&format!("notice_{n}"), &send))
+            .write(&self.key, |tx| tx.put_send(&format!("notice_{id}"), &send))
             .unwrap();
     }
 }

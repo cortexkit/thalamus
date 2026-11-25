@@ -3,7 +3,7 @@ use crate::claude_code::stream::prompt_text::{MARK, STEER_TAIL, STEER_WRAPPER};
 use crate::runner::test_providers::{attach_to_runner, Mc};
 use cortexkit_role_compaction::read::{ReadPage, Role};
 use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
-use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
+use cortexkit_role_compaction::COMPACTION_HOST_FRAMES_PROVIDES;
 use cortexkit_role_llm_runner::read::{ReadPage as RunnerReadPage, TagReadAnswer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -37,7 +37,7 @@ async fn record_case(label: &str, tool_count: usize, words: &[&str]) {
     mc.provides
         .lock()
         .unwrap()
-        .push(COMPACTION_HOST_FRAME_PROVIDES.into());
+        .push(COMPACTION_HOST_FRAMES_PROVIDES.into());
     attach_to_runner(&rig.runner, &rig.store, &mc);
     let _gateway = rig.through_gateway().await;
     let binding = rig.binding(&format!("cc-mid-turn-{label}"));
@@ -157,28 +157,36 @@ async fn record_case(label: &str, tool_count: usize, words: &[&str]) {
     let compaction_page: ReadPage = serde_json::from_value(compaction.clone()).unwrap();
     let mapped = &compaction_page.entries[0];
     assert_eq!(mapped.mid, mid);
-    if words.len() == 1 {
-        assert_eq!(carrier["host_frame"]["part"], tool_count, "{carrier}");
-        assert_eq!(row["text"], words[0], "{row}");
-        assert_eq!(row["sender"], "occipital", "{row}");
-        let frame = mapped
-            .host_frame
-            .as_ref()
-            .expect("the provider gets the verified frame");
-        assert_eq!(frame.part, tool_count.to_string());
-        assert_eq!(frame.words(mapped), Some(words[0]));
-        assert!(
-            compaction["entries"][0].get("notice").is_none(),
-            "{compaction}"
-        );
-    } else {
-        assert!(carrier.get("host_frame").is_none(), "{carrier}");
-        assert!(row.get("host_frame").is_none(), "{row}");
-        assert!(mapped.host_frame.is_none(), "{compaction}");
-    }
+    let frames = carrier["host_frames"].as_array().expect("read frames");
+    assert_eq!(frames.len(), words.len(), "{carrier}");
+    assert!(carrier.get("host_frame").is_none(), "{carrier}");
+    assert!(row.get("host_frame").is_none(), "{row}");
+    assert!(mapped.host_frame.is_none(), "{compaction}");
+    assert!(
+        compaction["entries"][0].get("notice").is_none(),
+        "{compaction}"
+    );
+    assert_eq!(row["host_frames"], carrier["host_frames"], "{row}");
+    assert_eq!(
+        row["text"],
+        cortexkit_role_llm_runner::run::join_text_parts(words.iter().copied()),
+        "{row}"
+    );
+    assert_eq!(row["sender"], "occipital", "{row}");
+    assert_eq!(mapped.host_frames().len(), words.len(), "{compaction}");
     for (n, word) in words.iter().enumerate() {
         let suffix = if n + 1 < words.len() { "\n" } else { "" };
         let part = tool_count + n;
+        assert_eq!(
+            frames[n],
+            json!({
+                "part":part, "code":"claude_code_mid_turn", "head_bytes":52,
+                "tail_bytes":232 + suffix.len()
+            })
+        );
+        let frame = &mapped.host_frames()[n];
+        assert_eq!(frame.part, part.to_string());
+        assert_eq!(frame.words(mapped), Some(*word));
         assert_eq!(
             blocks[part]["text"],
             format!("{STEER_WRAPPER}{word}{STEER_TAIL}{suffix}")
@@ -195,7 +203,7 @@ async fn record_case(label: &str, tool_count: usize, words: &[&str]) {
         assert_eq!(tagged["entry"]["mid"], mid, "{tagged}");
         assert_eq!(tagged["part"], part, "{tagged}");
         assert_eq!(
-            tagged["entry"]["host_frame"], carrier["host_frame"],
+            tagged["entry"]["host_frames"], carrier["host_frames"],
             "{tagged}"
         );
         assert!(tagged.get("host").is_none(), "{tagged}");
@@ -212,6 +220,14 @@ async fn record_case(label: &str, tool_count: usize, words: &[&str]) {
     record(label, "session-read.json", &read);
     record(label, "display.json", &display);
     record(label, "compaction-entries.json", &compaction);
+    if label == "two-sends" {
+        record_host_frame_bodies(
+            "two-frames-2.1.332",
+            &entries(&read)[0],
+            &displayed[0],
+            &compaction["entries"][0],
+        );
+    }
     rig.host.shutdown().await;
     if tool_count > 1 {
         mcp::READ_ONLY_LISTINGS.lock().unwrap().remove(&reference);
@@ -246,13 +262,31 @@ fn record(case: &str, name: &str, value: &Value) {
     let Some(folder) = std::env::var_os("THALAMUS_CC_MID_TURN_READER_SAMPLES") else {
         return;
     };
+    write(&PathBuf::from(folder).join(case), name, value);
+}
+
+pub(super) fn record_host_frame_bodies(
+    case: &str,
+    read: &Value,
+    display: &Value,
+    compaction: &Value,
+) {
+    let Some(folder) = std::env::var_os("THALAMUS_CC_HOST_FRAMES_SAMPLES") else {
+        return;
+    };
+    let folder = PathBuf::from(folder).join(case);
+    write(&folder, "session-read-message.json", read);
+    write(&folder, "display-entry.json", display);
+    write(&folder, "compaction-entry.json", compaction);
+}
+
+fn write(folder: &Path, name: &str, value: &Value) {
     let text = serde_json::to_string_pretty(value).unwrap() + "\n";
     assert!(
         pages::private(&text).is_none(),
-        "personal data in {case}/{name}"
+        "personal data in {folder:?}/{name}"
     );
-    let folder = PathBuf::from(folder).join(case);
-    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(folder).unwrap();
     use std::io::Write as _;
     std::fs::File::create_new(folder.join(name))
         .unwrap()

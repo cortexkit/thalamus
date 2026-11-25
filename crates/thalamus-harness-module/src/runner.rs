@@ -2018,6 +2018,8 @@ pub struct Runner {
     /// session with a cut is never read so.
     #[cfg(test)]
     pub(crate) transcript_reads_from_start: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    legacy_host_frames: std::sync::atomic::AtomicBool,
 }
 
 /// A moved head's first history intake: the first report of its host's changes after its
@@ -2406,6 +2408,8 @@ impl Runner {
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             transcript_reads_from_start: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            legacy_host_frames: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 

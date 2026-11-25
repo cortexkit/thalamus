@@ -251,6 +251,31 @@ pub(crate) struct SendFacts {
     pub delivered_as: Option<String>,
 }
 
+impl SendFacts {
+    fn from_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let sender: Option<String> = row.get(0)?;
+        let marks: Option<String> = row.get(2)?;
+        let record_key: Option<String> = row.get(3)?;
+        Ok(Self {
+            wrote_message: true,
+            // The record may predate stored senders. Only name a send when its
+            // sender is known, and use that caller's own key, as notices do.
+            send_id: record_key
+                .filter(|_| sender.is_some())
+                .map(|key| crate::runner::notices::caller_send_id(&key)),
+            sender,
+            client_message_id: row.get(1)?,
+            marks: marks
+                .map(|marks| decode(&marks))
+                .transpose()?
+                .unwrap_or_default(),
+            text: row.get(4)?,
+            delivered_as: row.get(5)?,
+            text_sha256: row.get(6)?,
+        })
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cost {
@@ -351,7 +376,7 @@ pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.reco
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
-     AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id LIMIT 1";
+      AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id";
 
 /// [`Tx::delivery_awaiting_binding`]'s query: from the deliveries handed to a host and
 /// not yet settled, which are few at any time, to their sends in this session.
@@ -1178,54 +1203,22 @@ impl Tx<'_> {
     /// The facts kept beside user message `mid` from the send that wrote it: its sender,
     /// the sender's key for that send, its `client_message_id` and its display marks.
     pub(crate) fn message_send_facts(&self, mid: &str) -> rusqlite::Result<SendFacts> {
-        // A steer may join another principal's run. Join the exact native receipt,
-        // not the run owner, and keep this metadata outside the stored message.
-        type Row = (
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
+        // A steer may join another principal's run. Read the send from its delivery
+        // receipt, not from the run owner, and keep the facts outside the message.
+        let found = self.tx.query_row(
+            MESSAGE_SEND_FACTS,
+            params![self.session_ref, mid],
+            SendFacts::from_delivery,
         );
-        let found: Option<Row> = self
-            .tx
-            .query_row(MESSAGE_SEND_FACTS, params![self.session_ref, mid], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            })
-            .optional()?;
-        let Some((sender, client_message_id, marks, record_key, text, delivered_as, text_sha256)) =
-            found
-        else {
-            return Ok(SendFacts::default());
-        };
-        Ok(SendFacts {
-            wrote_message: true,
-            // The record's key names the sender too; readers get the caller's own key,
-            // exactly as the send's notices name it, and only beside a sender: a record
-            // from before senders were kept holds an owner's key with no one to name.
-            send_id: record_key
-                .filter(|_| sender.is_some())
-                .map(|key| crate::runner::notices::caller_send_id(&key)),
-            sender,
-            client_message_id,
-            marks: marks
-                .map(|marks| decode(&marks))
-                .transpose()?
-                .unwrap_or_default(),
-            text,
-            text_sha256,
-            delivered_as,
-        })
+        Ok(found.optional()?.unwrap_or_default())
+    }
+
+    /// More than one send can land in the same host message. Read every receipt
+    /// naming that message so each framed text must match a different delivery.
+    pub(crate) fn message_send_deliveries(&self, mid: &str) -> rusqlite::Result<Vec<SendFacts>> {
+        let mut statement = self.tx.prepare_cached(MESSAGE_SEND_FACTS)?;
+        let rows = statement.query_map(params![self.session_ref, mid], SendFacts::from_delivery)?;
+        rows.collect()
     }
     /// The deliveries that wrote any of `mids`, each with its send's sender, template,
     /// keep mark and whether its notice mark counts for mapping, and beside it the

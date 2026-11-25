@@ -43,7 +43,7 @@ pub struct Known {
     /// host's entry mapping chooses which facts belong on its compaction entries.
     pub host_parts: HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>,
     /// Verified wrappers matched to a durable send, keyed by native message id.
-    pub host_frames: HashMap<String, cortexkit_role_llm_runner::attribution::HostFrame>,
+    pub host_frames: HashMap<String, FrameFacts>,
     /// Message ids written by a runner send, including sends made before sender facts
     /// were recorded. Their words are never inferred to be a host continuation.
     pub sent: std::collections::HashSet<String>,
@@ -142,14 +142,42 @@ pub fn host_parts_as_declared(entries: &[Entry], declared: bool) -> std::borrow:
     std::borrow::Cow::Owned(legacy)
 }
 
-/// Apply the provider's independent host-frame declaration before measuring reply bytes.
+/// Keep list emission off until read, display, and compaction readers are deployed.
+pub(crate) const SERVE_HOST_FRAME_LISTS: bool = cfg!(any(test, feature = "test-support"));
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrameFacts {
+    Single(cortexkit_role_llm_runner::attribution::HostFrame),
+    List(Vec<cortexkit_role_llm_runner::attribution::HostFrame>),
+}
+
+#[derive(Clone, Copy, Default)]
+struct HostFrameDeclarations {
+    single: bool,
+    list: bool,
+}
+
+/// Apply the provider's independent host-frame declarations before measuring reply bytes.
 fn host_frames_as_declared(
     mut entries: std::borrow::Cow<'_, [Entry]>,
-    declared: bool,
+    declared: HostFrameDeclarations,
 ) -> std::borrow::Cow<'_, [Entry]> {
-    if !declared && entries.iter().any(|entry| entry.host_frame.is_some()) {
+    if entries.iter().any(|entry| {
+        (!declared.single && entry.host_frame.is_some())
+            || (!declared.list && entry.host_frames.is_some())
+    }) {
         for entry in entries.to_mut() {
-            entry.host_frame = None;
+            if !declared.single {
+                entry.host_frame = None;
+            }
+            if !declared.list {
+                if let Some(mut frames) = entry.host_frames.take() {
+                    // The legacy member cannot represent part of a list.
+                    if declared.single && frames.len() == 1 {
+                        entry.host_frame = frames.pop();
+                    }
+                }
+            }
         }
     }
     entries
