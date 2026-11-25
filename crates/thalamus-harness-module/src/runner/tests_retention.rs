@@ -185,7 +185,7 @@ async fn retiring_a_session_erases_its_delivery_receipts() {
 }
 
 #[tokio::test]
-async fn sweep_converts_landed_text_in_batches_and_preserves_delivery_identity() {
+async fn scrub_converts_landed_text_in_batches_and_preserves_delivery_identity() {
     use rusqlite::params;
     use thalamus_harness::contract::DeliveryId;
     use thalamus_harness::ledger::{LedgerError, LedgerRefusal, Timestamp};
@@ -234,11 +234,11 @@ async fn sweep_converts_landed_text_in_batches_and_preserves_delivery_identity()
             .unwrap();
         serde_json::from_str(&raw).unwrap()
     };
-    f.runner.sweep().await;
+    f.runner.store.scrub_landed_receipt_text().unwrap();
     assert_eq!(body("legacy-0000")["request"]["text_sha256"], DIGEST);
     assert_eq!(body("legacy-0199")["request"]["text"], "");
     assert_eq!(body("legacy-0200")["request"]["text"], WORDS);
-    f.runner.sweep().await;
+    f.runner.store.scrub_landed_receipt_text().unwrap();
     assert_eq!(f.runner.store.scrub_landed_receipt_text().unwrap(), 0);
     let converted = body("legacy-0200");
     assert_eq!(converted["request"]["text"], "");
@@ -272,7 +272,7 @@ async fn sweep_converts_landed_text_in_batches_and_preserves_delivery_identity()
 }
 
 #[tokio::test]
-async fn sweep_keeps_landed_text_until_the_accepted_sends_run_ends() {
+async fn scrub_keeps_landed_text_until_the_accepted_sends_run_ends() {
     let f = fixture();
     let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
     conn.execute_batch(
@@ -291,7 +291,7 @@ async fn sweep_keeps_landed_text_until_the_accepted_sends_run_ends() {
         .unwrap()
     };
 
-    f.runner.sweep().await;
+    f.runner.store.scrub_landed_receipt_text().unwrap();
     assert_eq!(words(), "still needed", "the run record is missing");
     conn.execute(
         r#"INSERT INTO harness_runner_run (session_ref,run_id,seq,record)
@@ -305,7 +305,7 @@ async fn sweep_keeps_landed_text_until_the_accepted_sends_run_ends() {
             [state],
         )
         .unwrap();
-        f.runner.sweep().await;
+        f.runner.store.scrub_landed_receipt_text().unwrap();
         assert_eq!(
             words(),
             if state == "completed" {
