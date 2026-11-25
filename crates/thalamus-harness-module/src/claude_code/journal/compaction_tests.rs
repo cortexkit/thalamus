@@ -380,6 +380,34 @@ fn a_prompt_after_the_marker_lands_in_its_own_entry() {
     );
 }
 
+#[test]
+fn a_mid_turn_prompt_lands_on_the_entry_holding_the_tool_result_and_its_words() {
+    use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
+    let mut file = SessionFile::default();
+    let first = user(json!("start work"));
+    file.user("original", None, first["content"].clone());
+    file.request("q1", None, 0, &[&first]);
+    let call = json!({"type":"tool_use", "id":"toolu_1", "name":"echo", "input":{}});
+    file.answer("msg_a", "q1", std::slice::from_ref(&call));
+    let result = json!({"type":"tool_result", "tool_use_id":"toolu_1", "content":"done"});
+    file.user("result", None, json!([result]));
+    file.push(json!({"type":"attachment", "attachment":{
+        "type":"queued_command", "source_uuid":"steer", "prompt":"go on", "hostsOwnTurn":true,
+    }}));
+    let merged = user(json!([
+        result,
+        text(&format!("{STEER_WRAPPER}go on{STEER_TAIL}"))
+    ]));
+    let answer = json!({"role":"assistant", "content":[call]});
+    file.blob(&merged);
+    file.request("q2", Some("q1"), 1, &[&answer, &merged]);
+    let dir = tempfile::tempdir().unwrap();
+    let journal = file.journal(&dir);
+    let mid = hash(&merged);
+    assert_eq!(journal.landing("steer", "go on", &[]).unwrap(), Some(mid));
+    assert_eq!(journal.landing("not-queued", "go on", &[]).unwrap(), None);
+}
+
 /// The gateway's question: which entry each message of a request is. The request after
 /// the marker, with the messages before it put back, lines up with the history's end; its
 /// newest message, not journalled yet, is unknown.

@@ -183,10 +183,25 @@ pub fn entry(
         _ => return Err(unreadable("message content is malformed")),
     };
     let mut entry = Entry::new(ordinal, mid, role.clone(), written_at, parts);
+    if let Some(fact) = known.host_frames.get(mid) {
+        let frame = HostFrame::new(
+            fact.part.to_string(),
+            &fact.code,
+            fact.head_bytes,
+            fact.tail_bytes,
+        );
+        if frame.words(&entry).is_some() {
+            entry = entry.with_host_frame(frame, true).map_err(unreadable)?;
+        }
+    }
     match role {
         Role::User => {
-            if let Some(notice) = known.notices.get(mid) {
-                entry = entry.with_notice(notice.clone());
+            // A frame marks the person's own words. Do not classify the entire carrier,
+            // including the tool results, as another sender's notice.
+            if entry.host_frame.is_none() {
+                if let Some(notice) = known.notices.get(mid) {
+                    entry = entry.with_notice(notice.clone());
+                }
             }
             entry.speaks_for = known.speaks_for.get(mid).cloned();
             entry.host_parts = known
@@ -211,19 +226,6 @@ pub fn entry(
             }
             if let Some(view) = known.generated_under.get(mid) {
                 entry = entry.with_generated_under(view.clone());
-            }
-        }
-        Role::System => {
-            if let Some(fact) = known.host_frames.get(mid) {
-                let frame = HostFrame::new(
-                    fact.part.to_string(),
-                    &fact.code,
-                    fact.head_bytes,
-                    fact.tail_bytes,
-                );
-                if frame.words(&entry).is_some() {
-                    entry = entry.with_host_frame(frame, true).map_err(unreadable)?;
-                }
             }
         }
         _ => {}

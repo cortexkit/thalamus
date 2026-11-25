@@ -1193,10 +1193,8 @@ impl Runner {
                 Some(parts) if !parts.is_empty() => candidates.push(mid),
                 Some(_) => {}
             }
-            if row["role"] == "system" {
-                if let Some((words, frame)) = codec.steer_frame(&row["message"]) {
-                    frames.push((mid, words, frame));
-                }
+            if let Some((words, frame)) = codec.steer_frame(&row["message"]) {
+                frames.push((mid, words, frame));
             }
         }
         if !frames.is_empty() {

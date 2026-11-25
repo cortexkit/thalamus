@@ -4,7 +4,7 @@
 //! the run the steer joined: the run stays open through it, counts its step, and the
 //! steer's receipt lands on the run, for a delivery list that chose `steer` and a plain
 //! steer alike. A steer that comes while a tool call runs joins the same turn after the
-//! tool's result, as a message of its own and never inside that result. A run stopped
+//! tool's result, in its own text block and never inside that result. A run stopped
 //! before Claude Code took its steer in ends at once, and the turn Claude Code runs for the
 //! steer after the stop is a run of its own; one stopped after Claude Code took it in keeps
 //! it.
@@ -172,8 +172,8 @@ async fn real_claude_code_plain_steer_at_the_last_request_runs_its_pass_in_the_r
 }
 
 /// A steer sent while the run's tool call runs joins the same turn after the tool's
-/// result: the next request carries the result and then the steer's words as a message of
-/// their own (Claude Code's own mid-turn wrapper), never inside the `tool_result` block.
+/// result: the next request carries the result and then the steer's wrapped words, never
+/// inside the `tool_result` block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_steer_during_a_tool_call_joins_after_its_result() {
@@ -232,31 +232,7 @@ async fn real_claude_code_steer_during_a_tool_call_joins_after_its_result() {
     assert_eq!(bodies.len(), 2, "one pass, two requests: {bodies:?}");
     assert!(!bodies[0].contains(TOOL_STEER), "{}", bodies[0]);
     let second: Value = serde_json::from_str(&bodies[1]).unwrap();
-    let messages = second["messages"].as_array().unwrap();
-    let result_at = messages
-        .iter()
-        .rposition(|message| {
-            message["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
-        })
-        .unwrap_or_else(|| panic!("no tool result: {}", bodies[1]));
-    for block in messages[result_at]["content"].as_array().unwrap() {
-        assert!(
-            !block.to_string().contains(TOOL_STEER),
-            "the steer went inside the tool result's message: {block}"
-        );
-    }
-    let steer_at = messages
-        .iter()
-        .position(|message| message.to_string().contains(TOOL_STEER))
-        .unwrap_or_else(|| panic!("the steer never reached the model: {}", bodies[1]));
-    assert!(steer_at > result_at, "{}", bodies[1]);
-    assert!(
-        matches!(messages[steer_at]["role"].as_str(), Some("user" | "system")),
-        "{}",
-        messages[steer_at]
-    );
+    let part = mid_turn::assert_wire(&second, real_claude_version(), TOOL_STEER, 1);
     let receipt = rig
         .call(
             &phone,
@@ -267,6 +243,16 @@ async fn real_claude_code_steer_during_a_tool_call_joins_after_its_result() {
     assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
     assert_eq!(receipt["run_id"], run, "{receipt}");
     assert_eq!(runs_after_setup(&rig, &binding).len(), 1);
+    mid_turn::assert_read(
+        &rig,
+        &binding,
+        &receipt,
+        TOOL_STEER,
+        "occipital",
+        "tool-steer",
+        part,
+    )
+    .await;
 }
 
 /// Poll `send_id`'s status until it names a run other than `stopped`, and return that run.
@@ -778,45 +764,23 @@ async fn queued_send_during_tool(delivery: Value, promote_now: bool) {
     assert_eq!(bodies.len(), 2, "one pass, two requests: {bodies:?}");
     assert!(!bodies[0].contains(PROMOTED), "{}", bodies[0]);
     let second: Value = serde_json::from_str(&bodies[1]).unwrap();
-    let messages = second["messages"].as_array().unwrap();
-    let result_at = messages
-        .iter()
-        .rposition(|message| {
-            message["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
-        })
-        .unwrap_or_else(|| panic!("no tool result: {}", bodies[1]));
-    for block in messages[result_at]["content"].as_array().unwrap() {
-        assert!(
-            !block.to_string().contains(PROMOTED),
-            "the promoted message went inside the tool result's message: {block}"
-        );
-    }
-    let promoted_at = messages
-        .iter()
-        .position(|message| message.to_string().contains(PROMOTED))
-        .unwrap_or_else(|| {
-            panic!(
-                "the promoted message never reached the model: {}",
-                bodies[1]
-            )
-        });
-    assert!(promoted_at > result_at, "{}", bodies[1]);
-    assert!(
-        matches!(
-            messages[promoted_at]["role"].as_str(),
-            Some("user" | "system")
-        ),
-        "{}",
-        messages[promoted_at]
-    );
+    let part = mid_turn::assert_wire(&second, real_claude_version(), PROMOTED, 1);
     let receipt = rig
         .call(&phone, "session.send_status", json!({"send_id": "queued"}))
         .await;
     assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
     assert_eq!(receipt["run_id"], run, "{receipt}");
     assert_eq!(runs_after_setup(&rig, &binding).len(), 1);
+    mid_turn::assert_read(
+        &rig,
+        &binding,
+        &receipt,
+        PROMOTED,
+        "occipital",
+        "queued",
+        part,
+    )
+    .await;
     // A repeat of the same request answers the first answer.
     let again = rig
         .call(

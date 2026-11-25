@@ -54,6 +54,53 @@ fn tool_results_are_not_a_turn_and_calls_are_found_by_id_and_position() {
 }
 
 #[test]
+fn a_merged_mid_turn_send_is_not_a_new_turn() {
+    use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
+    let result = json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": "echo: hi"});
+    let text = |words: &str| json!({"type": "text", "text": words});
+    let message = |content| json!({"role": "user", "content": content});
+    let first = format!("{STEER_WRAPPER}go on{STEER_TAIL}");
+    let second = format!("{STEER_WRAPPER}also add this{STEER_TAIL}");
+    for content in [
+        vec![result.clone(), text(&first)],
+        vec![result.clone(), text(&format!("{first}\n")), text(&second)],
+        vec![result.clone(), text(&first), text(&second)],
+    ] {
+        let value = message(content);
+        assert!(!Anthropic.decode(&value).turn, "{value}");
+    }
+    for content in [
+        vec![
+            result.clone(),
+            text("[Request interrupted by user for tool use]"),
+        ],
+        vec![result.clone(), text("my next prompt")],
+        vec![result.clone(), text(&first), text("my next prompt")],
+        vec![result.clone(), text(&format!("{first}\n"))],
+        vec![result, text(&format!("{first}\n\n")), text(&second)],
+    ] {
+        let value = message(content);
+        assert!(Anthropic.decode(&value).turn, "{value}");
+    }
+}
+
+#[test]
+fn the_merged_steer_words_are_a_numbered_user_text_part() {
+    use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
+    let wrapped = format!("{STEER_WRAPPER}go on{STEER_TAIL}");
+    let message = json!({"role":"user", "content": [
+        {"type":"tool_result", "tool_use_id":"a", "content":"result"},
+        {"type":"tool_result", "tool_use_id":"b", "content":"another result"},
+        {"type":"text", "text": wrapped}
+    ]});
+    assert_eq!(Anthropic.numbered_parts(&message, "result", 1), Some(1));
+    assert_eq!(
+        Anthropic.numbered_parts(&json!({"role":"system", "content":wrapped}), "old", 1),
+        Some(0)
+    );
+}
+
+#[test]
 fn a_description_covers_every_part_and_the_inline_image() {
     use base64::Engine as _;
     let png = base64::engine::general_purpose::STANDARD

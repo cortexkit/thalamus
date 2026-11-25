@@ -23,6 +23,8 @@ use cortexkit_role_llm_runner::attribution::HostFrame;
 use serde_json::Value;
 use std::borrow::Cow;
 
+use crate::claude_code::journal::image_note::{block_of, Block};
+
 /// The character put in front of a person's text Claude Code would otherwise take for one
 /// of its commands: U+E000, the first of Unicode's private-use characters, which no
 /// command and no ordinary text starts with.
@@ -34,45 +36,78 @@ pub const MARK: char = '\u{E000}';
 /// so a Claude Code update has to pass that test again.
 pub const STEER_WRAPPER: &str = CLAUDE_CODE_MID_TURN_HEAD;
 
-/// The text Claude Code 2.1.318 puts after a steer's words when it hands the steer to the
-/// model mid-turn, in exactly this wording: with [`STEER_WRAPPER`] before the words, it is
-/// the whole of the `role: system` message Claude Code sends for the steer.
+/// The text Claude Code puts after a steer's words when it hands the steer to the model
+/// mid-turn. Together with [`STEER_WRAPPER`] it surrounds the words in one text part.
 /// `real_claude_code_each_senders_send_starts_a_row_naming_it` proves the wording.
 pub const STEER_TAIL: &str = CLAUDE_CODE_MID_TURN_TAIL;
 
-/// The words of the steer `message` carries, when it is exactly the message Claude Code
-/// 2.1.318 sends the model for one steer mid-turn: a `role: system` message whose whole
-/// content is one text (its string content, or one whole text block) made of
-/// [`STEER_WRAPPER`], the words and [`STEER_TAIL`]. `message` is as read, the host's mark
-/// already taken off ([`restore_message`]). `None` for any other message.
+/// The words between the host's exact wrapper and tail, after the mark has been removed
+/// by [`restore_message`]. Only the carrier of a single mid-turn send is eligible.
 pub fn steer_words(message: &Value) -> Option<&str> {
-    let text = steer_text(message)?;
-    text.strip_prefix(STEER_WRAPPER)?
-        .strip_suffix(STEER_TAIL)
-        .filter(|words| !words.is_empty())
+    steer_parts(message).map(|(_, _, words)| words)
 }
 
-fn steer_text(message: &Value) -> Option<&str> {
-    if message["role"] != "system" {
-        return None;
+fn text_of(block: &Value) -> Option<&str> {
+    match block_of(block) {
+        Block::Text(text) => Some(text),
+        _ => None,
     }
-    Some(match &message["content"] {
-        Value::String(text) => text.as_str(),
-        Value::Array(blocks) => match blocks.as_slice() {
-            [block] => match crate::claude_code::journal::image_note::block_of(block) {
-                crate::claude_code::journal::image_note::Block::Text(text) => text,
-                _ => return None,
-            },
-            _ => return None,
-        },
+}
+
+fn framed_words(text: &str) -> Option<&str> {
+    let words = text.strip_prefix(STEER_WRAPPER)?.strip_suffix(STEER_TAIL)?;
+    (!words.is_empty()).then_some(words)
+}
+
+/// Claude Code's merged carrier puts all results before the words. Skip those results
+/// without looking inside them: a tool's output is never a person's steer.
+fn after_results(blocks: &[Value]) -> Option<(usize, &[Value])> {
+    let part = blocks
+        .iter()
+        .position(|block| block["type"] != "tool_result")?;
+    (part != 0).then(|| (part, &blocks[part..]))
+}
+
+fn steer_parts(message: &Value) -> Option<(usize, &str, &str)> {
+    let (part, text) = match (message["role"].as_str(), &message["content"]) {
+        (Some("system"), Value::String(text)) => (0, text.as_str()),
+        (Some("system"), Value::Array(blocks)) if blocks.len() == 1 => (0, text_of(&blocks[0])?),
+        (Some("user"), Value::Array(blocks)) => {
+            // The host frame identifies one text part, so a batch of sends gets no frame.
+            let (part, remaining) = after_results(blocks)?;
+            let [last] = remaining else {
+                return None;
+            };
+            (part, text_of(last)?)
+        }
         _ => return None,
+    };
+    Some((part, text, framed_words(text)?))
+}
+
+/// Multiple sends still belong to the running turn even though readers cannot attribute
+/// more than one framed part. Claude Code may add one LF at the seam between two texts.
+pub(crate) fn is_merged_steer(message: &Value) -> bool {
+    if message["role"] != "user" {
+        return false;
+    }
+    message["content"].as_array().is_some_and(|blocks| {
+        after_results(blocks).is_some_and(|(_, texts)| {
+            texts.iter().enumerate().all(|(at, block)| {
+                text_of(block).is_some_and(|text| {
+                    framed_words(text).is_some()
+                        || (at + 1 < texts.len()
+                            && text.strip_suffix('\n').and_then(framed_words).is_some())
+                })
+            })
+        })
     })
 }
 
 /// A candidate only: the runner still has to match the send that landed here.
 pub(crate) fn steer_frame(message: &Value) -> Option<(&str, HostFrame)> {
-    let words = steer_words(message)?;
-    let fact = HostFrame::verified(0, CLAUDE_CODE_MID_TURN, steer_text(message)?)?;
+    let (part, text, words) = steer_parts(message)?;
+    let fact = HostFrame::verified(u32::try_from(part).ok()?, CLAUDE_CODE_MID_TURN, text)?;
     Some((words, fact))
 }
 
@@ -378,5 +413,39 @@ mod tests {
             assert_eq!(steer_words(&other), None, "{other}");
         }
         assert!(STEER_TAIL.contains("mid-turn \u{2014} within the running turn"));
+    }
+
+    #[test]
+    fn a_steer_frame_names_the_text_part_in_either_carrier() {
+        let text = json!({"type": "text", "text": format!("{STEER_WRAPPER}go on{STEER_TAIL}"),
+            "cache_control": {"type": "ephemeral"}});
+        let result = |id| json!({"type": "tool_result", "tool_use_id": id, "content": "hi"});
+        let old = json!({"role": "system", "content": [text]});
+        let new = json!({"role": "user", "content": [result("a"), result("b"), text]});
+        for (message, part) in [(old, 0), (new, 2)] {
+            assert_eq!(steer_words(&message), Some("go on"));
+            let (words, fact) = steer_frame(&message).expect("the steer must have a frame");
+            assert_eq!(words, "go on");
+            assert_eq!(serde_json::to_value(fact).unwrap()["part"], part);
+        }
+    }
+
+    #[test]
+    fn lookalikes_and_multi_send_carriers_have_no_frame() {
+        let text = json!({"type": "text", "text": format!("{STEER_WRAPPER}one{STEER_TAIL}")});
+        let text_with_lf =
+            json!({"type": "text", "text": format!("{STEER_WRAPPER}two{STEER_TAIL}\n")});
+        let result = json!({"type": "tool_result", "tool_use_id": "a", "content": [text]});
+        for message in [
+            json!({"role": "user", "content": [text]}),
+            json!({"role": "assistant", "content": [result, text]}),
+            json!({"role": "user", "content": [result]}),
+            json!({"role": "user", "content": [text, result]}),
+            json!({"role": "user", "content": [result, text, text]}),
+            json!({"role": "user", "content": [result, text_with_lf, text]}),
+        ] {
+            assert_eq!(steer_words(&message), None, "{message}");
+            assert!(steer_frame(&message).is_none(), "{message}");
+        }
     }
 }

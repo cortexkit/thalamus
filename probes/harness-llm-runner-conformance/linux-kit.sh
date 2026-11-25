@@ -13,7 +13,7 @@ if [[ -n ${KIT_CASES:-} ]]; then
 fi
 
 # KIT_HOST=claude-code runs the kit's sessions on Claude Code; HOST_BINARY is then Claude
-# Code 2.1.331 (probes/claude-code-linux/fetch.sh) instead of OpenCode 2.3.2 or 2.4.1.
+# Code 2.1.332 (probes/claude-code-linux/fetch.sh) instead of OpenCode 2.3.2 or 2.4.1.
 if [[ $# -lt 2 || $# -gt 3 || $(uname -s) != Linux ]]; then
     echo "Usage (Linux only): PI_BIN=PI_BINARY [KIT_HOST=claude-code] $0 SUBCONSCIOUS_REPOSITORY HOST_BINARY [DAEMON_PIN]" >&2
     exit 2
@@ -36,8 +36,8 @@ opencode2)
 claude-code)
     export THALAMUS_CLAUDE_CODE_BIN="$host_binary"
     case $("$host_binary" --version) in
-        '2.1.331 (Claude Code)') ;;
-        *) echo "Expected Claude Code 2.1.331: $host_binary" >&2; exit 2 ;;
+        '2.1.332 (Claude Code)') ;;
+        *) echo "Expected Claude Code 2.1.332: $host_binary" >&2; exit 2 ;;
     esac
     real_tests=runner::tests_claude_code_real::
     real_label=Claude-Code
@@ -60,7 +60,7 @@ fi
 [[ $(git -C "$repository" rev-parse "$pin^{commit}") == "$pin" ]]
 # The restart-survival step also runs real Pi and Claude Code. Both are checked here, so a
 # missing one stops the script before the kit's long run instead of after it. Claude Code
-# 2.1.331 is staged by its fetch script, which checks the download against its pinned
+# 2.1.332 is staged by its fetch script, which checks the download against its pinned
 # checksums and needs the network only when the binary isn't staged yet.
 if [[ -z ${PI_BIN:-} ]]; then
     echo "Set PI_BIN to Pi 1.6.0 (pi-extension/thalamus/node_modules/.bin/pi after npm ci)" >&2
@@ -69,11 +69,14 @@ fi
 PI_BIN="$(realpath "$PI_BIN")"
 export PI_BIN
 [[ $("$PI_BIN" --version) == "1.6.0" ]]
-claude_code_dir="$root/target/claude-code-linux-2.1.331"
+claude_code_dir="$root/target/claude-code-linux-2.1.332"
 bash "$root/probes/claude-code-linux/fetch.sh" "$claude_code_dir"
 THALAMUS_CLAUDE_CODE_BIN="$claude_code_dir/claude"
 export THALAMUS_CLAUDE_CODE_BIN
 if [[ $KIT_HOST == claude-code ]]; then
+    rollback_dir="$root/target/claude-code-linux-2.1.331"
+    bash "$root/probes/claude-code-linux/fetch.sh" "$rollback_dir" 2.1.331
+    export THALAMUS_CC_MID_TURN_RESUME_BIN="$rollback_dir/claude"
     opencode_version=${KIT_OPENCODE_VERSION:-2.3.2}
     opencode_dir="$root/target/opencode-linux-$opencode_version"
     bash "$root/probes/opencode-linux/fetch.sh" "$opencode_dir" "$opencode_version"

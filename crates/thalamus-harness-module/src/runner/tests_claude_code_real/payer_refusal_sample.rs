@@ -12,10 +12,9 @@ const REFUSED: &str = "req_sample_refused";
 const ANSWERED: &str = "req_sample_retry";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Claude Code 2.1.331 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_refusal_and_retry_payer_sample() {
     let version = real_claude_version();
-    assert_eq!(version, "2.1.331");
     // Claude Code records the working directory. Use a private project outside the
     // checkout, and let the rig supply a fresh HOME, config and stand-in credentials.
     let scratch = tempfile::Builder::new()

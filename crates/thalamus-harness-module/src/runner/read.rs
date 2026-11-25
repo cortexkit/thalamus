@@ -1773,7 +1773,7 @@ impl Runner {
         let mut beside = Beside::default();
         let mut sent = false;
         // A recorded steer reads as its sender's own message even without display facts.
-        let steer = self.steer_row(session_ref, session, role, mid, message)?;
+        let steer = self.steer_row(session_ref, session, mid, message)?;
         if let Some(steer) = &steer {
             beside.role = Some("user");
             if options.display_facts {

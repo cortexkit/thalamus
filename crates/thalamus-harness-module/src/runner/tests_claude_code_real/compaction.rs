@@ -650,7 +650,7 @@ fn outside_messages_excludes_only_messages_and_the_tested_billing_suffix() {
             r#"{{"messages":[{{"role":"user","content":"{suffix}"}}],"system":[{{"type":"text","text":"x-anthropic-billing-header: cc_version={version}.{suffix}; cc_entrypoint={tail};"}}],"model":"{model}"}}"#,
         )
     };
-    for version in ["2.1.330", "2.1.331"] {
+    for version in ["2.1.330", "2.1.331", "2.1.332"] {
         let outside =
             |suffix, tail, model| outside_messages(&body(version, suffix, tail, model), version);
         let before = outside("985", "sdk-cli", "m");
@@ -1378,6 +1378,7 @@ async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
     let capture = match real_claude_version() {
         "2.1.330" => include_str!("uncompacted-requests-2.1.330.json"),
         "2.1.331" => include_str!("uncompacted-requests-2.1.331.json"),
+        "2.1.332" => include_str!("uncompacted-requests-2.1.332.json"),
         version => panic!("no request capture for {version}"),
     };
     let captured: Vec<String> = serde_json::from_str(capture).unwrap();

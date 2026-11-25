@@ -486,7 +486,7 @@ impl Runner {
         #[cfg(test)]
         PROBE.with(|probe| probe.borrow_mut().rows += 1);
         // A recorded steer reads as its sender's own message with its wrapper marked.
-        let steer = self.steer_row(reference, session, &row.role, &entry.mid, &entry.message)?;
+        let steer = self.steer_row(reference, session, &entry.mid, &entry.message)?;
         if let Some(steer) = &steer {
             row = steer.project(profile, &entry.message, limits)?;
         }

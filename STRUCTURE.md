@@ -157,8 +157,11 @@ stand-in model. Each needs its pinned version:
   script's default is 2.3.2, the older version the module still accepts.
 - **Pi 1.6.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`.
-- **Claude Code 2.1.331:** `probes/claude-code-linux/fetch.sh <folder>`; set
-  `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`.
+- **Claude Code 2.1.332:** `probes/claude-code-linux/fetch.sh <folder>`; set
+  `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To test that 2.1.331 can resume a session
+  written by 2.1.332 without losing its mid-turn message, also run
+  `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.331` and set
+  `THALAMUS_CC_MID_TURN_RESUME_BIN=<rollback-folder>/claude`.
 
 Run the ones covering a change to a host, its plugin or its extension, for example:
 

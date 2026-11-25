@@ -60,13 +60,9 @@ impl Runner {
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        role: &str,
         mid: &str,
         message: &Value,
     ) -> Result<Option<SteerRow>, Refusal> {
-        if role != "system" {
-            return Ok(None);
-        }
         let Some((words, frame)) = entry_codec::for_session(session)
             .ok()
             .and_then(|codec| codec.steer_frame(message))

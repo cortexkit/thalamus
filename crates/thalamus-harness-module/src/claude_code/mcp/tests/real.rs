@@ -1,16 +1,15 @@
-//! Real Claude Code 2.1.326 against the server, with a stand-in for the model
+//! Real Claude Code against the server, with a stand-in for the model
 //! service (probes/claude-code-spike/standin.py), never the real one. Each run has its own
 //! HOME, XDG folders, TMPDIR and CLAUDE_CONFIG_DIR and a dummy key. Set
-//! `THALAMUS_CLAUDE_CODE_BIN` to the `claude` binary of `@anthropic-ai/claude-code@2.1.326`;
+//! `THALAMUS_CLAUDE_CODE_BIN` to the `claude` binary of a supported release;
 //! python3 must be on PATH.
 use super::*;
+use crate::claude_code::process::{parse_version, PINNED_VERSION, SUPPORTED_VERSIONS};
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-/// The Claude Code release this module is built against.
-const VERSION: &str = crate::claude_code::process::PINNED_VERSION;
 const MODEL: &str = "claude-haiku-5-5";
 const DUMMY_KEY: &str = "sk-ant-standin-dummy-key-0000000000000000";
 const SYSTEM_TEXT: &str = "You are the plan's agent. Use only the plan's tools.";
@@ -22,13 +21,14 @@ fn repo() -> PathBuf {
 fn claude() -> PathBuf {
     let claude = PathBuf::from(
         std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
-            .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.326's claude binary"),
+            .expect("set THALAMUS_CLAUDE_CODE_BIN to a supported Claude Code binary"),
     );
-    let version = Command::new(&claude).arg("--version").output().unwrap();
-    let version = String::from_utf8_lossy(&version.stdout).into_owned();
+    let output = Command::new(&claude).arg("--version").output().unwrap();
+    let version = String::from_utf8_lossy(&output.stdout);
     assert!(
-        version.starts_with(&format!("{VERSION} ")),
-        "THALAMUS_CLAUDE_CODE_BIN is Claude Code {version}, not {VERSION}"
+        output.status.success()
+            && parse_version(&version).is_some_and(|v| SUPPORTED_VERSIONS.contains(&v)),
+        "THALAMUS_CLAUDE_CODE_BIN did not report a supported version: {output:?}"
     );
     claude
 }
@@ -73,7 +73,7 @@ impl Run {
         // Answers the first-run questions Claude Code could ask, as the spike's probe does.
         std::fs::write(
             root.path().join("cfg/.claude.json"),
-            json!({"hasCompletedOnboarding": true, "lastOnboardingVersion": VERSION, "theme": "dark",
+            json!({"hasCompletedOnboarding": true, "lastOnboardingVersion": PINNED_VERSION, "theme": "dark",
                 "customApiKeyResponses": {"approved": [&DUMMY_KEY[DUMMY_KEY.len() - 20..]], "rejected": []},
                 "projects": {root.path().join("work").to_str().unwrap(): {"hasTrustDialogAccepted": true,
                     "hasCompletedProjectOnboarding": true, "allowedTools": []}}})

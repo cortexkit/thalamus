@@ -53,13 +53,13 @@ fn installed() -> serde_json::Value {
 
 #[test]
 fn claude_code_deployment_accepts_only_supported_releases() {
-    for version in ["2.1.330", "2.1.331"] {
+    for version in ["2.1.330", "2.1.331", "2.1.332"] {
         let mut card = installed();
         card["claude_code"]["version"] = json!(version);
         assert!(Deployment::parse(card.to_string().as_bytes()).is_ok());
     }
     let mut card = installed();
-    card["claude_code"]["version"] = json!("2.1.332");
+    card["claude_code"]["version"] = json!("2.1.333");
     assert_eq!(
         Deployment::parse(card.to_string().as_bytes())
             .err()

@@ -39,6 +39,8 @@ mod length_refusal;
 mod limits;
 mod live;
 mod media;
+mod mid_turn;
+mod mid_turn_samples;
 mod not_delivered;
 mod notices;
 pub(super) mod pages;
@@ -87,7 +89,7 @@ struct Rig {
 
 const SYSTEM: &str = "Frozen Claude Code system";
 
-/// Select wire expectations from the executable, not the deployment pin: both
+/// Select wire expectations from the executable, not the deployment pin: the
 /// supported releases run under the same configuration.
 fn real_claude_version() -> &'static str {
     use crate::claude_code::process::{parse_version, SUPPORTED_VERSIONS};
@@ -588,6 +590,7 @@ async fn real_claude_code_runs_a_plan_tool_and_serves_what_the_model_was_sent() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_takes_a_steer_into_the_running_turn() {
+    const WORDS: &str = "steer: also mention the weather";
     let rig = Rig::start("real-claude-code-steer").await;
     let binding = rig.binding("cc-steer");
     let run = rig
@@ -601,7 +604,7 @@ async fn real_claude_code_takes_a_steer_into_the_running_turn() {
     rig.call(
         &binding,
         "session.send",
-        json!({"prompt": "steer: also mention the weather", "send_id": "cc-2",
+        json!({"prompt": WORDS, "send_id": "cc-2",
             "delivery": "steer", "model": model()}),
     )
     .await;
@@ -613,34 +616,20 @@ async fn real_claude_code_takes_a_steer_into_the_running_turn() {
     assert_eq!(status["state"], "completed", "{status}");
     let sent = rig.requests();
     assert_eq!(sent.len(), 2, "the steer joined the running turn");
-    assert!(
-        sent[1]["messages"]
-            .to_string()
-            .contains("steer: also mention the weather"),
-        "the second step carried the steer: {}",
-        sent[1]["messages"]
-    );
-    let read = entries(
-        &rig.call(
-            &binding,
-            "session.read",
-            json!({"from_ordinal": 1, "limit": 50}),
-        )
-        .await,
-    );
-    let carrier = read
-        .iter()
-        .find(|entry| {
-            entry["message"]["role"] == "system"
-                && entry["message"]
-                    .to_string()
-                    .contains("steer: also mention the weather")
-        })
-        .unwrap_or_else(|| panic!("no entry carries the steer: {read:?}"));
+    let part = mid_turn::assert_wire(&sent[1], real_claude_version(), WORDS, 1);
     let status = rig
         .call(&binding, "session.send_status", json!({"send_id": "cc-2"}))
         .await;
-    assert_eq!(status["delivered"]["ref"], carrier["mid"], "{status}");
+    mid_turn::assert_read(
+        &rig,
+        &binding,
+        &status,
+        WORDS,
+        "prefrontal-core",
+        "cc-2",
+        part,
+    )
+    .await;
     assert_eq!(status["run_id"], run, "{status}");
 }
 
@@ -1954,7 +1943,9 @@ async fn real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on() {
     );
     let continuation = match real_claude_version() {
         "2.1.330" => OUTPUT_CAP_CONTINUATION.to_owned(),
-        "2.1.331" => format!("<system-reminder>\n{OUTPUT_CAP_CONTINUATION}\n</system-reminder>"),
+        "2.1.331" | "2.1.332" => {
+            format!("<system-reminder>\n{OUTPUT_CAP_CONTINUATION}\n</system-reminder>")
+        }
         version => panic!("no cap continuation expectation for {version}"),
     };
     for last in &continuations {

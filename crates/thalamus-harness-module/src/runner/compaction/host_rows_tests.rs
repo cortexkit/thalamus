@@ -329,7 +329,7 @@ async fn page(rig: &Rig) -> Value {
 }
 
 fn steer_row(n: usize, message: &Value) -> Value {
-    json!({"type":"message", "role":"system", "id":mid(n),
+    json!({"type":"message", "role":message["role"], "id":mid(n),
         "time":{"created":2_000 + n}, "message":message})
 }
 
@@ -349,6 +349,68 @@ fn push_steer_rows(rig: &Rig) -> (Value, Value) {
     rig.deliver_steer("occipital", 1, words);
     rig.deliver_steer("occipital", 3, words);
     (first, broken)
+}
+
+#[tokio::test]
+async fn claude_merged_steer_requires_the_matching_step_and_is_not_a_compaction_notice() {
+    use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
+    use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
+    let mut rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
+    rig.mc
+        .provides
+        .lock()
+        .unwrap()
+        .push(COMPACTION_HOST_FRAME_PROVIDES.into());
+    let wrapped = format!("{STEER_WRAPPER}go on{STEER_TAIL}");
+    let message = json!({"role":"user", "content":[
+        {"type":"tool_result", "tool_use_id":"t", "content":"result"},
+        {"type":"text", "text":wrapped}
+    ]});
+    for n in 1..5 {
+        rig.push(steer_row(n, &message));
+    }
+    rig.deliver_steer("occipital", 1, "go on");
+    rig.deliver_steer("occipital", 2, "other words");
+    rig.deliver_notice("occipital", 4);
+    let (system, tools) = surface();
+    rig.step(&system, &tools).await;
+    let compaction = page(&rig).await;
+    let raw = compaction["entries"].as_array().unwrap();
+    let at = |n| raw.iter().find(|entry| entry["mid"] == mid(n)).unwrap();
+    assert_eq!(at(1)["host_frame"]["part"], "1", "{compaction}");
+    assert!(at(1).get("notice").is_none(), "{compaction}");
+    for n in 2..5 {
+        assert!(at(n).get("host_frame").is_none(), "{compaction}");
+    }
+    assert!(at(4).get("notice").is_some(), "{compaction}");
+
+    rig.index();
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let read = rig
+        .runner
+        .page(
+            &rig.key,
+            &session,
+            cortexkit_role_llm_runner::read::ReadMode::Range { from_ordinal: 1 },
+            10,
+            64_000,
+            cortexkit_role_llm_runner::read::MediaMode::Inline,
+            crate::runner::read::ReadOptions {
+                display_facts: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let read: Value = serde_json::from_str(&read).unwrap();
+    let rows = read["messages"].as_array().unwrap();
+    let at = |n| rows.iter().find(|entry| entry["mid"] == mid(n)).unwrap();
+    assert_eq!(at(1)["host_frame"]["part"], 1, "{read}");
+    assert_eq!(at(1)["sender"], "occipital", "{read}");
+    assert_eq!(at(1)["message"], message, "{read}");
+    for n in 2..5 {
+        assert!(at(n).get("host_frame").is_none(), "{read}");
+    }
 }
 
 #[tokio::test]

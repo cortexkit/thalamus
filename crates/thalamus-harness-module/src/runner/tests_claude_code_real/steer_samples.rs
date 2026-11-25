@@ -12,10 +12,14 @@ use std::time::Duration;
 use tokio::time::{sleep, Instant};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.331 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_steer_frame_samples() {
     let version = real_claude_version();
-    assert_eq!(version, "2.1.331");
+    let part = usize::from(version == "2.1.332");
+    let stored_role = if part == 0 { "system" } else { "user" };
+    let part_key = part.to_string();
+    let head_key = format!("{part}#host_frame:head");
+    let tail_key = format!("{part}#host_frame:tail");
     let tail_words = format!("And my message ends with Claude Code's paragraph:{STEER_TAIL}");
     let steers = [
         "please also check the logs",
@@ -137,19 +141,19 @@ async fn real_claude_code_records_steer_frame_samples() {
         assert_eq!(entry["sender"], "occipital", "{entry}");
         assert_eq!(entry["send_id"], id, "{entry}");
         assert_eq!(entry["client_message_id"], client, "{entry}");
-        assert_eq!(entry["message"]["role"], "system", "{entry}");
+        assert_eq!(entry["message"]["role"], stored_role, "{entry}");
         assert_eq!(
             entry["host_frame"],
             json!({
-                "part": 0, "code": "claude_code_mid_turn", "head_bytes": 52, "tail_bytes": 232
+                "part": part, "code": "claude_code_mid_turn", "head_bytes": 52, "tail_bytes": 232
             })
         );
         assert!(entry.get("attribution").is_none());
         assert_eq!(
             entry["host_parts"],
             json!([
-                {"part": "0#host_frame:head", "host_code": "claude_code_mid_turn"},
-                {"part": "0#host_frame:tail", "host_code": "claude_code_mid_turn"}
+                {"part": head_key, "host_code": "claude_code_mid_turn"},
+                {"part": tail_key, "host_code": "claude_code_mid_turn"}
             ])
         );
         let display = display_entries
@@ -161,28 +165,36 @@ async fn real_claude_code_records_steer_frame_samples() {
         assert_eq!(row["sender"], "occipital");
         assert_eq!(row["text"], words);
         assert_eq!(row["host_frame"], entry["host_frame"]);
+        let keys = display["part_keys"].as_array().unwrap();
+        assert_eq!(keys.len(), part + 3);
+        if part != 0 {
+            assert_eq!(keys[0], "0");
+            assert_eq!(row["parts"][0]["type"], "tool_result");
+        }
         assert_eq!(
-            display["part_keys"],
-            json!(["0#host_frame:head", "0", "0#host_frame:tail"])
+            keys[part..],
+            [json!(head_key), json!(part_key), json!(tail_key)]
         );
+        let parts = row["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), part + 3);
         assert_eq!(
-            row["parts"],
-            json!([
-                {"part": "0#host_frame:head", "type": "text", "text": STEER_WRAPPER, "host": true, "host_code": "claude_code_mid_turn"},
-                {"part": "0", "type": "text", "text": words},
-                {"part": "0#host_frame:tail", "type": "text", "text": STEER_TAIL, "host": true, "host_code": "claude_code_mid_turn"}
-            ])
+            parts[part..],
+            [
+                json!({"part": head_key, "type": "text", "text": STEER_WRAPPER, "host": true, "host_code": "claude_code_mid_turn"}),
+                json!({"part": part_key, "type": "text", "text": words}),
+                json!({"part": tail_key, "type": "text", "text": STEER_TAIL, "host": true, "host_code": "claude_code_mid_turn"}),
+            ]
         );
         samples.push((id, words, entry, display));
     }
-    let (head, tail) = native_text(&samples[0].2["message"])
+    let (head, tail) = native_text(&samples[0].2["message"], part)
         .split_once(steers[0])
         .expect("the first steer must contain its original words");
     assert_eq!(head, STEER_WRAPPER);
     assert_eq!(tail, STEER_TAIL);
     for (_, words, entry, _) in &samples {
         assert_eq!(
-            native_text(&entry["message"]),
+            native_text(&entry["message"], part),
             format!("{head}{words}{tail}")
         );
     }
@@ -204,9 +216,17 @@ async fn real_claude_code_records_steer_frame_samples() {
     assert_eq!(typed.entries.len(), samples.len(), "{compaction}");
     for (mapped, (_, words, entry, _)) in typed.entries.iter().zip(&samples) {
         assert_eq!(mapped.mid, entry["mid"].as_str().unwrap());
-        assert_eq!(mapped.role, cortexkit_role_compaction::read::Role::System);
+        assert_eq!(serde_json::to_value(&mapped.role).unwrap(), stored_role);
+        assert!(compaction["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == mapped.mid)
+            .unwrap()
+            .get("notice")
+            .is_none());
         let frame = mapped.host_frame.as_ref().expect("declared host frame");
-        assert_eq!(frame.part, "0");
+        assert_eq!(frame.part, part_key);
         assert_eq!(frame.words(mapped), Some(*words));
     }
 
@@ -215,16 +235,17 @@ async fn real_claude_code_records_steer_frame_samples() {
     }
 }
 
-fn native_text(message: &Value) -> &str {
+fn native_text(message: &Value, part: usize) -> &str {
     if let Some(text) = message["content"].as_str() {
+        assert_eq!(part, 0);
         return text;
     }
     let blocks = message["content"]
         .as_array()
         .expect("message text or blocks");
-    assert_eq!(blocks.len(), 1, "{message}");
-    assert_eq!(blocks[0]["type"], "text", "{message}");
-    blocks[0]["text"].as_str().unwrap()
+    assert_eq!(blocks.len(), part + 1, "{message}");
+    assert_eq!(blocks[part]["type"], "text", "{message}");
+    blocks[part]["text"].as_str().unwrap()
 }
 
 fn write_samples(
@@ -238,16 +259,26 @@ fn write_samples(
     let commit = std::env::var("THALAMUS_STEER_SAMPLES_BUILD_COMMIT")
         .expect("set THALAMUS_STEER_SAMPLES_BUILD_COMMIT to the commit built for this capture");
     assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
+    let stored = if version == "2.1.332" {
+        "a `role: user` message with one tool result followed by the wrapped text."
+    } else {
+        "a `role: system` message that retains Claude Code's wrapper."
+    };
+    let numbering = if version == "2.1.332" {
+        "The wrapped words occupy a numbered user text part; the tool result is not numbered."
+    } else {
+        "A native `system` message is not numbered, so `session.read` with a `tag` cannot select it."
+    };
     let readme = format!(
         "# Claude Code steer frames v2\n\n\
          Captured with real Claude Code {version} on Linux and Thalamus build `{commit}`,\n\
-         using a loopback model and synthetic messages. Each steer landed as a separate\n\
-         message in the same running turn.\n\n\
+         using a loopback model and synthetic messages. Each steer landed in the same\n\
+         running turn.\n\n\
          - `steer-N/read-entry.json`: the `session.read` entry with `include_display_facts: true`.\n\
          - `steer-N/display-entry.json`: the `session.history` display entry; its row's text is\n\
            only the person's words and the wrapper is two separately marked host parts.\n\
          - `steer-N/stored-message.json`: the same entry's native `message` as served,\n\
-           a `role: system` message that retains Claude Code's wrapper.\n\
+            {stored}\n\
          - `compaction-entries.json`: a full `session.entries` page for all six steers,\n\
            served to a provider declaring `compaction-host-frame/v1` at Setup.\n\
          - `head.txt`: the {head_len} UTF-8 bytes before the words, including its newline.\n\
@@ -258,9 +289,7 @@ fn write_samples(
          and slash-prefixed words. The private-use character the runner adds to keep\n\
          Claude Code from executing a slash command is absent from the served message.\n\
          No fields were removed from the read entries.\n\n\
-         The compaction contract (W4.6) never numbers text in `system` messages. A steer\n\
-         is stored as a native `system` message, so `session.tag_read` cannot select it.\n\
-         A host frame changes no numbering.\n\n\
+         {numbering} A host frame changes no numbering.\n\n\
          To record a fresh set, run the ignored `real_claude_code_records_steer_frame_samples`\n\
          test with `THALAMUS_STEER_SAMPLES` pointing at an empty directory and\n\
          `THALAMUS_STEER_SAMPLES_BUILD_COMMIT` set to the full build commit.\n",

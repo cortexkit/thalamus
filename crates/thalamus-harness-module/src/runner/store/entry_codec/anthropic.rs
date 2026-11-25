@@ -24,10 +24,12 @@ fn blocks(message: &Value) -> Vec<&Value> {
     }
 }
 
-/// Whether a user message holds a person's (or a sender's) words, not only the results
-/// of the model's tool calls, which the client sends in a user message of their own.
+/// Whether this message starts a person's (or a sender's) turn. Tool-only results do
+/// not; neither do results followed only by words Claude Code put into the running turn.
+/// Other mixed messages can hold a new prompt, so they keep their usual classification.
 fn is_turn(message: &Value) -> bool {
     message["role"] == "user"
+        && !crate::claude_code::stream::prompt_text::is_merged_steer(message)
         && blocks(message)
             .iter()
             .any(|block| block.is_string() || block["type"] != "tool_result")

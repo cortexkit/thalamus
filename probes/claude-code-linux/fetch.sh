@@ -1,25 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage Claude Code 2.1.331's glibc x64 Linux binary, the one version the module's Claude
-# Code host accepts, for the host's real-Claude-Code tests on a Linux build machine.
+# Stage the pinned Claude Code glibc x64 Linux binary, or its rollback release, for
+# real-host tests on a Linux build machine.
 #
-#   probes/claude-code-linux/fetch.sh [destination-directory]
+#   probes/claude-code-linux/fetch.sh [destination-directory] [version]
 #
 # The npm package `@anthropic-ai/claude-code` is only a launcher; the program itself is
 # the platform package's single native binary. Both the downloaded archive and the binary
 # are checked against the checksums below before anything is moved into place, so a
 # changed upload can never be staged under this version's name. The tests then name the
 # staged binary in THALAMUS_CLAUDE_CODE_BIN.
-version=2.1.331
-url=https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-$version.tgz
-archive_sha256=29aadf516e6d2779ee18e728d88499e89863c82aa12ab0372e472a22e6da2a26
-binary_sha256=4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-if [[ $# -gt 1 ]]; then
-    echo "Usage: $0 [destination-directory]" >&2
+if [[ $# -gt 2 ]]; then
+    echo "Usage: $0 [destination-directory] [2.1.332 or 2.1.331]" >&2
     exit 2
 fi
+version=${2:-2.1.332}
+case "$version" in
+    2.1.332)
+        archive_sha256=1c89f2f1e0bee93742cff8de9181fc07c702ce0651f1492bb3b97487d3a84af1
+        binary_sha256=a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026
+        ;;
+    2.1.331)
+        archive_sha256=29aadf516e6d2779ee18e728d88499e89863c82aa12ab0372e472a22e6da2a26
+        binary_sha256=4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1
+        ;;
+    *) echo "No verified Claude Code Linux download for $version" >&2; exit 2 ;;
+esac
+url=https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-$version.tgz
 destination=${1:-$root/target/claude-code-linux-$version}
 mkdir -p "$destination"
 destination="$(cd "$destination" && pwd)"

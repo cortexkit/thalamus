@@ -778,6 +778,12 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     rig.release("release-steer");
     watch.until_ended(&rig, &run).await;
+    let frame_part = mid_turn::assert_wire(
+        rig.requests().last().unwrap(),
+        real_claude_version(),
+        join,
+        1,
+    );
     let mut rows = Vec::new();
     for event in watch.events() {
         if event["type"] != "message_started" {
@@ -817,9 +823,12 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
         .find(|entry| entry["row"]["text"] == join)
         .unwrap();
     let parts = steered["row"]["parts"].as_array().unwrap();
-    assert_eq!(parts.len(), 3, "{steered}");
-    assert_eq!(parts[1], json!({"part":"0", "type":"text", "text":join}));
-    for part in [&parts[0], &parts[2]] {
+    assert_eq!(parts.len(), frame_part + 3, "{steered}");
+    assert_eq!(
+        parts[frame_part + 1],
+        json!({"part":frame_part.to_string(), "type":"text", "text":join})
+    );
+    for part in [&parts[frame_part], &parts[frame_part + 2]] {
         assert_eq!(part["host"], true, "{steered}");
         assert_eq!(part["host_code"], "claude_code_mid_turn", "{steered}");
     }
@@ -842,8 +851,10 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
         assert_eq!(entry["send_id"], "two-2", "{entry}");
         assert_eq!(entry["client_message_id"], "client-join", "{entry}");
         assert_eq!(entry["host_frame"], steered["row"]["host_frame"], "{entry}");
+        assert_eq!(entry["host_frame"]["part"], frame_part, "{entry}");
         assert_eq!(
-            entry["message"]["role"], "system",
+            entry["message"]["role"],
+            if frame_part == 0 { "system" } else { "user" },
             "stored as sent: {entry}"
         );
         let stored = entry["message"].to_string();
