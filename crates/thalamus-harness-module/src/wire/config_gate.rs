@@ -188,11 +188,13 @@ impl Drop for Waiter<'_> {
 }
 
 pub(super) fn not_ready(report: &mut ConfigAppliedRequest) {
+    not_applied(report, "the configured hosts did not become ready");
+}
+
+pub(super) fn not_applied(report: &mut ConfigAppliedRequest, reason: &str) {
     if report.result.is_ack() {
         report.result = ConfigApplyResult::Nack;
-        report
-            .reasons
-            .push("the configured hosts did not become ready".into());
+        report.reasons.push(reason.into());
     }
 }
 

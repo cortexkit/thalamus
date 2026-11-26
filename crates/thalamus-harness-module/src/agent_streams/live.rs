@@ -37,15 +37,25 @@ pub struct SubcDoor {
     attested: bool,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
     unavailable: AtomicBool,
+    upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 }
 
 impl SubcDoor {
     pub fn new(connection_file: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
+        Self::with_upgrade(connection_file, nonce, Default::default())
+    }
+
+    pub(crate) fn with_upgrade(
+        connection_file: PathBuf,
+        nonce: Option<&subc_os::LaunchNonce>,
+        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+    ) -> Self {
         Self {
             connection_file,
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
             consumer: tokio::sync::Mutex::new(None),
             unavailable: AtomicBool::new(false),
+            upgrade,
         }
     }
 
@@ -57,7 +67,7 @@ impl SubcDoor {
         }
     }
 
-    async fn consumer(&self) -> Result<Arc<SubcConsumer>, DoorError> {
+    async fn consumer(&self) -> Result<Arc<SubcConsumer>, CallError> {
         let mut slot = self.consumer.lock().await;
         if let Some(consumer) = slot.as_ref() {
             return Ok(consumer.clone());
@@ -66,10 +76,9 @@ impl SubcDoor {
             SubcConsumer::connect(&self.connection_file, ConsumerOptions::default())
                 .await
                 .map_err(|error| {
-                    DoorError::new(
-                        "unavailable",
-                        truncated(&format!("daemon connect: {error}")),
-                    )
+                    crate::runner::daemon_upgrade::transport_unavailable(format!(
+                        "daemon connect: {error}"
+                    ))
                 })?,
         );
         *slot = Some(consumer.clone());
@@ -112,22 +121,33 @@ impl Transport for SubcDoor {
         }
         let started = std::time::Instant::now();
         let result = async {
-            let consumer = self.consumer().await?;
+            use crate::runner::daemon_upgrade::Budget;
             let body = serde_json::to_vec(&json!({"method": method, "params": params}))
                 .map_err(|error| DoorError::new("unavailable", error.to_string()))?;
-            let reply = consumer
-                .call(
-                    RouteTarget::InternalService {
-                        module_id: "engram".into(),
-                        service_id: "session-door".into(),
-                    },
-                    BindIdentity::new(crate::MODULE_ID, "agent-streams"),
-                    body,
-                    CallOptions {
-                        timeout: call_timeout(method),
-                        ..CallOptions::default()
-                    },
-                )
+            // Door writes identify their position by offset. An answer lost in the
+            // upgrade can be replayed; offset reconciliation still verifies the bytes.
+            let reply = self
+                .upgrade
+                .replay(Budget::Attempt(call_timeout(method)), true, |budget| {
+                    let body = body.clone();
+                    async move {
+                        self.consumer()
+                            .await?
+                            .call(
+                                RouteTarget::InternalService {
+                                    module_id: "engram".into(),
+                                    service_id: "session-door".into(),
+                                },
+                                BindIdentity::new(crate::MODULE_ID, "agent-streams"),
+                                body,
+                                CallOptions {
+                                    timeout: budget,
+                                    ..CallOptions::default()
+                                },
+                            )
+                            .await
+                    }
+                })
                 .await
                 .map_err(|error| call_failure(&error))?;
             reply_result(method, &reply)

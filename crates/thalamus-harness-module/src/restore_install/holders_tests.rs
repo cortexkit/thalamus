@@ -22,6 +22,7 @@ fn rig() -> Rig {
     let live = root.path().join(MODULE_ID);
     std::fs::create_dir(&live).unwrap();
     let ack = ModuleHelloAckBody {
+        resume_token: None,
         negotiated_ver: 2,
         subc_ops: vec![],
         subc_capabilities: vec![],

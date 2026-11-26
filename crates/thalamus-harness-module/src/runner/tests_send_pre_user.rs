@@ -65,6 +65,41 @@ async fn first_send_runs_pre_user_once_and_stores_the_transformed_prompt() {
     assert_eq!(hooks[0]["session"], hooks[1]["session"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn pre_user_cut_off_by_an_upgrade_waits_and_transforms_before_delivery() {
+    let f = fixture();
+    let (mc, plan) = subscribing(&f, "pass");
+    let (entered, wait_for_hook) = tokio::sync::oneshot::channel();
+    let (cut, lose_reply) = tokio::sync::oneshot::channel();
+    *mc.hook_cut.lock().unwrap() = Some((entered, lose_reply));
+    let binding = owner();
+    let (sent, ()) = tokio::join!(
+        f.call(
+            &binding,
+            "session.send",
+            json!({"prompt":"hold me", "send_id":"upgrade-hook", "plan":plan})
+        ),
+        async {
+            wait_for_hook.await.unwrap();
+            f.runner.daemon_upgrade.raise();
+            cut.send(()).unwrap();
+            // The original 1.5 s call budget expires during the gap, not on the retry.
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            assert_eq!(mc.calls_to("transform.hook").len(), 1);
+            assert!(
+                stored_prompts(&f).is_empty(),
+                "the prompt was handed over during the gap"
+            );
+            f.runner.daemon_upgrade.clear();
+        },
+    );
+    assert_eq!(sent.unwrap()["state"], "pending");
+    let hooks = mc.calls_to("transform.hook");
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0], hooks[1]);
+    assert_eq!(stored_prompts(&f), [json!("HOOKED: hold me")]);
+}
+
 #[tokio::test]
 async fn first_send_pre_user_refusal_writes_nothing() {
     let f = fixture();

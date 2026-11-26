@@ -286,6 +286,13 @@ pub(crate) struct LaunchConfig {
 }
 
 impl LaunchConfig {
+    pub(crate) fn same_settings(&self, other: &Self) -> bool {
+        self.settings == other.settings
+            && self.opencode2 == other.opencode2
+            && self.pi == other.pi
+            && self.claude_code == other.claude_code
+    }
+
     pub(crate) fn read(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
         Ok(Self::resolve(
             Deployment::read(deployment)?,

@@ -1,8 +1,12 @@
 //! The announced reconnect gap and the calls whose direct replies it cut off.
 use cortexkit_role_llm_runner::run::HeldCall;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Mutex;
+use std::time::Duration;
+use subc_client_rs::CallError;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 pub(crate) const CAUSE: &str = "daemon_upgrade";
 
@@ -20,6 +24,7 @@ type HeldByDispatch = BTreeMap<Dispatch, (Option<String>, HeldCall)>;
 struct State {
     generation: u64,
     reconnecting: bool,
+    stopping: bool,
 }
 
 #[derive(Default)]
@@ -29,8 +34,6 @@ pub(crate) struct Upgrade {
 }
 
 impl Upgrade {
-    // The control connection will call these when it supports the upgrade protocol.
-    #[allow(dead_code)]
     pub(crate) fn raise(&self) {
         self.state.send_if_modified(|state| {
             if state.reconnecting {
@@ -42,9 +45,24 @@ impl Upgrade {
         });
     }
 
-    #[allow(dead_code)]
     pub(crate) fn clear(&self) {
         self.state.send_modify(|state| state.reconnecting = false);
+    }
+
+    pub(crate) fn stop(&self) {
+        self.state.send_modify(|state| state.stopping = true);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.state.borrow().stopping
+    }
+
+    pub(crate) async fn ready(&self) -> bool {
+        let mut state = self.state.subscribe();
+        state
+            .wait_for(|state| !state.reconnecting || state.stopping)
+            .await
+            .is_ok_and(|state| !state.stopping)
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -59,11 +77,41 @@ impl Upgrade {
 
     pub(crate) async fn wait_clear(&self, deadline: tokio::time::Instant) -> bool {
         let mut state = self.state.subscribe();
-        let cleared =
-            tokio::time::timeout_at(deadline, state.wait_for(|state| !state.reconnecting))
-                .await
-                .is_ok_and(|answer| answer.is_ok());
+        let cleared = tokio::time::timeout_at(
+            deadline,
+            state.wait_for(|state| !state.reconnecting || state.stopping),
+        )
+        .await
+        .is_ok_and(|answer| answer.is_ok_and(|state| !state.stopping));
         cleared
+    }
+
+    /// Reuse a managed consumer's route-open/rebind path. Only a refusal that proves
+    /// non-delivery, or a caller-declared idempotent operation, can be tried again.
+    pub(crate) async fn replay<T, F, Fut>(
+        &self,
+        budget: Budget,
+        idempotent: bool,
+        mut attempt: F,
+    ) -> Result<T, CallError>
+    where
+        F: FnMut(Duration) -> Fut,
+        Fut: Future<Output = Result<T, CallError>>,
+    {
+        if !budget.ready(self).await {
+            return Err(transport_unavailable(
+                "daemon upgrade did not finish within the call budget",
+            ));
+        }
+        let generation = self.generation();
+        let first = attempt(budget.remaining()).await;
+        if let Err(error) = &first {
+            if self.cut_off(generation) && retryable(error, idempotent) && budget.ready(self).await
+            {
+                return attempt(budget.remaining()).await;
+            }
+        }
+        first
     }
 
     pub(crate) fn hold(
@@ -94,6 +142,56 @@ impl Upgrade {
         calls.reverse();
         calls
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Budget {
+    Attempt(Duration),
+    Until(Instant),
+}
+
+impl Budget {
+    fn remaining(self) -> Duration {
+        match self {
+            Self::Attempt(duration) => duration,
+            Self::Until(deadline) => deadline.saturating_duration_since(Instant::now()),
+        }
+    }
+
+    async fn ready(self, upgrade: &Upgrade) -> bool {
+        match self {
+            Self::Attempt(_) => upgrade.ready().await,
+            Self::Until(deadline) => {
+                upgrade.wait_clear(deadline).await && !self.remaining().is_zero()
+            }
+        }
+    }
+}
+
+pub(crate) fn transport_unavailable(message: impl Into<String>) -> CallError {
+    CallError::NotSent(Box::new(UnavailableBeforeSend(message.into())))
+}
+
+#[derive(Debug)]
+struct UnavailableBeforeSend(String);
+
+impl std::fmt::Display for UnavailableBeforeSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnavailableBeforeSend {}
+
+pub(crate) fn unavailable_before_send(error: &CallError) -> bool {
+    matches!(error, CallError::NotSent(source) if source.is::<UnavailableBeforeSend>())
+}
+
+fn retryable(error: &CallError, idempotent: bool) -> bool {
+    unavailable_before_send(error)
+        || error.never_forwarded() == Some(true)
+        || matches!(error, CallError::StaleRouteHandle(_))
+        || (idempotent && matches!(error, CallError::OutcomeUnknown(_)))
 }
 
 pub(crate) struct Held<'a> {

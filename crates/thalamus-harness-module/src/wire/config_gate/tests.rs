@@ -215,11 +215,22 @@ impl Daemon {
         .unwrap();
         let hello = read_frame(&mut control).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
+        let body: ModuleHelloBody = serde_json::from_slice(&hello.body).unwrap();
+        assert_eq!(
+            body.module_capabilities.as_ref().is_some_and(|caps| caps
+                .iter()
+                .any(|cap| cap == subc_protocol::session::LIVE_UPGRADE_CAPABILITY)),
+            cfg!(all(
+                feature = "test-support",
+                any(target_os = "linux", target_os = "macos")
+            ))
+        );
         send_body(
             &mut control,
             FrameType::HelloAck,
             hello.header.corr,
             &ModuleHelloAckBody {
+                resume_token: None,
                 negotiated_ver: PROTOCOL_VERSION,
                 subc_ops: vec![],
                 subc_capabilities: vec![CONFIG_GATE_CAPABILITY.into()],

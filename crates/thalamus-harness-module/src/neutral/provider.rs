@@ -44,6 +44,19 @@ pub enum CallError {
 pub trait Route: Send + Sync {
     async fn call(&self, body: Vec<u8>, deadline: Duration) -> Result<Vec<u8>, CallError>;
 
+    async fn hook_attempt(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+    ) -> Result<Vec<u8>, subc_client_rs::CallError> {
+        self.call(body, budget).await.map_err(|_| {
+            subc_client_rs::CallError::Module(subc_protocol::ErrorBody::new(
+                "pre_user_unavailable",
+                "the hook was unavailable",
+            ))
+        })
+    }
+
     /// Whether the runner finished sending earlier notices before this route can ride.
     async fn notices_before_ride(&self) -> bool {
         true

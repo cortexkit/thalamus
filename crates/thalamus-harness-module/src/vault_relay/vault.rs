@@ -85,16 +85,26 @@ pub struct Live {
     connection_file: PathBuf,
     attested: bool,
     consumer: tokio::sync::Mutex<Option<Arc<SubcConsumer>>>,
+    upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 }
 
 impl Live {
     pub fn new(connection_file: PathBuf, nonce: Option<&subc_os::LaunchNonce>) -> Self {
+        Self::with_upgrade(connection_file, nonce, Default::default())
+    }
+
+    pub(crate) fn with_upgrade(
+        connection_file: PathBuf,
+        nonce: Option<&subc_os::LaunchNonce>,
+        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+    ) -> Self {
         Self {
             connection_file,
             // Only this module's own principal: the one holding the `llm-provider`
             // grant. Pi heads moving into this module run under it too.
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
             consumer: tokio::sync::Mutex::new(None),
+            upgrade,
         }
     }
 
@@ -164,30 +174,63 @@ fn failure(error: &CallError) -> Failure {
 impl Vault for Live {
     async fn call(&self, service: Service, body: Vec<u8>) -> Result<Vec<u8>, Failure> {
         self.identity()?;
-        let consumer = self.consumer().await?;
-        let options = CallOptions {
-            timeout: TIMEOUT,
-            ..CallOptions::default()
-        };
-        let reply = consumer
-            .call(Self::target(service), Self::binding(), body, options)
-            .await;
-        match reply {
-            Ok(body) => Ok(body),
-            Err(error) => {
-                let failure = failure(&error);
-                if failure == Failure::Unreachable {
-                    tracing::warn!(target: "vault_relay", service = service.module_id(), %error,
-                        "a vault call through the relay found the vault unreachable");
-                    self.evict(&consumer).await;
+        use crate::runner::daemon_upgrade::{transport_unavailable, Budget};
+        let read_only = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .is_some_and(|body| {
+                matches!(
+                    body["method"].as_str(),
+                    Some(
+                        "credential.list_scoped"
+                            | "credential.get_scoped"
+                            | "credential.status"
+                            | "usage.get"
+                    )
+                )
+            });
+        self.upgrade
+            .replay(Budget::Attempt(TIMEOUT), read_only, |budget| {
+                let body = body.clone();
+                async move {
+                    let consumer = self
+                        .consumer()
+                        .await
+                        .map_err(|_| transport_unavailable("vault consumer unavailable"))?;
+                    let result = consumer
+                        .call(
+                            Self::target(service),
+                            Self::binding(),
+                            body,
+                            CallOptions {
+                                timeout: budget,
+                                ..CallOptions::default()
+                            },
+                        )
+                        .await;
+                    if let Err(error) = &result {
+                        if failure(error) == Failure::Unreachable {
+                            self.evict(&consumer).await;
+                        }
+                    }
+                    result
                 }
-                Err(failure)
-            }
-        }
+            })
+            .await
+            .map_err(|error| {
+                let failed = failure(&error);
+                if failed == Failure::Unreachable {
+                    tracing::warn!(target: "vault_relay", service = service.module_id(), %error,
+                    "a vault call through the relay found the vault unreachable");
+                }
+                failed
+            })
     }
 
     async fn subscribe(&self, service: Service, body: Vec<u8>) -> Result<Box<dyn Stream>, Failure> {
         self.identity()?;
+        if !self.upgrade.ready().await {
+            return Err(Failure::Unreachable);
+        }
         let consumer = self.consumer().await?;
         let options = SubscribeOptions {
             route_open_timeout: TIMEOUT,

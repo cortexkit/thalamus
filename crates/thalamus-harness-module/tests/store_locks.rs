@@ -54,6 +54,7 @@ fn a_start_keeps_sqlites_lock_on_the_stores_shared_memory() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("store.db");
     let ack = ModuleHelloAckBody {
+        resume_token: None,
         negotiated_ver: 2,
         subc_ops: vec![],
         subc_capabilities: vec![],

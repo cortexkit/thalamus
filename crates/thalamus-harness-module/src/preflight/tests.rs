@@ -23,6 +23,7 @@ fn descriptor(store: &Path) -> StorageDescriptor {
 
 fn ack(store: &Path) -> subc_protocol::ModuleHelloAckBody {
     subc_protocol::ModuleHelloAckBody {
+        resume_token: None,
         negotiated_ver: 2,
         subc_ops: vec![],
         subc_capabilities: vec![],

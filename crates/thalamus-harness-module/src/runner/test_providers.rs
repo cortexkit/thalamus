@@ -21,6 +21,8 @@ pub(crate) struct Mc {
     pub declaration: Mutex<Option<Value>>,
     /// The answer to every `transform.hook`.
     pub hook_answer: Mutex<Option<Value>>,
+    /// Lose the next hook's reply after the test closes its daemon route.
+    pub hook_cut: Mutex<Option<NoticeGate>>,
     /// While set, every call fails.
     pub down: AtomicBool,
     /// Per-method errors returned by the route instead of invoking the scripted
@@ -101,6 +103,28 @@ struct SessionRoute {
 }
 #[async_trait::async_trait]
 impl Route for SessionRoute {
+    async fn hook_attempt(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+    ) -> Result<Vec<u8>, subc_client_rs::CallError> {
+        let reply = self.call(body, budget).await.map_err(|error| {
+            subc_client_rs::CallError::Module(subc_protocol::ErrorBody::new(
+                "hook_unavailable",
+                format!("{error:?}"),
+            ))
+        });
+        let cut = self.mc.hook_cut.lock().unwrap().take();
+        if let Some((entered, release)) = cut {
+            let _ = entered.send(());
+            let _ = release.await;
+            return Err(subc_client_rs::CallError::OutcomeUnknown(
+                std::io::Error::other("hook route closed").into(),
+            ));
+        }
+        reply
+    }
+
     async fn call(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {
         let call: Value = serde_json::from_slice(&body).unwrap();
         if call["method"] == "compaction.notice" {

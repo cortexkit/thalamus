@@ -140,6 +140,7 @@ pub(crate) struct PreUser<'a> {
 pub(crate) async fn pre_user(
     items: &[StepItem],
     route: impl Fn(&str) -> Option<Box<dyn Route>>,
+    upgrade: &super::daemon_upgrade::Upgrade,
     context: PreUser<'_>,
     mut blocks: Vec<String>,
 ) -> Result<Vec<String>, Refusal> {
@@ -161,7 +162,7 @@ pub(crate) async fn pre_user(
             let budget = Duration::from_millis(subscription.budget_ms.min(ENGINE_HOOK_CAP_MS));
             let started = std::time::Instant::now();
             let answer = match route(&item.provider) {
-                Some(route) => hook(&*route, &call, budget).await,
+                Some(route) => hook(&*route, &call, budget, upgrade).await,
                 None => None,
             };
             // One line per call, so an operator can tell a hook that ran and passed from
@@ -201,14 +202,32 @@ pub(crate) async fn pre_user(
 
 /// One `transform.hook` call on `route`, and its answer when it decodes. The answer may
 /// come bare or as the role reply `{"result": answer}`.
-async fn hook(route: &dyn Route, call: &HookCall, budget: Duration) -> Option<HookAnswer> {
+async fn hook(
+    route: &dyn Route,
+    call: &HookCall,
+    budget: Duration,
+    upgrade: &super::daemon_upgrade::Upgrade,
+) -> Option<HookAnswer> {
     let body = cortexkit_role_compaction::wire::encode(
         cortexkit_role_step_transform_provider::ops::TRANSFORM_HOOK,
         call,
     );
-    let reply = tokio::time::timeout(budget, route.call(body, budget))
+    let reply = upgrade
+        .replay(
+            super::daemon_upgrade::Budget::Attempt(budget),
+            true,
+            |remaining| {
+                let attempt = route.hook_attempt(body.clone(), remaining);
+                async move {
+                    tokio::time::timeout(remaining, attempt)
+                        .await
+                        .map_err(|error| {
+                            subc_client_rs::CallError::OutcomeUnknown(Box::new(error))
+                        })?
+                }
+            },
+        )
         .await
-        .ok()?
         .ok()?;
     let answer: Value = serde_json::from_slice(&reply).ok()?;
     let answer = match answer {
@@ -290,6 +309,7 @@ impl super::Runner {
         let blocks = pre_user(
             &session.step_items,
             self.hook_routes(session),
+            &self.daemon_upgrade,
             PreUser {
                 session: &session.session,
                 delivery,
@@ -298,6 +318,7 @@ impl super::Runner {
             vec![prompt],
         )
         .await?;
+        self.check_upgrade_for_hook()?;
         Ok(blocks.into_iter().next().unwrap_or_default())
     }
 
@@ -315,9 +336,10 @@ impl super::Runner {
         if session.step_items.is_empty() {
             return Ok(blocks);
         }
-        pre_user(
+        let transformed = pre_user(
             &session.step_items,
             self.hook_routes(&session),
+            &self.daemon_upgrade,
             PreUser {
                 session: &session.session,
                 delivery: None,
@@ -325,7 +347,20 @@ impl super::Runner {
             },
             blocks,
         )
-        .await
+        .await?;
+        self.check_upgrade_for_hook()?;
+        Ok(transformed)
+    }
+
+    fn check_upgrade_for_hook(&self) -> Result<(), Refusal> {
+        if self.daemon_upgrade.stopping() {
+            return Err(Refusal::new(
+                "pre_user_unavailable",
+                "the runner is stopping after a daemon upgrade",
+                None,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -390,6 +425,7 @@ mod tests {
         let blocks = pre_user(
             &[item("pass")],
             route(&provider),
+            &Default::default(),
             context(),
             vec!["hello".into()],
         )
@@ -432,6 +468,7 @@ mod tests {
         let passed = pre_user(
             &[item("pass")],
             route(&provider),
+            &Default::default(),
             context(),
             vec!["hello".into()],
         )
@@ -441,6 +478,7 @@ mod tests {
         let refused = pre_user(
             &[item("refuse")],
             route(&provider),
+            &Default::default(),
             context(),
             vec!["hello".into()],
         )
@@ -461,6 +499,7 @@ mod tests {
         let blocks = pre_user(
             &[item("pass")],
             route(&provider),
+            &Default::default(),
             context(),
             vec!["hello".into()],
         )

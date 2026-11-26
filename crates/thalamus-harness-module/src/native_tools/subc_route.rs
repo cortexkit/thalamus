@@ -8,23 +8,20 @@ use subc_protocol::{BindIdentity, ErrorBody, RouteTarget};
 use tokio::time::timeout;
 
 pub(super) async fn modules(provider: &SubcProvider) -> Result<Vec<String>, Outcome> {
-    provider_modules(&provider.catalog.read(&provider.connection_file).await?)
+    provider_modules(&provider.catalog().await?)
 }
 
 pub(super) async fn system_text_default_modules(
     provider: &SubcProvider,
 ) -> Result<Vec<String>, Outcome> {
-    system_text_default_providers(&provider.catalog.read(&provider.connection_file).await?)
+    system_text_default_providers(&provider.catalog().await?)
 }
 
 pub(super) async fn modules_providing(
     provider: &SubcProvider,
     capability: &str,
 ) -> Result<Vec<String>, Outcome> {
-    providers_of(
-        &provider.catalog.read(&provider.connection_file).await?,
-        capability,
-    )
+    providers_of(&provider.catalog().await?, capability)
 }
 
 /// The catalog's modules that list `capability` in `capabilities.provides`.
@@ -46,9 +43,7 @@ pub(super) fn providers_of(catalog: &Value, capability: &str) -> Result<Vec<Stri
 pub(super) async fn execution_modes(
     provider: &SubcProvider,
 ) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
-    Ok(declared_execution_modes(
-        &provider.catalog.read(&provider.connection_file).await?,
-    ))
+    Ok(declared_execution_modes(&provider.catalog().await?))
 }
 
 type CatalogSnapshot = Option<Result<Value, Outcome>>;
@@ -93,16 +88,23 @@ pub(super) fn kept_catalog<T: serde::Serialize>(modules: Vec<T>) -> Value {
 
 #[derive(Default)]
 pub(crate) struct CatalogCache {
-    watched: Mutex<Option<watch::Receiver<CatalogSnapshot>>>,
+    watched: Mutex<Option<(u64, watch::Receiver<CatalogSnapshot>)>>,
 }
 impl CatalogCache {
     pub(crate) async fn read(&self, connection: &Path) -> Result<Value, Outcome> {
+        self.read_generation(connection, 0).await
+    }
+
+    pub(super) async fn read_generation(
+        &self,
+        connection: &Path,
+        generation: u64,
+    ) -> Result<Value, Outcome> {
         timeout(Duration::from_millis(DISCOVERY_MS), async {
             let mut slot = self.watched.lock().await;
-            if slot
-                .as_ref()
-                .is_none_or(|watched| watched.has_changed().is_err())
-            {
+            if slot.as_ref().is_none_or(|(previous, watched)| {
+                *previous != generation || watched.has_changed().is_err()
+            }) {
                 let consumer =
                     subc_client_rs::SubcConsumer::connect(connection, Default::default())
                         .await
@@ -135,9 +137,9 @@ impl CatalogCache {
                     }
                     consumer.close().await;
                 });
-                *slot = Some(watched);
+                *slot = Some((generation, watched));
             }
-            let mut watched = slot.as_ref().expect("catalog watch installed").clone();
+            let mut watched = slot.as_ref().expect("catalog watch installed").1.clone();
             drop(slot);
             loop {
                 if let Some(answer) = watched.borrow().clone() {
@@ -334,6 +336,15 @@ impl Transport {
 }
 
 fn call_failure(error: subc_client_rs::CallError) -> Outcome {
+    if matches!(error.not_sent_cause(), Some(subc_client_rs::consumer::NotSentCause::DaemonRefusedBeforeForward { code }) if code == "module_reloading")
+        && error.never_forwarded() == Some(true)
+    {
+        return Outcome::ProviderError {
+            code: "module_reloading".into(),
+            message: "the daemon refused the tool request before forwarding it".into(),
+            detail: Value::Null,
+        };
+    }
     if error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::Deadline) {
         return Outcome::DeadlineExceeded;
     }

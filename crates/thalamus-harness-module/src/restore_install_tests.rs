@@ -20,6 +20,7 @@ use crate::MODULE_ID;
 /// The HELLO_ACK the daemon sends, with the descriptor it delivers for the store.
 fn ack(dir: &Path) -> ModuleHelloAckBody {
     ModuleHelloAckBody {
+        resume_token: None,
         negotiated_ver: 2,
         subc_ops: vec![],
         subc_capabilities: vec![],

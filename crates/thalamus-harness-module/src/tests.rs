@@ -13,6 +13,7 @@ pub(crate) mod scratch;
 
 fn ack(path: &Path) -> ModuleHelloAckBody {
     ModuleHelloAckBody {
+        resume_token: None,
         negotiated_ver: 2,
         subc_ops: vec![],
         subc_capabilities: vec![],
@@ -168,6 +169,7 @@ async fn a_full_start_records_exactly_the_reported_chains() {
         &Default::default(),
         &crate::module_secrets::Secrets::stand_in(),
         &crate::config::tests::at(&data_root),
+        Default::default(),
     )
     .unwrap();
     let recorded: std::collections::BTreeMap<String, u32> = store
@@ -202,6 +204,7 @@ pub(crate) fn started_schema(path: &Path) -> Vec<(String, String, String)> {
         &Default::default(),
         &crate::module_secrets::Secrets::stand_in(),
         &crate::config::tests::at(&data_root),
+        Default::default(),
     )
     .unwrap();
     let schema = store

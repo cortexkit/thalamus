@@ -12,17 +12,17 @@ use tokio::sync::Semaphore;
 const KEY: &str = "reply/call";
 const WARNING: &str = "this call may have run; check its effects before repeating it";
 
-struct CallRig {
-    fixture: Fixture,
+pub(crate) struct CallRig {
+    pub(crate) fixture: Fixture,
     tools: Arc<HeadTools>,
-    reference: String,
+    pub(crate) reference: String,
     session: String,
     run: String,
     gate: Arc<Semaphore>,
 }
 
 impl CallRig {
-    async fn new(mode: ExecutionMode, late_results: bool) -> Self {
+    pub(crate) async fn new(mode: ExecutionMode, late_results: bool) -> Self {
         let fixture = fixture();
         let provider = &fixture.provider;
         *provider.execution_modes.lock().unwrap() = vec![("aft".into(), "bash".into(), mode)];
@@ -61,7 +61,7 @@ impl CallRig {
         }
     }
 
-    async fn start(&self, keyed: bool) -> tokio::task::JoinHandle<Value> {
+    pub(crate) async fn start(&self, keyed: bool) -> tokio::task::JoinHandle<Value> {
         let tools = self.tools.clone();
         let reference = self.reference.clone();
         let session = self.session.clone();
@@ -93,7 +93,7 @@ impl CallRig {
         task
     }
 
-    fn sent_keys(&self) -> Vec<String> {
+    pub(crate) fn sent_keys(&self) -> Vec<String> {
         self.fixture
             .provider
             .requests
@@ -146,6 +146,10 @@ impl CallRig {
 
     async fn cut(&self, waiter: &tokio::task::JoinHandle<Value>) {
         self.fixture.runner.daemon_upgrade.raise();
+        self.cut_route(waiter).await;
+    }
+
+    pub(crate) async fn cut_route(&self, waiter: &tokio::task::JoinHandle<Value>) {
         self.errors([route_ended()]);
         self.release();
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -175,6 +179,19 @@ impl CallRig {
         assert!(!waiter.is_finished());
         assert_eq!(self.sent_keys(), [KEY]);
     }
+
+    pub(crate) fn publish_reply(&self) {
+        self.fixture
+            .provider
+            .withdraw_replies
+            .lock()
+            .unwrap()
+            .insert(
+                "aft".into(),
+                [Ok(json!({"answer":"already_started"}))].into(),
+            );
+        super::tests_call_yield::finish(&self.fixture.provider, KEY, "RETAINED RESULT");
+    }
 }
 
 fn route_ended() -> Outcome {
@@ -202,16 +219,7 @@ async fn daemon_upgrade_takes_up_a_mutating_call_from_the_late_feed() {
     let rig = CallRig::new(ExecutionMode::Mutating, true).await;
     let waiter = rig.start(true).await;
     rig.cut(&waiter).await;
-    rig.fixture
-        .provider
-        .withdraw_replies
-        .lock()
-        .unwrap()
-        .insert(
-            "aft".into(),
-            [Ok(json!({"answer":"already_started"}))].into(),
-        );
-    super::tests_call_yield::finish(&rig.fixture.provider, KEY, "RETAINED RESULT");
+    rig.publish_reply();
     rig.fixture.runner.daemon_upgrade.clear();
     let result = answer(waiter).await;
     assert_eq!(result["outcome"], "completed", "{result}");

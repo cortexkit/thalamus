@@ -1,5 +1,4 @@
-//! Claim minting on the module's one registration connection. Consumer connections
-//! cannot reconnect as this launch after the owner connection has ended.
+//! Claim minting on the current control connection for this process.
 use super::*;
 use std::{
     collections::HashMap,
@@ -33,24 +32,37 @@ pub(super) fn connection_result(
 }
 
 pub(crate) struct Claims {
-    tx: mpsc::Sender<Frame>,
     next: AtomicU64,
-    pending: Mutex<Option<HashMap<u64, oneshot::Sender<Frame>>>>,
+    connection: Mutex<Option<Connection>>,
+}
+
+struct Connection {
+    tx: mpsc::Sender<Frame>,
+    pending: HashMap<u64, oneshot::Sender<Frame>>,
 }
 
 impl Claims {
     pub(super) fn new(tx: mpsc::Sender<Frame>) -> Self {
         Self {
-            tx,
             next: AtomicU64::new(1 << 63),
-            pending: Mutex::new(Some(HashMap::new())),
+            connection: Mutex::new(Some(Connection {
+                tx,
+                pending: HashMap::new(),
+            })),
         }
+    }
+
+    pub(super) fn replace(&self, tx: mpsc::Sender<Frame>) {
+        *self.connection.lock().unwrap_or_else(|p| p.into_inner()) = Some(Connection {
+            tx,
+            pending: HashMap::new(),
+        });
     }
 
     pub(super) fn close(&self) {
         // Dropping the senders wakes every mint already waiting. Keeping None
         // prevents a later consumer from reviving the ended registration.
-        self.pending
+        self.connection
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take();
@@ -63,11 +75,11 @@ impl Claims {
             return false;
         }
         let reply = self
-            .pending
+            .connection
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_mut()
-            .and_then(|pending| pending.remove(&frame.header.corr));
+            .and_then(|connection| connection.pending.remove(&frame.header.corr));
         if let Some(reply) = reply {
             let _ = reply.send(frame.clone());
             true
@@ -79,14 +91,15 @@ impl Claims {
     async fn call(&self, request: &ClaimMintRequest) -> Result<Frame, ClaimError> {
         let corr = self.next.fetch_add(1, Ordering::Relaxed);
         let (send, receive) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            let pending = pending.as_mut().ok_or(ClaimError::Unavailable)?;
-            if pending.len() >= QUEUE_CAPACITY {
+        let tx = {
+            let mut connection = self.connection.lock().unwrap_or_else(|p| p.into_inner());
+            let connection = connection.as_mut().ok_or(ClaimError::Unavailable)?;
+            if connection.pending.len() >= QUEUE_CAPACITY {
                 return Err(ClaimError::Unavailable);
             }
-            pending.insert(corr, send);
-        }
+            connection.pending.insert(corr, send);
+            connection.tx.clone()
+        };
         let _pending = Pending { claims: self, corr };
         let frame = Frame::build(
             FrameType::Request,
@@ -97,10 +110,7 @@ impl Claims {
             serde_json::to_vec(request).map_err(|_| ClaimError::Protocol)?,
         )
         .map_err(|_| ClaimError::Protocol)?;
-        self.tx
-            .send(frame)
-            .await
-            .map_err(|_| ClaimError::Unavailable)?;
+        tx.send(frame).await.map_err(|_| ClaimError::Unavailable)?;
         receive.await.map_err(|_| ClaimError::Unavailable)
     }
 }
@@ -111,14 +121,14 @@ struct Pending<'a> {
 }
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        if let Some(pending) = self
+        if let Some(connection) = self
             .claims
-            .pending
+            .connection
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_mut()
         {
-            pending.remove(&self.corr);
+            connection.pending.remove(&self.corr);
         }
     }
 }

@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::runner::daemon_upgrade::{transport_unavailable, Budget, Upgrade};
 use async_trait::async_trait;
 use cortexkit_role_compaction::wire::Refusal;
 use subc_client_rs::{CallOptions, SubcConsumer};
@@ -27,14 +28,19 @@ pub struct Routes {
     connection_file: PathBuf,
     catalog: Arc<dyn crate::native_tools::Provider>,
     consumer: tokio::sync::OnceCell<Arc<SubcConsumer>>,
+    upgrade: Arc<Upgrade>,
 }
 
 impl Routes {
-    pub fn new(connection_file: PathBuf, _module_id: &'static str) -> Arc<Self> {
+    pub(crate) fn new(connection_file: PathBuf, upgrade: Arc<Upgrade>) -> Arc<Self> {
         Arc::new(Self {
-            catalog: crate::native_tools::SubcProvider::shared(connection_file.clone()),
+            catalog: crate::native_tools::SubcProvider::with_upgrade(
+                connection_file.clone(),
+                upgrade.clone(),
+            ),
             connection_file,
             consumer: tokio::sync::OnceCell::new(),
+            upgrade,
         })
     }
 
@@ -89,7 +95,7 @@ impl Routes {
         }
     }
 
-    async fn consumer(&self) -> Result<Arc<SubcConsumer>, CallError> {
+    async fn consumer(&self) -> Result<Arc<SubcConsumer>, subc_client_rs::CallError> {
         self.consumer
             .get_or_try_init(|| async {
                 let consumer = SubcConsumer::connect(
@@ -98,7 +104,7 @@ impl Routes {
                 )
                 .await
                 .map_err(|error| {
-                    CallError::DaemonUnavailable(format!("daemon connect failed: {error}"))
+                    transport_unavailable(format!("daemon connect failed: {error}"))
                 })?;
                 Ok(Arc::new(consumer))
             })
@@ -159,40 +165,76 @@ pub struct ProviderRoute {
     role: (String, String),
 }
 
-#[async_trait]
-impl Route for ProviderRoute {
-    async fn call(&self, body: Vec<u8>, deadline: Duration) -> Result<Vec<u8>, CallError> {
-        let consumer = self.routes.consumer().await?;
+impl ProviderRoute {
+    async fn attempt(
+        &self,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, subc_client_rs::CallError> {
         let options = CallOptions {
             timeout: deadline,
+            scope: Some(self.scope.selector()),
             role_versions: Some(BTreeMap::from([self.role.clone()])),
             ..CallOptions::default()
         };
         let target = RouteTarget::ToolProvider {
             module_id: self.provider.clone(),
         };
-        let route = consumer
-            .open_route_scoped(
-                target,
-                self.binding.clone(),
-                self.scope.selector(),
-                options.clone(),
-            )
-            .await
-            .map_err(open_error)?;
-        // Two errors prove the provider never saw the request, so it can be asked again:
-        // one the daemon client marks as never forwarded, and a handle the client had
-        // already retired, which it rejects before writing any request bytes. An error
-        // code alone proves nothing here: `request` on a route handle doesn't say whether
-        // the daemon or the provider wrote an error frame, so a daemon refusal can't be
-        // told from the provider's own. (The client's `call`, which opens the route
-        // itself, does report that; this path doesn't use it yet.) Every other error
-        // keeps the ordinary refusal or no-answer behaviour, because the provider may
-        // already have acted on the request.
+        let consumer = self.routes.consumer().await?;
         consumer
-            .request(&route, body, options)
+            .call(target, self.binding.clone(), body, options)
+            .await
+    }
+
+    async fn replay(
+        &self,
+        body: Vec<u8>,
+        budget: Budget,
+        idempotent: bool,
+    ) -> Result<Vec<u8>, CallError> {
+        self.routes
+            .upgrade
+            .replay(budget, idempotent, |remaining| {
+                let attempt = self.attempt(body.clone(), remaining);
+                async move {
+                    tokio::time::timeout(remaining, attempt)
+                        .await
+                        .map_err(|error| {
+                            subc_client_rs::CallError::OutcomeUnknown(Box::new(error))
+                        })?
+                }
+            })
             .await
             .map_err(call_error)
+    }
+}
+
+#[async_trait]
+impl Route for ProviderRoute {
+    async fn call(&self, body: Vec<u8>, deadline: Duration) -> Result<Vec<u8>, CallError> {
+        let method = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        let method = method.as_ref().and_then(|body| body["method"].as_str());
+        use cortexkit_role_compaction::ops::{COMPACTION_RIDE, COMPACTION_SETUP};
+        let budget = if method == Some(COMPACTION_RIDE) {
+            Budget::Until(tokio::time::Instant::now() + deadline)
+        } else {
+            Budget::Attempt(deadline)
+        };
+        // A lost notice is left to the durable outbox, in statement order.
+        self.replay(
+            body,
+            budget,
+            matches!(method, Some(COMPACTION_RIDE | COMPACTION_SETUP)),
+        )
+        .await
+    }
+
+    async fn hook_attempt(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+    ) -> Result<Vec<u8>, subc_client_rs::CallError> {
+        self.attempt(body, budget).await
     }
 
     /// Reads the watch-maintained daemon catalog, shared by this connection's sessions.
@@ -223,7 +265,11 @@ fn open_error(error: subc_client_rs::CallError) -> CallError {
 }
 
 fn call_error(error: subc_client_rs::CallError) -> CallError {
-    if matches!(&error, subc_client_rs::CallError::StaleRouteHandle(_))
+    if error.route_open_refusal().is_some() {
+        return open_error(error);
+    }
+    if crate::runner::daemon_upgrade::unavailable_before_send(&error)
+        || matches!(&error, subc_client_rs::CallError::StaleRouteHandle(_))
         || (matches!(&error, subc_client_rs::CallError::NotSent(_))
             && error.never_forwarded() == Some(true))
     {

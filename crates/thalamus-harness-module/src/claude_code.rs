@@ -22,7 +22,7 @@ pub mod tool_names;
 pub const HARNESS: &str = "claude-code";
 
 /// The `claude_code` section of the module's configuration file.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The Claude Code executable: the platform package's native `claude` binary.

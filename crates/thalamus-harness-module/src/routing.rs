@@ -919,9 +919,10 @@ impl Relay {
         module_id: &'static str,
         store: Arc<cortexkit_store::SqliteStore>,
         parked: ParkedSink,
+        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
     ) -> Result<Arc<Self>, crate::Error> {
         Self::open(
-            Arc::new(live::Live::new(connection, nonce, module_id)),
+            Arc::new(live::Live::new(connection, nonce, module_id, upgrade)),
             store,
             Some(parked),
         )

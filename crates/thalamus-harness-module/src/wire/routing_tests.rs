@@ -106,6 +106,8 @@ async fn routing_hello_runner_entry_bytes() {
                             &mut module,
                             None,
                             manifest_with_harnesses(None, harnesses),
+                            false,
+                            None,
                         )
                         .await
                     }

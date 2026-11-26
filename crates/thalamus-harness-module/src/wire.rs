@@ -21,6 +21,8 @@ use tokio::{
     sync::mpsc,
 };
 
+mod upgrade;
+
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 const QUEUE_CAPACITY: usize = 64;
 /// How many `session.subscribe` streams one connection holds open at once. A stream is
@@ -254,11 +256,11 @@ fn open_compaction(
         ),
         routes: Arc::new(crate::neutral::route::Routes::new(
             connection_file.clone(),
-            MODULE_ID,
+            runner.daemon_upgrade.clone(),
         )),
         modules: Arc::new(crate::compaction::client::SubcRoutes::new(
             connection_file,
-            MODULE_ID,
+            runner.daemon_upgrade.clone(),
         )),
         last_requests: Default::default(),
         notices: Default::default(),
@@ -293,13 +295,33 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     nonce: Option<&subc_os::LaunchNonce>,
 ) -> Result<ModuleHelloAckBody, Error> {
-    handshake_manifest(stream, nonce, manifest(nonce.map(|n| n.source()))).await
+    handshake_manifest(
+        stream,
+        nonce,
+        manifest(nonce.map(|n| n.source())),
+        false,
+        None,
+    )
+    .await
 }
+
+#[derive(Debug)]
+struct HelloRefused(String);
+
+impl std::fmt::Display for HelloRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "module HELLO was refused ({})", self.0)
+    }
+}
+
+impl std::error::Error for HelloRefused {}
 
 async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     nonce: Option<&subc_os::LaunchNonce>,
     manifest: ModuleManifest,
+    live_upgrade: bool,
+    resume_token: Option<String>,
 ) -> Result<ModuleHelloAckBody, Error> {
     let control_ops = vec![
         subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into(),
@@ -311,6 +333,9 @@ async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(control_ops),
         launch_nonce: nonce.map(|n| n.value().to_owned()),
+        module_capabilities: live_upgrade
+            .then(|| vec![subc_protocol::session::LIVE_UPGRADE_CAPABILITY.into()]),
+        resume_token,
     })?;
     let hello = Frame::build(FrameType::Hello, flags(), 0, 0, 1, body)?;
     tokio::time::timeout(HELLO_TIMEOUT, async {
@@ -332,7 +357,7 @@ async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
             }
             FrameType::Error => {
                 let error: ErrorBody = serde_json::from_slice(&frame.body)?;
-                Err(format!("HELLO refused: {} — {}", error.code, error.message).into())
+                Err(HelloRefused(error.code).into())
             }
             other => Err(format!("expected HELLO_ACK, got {other:?}").into()),
         }
@@ -440,6 +465,7 @@ pub(crate) fn open_runner(
     compat: &Arc<crate::holder::compat::Compat>,
     secrets: &crate::module_secrets::Secrets,
     config: &crate::config::LaunchConfig,
+    upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 ) -> Result<OpenedRunner, Error> {
     #[cfg(test)]
     startup_compat_tests::received(root, "runner", compat);
@@ -515,14 +541,16 @@ pub(crate) fn open_runner(
             host.clone() as Arc<dyn crate::runner::host::Host>,
         );
     }
-    let runner = crate::runner::Runner::with_hosts(
+    let runner = crate::runner::Runner::with_upgrade(
         store.clone(),
         high_water.clone(),
         ledger.clone(),
         hosts,
-        Some(crate::native_tools::SubcProvider::shared(
+        Some(crate::native_tools::SubcProvider::with_upgrade(
             connection_file_path.to_path_buf(),
+            upgrade.clone(),
         )),
+        upgrade,
     )?;
     runner.set_fork_tools_on(crate::claude_code::HARNESS, claude_code_fork_tools);
     if let Some(config) = opencode2_config {
@@ -543,13 +571,14 @@ pub(crate) fn open_runner(
         crate::MODULE_ID,
         store.clone(),
         Arc::new(move |reason: Option<String>| parked_health.routing_outbox(reason)),
+        runner.daemon_upgrade.clone(),
     )?;
     routing.attach_events(&route_events);
     health.fact_events(route_events);
     runner.set_routing(routing.clone());
     let routes = crate::compaction::client::SubcRoutes::new(
         connection_file_path.to_path_buf(),
-        crate::MODULE_ID,
+        runner.daemon_upgrade.clone(),
     );
     let effort_catalog = crate::runner::effort_catalog::Catalog::new(
         routes.shared_tool_transport(crate::runner::effort_catalog::MODULE),
@@ -982,7 +1011,7 @@ async fn run_inner(
     // The path the daemon launches this module from, before a deploy can replace it: a
     // restart's stop asks the build placed there whether it adopts the held hosts.
     crate::holder::digest::note_placed_image();
-    // This connection belongs to this launch and is never retried.
+    // Only the initial connection can use the inherited registration channel or nonce.
     let registered_channel = inherited.is_some();
     // Cache the fallback nonce before any child can inherit its one-read pipe.
     // An adopted connection attests the module without sending that nonce in HELLO.
@@ -1005,87 +1034,60 @@ async fn run_inner(
         ),
     };
     authenticate_client(&mut stream, &connection, Duration::from_secs(2)).await?;
-    let ack = handshake(&mut stream, if registered_channel { None } else { nonce.as_ref() }).await.inspect_err(|_| {
+    let hello_nonce = nonce.as_ref().filter(|_| !registered_channel);
+    let manifest = manifest(hello_nonce.map(|nonce| nonce.source()));
+    let ack = handshake_manifest(&mut stream, hello_nonce, manifest.clone(), upgrade::LIVE_UPGRADE, None).await.inspect_err(|_| {
         tracing::error!(target: "control", reason = "module_handshake_failed", "daemon handshake failed");
     })?;
-    let health = Arc::new(Health::default());
-    health.connected(true);
-    // The control channel is served from the handshake on, so health checks, pings and a
-    // drain notice are answered while the start runs its compatibility preflight and opens
-    // the store; a request for the runner waits until the start has one.
-    let (reader, mut writer) = tokio::io::split(stream);
-    #[cfg(all(feature = "runner-crash-hooks", debug_assertions, unix))]
-    let mut reader =
-        control_close_hook::Reader::new(reader, module_data_root(&storage_descriptor(&ack)?)?);
-    #[cfg(not(all(feature = "runner-crash-hooks", debug_assertions, unix)))]
-    let mut reader = reader;
-    let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
-    let mut writer_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame)).await??;
-        }
-        Ok::<_, Error>(())
-    });
-    let drain = crate::drain::Drain::default();
-    let claims = registered_channel.then(|| Arc::new(registration::Claims::new(tx.clone())));
-    if let Some(claims) = &claims {
-        // Consumers need an owner to sign their claims. Install it only after
-        // HELLO_ACK, and before opening the runner, vault relay or bus publishers.
-        subc_client_rs::registration::install_claim_minter(claims.clone())?;
+    if upgrade::LIVE_UPGRADE && ack.resume_token.is_none() {
+        tracing::info!(target: "lifecycle", registered_channel, "the daemon did not issue a control resume token");
     }
-    let (serving, watched) = tokio::sync::watch::channel(Serving::Starting);
-    let config_replies = config_gate::Replies::default();
+    let health = Arc::new(Health::default());
+    let drain = Arc::new(crate::drain::Drain::default());
+    let signal = Arc::new(crate::runner::daemon_upgrade::Upgrade::default());
+    let (serving, _) = tokio::sync::watch::channel(Serving::Starting);
     // The holders the start's preflight found silent, which its adoption doesn't wait on again.
     let silent = crate::holder::compat::SilentHolders::default();
-    let mut serve = Box::pin(serve_from(
-        &mut reader,
-        &tx,
-        health.clone(),
-        watched,
-        &drain,
-        claims.clone(),
-        Some(&config_replies),
-    ));
     let root = module_data_root(&storage_descriptor(&ack)?)?;
     let deployment = crate::config::config_path(&root);
-    let loaded = async {
-        // Convert the legacy settings before declaring the new file, so the daemon
-        // can capture the converted bytes on its first get.
-        crate::config::converter::convert(&root, &deployment, &user_path)?;
-        if config_gate::enabled(&ack) {
-            config_replies.load(&tx, &deployment, &user_path).await
-        } else {
-            Ok(config_gate::Loaded {
-                config: crate::config::LaunchConfig::read(&deployment, &user_path)?,
-                report: None,
-                unapproved: None,
-            })
-        }
+    let mut control = upgrade::Control::new(
+        &connection_file_path,
+        manifest,
+        &deployment,
+        &user_path,
+        stream,
+        ack.clone(),
+        health.clone(),
+        drain.clone(),
+        serving.clone(),
+        signal.clone(),
+        registered_channel,
+    )?;
+    // Convert the legacy settings before declaring the new file, so the daemon can
+    // capture the converted bytes on its first get.
+    let loaded = match crate::config::converter::convert(&root, &deployment, &user_path) {
+        Ok(_) => match control.initial_settings().await {
+            Ok(loaded) => loaded,
+            Err(end) => {
+                return registration::connection_result(
+                    end.result,
+                    registered_channel,
+                    end.restart || drain.notice().is_some(),
+                )
+            }
+        },
+        Err(error) => Err(error.into()),
     };
-    let loaded = tokio::select! {
-        loaded = loaded => loaded,
-        result = &mut serve => {
-            writer_task.abort();
-            health.connected(false);
-            return registration::connection_result(result, registered_channel, drain.notice().is_some());
-        }
-        result = &mut writer_task => return result?,
-    };
-    let (config, config_report, unapproved) = match loaded {
-        Ok(loaded) => (Arc::new(loaded.config), loaded.report, loaded.unapproved),
+    let (config, unapproved) = match loaded {
+        Ok(loaded) => (Arc::new(loaded.config), loaded.unapproved),
         Err(error) => {
             health.settings(Some(error.to_string()), Vec::new());
             serving.send_replace(Serving::Unavailable);
-            let result = tokio::select! {
-                result = &mut serve => result,
-                result = &mut writer_task => result?,
-            };
-            writer_task.abort();
-            health.connected(false);
+            let end = control.wait(None).await;
             return registration::connection_result(
-                result,
+                end.result,
                 registered_channel,
-                drain.notice().is_some(),
+                end.restart || drain.notice().is_some(),
             );
         }
     };
@@ -1096,7 +1098,7 @@ async fn run_inner(
     health.settings(unapproved, warnings);
     let opening = async {
         let (secrets, resolver) =
-            crate::module_secrets::connect(&connection_file_path, &health).await;
+            crate::module_secrets::connect(&connection_file_path, &health, signal.clone()).await;
         let snapshot = secrets.snapshot(&root, &health).await?;
         crate::module_secrets::remove_legacy_files(&root)?;
         let opened = open_once_compatible(
@@ -1111,27 +1113,27 @@ async fn run_inner(
         .await;
         Ok::<_, Error>((opened, secrets, resolver))
     };
-    let (opened, secrets, resolver) = tokio::select! {
-        result = &mut serve => {
+    let (opened, secrets, resolver) = match control.through_start(&config, opening).await {
+        Err(end) => {
             // The connection ended before the start passed its preflight: nothing was
             // opened or adopted, so this instance exits as it is.
-            writer_task.abort();
-            health.connected(false);
-            return registration::connection_result(result, registered_channel, drain.notice().is_some());
+            return registration::connection_result(
+                end.result,
+                registered_channel,
+                end.restart || drain.notice().is_some(),
+            );
         }
-        opened = opening => opened,
+        Ok(opened) => opened,
     }?;
     let Some(opened) = opened else {
         // A drain came before the preflight passed: the store stays unopened and every
         // holder as it was. The instance exits once the daemon ends the connection.
         serving.send_replace(Serving::Unavailable);
-        let result = serve.await;
-        writer_task.abort();
-        health.connected(false);
+        let end = control.wait(Some((&config, false))).await;
         return registration::connection_result(
-            result,
+            end.result,
             registered_channel,
-            drain.notice().is_some(),
+            end.restart || drain.notice().is_some(),
         );
     };
     let started = async {
@@ -1208,6 +1210,7 @@ async fn run_inner(
                         &compat,
                         &secrets,
                         &config,
+                        signal.clone(),
                     )?;
                     runner.set_carry_containment(carry_containment);
                     observe(events.clone());
@@ -1227,9 +1230,10 @@ async fn run_inner(
                     let vault_relay = crate::vault_relay::open_for_hosts(
                         &root,
                         || {
-                            Arc::new(crate::vault_relay::Live::new(
+                            Arc::new(crate::vault_relay::Live::with_upgrade(
                                 connection_file_path.clone(),
                                 nonce.as_ref(),
+                                signal.clone(),
                             ))
                         },
                         opencode2.as_deref(),
@@ -1356,9 +1360,9 @@ async fn run_inner(
     tokio::pin!(started);
     // A connection that ends while the start opens its hosts is stopped once they are
     // open, as before the control channel was served during the start.
-    let (ended, started) = tokio::select! {
-        started = &mut started => (None, started),
-        result = &mut serve => (Some(result), started.await),
+    let (ended, started) = match control.through_start(&config, &mut started).await {
+        Ok(started) => (None, started),
+        Err(end) => (Some(end), started.await),
     };
     let (
         carry_containment,
@@ -1377,12 +1381,8 @@ async fn run_inner(
     ) = match started {
         Ok(started) => started,
         Err(error) => {
-            if let (None, Some(mut report)) = (&ended, config_report) {
-                config_gate::not_ready(&mut report);
-                tokio::select! {
-                    _ = config_replies.report(&tx, &report) => {},
-                    _ = &mut serve => {},
-                }
+            if ended.is_none() {
+                let _ = control.report_startup(&config, false).await;
             }
             return Err(error);
         }
@@ -1393,9 +1393,10 @@ async fn run_inner(
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     let producer = match (&runner, stream_store) {
         (Some(runner), Some((store, restored))) if ended.is_none() && start_error.is_none() => {
-            let door = Arc::new(crate::agent_streams::live::SubcDoor::new(
+            let door = Arc::new(crate::agent_streams::live::SubcDoor::with_upgrade(
                 connection_file_path.clone(),
                 nonce.as_ref(),
+                signal.clone(),
             ));
             match stream_services::ready(
                 runner,
@@ -1427,35 +1428,24 @@ async fn run_inner(
             None
         }
     };
-    let mut ended = ended;
-    if let (None, Some(mut report)) = (&ended, config_report) {
-        if !(hosts_ready && producer.is_some()) {
-            config_gate::not_ready(&mut report);
-        }
-        // ACK waits for the runner and each configured host's service. Listed Pi
-        // heads attach independently; a failing head is reported on host health.
-        tokio::select! {
-            result = &mut serve => ended = Some(result),
-            result = config_replies.report(&tx, &report) => if let Err(error) = result {
-                health.settings(Some(error.to_string()), Vec::new());
-            },
-        }
-    }
-    let startup_failed = start_error.is_some();
-    let result = match (start_error, ended) {
-        (Some(error), _) => Err(error),
-        (None, Some(result)) => result,
-        (None, None) => tokio::select! {
-            result = &mut serve => result,
-            result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
-        },
+    // ACK waits for the runner and each configured host's service. Listed Pi
+    // heads attach independently; a failing head is reported on host health.
+    let ready = hosts_ready && producer.is_some();
+    let ended = match ended {
+        Some(end) => Some(end),
+        None => control.report_startup(&config, ready).await.err(),
     };
-    // A failed writer can end the connection before its reader returns. Drop the frame
-    // loop in that case too, so pending management requests cannot outlive shutdown.
-    drop(serve);
-    if let Some(claims) = &claims {
-        claims.close();
-    }
+    let startup_failed = start_error.is_some();
+    let end = match (start_error, ended) {
+        (Some(error), end) => upgrade::End {
+            result: Err(error),
+            restart: end.is_some_and(|end| end.restart),
+        },
+        (None, Some(end)) => end,
+        (None, None) => control.wait(Some((&config, ready))).await,
+    };
+    drop(control);
+    let result = end.result;
     serving.send_replace(Serving::Unavailable);
     drop(producer);
     drop(recovery_jobs);
@@ -1468,7 +1458,11 @@ async fn run_inner(
     // adopt them: the build now at this module's placed path says so, by its own
     // measurement when it is this build, and by its `stage-compatibility` answer when a
     // deploy put another build there. The check is bounded to leave the stop its time.
-    let reason = notice.as_ref().map(|notice| &notice.reason);
+    let reason = if end.restart {
+        Some(&subc_client_rs::RouteCloseReason::Restart)
+    } else {
+        notice.as_ref().map(|notice| &notice.reason)
+    };
     let row = match crate::drain::row(reason, carry_containment && !startup_failed) {
         crate::drain::Row::KeepHosts => {
             let bound = crate::holder::digest::NEXT_BUILD_CHECK_BOUND
@@ -1487,7 +1481,7 @@ async fn run_inner(
         }
         crate::drain::Row::StopHosts => crate::drain::Row::StopHosts,
     };
-    tracing::info!(target: "lifecycle", ?row, reason = ?notice.as_ref().map(|notice| &notice.reason),
+    tracing::info!(target: "lifecycle", ?row, ?reason,
         "the control connection ended; stopping");
     if let Some(watcher) = watcher {
         watcher.abort();
@@ -1574,7 +1568,6 @@ async fn run_inner(
         routing.drain(drain_deadline).await;
     }
     health.connected(false);
-    writer_task.abort();
     let ledger_stop = if let Some(ledger) = ledger {
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
             let swept = sweep_in_flight(&ledger, &held).inspect_err(|_| {
@@ -1608,7 +1601,7 @@ async fn run_inner(
     }
     ledger_stop?;
     payer_stop?;
-    registration::connection_result(result, registered_channel, notice.is_some())
+    registration::connection_result(result, registered_channel, end.restart || notice.is_some())
 }
 
 /// A configured Claude Code host and the servers its sessions use, kept alive together:
@@ -1946,6 +1939,30 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
     claims: Option<Arc<registration::Claims>>,
     config_replies: Option<&config_gate::Replies>,
 ) -> Result<(), Error> {
+    serve_control(
+        reader,
+        tx,
+        health,
+        serving,
+        drain,
+        claims,
+        config_replies,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_control<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    serving: tokio::sync::watch::Receiver<Serving>,
+    drain: &crate::drain::Drain,
+    claims: Option<Arc<registration::Claims>>,
+    config_replies: Option<&config_gate::Replies>,
+    upgrade: Option<&upgrade::Notice>,
+) -> Result<(), Error> {
     let _close_claims = registration::CloseClaims(claims.clone());
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
@@ -1978,6 +1995,14 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                     end_subscriptions(&mut subscriptions, key);
                 }
                 FrameType::Push if frame.header.channel == 0 => {
+                    if let Some(upgrade) = upgrade {
+                        if let Ok(subc_protocol::session::ModuleControlCommand::Upgrading { reconnect_by_ms }) =
+                            serde_json::from_slice(&frame.body)
+                        {
+                            upgrade.record(reconnect_by_ms);
+                            continue;
+                        }
+                    }
                     // The daemon is about to stop this module; what the stop does to the
                     // hosts and runs is decided from this notice once the connection ends.
                     if let Some(notice) = crate::drain::decode(&frame.body) {
@@ -2840,6 +2865,7 @@ mod runner_wire_tests {
         let hello = read_frame(&mut control).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
         let ack = ModuleHelloAckBody {
+            resume_token: None,
             negotiated_ver: 2,
             subc_ops: vec![],
             subc_capabilities: vec![],

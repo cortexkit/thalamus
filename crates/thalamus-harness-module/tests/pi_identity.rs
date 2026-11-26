@@ -44,6 +44,7 @@ fn storage_of_another_module_is_refused_before_opening() {
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
     let root = tempfile::tempdir().unwrap();
     let mut ack = subc_protocol::ModuleHelloAckBody {
+        resume_token: None,
         negotiated_ver: 2,
         subc_ops: vec![],
         subc_capabilities: vec![],

@@ -94,7 +94,14 @@ async fn rate_limit_retries_are_correlated_and_bounded_by_one_deadline() {
     assert!(claims.receive(&response(&second, FrameType::Error,
         json!({"code":subc_protocol::error_codes::CLAIM_RATE_LIMITED, "message":"wait", "detail":{"retry_after_ms":60000}}))));
     assert!(matches!(mint.await.unwrap(), Err(ClaimError::Timeout)));
-    assert!(claims.pending.lock().unwrap().as_ref().unwrap().is_empty());
+    assert!(claims
+        .connection
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .pending
+        .is_empty());
 }
 
 #[tokio::test]
@@ -135,6 +142,7 @@ async fn hello_ack_must_match_the_registration_version_and_correlation() {
         let hello = read_frame(&mut daemon).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
         let ack = ModuleHelloAckBody {
+            resume_token: None,
             negotiated_ver: version,
             subc_ops: vec![],
             subc_capabilities: vec![],
@@ -233,6 +241,7 @@ async fn registration_is_ready_before_consumers_and_remains_readable_while_minti
             },
         };
         let ack = ModuleHelloAckBody {
+            resume_token: None,
             negotiated_ver: PROTOCOL_VERSION,
             subc_ops: vec![],
             subc_capabilities: vec![],

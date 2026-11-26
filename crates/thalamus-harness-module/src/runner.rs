@@ -27,7 +27,7 @@ pub(crate) mod crash_hook;
 pub(crate) mod daemon_upgrade;
 #[cfg(test)]
 #[path = "runner/daemon_upgrade_tests.rs"]
-mod daemon_upgrade_tests;
+pub(crate) mod daemon_upgrade_tests;
 mod delivery;
 pub(crate) mod descriptor;
 mod directives;
@@ -1970,7 +1970,7 @@ pub struct Runner {
     restart_display_gaps: BTreeMap<String, Cursor>,
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
-    pub(crate) daemon_upgrade: daemon_upgrade::Upgrade,
+    pub(crate) daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
     rescoped: Mutex<std::collections::BTreeSet<String>>,
@@ -2276,7 +2276,34 @@ impl Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, Error> {
-        Self::build(store, high_water, ledger, hosts, plans, clock)
+        Self::build(
+            store,
+            high_water,
+            ledger,
+            hosts,
+            plans,
+            clock,
+            Default::default(),
+        )
+    }
+
+    pub(crate) fn with_upgrade(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn host::Host>>,
+        plans: Option<Arc<dyn Provider>>,
+        upgrade: Arc<daemon_upgrade::Upgrade>,
+    ) -> Result<Arc<Self>, Error> {
+        Self::build(
+            store,
+            high_water,
+            ledger,
+            hosts,
+            plans,
+            Arc::new(|| crate::now().0),
+            upgrade,
+        )
     }
 
     /// A runner hosting Pi heads alone, on a new Pi host.
@@ -2313,6 +2340,7 @@ impl Runner {
         hosts: BTreeMap<String, Arc<dyn host::Host>>,
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
+        daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     ) -> Result<Arc<Self>, Error> {
         #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
         crash_hook::arm_handoff();
@@ -2385,7 +2413,7 @@ impl Runner {
             live_events: Mutex::new(BTreeMap::new()),
             restart_display_gaps,
             dispatched_calls: Default::default(),
-            daemon_upgrade: Default::default(),
+            daemon_upgrade,
             rescoped: Default::default(),
             cache: Default::default(),
             effort_catalog: Default::default(),

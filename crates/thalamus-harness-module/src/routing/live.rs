@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::daemon_upgrade::{Budget, Upgrade};
 use std::path::PathBuf;
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -62,9 +63,12 @@ trait Connection: Send + Sync {
 }
 
 #[async_trait]
-impl Connection for SubcConsumer {
+impl Connection for DaemonConnection {
     async fn resolve_provider(&self) -> Result<String, Failure> {
-        SubcConsumer::resolve_provider(self, "routing/v1")
+        self.upgrade
+            .replay(Budget::Attempt(TIMEOUT), true, |_| {
+                self.consumer.resolve_provider("routing/v1")
+            })
             .await
             .map_err(failure)
     }
@@ -75,7 +79,15 @@ impl Connection for SubcConsumer {
         body: Vec<u8>,
         options: CallOptions,
     ) -> Result<Vec<u8>, Failure> {
-        SubcConsumer::call(self, target, binding, body, options)
+        let idempotent = serde_json::from_slice::<Value>(&body)
+            .is_ok_and(|body| body["method"] == "route.account_for");
+        self.upgrade
+            .replay(Budget::Attempt(options.timeout), idempotent, |remaining| {
+                let mut options = options.clone();
+                options.timeout = remaining;
+                self.consumer
+                    .call(target.clone(), binding.clone(), body.clone(), options)
+            })
             .await
             .map_err(failure)
     }
@@ -86,10 +98,18 @@ trait Connect: Send + Sync {
     async fn connect(&self) -> Result<Arc<dyn Connection>, Failure>;
 }
 
-struct DaemonConnector(PathBuf);
+struct DaemonConnection {
+    consumer: SubcConsumer,
+    upgrade: Arc<Upgrade>,
+}
+
+struct DaemonConnector(PathBuf, Arc<Upgrade>);
 #[async_trait]
 impl Connect for DaemonConnector {
     async fn connect(&self) -> Result<Arc<dyn Connection>, Failure> {
+        if !self.1.ready().await {
+            return Err(Failure::Transport);
+        }
         let consumer = SubcConsumer::connect(
             &self.0,
             ConsumerOptions {
@@ -100,7 +120,10 @@ impl Connect for DaemonConnector {
         )
         .await
         .map_err(|_| Failure::Transport)?;
-        Ok(Arc::new(consumer))
+        Ok(Arc::new(DaemonConnection {
+            consumer,
+            upgrade: self.1.clone(),
+        }))
     }
 }
 
@@ -142,11 +165,12 @@ impl Live {
         connection: PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
         module_id: &'static str,
+        upgrade: Arc<Upgrade>,
     ) -> Self {
         Self {
             module_id,
             attested: nonce.is_some() || subc_os::registration_channel::supervised(),
-            connector: Box::new(DaemonConnector(connection)),
+            connector: Box::new(DaemonConnector(connection, upgrade)),
             cached: Arc::new(Mutex::new(Cached::default())),
             connecting: tokio::sync::Mutex::new(()),
             discovering: tokio::sync::Mutex::new(()),

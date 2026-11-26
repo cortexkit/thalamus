@@ -68,10 +68,7 @@ impl Catalog {
         let body = json!({"name": name, "arguments": arguments})
             .to_string()
             .into_bytes();
-        let reply = tokio::time::timeout(READ_BUDGET, self.transport.request(body, READ_BUDGET))
-            .await
-            .ok()?
-            .ok()?;
+        let reply = self.transport.request(body, READ_BUDGET).await.ok()?;
         serde_json::from_slice(&reply).ok()
     }
 

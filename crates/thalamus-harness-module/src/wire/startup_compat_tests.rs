@@ -197,6 +197,7 @@ async fn start_control(
     let hello = read_frame(&mut control).await.unwrap().unwrap();
     assert_eq!(hello.header.ty, FrameType::Hello);
     let ack = ModuleHelloAckBody {
+        resume_token: None,
         negotiated_ver: 2,
         subc_ops: vec![],
         subc_capabilities: vec![],

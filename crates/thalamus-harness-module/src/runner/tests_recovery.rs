@@ -722,6 +722,7 @@ async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_is_interru
         &compat,
         &secrets,
         &config,
+        Default::default(),
     )
     .unwrap();
     assert!(

@@ -131,6 +131,7 @@ fn a_record_of_an_unknown_kind_stops_the_open() {
 /// The text `open_ledger` fails with, which is what the storage health detail shows.
 fn wire_error(path: &Path) -> String {
     let ack = subc_protocol::ModuleHelloAckBody {
+        resume_token: None,
         negotiated_ver: 2,
         subc_ops: vec![],
         subc_capabilities: vec![],

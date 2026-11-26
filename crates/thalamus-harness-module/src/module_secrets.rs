@@ -1,8 +1,10 @@
 //! Agent Runner's private values in Claustrum. No operation falls back to disk.
 
+use crate::runner::daemon_upgrade::Upgrade;
 use cortexkit_claustrum_client::{
-    ClaustrumCredentialResolver, CredentialErrorClass, ModuleSecret, ModuleSecretError,
-    ModuleSecretSummary, ModuleSecretWritten, Secret,
+    ClaustrumCredentialResolver, CredentialErrorClass, CredentialResolver, CredentialResolverError,
+    CredentialResolverFuture, ModuleSecret, ModuleSecretError, ModuleSecretSummary,
+    ModuleSecretWritten, ResolvedCredential, ScopedCredentialListing, Secret,
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
@@ -31,13 +33,60 @@ pub(crate) trait Vault: Send + Sync {
     async fn delete(&self, name: &str, version: Option<u64>) -> Result<(), ModuleSecretError>;
 }
 
+struct LiveVault {
+    resolver: ClaustrumCredentialResolver,
+    upgrade: Arc<Upgrade>,
+}
+
+impl LiveVault {
+    async fn call<T, E, F, Fut>(
+        &self,
+        read: bool,
+        mut call: F,
+        retry: impl Fn(&E) -> bool,
+    ) -> Result<T, E>
+    where
+        E: From<CredentialResolverError>,
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        if !self.upgrade.ready().await {
+            return Err(CredentialResolverError::unavailable().into());
+        }
+        let generation = self.upgrade.generation();
+        let result = call().await;
+        if read
+            && result.as_ref().is_err_and(retry)
+            && self.upgrade.cut_off(generation)
+            && self.upgrade.ready().await
+        {
+            return call().await;
+        }
+        result
+    }
+}
+
+fn secret_transport(error: &ModuleSecretError) -> bool {
+    matches!(error, ModuleSecretError::Other(error) if error.is_transport())
+}
+
 #[async_trait::async_trait]
-impl Vault for ClaustrumCredentialResolver {
+impl Vault for LiveVault {
     async fn list(&self) -> Result<Vec<ModuleSecretSummary>, ModuleSecretError> {
-        self.module_secret_list().await
+        self.call(
+            true,
+            || self.resolver.module_secret_list(),
+            secret_transport,
+        )
+        .await
     }
     async fn get(&self, name: &str) -> Result<ModuleSecret, ModuleSecretError> {
-        self.module_secret_get(name).await
+        self.call(
+            true,
+            || self.resolver.module_secret_get(name),
+            secret_transport,
+        )
+        .await
     }
     async fn put(
         &self,
@@ -45,10 +94,86 @@ impl Vault for ClaustrumCredentialResolver {
         value: Secret<Vec<u8>>,
         version: Option<u64>,
     ) -> Result<ModuleSecretWritten, ModuleSecretError> {
-        self.module_secret_put(name, value, version, None).await
+        if !self.upgrade.ready().await {
+            return Err(CredentialResolverError::unavailable().into());
+        }
+        self.resolver
+            .module_secret_put(name, value, version, None)
+            .await
     }
     async fn delete(&self, name: &str, version: Option<u64>) -> Result<(), ModuleSecretError> {
-        self.module_secret_delete(name, version).await
+        if !self.upgrade.ready().await {
+            return Err(CredentialResolverError::unavailable().into());
+        }
+        self.resolver.module_secret_delete(name, version).await
+    }
+}
+
+impl CredentialResolver for LiveVault {
+    fn resolve<'a>(
+        &'a self,
+        handle: &'a str,
+        min_ttl_ms: Option<u64>,
+        force_refresh: bool,
+    ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
+        Box::pin(self.call(
+            !force_refresh,
+            move || self.resolver.resolve(handle, min_ttl_ms, force_refresh),
+            CredentialResolverError::is_transport,
+        ))
+    }
+
+    fn get_scoped<'a>(
+        &'a self,
+        credential_id: &'a str,
+    ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
+        Box::pin(self.call(
+            true,
+            || self.resolver.get_scoped(credential_id),
+            CredentialResolverError::is_transport,
+        ))
+    }
+
+    fn get_scoped_with_min_ttl<'a>(
+        &'a self,
+        credential_id: &'a str,
+        min_ttl_ms: u64,
+    ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
+        Box::pin(self.call(
+            true,
+            move || {
+                self.resolver
+                    .get_scoped_with_min_ttl(credential_id, min_ttl_ms)
+            },
+            CredentialResolverError::is_transport,
+        ))
+    }
+
+    fn list_scoped(
+        &self,
+    ) -> CredentialResolverFuture<'_, Result<ScopedCredentialListing, CredentialResolverError>>
+    {
+        Box::pin(self.call(
+            true,
+            || self.resolver.list_scoped(),
+            CredentialResolverError::is_transport,
+        ))
+    }
+
+    fn report_auth_failure<'a>(
+        &'a self,
+        credential_id: &'a str,
+        record_version: u64,
+        status: u16,
+    ) -> CredentialResolverFuture<'a, Result<bool, CredentialResolverError>> {
+        Box::pin(self.call(
+            false,
+            move || {
+                self.resolver
+                    .report_auth_failure(credential_id, record_version, status)
+            },
+            CredentialResolverError::is_transport,
+        ))
     }
 }
 
@@ -277,7 +402,8 @@ impl Secrets {
 pub(crate) async fn connect(
     connection_file: &Path,
     health: &crate::health::Health,
-) -> (Secrets, Arc<ClaustrumCredentialResolver>) {
+    upgrade: Arc<Upgrade>,
+) -> (Secrets, Arc<dyn CredentialResolver>) {
     health.preflight(Some("waiting for claustrum module secrets".into()));
     let started = std::time::Instant::now();
     let mut logged = false;
@@ -285,9 +411,10 @@ pub(crate) async fn connect(
         if let Ok(consumer) =
             subc_client_rs::SubcConsumer::connect(connection_file, Default::default()).await
         {
-            let resolver = Arc::new(ClaustrumCredentialResolver::with_consumer(Arc::new(
-                consumer,
-            )));
+            let resolver = Arc::new(LiveVault {
+                resolver: ClaustrumCredentialResolver::with_consumer(Arc::new(consumer)),
+                upgrade,
+            });
             return (Secrets::new(resolver.clone()), resolver);
         }
         if !logged && started.elapsed() >= Duration::from_secs(3) {

@@ -123,7 +123,7 @@ pub const VAULT_ACCESSOR_PLUGIN: &str = "vault-accessor";
 pub const MESSAGE_ENCODING: &str = "host-message-v1";
 
 /// The OpenCode 2 section of the module's configuration file.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The pinned OpenCode 2 executable.
@@ -151,7 +151,7 @@ pub struct Config {
 /// The server's plugins loaded before the module's own (the person's auth plugins), the
 /// variables those plugins read, and the provider entries OpenCode needs in its own
 /// `auth.json` before it loads them.
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hosts {
     #[serde(default)]

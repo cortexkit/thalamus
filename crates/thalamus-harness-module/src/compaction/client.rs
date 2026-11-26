@@ -74,6 +74,18 @@ impl SubcTransport {
 #[async_trait]
 impl Transport for SubcTransport {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error> {
+        self.attempt(body, budget)
+            .await
+            .map_err(|error| self.failure(error))
+    }
+}
+
+impl SubcTransport {
+    async fn attempt(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+    ) -> Result<Vec<u8>, subc_client_rs::CallError> {
         let target = match self.surface {
             Surface::Provider => RouteTarget::ToolProvider {
                 module_id: self.provider.clone(),
@@ -85,45 +97,37 @@ impl Transport for SubcTransport {
         let binding = shared_compaction_binding();
         let options = CallOptions {
             timeout: budget,
+            scope: self
+                .scope
+                .as_ref()
+                .map(crate::management::SessionScope::selector),
             role_versions: self
                 .role
                 .map(|(role, version)| BTreeMap::from([(role.to_owned(), version.to_owned())])),
             ..CallOptions::default()
         };
-        let reply = match &self.scope {
-            // A hosted session's route opens under that session's scope (the session's
-            // owner allows this module to call providers for it). The provider gets the
-            // session's project from that scope, not from the route's binding, and the
-            // client caches the route per scope.
-            Some(scope) => {
-                match self
-                    .consumer
-                    .open_route_scoped(target, binding, scope.selector(), options.clone())
-                    .await
-                {
-                    Ok(route) => self.consumer.request(&route, body, options).await,
-                    Err(error) => Err(error),
-                }
+        self.consumer.call(target, binding, body, options).await
+    }
+
+    fn failure(&self, error: subc_client_rs::CallError) -> Error {
+        // A provider's own `invalid_params` is definitive. Everything else, the
+        // daemon's failures and any other provider code included, reads as
+        // unavailable and may be retried; the reason is kept in the log.
+        if let subc_client_rs::CallError::Module(body) = &error {
+            if body.code == "invalid_params" {
+                tracing::warn!(target: "compaction", reason = "provider_refused", provider = %self.provider, code = %body.code, message = %body.message, "compaction provider refused the request");
+                return Error::Refused {
+                    code: body.code.clone(),
+                    message: body.message.clone(),
+                };
             }
-            None => self.consumer.call(target, binding, body, options).await,
-        };
-        reply.map_err(|error| {
-                // A provider's own `invalid_params` is definitive. Everything else, the
-                // daemon's failures and any other provider code included, reads as
-                // unavailable and may be retried; the reason is kept in the log.
-                if let subc_client_rs::CallError::Module(body) = &error {
-                    if body.code == "invalid_params" {
-                        tracing::warn!(target: "compaction", reason = "provider_refused", provider = %self.provider, code = %body.code, message = %body.message, "compaction provider refused the request");
-                        return Error::Refused { code: body.code.clone(), message: body.message.clone() };
-                    }
-                }
-                if self.provider == "astrocyte" {
-                    tracing::info!(target: "runner", reason = "provider_call_failed", provider = %self.provider, error = %error, "billing watermark provider call failed");
-                } else {
-                    tracing::warn!(target: "compaction", reason = "provider_call_failed", provider = %self.provider, error = %error, "compaction provider call failed");
-                }
-                Error::Unavailable
-            })
+        }
+        if self.provider == "astrocyte" {
+            tracing::info!(target: "runner", reason = "provider_call_failed", provider = %self.provider, error = %error, "billing watermark provider call failed");
+        } else {
+            tracing::warn!(target: "compaction", reason = "provider_call_failed", provider = %self.provider, error = %error, "compaction provider call failed");
+        }
+        Error::Unavailable
     }
 }
 
@@ -136,6 +140,7 @@ pub struct Client {
 pub struct SubcRoutes {
     connection_file: PathBuf,
     consumer: tokio::sync::OnceCell<Arc<SubcConsumer>>,
+    upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 }
 impl SubcRoutes {
     /// An unscoped tool call to a module with no project-specific catalog.
@@ -178,10 +183,14 @@ impl SubcRoutes {
             )),
         }))
     }
-    pub fn new(connection_file: PathBuf, _module_id: &'static str) -> Arc<Self> {
+    pub(crate) fn new(
+        connection_file: PathBuf,
+        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             connection_file,
             consumer: tokio::sync::OnceCell::new(),
+            upgrade,
         })
     }
 }
@@ -209,6 +218,33 @@ struct LazyTransport {
 #[async_trait]
 impl Transport for LazyTransport {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error> {
+        use crate::runner::daemon_upgrade::Budget;
+        self.routes
+            .upgrade
+            .replay(Budget::Attempt(budget), true, |remaining| {
+                let body = body.clone();
+                async move {
+                    tokio::time::timeout(remaining, async {
+                        self.transport().await?.attempt(body, remaining).await
+                    })
+                    .await
+                    .map_err(|error| subc_client_rs::CallError::OutcomeUnknown(Box::new(error)))?
+                }
+            })
+            .await
+            .map_err(|error| {
+                if let Some(consumer) = self.routes.consumer.get() {
+                    self.for_consumer(consumer.clone()).failure(error)
+                } else {
+                    Error::Unavailable
+                }
+            })
+    }
+}
+
+impl LazyTransport {
+    async fn transport(&self) -> Result<SubcTransport, subc_client_rs::CallError> {
+        use crate::runner::daemon_upgrade::transport_unavailable;
         let consumer = self
             .routes
             .consumer
@@ -218,15 +254,18 @@ impl Transport for LazyTransport {
                     subc_client_rs::ConsumerOptions::default(),
                 )
                 .await
-                .map_err(|_| Error::Unavailable)?;
-                Ok::<_, Error>(Arc::new(consumer))
+                .map_err(|error| transport_unavailable(error.to_string()))?;
+                Ok::<_, subc_client_rs::CallError>(Arc::new(consumer))
             })
             .await?;
-        let mut transport =
-            SubcTransport::new(consumer.clone(), self.provider.clone(), self.scope.clone());
+        Ok(self.for_consumer(consumer.clone()))
+    }
+
+    fn for_consumer(&self, consumer: Arc<SubcConsumer>) -> SubcTransport {
+        let mut transport = SubcTransport::new(consumer, self.provider.clone(), self.scope.clone());
         transport.surface = self.surface;
         transport.role = self.role;
-        transport.request(body, budget).await
+        transport
     }
 }
 impl Client {

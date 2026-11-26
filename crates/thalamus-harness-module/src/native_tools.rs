@@ -361,14 +361,61 @@ pub(crate) fn tool_bind(
 pub struct SubcProvider {
     connection_file: PathBuf,
     catalog: subc_route::CatalogCache,
+    upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 }
 impl SubcProvider {
     /// A provider reaching tool modules through the daemon at `connection_file`.
     pub fn shared(connection_file: PathBuf) -> Arc<dyn Provider> {
+        Self::with_upgrade(connection_file, Default::default())
+    }
+
+    pub(crate) fn with_upgrade(
+        connection_file: PathBuf,
+        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+    ) -> Arc<dyn Provider> {
         Arc::new(Self {
             connection_file,
             catalog: Default::default(),
+            upgrade,
         })
+    }
+
+    async fn open_capabilities(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+        capabilities: &[&str],
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        let attempt =
+            || subc_route::open(&self.connection_file, module_id, bind, scope, capabilities);
+        if !self.upgrade.ready().await {
+            return Err(Outcome::unavailable_for(module_id).into());
+        }
+        let generation = self.upgrade.generation();
+        let result = attempt().await;
+        if result.is_err() && self.upgrade.cut_off(generation) && self.upgrade.ready().await {
+            return attempt().await;
+        }
+        result
+    }
+
+    async fn catalog(&self) -> Result<Value, Outcome> {
+        if !self.upgrade.ready().await {
+            return Err(Outcome::unavailable());
+        }
+        let generation = self.upgrade.generation();
+        let result = self
+            .catalog
+            .read_generation(&self.connection_file, generation)
+            .await;
+        if result.is_err() && self.upgrade.cut_off(generation) && self.upgrade.ready().await {
+            return self
+                .catalog
+                .read_generation(&self.connection_file, self.upgrade.generation())
+                .await;
+        }
+        result
     }
 }
 pub(crate) mod subc_route;
@@ -474,14 +521,8 @@ impl Provider for SubcProvider {
         bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, RouteOpenError> {
-        subc_route::open(
-            &self.connection_file,
-            module_id,
-            bind,
-            scope,
-            subc_route::SESSION_CAPABILITIES,
-        )
-        .await
+        self.open_capabilities(module_id, bind, scope, subc_route::SESSION_CAPABILITIES)
+            .await
     }
     async fn open_fork(
         &self,
@@ -489,14 +530,8 @@ impl Provider for SubcProvider {
         bind: Option<&subc_protocol::BindIdentity>,
         scope: Option<&crate::management::SessionScope>,
     ) -> Result<OpenedRoute, RouteOpenError> {
-        subc_route::open(
-            &self.connection_file,
-            module_id,
-            bind,
-            scope,
-            subc_route::FORK_CAPABILITIES,
-        )
-        .await
+        self.open_capabilities(module_id, bind, scope, subc_route::FORK_CAPABILITIES)
+            .await
     }
 }
 
@@ -3070,7 +3105,14 @@ impl OwnerLane {
         let route = tokio::select! {
             biased;
             _ = &mut cancelled => Err(Outcome::Cancelled),
-            route = self.execution_route(session.clone()) => route,
+            route = async {
+                if let Some(upgrade) = identity.upgrade {
+                    if !upgrade.ready().await {
+                        return Err(Outcome::Cancelled);
+                    }
+                }
+                self.execution_route(session.clone()).await
+            } => route,
         };
         let mut route = match route {
             Ok(route) => route,

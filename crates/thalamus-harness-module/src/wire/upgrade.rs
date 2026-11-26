@@ -1,0 +1,444 @@
+//! One control connection, and the bounded resume of an announced replacement.
+use super::*;
+use crate::{config::LaunchConfig, drain::Drain, runner::daemon_upgrade::Upgrade};
+use std::{future::Future, path::Path};
+use subc_client_rs::ModuleStream;
+use tokio::{sync::watch, task::JoinHandle, time::Instant};
+
+pub(super) const LIVE_UPGRADE: bool = cfg!(all(
+    feature = "test-support",
+    any(target_os = "linux", target_os = "macos")
+));
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+#[cfg(all(
+    test,
+    feature = "test-support",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod tests;
+
+pub(super) struct Notice {
+    signal: Arc<Upgrade>,
+    deadline: std::sync::OnceLock<Instant>,
+}
+
+impl Notice {
+    fn new(signal: Arc<Upgrade>) -> Self {
+        Self {
+            signal,
+            deadline: Default::default(),
+        }
+    }
+
+    pub(super) fn record(&self, reconnect_by_ms: u64) {
+        let remaining = Duration::from_millis(reconnect_by_ms.saturating_sub(crate::now().0));
+        let now = Instant::now();
+        if self
+            .deadline
+            .set(now.checked_add(remaining).unwrap_or(now))
+            .is_ok()
+        {
+            self.signal.raise();
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline.get().copied()
+    }
+}
+
+pub(super) struct Connection {
+    pub tx: mpsc::Sender<Frame>,
+    pub replies: Arc<config_gate::Replies>,
+    pub task: JoinHandle<Result<(), Error>>,
+    notice: Arc<Notice>,
+}
+
+impl Connection {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start(
+        stream: Box<dyn ModuleStream>,
+        _ack: &ModuleHelloAckBody,
+        health: Arc<Health>,
+        serving: watch::Receiver<Serving>,
+        drain: Arc<Drain>,
+        claims: Option<Arc<registration::Claims>>,
+        signal: Arc<Upgrade>,
+        tx: mpsc::Sender<Frame>,
+        mut rx: mpsc::Receiver<Frame>,
+    ) -> Result<Self, Error> {
+        let (reader, mut writer) = tokio::io::split(stream);
+        #[cfg(all(feature = "runner-crash-hooks", debug_assertions, unix))]
+        let mut reader =
+            control_close_hook::Reader::new(reader, module_data_root(&storage_descriptor(_ack)?)?);
+        #[cfg(not(all(feature = "runner-crash-hooks", debug_assertions, unix)))]
+        let mut reader = reader;
+        let replies = Arc::new(config_gate::Replies::default());
+        let notice = Arc::new(Notice::new(signal));
+        let task = tokio::spawn({
+            let (tx, replies, notice) = (tx.clone(), replies.clone(), notice.clone());
+            async move {
+                let result = tokio::select! {
+                    biased;
+                    result = serve_control(&mut reader, &tx, health.clone(), serving, &drain, claims.clone(), Some(&replies), LIVE_UPGRADE.then_some(&*notice)) => result,
+                    result = async {
+                        while let Some(frame) = rx.recv().await {
+                            tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame)).await??;
+                        }
+                        Ok(())
+                    } => result,
+                };
+                // Requests and subscriptions belong to the old reader, and a pending claim
+                // must fail before the next connection is permitted to install its sender.
+                if let Some(claims) = claims {
+                    claims.close();
+                }
+                health.connected(false);
+                result
+            }
+        });
+        Ok(Self {
+            tx,
+            replies,
+            task,
+            notice,
+        })
+    }
+
+    pub(super) fn reconnect_by(&self) -> Option<Instant> {
+        self.notice.deadline()
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn load_settings(
+    tx: &mpsc::Sender<Frame>,
+    replies: &config_gate::Replies,
+    ack: &ModuleHelloAckBody,
+    deployment: &Path,
+    user: &Path,
+) -> Result<config_gate::Loaded, Error> {
+    if config_gate::enabled(ack) {
+        replies.load(tx, deployment, user).await
+    } else {
+        Ok(config_gate::Loaded {
+            config: LaunchConfig::read(deployment, user)?,
+            report: None,
+            unapproved: None,
+        })
+    }
+}
+
+pub(super) async fn resume(
+    path: &Path,
+    manifest: &ModuleManifest,
+    token: Option<&str>,
+    deadline: Instant,
+) -> Option<(Box<dyn ModuleStream>, ModuleHelloAckBody)> {
+    let token = token?;
+    let attempts = async {
+        loop {
+            let next = Instant::now() + RETRY_INTERVAL;
+            match resume_attempt(path, manifest.clone(), token).await {
+                Ok(accepted) => return Some(accepted),
+                Err(error)
+                    if error.downcast_ref::<HelloRefused>().is_some_and(|refused| {
+                        !subc_protocol::error_codes::is_retryable_resume_hello(&refused.0)
+                    }) =>
+                {
+                    tracing::info!(target: "lifecycle", "the daemon refused control connection resume");
+                    return None;
+                }
+                // No failed handshake body is logged: a daemon could echo the credential.
+                Err(_) => tokio::time::sleep_until(next).await,
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => None,
+        resumed = attempts => resumed,
+    }
+}
+
+async fn resume_attempt(
+    path: &Path,
+    manifest: ModuleManifest,
+    token: &str,
+) -> Result<(Box<dyn ModuleStream>, ModuleHelloAckBody), Error> {
+    let mut stream = connect_local(path).await?;
+    let ack = handshake_manifest(&mut stream, None, manifest, true, Some(token.to_owned())).await?;
+    Ok((stream, ack))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn connect_local(path: &Path) -> Result<Box<dyn ModuleStream>, Error> {
+    let read = connection_file::read_for_client_with_local_endpoint(path)?;
+    let Some(connection_file::LocalEndpoint::Unix { path }) = read.local_endpoint else {
+        return Err("the daemon connection file has no local Unix socket".into());
+    };
+    let mut stream = tokio::net::UnixStream::connect(path).await?;
+    authenticate_client(&mut stream, &read.info, Duration::from_secs(2)).await?;
+    Ok(Box::new(stream))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+async fn connect_local(_path: &Path) -> Result<Box<dyn ModuleStream>, Error> {
+    Err("this platform does not support a local resume connection".into())
+}
+
+/// The result of the last connection and whether an announced resume failed.
+pub(super) struct End {
+    pub result: Result<(), Error>,
+    pub restart: bool,
+}
+
+pub(super) struct Control<'a> {
+    path: &'a Path,
+    manifest: ModuleManifest,
+    deployment: &'a Path,
+    user: &'a Path,
+    health: Arc<Health>,
+    drain: Arc<Drain>,
+    serving: watch::Sender<Serving>,
+    claims: Option<Arc<registration::Claims>>,
+    signal: Arc<Upgrade>,
+    ack: ModuleHelloAckBody,
+    wire: Connection,
+    pending_report: Option<subc_protocol::config::ConfigAppliedRequest>,
+}
+
+impl<'a> Control<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        path: &'a Path,
+        manifest: ModuleManifest,
+        deployment: &'a Path,
+        user: &'a Path,
+        stream: Box<dyn ModuleStream>,
+        ack: ModuleHelloAckBody,
+        health: Arc<Health>,
+        drain: Arc<Drain>,
+        serving: watch::Sender<Serving>,
+        signal: Arc<Upgrade>,
+        adopted: bool,
+    ) -> Result<Self, Error> {
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        let claims = if adopted {
+            // Consumers depend on this process-wide owner; only its wire is replaced.
+            let claims = Arc::new(registration::Claims::new(tx.clone()));
+            subc_client_rs::registration::install_claim_minter(claims.clone())?;
+            Some(claims)
+        } else {
+            None
+        };
+        health.connected(true);
+        let wire = Connection::start(
+            stream,
+            &ack,
+            health.clone(),
+            serving.subscribe(),
+            drain.clone(),
+            claims.clone(),
+            signal.clone(),
+            tx,
+            rx,
+        )?;
+        Ok(Self {
+            path,
+            manifest,
+            deployment,
+            user,
+            health,
+            drain,
+            serving,
+            claims,
+            signal,
+            ack,
+            wire,
+            pending_report: None,
+        })
+    }
+
+    pub(super) async fn initial_settings(
+        &mut self,
+    ) -> Result<Result<config_gate::Loaded, Error>, End> {
+        loop {
+            let ended = tokio::select! {
+                result = &mut self.wire.task => result,
+                loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.deployment, self.user) => {
+                    return Ok(loaded.map(|mut loaded| {
+                        self.pending_report = loaded.report.take();
+                        loaded
+                    }));
+                }
+            };
+            self.after_end(ended, None).await?;
+        }
+    }
+
+    /// Keep polling the one process startup future after replacing the wire it ran beside.
+    pub(super) async fn through_start<T>(
+        &mut self,
+        config: &LaunchConfig,
+        future: impl Future<Output = T>,
+    ) -> Result<T, End> {
+        tokio::pin!(future);
+        loop {
+            let ended = tokio::select! {
+                result = &mut self.wire.task => result,
+                started = &mut future => return Ok(started),
+            };
+            self.after_end(ended, Some((config, None))).await?;
+        }
+    }
+
+    pub(super) async fn report_startup(
+        &mut self,
+        config: &LaunchConfig,
+        ready: bool,
+    ) -> Result<(), End> {
+        let Some(mut report) = self.pending_report.take() else {
+            return Ok(());
+        };
+        if !ready {
+            config_gate::not_ready(&mut report);
+        }
+        let ended = tokio::select! {
+            result = &mut self.wire.task => result,
+            result = self.wire.replies.report(&self.wire.tx, &report) => {
+                if let Err(error) = result {
+                    self.health.settings(Some(error.to_string()), Vec::new());
+                }
+                return Ok(());
+            }
+        };
+        self.after_end(ended, Some((config, Some(ready)))).await
+    }
+
+    pub(super) async fn wait(&mut self, config: Option<(&LaunchConfig, bool)>) -> End {
+        loop {
+            let ended = (&mut self.wire.task).await;
+            if let Err(end) = self
+                .after_end(ended, config.map(|(config, ready)| (config, Some(ready))))
+                .await
+            {
+                return end;
+            }
+        }
+    }
+
+    async fn after_end(
+        &mut self,
+        ended: Result<Result<(), Error>, tokio::task::JoinError>,
+        settings: Option<(&LaunchConfig, Option<bool>)>,
+    ) -> Result<(), End> {
+        self.health.connected(false);
+        let result = ended.map_err(Error::from).and_then(|result| result);
+        let Some(deadline) = self
+            .wire
+            .reconnect_by()
+            .filter(|_| self.drain.notice().is_none())
+        else {
+            if self.wire.reconnect_by().is_some() {
+                self.signal.stop();
+            }
+            return Err(End {
+                result,
+                restart: false,
+            });
+        };
+        tracing::info!(target: "lifecycle", "the daemon announced an upgrade; resuming its control connection");
+        match tokio::time::timeout_at(deadline, self.reopen(deadline, settings)).await {
+            Ok(Ok(())) => (),
+            stopped => {
+                self.signal.stop();
+                return Err(End {
+                    result: stopped.ok().and_then(Result::err).unwrap_or(Ok(())),
+                    restart: true,
+                });
+            }
+        }
+        self.signal.clear();
+        Ok(())
+    }
+
+    async fn reopen(
+        &mut self,
+        deadline: Instant,
+        settings: Option<(&LaunchConfig, Option<bool>)>,
+    ) -> Result<(), Result<(), Error>> {
+        let Some((stream, ack)) = resume(
+            self.path,
+            &self.manifest,
+            self.ack.resume_token.as_deref(),
+            deadline,
+        )
+        .await
+        else {
+            return Err(Ok(()));
+        };
+        if self.ack.storage != ack.storage {
+            return Err(Err("daemon storage changed during the upgrade".into()));
+        }
+        let saved = self.serving.send_replace(Serving::Starting);
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        if let Some(claims) = &self.claims {
+            claims.replace(tx.clone());
+        }
+        self.health.connected(true);
+        self.wire = Connection::start(
+            stream,
+            &ack,
+            self.health.clone(),
+            self.serving.subscribe(),
+            self.drain.clone(),
+            self.claims.clone(),
+            self.signal.clone(),
+            tx,
+            rx,
+        )
+        .map_err(Err)?;
+        self.ack = ack;
+        self.pending_report = None;
+        if let Some((retained, ready)) = settings {
+            let loaded = tokio::select! {
+                result = &mut self.wire.task => return Err(result.map_err(Error::from).and_then(|result| result)),
+                loaded = load_settings(&self.wire.tx, &self.wire.replies, &self.ack, self.deployment, self.user) => loaded.map_err(Err)?,
+            };
+            let matches = retained.same_settings(&loaded.config);
+            if !matches {
+                tracing::info!(target: "settings", "settings changed during the daemon upgrade; restarting the runner to apply them");
+            }
+            if let Some(mut report) = loaded.report {
+                if !matches {
+                    config_gate::not_applied(
+                        &mut report,
+                        "settings changed during the daemon upgrade",
+                    );
+                } else if ready == Some(false) {
+                    config_gate::not_ready(&mut report);
+                }
+                if ready.is_some() || !matches {
+                    tokio::select! {
+                        result = &mut self.wire.task => return Err(result.map_err(Error::from).and_then(|result| result)),
+                        result = self.wire.replies.report(&self.wire.tx, &report) => result.map_err(Err)?,
+                    }
+                } else {
+                    self.pending_report = Some(report);
+                }
+            }
+            if !matches {
+                return Err(Ok(()));
+            }
+        }
+        self.serving.send_replace(saved);
+        Ok(())
+    }
+}
