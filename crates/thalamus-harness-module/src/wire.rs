@@ -2489,7 +2489,16 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                         frame.header.epoch,
                         frame.header.corr,
                     )) {
+                        let running = !handle.is_finished();
                         handle.abort();
+                        // A cancelled stream keeps its correlation's flow-control slot,
+                        // in the daemon and in the caller's client, until a terminal
+                        // frame ends it. Without one, every cancelled watch kept a slot
+                        // until its route closed, and a route its caller keeps open
+                        // filled its watch window and refused every new watch.
+                        if running {
+                            send(tx, error(&frame, "cancelled", "request cancelled")?).await?;
+                        }
                     }
                 }
                 _ => {}
@@ -2684,7 +2693,7 @@ async fn subscribe_stream(
     let mut log = StreamLog {
         session: subscription.session_ref.clone(),
         caller,
-        reason: "route closed",
+        reason: "cancelled or route closed",
         frames: 0,
         delivered: start,
     };
@@ -2732,8 +2741,9 @@ async fn subscribe_stream(
 
 /// Logs how a `session.subscribe` stream ended and how far it had delivered, so a
 /// subscriber's view of a session can be checked against the event log. A stream whose
-/// route closes is dropped mid-await, skipping every `return`, so the line comes from
-/// this guard's drop, and `reason` says "route closed" unless a return set another.
+/// route closes, or that its caller cancels, is dropped mid-await, skipping every
+/// `return`, so the line comes from this guard's drop, and `reason` says "cancelled or
+/// route closed" unless a return set another.
 struct StreamLog {
     session: String,
     caller: String,

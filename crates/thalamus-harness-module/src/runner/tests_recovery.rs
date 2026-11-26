@@ -274,6 +274,105 @@ async fn a_closed_route_ends_its_subscriptions() {
     let _ = control.await;
 }
 
+/// A cancelled `session.subscribe` is answered with a terminal frame. The daemon and the
+/// caller's client keep a stream's flow-control slot until one arrives, so a stream
+/// cancelled without one held its slot until its route closed, and a caller that keeps
+/// one route per session (Occipital) found that route's watch window full after enough
+/// display watches were cancelled.
+#[tokio::test]
+async fn a_cancelled_subscription_is_answered_with_a_terminal_frame() {
+    use subc_protocol::FrameType;
+    use subc_transport::write_frame;
+    let f = fixture();
+    let core = owner();
+    f.call(&core, "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    let session_ref = core.session_ref().unwrap();
+    let (mut module, mut daemon) = tokio::io::duplex(1 << 20);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let runner = f.runner.clone();
+    let control = tokio::spawn(async move {
+        crate::wire::serve_with_runner(
+            &mut module,
+            &tx,
+            Arc::new(crate::health::Health::default()),
+            None,
+            Some(runner),
+        )
+        .await
+    });
+    let bind = json!({"op":"route.bind","route_channel":7,"epoch":7,
+        "target":{"kind":"management_surface","module_id":"thalamus-harness"},
+        "identity":core.identity, "principal":core.principal, "scope":core.stamp});
+    write_frame(&mut daemon, &request_frame(0, 1, bind))
+        .await
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
+    write_frame(
+        &mut daemon,
+        &request_frame(
+            7,
+            100,
+            json!({"method":"session.subscribe","params":{"from":"live"}}),
+        ),
+    )
+    .await
+    .unwrap();
+    let listening = || {
+        f.runner
+            .live_events
+            .lock()
+            .unwrap()
+            .get(&session_ref)
+            .map_or(0, |state| state.subscribers())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while listening() < 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the subscription did not open");
+    let cancel = subc_protocol::Frame::build(
+        FrameType::Cancel,
+        subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, false),
+        7,
+        7,
+        100,
+        Vec::new(),
+    )
+    .unwrap();
+    write_frame(&mut daemon, &cancel).await.unwrap();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let frame = rx.recv().await.unwrap();
+            if frame.header.channel == 7 && frame.header.corr == 100 {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("the cancelled subscription got no terminal frame");
+    assert_eq!(
+        ended.header.ty,
+        FrameType::Error,
+        "{}",
+        String::from_utf8_lossy(&ended.body)
+    );
+    let body: Value = serde_json::from_slice(&ended.body).unwrap();
+    assert_eq!(body["code"], "cancelled", "{body}");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while listening() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cancelled subscription kept listening");
+    drop(daemon);
+    let _ = control.await;
+}
+
 /// The runs a held host had taken end `interrupted` with the reason its holder's evidence
 /// names, each with its `run_ended`, once: here the shared OpenCode 2 server's. A Pi
 /// head's end reaches only the sessions on its own session file, so it leaves this run
