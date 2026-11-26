@@ -483,8 +483,8 @@ fn model_tool_result(
     is_error: Option<bool>,
     content: &Value,
 ) -> ModelToolResultObservation {
-    let parts: Vec<_> = match content {
-        Value::String(text) => vec![text.as_str()],
+    let parts: Vec<&str> = match content {
+        Value::String(text) => vec![text],
         Value::Array(parts) => parts
             .iter()
             .filter(|part| part["type"] == "text")
@@ -494,9 +494,21 @@ fn model_tool_result(
     };
     let mut rendered_error = false;
     let mut code = None;
-    // Chat Completions has no native error flag. The host can render a failed call as
-    // error text or as the JSON outcome from the runner. Do not alter the observed text.
-    for text in &parts {
+    let mut rendered_text = String::new();
+    // Chat Completions has no native error flag. A host can render a failed call as
+    // an error envelope, error text, or the JSON outcome from the runner.
+    for part in parts {
+        let envelope = if is_error.is_none() {
+            serde_json::from_str::<Value>(part).ok()
+        } else {
+            None
+        };
+        let message = envelope
+            .as_ref()
+            .and_then(|value| value.get("error")?.get("message")?.as_str());
+        rendered_error |= message.is_some();
+        let text = message.unwrap_or(part);
+        rendered_text.push_str(text);
         let unprefixed = text.strip_prefix("Error: ");
         rendered_error |= unprefixed.is_some();
         let text = unprefixed.unwrap_or(text);
@@ -508,13 +520,16 @@ fn model_tool_result(
             Err(_) if text == "The connection to the tool provider closed during the call. Its outcome is unknown; check its effects before repeating it." => {
                 (true, Some(OUTCOME_UNKNOWN.to_owned()))
             }
+            Err(_) if message.is_some() && text == "this call may have run; check its effects before repeating it" => {
+                (true, Some(OUTCOME_UNKNOWN.to_owned()))
+            }
             Err(_) => (false, None),
         };
         rendered_error |= failed;
         code = code.or(reason);
     }
     let is_error = is_error.unwrap_or(rendered_error);
-    ModelToolResultObservation::new(id, is_error, code.filter(|_| is_error), parts.concat())
+    ModelToolResultObservation::new(id, is_error, code.filter(|_| is_error), rendered_text)
 }
 
 pub fn select<'a>(script: &'a Script, request: &Value) -> Result<&'a ScriptedTurn, String> {
@@ -1327,6 +1342,51 @@ fn model_observations_report_native_tool_results_in_request_order() {
                 true,
                 Some("outcome_unknown".into()),
                 cutoff
+            ),
+        ]
+    );
+}
+
+#[test]
+fn opencode_chat_tool_errors_unwrap_the_host_error_message() {
+    let provider_message = r#"{"code":"scripted_tool_error","detail":null,"message":"cf-provider-error-message-1","outcome":"provider_error"}"#;
+    let cutoff_message = "this call may have run; check its effects before repeating it";
+    let request = json!({"messages":[
+        {"role":"tool","tool_call_id":"provider-error","content":
+            r#"{"error":{"type":"unknown","message":"{\"code\":\"scripted_tool_error\",\"detail\":null,\"message\":\"cf-provider-error-message-1\",\"outcome\":\"provider_error\"}"},"content":[]}"#},
+        {"role":"tool","tool_call_id":"cut-off-reply","content":
+            r#"{"error":{"type":"unknown","message":"this call may have run; check its effects before repeating it"},"content":[]}"#},
+        {"role":"tool","tool_call_id":"not-an-envelope","content":
+            r#"{"error":"sample data, not a tool error","message":"not nested"}"#},
+        {"role":"tool","tool_call_id":"not-a-message","content":
+            r#"{"error":{"type":"unknown","message":42},"content":[]}"#}
+    ]});
+    assert_eq!(
+        model_tool_results(&request),
+        [
+            ModelToolResultObservation::new(
+                "provider-error",
+                true,
+                Some("scripted_tool_error".into()),
+                provider_message
+            ),
+            ModelToolResultObservation::new(
+                "cut-off-reply",
+                true,
+                Some("outcome_unknown".into()),
+                cutoff_message
+            ),
+            ModelToolResultObservation::new(
+                "not-an-envelope",
+                false,
+                None,
+                r#"{"error":"sample data, not a tool error","message":"not nested"}"#
+            ),
+            ModelToolResultObservation::new(
+                "not-a-message",
+                false,
+                None,
+                r#"{"error":{"type":"unknown","message":42},"content":[]}"#
             ),
         ]
     );
