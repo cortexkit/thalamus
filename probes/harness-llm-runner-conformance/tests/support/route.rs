@@ -227,6 +227,17 @@ impl RunnerRoute for Route {
             Value::Null,
         )
         .await?;
+        // Every subscription here uses correlation 1001, so read the cancelled stream's
+        // own end before the next one starts: a runner answers a CANCEL with a terminal
+        // frame, which the next subscription would otherwise take as its own. A runner
+        // that answers nothing lets this wait run out.
+        while let Ok(Ok(frame)) =
+            timeout(Duration::from_millis(500), receive(&mut stream, 1001)).await
+        {
+            if matches!(frame.header.ty, FrameType::StreamEnd | FrameType::Error) {
+                break;
+            }
+        }
         Ok(SubscribeOutcome::Events(events))
     }
 }

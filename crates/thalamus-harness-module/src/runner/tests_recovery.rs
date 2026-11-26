@@ -356,12 +356,11 @@ async fn a_cancelled_subscription_is_answered_with_a_terminal_frame() {
     .expect("the cancelled subscription got no terminal frame");
     assert_eq!(
         ended.header.ty,
-        FrameType::Error,
+        FrameType::StreamEnd,
         "{}",
         String::from_utf8_lossy(&ended.body)
     );
-    let body: Value = serde_json::from_slice(&ended.body).unwrap();
-    assert_eq!(body["code"], "cancelled", "{body}");
+    assert!(ended.body.is_empty());
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while listening() > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

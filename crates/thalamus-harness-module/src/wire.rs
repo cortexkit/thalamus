@@ -2495,9 +2495,11 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
                         // in the daemon and in the caller's client, until a terminal
                         // frame ends it. Without one, every cancelled watch kept a slot
                         // until its route closed, and a route its caller keeps open
-                        // filled its watch window and refused every new watch.
+                        // filled its watch window and refused every new watch. The end
+                        // is a StreamEnd, as the provider SDK sends when a stream handler
+                        // returns on its cancellation.
                         if running {
-                            send(tx, error(&frame, "cancelled", "request cancelled")?).await?;
+                            send(tx, stream_end(&frame)?).await?;
                         }
                     }
                 }
@@ -2604,6 +2606,19 @@ pub(crate) fn runner_reply_body(text: &str) -> Result<Vec<u8>, serde_json::Error
 /// never the `result` envelope role replies carry.
 fn stream_frame(request: &Frame, event: serde_json::Value) -> Result<Frame, Error> {
     reply(request, FrameType::StreamData, event)
+}
+
+/// The bodiless StreamEnd that ends `request`'s stream.
+fn stream_end(request: &Frame) -> Result<Frame, Error> {
+    Ok(Frame::build_with_version(
+        request.header.ver,
+        FrameType::StreamEnd,
+        flags(),
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        Vec::new(),
+    )?)
 }
 
 /// Log a refused `session.send` or `harness.host_start`: who sent it, to which session,
