@@ -1548,11 +1548,6 @@ fn record_canonical(
                     .unwrap_or("error");
                 let mut finished = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
                     "outcome":outcome,"output_bytes":event["output_bytes"].as_u64().unwrap_or(0)});
-                if harness == crate::pi_head::HARNESS {
-                    if let Some(cause) = tx.cut_cause_of(mid, call)? {
-                        super::cut_steps::annotate_finish(&mut finished, &cause);
-                    }
-                }
                 if let Some(key) = &call_key {
                     finished["call_key"] = json!(key);
                 }
@@ -1567,6 +1562,22 @@ fn record_canonical(
                 call_times::start(tx, &mut state, started, Some(order), run.as_deref())?;
             }
             if let (Some(key), Some(mut finished)) = (call_key.as_deref(), pi_finish) {
+                if finished["outcome"] == "error" && tx.call_times(key)?.dispatched_at.is_none() {
+                    let recorded = tx.cut_cause_of(mid, call)?;
+                    let cause = match recorded.as_deref() {
+                        Some(cause) => Some(cause),
+                        None => super::cut_steps::early_batch_error(
+                            tx,
+                            store::entry_codec::for_harness(harness)?,
+                            mid,
+                            call,
+                            state["canonical_controls"][mid]["tools"][call]["run_id"].as_str(),
+                        )?,
+                    };
+                    if let Some(cause) = cause {
+                        super::cut_steps::annotate_finish(&mut finished, cause);
+                    }
+                }
                 call_times::release(tx, &mut state, key)?;
                 if let Some(at) = tx.call_times(key)?.answered_at {
                     finished["finished_at"] = json!(at);

@@ -1,6 +1,6 @@
 //! A length-stopped model step is not necessarily a final answer. Track only the
 //! current step's undecided calls and the consecutive cut-step count of its run.
-use super::store::entry_codec::DecodedEntry;
+use super::store::entry_codec::{DecodedEntry, EntryCodec};
 use super::{store, Refusal, RunRecord, Runner};
 use cortexkit_role_llm_runner::{
     errors::{provider_codes, tool_result_reasons},
@@ -44,6 +44,55 @@ impl LengthStep {
     }
 }
 
+fn length(entry: &DecodedEntry<'_>) -> bool {
+    entry.run_facts.step
+        && entry.codec.finish_source().is_some_and(|source| {
+            normalize(source, entry.run_facts.finish.as_deref(), false)
+                .ok()
+                .flatten()
+                == Some(Finish::Length)
+        })
+}
+
+/// A host can report a failed call before the runner ingests the separate journal row
+/// holding its result. When the host refuses the whole batch after a length stop, the
+/// stored assistant reply and the host's error event already identify the refusal.
+/// The content reader here reads the local journal, not the host process.
+pub(super) fn early_batch_error(
+    tx: &store::Tx<'_>,
+    codec: &dyn EntryCodec,
+    mid: &str,
+    id: &str,
+    run: Option<&str>,
+) -> rusqlite::Result<Option<&'static str>> {
+    let entry = tx
+        .content_reader()
+        .ok()
+        .and_then(|reader| reader.messages(&[mid]).ok())
+        .and_then(|mut messages| messages.remove(mid));
+    let Some(entry) = entry else { return Ok(None) };
+    if !length(&codec.decode(&entry)) || !codec.length_calls(&entry).waiting.contains(&id) {
+        return Ok(None);
+    }
+    let (_, transport) = tx.transport()?;
+    let previous = transport
+        .get(STATE)
+        .and_then(|value| serde_json::from_value::<LengthStep>(value.clone()).ok())
+        .filter(|step| Some(step.run.as_str()) == run || step.mid == mid)
+        .map_or(0, |step| {
+            if step.mid == mid {
+                step.previous
+            } else {
+                step.count()
+            }
+        });
+    Ok(Some(if previous >= LIMIT - 1 {
+        provider_codes::OUTPUT_LIMIT
+    } else {
+        INCOMPLETE
+    }))
+}
+
 /// Keep the length-step decision in the same transaction as the stored message. A
 /// result in a separate entry confirms the candidate from that step, never an older
 /// call with the same model id. Window ingestion calls this only for newly stored entries.
@@ -57,13 +106,7 @@ pub(super) fn record(
     let codec = entry.codec;
     let facts = &entry.run_facts;
     let message = entry.value;
-    let length = facts.step
-        && codec
-            .finish_source()
-            .zip(facts.finish.as_deref())
-            .is_some_and(|(source, finish)| {
-                normalize(source, Some(finish), false).ok().flatten() == Some(Finish::Length)
-            });
+    let length = length(entry);
     let results = codec.incomplete_results(message);
     if !facts.step && results.is_empty() {
         return Ok(());
