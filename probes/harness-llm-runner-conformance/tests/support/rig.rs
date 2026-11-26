@@ -1178,6 +1178,12 @@ impl Harness for Subject {
 
 #[async_trait::async_trait]
 impl LlmRunnerSubject for Subject {
+    fn serves_harnesses(&self) -> Option<Vec<String>> {
+        let manifest = serde_json::to_value(thalamus_harness_module::wire::manifest(None)).ok()?;
+        let harnesses = manifest.pointer("/role_declarations/routing~1v1/runner/harnesses")?;
+        serde_json::from_value(harnesses.clone()).ok()
+    }
+
     fn host_survives_restart(&self) -> bool {
         self.host == Host::OpenCode2
             && std::env::var("KIT_RESTART_SURVIVAL").is_ok_and(|value| value == "1")

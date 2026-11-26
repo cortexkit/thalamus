@@ -1,22 +1,24 @@
 use super::*;
+use cortexkit_role_llm_runner::serves::{check_serves, decode_serves};
 use serde_json::{json, to_value};
 use std::future::ready;
 
 #[test]
 fn serves_generation_hashes_canonical_harnesses_only() {
     let build = |models: &[&str]| {
-        Serves::new(BTreeMap::from([
-            ("pi", vec![Provider::all("anthropic".into())]),
-            ("claude-code", vec![]),
+        let harnesses = BTreeMap::from([
+            ("pi".into(), vec![all_models("anthropic")]),
+            ("claude-code".into(), vec![]),
             (
-                "opencode2",
-                vec![Provider::explicit(
+                "opencode2".into(),
+                vec![explicit_models(
                     "opencode".into(),
                     models.iter().map(|model| (*model).into()).collect(),
-                    Some(Login::None),
+                    Some(ServesLogin::None),
                 )],
             ),
-        ]))
+        ]);
+        Serves::new(generation(&harnesses)).with_harnesses(harnesses)
     };
     let first = build(&["beta-free", "alpha-free"]);
     assert_eq!(
@@ -38,17 +40,41 @@ fn serves_generation_hashes_canonical_harnesses_only() {
 }
 
 #[test]
+fn published_contracts_accept_the_serves_capture_without_changing_its_bytes() {
+    const HELLO: &str =
+        include_str!("../../../test-vectors/routing-runner-serves-v1/all-harnesses.json");
+    const DESCRIBE: &str =
+        include_str!("../../../test-vectors/routing-runner-serves-v1/describe-serves.json");
+    let runner = serde_json::from_str::<Value>(HELLO).unwrap();
+    let runner = cortexkit_role_routing::parse_consumer_declarations(&json!({"runner": runner}))
+        .unwrap()
+        .runner
+        .unwrap();
+    assert_eq!(runner.typed_harness_limits().unwrap().unwrap().len(), 3);
+
+    let mut reply: Value = serde_json::from_str(DESCRIBE).unwrap();
+    let raw = reply.as_object_mut().unwrap().remove(SERVES).unwrap();
+    let serves = decode_serves(&raw, runner.harnesses.as_deref()).unwrap();
+    assert_eq!(
+        serves.generation,
+        generation(serves.harnesses.as_ref().unwrap())
+    );
+    State(Mutex::new(serves)).describe(&json!({"serves": true}), &mut reply);
+    assert_eq!(reply.to_string(), DESCRIBE);
+}
+
+#[test]
 fn serves_does_not_publish_a_partial_list_at_the_contract_bounds() {
     let providers = |count| {
         (0..count)
-            .map(|index| Provider::all(format!("provider-{index}")))
+            .map(|index| all_models(format!("provider-{index}")))
             .collect()
     };
     assert!(bounded_list(providers(MAX_PROVIDERS)).is_some());
     assert!(bounded_list(providers(MAX_PROVIDERS + 1)).is_none());
 
     let model_list = |count| {
-        vec![Provider::explicit(
+        vec![explicit_models(
             "anthropic".into(),
             (0..count).map(|index| format!("model-{index}")).collect(),
             None,
@@ -179,8 +205,10 @@ async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
             .lock()
             .unwrap()
             .harnesses
+            .as_ref()
+            .unwrap()
             .keys()
-            .copied()
+            .map(String::as_str)
             .collect::<Vec<_>>(),
         ["claude-code", "pi"]
     );
@@ -232,7 +260,7 @@ async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
         .replace("claude-code", claude_code_list(vec![]));
     runner.serves.replace(
         "opencode2",
-        Some(vec![Provider::explicit(
+        Some(vec![explicit_models(
             "openai".into(),
             BTreeSet::from(["model".into()]),
             None,
@@ -264,6 +292,9 @@ async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
         previous = Some(serves);
     }
     let snapshot = previous.unwrap();
+    let declared = ["opencode2", "claude-code", "pi"].map(str::to_owned);
+    let typed: Serves = serde_json::from_value(snapshot.clone()).unwrap();
+    check_serves(&typed, Some(&declared)).unwrap();
     assert_eq!(
         snapshot["harnesses"],
         json!({
@@ -388,7 +419,7 @@ async fn serves_catalog_refreshes_after_attach_after_fifteen_minutes_and_on_repl
                 if *server == "replacement" {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
-                Ok(vec![Provider::explicit(
+                Ok(vec![explicit_models(
                     "openai".into(),
                     BTreeSet::from([format!("{server}-{read}")]),
                     None,
@@ -440,7 +471,7 @@ async fn serves_catalog_failed_refresh_keeps_the_last_good_list_and_generation()
             let mut reads = reads.lock().unwrap();
             *reads += 1;
             ready(if *reads == 1 {
-                Ok(vec![Provider::explicit(
+                Ok(vec![explicit_models(
                     "openai".into(),
                     BTreeSet::from(["probe".into()]),
                     None,
@@ -478,7 +509,7 @@ async fn serves_catalog_failed_first_read_retries_after_thirty_seconds() {
             ready(if reads.len() == 1 {
                 Err("catalog not ready".into())
             } else {
-                Ok(vec![Provider::explicit(
+                Ok(vec![explicit_models(
                     "openai".into(),
                     BTreeSet::from(["probe".into()]),
                     None,

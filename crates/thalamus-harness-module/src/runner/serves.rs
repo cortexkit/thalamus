@@ -1,6 +1,9 @@
 use crate::opencode2::{Opencode2Host, MODEL_POLL};
 use cortexkit_claustrum_client::{CredentialResolver, ListedCredential};
-use serde::Serialize;
+use cortexkit_role_llm_runner::{
+    capabilities::SERVES,
+    serves::{Serves, ServesEntry, ServesLogin, ServesModels},
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,8 +15,6 @@ use std::{
 use thalamus_harness_opencode::v2::Client;
 use tokio::sync::watch;
 
-pub(super) const CAPABILITY: &str = "serves";
-
 const MAX_PROVIDERS: usize = 1_024;
 const MAX_MODEL_IDS: usize = 4_096;
 const CATALOG_REFRESH: Duration = Duration::from_secs(15 * 60);
@@ -23,77 +24,29 @@ const CATALOG_READ_RETRY: Duration = Duration::from_secs(30);
 // without a usable model indefinitely hide the models the others can serve.
 const PROVIDER_WAIT: Duration = Duration::from_secs(60);
 
-type Harnesses = BTreeMap<&'static str, Vec<Provider>>;
+type Harnesses = BTreeMap<String, Vec<ServesEntry>>;
 
-#[derive(Debug, Serialize)]
-pub(super) struct Serves {
-    generation: String,
-    harnesses: Harnesses,
+fn all_models(provider: impl Into<String>) -> ServesEntry {
+    ServesEntry::new(provider, ServesModels::All)
 }
 
-#[derive(Debug, Serialize)]
-struct Provider {
-    // Keep the keys in canonical JSON order for hashing the harnesses directly.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    except: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    login: Option<Login>,
-    models: Models,
+fn explicit_models(
     provider: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum Models {
-    All(AllModels),
-    Explicit(BTreeSet<String>),
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum AllModels {
-    All,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Login {
-    None,
-}
-
-impl Provider {
-    fn all(provider: String) -> Self {
-        Self {
-            except: None,
-            login: None,
-            models: Models::All(AllModels::All),
-            provider,
-        }
-    }
-
-    fn explicit(provider: String, models: BTreeSet<String>, login: Option<Login>) -> Self {
-        Self {
-            except: None,
-            login,
-            models: Models::Explicit(models),
-            provider,
-        }
+    models: BTreeSet<String>,
+    login: Option<ServesLogin>,
+) -> ServesEntry {
+    let entry = ServesEntry::new(provider, ServesModels::List(models.into_iter().collect()));
+    match login {
+        Some(login) => entry.with_login(login),
+        None => entry,
     }
 }
 
-impl Serves {
-    fn new(harnesses: Harnesses) -> Self {
-        let generation = Self::hash(&harnesses);
-        Self {
-            generation,
-            harnesses,
-        }
-    }
-
-    fn hash(harnesses: &Harnesses) -> String {
-        let canonical = serde_json::to_vec(harnesses).expect("harness lists are JSON encodable");
-        format!("{:x}", Sha256::digest(canonical))
-    }
+fn generation(harnesses: &Harnesses) -> String {
+    let mut canonical = serde_json::to_value(harnesses).expect("harness lists are JSON encodable");
+    // A serializer's struct field order is not the canonical JSON key order.
+    canonical.sort_all_objects();
+    format!("{:x}", Sha256::digest(canonical.to_string()))
 }
 
 /// Published harness lists. The host readers never hold the lock while doing I/O.
@@ -104,36 +57,42 @@ impl State {
         let mut harnesses = BTreeMap::new();
         for harness in [crate::opencode2::HARNESS, crate::claude_code::HARNESS] {
             if !configured(harness) {
-                harnesses.insert(harness, vec![]);
+                harnesses.insert(harness.to_owned(), vec![]);
             }
         }
         harnesses.insert(
-            crate::pi_head::HARNESS,
+            crate::pi_head::HARNESS.to_owned(),
             if configured(crate::pi_head::HARNESS) {
-                vec![Provider::all("anthropic".into())]
+                vec![all_models("anthropic")]
             } else {
                 vec![]
             },
         );
-        Self(Mutex::new(Serves::new(harnesses)))
+        Self(Mutex::new(
+            Serves::new(generation(&harnesses)).with_harnesses(harnesses),
+        ))
     }
 
     pub(super) fn describe(&self, params: &Value, description: &mut Value) {
-        if params.get(CAPABILITY).and_then(Value::as_bool) == Some(true) {
+        if params.get(SERVES).and_then(Value::as_bool) == Some(true) {
             let snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            description[CAPABILITY] =
+            description[SERVES] =
                 serde_json::to_value(&*snapshot).expect("serves is JSON encodable");
         }
     }
 
-    fn replace(&self, harness: &'static str, list: Option<Vec<Provider>>) {
+    fn replace(&self, harness: &str, list: Option<Vec<ServesEntry>>) {
         let mut snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let harnesses = snapshot
+            .harnesses
+            .as_mut()
+            .expect("runner has named harnesses");
         if let Some(list) = list {
-            snapshot.harnesses.insert(harness, list);
+            harnesses.insert(harness.to_owned(), list);
         } else {
-            snapshot.harnesses.remove(harness);
+            harnesses.remove(harness);
         }
-        snapshot.generation = Serves::hash(&snapshot.harnesses);
+        snapshot.generation = generation(harnesses);
     }
 
     pub(crate) fn watch_catalog(
@@ -154,7 +113,7 @@ impl State {
     ) -> RefreshTask
     where
         T: Send + Sync + 'static,
-        F: Future<Output = Result<Vec<Provider>, String>> + Send,
+        F: Future<Output = Result<Vec<ServesEntry>, String>> + Send,
     {
         let state = self.clone();
         RefreshTask(tokio::spawn(async move {
@@ -249,7 +208,7 @@ fn interval(period: Duration) -> tokio::time::Interval {
     refresh
 }
 
-async fn read_catalog(host: &Opencode2Host, client: &Client) -> Result<Vec<Provider>, String> {
+async fn read_catalog(host: &Opencode2Host, client: &Client) -> Result<Vec<ServesEntry>, String> {
     let (directory, settings) = host.settle_served_models(client).await?;
     let enabled = settings["enabled_providers"]
         .as_array()
@@ -263,7 +222,7 @@ async fn read_catalog(host: &Opencode2Host, client: &Client) -> Result<Vec<Provi
 async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<Value>, E>>>(
     enabled: &BTreeSet<&str>,
     mut read: impl FnMut() -> F,
-) -> Result<Vec<Provider>, String> {
+) -> Result<Vec<ServesEntry>, String> {
     let mut latest = None;
     let mut last_error = None;
     let poll = async {
@@ -301,8 +260,8 @@ async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<
         models
             .into_iter()
             .map(|(provider, models)| {
-                let login = (provider == "opencode").then_some(Login::None);
-                Provider::explicit(provider, models, login)
+                let login = (provider == "opencode").then_some(ServesLogin::None);
+                explicit_models(provider, models, login)
             })
             .collect(),
     );
@@ -363,7 +322,7 @@ fn is_antigravity_model(id: &str) -> bool {
     id.starts_with("antigravity-")
 }
 
-fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<Provider>> {
+fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<ServesEntry>> {
     let mut providers = BTreeSet::from(["anthropic".to_owned()]);
     for row in credentials {
         if row.auth_method.as_deref() == Some(crate::routing::GATEWAY_METHOD)
@@ -375,14 +334,14 @@ fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<Provider>>
             providers.extend(row.provider_ids.into_iter().filter(|id| !id.is_empty()));
         }
     }
-    bounded_list(providers.into_iter().map(Provider::all).collect())
+    bounded_list(providers.into_iter().map(all_models).collect())
 }
 
-fn bounded_list(providers: Vec<Provider>) -> Option<Vec<Provider>> {
+fn bounded_list(providers: Vec<ServesEntry>) -> Option<Vec<ServesEntry>> {
     if providers.len() > MAX_PROVIDERS
         || providers.iter().any(|provider| match &provider.models {
-            Models::All(_) => false,
-            Models::Explicit(models) => models.is_empty() || models.len() > MAX_MODEL_IDS,
+            ServesModels::All => false,
+            ServesModels::List(models) => models.is_empty() || models.len() > MAX_MODEL_IDS,
         })
     {
         return None;

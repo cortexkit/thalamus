@@ -1121,7 +1121,7 @@ pub(crate) fn declared_host_groups(harness: &str) -> Vec<&'static str> {
 fn host_groups(harness: &str) -> Vec<String> {
     declared_host_groups(harness)
         .into_iter()
-        .chain([serves::CAPABILITY])
+        .chain([groups::SERVES])
         .map(str::to_owned)
         .collect()
 }
@@ -1296,7 +1296,7 @@ fn describe_contract(
             capabilities.push(group.to_owned());
         }
     }
-    capabilities.push(serves::CAPABILITY.to_owned());
+    capabilities.push(groups::SERVES.to_owned());
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
