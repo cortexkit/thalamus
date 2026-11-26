@@ -68,12 +68,12 @@ opt-level = 3
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-subc-protocol = "=0.37.5"
+subc-protocol = "=0.37.11"
 subc-transport = "=0.18.0"
-subc-client-rs = "=0.41.7"
-subc-config = "=0.1.4"
+subc-client-rs = "=0.41.16"
+subc-config = "=0.1.12"
 subc-jsonc = "=0.1.3"
-subc-os = "=0.1.45"
+subc-os = "=0.1.54"
 # Claude Code's asynchronous compaction: compaction-provider is the gateway's contract
 # with Magic Context, and llm-runner defines the history reads and message tags the
 # gateway serves as the session's runner (the gateway assigns the tags itself).
@@ -185,7 +185,7 @@ tokio-stream = "0.1"
 # where the workflow disagrees with this table, or where the daemon source at this
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 #
-# The daemon at this commit is subc-daemon 0.49.3. Since 0.41.0 it carries a module's
+# The daemon at this commit is subc-daemon 0.53.0. Since 0.41.0 it carries a module's
 # containment (its process group and the hosted processes in it)
 # across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
 # `module.draining {reason, deadline_ms}` before every stop. The module's own
@@ -197,8 +197,8 @@ tokio-stream = "0.1"
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "d75217939217431306ac4065e168514a0f769463"
-subc-daemon = "0.50.18"
+rev = "7395729f98fdcae805350d179d44a3efdbcdd004"
+subc-daemon = "0.53.0"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,
