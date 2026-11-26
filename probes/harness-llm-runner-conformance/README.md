@@ -1,7 +1,7 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` (`tests/live.rs`) runs the
-`cortexkit-role-llm-runner-conformance = 0.17.55` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.17.94` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.3.2** server, or, with `KIT_HOST=claude-code`, on real Claude
 Code **2.1.332** (see [Claude Code](#claude-code)), or, with `KIT_HOST=pi`, on real
@@ -11,7 +11,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.8.45`) and consumes
+production workspace (`cortexkit-role-llm-runner = 0.9.11`) and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.

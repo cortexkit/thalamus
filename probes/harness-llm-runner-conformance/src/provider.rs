@@ -64,10 +64,6 @@ fn http_body(response: &[u8]) -> Result<(bool, Vec<u8>), Box<dyn std::error::Err
 /// the provider to answer with verbatim. Shared with the test rig's media fixtures.
 pub const MCP_RESULT: &str = "conformance_mcp_result";
 
-async fn tool(arguments: Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(post("/tool", &arguments).await?.1)
-}
-
 /// Correlation ids from this one up carry the tools provider's own `catalog.update`
 /// requests, the id less this base being the capability version the request installs.
 /// They sit far above the ids the provider uses for its other channel-0 requests.
@@ -578,8 +574,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     "conformance_echo" | "conformance_fork_unmarked" | "conformance_fork_unlisted"
                 )
             ) {
-                match tool(json!({"native_call":body,"bind":bind,"provider":id})).await {
-                    Ok(result) => scripted_tool_result(result),
+                match post(
+                    "/tool",
+                    &json!({"native_call":body,"bind":bind,"provider":id}),
+                )
+                .await
+                {
+                    Ok((false, result)) if result["cut_off"] == true => {
+                        // Send Goodbye on the channel that carried the call without answering
+                        // its correlation id. The provider connection stays open.
+                        let goodbye = Frame::build(
+                            FrameType::Goodbye,
+                            Flags::new(false, Priority::Passive, false),
+                            request.header.channel,
+                            request.header.epoch,
+                            0,
+                            Vec::new(),
+                        )
+                        .unwrap();
+                        let _ = write_frame(&mut *writer.lock().await, &goodbye).await;
+                        return;
+                    }
+                    Ok((false, result)) if result["code"] == "scripted_tool_error" => {
+                        ty = FrameType::Error;
+                        result
+                    }
+                    Ok((_, result)) => scripted_tool_result(result),
                     Err(error) => {
                         json!({"content":[{"type":"text","text":error.to_string()}],"isError":true})
                     }

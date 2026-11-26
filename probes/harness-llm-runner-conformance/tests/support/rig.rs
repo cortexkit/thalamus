@@ -18,7 +18,7 @@ mod restart;
 mod step_events;
 use cortexkit_role_llm_runner_conformance::{
     Capability, LlmRunnerSubject, ModelRequestObservation, RunnerRoute as _, Script, ScriptedPart,
-    ScriptedTurn, ToolResultLimitObservation, ToolResultObservation,
+    ScriptedToolOutcome, ScriptedTurn, ToolResultLimitObservation, ToolResultObservation,
 };
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Map, Value};
@@ -2499,6 +2499,24 @@ impl LlmRunnerSubject for Subject {
             .get(&arguments.to_string())
             .copied()
             .unwrap_or(0)
+    }
+    async fn set_scripted_tool_outcome(
+        &self,
+        session: &str,
+        arguments: &Value,
+        outcome: ScriptedToolOutcome,
+    ) -> Result<(), HarnessError> {
+        if !matches!(
+            outcome,
+            ScriptedToolOutcome::ProviderError { .. } | ScriptedToolOutcome::CutOff
+        ) {
+            return Err(HarnessError::new("unsupported scripted tool outcome"));
+        }
+        self.model.shared.0.lock().unwrap().tool_outcomes.insert(
+            (native::bound_name(session), arguments.to_string()),
+            outcome,
+        );
+        Ok(())
     }
     async fn await_tool_call(&self, arguments: &Value) -> Result<(), HarnessError> {
         tokio::time::timeout(Duration::from_secs(60), async {

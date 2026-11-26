@@ -1,5 +1,7 @@
+use cortexkit_role_llm_runner::errors::tool_result_reasons::OUTCOME_UNKNOWN;
 use cortexkit_role_llm_runner_conformance::{
-    ModelRequestObservation, Script, ScriptedPart, ScriptedToolCall, ScriptedTurn, ScriptedUsage,
+    ModelRequestObservation, ModelToolResultObservation, Script, ScriptedPart, ScriptedToolCall,
+    ScriptedToolOutcome, ScriptedTurn, ScriptedUsage,
 };
 use serde_json::{json, Value};
 use std::{
@@ -7,6 +9,7 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
+use thalamus_harness_module::native_tools::Outcome;
 #[path = "user_commands.rs"]
 mod user_commands;
 pub use user_commands::UserCommandScript;
@@ -32,6 +35,8 @@ pub struct State {
     pub sessions: BTreeMap<String, String>,
     pub scripts: BTreeMap<String, Script>,
     pub calls: BTreeMap<String, ScriptedToolCall>,
+    /// One-shot replies keyed by the bound session name and serialized arguments.
+    pub tool_outcomes: BTreeMap<(String, String), ScriptedToolOutcome>,
     pub counts: BTreeMap<String, usize>,
     pub released: Vec<String>,
     pub requests: Vec<Value>,
@@ -351,8 +356,7 @@ pub fn capped(turn: &ScriptedTurn, cap: Option<u64>) -> (ScriptedTurn, bool) {
     (ScriptedTurn::new(parts).with_usage(usage), true)
 }
 
-/// What each model request for `session` carried: its output cap and the names of the
-/// tools it offered, in the order the model received them.
+/// What each model request for `session` carried, in the order the model received it.
 pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation> {
     let Some(model) = state.sessions.get(session) else {
         return Vec::new();
@@ -395,6 +399,7 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
             texts(&request["system"], &mut rendered);
             texts(&request["messages"], &mut rendered);
             let mut observation = ModelRequestObservation::new(tools).with_rendered(rendered);
+            observation.tool_results = model_tool_results(request);
             // The texts the request carried with system authority: Anthropic's `system`,
             // and system or developer messages on the OpenAI-compatible protocol. A system
             // message carrying the provider's clearing marker (`clear_at:
@@ -446,6 +451,70 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
             }
         })
         .collect()
+}
+
+/// Read result messages from Chat Completions and result blocks from Anthropic Messages.
+fn model_tool_results(request: &Value) -> Vec<ModelToolResultObservation> {
+    let mut results = Vec::new();
+    for message in request["messages"].as_array().into_iter().flatten() {
+        if message["role"] == "tool" {
+            if let Some(id) = message["tool_call_id"].as_str() {
+                results.push(model_tool_result(id, None, &message["content"]));
+            }
+        } else if message["role"] == "user" {
+            for block in message["content"].as_array().into_iter().flatten() {
+                if block["type"] == "tool_result" {
+                    if let Some(id) = block["tool_use_id"].as_str() {
+                        results.push(model_tool_result(
+                            id,
+                            Some(block["is_error"] == true),
+                            &block["content"],
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    results
+}
+
+fn model_tool_result(
+    id: &str,
+    is_error: Option<bool>,
+    content: &Value,
+) -> ModelToolResultObservation {
+    let parts: Vec<_> = match content {
+        Value::String(text) => vec![text.as_str()],
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut rendered_error = false;
+    let mut code = None;
+    // Chat Completions has no native error flag. The host can render a failed call as
+    // error text or as the JSON outcome from the runner. Do not alter the observed text.
+    for text in &parts {
+        let unprefixed = text.strip_prefix("Error: ");
+        rendered_error |= unprefixed.is_some();
+        let text = unprefixed.unwrap_or(text);
+        let (failed, reason) = match serde_json::from_str::<Outcome>(text) {
+            Ok(Outcome::Completed { .. }) => (false, None),
+            Ok(Outcome::OutcomeUnknown { .. }) => (true, Some(OUTCOME_UNKNOWN.to_owned())),
+            Ok(Outcome::ProviderError { code, .. }) => (true, Some(code)),
+            Ok(_) => (true, None),
+            Err(_) if text == "The connection to the tool provider closed during the call. Its outcome is unknown; check its effects before repeating it." => {
+                (true, Some(OUTCOME_UNKNOWN.to_owned()))
+            }
+            Err(_) => (false, None),
+        };
+        rendered_error |= failed;
+        code = code.or(reason);
+    }
+    let is_error = is_error.unwrap_or(rendered_error);
+    ModelToolResultObservation::new(id, is_error, code.filter(|_| is_error), parts.concat())
 }
 
 pub fn select<'a>(script: &'a Script, request: &Value) -> Result<&'a ScriptedTurn, String> {
@@ -839,6 +908,30 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         *state.counts.entry(key.clone()).or_default() += 1;
         call_yield::received(&mut state, &key, &body);
         shared.1.notify_all();
+        if let Some(session) = body["bind"]["identity"]["session"].as_str() {
+            if let Some(outcome) = state
+                .tool_outcomes
+                .remove(&(session.to_owned(), key.clone()))
+            {
+                let answer = match outcome {
+                    ScriptedToolOutcome::ProviderError { message } => {
+                        json!({"code":"scripted_tool_error","message":message})
+                    }
+                    ScriptedToolOutcome::CutOff => json!({"cut_off":true}),
+                    _ => unreachable!("unsupported scripted tool outcome"),
+                };
+                drop(state);
+                let _ = request.respond(
+                    tiny_http::Response::from_string(answer.to_string())
+                        .with_status_code(409)
+                        .with_header(
+                            tiny_http::Header::from_bytes("Content-Type", "application/json")
+                                .unwrap(),
+                        ),
+                );
+                return;
+            }
+        }
         if let Some(answer) = held::first(&mut state, &body) {
             Ok((answer.to_string(), "application/json"))
         } else {
@@ -1180,6 +1273,66 @@ fn anthropic_codec_reports_every_scripted_count_and_keeps_part_order() {
 }
 
 #[test]
+fn model_observations_report_native_tool_results_in_request_order() {
+    let mut state = State::default();
+    state.sessions.insert("observed".into(), "script-0".into());
+    state.requests.push(json!({"model":"script-0","messages":[
+        {"role":"user","content":"start"}
+    ]}));
+    let route_lost = "The connection to the tool provider closed during the call. Its outcome is unknown; check its effects before repeating it.";
+    let rendered_error = format!("Error: {route_lost}");
+    let provider_error = json!({"outcome":"provider_error","code":"unavailable_fixture",
+        "message":"provider refused this call","detail":null})
+    .to_string();
+    state.requests.push(json!({"model":"script-0","messages":[
+        {"role":"assistant","tool_calls":[{"id":"just-a-call"}]},
+        {"role":"tool","tool_call_id":"chat-cutoff","content":rendered_error},
+        {"role":"tool","tool_call_id":"chat-error","content":provider_error}
+    ]}));
+    let cutoff = json!({"outcome":"outcome_unknown","code":"provider_route_closed", "message":"the call may have run"}).to_string();
+    state.requests.push(json!({"model":"script-0","messages":[
+        {"role":"user","content":[
+            {"type":"text","text":"not a result"},
+            {"type":"tool_result","tool_use_id":"messages-ok","content":"finished"},
+            {"type":"tool_result","tool_use_id":"messages-cutoff","is_error":true,
+                "content":[{"type":"text","text":cutoff}]}
+        ]}
+    ]}));
+
+    let observations = observations(&state, "observed");
+    assert!(observations[0].tool_results.is_empty());
+    assert_eq!(
+        observations[1].tool_results,
+        [
+            ModelToolResultObservation::new(
+                "chat-cutoff",
+                true,
+                Some("outcome_unknown".into()),
+                rendered_error
+            ),
+            ModelToolResultObservation::new(
+                "chat-error",
+                true,
+                Some("unavailable_fixture".into()),
+                provider_error
+            ),
+        ]
+    );
+    assert_eq!(
+        observations[2].tool_results,
+        [
+            ModelToolResultObservation::new("messages-ok", false, None, "finished"),
+            ModelToolResultObservation::new(
+                "messages-cutoff",
+                true,
+                Some("outcome_unknown".into()),
+                cutoff
+            ),
+        ]
+    );
+}
+
+#[test]
 fn anthropic_reasoning_is_a_breakdown_of_output_tokens() {
     for reasoning in [None, Some(7)] {
         let mut usage = cortexkit_role_llm_runner_conformance::ScriptedUsage::new(11, 101, 7, 13);
@@ -1265,6 +1418,39 @@ fn loopback_model_survives_idle_windows_and_executes_scripted_tool_results() {
     );
     assert_eq!(model.shared.0.lock().unwrap().counts[&args.to_string()], 1);
     assert_eq!(model.shared.0.lock().unwrap().requests.len(), 1);
+
+    let tool = |session: &str| {
+        post(
+            "/tool",
+            json!({"native_call":{"arguments":args},"bind":{"identity":{"session":session}}}),
+        )
+    };
+    for (outcome, expected) in [
+        (
+            ScriptedToolOutcome::ProviderError {
+                message: "scripted failure".into(),
+            },
+            json!({"code":"scripted_tool_error","message":"scripted failure"}),
+        ),
+        (ScriptedToolOutcome::CutOff, json!({"cut_off":true})),
+    ] {
+        model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .tool_outcomes
+            .insert(("idle".into(), args.to_string()), outcome);
+        assert!(tool("another-session").contains("exact-result"));
+        let reply = tool("idle");
+        assert!(reply.starts_with("HTTP/1.1 409"), "{reply}");
+        assert_eq!(
+            serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap(),
+            expected
+        );
+        assert!(tool("idle").contains("exact-result"));
+    }
+    assert_eq!(model.shared.0.lock().unwrap().counts[&args.to_string()], 7);
 }
 
 #[test]
