@@ -2456,6 +2456,9 @@ impl LlmRunnerSubject for Subject {
     fn model_finish_reason_source(&self) -> Option<&'static str> {
         Some("anthropic.messages")
     }
+    fn supports_tool_argument_prefixes(&self) -> bool {
+        true
+    }
     async fn model_invocations(&self, session: &str) -> Result<usize, HarnessError> {
         Ok(model::observations(&self.model.shared.0.lock().unwrap(), session).len())
     }
@@ -3249,7 +3252,7 @@ fn output_refs_shared_samples_keep_reply_text_parts_separate() {
     ]);
     let mut parts = std::collections::BTreeMap::<usize, String>::new();
     if output_refs_provider("output_refs_shared_samples-session") == Some(ANTHROPIC_PROVIDER) {
-        for (event, data) in model::anthropic_events(&turn, false) {
+        for (event, data) in model::anthropic_events(&turn, false, false) {
             if event == "content_block_delta" && data["delta"]["type"] == "text_delta" {
                 parts
                     .entry(data["index"].as_u64().unwrap() as usize)

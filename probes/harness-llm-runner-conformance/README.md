@@ -102,6 +102,31 @@ prefix, `tests/support/shown.rs`). A part no request has shown yet, such as a ru
 final reply, takes its number from `session.entries`, read over a route the daemon
 attests as `conformance-compaction`, as the session's compaction provider would read it.
 
+## Output bounds and cut tool arguments
+
+For llm-runner 0.10.1 §§9.3.1 and 14.7, run the selected host with:
+
+```sh
+KIT_CASES=cut_call_not_run,three_cut_steps_end_run,runner_enforced_cap,finish_reason_output_cap,finish_reason_provider_limit,max_output_tokens_caps_response \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
+The cut cases stream an unfinished JSON prefix and set a raw finish reason. The
+adapter classifies each host's native error text when it observes what the model
+received; it does not rewrite the request. `runner_enforced_cap` is N/A: the
+adapter has no route to a provider that does not accept a cap. The two finish
+cases use the normal provider-enforced cap and raw finish fixtures.
+`max_output_tokens_caps_response` also checks the cap on the wire and reported usage.
+The existing step-count cases are `max_steps_seals_pending_calls`,
+`max_steps_final_step_completes`, and `max_steps_submit_result_completes`.
+
+The complete-sibling assertion in `cut_call_not_run` has two host-forced gaps:
+Pi fails the entire batch after a length stop, and OpenCode's Chat Completions
+driver does not get a separate end marker for complete tool arguments. The
+ordinary OpenCode kit uses Anthropic Messages for these cases, not Chat
+Completions. Neither gap applies to `three_cut_steps_end_run`, which scripts no
+complete sibling.
+
 ## Step events and stop all
 
 The `step_events_*` fixtures enable session events and start a private NATS server,

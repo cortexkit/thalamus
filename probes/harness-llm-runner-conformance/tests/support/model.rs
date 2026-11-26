@@ -523,6 +523,14 @@ fn model_tool_result(
             Err(_) if message.is_some() && text == "this call may have run; check its effects before repeating it" => {
                 (true, Some(OUTCOME_UNKNOWN.to_owned()))
             }
+            // The real hosts use their own text for a length-cut call, not a wire
+            // error code. Report its observed meaning without changing that text.
+            Err(_) if text.contains("output token limit (stop reason: length) was reached before you could complete the arguments")
+                || text.contains("the response hit the output token limit, so its arguments may be truncated")
+                || (text.starts_with("<tool_use_error>InputValidationError:") && text.contains("could not be parsed as JSON")) =>
+            {
+                (true, Some(cortexkit_role_llm_runner::errors::tool_result_reasons::ARGUMENTS_INCOMPLETE.to_owned()))
+            }
             Err(_) => (false, None),
         };
         rendered_error |= failed;
@@ -591,14 +599,25 @@ pub fn chunks(turn: &ScriptedTurn, cut: bool) -> Vec<Value> {
             ScriptedPart::Text(text) => json!({"content":text}),
             ScriptedPart::Reasoning(text) => json!({"reasoning_content":text}),
             ScriptedPart::ToolCall(call) => {
-                let value = json!({"tool_calls":[{"index":tool_index,"id":id,"type":"function","function":{"name":call.tool,"arguments":call.arguments.to_string()}}]});
+                let args = turn
+                    .tool_argument_prefix(&call.tool_call_id)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| call.arguments.to_string());
+                let value = json!({"tool_calls":[{"index":tool_index,"id":id,"type":"function","function":{"name":call.tool,"arguments":args}}]});
                 tool_index += 1;
                 value
             }
         };
         chunks.push(json!({"id":"conformance","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":delta,"finish_reason":null}]}));
     }
-    let mut end = json!({"id":"conformance","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":{},"finish_reason":if cut {"length"} else if tool_index > 0 {"tool_calls"} else {"stop"}}]});
+    let reason = if cut {
+        "length"
+    } else {
+        turn.finish_reason
+            .as_deref()
+            .unwrap_or(if tool_index > 0 { "tool_calls" } else { "stop" })
+    };
+    let mut end = json!({"id":"conformance","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
     if let Some(usage) = &turn.usage {
         end["usage"] = json!({"prompt_tokens":usage.input_tokens,"completion_tokens":usage.output_tokens,"total_tokens":usage.input_tokens + usage.output_tokens,"prompt_tokens_details":{"cached_tokens":usage.cache_read_tokens}});
     }
@@ -648,7 +667,11 @@ fn stop_reason(turn: &ScriptedTurn, cut: bool, tools: bool) -> &str {
 /// uncached input and the cache reads and writes are separate counts on
 /// `message_start`, and `output_tokens` comes on `message_delta`. A turn without usage
 /// reports zero input and output, the fields the protocol requires.
-pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Value)> {
+pub fn anthropic_events(
+    turn: &ScriptedTurn,
+    cut: bool,
+    close_incomplete: bool,
+) -> Vec<(&'static str, Value)> {
     let mut usage = json!({"input_tokens": 0, "output_tokens": 0});
     let mut output = 0;
     if let Some(scripted) = &turn.usage {
@@ -661,7 +684,15 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
     )];
     let mut tools = false;
     let ids = wire_call_ids(turn);
-    for (index, part) in turn.parts.iter().enumerate() {
+    // An incomplete tool block has no end marker. Send any completed sibling
+    // blocks first so that the unfinished block can be the last one in the stream.
+    let has_prefix = |part: &ScriptedPart| {
+        matches!(part,
+        ScriptedPart::ToolCall(call) if turn.tool_argument_prefix(&call.tool_call_id).is_some())
+    };
+    let mut parts: Vec<_> = turn.parts.iter().zip(&ids).collect();
+    parts.sort_by_key(|(part, _)| has_prefix(part));
+    for (index, (part, id)) in parts.into_iter().enumerate() {
         let (block, deltas) = match part {
             ScriptedPart::Text(text) => (
                 json!({"type":"text","text":""}),
@@ -677,9 +708,9 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
             ScriptedPart::ToolCall(call) => {
                 tools = true;
                 (
-                    json!({"type":"tool_use","id":ids[index],"name":call.tool,"input":{}}),
+                    json!({"type":"tool_use","id":id,"name":call.tool,"input":{}}),
                     vec![
-                        json!({"type":"input_json_delta","partial_json":call.arguments.to_string()}),
+                        json!({"type":"input_json_delta","partial_json":turn.tool_argument_prefix(&call.tool_call_id).map(str::to_owned).unwrap_or_else(|| call.arguments.to_string())}),
                     ],
                 )
             }
@@ -694,10 +725,12 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
                 json!({"type":"content_block_delta","index":index,"delta":delta}),
             ));
         }
-        events.push((
-            "content_block_stop",
-            json!({"type":"content_block_stop","index":index}),
-        ));
+        if close_incomplete || !has_prefix(part) {
+            events.push((
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":index}),
+            ));
+        }
     }
     let mut output_usage = json!({"output_tokens": output});
     if let Some(reasoning) = turn.usage.as_ref().and_then(|usage| usage.reasoning_tokens) {
@@ -797,7 +830,8 @@ fn catalog_capabilities(shared: &Shared, body: &Value) -> Result<(String, &'stat
 }
 
 fn serve(mut request: tiny_http::Request, shared: Shared) {
-    let claude_code = super::host::Host::selected() == super::host::Host::ClaudeCode;
+    let host = super::host::Host::selected();
+    let claude_code = host == super::host::Host::ClaudeCode;
     let mut bytes = Vec::new();
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -1039,7 +1073,12 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             // Claude Code's gateway to `/v1/messages?beta=true`.
             let path = request.url().split('?').next().unwrap_or_default();
             if path.ends_with("/messages") {
-                for (event, mut data) in anthropic_events(turn, cut) {
+                // Pi and Claude Code use the malformed JSON bytes even with a block
+                // stop. OpenCode needs the missing marker to distinguish a cut block
+                // from a complete sibling on Messages.
+                for (event, mut data) in
+                    anthropic_events(turn, cut, host != super::host::Host::OpenCode2)
+                {
                     if event == "message_start" && claude_code {
                         claude_code_answer(&mut data["message"], &model);
                     }
@@ -1215,7 +1254,7 @@ fn calls_of_one_answer_sharing_an_id_go_out_under_distinct_ids() {
         })
         .collect();
     assert_eq!(openai, [json!("same"), json!("same-2"), json!("same-2-2")]);
-    let anthropic: Vec<Value> = anthropic_events(&turn, false)
+    let anthropic: Vec<Value> = anthropic_events(&turn, false, false)
         .iter()
         .filter(|(event, data)| {
             *event == "content_block_start" && data["content_block"]["type"] == "tool_use"
@@ -1242,7 +1281,7 @@ fn anthropic_codec_reports_every_scripted_count_and_keeps_part_order() {
     turn = turn.with_usage(cortexkit_role_llm_runner_conformance::ScriptedUsage::new(
         11, 101, 7, 13,
     ));
-    let events = anthropic_events(&turn, false);
+    let events = anthropic_events(&turn, false, false);
     let start = &events[0].1["message"]["usage"];
     assert_eq!(
         (
@@ -1400,7 +1439,7 @@ fn anthropic_reasoning_is_a_breakdown_of_output_tokens() {
             usage = usage.with_reasoning_tokens(reasoning);
         }
         let turn = ScriptedTurn::new(vec![ScriptedPart::Text("answer".into())]).with_usage(usage);
-        let events = anthropic_events(&turn, false);
+        let events = anthropic_events(&turn, false, false);
         let terminal = &events
             .iter()
             .find(|(name, _)| *name == "message_delta")
@@ -1536,7 +1575,7 @@ fn a_capped_request_gets_a_cut_answer_reporting_at_most_the_cap() {
 #[test]
 fn claude_code_answers_have_distinct_ids_and_the_requested_model() {
     let start = |turn: &ScriptedTurn| {
-        let (_, mut data) = anthropic_events(turn, false).remove(0);
+        let (_, mut data) = anthropic_events(turn, false, false).remove(0);
         claude_code_answer(&mut data["message"], "claude-opus-5-script-7");
         data["message"].clone()
     };
@@ -1545,4 +1584,44 @@ fn claude_code_answers_have_distinct_ids_and_the_requested_model() {
     assert_ne!(first["id"], second["id"]);
     assert!(first["id"].as_str().unwrap().starts_with("msg_"));
     assert_eq!(first["model"], "claude-opus-5-script-7");
+}
+
+#[test]
+fn output_limit_scripts_preserve_the_argument_prefix_and_the_complete_sibling() {
+    let call = |id: &str| {
+        ScriptedPart::ToolCall(cortexkit_role_llm_runner_conformance::ScriptedToolCall {
+            tool_call_id: id.into(),
+            tool: "conformance_echo".into(),
+            arguments: json!({"marker":"x"}),
+            result: json!({"ok":true}),
+            hold: false,
+        })
+    };
+    let prefix = "{\"marker\":\"x\"";
+    let turn = ScriptedTurn::new(vec![call("cut"), call("complete")])
+        .with_tool_argument_prefix("cut", prefix)
+        .with_finish_reason("max_tokens");
+    let events = anthropic_events(&turn, false, false);
+    assert_eq!(events[1].1["content_block"]["id"], "complete");
+    assert_eq!(events[3].0, "content_block_stop");
+    assert_eq!(events[4].1["content_block"]["id"], "cut");
+    assert_eq!(events[5].1["delta"]["partial_json"], prefix);
+    assert_eq!(events[6].1["delta"]["stop_reason"], "max_tokens");
+    let events = anthropic_events(&turn, false, true);
+    assert_eq!(events[6].0, "content_block_stop");
+    assert_eq!(events[6].1["index"], 1);
+}
+
+#[test]
+fn output_limit_observations_recognize_native_error_text_without_rewriting_it() {
+    for text in [
+        "The tool call was not executed because the output token limit (stop reason: length) was reached before you could complete the arguments.",
+        "Tool call \"echo\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+        "<tool_use_error>InputValidationError: echo was called with input that could not be parsed as JSON.</tool_use_error>",
+    ] {
+        let result = model_tool_result("cut", Some(true), &json!(text));
+        assert!(result.is_error);
+        assert_eq!(result.code.as_deref(), Some("arguments_incomplete"));
+        assert_eq!(result.text, text);
+    }
 }
