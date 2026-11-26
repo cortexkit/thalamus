@@ -35,6 +35,7 @@ pub(super) mod plan_view_record;
 mod plugin_loader;
 mod plugin_loader_versions;
 mod promote;
+mod read_tool;
 mod say_live;
 mod sealed_launch;
 mod send_answers_early;

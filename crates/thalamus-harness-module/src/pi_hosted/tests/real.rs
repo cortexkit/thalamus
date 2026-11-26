@@ -15,6 +15,7 @@ mod host_unavailable;
 mod on_demand;
 mod on_demand_restart;
 mod plan_view;
+mod read_tool;
 mod say_live;
 mod send_answers_early;
 mod shared_groups;

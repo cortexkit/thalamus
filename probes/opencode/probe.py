@@ -217,6 +217,18 @@ class Mock(BaseHTTPRequestHandler):
                 answer["choices"][0]["finish_reason"] = "tool_calls"
             else:
                 answer["choices"][0]["message"]["content"] = "Done."
+        elif "READ_TOOL_SAMPLE" in text:
+            answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
+            for read_id, path in [("call_read_0", "src/search.rs"), ("call_read_1", "missing.rs")]:
+                if read_id not in answered:
+                    answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                        "tool_calls": [{"id": read_id, "type": "function", "function": {
+                            "name": "read", "arguments": json.dumps({
+                                "path": path, "startLine": 167, "endLine": 169})}}]}
+                    answer["choices"][0]["finish_reason"] = "tool_calls"
+                    break
+            else:
+                answer["choices"][0]["message"]["content"] = "Done."
         elif "TWO_TOOLS" in asked:
             # Two calls in the current turn, followed by an ordinary model answer:
             # the next request must include both tool results.

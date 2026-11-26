@@ -26,6 +26,7 @@ use std::{
 type Tools = Vec<(String, Vec<String>)>;
 type WithdrawReplies = BTreeMap<String, VecDeque<Result<Value, Outcome>>>;
 type ToolErrors = BTreeMap<(String, String), VecDeque<Outcome>>;
+type InputReplies = BTreeMap<(String, String), Vec<(Value, Result<Value, Outcome>)>>;
 
 /// A tool provider that answers every `tool.catalog` with the tools the composition
 /// lists for it, so a plan's fetch always agrees with the plan unless a test says
@@ -47,6 +48,8 @@ pub struct FakeProvider {
     pub command_replies: Mutex<BTreeMap<String, Value>>,
     /// Model-facing replies keyed by the provider module and native tool name.
     pub tool_replies: Mutex<BTreeMap<(String, String), Value>>,
+    /// Replies for exact tool inputs, before falling back to `tool_replies`.
+    pub tool_replies_by_input: Mutex<InputReplies>,
     /// Scripted dispatch errors, delivered after the tool gate permits the reply.
     pub tool_errors: Mutex<ToolErrors>,
     /// Requests dropped by the fake transport before the provider receives them.
@@ -365,12 +368,21 @@ impl Route for FakeRoute {
                 .unwrap_or_else(|| json!({"items": []})));
         }
         if let Some(reply) = body["name"].as_str().and_then(|name| {
-            self.provider
-                .tool_replies
-                .lock()
-                .unwrap()
-                .get(&(self.module.clone(), name.to_owned()))
-                .cloned()
+            let key = (self.module.clone(), name.to_owned());
+            let replies = self.provider.tool_replies_by_input.lock().unwrap();
+            replies
+                .get(&key)
+                .and_then(|replies| replies.iter().find(|(input, _)| input == arguments))
+                .map(|(_, reply)| reply.clone())
+                .or_else(|| {
+                    self.provider
+                        .tool_replies
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .cloned()
+                        .map(Ok)
+                })
         }) {
             if let Some(refusal) = self.major_refusal(&body) {
                 return Err(refusal);
@@ -414,7 +426,7 @@ impl Route for FakeRoute {
                 }
                 return Err(error);
             }
-            return Ok(reply);
+            return reply;
         }
         let gate = self.provider.catalog_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
