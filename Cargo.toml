@@ -138,7 +138,7 @@ cortexkit-lease = "0.1.2"
 # cortexkit-store-types dependency and its data-directory helper; the module
 # already resolves its own data directory from the daemon's descriptor.
 # 0.3.5 makes log directories and files owner-only on Windows as well as Unix.
-cortexkit-log = { version = "0.3.5", default-features = false }
+cortexkit-log = { version = "0.3.7", default-features = false }
 # The emission API. cortexkit-log installs the subscriber; call sites use `tracing`
 # directly, so it is a direct dependency here rather than a re-export.
 tracing = "0.1"
