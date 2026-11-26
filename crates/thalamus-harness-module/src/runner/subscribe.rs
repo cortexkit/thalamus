@@ -1548,6 +1548,11 @@ fn record_canonical(
                     .unwrap_or("error");
                 let mut finished = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
                     "outcome":outcome,"output_bytes":event["output_bytes"].as_u64().unwrap_or(0)});
+                if harness == crate::pi_head::HARNESS {
+                    if let Some(cause) = tx.cut_cause_of(mid, call)? {
+                        super::cut_steps::annotate_finish(&mut finished, &cause);
+                    }
+                }
                 if let Some(key) = &call_key {
                     finished["call_key"] = json!(key);
                 }

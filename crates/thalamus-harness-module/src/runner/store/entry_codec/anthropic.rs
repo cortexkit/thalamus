@@ -132,6 +132,38 @@ impl EntryCodec for Anthropic {
             .and_then(tool_ref)
     }
 
+    fn length_calls<'a>(&self, value: &'a Value) -> super::LengthCalls<'a> {
+        let mut calls = super::LengthCalls::default();
+        for block in value["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "tool_use")
+        {
+            calls.has_tools = true;
+            if block["input"]["__unparsedToolInput"].is_object() {
+                calls.waiting.extend(block["id"].as_str());
+            }
+        }
+        calls
+    }
+
+    fn incomplete_results<'a>(&self, value: &'a Value) -> Vec<&'a str> {
+        value["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "tool_result" && block["is_error"] == true)
+            .filter(|block| {
+                crate::runner::tool_calls::result_text(block).is_some_and(|text| {
+                    text.starts_with("<tool_use_error>InputValidationError:")
+                        && text.contains("could not be parsed as JSON")
+                })
+            })
+            .filter_map(|block| block["tool_use_id"].as_str())
+            .collect()
+    }
+
     fn tool_call_at(&self, value: &Value, position: usize) -> Option<super::ToolCallRef> {
         blocks(value)
             .into_iter()

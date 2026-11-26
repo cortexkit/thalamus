@@ -144,6 +144,7 @@ pub(crate) struct HeadTools {
     unnamed: notices::Unnamed,
     /// The harness served by a lane whose interrupting sends fence new calls.
     interrupts_fenced: std::sync::OnceLock<&'static str>,
+    loops: loops::ToolLoops,
 }
 
 impl HeadTools {
@@ -171,6 +172,7 @@ impl HeadTools {
             calling: Arc::default(),
             unnamed: Arc::default(),
             interrupts_fenced: std::sync::OnceLock::new(),
+            loops: Default::default(),
         });
         tools.resume();
         tools.keep_letting_go();
@@ -274,6 +276,7 @@ impl HeadTools {
                 lanes.remove(&session).map(|frozen| frozen.lane.clone())
             };
             if let Some(lane) = lane {
+                self.loops.forget(&reference);
                 self.away.forget(&session);
                 lane.close().await;
             }
@@ -321,7 +324,9 @@ impl HeadTools {
     /// after a verified plan change, new tools run and dropped ones don't.
     pub(crate) fn forget(&self, session: &str) {
         // A call still running in the lane keeps it until the call ends ([`CallLanes`]).
-        self.lanes.lock().unwrap().remove(session);
+        if let Some(frozen) = self.lanes.lock().unwrap().remove(session) {
+            self.loops.forget(&frozen.reference);
+        }
         self.modes.lock().unwrap().remove(session);
     }
 
@@ -599,6 +604,13 @@ impl HeadTools {
                 return Err(reason);
             }
         };
+        let loop_ticket = match self.begin_loop_call(reference, &tool, &value["args"], None) {
+            Ok(ticket) => ticket,
+            Err(reply) => {
+                self.unclaim(&running_key, &settled, &answer, reply.clone());
+                return Ok(reply);
+            }
+        };
         let transport = self.transport.clone();
         let running = self.running.clone();
         let runner = self.runner.clone();
@@ -641,6 +653,9 @@ impl HeadTools {
                 Outcome::UpgradeCutoff => crate::runner::daemon_upgrade::unknown(),
                 other => json!(other),
             };
+            if let Some(ticket) = loop_ticket {
+                ticket.answered(Some(&result));
+            }
             let _ = settled.send(Some(json!({"result": result})));
             late_ready.notify_one();
             // The host collects the answer with its next request; one it never asks for
@@ -786,7 +801,9 @@ enum Admitted {
 }
 
 mod durable;
+mod loops;
 pub(crate) use durable::withdraw_retiring_calls;
+pub(crate) use loops::NEVER_EXECUTED;
 mod notices;
 #[cfg(test)]
 mod tests;

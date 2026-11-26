@@ -1240,6 +1240,20 @@ impl Tx<'_> {
         Ok(())
     }
     /// Queue a durable stream event; it is written with the rest of this transaction.
+    pub(super) fn annotate_cut_control(&mut self, mid: &str, id: &str, cause: &str) {
+        for control in &mut self.events {
+            let Some(event) = control.get_mut("event") else {
+                continue;
+            };
+            if event["type"] == "tool_finished"
+                && event["mid"] == mid
+                && event["tool_call_id"] == id
+            {
+                super::cut_steps::annotate_finish(event, cause);
+            }
+        }
+    }
+
     pub fn event(&mut self, event: Value) {
         self.events.push(event);
     }

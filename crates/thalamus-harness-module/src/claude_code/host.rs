@@ -3300,6 +3300,52 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 ));
             }
         }
+        let incomplete = request.sent["messages"].as_array().and_then(|messages| {
+            let last = messages.iter().rfind(|entry| entry["role"] != "system")?;
+            let codec = crate::runner::store::entry_codec::for_harness(super::HARNESS).ok()?;
+            codec.incomplete_results(last).into_iter().next()
+        });
+        if incomplete.is_some() || super::gateway::fresh_result(request.sent).is_some() {
+            // The journal, not the gateway's rendered request, proves the preceding
+            // reply ended at length with an incomplete call. Claude Code can send the
+            // next request before its tool-result row is visible to the journal reader.
+            let deadline = Instant::now() + JOURNAL_WAIT;
+            loop {
+                self.sync(&session).await;
+                let Some(id) = incomplete else { break };
+                match runner.cut_result_seen(session_ref, id) {
+                    Ok(true) => break,
+                    Ok(false) if Instant::now() >= deadline => break,
+                    Ok(false) => tokio::time::sleep(KEY_POLL).await,
+                    Err(error) => return unavailable(&error.message),
+                }
+            }
+            let cut = match runner.step_limits(session_ref) {
+                Ok(cut) => cut,
+                Err(error) => return unavailable(&error.message),
+            };
+            if cut["tool_loop"] == true {
+                return RenderPlan::HeldForSelection {
+                    reason: cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP,
+                    why: "the runner ended the run before repeating the tool call".into(),
+                };
+            }
+            if cut["three_cuts"] == true {
+                let Some(run) = cut["run_id"].as_str() else {
+                    return unavailable("the cut step has no run");
+                };
+                if let Err(error) = runner.end_guarded_run(
+                    session_ref,
+                    run,
+                    cortexkit_role_llm_runner::errors::provider_codes::OUTPUT_LIMIT,
+                ) {
+                    return unavailable(&error.message);
+                }
+                return RenderPlan::HeldAtOutputCap(
+                    "three consecutive steps ended at the output limit with incomplete tool arguments".into(),
+                );
+            }
+        }
         // A request must go to the model, and at the effort, its run selected: the mod's
         // hook sets them, and falls back to Claude Code's own when it can't read them.
         let selection = session
@@ -3464,6 +3510,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             super::gateway::TOOLS_MISMATCH,
             super::gateway::MAX_STEPS_REACHED,
             super::gateway::OUTPUT_LIMIT_REACHED,
+            cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP,
         ]
         .contains(&reason)
         {

@@ -850,6 +850,7 @@ impl Endpoint {
                 if path != shim_v4::PI_TOOLS_CANCEL
                     && answer.is_object()
                     && answer["pending"] != true
+                    && answer["step_asks"].is_null()
                 {
                     let fresh = (!self
                         .answered
@@ -1066,26 +1067,22 @@ impl Endpoint {
         // that can't be taken in refuses the request, which never goes out without it.
         // While an adopted Pi's handoffs are still being settled the request waits instead
         // (`503 recovering`), as every other request of that Pi does.
-        let frozen = self
-            .runner
-            .run_limits(reference)
-            .map_err(|_| "shim_unavailable")?;
-        let limited = frozen.max_steps.is_some() || frozen.max_output_tokens.is_some();
         let request_id = value["request_id"].as_str();
-        match self.take_in_for(reference, !limited, request_id).await {
+        match self.take_in_for(reference, false, request_id).await {
             Ok(()) => {}
             Err(crate::pi_head::RECOVERING) => return Err(crate::pi_head::RECOVERING),
             Err(reason) => return Ok(json!({"refused": reason})),
         }
         phases.mark("bring_in");
-        let limits = if limited {
-            self.runner
-                .pi_step_limits(reference)
-                .map_err(|_| "shim_unavailable")?
-        } else {
-            Value::Null
-        };
-        let refused = if limits["cut"] == true {
+        let limits = self
+            .runner
+            .pi_step_limits(reference)
+            .map_err(|_| "shim_unavailable")?;
+        let three_cuts = limits["three_cuts"] == true;
+        let tool_loop = limits["tool_loop"] == true;
+        let refused = if tool_loop {
+            Some(cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP)
+        } else if three_cuts || limits["cut"] == true {
             Some(crate::runner::run_params::OUTPUT_LIMIT_REACHED)
         } else if limits["reached"] == true {
             Some(crate::runner::run_params::MAX_STEPS_REACHED)
@@ -1101,14 +1098,30 @@ impl Endpoint {
                 .map_err(|_| "shim_unavailable")?
                 .ok_or("session_missing")?;
             if let Some(run) = limits["run_id"].as_str() {
-                if self.runner.keep_pi_limit_stop(reference, run, refused)? {
+                if tool_loop {
+                    self.host
+                        .stop_past_limit(&record.key, &SessionId(session.into()));
+                } else if three_cuts {
+                    if self
+                        .runner
+                        .end_guarded_run(
+                            reference,
+                            run,
+                            cortexkit_role_llm_runner::errors::provider_codes::OUTPUT_LIMIT,
+                        )
+                        .map_err(|_| "shim_unavailable")?
+                    {
+                        self.host
+                            .stop_past_limit(&record.key, &SessionId(session.into()));
+                    }
+                } else if self.runner.keep_pi_limit_stop(reference, run, refused)? {
                     self.host
                         .stop_past_limit(&record.key, &SessionId(session.into()));
                 }
             }
             return Ok(json!({"refused": refused}));
         }
-        if limited {
+        {
             // A refused continuation did not send a request or any of its steers.
             match self.take_in_for(reference, true, request_id).await {
                 Ok(()) => {}

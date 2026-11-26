@@ -471,3 +471,67 @@ async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body()
     );
     rig.running.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs pinned OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_cut_call_continues_and_three_cut_steps_end_run() {
+    let rig = Rig::start("real-opencode2-length-cut-call").await;
+    for cuts in [1, 3] {
+        let binding = rig.binding(&format!("ses_lengthcut_calls{cuts}"));
+        let prompt = format!("OUTPUT_LIMIT_CALLS:{cuts}");
+        let mut send = json!({"prompt":prompt,"send_id":"cut-calls","model":model(),
+            "plan":plan(&["aft", "prefrontal-core"])});
+        if cuts == 1 {
+            send["generation"] = json!({"max_output_tokens":19});
+        }
+        let run = started(&rig, &binding, send).await;
+        let status = settle(&rig.runner, &binding, &run, 30).await;
+        if cuts == 1 {
+            assert_eq!(status["state"], "completed", "{status}");
+            assert_eq!(status["finish"], "stop", "{status}");
+        } else {
+            assert_eq!(status["state"], "error", "{status}");
+            if status["error"]["provider_code"] != "output_limit" {
+                let page = rig
+                    .call(&binding, "run.tool_calls", json!({"run_id":run}))
+                    .await;
+                let read = rig.call(&binding, "session.read", json!({})).await;
+                panic!("unexpected terminal error: {status}; calls: {page}; transcript: {read}");
+            }
+            assert_eq!(status["error"]["provider_code"], "output_limit", "{status}");
+            assert_eq!(status["error"]["class"], "permanent", "{status}");
+        }
+        let requests: Vec<_> = rig
+            .captures()
+            .into_iter()
+            .filter(|capture| capture["body"]["messages"].to_string().contains(&prompt))
+            .collect();
+        assert_eq!(
+            requests.len(),
+            if cuts == 1 { 2 } else { 3 },
+            "{requests:?}"
+        );
+        let page = rig
+            .call(&binding, "run.tool_calls", json!({"run_id":run}))
+            .await;
+        let calls = page["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), cuts, "{page}");
+        for (i, call) in calls.iter().enumerate() {
+            assert_eq!(call["outcome"], "not_executed", "{call}");
+            assert!(call.get("dispatched_to").is_none(), "{call}");
+            assert_eq!(
+                call["reason"].as_str(),
+                (cuts == 1 || i < 2).then_some("arguments_incomplete"),
+                "{call}"
+            );
+        }
+    }
+    assert!(rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, request)| request["name"] != "bash"));
+    rig.running.shutdown().await;
+}

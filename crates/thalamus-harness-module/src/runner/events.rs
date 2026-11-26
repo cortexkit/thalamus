@@ -3084,7 +3084,9 @@ impl Runner {
                             None,
                         ))
                     }
-                } else if cut_runs.contains(&run.run_id) {
+                } else if cut_runs.contains(&run.run_id)
+                    && mine.last().is_some_and(|row| row.tool_calls.is_empty())
+                {
                     Some(("completed".to_owned(), None))
                 } else {
                     let reply_outcome = outcome(
@@ -3290,7 +3292,9 @@ impl Runner {
                 if run.state == "context_ceiling" {
                     run.context_ceiling = ceiling.clone();
                 }
-                run.error = error.map(|e| serde_json::to_value(e).expect("run error is JSON"));
+                run.error = self
+                    .cut_native_error(session_ref, &session.lineage, run, error)?
+                    .map(|e| serde_json::to_value(e).expect("run error is JSON"));
                 if run.state == "error" && run.error.is_some() && !runner_made {
                     host_failed.insert(run.run_id.clone());
                 }

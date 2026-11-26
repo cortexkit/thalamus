@@ -289,8 +289,9 @@ out through anthropic-auth, which places it in the request it signs.
   no separate end-of-tool marker.
 - **Tool loops.** After 19 consecutive calls of the same tool with identical arguments
   (JSON object member order does not matter) and byte-identical results, the runner
-  stops before dispatching the 20th.
-  The run ends with `tool_loop`.
+  stops before dispatching the 20th and ends the run with `tool_loop`. It counts only
+  calls admitted after the previous result was known. Calls in the same batch or
+  calls that overlap do not build a streak.
 - **Uploads** (OpenCode 2). `session.upload_begin`, `_append`, `_status` and `_commit`
   stage a file for a send, verified by size and SHA-256 before it can be sent. A send's
   uploads go into its prompt as OpenCode's inline files, refused by name when the model's

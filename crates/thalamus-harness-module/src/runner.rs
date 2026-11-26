@@ -24,6 +24,7 @@ pub(crate) mod call_identity;
 mod call_records;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
+mod cut_steps;
 pub(crate) mod daemon_upgrade;
 #[cfg(test)]
 #[path = "runner/daemon_upgrade_tests.rs"]

@@ -267,3 +267,83 @@ async fn real_pi_run_limits_end_a_cut_answer_without_continuing() {
     );
     hosted.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, pinned Pi in PI_BIN, Node and python3"]
+async fn real_pi_cut_call_continues_and_three_cut_steps_end_run() {
+    for cuts in [1, 3] {
+        let (rig, hosted, owner) = limits_rig().await;
+        answer_tool(&rig);
+        let baseline = open_tests::captures(rig.mock.1).len();
+        let runner = open_tests::runner(&rig.f);
+        let request = send(
+            &format!("OUTPUT_LIMIT_CALLS:{cuts}"),
+            if cuts == 1 {
+                json!({"generation":{"max_output_tokens":19}})
+            } else {
+                json!({})
+            },
+        );
+        let run = open_tests::went_out(&runner, &owner, &request).await["run_id"].clone();
+        let status = ended(&runner, &owner, &run, 30).await;
+        if cuts == 1 {
+            assert_eq!(status["state"], "completed", "{status}");
+            assert_eq!(status["finish"], "stop", "{status}");
+        } else {
+            assert_eq!(status["state"], "error", "{status}");
+            assert_eq!(status["error"]["provider_code"], "output_limit", "{status}");
+            assert_eq!(status["error"]["class"], "permanent", "{status}");
+        }
+        let captures = open_tests::captures(rig.mock.1);
+        assert_eq!(
+            captures.len() - baseline,
+            if cuts == 1 { 2 } else { 3 },
+            "{captures:?}"
+        );
+        assert_no_tool_dispatch(&rig);
+        let page = open_tests::call_as(&runner, &owner, "run.tool_calls", json!({"run_id":run}))
+            .await
+            .unwrap();
+        let calls = page["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), cuts, "{page}");
+        for (i, call) in calls.iter().enumerate() {
+            assert_eq!(call["outcome"], "not_executed", "{call}");
+            assert!(call.get("dispatched_to").is_none(), "{call}");
+            assert_eq!(
+                call["reason"].as_str(),
+                (cuts == 1 || i < 2).then_some("arguments_incomplete"),
+                "{call}"
+            );
+        }
+        let reference = owner.session_ref().unwrap();
+        let store = open_tests::sqlite(&rig.f);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let finishes = loop {
+            let events = store.with_read(|db| {
+                db.prepare("SELECT event FROM harness_runner_subscribe_event WHERE session_ref=?1 ORDER BY wal_seq,sub_index")?
+                    .query_map([&reference], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()
+            }).unwrap();
+            let finishes: Vec<_> = events
+                .into_iter()
+                .filter_map(|event| {
+                    let event = serde_json::from_str::<Value>(&event).unwrap();
+                    (event["event"]["type"] == "tool_finished").then(|| event["event"].clone())
+                })
+                .collect();
+            if finishes.len() >= cuts || tokio::time::Instant::now() >= deadline {
+                break finishes;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(finishes.len(), cuts, "{finishes:?}");
+        for (index, event) in finishes.iter().enumerate() {
+            assert_eq!(event["outcome"], "denied", "{finishes:?}");
+            assert_eq!(
+                event["reason"].as_str(),
+                (cuts == 1 || index < 2).then_some("arguments_incomplete"),
+                "{finishes:?}"
+            );
+        }
+        hosted.shutdown().await;
+    }
+}

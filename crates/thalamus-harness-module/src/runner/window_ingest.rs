@@ -822,12 +822,13 @@ impl Runner {
                             }
                     },
                 );
-                for (((message, assigned), owner), fresh) in batch
+                for ((((message, assigned), owner), fresh), decoded) in batch
                     .messages
                     .iter()
                     .zip(&assigned)
                     .zip(&owners)
                     .zip(&fresh)
+                    .zip(&decoded)
                 {
                     tx.clear_live_message(&message.mid)?;
                     if !fresh {
@@ -856,6 +857,15 @@ impl Runner {
                         &session.registrations,
                     ) {
                         closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
+                    }
+                    if !batch.historical {
+                        super::cut_steps::record(
+                            tx,
+                            &session.lineage,
+                            owner,
+                            &message.mid,
+                            decoded,
+                        )?;
                     }
                     if session.harness == crate::opencode2::HARNESS {
                         super::structured::finish_step(tx, codec, &message.message, owner, now)?;

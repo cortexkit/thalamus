@@ -79,6 +79,16 @@ pub(crate) trait EntryCodec: Sync {
     fn tool_calls(&self, _value: &Value) -> Vec<StoredCall> {
         Vec::new()
     }
+    /// Calls of a finished length step that the host may have refused for incomplete
+    /// arguments. A call's result is either inline or confirmed by a later entry.
+    fn length_calls<'a>(&self, _value: &'a Value) -> LengthCalls<'a> {
+        LengthCalls::default()
+    }
+    /// Tool ids in a separate result entry that the host reports as incomplete input.
+    /// A result matches only a candidate from the current length step.
+    fn incomplete_results<'a>(&self, _value: &'a Value) -> Vec<&'a str> {
+        Vec::new()
+    }
     /// Whether this harness stores an answer before the results of the calls it made,
     /// which reach the model in a later message of their own: Claude Code's answer is
     /// stored as soon as it is written, while its calls run, and their results come in
@@ -99,6 +109,13 @@ pub(crate) trait EntryCodec: Sync {
     /// marker); `None` when the mapping can't read it, as a read of the whole session then
     /// can't either.
     fn numbered_parts(&self, value: &Value, mid: &str, written_at: u64) -> Option<u64>;
+}
+
+#[derive(Default)]
+pub(crate) struct LengthCalls<'a> {
+    pub has_tools: bool,
+    pub incomplete: Vec<&'a str>,
+    pub waiting: Vec<&'a str>,
 }
 
 /// What became of a tool call, as the stored message holding it says.

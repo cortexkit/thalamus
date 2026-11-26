@@ -340,3 +340,64 @@ async fn real_claude_code_offers_a_no_tools_session_no_tool() {
     }
     assert!(rig.echo_keys().is_empty());
 }
+
+fn incomplete_reply(label: &str) -> crate::claude_code::gateway::tests::Reply {
+    let mut reply = super::structured_output::tool_reply(label, &[("echo", json!({"text":"hi"}))]);
+    let body = String::from_utf8(reply.body).unwrap();
+    let prefix = serde_json::to_string("{\"text\":\"hi").unwrap();
+    let full = serde_json::to_string("{\"text\":\"hi\"}").unwrap();
+    assert!(body.contains(&full), "{body}");
+    reply.body = body
+        .replace(&full, &prefix)
+        .replace(
+            "\"stop_reason\":\"tool_use\"",
+            "\"stop_reason\":\"max_tokens\"",
+        )
+        .into_bytes();
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN; loopback stand-in model"]
+async fn real_claude_code_cut_call_continues_and_three_cut_steps_end_run() {
+    for cuts in [1, 3] {
+        let rig = Rig::start("real-claude-code-length-cut-call").await;
+        let routed = rig.route_through_gateway().await;
+        let binding = rig.binding(&format!("length-cut-{cuts}"));
+        routed.answer(
+            (0..cuts)
+                .map(|i| incomplete_reply(&format!("cut_{i}")))
+                .chain([reply_as("msg_limit_continuation", "PROBE_DONE")]),
+        );
+        let mut send = json!({"prompt":"Use the scripted tool.","send_id":"cut-calls","model":model(),"plan":plan()});
+        if cuts == 1 {
+            send["generation"] = json!({"max_output_tokens":19});
+        }
+        let run = rig.start_run(&binding, send).await;
+        let status = settle(&rig.runner, &binding, &run, 40).await;
+        if cuts == 1 {
+            assert_eq!(status["state"], "completed", "{status}");
+            assert_eq!(status["finish"], "stop", "{status}");
+        } else {
+            assert_eq!(status["state"], "error", "{status}");
+            assert_eq!(status["error"]["provider_code"], "output_limit", "{status}");
+            assert_eq!(status["error"]["class"], "permanent", "{status}");
+        }
+        let requests = received(&routed);
+        assert_eq!(
+            requests.len(),
+            if cuts == 1 { 2 } else { 3 },
+            "{requests:?}"
+        );
+        assert!(rig.echo_keys().is_empty());
+        for (i, call) in listed(&rig, &binding, &run, cuts).await.iter().enumerate() {
+            assert_eq!(call["outcome"], "not_executed", "{call}");
+            assert!(call.get("dispatched_to").is_none(), "{call}");
+            assert_eq!(
+                call["reason"].as_str(),
+                (cuts == 1 || i < 2).then_some("arguments_incomplete"),
+                "{call}"
+            );
+        }
+    }
+}

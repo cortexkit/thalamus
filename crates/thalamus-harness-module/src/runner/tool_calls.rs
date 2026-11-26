@@ -85,7 +85,7 @@ pub(super) fn calls(
 
 /// The text of a stored `tool_result` block: its `content` when that is a string, or the
 /// text of the one text block its content array holds. `None` for any other content.
-fn result_text(block: &Value) -> Option<&str> {
+pub(super) fn result_text(block: &Value) -> Option<&str> {
     match &block["content"] {
         Value::String(text) => Some(text),
         Value::Array(parts) => match parts.as_slice() {
@@ -110,7 +110,9 @@ pub(crate) fn gate_refusal(block: &Value) -> Option<&'static str> {
     let text = result_text(block)?;
     if matches!(
         text,
-        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT | super::structured::SKIPPED
+        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT
+            | super::structured::SKIPPED
+            | crate::head_tools::NEVER_EXECUTED
     ) {
         return Some(outcomes::NOT_EXECUTED);
     }
@@ -238,10 +240,13 @@ pub(super) fn pi_outcome(keyed: bool, dispatched: bool, result: Option<&Value>) 
         Some(result)
             if !dispatched
                 && result["isError"] == true
-                && result["content"]
-                    == json!([{
-                        "type": "text", "text": crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT,
-                    }]) =>
+                && matches!(
+                    result_text(result),
+                    Some(
+                        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT
+                            | crate::head_tools::NEVER_EXECUTED
+                    )
+                ) =>
         {
             outcomes::NOT_EXECUTED
         }
@@ -811,7 +816,6 @@ impl Runner {
         // added after the run's others. Until then it is listed there from what the runner
         // kept of the host's tool event, `indeterminate`, and never written back as a
         // record.
-        let recorded = run.calls.len();
         if !rebuilt {
             let live = self.store.snapshot(&session_ref, |tx| {
                 unstored_live_calls(tx, &session.lineage, &run.run_id)
@@ -828,9 +832,20 @@ impl Runner {
         // changed, the whole page is refused `served_bytes_changed`, naming the first one
         // in page order: never a partial page, never a call with missing arguments. A
         // record from an older build that has no part id gets it the same way.
-        let places = self
-            .store
-            .snapshot(&session_ref, |tx| tx.call_places(&run.run_id))?;
+        let (places, cut_calls) = self.store.snapshot(&session_ref, |tx| {
+            let places = if rebuilt {
+                Vec::new()
+            } else {
+                tx.call_places(&run.run_id)?
+            };
+            let mut cut_calls = BTreeMap::new();
+            for ((mid, id), cause) in tx.cut_calls_of(&run.run_id, None)? {
+                if let Some(ordinal) = tx.entry_ordinal(&session.lineage, &mid)? {
+                    cut_calls.insert((ordinal, id), cause);
+                }
+            }
+            Ok((places, cut_calls))
+        })?;
         let page = start..(start + limit).min(run.calls.len());
         let wanted: Vec<&str> = page
             .clone()
@@ -843,6 +858,7 @@ impl Runner {
         let codec = store::entry_codec::for_session(&session)
             .map_err(|_| Refusal::transient("the session's harness has no entry codec"))?;
         let mut picked = Vec::new();
+        let mut reasons = Vec::new();
         let mut bytes = 0;
         for (index, call) in page.map(|i| (i, &run.calls[i])) {
             let mut call = call.clone();
@@ -875,12 +891,20 @@ impl Runner {
                     None => {}
                 }
             }
-            let size = serde_json::to_vec(&call).expect("call is JSON").len();
+            let reason = cut_calls.get(&(call.ordinal, call.tool_call_id.clone()));
+            if reason.is_some() {
+                call.outcome = outcomes::NOT_EXECUTED.to_owned();
+                call.dispatched_to = None;
+            }
+            let reason = reason.filter(|cause| cause.as_str() == super::cut_steps::INCOMPLETE);
+            let size = serde_json::to_vec(&call).expect("call is JSON").len()
+                + reason.map_or(0, |reason| reason.len() + 12);
             if !picked.is_empty() && bytes + size > MAX_BYTES_DEFAULT as usize {
                 break;
             }
             bytes += size;
             picked.push(call);
+            reasons.push(reason);
         }
         // The page is measured as the frame carries it: wrapped in the reply envelope,
         // encoded again, with the frame header. A page over the frame drops its last call
@@ -898,7 +922,17 @@ impl Runner {
             });
             let mut page = ToolCallsPage::new(&run.run_id, picked.clone());
             page.next = next.as_ref().map(|(cursor, _)| cursor.clone());
-            let value = serde_json::to_value(&page).expect("tool page is JSON");
+            let mut value = serde_json::to_value(&page).expect("tool page is JSON");
+            for (call, reason) in value["calls"]
+                .as_array_mut()
+                .expect("calls array")
+                .iter_mut()
+                .zip(&reasons)
+            {
+                if let Some(reason) = reason {
+                    call["reason"] = json!(reason);
+                }
+            }
             let framed = crate::wire::runner_reply_body(&value.to_string())
                 .expect("tool page is JSON")
                 .len() as u64
@@ -917,17 +951,13 @@ impl Runner {
                 ));
             }
             picked.pop();
+            reasons.pop();
         };
         if let Some((cursor, end)) = next {
-            run.call_cursors.insert(cursor, end);
+            self.store.write(&session_ref, |tx| {
+                tx.put_call_cursor(&run.run_id, &cursor, end)
+            })?;
         }
-        if rebuilt {
-            run.calls.clear();
-        } else {
-            run.calls.truncate(recorded);
-        }
-        self.store
-            .write(&session_ref, |tx| tx.put_run(&run.run_id, &run))?;
         Ok(value)
     }
 }

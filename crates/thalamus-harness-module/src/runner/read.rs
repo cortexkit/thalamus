@@ -708,7 +708,9 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
         return None;
     }
     match item["state"]["error"]["message"].as_str()? {
-        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT | "skipped_after_submit" => {
+        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT
+        | "skipped_after_submit"
+        | crate::head_tools::NEVER_EXECUTED => {
             Some(cortexkit_role_llm_runner::tool_calls::outcomes::NOT_EXECUTED)
         }
         crate::opencode2::endpoint::TOOL_NOT_SELECTED => {
@@ -732,6 +734,7 @@ pub(super) struct Beside {
     notice: bool,
     keep: bool,
     pub(super) tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    cut_calls: BTreeMap<String, String>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
     host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
     host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
@@ -785,7 +788,7 @@ pub(super) struct Entry<'a> {
     pub notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
     /// Each tool call's stored times, served only when the read asks for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    pub tool_times: Vec<DisplayToolTime>,
     /// The parts of a user message its host wrote, served only when the read asks for
     /// display facts and the runner's switch is on (`runner::host_parts`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -811,6 +814,41 @@ pub(super) struct Entry<'a> {
     pub digest: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part_digests: Option<Vec<PartDigest>>,
+}
+
+#[derive(Serialize)]
+pub(super) struct DisplayToolTime {
+    #[serde(flatten)]
+    time: cortexkit_role_llm_runner::read::ToolTime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+fn display_tool_times(
+    mut times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    cut_calls: &BTreeMap<String, String>,
+) -> Vec<DisplayToolTime> {
+    for id in cut_calls.keys() {
+        if !times.iter().any(|time| &time.tool_call_id == id) {
+            times.push(cortexkit_role_llm_runner::read::ToolTime::new(id));
+        }
+    }
+    times
+        .into_iter()
+        .map(|mut time| {
+            let cause = cut_calls.get(&time.tool_call_id);
+            if cause.is_some() {
+                time.unanswered =
+                    Some(cortexkit_role_llm_runner::tool_calls::outcomes::NOT_EXECUTED.into());
+            }
+            DisplayToolTime {
+                time,
+                reason: cause
+                    .is_some_and(|cause| cause == super::cut_steps::INCOMPLETE)
+                    .then_some(super::cut_steps::INCOMPLETE),
+            }
+        })
+        .collect()
 }
 
 /// The run fields status, result, head and page readers need: the run record as
@@ -1391,7 +1429,7 @@ impl Runner {
                 notice: beside.notice,
                 keep: beside.keep,
                 notices: beside.notices,
-                tool_times: beside.tool_times,
+                tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
                 host_parts: beside.host_parts,
                 host_frame: beside.host_frame,
                 host_frames: beside.host_frames,
@@ -1823,6 +1861,16 @@ impl Runner {
         if !options.display_facts {
             return Ok(beside);
         }
+        if role == "assistant" {
+            if let Some(run) = run_id {
+                beside.cut_calls = self
+                    .store
+                    .snapshot(session_ref, |tx| tx.cut_calls_of(run, Some(mid)))?
+                    .into_iter()
+                    .map(|((_, id), cause)| (id, cause))
+                    .collect();
+            }
+        }
         if beside.host_frame.is_none() && beside.host_frames.is_empty() {
             beside.host_parts =
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
@@ -2116,7 +2164,7 @@ impl Runner {
             notice: beside.notice,
             keep: beside.keep,
             notices: beside.notices,
-            tool_times: beside.tool_times,
+            tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
             host_parts: beside.host_parts,
             host_frame: beside.host_frame,
             host_frames: beside.host_frames,

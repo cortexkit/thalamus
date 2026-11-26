@@ -141,6 +141,32 @@ impl EntryCodec for Pi {
         })
     }
 
+    fn length_calls<'a>(&self, value: &'a Value) -> super::LengthCalls<'a> {
+        let mut calls = super::LengthCalls::default();
+        for block in crate::runner::call_identity::pi_calls(value) {
+            calls.has_tools = true;
+            // Pi refuses every call of a length-stopped reply, including complete ones.
+            calls.waiting.extend(block["id"].as_str());
+        }
+        calls
+    }
+
+    fn incomplete_results<'a>(&self, value: &'a Value) -> Vec<&'a str> {
+        let result = &value["message"];
+        if result["role"] != "toolResult" || result["isError"] != true {
+            return Vec::new();
+        }
+        let name = result["toolName"].as_str().unwrap_or_default();
+        let text = format!("Tool call \"{name}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.");
+        if matches!(result["content"].as_array().map(Vec::as_slice),
+            Some([part]) if part["type"] == "text" && part["text"] == text)
+        {
+            result["toolCallId"].as_str().into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn tool_call_at(&self, value: &Value, position: usize) -> Option<super::ToolCallRef> {
         let block = value["message"]["content"]
             .as_array()?

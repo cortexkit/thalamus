@@ -258,6 +258,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_stop_before_dispatch",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_cap_every_anthropic_request",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_end_a_cut_answer_without_continuing",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_cut_call_continues_and_three_cut_steps_end_run",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_allow_a_final_submit_and_skip_both_siblings",
     # Two real hosted heads restart independently after a change to their auth package.
     "thalamus-harness-module pi_hosted::tests::real::host_update_drain::real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently",
@@ -510,6 +511,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_live_attach_mid_call_replays_the_steps_controls",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",
+    "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_cut_call_continues_and_three_cut_steps_end_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_send_rides_the_next_tool_result",
     # The same server: a head held and idle is exported for its move to Broca, as the
     # server's own export beside a side file of its sends; a waiting send or a running
@@ -894,6 +896,7 @@ LOCAL_HOST_BINARY = {
     # cap is every request's max_tokens (with a provider's default plan text, across a
     # restart), and a `tools: []` session is offered no tool (across a restart).
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_ends_a_run_at_its_step_limit",
+    "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_cut_call_continues_and_three_cut_steps_end_run",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_completes_a_run_that_answers_within_its_step_limit",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_caps_each_request_at_the_sessions_output_cap",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_offers_a_no_tools_session_no_tool",

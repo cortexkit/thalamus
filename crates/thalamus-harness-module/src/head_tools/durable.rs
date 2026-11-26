@@ -401,6 +401,7 @@ struct Sending {
     /// used instead.
     prior: Option<(String, SessionScope)>,
     cancelled: Arc<Mutex<bool>>,
+    loop_ticket: Option<super::loops::Ticket>,
 }
 
 /// How sending a lost call again went.
@@ -592,6 +593,16 @@ impl HeadTools {
             return Ok(Some(reply));
         };
         let mode = self.execution_mode(session, &facts.module_id, &tool).await;
+        let step = key
+            .strip_suffix(call)
+            .and_then(|prefix| prefix.strip_suffix('/'));
+        let loop_ticket = match self.begin_loop_call(reference, &tool, &args, step) {
+            Ok(ticket) => ticket,
+            Err(reply) => {
+                self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
+                return Ok(Some(reply));
+            }
+        };
         let record = ToolCallRecord {
             call_key: key.to_owned(),
             tool_call_id: call.to_owned(),
@@ -636,6 +647,7 @@ impl HeadTools {
                 deadline: instant_at(record.deadline_at - RELAY_MARGIN_MS),
                 prior: None,
                 cancelled,
+                loop_ticket,
             },
             lane,
             tool,
@@ -839,7 +851,7 @@ impl HeadTools {
     fn send_keyed(
         self: &Arc<Self>,
         target: NoticeTarget,
-        sending: Sending,
+        mut sending: Sending,
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
@@ -857,6 +869,7 @@ impl HeadTools {
         // result, which decides how a queued send may go out (`runner::dispatched_calls`).
         runner.plan_call_dispatched(&sending.reference, &sending.key);
         tokio::spawn(async move {
+            let loop_ticket = sending.loop_ticket.take();
             let sent = &sending;
             let prior_outcome = Mutex::new(None);
             let dispatch = |module: &str, pin: &str| -> Result<(), ()> {
@@ -934,6 +947,9 @@ impl HeadTools {
                 });
             if answer["result"]["outcome"] == "cancelled" {
                 runner.plan_call_cancelled(&sent.reference, &sent.key);
+            }
+            if let Some(ticket) = loop_ticket {
+                ticket.answered(answer.get("result"));
             }
             let _ = settled.send(Some(answer));
             late_ready.notify_one();
@@ -1459,6 +1475,7 @@ impl HeadTools {
                 deadline: Instant::now() + Duration::from_millis(deadline_ms),
                 prior: Some((record.provider_key.clone(), scope)),
                 cancelled,
+                loop_ticket: None,
             },
             lane,
             record.tool.clone(),

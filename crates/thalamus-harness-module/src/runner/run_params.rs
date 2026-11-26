@@ -182,47 +182,73 @@ impl Runner {
             .session(session_ref)?
             .ok_or_else(|| Refusal::transient("session record missing"))?;
         let limits = of_session(&session.frozen);
-        if limits.max_output_tokens.is_none() && limits.max_steps.is_none() {
-            return Ok(json!({}));
-        }
         // The run a request belongs to: the active one, or else the newest still pending,
         // whose prompt the host may have started on before the runner saw it land.
-        let (run_id, steps, cut) = self.store.read(session_ref, |tx| {
-            let runs = tx.live_runs::<RunRecord>()?;
-            let newest = |state: &str| runs.iter().rev().find(|run| run.state == state).cloned();
-            let journal_run = if pi_step {
-                tx.newest_entry_run(&session.lineage)?.flatten()
-            } else {
-                None
-            };
-            let run_id = journal_run.or_else(|| {
-                newest("active")
-                    .or_else(|| newest("pending"))
-                    .map(|run| run.run_id)
-            });
-            let run_id = match run_id {
-                // A limit stop's empty abort row is not owned by the model run. If
-                // there is no new prompt, the ended run can still be the one asked for.
-                None if pi_step => tx
-                    .newest_run_summary::<RunRecord>(&session.lineage, None)?
-                    .map(|(_, run)| run.run_id),
-                other => other,
-            };
-            let Some(run_id) = run_id else {
-                return Ok((None, 0, false));
-            };
-            let facts = tx.run_facts(&session.lineage, &run_id)?;
-            let cut = limits.max_output_tokens.is_some()
-                && facts
-                    .as_ref()
-                    .and_then(|facts| super::read::normalized_finish(&session, facts))
-                    == Some(cortexkit_role_llm_runner::finish::Finish::Length);
-            Ok((
-                Some(run_id),
-                facts.map_or(0, |facts| facts.completed_steps),
-                cut,
-            ))
-        })?;
+        let tool_loop = cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP;
+        let (run_id, steps, cut, three_cuts, loop_stopped) =
+            self.store.read(session_ref, |tx| {
+                let runs = tx.live_runs::<RunRecord>()?;
+                let newest =
+                    |state: &str| runs.iter().rev().find(|run| run.state == state).cloned();
+                let journal_run = if pi_step {
+                    tx.newest_entry_run(&session.lineage)?.flatten()
+                } else {
+                    None
+                };
+                let run_id = journal_run.or_else(|| {
+                    newest("active")
+                        .or_else(|| newest("pending"))
+                        .map(|run| run.run_id)
+                });
+                let run_id = match run_id {
+                    // A limit stop's empty abort row is not owned by the model run. If
+                    // there is no new prompt, the ended run can still be the one asked for.
+                    None if pi_step => tx
+                        .newest_run_summary::<RunRecord>(&session.lineage, None)?
+                        .map(|(_, run)| run.run_id),
+                    None => {
+                        let last = tx.newest_entry_run(&session.lineage)?.flatten();
+                        if let Some(run) = last {
+                            let (three, cut) =
+                                super::cut_steps::decision(tx, &session.lineage, &run)?;
+                            let stopped = tx.run_state::<RunRecord>(&run)?.is_some_and(|run| {
+                                run.error
+                                    .as_ref()
+                                    .is_some_and(|error| error["provider_code"] == tool_loop)
+                            });
+                            (three || cut || stopped).then_some(run)
+                        } else {
+                            None
+                        }
+                    }
+                    other => other,
+                };
+                let Some(run_id) = run_id else {
+                    return Ok((None, 0, false, false, false));
+                };
+                let facts = tx.run_facts(&session.lineage, &run_id)?;
+                let (three_cuts, cut) = super::cut_steps::decision(tx, &session.lineage, &run_id)?;
+                let loop_stopped = tx.run_state::<RunRecord>(&run_id)?.is_some_and(|run| {
+                    run.error
+                        .as_ref()
+                        .is_some_and(|error| error["provider_code"] == tool_loop)
+                });
+                Ok((
+                    Some(run_id),
+                    facts.map_or(0, |facts| facts.completed_steps),
+                    cut,
+                    three_cuts,
+                    loop_stopped,
+                ))
+            })?;
+        if limits.max_output_tokens.is_none()
+            && limits.max_steps.is_none()
+            && !cut
+            && !three_cuts
+            && !loop_stopped
+        {
+            return Ok(json!({}));
+        }
         let max = limits.max_steps;
         Ok(json!({
             "max_output_tokens": limits.max_output_tokens,
@@ -232,6 +258,8 @@ impl Runner {
             "final_step": max.is_some_and(|max| steps + 1 >= max),
             "reached": max.is_some_and(|max| steps >= max),
             "cut": cut,
+            "three_cuts": three_cuts,
+            "tool_loop": loop_stopped,
         }))
     }
 

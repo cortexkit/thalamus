@@ -191,7 +191,16 @@ class Mock(BaseHTTPRequestHandler):
             # restarted, while its step is in flight.
             time.sleep(30)
         ref = re.search(r"REF_REPLY:(\d+)", json.dumps(last.get("content"))) if last.get("role") == "user" else None
-        if ref:
+        cut_calls = re.search(r"OUTPUT_LIMIT_CALLS:([13])", text)
+        if cut_calls:
+            step = sum(m.get("role") == "tool" and str(m.get("tool_call_id", "")).startswith("call_cut_")
+                       for m in messages)
+            if step < int(cut_calls.group(1)):
+                answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                    "tool_calls": [{"id": f"call_cut_{step}", "type": "function", "function": {
+                        "name": "bash", "arguments": '{"command":"true","description":"Probe"'}}]}
+                answer["choices"][0]["finish_reason"] = "length"
+        elif ref:
             # A reply naming an earlier output by its number, as a rich UI reference.
             answer["choices"][0]["message"]["content"] = "See $$tc(" + ref.group(1) + ")."
         elif "CUT_TURN" in text or "CUT_ONCE_TURN" in asked:

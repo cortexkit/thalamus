@@ -206,6 +206,17 @@ impl EntryCodec for OpenCode2 {
     /// once its step's tools have answered, so an item a finished reply left neither
     /// completed nor failed was cut off with its step: one that was running may or may
     /// not have run, and one the model was still writing was never sent to a tool.
+    fn length_calls<'a>(&self, value: &'a Value) -> super::LengthCalls<'a> {
+        let mut calls = super::LengthCalls::default();
+        for item in content(value).iter().filter(|item| item["type"] == "tool") {
+            calls.has_tools = true;
+            if incomplete_input(item) {
+                calls.incomplete.extend(item["id"].as_str());
+            }
+        }
+        calls
+    }
+
     fn tool_calls(&self, value: &Value) -> Vec<super::StoredCall> {
         use super::CallState;
         let finished = value["time"]["completed"].is_number();
@@ -216,6 +227,9 @@ impl EntryCodec for OpenCode2 {
                 let state = &item["state"];
                 let (state_of, result) = match state["status"].as_str() {
                     Some("completed") => (CallState::Completed, state.get("content")),
+                    Some("error") if value["finish"] == "length" && incomplete_input(item) => {
+                        (CallState::NotExecuted, state.get("error"))
+                    }
                     Some("error")
                         if crate::runner::read::opencode2_unanswered(item)
                             == Some(
@@ -282,6 +296,10 @@ impl EntryCodec for OpenCode2 {
             .collect();
         Ok((described, stored, media))
     }
+}
+
+fn incomplete_input(item: &Value) -> bool {
+    item["state"]["status"] == "error" && item["state"]["error"]["type"] == "tool.input-incomplete"
 }
 
 fn tool_ref(row: &Value, item: &Value) -> Option<super::ToolCallRef> {

@@ -567,7 +567,10 @@ impl Tx<'_> {
         );
         self.store_payload(id, header)?;
         if let Some(calls) = value["calls"].as_array() {
-            let old=self.tx.prepare("SELECT slot,native_mid FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2")?.query_map(params![self.session_ref,id],|row| Ok((row.get::<_,usize>(0)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
+            let old = self.tx.prepare("SELECT slot,native_mid,tool_call_id,json_extract(record,'$.cut_cause') FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2")?
+                .query_map(params![self.session_ref,id], |row| Ok((row.get::<_,usize>(0)?,
+                    (row.get::<_,String>(1)?, row.get::<_,String>(2)?, row.get::<_,Option<String>>(3)?))))?
+                .collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
             let removed = self.tx.execute(
                 "DELETE FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",
                 params![self.session_ref, id],
@@ -577,17 +580,22 @@ impl Tx<'_> {
             }
             for (slot, call) in calls.iter().enumerate() {
                 let numbered=self.tx.query_row("SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",params![self.session_ref,value["lineage"].as_str(),call["ordinal"].as_u64()],|row| row.get::<_,String>(0)).optional()?;
-                let call = &if numbered.is_some() {
+                let mut call = if numbered.is_some() {
                     stored_call(call)
                 } else {
                     call.clone()
                 };
                 let mid = numbered
-                    .or_else(|| old.get(&slot).cloned())
+                    .or_else(|| old.get(&slot).map(|(mid, _, _)| mid.clone()))
                     .unwrap_or_else(|| format!("legacy:{id}:{slot}"));
+                if let Some((old_mid, old_id, Some(cause))) = old.get(&slot) {
+                    if old_mid == &mid && call["tool_call_id"] == *old_id {
+                        call["cut_cause"] = json!(cause);
+                    }
+                }
                 let position = call["position"].as_u64().unwrap_or(slot as u64);
                 encoded(Kind::Call);
-                self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![self.session_ref,id,slot,mid,position,call["tool_call_id"].as_str().unwrap_or_default(),call["outcome"].as_str().unwrap_or("pending"),encode(call)?])?;
+                self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![self.session_ref,id,slot,mid,position,call["tool_call_id"].as_str().unwrap_or_default(),call["outcome"].as_str().unwrap_or("pending"),encode(&call)?])?;
                 written(Kind::Call);
             }
         }
@@ -755,6 +763,20 @@ impl Tx<'_> {
             .collect()
     }
 
+    pub(crate) fn put_call_cursor(
+        &self,
+        run: &str,
+        cursor: &str,
+        offset: usize,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_call_cursor(session_ref,run_id,cursor,offset) VALUES (?1,?2,?3,?4)",
+            params![self.session_ref, run, cursor, offset],
+        )?;
+        written(Kind::Call);
+        Ok(())
+    }
+
     /// Pick one page of call records that still hold their arguments, in (run, slot)
     /// order, for [`Self::release_call_args`].
     pub(crate) fn pick_call_args(
@@ -894,6 +916,72 @@ impl Tx<'_> {
                     matches!(outcome.as_str(), "pending" | "indeterminate")
                 }),
         )
+    }
+
+    /// Keep a host-confirmed pre-dispatch refusal beside the call without changing the
+    /// stored host message. Older readers ignore this optional member of the record.
+    pub(crate) fn mark_cut_call(
+        &mut self,
+        run: &str,
+        mid: &str,
+        id: &str,
+        hard_stop: bool,
+    ) -> rusqlite::Result<()> {
+        let cause = if hard_stop {
+            "output_limit"
+        } else {
+            super::super::cut_steps::INCOMPLETE
+        };
+        let changed = self.tx.execute(
+            "UPDATE harness_runner_call SET outcome='not_executed',
+                record=json_set(json_remove(record,'$.dispatched_to'),'$.outcome','not_executed','$.cut_cause',?5)
+             WHERE session_ref=?1 AND run_id=?2 AND native_mid=?3 AND tool_call_id=?4",
+            params![self.session_ref, run, mid, id, cause],
+        )?;
+        if changed == 0 {
+            // For a host with separate result rows the ordinary call projection is
+            // rebuilt on read. Only this additional fact needs to be kept here.
+            let slot: u64 = self.tx.query_row(
+                "SELECT COALESCE(MAX(slot)+1,0) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",
+                params![self.session_ref, run], |row| row.get(0),
+            )?;
+            let call = serde_json::json!({"tool_call_id":id,"name":"","args":null,
+                "ordinal":0,"outcome":"not_executed","cut_cause":cause});
+            self.tx.execute(
+                "INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record)
+                 VALUES (?1,?2,?3,?4,?3,?5,'not_executed',?6)",
+                params![self.session_ref, run, slot, mid, id, encode(&call)?],
+            )?;
+        }
+        written(Kind::Call);
+        self.annotate_cut_control(mid, id, cause);
+        Ok(())
+    }
+
+    pub(crate) fn cut_calls_of(
+        &self,
+        run: &str,
+        mid: Option<&str>,
+    ) -> rusqlite::Result<std::collections::BTreeMap<(String, String), String>> {
+        self.tx.prepare_cached(
+            "SELECT native_mid,tool_call_id,json_extract(record,'$.cut_cause')
+             FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2
+                AND (?3 IS NULL OR native_mid=?3) AND json_extract(record,'$.cut_cause') IS NOT NULL",
+        )?.query_map(params![self.session_ref, run, mid], |row| {
+            Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+        })?.collect()
+    }
+
+    pub(crate) fn cut_cause_of(&self, mid: &str, id: &str) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .query_row(
+                "SELECT json_extract(record,'$.cut_cause') FROM harness_runner_call
+             WHERE session_ref=?1 AND native_mid=?2 AND tool_call_id=?3
+               AND json_extract(record,'$.cut_cause') IS NOT NULL LIMIT 1",
+                params![self.session_ref, mid, id],
+                |row| row.get(0),
+            )
+            .optional()
     }
     /// The run whose calls include one made in message `mid`, as intake recorded it when
     /// it took the message in ([`Tx::upsert_call`]), or `None` when intake recorded no

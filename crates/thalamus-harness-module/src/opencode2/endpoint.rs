@@ -1305,11 +1305,14 @@ impl Endpoint {
                         .unwrap_or_else(|p| p.into_inner())
                         .contains(reference))
                     .then_some("fresh");
-                    if let Some(why) = fresh.or_else(|| self.runner.step_asks(reference)) {
-                        answer["step_asks"] = json!(why);
-                    }
-                    if rides_unread {
-                        answer["step_asks"] = json!("unknown");
+                    if answer["step_asks"].is_null() {
+                        if let Some(why) = rides_unread
+                            .then_some("unknown")
+                            .or(fresh)
+                            .or_else(|| self.runner.step_asks(reference))
+                        {
+                            answer["step_asks"] = json!(why);
+                        }
                     }
                 }
                 Ok(answer)
@@ -1684,9 +1687,6 @@ impl Endpoint {
             .runner
             .step_limits(reference)
             .map_err(|_| "shim_unavailable")?;
-        if limits.as_object().is_none_or(|limits| limits.is_empty()) {
-            return Ok(None);
-        }
         // The step count and the output cut are both read from the run's stored answers.
         if fresh && (limits["max_steps"].is_u64() || limits["max_output_tokens"].is_u64()) {
             self.bring_in(session).await?;
@@ -1694,6 +1694,24 @@ impl Endpoint {
                 .runner
                 .step_limits(reference)
                 .map_err(|_| "shim_unavailable")?;
+        }
+        if limits.as_object().is_none_or(|limits| limits.is_empty()) {
+            return Ok(None);
+        }
+        if limits["tool_loop"] == true {
+            return Ok(Some(
+                cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP,
+            ));
+        }
+        if limits["three_cuts"] == true {
+            self.runner
+                .end_guarded_run(
+                    reference,
+                    limits["run_id"].as_str().ok_or("shim_unavailable")?,
+                    cortexkit_role_llm_runner::errors::provider_codes::OUTPUT_LIMIT,
+                )
+                .map_err(|_| "shim_unavailable")?;
+            return Ok(Some(OUTPUT_LIMIT_REACHED));
         }
         self.restore_request_guards(reference)?;
         let mut finals = self.final_steps.lock().unwrap_or_else(|p| p.into_inner());
@@ -2681,6 +2699,173 @@ mod tests {
             "the ended capped turn called a tool"
         );
         assert_eq!(answer["refused"], OUTPUT_LIMIT_REACHED, "{answer}");
+    }
+
+    fn output_limit_sample(name: &str, reply: &Value) {
+        let Some(dir) = std::env::var_os("THALAMUS_RECORD_OUTPUT_LIMIT") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = serde_json::to_vec_pretty(&json!({"result":reply})).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn output_limit_uncapped_guard_stops_only_three_consecutive_cut_steps() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let reference = owner().session_ref().unwrap();
+        let run = f.runner.active_run_id(&reference).unwrap();
+        for (i, reason) in [
+            "length",
+            "length",
+            "tool-calls",
+            "length",
+            "length",
+            "length",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let state = if reason == "length" {
+                json!({"status":"error","input":{},"error":{"type":"tool.input-incomplete",
+                    "message":"The tool call was not executed because the output token limit was reached before you could complete the arguments. Break large payloads into smaller tool calls and reissue the call with complete arguments."}})
+            } else {
+                json!({"status":"completed","input":{"command":"true"},"content":[{"type":"text","text":"ok"}]})
+            };
+            f.host
+                .push(json!({"id":format!("m09{i:02}"), "type":"assistant",
+                "time":{"created":900+i,"completed":901+i}, "finish":reason,
+                "content":[{"type":"tool","id":format!("call-{i}"),"name":"bash","state":state}]}));
+            f.observe(&reference).await;
+            let answer = step(&endpoint, &f).await;
+            if i < 5 {
+                assert!(answer.get("refused").is_none(), "step {i}: {answer}");
+            } else {
+                assert_eq!(answer["refused"], OUTPUT_LIMIT_REACHED, "{answer}");
+            }
+        }
+        let result = f
+            .call(&owner(), "run.result", json!({"run_id":run}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "error", "{result}");
+        assert_eq!(result["error"]["class"], "permanent", "{result}");
+        assert_eq!(result["error"]["provider_code"], "output_limit", "{result}");
+        assert_eq!(result["finish"], "length", "{result}");
+
+        let calls = f
+            .call(&owner(), "run.tool_calls", json!({"run_id":run}))
+            .await
+            .unwrap();
+        assert_eq!(calls["calls"][0]["outcome"], "not_executed", "{calls}");
+        assert_eq!(
+            calls["calls"][0]["reason"], "arguments_incomplete",
+            "{calls}"
+        );
+        assert!(calls["calls"][0].get("dispatched_to").is_none(), "{calls}");
+        assert_eq!(calls["calls"][2]["outcome"], "succeeded", "{calls}");
+        assert_eq!(calls["calls"][5]["outcome"], "not_executed", "{calls}");
+        assert!(calls["calls"][5].get("reason").is_none(), "{calls}");
+
+        let events = f.store.with_read(|db| {
+            db.prepare("SELECT event FROM harness_runner_subscribe_event WHERE session_ref=?1 ORDER BY wal_seq,sub_index")?
+                .query_map([&reference], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()
+        }).unwrap().into_iter().map(|row| serde_json::from_str::<Value>(&row).unwrap()).collect::<Vec<_>>();
+        let finished = |id: &str| {
+            events
+                .iter()
+                .map(|event| &event["event"])
+                .find(|event| event["type"] == "tool_finished" && event["tool_call_id"] == id)
+                .unwrap()
+        };
+        assert_eq!(finished("call-0")["outcome"], "denied");
+        assert_eq!(finished("call-0")["reason"], "arguments_incomplete");
+        assert_eq!(finished("call-5")["outcome"], "denied");
+        assert!(finished("call-5").get("reason").is_none());
+
+        let read = f
+            .call(
+                &owner(),
+                "session.read",
+                json!({"include_display_facts":true}),
+            )
+            .await
+            .unwrap();
+        let cut = read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == "m0900")
+            .unwrap();
+        assert_eq!(
+            cut["tool_times"][0]["reason"], "arguments_incomplete",
+            "{read}"
+        );
+        assert_eq!(
+            cut["message"]["content"][0]["state"]["error"]["type"], "tool.input-incomplete",
+            "{read}"
+        );
+        assert!(
+            cut["message"]["content"][0]["state"]["error"]
+                .get("reason")
+                .is_none(),
+            "{read}"
+        );
+        output_limit_sample("run-tool-calls.json", &calls);
+        output_limit_sample("session-read.json", &read);
+        output_limit_sample("run-result-output-limit.json", &result);
+    }
+
+    #[tokio::test]
+    async fn tool_loop_refuses_the_twentieth_call_before_provider_dispatch() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let reference = owner().session_ref().unwrap();
+        let run = f.runner.active_run_id(&reference).unwrap();
+        for i in 1..=20 {
+            let id = format!("loop-{i}");
+            let (status, reply) = endpoint
+                .exchange(
+                    endpoint.token(),
+                    TOOLS_EXECUTE,
+                    json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+                    "call_id":id,"call_key":format!("step-{i}/{id}"),"tool":"bash",
+                    "args":{"command":"true"}}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            if i < 20 {
+                assert_eq!(reply["result"]["outcome"], "completed", "{i}: {reply}");
+            } else {
+                assert_eq!(reply["reason"], "not_executed", "{reply}");
+                assert_eq!(reply["step_asks"], "tool_loop", "{reply}");
+            }
+        }
+        let requests = f
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["name"] == "bash")
+            .count();
+        assert_eq!(requests, 19);
+        assert!(f
+            .runner
+            .tool_call_record(&reference, "step-20/loop-20")
+            .unwrap()
+            .is_none());
+        let result = f
+            .call(&owner(), "run.result", json!({"run_id":run}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "error", "{result}");
+        assert_eq!(result["error"]["class"], "permanent", "{result}");
+        assert_eq!(result["error"]["provider_code"], "tool_loop", "{result}");
+        output_limit_sample("run-result-tool-loop.json", &result);
     }
 
     #[tokio::test]
