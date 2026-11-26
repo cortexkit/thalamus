@@ -1,4 +1,4 @@
-//! Agent Runner's private values in Claustrum. No operation falls back to disk.
+//! Thalamus's private values in Claustrum. No operation falls back to disk.
 
 use crate::runner::daemon_upgrade::Upgrade;
 use cortexkit_claustrum_client::{

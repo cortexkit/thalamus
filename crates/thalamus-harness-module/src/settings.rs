@@ -230,7 +230,7 @@ fn unique_env<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Env, 
 }
 
 pub(crate) fn schema() -> Value {
-    let mut schema = field(Settings::schema(), "Agent Runner settings.");
+    let mut schema = field(Settings::schema(), "Thalamus (Third-Party Harnesses) settings.");
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema
 }
