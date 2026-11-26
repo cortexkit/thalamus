@@ -11,6 +11,7 @@ async fn real_claude_code_read_tool_session_read() {
     ]});
     let rig = Rig::start_with("real-claude-code-read-tool", None, &script).await;
     let binding = rig.binding("cc-read-tool");
+    rig.provider.modules.lock().unwrap().insert("aft".into());
     let plan = read_tool::plan(&rig.provider);
     let status = rig
         .turn(
