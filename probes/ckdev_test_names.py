@@ -65,6 +65,7 @@ HARNESS_BINARY_CALLERS = {
     # The pinned daemon launches the internal-disk copy as the module, to prove it starts
     # on converted settings with and without the daemon's config gate.
     Path("crates/thalamus-harness-module/tests/real_daemon_e2e/config_gate.rs"),
+    Path("crates/thalamus-harness-module/tests/real_daemon_e2e/live_upgrade.rs"),
 }
 HARNESS_BINARY_STAGING = re.compile(
     r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus-harness"\)\);?\s*'

@@ -384,6 +384,10 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
 #[path = "real_daemon_e2e/config_gate.rs"]
 mod config_gate;
 
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+#[path = "real_daemon_e2e/live_upgrade.rs"]
+mod live_upgrade;
+
 #[cfg(test)]
 mod route_open_retry_tests {
     use super::*;

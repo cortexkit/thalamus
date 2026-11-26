@@ -96,6 +96,12 @@ rd=(); for f in crates/*/tests/real_daemon_e2e.rs; do p=${f#crates/}; rd+=(-p "$
 THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked "${rd[@]}" -E 'kind(test)' --run-ignored=all --no-fail-fast >$T/daemon 2>&1 \
   || { grep -E 'FAIL|Summary' $T/daemon | tail; fail "real-daemon suite" $T/daemon; }
 grep -E 'Summary' $T/daemon | tail -1
+# This case opts in through test-support; leave the ordinary integration slice on the shipping surface.
+THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked -p thalamus-harness-module --features test-support \
+  --test real_daemon_e2e --run-ignored only \
+  -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session)' >$T/daemon-upgrade 2>&1 \
+  || { grep -E 'FAIL|Summary' $T/daemon-upgrade | tail; fail "real-daemon in-place upgrade" $T/daemon-upgrade; }
+grep -E 'Summary' $T/daemon-upgrade | tail -1
 step "real-daemon suite passed"
 }
 plugins() {
