@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 /// Raw bytes one `session.admit` may carry, and the largest `session.read` limit.
 pub const PAYLOAD_CAP: usize = 1_048_576;
+pub(super) const OFFSETS_WATCH: &str = "session.offsets_watch";
 
 /// One session-door call: the method name and its JSON params, answered with the
 /// reply's `result` or the refusal. Implemented by the live subc transport and by the
@@ -15,6 +16,18 @@ pub const PAYLOAD_CAP: usize = 1_048_576;
 #[async_trait::async_trait]
 pub trait Transport: Send + Sync {
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError>;
+
+    /// Follow the offsets for one container until the watch is refused or ends.
+    async fn follow_offsets(
+        &self,
+        _container: &str,
+        _notice: &(dyn Fn(Offsets) + Send + Sync),
+    ) -> DoorError {
+        DoorError::new(
+            "unavailable",
+            "this transport does not serve offsets watches",
+        )
+    }
 }
 
 /// A refused or failed door call.
@@ -185,6 +198,14 @@ impl<T: Transport + ?Sized> Door<T> {
         checked("session.offsets", offsets)
     }
 
+    pub(super) async fn follow_offsets(
+        &self,
+        container: &str,
+        notice: &(dyn Fn(Offsets) + Send + Sync),
+    ) -> DoorError {
+        self.transport.follow_offsets(container, notice).await
+    }
+
     /// Upload everything admitted and wait for the cloud to confirm it. Can take minutes.
     pub async fn cover(&self, container: &str) -> Result<Offsets, DoorError> {
         let offsets = self
@@ -299,7 +320,7 @@ impl<T: Transport + ?Sized> Door<T> {
 
 /// Engram's cloud copy is uploaded from what it holds locally, so it can never be
 /// longer; a reply saying otherwise is not trusted.
-fn checked(method: &str, offsets: Offsets) -> Result<Offsets, DoorError> {
+pub(super) fn checked(method: &str, offsets: Offsets) -> Result<Offsets, DoorError> {
     if offsets.cloud_offset > offsets.durable_offset {
         return Err(DoorError::malformed(
             method,

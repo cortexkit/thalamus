@@ -6,7 +6,7 @@
 //! never takes a session's lock, and runs on this task, not on any step or turn path:
 //! hosts only [`super::note`] a change, which never blocks.
 use super::cursor::{Cursor, Cursors, IdChanges, Position, Unconfirmed};
-use super::door::{Door, DoorError, Transport};
+use super::door::{Door, DoorError, Offsets, Transport, OFFSETS_WATCH};
 use super::frame::Kind;
 use super::sources::{Out, Produced, Source, SourceError};
 use super::writer::{Outcome, PendingFrame, Writer};
@@ -16,6 +16,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
+
+// The Subconscious daemon gives a ModuleManaged route 24 watch credits. Keep one route
+// and let additional streams poll rather than wait for a credit to open a watch.
+const OFFSET_WATCH_LIMIT: usize = 24;
+// Engram asks for a slow offsets read to catch a silent watch. Only read while
+// pacing or retention is actually waiting for coverage.
+const OFFSET_BACKSTOP: Duration = Duration::from_secs(60);
+const WATCH_SLOT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// One session the producer streams.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +77,10 @@ struct Stream {
     covering: bool,
     /// When `session.offsets` was last read for this stream.
     polled: Option<Instant>,
+    offsets_watch: Option<OffsetsWatch>,
+    watch_retry_at: Option<Instant>,
+    watch_backoff: Duration,
+    waiting_for_watch_slot: bool,
 }
 
 impl Stream {
@@ -85,6 +97,10 @@ impl Stream {
             pending: None,
             covering: false,
             polled: None,
+            offsets_watch: None,
+            watch_retry_at: None,
+            watch_backoff: Duration::ZERO,
+            waiting_for_watch_slot: false,
         }
     }
 
@@ -100,6 +116,24 @@ impl Stream {
 
     fn ready(&self, now: Instant) -> bool {
         self.stopped.is_none() && !self.covering && self.retry_at.is_none_or(|at| at <= now)
+    }
+}
+
+#[derive(Default)]
+struct WatchReading {
+    latest: Option<Offsets>,
+    end: Option<DoorError>,
+}
+
+struct OffsetsWatch {
+    opened: Instant,
+    reading: tokio::sync::watch::Receiver<WatchReading>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for OffsetsWatch {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -189,6 +223,7 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
         wake,
         swept: None,
         measured: false,
+        logged_watch_slots: None,
     })
 }
 
@@ -263,6 +298,7 @@ struct Task {
     swept: Option<Instant>,
     /// The first covered first fill's upload rate was logged.
     measured: bool,
+    logged_watch_slots: Option<Instant>,
 }
 
 impl Task {
@@ -300,7 +336,7 @@ impl Task {
         }
         self.take_notes();
         self.check(now).await;
-        let mut worked = false;
+        let mut worked = self.ended_watches();
         // Steady streams first, most recently active first.
         let mut steady: Vec<(u64, String)> = self
             .streams
@@ -321,6 +357,8 @@ impl Task {
         if let Some(key) = self.next_fill(now) {
             worked |= self.pass(&key).await;
         }
+        worked |= self.ended_watches();
+        worked |= self.release_watches();
         worked
     }
 
@@ -362,6 +400,9 @@ impl Task {
         for stream in self.streams.values() {
             if let Some(at) = stream.retry_at {
                 wait = wait.min(at.saturating_duration_since(now));
+            }
+            if let Some(at) = stream.watch_retry_at.filter(|at| *at > now) {
+                wait = wait.min(at - now);
             }
             if stream.stopped.is_none()
                 && !stream.covering
@@ -489,6 +530,156 @@ impl Task {
             .min(total.saturating_sub(ahead_all))
     }
 
+    fn ended_watches(&mut self) -> bool {
+        let mut stopped = Vec::new();
+        for (key, stream) in &mut self.streams {
+            let Some(watch) = &stream.offsets_watch else {
+                continue;
+            };
+            let (end, had_notice) = {
+                let reading = watch.reading.borrow();
+                (reading.end.clone(), reading.latest.is_some())
+            };
+            let Some(error) = end else { continue };
+            let lived = watch.opened.elapsed();
+            stream.offsets_watch = None;
+            // A handoff is a writer stop, not an unavailable notification path.
+            if error.code == "container_handed_off" {
+                stopped.push((key.clone(), error));
+                continue;
+            }
+            if had_notice {
+                stream.polled = None; // Poll now instead of waiting out the slow backstop.
+                if lived >= self.pacing.backoff_max {
+                    stream.watch_backoff = Duration::ZERO;
+                }
+            }
+            stream.watch_backoff = if stream.watch_backoff.is_zero() {
+                self.pacing.backoff_start
+            } else {
+                (stream.watch_backoff * 2).min(self.pacing.backoff_max)
+            };
+            stream.watch_retry_at = Some(Instant::now() + stream.watch_backoff);
+        }
+        let mut worked = false;
+        for (key, error) in stopped {
+            worked |= self.settle(&key, Outcome::refused(OFFSETS_WATCH, error));
+        }
+        worked
+    }
+
+    fn release_watches(&mut self) -> bool {
+        let unused: Vec<_> = self
+            .streams
+            .iter()
+            .filter(|(key, stream)| {
+                (stream.offsets_watch.is_some() || stream.waiting_for_watch_slot)
+                    && (stream.stopped.is_some()
+                        || stream.covering
+                        || self.recheck.contains(*key)
+                        || !self.has_work(stream)
+                        || (self.room(key) != 0
+                            && stream.cursor.as_ref().is_none_or(|c| c.retention.is_none())))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut released = false;
+        for key in unused {
+            let stream = self.streams.get_mut(&key).expect("present");
+            released |= stream.offsets_watch.take().is_some();
+            stream.waiting_for_watch_slot = false;
+        }
+        let waiting = self
+            .streams
+            .values()
+            .filter(|stream| stream.waiting_for_watch_slot)
+            .count();
+        let now = Instant::now();
+        if waiting > 0
+            && self
+                .logged_watch_slots
+                .is_none_or(|at| now.duration_since(at) >= WATCH_SLOT_LOG_INTERVAL)
+        {
+            self.logged_watch_slots = Some(now);
+            tracing::info!(target: "agent_streams", polling_streams = waiting, limit = OFFSET_WATCH_LIMIT,
+                "Engram offsets watch slots full; remaining streams are polling");
+        }
+        released && waiting > 0
+    }
+
+    fn start_offsets_watch(&mut self, key: &str, container: &str, now: Instant) {
+        let stream = &self.streams[key];
+        if stream.offsets_watch.is_some() || stream.watch_retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        let has_slot = self
+            .streams
+            .values()
+            .filter(|stream| stream.offsets_watch.is_some())
+            .count()
+            < OFFSET_WATCH_LIMIT;
+        let stream = self.streams.get_mut(key).expect("present");
+        stream.waiting_for_watch_slot = !has_slot;
+        if !has_slot {
+            return;
+        }
+        stream.watch_retry_at = None;
+        let (publish, reading) = tokio::sync::watch::channel(WatchReading::default());
+        let door = self.writer.door.clone();
+        let wake = self.wake.clone();
+        let container = container.to_owned();
+        let task = tokio::spawn(async move {
+            let end = door
+                .follow_offsets(&container, &|offsets| {
+                    publish.send_modify(|reading| reading.latest = Some(offsets));
+                    wake.notify_one();
+                })
+                .await;
+            publish.send_modify(|reading| reading.end = Some(end));
+            wake.notify_one();
+        });
+        stream.offsets_watch = Some(OffsetsWatch {
+            opened: now,
+            reading,
+            task,
+        });
+    }
+
+    async fn refresh_offsets(&mut self, key: &str, cursor: &mut Cursor) -> Outcome {
+        let now = Instant::now();
+        self.start_offsets_watch(key, &cursor.container, now);
+        let stream = self.streams.get_mut(key).expect("present");
+        let mut interval = self.pacing.poll;
+        let mut since = stream.polled;
+        if let Some(watch) = &stream.offsets_watch {
+            let (latest, end) = {
+                let reading = watch.reading.borrow();
+                (reading.latest, reading.end.clone())
+            };
+            if end.is_none() {
+                since = since.max(Some(watch.opened));
+                if let Some(offsets) = latest {
+                    interval = OFFSET_BACKSTOP;
+                    // A notice can race our own admit or cover. It may grant room at
+                    // the same end, but only a fresh unary read can trigger recovery.
+                    if offsets.durable_offset == cursor.end && offsets.covered() > cursor.cloud {
+                        return self.writer.observed(cursor, offsets).await;
+                    }
+                }
+            }
+            // A terminal may have arrived after this round started. Leave it for
+            // ended_watches to handle before falling back on the next round.
+            else {
+                return Outcome::Waiting;
+            }
+        }
+        if since.is_some_and(|at| now.duration_since(at) < interval) {
+            return Outcome::Done;
+        }
+        stream.polled = Some(now);
+        self.writer.poll(cursor).await
+    }
+
     /// One pass for one stream. Answers whether it admitted or changed anything.
     async fn pass(&mut self, key: &str) -> bool {
         let Some(stream) = self.streams.get(key) else {
@@ -532,24 +723,33 @@ impl Task {
         }
         let mut cursor = self.streams[key].cursor.clone().expect("set above");
         // A snapshot's checkpoint and trim come before anything new.
+        let mut retention_waiting = false;
         if cursor.retention.is_some() {
             let outcome = self.writer.retain(&mut cursor).await;
             self.streams.get_mut(key).expect("present").cursor = Some(cursor.clone());
             if !matches!(outcome, Outcome::Done | Outcome::Waiting) {
                 return self.settle(key, outcome);
             }
+            retention_waiting = outcome == Outcome::Waiting;
         }
         let mut room = self.room(key);
-        if room == 0 {
-            let polled = self.streams[key].polled;
-            if polled.is_some_and(|at| at.elapsed() < self.pacing.poll) {
-                return false;
-            }
-            self.streams.get_mut(key).expect("present").polled = Some(Instant::now());
-            let outcome = self.writer.poll(&mut cursor).await;
+        if room == 0 || retention_waiting {
+            let outcome = self.refresh_offsets(key, &mut cursor).await;
             self.streams.get_mut(key).expect("present").cursor = Some(cursor.clone());
             if outcome != Outcome::Done {
                 return self.settle(key, outcome);
+            }
+            if retention_waiting
+                && cursor
+                    .retention
+                    .as_ref()
+                    .is_some_and(|r| cursor.cloud >= r.end)
+            {
+                let outcome = self.writer.retain(&mut cursor).await;
+                self.streams.get_mut(key).expect("present").cursor = Some(cursor.clone());
+                if outcome != Outcome::Done {
+                    return self.settle(key, outcome);
+                }
             }
             room = self.room(key);
             if room == 0 {

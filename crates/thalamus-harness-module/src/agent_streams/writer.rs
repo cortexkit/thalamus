@@ -427,7 +427,7 @@ impl<T: Transport + ?Sized> Writer<T> {
         }
     }
 
-    async fn observed(&self, cursor: &mut Cursor, offsets: Offsets) -> Outcome {
+    pub(super) async fn observed(&self, cursor: &mut Cursor, offsets: Offsets) -> Outcome {
         if offsets.durable_offset > cursor.end {
             return Outcome::Reread;
         }
@@ -476,16 +476,9 @@ impl<T: Transport + ?Sized> Writer<T> {
         if next.retention.as_ref().is_some_and(|r| r.declared) {
             self.save(cursor, next.clone()).await;
             if cursor.cloud < retention.end {
-                // Trim refuses a checkpoint the cloud doesn't hold yet: read how far it
-                // reaches now, from Engram's local store, before asking.
-                let polled = self.poll(cursor).await;
-                if polled != Outcome::Done {
-                    return polled;
-                }
-                if cursor.cloud < retention.end {
-                    return Outcome::Waiting;
-                }
-                next = cursor.clone();
+                // Trim refuses a checkpoint the cloud doesn't hold yet. Let the
+                // producer learn its coverage before trying again.
+                return Outcome::Waiting;
             }
             match self.door.trim(&cursor.container, retention.start).await {
                 Ok(_) => next.retention = None,

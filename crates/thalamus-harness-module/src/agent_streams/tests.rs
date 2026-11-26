@@ -2,7 +2,7 @@
 //! resend after Engram loses bytes, pacing, snapshots with their checkpoint and trim,
 //! Stop codes, a restored store, and rebuilding missing harness data.
 use super::cursor::Position;
-use super::door::{Door, DoorError, Transport};
+use super::door::{Door, DoorError, Offsets, Transport};
 use super::frame::{self, Decoder, Kind};
 use super::producer::{Driver, Head, Heads, Hosts, Parts};
 use super::restore::Replay;
@@ -140,6 +140,330 @@ fn append(path: &std::path::Path, lines: &[&str]) {
     for line in lines {
         writeln!(file, "{line}").unwrap();
     }
+}
+
+enum WatchEvent {
+    Notices(Vec<Offsets>),
+    End(&'static str),
+}
+
+type WatchControl = (WatchEvent, tokio::sync::oneshot::Sender<()>);
+
+struct TestWatch {
+    container: String,
+    events: tokio::sync::mpsc::UnboundedSender<WatchControl>,
+}
+
+impl TestWatch {
+    async fn deliver(&self, event: WatchEvent) {
+        let (done, delivered) = tokio::sync::oneshot::channel();
+        self.events.send((event, done)).unwrap();
+        delivered.await.unwrap();
+    }
+}
+
+struct WatchingDoor {
+    inner: Arc<StandInDoor>,
+    opened: tokio::sync::mpsc::UnboundedSender<TestWatch>,
+}
+
+#[async_trait::async_trait]
+impl Transport for WatchingDoor {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        self.inner.call(method, params).await
+    }
+
+    async fn follow_offsets(
+        &self,
+        container: &str,
+        notice: &(dyn Fn(Offsets) + Send + Sync),
+    ) -> DoorError {
+        let (events, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        self.opened
+            .send(TestWatch {
+                container: container.into(),
+                events,
+            })
+            .unwrap();
+        while let Some((event, done)) = incoming.recv().await {
+            match event {
+                WatchEvent::Notices(offsets) => {
+                    for offsets in offsets {
+                        notice(offsets);
+                    }
+                    done.send(()).unwrap();
+                }
+                WatchEvent::End(code) => {
+                    done.send(()).unwrap();
+                    return DoorError::new(code, "the test watch ended");
+                }
+            }
+        }
+        DoorError::new("unavailable", "the test watch closed")
+    }
+}
+
+impl Rig {
+    fn watching_driver(
+        &self,
+        pacing: Pacing,
+    ) -> (Driver, tokio::sync::mpsc::UnboundedReceiver<TestWatch>) {
+        let (opened, watches) = tokio::sync::mpsc::unbounded_channel();
+        let door = Arc::new(WatchingDoor {
+            inner: self.door.clone(),
+            opened,
+        });
+        (self.driver_with(door, pacing, false), watches)
+    }
+}
+
+async fn next_watch(watches: &mut tokio::sync::mpsc::UnboundedReceiver<TestWatch>) -> TestWatch {
+    tokio::time::timeout(Duration::from_secs(1), watches.recv())
+        .await
+        .expect("the stream opened an offsets watch")
+        .unwrap()
+}
+
+fn watch_pacing() -> Pacing {
+    Pacing {
+        steady_window: 300,
+        pass_budget: 300,
+        sweep: Duration::ZERO,
+        ..Pacing::default()
+    }
+}
+
+fn watch_offsets(durable_offset: u64, cloud_offset: u64) -> Offsets {
+    Offsets {
+        durable_offset,
+        cloud_offset,
+        cloud_backup: true,
+    }
+}
+
+fn append_watch_lines(path: &std::path::Path, n: usize) {
+    let line = "x".repeat(99);
+    for _ in 0..n {
+        append(path, &[&line]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn offsets_watch_uses_only_the_latest_notice_and_closes_when_caught_up() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["initial"]);
+    let (mut driver, mut watches) = rig.watching_driver(watch_pacing());
+    driver.settle().await;
+    assert!(
+        watches.try_recv().is_err(),
+        "caught-up streams need no watch"
+    );
+    let covered = rig.stored("s1").cloud;
+    append_watch_lines(&path, 4);
+    driver.settle().await;
+    let watch = next_watch(&mut watches).await;
+    assert_eq!(watch.container, container_ref("s1"));
+    let full = rig.stored("s1").end;
+    assert!(full - covered >= 300);
+
+    // A stale notice and a coalesced-out notice must not rewind the cursor or
+    // release the window. Only the final snapshot is current.
+    watch
+        .deliver(WatchEvent::Notices(vec![
+            watch_offsets(full, full),
+            watch_offsets(covered, covered),
+        ]))
+        .await;
+    driver.settle().await;
+    assert_eq!(rig.stored("s1").end, full);
+    assert_eq!(rig.stored("s1").cloud, covered);
+    assert_eq!(rig.door.calls("session.offsets"), 0);
+
+    // An enrollment change can release room even with a zero cloud offset.
+    watch
+        .deliver(WatchEvent::Notices(vec![Offsets {
+            cloud_backup: false,
+            ..watch_offsets(full, 0)
+        }]))
+        .await;
+    driver.settle().await;
+    assert_eq!(rig.stored("s1").cloud, full);
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+    tokio::time::timeout(Duration::from_secs(1), watch.events.closed())
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.offsets"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn offsets_watch_end_polls_immediately_and_reopens_with_backoff() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["initial"]);
+    let (mut driver, mut watches) = rig.watching_driver(watch_pacing());
+    driver.settle().await;
+    let covered = rig.stored("s1").cloud;
+    append_watch_lines(&path, 14);
+    driver.settle().await;
+    let watch = next_watch(&mut watches).await;
+    let full = rig.stored("s1").end;
+    watch
+        .deliver(WatchEvent::Notices(vec![watch_offsets(full, covered)]))
+        .await;
+    driver.round().await;
+    assert_eq!(rig.door.calls("session.offsets"), 0);
+
+    rig.door.upload(&watch.container, None);
+    watch.deliver(WatchEvent::End("unavailable")).await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.offsets"), 1);
+    assert!(rig.stored("s1").end > full, "the poll released pacing");
+    assert!(
+        watches.try_recv().is_err(),
+        "do not reopen before the first backoff"
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    driver.round().await;
+    let reopened = next_watch(&mut watches).await;
+    assert_eq!(reopened.container, watch.container);
+    // Refusal before the initial notice keeps the normal poll schedule and
+    // doubles the reopen delay, instead of hammering an older Engram.
+    reopened.deliver(WatchEvent::End("unknown_operation")).await;
+    driver.settle().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.offsets"), 1);
+    assert!(watches.try_recv().is_err());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    driver.round().await;
+    assert_eq!(next_watch(&mut watches).await.container, watch.container);
+}
+
+#[tokio::test(start_paused = true)]
+async fn offsets_watch_silence_uses_a_slow_backstop() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["initial"]);
+    let (mut driver, mut watches) = rig.watching_driver(watch_pacing());
+    driver.settle().await;
+    let covered = rig.stored("s1").cloud;
+    append_watch_lines(&path, 4);
+    driver.settle().await;
+    let watch = next_watch(&mut watches).await;
+    let full = rig.stored("s1").end;
+    watch
+        .deliver(WatchEvent::Notices(vec![watch_offsets(full, covered)]))
+        .await;
+    rig.door.upload(&watch.container, None);
+    tokio::time::advance(Duration::from_secs(59)).await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.offsets"), 0);
+    assert_eq!(rig.stored("s1").end, full);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.offsets"), 1);
+    assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn offsets_watch_drives_retention_without_polling() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["initial"]);
+    let (mut driver, mut watches) = rig.watching_driver(watch_pacing());
+    driver.settle().await;
+    let start = rig.stored("s1").end;
+    std::fs::write(&path, b"rewritten\n").unwrap();
+    driver.settle().await;
+    let watch = next_watch(&mut watches).await;
+    let end = rig.stored("s1").end;
+    assert!(end > start);
+    watch
+        .deliver(WatchEvent::Notices(vec![watch_offsets(end, start)]))
+        .await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.offsets"), 0);
+    assert_eq!(rig.door.calls("session.trim"), 0);
+    rig.door.upload(&watch.container, None);
+    watch
+        .deliver(WatchEvent::Notices(vec![watch_offsets(end, end)]))
+        .await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.offsets"), 0);
+    assert_eq!(rig.door.calls("session.trim"), 1);
+    assert_eq!(rig.replay("s1").file, b"rewritten\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn offsets_watch_handoff_stops_without_polling_or_reopening() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head("s1", "s1.jsonl", 1);
+    append(&path, &["initial"]);
+    let (mut driver, mut watches) = rig.watching_driver(watch_pacing());
+    driver.settle().await;
+    let covered = rig.stored("s1").cloud;
+    append_watch_lines(&path, 4);
+    driver.settle().await;
+    let watch = next_watch(&mut watches).await;
+    let full = rig.stored("s1").end;
+    watch
+        .deliver(WatchEvent::Notices(vec![watch_offsets(full, covered)]))
+        .await;
+    watch.deliver(WatchEvent::End("container_handed_off")).await;
+    driver.settle().await;
+    assert_eq!(driver.stopped("s1").unwrap().0, "container_handed_off");
+    tokio::time::advance(Duration::from_secs(60)).await;
+    driver.settle().await;
+    assert_eq!(rig.door.calls("session.offsets"), 0);
+    assert!(watches.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn offsets_watch_overflow_polls_until_a_shared_route_slot_frees() {
+    let rig = rig(StandInDoor::new());
+    let paths: Vec<_> = (1..=25)
+        .map(|n| {
+            let path = rig.file_head(&format!("s{n}"), &format!("s{n}.jsonl"), n);
+            append(&path, &["initial"]);
+            path
+        })
+        .collect();
+    let (mut driver, mut watches) = rig.watching_driver(watch_pacing());
+    driver.settle().await;
+    for path in paths {
+        append_watch_lines(&path, 4);
+    }
+    driver.settle().await;
+    let mut watched = Vec::new();
+    for _ in 0..24 {
+        watched.push(next_watch(&mut watches).await);
+    }
+    assert!(watched
+        .iter()
+        .all(|watch| watch.container != container_ref("s1")));
+    assert!(watches.try_recv().is_err());
+    assert_eq!(rig.door.calls("session.offsets"), 1);
+
+    let freed = watched
+        .iter()
+        .find(|watch| watch.container == container_ref("s25"))
+        .unwrap();
+    let end = rig.stored("s25").end;
+    rig.door.upload(&freed.container, None);
+    freed
+        .deliver(WatchEvent::Notices(vec![watch_offsets(end, end)]))
+        .await;
+    driver.settle().await;
+    assert_eq!(
+        next_watch(&mut watches).await.container,
+        container_ref("s1")
+    );
+    assert_eq!(rig.door.calls("session.offsets"), 1);
 }
 
 #[test]

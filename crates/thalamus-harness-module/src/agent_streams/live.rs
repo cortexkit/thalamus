@@ -1,7 +1,7 @@
 //! Engram's `session-door` reached through the subc daemon as this module's attested
 //! consumer. Engram admits only daemon-attested module callers. Without a registration
 //! channel or fallback launch nonce, calls answer `caller_forbidden` before sending.
-use super::door::{DoorError, Transport};
+use super::door::{checked, DoorError, Offsets, Transport, OFFSETS_WATCH};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -11,7 +11,7 @@ use std::{
     },
     time::Duration,
 };
-use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer, SubscribeOptions};
 use subc_protocol::{BindIdentity, RouteTarget};
 
 /// Reply deadline for every door method but `session.cover`.
@@ -156,6 +156,78 @@ impl Transport for SubcDoor {
         self.report(method, &params, started.elapsed(), &result);
         result
     }
+
+    async fn follow_offsets(
+        &self,
+        container: &str,
+        notice: &(dyn Fn(Offsets) + Send + Sync),
+    ) -> DoorError {
+        if !self.attested {
+            return DoorError::new(
+                "caller_forbidden",
+                "no launch nonce: the module can't attest an offsets watch",
+            );
+        }
+        let result = self
+            .upgrade
+            .replay(
+                crate::runner::daemon_upgrade::Budget::Attempt(CALL_TIMEOUT),
+                true,
+                |budget| async move {
+                    // The target, bind identity and scope stay the same across sessionRefs
+                    // so the consumer multiplexes watches on one management route.
+                    self.consumer()
+                        .await?
+                        .subscribe(
+                            RouteTarget::ManagementSurface {
+                                module_id: "engram".into(),
+                            },
+                            BindIdentity::new(crate::MODULE_ID, "agent-streams"),
+                            watch_body(container),
+                            SubscribeOptions {
+                                route_open_timeout: budget,
+                                ..SubscribeOptions::default()
+                            },
+                        )
+                        .await
+                },
+            )
+            .await;
+        let mut subscription = match result {
+            Ok(subscription) => subscription,
+            Err(error) => return call_failure(&error),
+        };
+        // Engram promises an initial snapshot, but the subscription API has no
+        // reply deadline after sending. Bound the wait for just that first notice.
+        let mut body = match tokio::time::timeout(CALL_TIMEOUT, subscription.events().recv()).await
+        {
+            Ok(body) => body,
+            Err(_) => return DoorError::new("unavailable", "offsets watch sent no initial notice"),
+        };
+        while let Some(bytes) = body {
+            match watch_notice(&bytes) {
+                Ok(offsets) => notice(offsets),
+                Err(error) => return error,
+            }
+            body = subscription.events().recv().await;
+        }
+        match subscription.closed().await {
+            Ok(()) => DoorError::new("unavailable", "offsets watch ended"),
+            Err(error) => call_failure(&error),
+        }
+    }
+}
+
+fn watch_body(container: &str) -> Vec<u8> {
+    json!({"method": OFFSETS_WATCH, "params": {"sessionRef": container}})
+        .to_string()
+        .into_bytes()
+}
+
+fn watch_notice(bytes: &[u8]) -> Result<Offsets, DoorError> {
+    let offsets = serde_json::from_slice(bytes)
+        .map_err(|error| DoorError::malformed(OFFSETS_WATCH, error))?;
+    checked(OFFSETS_WATCH, offsets)
 }
 
 /// A failed subc call as the door's error: Engram's own refusal keeps its code and
@@ -254,7 +326,155 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refused.code, "caller_forbidden");
+        let refused = door.follow_offsets("00", &|_| unreachable!()).await;
+        assert_eq!(refused.code, "caller_forbidden");
         assert!(door.consumer.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn offsets_watch_uses_one_management_route_and_engram_bodies() {
+        use subc_protocol::{Flags, Frame, FrameType, Priority};
+        use subc_transport::{authenticate_server, connection_file, read_frame, write_frame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connection.json");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let info = connection_file::ConnectionInfo {
+            schema: 1,
+            wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+            endpoints: vec![connection_file::Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: [7; 32].into(),
+            daemon_id: [19; 16],
+            pid: std::process::id(),
+            daemon_ver: "0.53.0".into(),
+        };
+        connection_file::write_atomic(&path, &info).unwrap();
+        let refs = ["00".repeat(16), "11".repeat(16)];
+        let door = SubcDoor::attested_for_test(path);
+        let serve = async {
+            let (mut io, _) = listener.accept().await.unwrap();
+            authenticate_server(
+                &mut io,
+                &info.key,
+                &info.daemon_id,
+                &info.daemon_ver,
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            let mut route_opened = false;
+            let mut seen = std::collections::BTreeSet::new();
+            let flags = Flags::new(false, Priority::Interactive, false);
+            while seen.len() < refs.len() {
+                let request = read_frame(&mut io).await.unwrap().unwrap();
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let (channel, epoch, corr) = (
+                    request.header.channel,
+                    request.header.epoch,
+                    request.header.corr,
+                );
+                let send = |ty, body: Value| {
+                    Frame::build_with_version(
+                        request.header.ver,
+                        ty,
+                        flags,
+                        channel,
+                        epoch,
+                        corr,
+                        serde_json::to_vec(&body).unwrap(),
+                    )
+                    .unwrap()
+                };
+                if channel == 0 {
+                    let reply = if body["op"] == "server.describe" {
+                        json!({"op":"server.describe", "protocol_ver":request.header.ver,
+                            "subc_ops":[], "capabilities":[], "connected_clients":1})
+                    } else {
+                        assert_eq!(body["op"], "route.open");
+                        assert!(!route_opened, "both subscriptions should share a route");
+                        assert_eq!(
+                            body["target"],
+                            json!({"kind":"management_surface","module_id":"engram"})
+                        );
+                        assert_eq!(
+                            body["identity"],
+                            serde_json::to_value(BindIdentity::new(
+                                crate::MODULE_ID,
+                                "agent-streams"
+                            ))
+                            .unwrap()
+                        );
+                        assert!(body["scope"].is_null());
+                        route_opened = true;
+                        json!({"op":"route.open", "route_channel":41, "route_epoch":2,
+                            "request_window":32, "watch_window":24})
+                    };
+                    write_frame(&mut io, &send(FrameType::Response, reply))
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                assert_eq!((channel, epoch), (41, 2));
+                assert!(request.header.flags.is_subscription());
+                let session_ref = body["params"]["sessionRef"].as_str().unwrap();
+                assert!(refs.iter().any(|expected| expected == session_ref));
+                assert_eq!(
+                    body,
+                    json!({"method":"session.offsets_watch", "params":{"sessionRef":session_ref}})
+                );
+                assert!(seen.insert(session_ref.to_owned()));
+                write_frame(
+                    &mut io,
+                    &send(
+                        FrameType::StreamData,
+                        json!({
+                            "durableOffset":7, "cloudOffset":0, "cloudBackup":false,
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                let terminal = Frame::build_with_version(
+                    request.header.ver,
+                    FrameType::StreamEnd,
+                    flags,
+                    channel,
+                    epoch,
+                    corr,
+                    vec![],
+                )
+                .unwrap();
+                write_frame(&mut io, &terminal).await.unwrap();
+            }
+        };
+        let check = |container: String| {
+            let door = &door;
+            async move {
+                let notices = std::sync::Mutex::new(Vec::new());
+                let end = door
+                    .follow_offsets(&container, &|offsets| notices.lock().unwrap().push(offsets))
+                    .await;
+                assert_eq!(end.message, "offsets watch ended");
+                assert_eq!(
+                    notices.into_inner().unwrap(),
+                    [Offsets {
+                        durable_offset: 7,
+                        cloud_offset: 0,
+                        cloud_backup: false,
+                    }]
+                );
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, check(refs[0].clone()), check(refs[1].clone()));
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
