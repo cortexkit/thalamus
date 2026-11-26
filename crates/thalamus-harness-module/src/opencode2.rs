@@ -256,6 +256,7 @@ pub struct Running {
     _endpoint: Arc<endpoint::Endpoint>,
     _driver: Arc<driver::Driver>,
     _watcher: Watcher,
+    _serves: crate::runner::serves::RefreshTask,
 }
 
 impl Running {
@@ -357,8 +358,8 @@ impl Drop for PausedServer {
     }
 }
 
-/// Start the plugin endpoint and the driver for `host`. The server itself starts when its
-/// first session needs it, or is adopted from its holder when an earlier instance left one.
+/// Start the plugin endpoint, driver and shared server for `host`. If the holder
+/// process kept a server alive across a module restart, adopt that server instead.
 pub async fn start(
     runner: &Arc<crate::runner::Runner>,
     host: Arc<Opencode2Host>,
@@ -372,18 +373,14 @@ pub async fn start(
     let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
     let _ = host.driver.set(Arc::downgrade(&driver));
     let _ = host.runner.set(Arc::downgrade(runner));
-    // A session's messages are read from the server, so a module that restarts holding
-    // sessions reaches the server before serving reads, not when a session next runs. A
-    // server an earlier instance left under its holder is adopted, never started again; one
-    // whose holder doesn't answer is Unknown, and no second server starts in its place.
+    // Recover held sessions before serving reads. On a fresh install, routing needs
+    // the catalog to place the first session, but callers can read describe while the
+    // new server starts.
     let recorded = matches!(
-        crate::holder::record::read_record(&crate::holder::record::record_path(
-            &host.holders_dir,
-            held::HOST_ID
-        )),
+        crate::holder::record::read_record(&host.record_path()),
         Ok(Some(_)) | Err(_)
     );
-    match runner.holds_live_session(HARNESS) {
+    let start_fresh = match runner.holds_live_session(HARNESS) {
         Ok(live) if live || recorded => {
             // Adopting the server lets its plugin ask about stored sessions before this
             // instance's recovery has resumed them on it: they are answered `503
@@ -392,30 +389,45 @@ pub async fn start(
             if live {
                 runner.expect_recovery();
             }
-            if let Err(error) = host.start_server().await {
-                tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
-            }
+            reach_on_start(&host).await;
             if host.config.drain_max_minutes == 0 && host.maybe_replace_drained().await {
                 let _ = host.start_server().await;
             }
+            false
         }
         Ok(_) => {
-            // No session or earlier holder needs adoption. The first send may
-            // therefore start the lazy server; it is not an unresolved old host.
             let _server = host.server.lock().await;
             host.mark_known();
+            true
         }
         Err(error) => {
             tracing::warn!(target: "opencode2", %error, "could not tell whether OpenCode 2 sessions are recorded");
+            false
         }
-    }
-    let watcher = Watcher(tokio::spawn(watch(Arc::downgrade(&host))));
+    };
+    let watch_host = Arc::downgrade(&host);
+    let watcher = Watcher(tokio::spawn(async move {
+        if let Some(host) = watch_host.upgrade().filter(|_| start_fresh) {
+            reach_on_start(&host).await;
+        }
+        watch(watch_host).await;
+    }));
+    let serves = runner
+        .serves
+        .watch_catalog(host.clone(), host.catalog_client.subscribe());
     Ok(Running {
         host,
         _endpoint: endpoint,
         _driver: driver,
         _watcher: watcher,
+        _serves: serves,
     })
+}
+
+async fn reach_on_start(host: &Opencode2Host) {
+    if let Err(error) = host.start_server().await {
+        tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
+    }
 }
 
 enum Adoption {
@@ -882,6 +894,7 @@ pub struct Opencode2Host {
     /// The driver that brings each session's finished messages into the runner.
     driver: OnceLock<std::sync::Weak<driver::Driver>>,
     server: tokio::sync::Mutex<Option<Server>>,
+    catalog_client: tokio::sync::watch::Sender<Option<Arc<Client>>>,
     /// Immutable outcomes from the most recent server start that passed readiness,
     /// shared with its handle. Kept after the server stops until another start replaces
     /// them; health reads never start a server.
@@ -1393,6 +1406,7 @@ impl Opencode2Host {
             without_vault_accessor: std::sync::atomic::AtomicBool::new(false),
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
+            catalog_client: tokio::sync::watch::Sender::new(None),
             login_outcomes: Mutex::new(Arc::from([])),
             auth_plugin_failure: Mutex::new(None),
             wanted: std::sync::atomic::AtomicBool::new(false),
@@ -1451,10 +1465,7 @@ impl Opencode2Host {
     ) -> Result<(), crate::runner::host::ModelsUnknown> {
         let read = async {
             let client = self.client().await.map_err(|error| error.to_string())?;
-            let settings = std::fs::read(self.state_dir.join("opencode.json"))
-                .map_err(|error| error.to_string())?;
-            let settings: Value =
-                serde_json::from_slice(&settings).map_err(|error| error.to_string())?;
+            let settings = self.catalog_settings()?;
             let plugins = settings["plugin"]
                 .as_array()
                 .ok_or("no launch plugin list")?;
@@ -1497,6 +1508,39 @@ impl Opencode2Host {
             }
         }
         Ok(())
+    }
+
+    fn catalog_settings(&self) -> Result<Value, String> {
+        let bytes = std::fs::read(self.state_dir.join("opencode.json"))
+            .map_err(|error| error.to_string())?;
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    }
+
+    /// Wait for this server's plugins in a module-owned directory. The launcher disables
+    /// project config, so the catalog doesn't depend on the session's working directory.
+    pub(crate) async fn settle_served_models<'a>(
+        &'a self,
+        client: &Client,
+    ) -> Result<(&'a str, Value), String> {
+        let settings = self.catalog_settings()?;
+        let plugins = settings["plugin"]
+            .as_array()
+            .ok_or("no launch plugin list")?;
+        let directory = self
+            .state_dir
+            .to_str()
+            .ok_or("server directory is not UTF-8")?;
+        let settle = async {
+            while !plugins_settled(client, directory, plugins).await? {
+                tokio::time::sleep(MODEL_POLL).await;
+            }
+            Ok::<_, thalamus_harness_opencode::http::ClientError>(())
+        };
+        tokio::time::timeout(thalamus_harness_opencode::v2::MODEL_READ_BUDGET, settle)
+            .await
+            .map_err(|_| "the server's plugins didn't settle within the model read budget")?
+            .map_err(|error| error.to_string())?;
+        Ok((directory, settings))
     }
 
     /// The attached session `key`'s folder, when it is attached as `session`.
@@ -1941,6 +1985,7 @@ impl Opencode2Host {
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
         server.take();
+        self.catalog_client.send_replace(None);
         *self.adoption.lock().unwrap() = Adoption::NotClassified;
     }
 
@@ -2201,6 +2246,7 @@ impl Opencode2Host {
     /// detaches this instance and keeps the server.
     fn stop_server(&self, server: &mut Option<Server>) {
         server.take();
+        self.catalog_client.send_replace(None);
         *self.adoption.lock().unwrap() = Adoption::NotClassified;
         publish_endpoint(&self.server_key(), None);
     }
@@ -2415,6 +2461,7 @@ impl Opencode2Host {
             held,
             ready: !ending,
         });
+        self.catalog_client.send_replace(Some(client.clone()));
         self.note_handed(&handed);
         // The sign-ins of the server's last launch, which its holder kept; a launch that
         // follows sets its own. Health reads them without waiting on the server's lock.
@@ -2646,6 +2693,7 @@ impl Opencode2Host {
     #[cfg(test)]
     pub(crate) async fn restart_server(&self) -> Result<(), Value> {
         let mut server = self.server.lock().await;
+        self.catalog_client.send_replace(None);
         if let Some(current) = server.take() {
             self.stop_held(current).await;
         }
@@ -2845,6 +2893,7 @@ impl Opencode2Host {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.catalog_client.send_replace(None);
         if let Some(current) = server.take() {
             self.stop_held(current).await;
         }
@@ -2932,6 +2981,31 @@ impl ModelInFolder {
     }
 }
 
+pub(crate) const MODEL_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn plugins_settled(
+    client: &Client,
+    directory: &str,
+    configured: &[Value],
+) -> Result<bool, thalamus_harness_opencode::http::ClientError> {
+    let listing = client.plugins(directory).await?;
+    let plugins = listing["data"]
+        .as_array()
+        .ok_or(thalamus_harness_opencode::http::ClientError::InvalidResponse)?;
+    // Configured entries are canonical file URIs. Match the inventory by source path:
+    // a plugin that failed to load may not have declared its id.
+    Ok(configured.iter().all(|uri| {
+        plugins.iter().any(|plugin| {
+            matches!(
+                plugin["state"]["status"].as_str(),
+                Some("active" | "failed")
+            ) && plugin["source"]["path"].as_str().is_some_and(|path| {
+                launcher::file_uri(std::path::Path::new(path)).is_ok_and(|path| *uri == path)
+            })
+        })
+    }))
+}
+
 async fn read_models(
     client: &Client,
     directory: &str,
@@ -2943,24 +3017,7 @@ async fn read_models(
         let mut first_error = None;
         loop {
             let read = async {
-                let listing = client.plugins(directory).await?;
-                let plugins = listing["data"]
-                    .as_array()
-                    .ok_or(thalamus_harness_opencode::http::ClientError::InvalidResponse)?;
-                // Configured entries are canonical file URIs. Match the inventory by
-                // source path: a plugin that failed to load may not have declared its id.
-                let settled = configured.iter().all(|uri| {
-                    plugins.iter().any(|plugin| {
-                        matches!(
-                            plugin["state"]["status"].as_str(),
-                            Some("active" | "failed")
-                        ) && plugin["source"]["path"].as_str().is_some_and(|path| {
-                            launcher::file_uri(std::path::Path::new(path))
-                                .is_ok_and(|path| *uri == path)
-                        })
-                    })
-                });
-                if !settled {
+                if !plugins_settled(client, directory, configured).await? {
                     return Ok::<_, thalamus_harness_opencode::http::ClientError>(None);
                 }
                 let models = client.models(directory).await?;
@@ -2981,7 +3038,7 @@ async fn read_models(
                     continue;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(MODEL_POLL).await;
         }
     };
     tokio::time::timeout(budget, poll).await.map_err(|_| {

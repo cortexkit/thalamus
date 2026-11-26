@@ -86,6 +86,7 @@ pub(crate) use send::SEND_RECORDED_BARRIER;
 pub(crate) mod send_events;
 mod session_change;
 pub(crate) use session_change::HOST_TOOLS;
+pub(crate) mod serves;
 mod session_lock;
 pub mod signed_floor;
 mod steer_rows;
@@ -1120,6 +1121,7 @@ pub(crate) fn declared_host_groups(harness: &str) -> Vec<&'static str> {
 fn host_groups(harness: &str) -> Vec<String> {
     declared_host_groups(harness)
         .into_iter()
+        .chain([serves::CAPABILITY])
         .map(str::to_owned)
         .collect()
 }
@@ -1294,6 +1296,7 @@ fn describe_contract(
             capabilities.push(group.to_owned());
         }
     }
+    capabilities.push(serves::CAPABILITY.to_owned());
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -1911,6 +1914,7 @@ pub struct Runner {
     /// read of a receipt needs neither.
     receipts: thalamus_harness::ledger::Receipts,
     hosts: BTreeMap<String, Arc<dyn host::Host>>,
+    pub(crate) serves: Arc<serves::State>,
     plans: Option<Arc<dyn Provider>>,
     billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
@@ -2349,6 +2353,7 @@ impl Runner {
             store: store.with_discovery_runner(weak.clone()),
             ledger,
             receipts,
+            serves: Arc::new(serves::State::new(|harness| hosts.contains_key(harness))),
             hosts,
             plans,
             billing: std::sync::RwLock::new(None),
@@ -3174,6 +3179,11 @@ impl Runner {
         }
         match method {
             ops::ROLE_DESCRIBE => Box::pin(async move {
+                let describe = |description| {
+                    let mut description = self.describe_restart_survival(binding, description);
+                    self.serves.describe(&params, &mut description);
+                    text(description)
+                };
                 // A Pi head's caller is told what Pi heads get, whatever other harness this
                 // module also hosts.
                 if binding.harness() == crate::pi_head::HARNESS
@@ -3188,10 +3198,9 @@ impl Runner {
                             capabilities.push(json!("fork_tools"));
                         }
                     }
-                    return text(self.describe_restart_survival(
-                        binding,
+                    return describe(
                         self.describe_cache_policy(crate::pi_head::HARNESS, description),
-                    ));
+                    );
                 }
                 // A Claude Code session's caller is told what Claude Code sessions get,
                 // whatever other harness this module also hosts.
@@ -3209,7 +3218,7 @@ impl Runner {
                             .push(json!(groups::FORK_TOOLS));
                         description["fork_tools"] = framing;
                     }
-                    return text(self.describe_restart_survival(binding, description));
+                    return describe(description);
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {
@@ -3226,10 +3235,9 @@ impl Runner {
                         }
                         description["fork_tools"] = framing;
                     }
-                    return text(self.describe_restart_survival(
-                        binding,
+                    return describe(
                         self.describe_cache_policy(crate::opencode2::HARNESS, description),
-                    ));
+                    );
                 }
                 // Advertised limits must be enforced by every registered host.
                 let limits = self
@@ -3242,7 +3250,7 @@ impl Runner {
                         max_steps: a.max_steps && b.max_steps,
                     })
                     .unwrap_or_default();
-                text(self.describe_restart_survival(binding, describe_with(limits)))
+                describe(describe_with(limits))
             }),
             ops::SESSION_BASELINE => {
                 Box::pin(async move { text(self.baseline(binding, &params).await?) })

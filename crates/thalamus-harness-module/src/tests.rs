@@ -606,176 +606,32 @@ async fn runner_requests_are_routed_by_method_up_to_the_contract_frame_limit() {
     assert!(control.await.unwrap().is_ok());
 }
 
-/// The routing slot parses under `cortexkit-role-routing`'s own declaration parser,
-/// declares the wire-API and login-method pairs the shared OpenCode 2 server and Pi heads
-/// can drive, using values from that crate's `spellings` tables (the names every routing
-/// participant must use), and is published in the manifest. One runner entry lists the
-/// three harnesses that follow routing's account choice, OpenCode 2 first as the default,
-/// and narrows each harness to the pairs and providers it can drive.
+/// HELLO declares the harnesses that follow routing's account choice, OpenCode 2
+/// first as the default. It advertises build capabilities, not the live model lists.
 #[test]
 fn manifest_declares_this_runner_to_routing() {
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
-    let slot = manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone();
-    let parsed = cortexkit_role_routing::parse_consumer_declarations(&slot).unwrap();
-    let runner = parsed.runner.expect("a runner declaration");
-    assert!(runner.follows_account_choice);
-    assert!(runner.starts_sessions);
+    let slot = &manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY];
+    let starts_sessions = serde_json::json!({
+        "starts_sessions": true,
+        "capabilities": ["plans", "fork_answer", "submit_tool", "final_text", "output_cap", "one_off"],
+    });
     assert_eq!(
-        runner.harnesses.as_deref(),
-        Some(
-            &[
-                "opencode2".to_owned(),
-                "pi".to_owned(),
-                "claude-code".to_owned()
-            ][..]
-        )
-    );
-    // Routing's own accessor validates the per-harness limits against the runner-wide
-    // pairs and providers; a malformed map would only be logged there, so check it here.
-    let limits = runner
-        .typed_harness_limits()
-        .expect("harness limits declared")
-        .expect("harness limits within the runner-wide values");
-    assert_eq!(
-        limits.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["claude-code", "opencode2", "pi"]
-    );
-    assert_eq!(
-        serde_json::to_value(&limits["pi"]).unwrap(),
-        serde_json::json!({
-            "starts_sessions": cfg!(unix),
-            "capabilities": pi_routing_capabilities(),
-            "pairs": [{"wire_api": "anthropic.messages", "auth_method": "oauth"}],
-            "explicit_providers": ["anthropic"],
-        }),
-    );
-    assert_eq!(
-        runner.default_harness.as_deref(),
-        Some(crate::opencode2::HARNESS)
-    );
-    for pair in &runner.pairs {
-        assert!(cortexkit_role_routing::spellings::WIRE_APIS.contains(&pair.wire_api.as_str()));
-        assert!(
-            cortexkit_role_routing::spellings::AUTH_METHODS.contains(&pair.auth_method.as_str())
-        );
-    }
-    let pairs: Vec<(&str, &str)> = runner
-        .pairs
-        .iter()
-        .map(|pair| (pair.wire_api.as_str(), pair.auth_method.as_str()))
-        .collect();
-    assert_eq!(
-        pairs,
-        [
-            ("anthropic.messages", "oauth"),
-            ("openai.chatgpt_responses", "chatgpt"),
-            ("openai.chat_completions", "apikey"),
-            ("google.code_assist", "antigravity"),
-            ("anthropic.messages", "gateway"),
-        ]
-    );
-    // Routing may use only the providers the server signs in, so the API-key pair never
-    // picks a vault key for a provider the server doesn't enable.
-    assert_eq!(
-        runner
-            .standing_limits
-            .as_ref()
-            .and_then(|limits| limits.explicit_providers.clone()),
-        Some(
-            [
-                "anthropic",
-                "openai",
-                "google",
-                "deepseek",
-                "cerebras",
-                "openrouter",
-                "opencode",
-                "opencode-go",
-                "ollama-cloud",
-            ]
-            .map(str::to_owned)
-            .to_vec()
-        )
-    );
-}
-
-#[test]
-fn routing_gateway_declaration_narrows_every_harness() {
-    assert!(
-        cortexkit_role_routing::spellings::AUTH_METHODS.contains(&crate::routing::GATEWAY_METHOD)
-    );
-    let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
-    let slot = &manifest["role_declarations"]["routing/v1"];
-    println!(
-        "ROUTING_SLOT_BEGIN\n{}\nROUTING_SLOT_END",
-        serde_json::to_string_pretty(slot).unwrap()
-    );
-    let runner = &slot["runner"];
-    let gateway = serde_json::json!({"wire_api":"anthropic.messages", "auth_method":"gateway"});
-    let old_pairs = serde_json::json!([
-        {"wire_api":"anthropic.messages", "auth_method":"oauth"},
-        {"wire_api":"openai.chatgpt_responses", "auth_method":"chatgpt"},
-        {"wire_api":"openai.chat_completions", "auth_method":"apikey"},
-        {"wire_api":"google.code_assist", "auth_method":"antigravity"},
-    ]);
-    let old_providers = serde_json::json!([
-        "anthropic",
-        "openai",
-        "google",
-        "deepseek",
-        "cerebras",
-        "openrouter",
-        "opencode",
-        "opencode-go",
-        "ollama-cloud"
-    ]);
-    assert!(runner["pairs"].as_array().unwrap().contains(&gateway));
-    let limits = runner["harness_limits"].as_object().unwrap();
-    for (name, limit) in limits {
-        assert_eq!(
-            limit["pairs"].as_array().unwrap().contains(&gateway),
-            name == "claude-code"
-        );
-        for pair in limit["pairs"].as_array().unwrap() {
-            assert!(
-                runner["pairs"].as_array().unwrap().contains(pair),
-                "{name}: {pair}"
-            );
-        }
-        for provider in limit["explicit_providers"].as_array().unwrap() {
-            assert!(runner["standing_limits"]["explicit_providers"]
-                .as_array()
-                .unwrap()
-                .contains(provider));
-        }
-    }
-    assert_eq!(
-        limits["opencode2"],
-        serde_json::json!({
-            "pairs": old_pairs,
-            "explicit_providers": old_providers,
+        *slot,
+        serde_json::json!({"runner": {
+            "follows_account_choice": true,
             "starts_sessions": true,
-            "capabilities": ["plans", "fork_answer", "submit_tool", "final_text", "output_cap", "one_off"],
-            "exclude": crate::wire::OPENCODE_ZEN_EXCLUDE_FOR_TESTS,
-        })
-    );
-    assert_eq!(
-        limits["pi"],
-        serde_json::json!({
-            "pairs": [{"wire_api":"anthropic.messages", "auth_method":"oauth"}],
-            "explicit_providers": ["anthropic"],
-            "starts_sessions": cfg!(unix),
-            "capabilities": pi_routing_capabilities(),
-        })
-    );
-    assert_eq!(
-        limits["claude-code"],
-        serde_json::json!({
-            "pairs": [{"wire_api":"anthropic.messages", "auth_method":"oauth"}, gateway],
-            "explicit_providers": ["anthropic"],
-            "starts_sessions": true,
-            "capabilities": ["plans", "fork_answer", "submit_tool", "final_text", "output_cap", "one_off"],
-        })
+            "harnesses": ["opencode2", "pi", "claude-code"],
+            "default_harness": "opencode2",
+            "harness_limits": {
+                "opencode2": starts_sessions,
+                "claude-code": starts_sessions,
+                "pi": {
+                    "starts_sessions": cfg!(unix),
+                    "capabilities": pi_routing_capabilities(),
+                },
+            },
+        }})
     );
 }
 
@@ -794,32 +650,18 @@ fn pi_routing_capabilities() -> Vec<&'static str> {
     expected
 }
 
-/// The manifest covers the account choices relayed by Pi and advertises the build's
-/// ability to start Pi sessions from a send.
+/// A Pi-only manifest keeps Pi as the default and advertises its start support.
 #[test]
 fn the_manifest_covers_pi_heads_routing() {
-    let pairs: Vec<(String, String)> = crate::wire::OPENCODE2_PAIRS_FOR_TESTS
-        .iter()
-        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
-        .collect();
-    for (wire_api, auth_method) in crate::wire::PI_PAIRS_FOR_TESTS {
-        assert!(
-            pairs.contains(&((*wire_api).to_owned(), (*auth_method).to_owned())),
-            "{wire_api}/{auth_method} isn't declared"
-        );
-    }
     let manifest =
         serde_json::to_value(crate::wire::manifest_with_harnesses(None, &["pi"])).unwrap();
-    let slot = &manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY];
-    let runner = cortexkit_role_routing::parse_consumer_declarations(slot)
-        .unwrap()
-        .runner
-        .expect("a runner declaration");
-    assert_eq!(runner.starts_sessions, cfg!(unix));
+    let runner =
+        &manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY]["runner"];
+    assert_eq!(runner["starts_sessions"], cfg!(unix));
     assert_eq!(
-        runner.harness_limits.unwrap()["pi"]["starts_sessions"],
+        runner["harness_limits"]["pi"]["starts_sessions"],
         cfg!(unix)
     );
-    assert_eq!(runner.harnesses.as_deref(), Some(&["pi".to_owned()][..]));
-    assert_eq!(runner.default_harness.as_deref(), Some("pi"));
+    assert_eq!(runner["harnesses"], serde_json::json!(["pi"]));
+    assert_eq!(runner["default_harness"], "pi");
 }

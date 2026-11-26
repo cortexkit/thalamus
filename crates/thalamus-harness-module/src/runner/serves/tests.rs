@@ -1,0 +1,430 @@
+use super::*;
+use serde_json::{json, to_value};
+use std::future::ready;
+
+#[test]
+fn serves_generation_hashes_canonical_harnesses_only() {
+    let build = |models: &[&str]| {
+        Serves::new(BTreeMap::from([
+            ("pi", vec![Provider::all("anthropic".into())]),
+            ("claude-code", vec![]),
+            (
+                "opencode2",
+                vec![Provider::explicit(
+                    "opencode".into(),
+                    models.iter().map(|model| (*model).into()).collect(),
+                    Some(Login::None),
+                )],
+            ),
+        ]))
+    };
+    let first = build(&["beta-free", "alpha-free"]);
+    assert_eq!(
+        to_value(&first).unwrap(),
+        json!({
+            "generation": "44079fa1e68490607f622fa5fbff2608f033351496ab7354609a1ecfb113fcac",
+            "harnesses": {
+                "claude-code": [],
+                "opencode2": [{"provider": "opencode", "models": ["alpha-free", "beta-free"], "login": "none"}],
+                "pi": [{"provider": "anthropic", "models": "all"}]
+            }
+        })
+    );
+    assert_eq!(
+        first.generation,
+        build(&["alpha-free", "beta-free"]).generation
+    );
+    assert_ne!(first.generation, build(&["alpha-free"]).generation);
+}
+
+#[test]
+fn serves_does_not_publish_a_partial_list_at_the_contract_bounds() {
+    let providers = |count| {
+        (0..count)
+            .map(|index| Provider::all(format!("provider-{index}")))
+            .collect()
+    };
+    assert!(bounded_list(providers(MAX_PROVIDERS)).is_some());
+    assert!(bounded_list(providers(MAX_PROVIDERS + 1)).is_none());
+
+    let model_list = |count| {
+        vec![Provider::explicit(
+            "anthropic".into(),
+            (0..count).map(|index| format!("model-{index}")).collect(),
+            None,
+        )]
+    };
+    assert!(bounded_list(model_list(0)).is_none());
+    assert!(bounded_list(model_list(MAX_MODEL_IDS)).is_some());
+    assert!(bounded_list(model_list(MAX_MODEL_IDS + 1)).is_none());
+}
+
+fn row(provider: &str, id: &str, npm: &str) -> Value {
+    json!({"providerID": provider, "id": id, "api": {"npm": npm}})
+}
+
+fn package_row(provider: &str, id: &str, package: &str) -> Value {
+    json!({"providerID": provider, "id": id, "package": package, "enabled": true})
+}
+
+#[tokio::test(start_paused = true)]
+async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_are_ready() {
+    let compatible = "@ai-sdk/openai-compatible";
+    let google = "@ai-sdk/google";
+    let enabled = BTreeSet::from([
+        "anthropic",
+        "openai",
+        "google",
+        "deepseek",
+        "cerebras",
+        "openrouter",
+        "ollama-cloud",
+        "opencode",
+        "opencode-go",
+    ]);
+    let mut reads = 0;
+    let start = tokio::time::Instant::now();
+    let list = wait_for_providers(&enabled, || {
+        reads += 1;
+        let mut rows = vec![
+            row("anthropic", "claude", "@ai-sdk/anthropic"),
+            row("openai", "gpt", "@ai-sdk/openai"),
+            row("google", "gemini", google),
+            row("deepseek", "deep", compatible),
+            row("cerebras", "cbr", compatible),
+            row("openrouter", "open-router", compatible),
+            row("ollama-cloud", "ollama", compatible),
+            row("opencode", "paid", compatible),
+            row("opencode", "fake-free", "@ai-sdk/openai"),
+            package_row(
+                "opencode",
+                "good-free",
+                "@opencode/ai/providers/openai-compatible",
+            ),
+            package_row(
+                "opencode-go",
+                "rejected-anthropic",
+                "@opencode/ai/providers/anthropic",
+            ),
+            package_row(
+                "opencode-go",
+                "rejected-native-google",
+                "@opencode/ai/providers/google",
+            ),
+            row("opencode-go", "rejected-google", google),
+            row("opencode-go", "rejected-vertex", "@ai-sdk/google-vertex"),
+            row("opencode-go", "allowed", compatible),
+            row("amazon-bedrock", "not-enabled", "@ai-sdk/amazon-bedrock"),
+        ];
+        let mut disabled = row("opencode", "disabled-free", compatible);
+        disabled["enabled"] = json!(false);
+        rows.push(disabled);
+        if reads == 2 {
+            rows.push(row("google", "antigravity-a", google));
+            let mut variant = row("google", "antigravity-a", google);
+            variant["variant"] = json!("high");
+            rows.push(variant);
+        }
+        ready(Ok::<_, &str>(rows))
+    })
+    .await
+    .unwrap();
+    assert_eq!(reads, 2);
+    assert_eq!(start.elapsed(), MODEL_POLL);
+    assert_eq!(
+        to_value(list).unwrap(),
+        json!([
+            {"provider":"anthropic", "models":["claude"]},
+            {"provider":"cerebras", "models":["cbr"]},
+            {"provider":"deepseek", "models":["deep"]},
+            {"provider":"google", "models":["antigravity-a"]},
+            {"provider":"ollama-cloud", "models":["ollama"]},
+            {"provider":"openai", "models":["gpt"]},
+            {"provider":"opencode", "models":["good-free"], "login":"none"},
+            {"provider":"opencode-go", "models":["allowed"]},
+            {"provider":"openrouter", "models":["open-router"]},
+        ])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn serves_catalog_omits_an_enabled_provider_with_no_usable_models_after_one_minute() {
+    let start = tokio::time::Instant::now();
+    let enabled = BTreeSet::from(["google", "openai"]);
+    let list = wait_for_providers(&enabled, || {
+        ready(Ok::<_, &str>(vec![
+            row("google", "gemini", "@ai-sdk/google"),
+            row("openai", "gpt", "@ai-sdk/openai"),
+            row("openrouter", "not-enabled", "@ai-sdk/openai-compatible"),
+        ]))
+    })
+    .await
+    .unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(60));
+    assert_eq!(
+        to_value(list).unwrap(),
+        json!([{"provider":"openai", "models":["gpt"]}])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
+    let state = State::new(|harness| harness == crate::opencode2::HARNESS);
+    let enabled = BTreeSet::new();
+    let result = wait_for_providers(&enabled, || ready(Err("unavailable"))).await;
+    assert_eq!(result.unwrap_err(), "unavailable");
+    assert_eq!(
+        state
+            .0
+            .lock()
+            .unwrap()
+            .harnesses
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        ["claude-code", "pi"]
+    );
+    let result = wait_for_providers(&enabled, || ready(Ok::<_, &str>(vec![])))
+        .await
+        .unwrap();
+    state.replace(crate::opencode2::HARNESS, Some(result));
+    let mut describe = json!({});
+    state.describe(&json!({"serves": true}), &mut describe);
+    assert_eq!(
+        describe["serves"]["harnesses"],
+        json!({"claude-code":[], "opencode2":[], "pi":[]})
+    );
+}
+
+#[tokio::test]
+async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
+    use crate::runner::{host, stand_in, BindIdentity, Runner};
+
+    let f = stand_in::fixture();
+    let runner = Runner::with_hosts(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        ["opencode2", "claude-code", "pi"]
+            .into_iter()
+            .map(|harness| (harness.into(), f.host.clone() as Arc<dyn host::Host>))
+            .collect(),
+        None,
+    )
+    .unwrap();
+    let mut binding = stand_in::owner();
+    let initial: Value = serde_json::from_str(
+        &runner
+            .dispatch(
+                &binding,
+                br#"{"method":"role.describe","params":{"serves":true}}"#,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        initial["serves"]["harnesses"],
+        json!({"pi":[{"provider":"anthropic","models":"all"}]})
+    );
+    runner
+        .serves
+        .replace("claude-code", claude_code_list(vec![]));
+    runner.serves.replace(
+        "opencode2",
+        Some(vec![Provider::explicit(
+            "openai".into(),
+            BTreeSet::from(["model".into()]),
+            None,
+        )]),
+    );
+    let mut previous = None;
+    for harness in ["opencode2", "claude-code", "pi"] {
+        binding.identity = BindIdentity::new(harness, "s1");
+        let request = async |params| -> Value {
+            let body = json!({"method":"role.describe", "params": params}).to_string();
+            serde_json::from_str(&runner.dispatch(&binding, body.as_bytes()).await.unwrap())
+                .unwrap()
+        };
+        let without = request(json!({})).await;
+        assert!(without["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("serves")));
+        assert!(without.get("serves").is_none());
+        for params in [json!({"serves": false}), json!({"serves": "true"})] {
+            assert_eq!(request(params).await, without);
+        }
+        let mut with = request(json!({"serves": true})).await;
+        let serves = with.as_object_mut().unwrap().remove("serves").unwrap();
+        assert_eq!(without, with);
+        if let Some(previous) = previous.as_ref() {
+            assert_eq!(previous, &serves);
+        }
+        previous = Some(serves);
+    }
+    let snapshot = previous.unwrap();
+    assert_eq!(
+        snapshot["harnesses"],
+        json!({
+            "claude-code":[{"provider":"anthropic","models":"all"}],
+            "opencode2":[{"provider":"openai","models":["model"]}],
+            "pi":[{"provider":"anthropic","models":"all"}],
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn serves_vault_refreshes_every_five_minutes_and_keeps_the_last_good_list() {
+    use cortexkit_claustrum_client::{
+        decode_list_scoped_reply, CredentialResolverError, CredentialResolverFuture,
+        ResolvedCredential, ScopedCredentialListing,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Vault {
+        reads: AtomicUsize,
+        answer: Mutex<Value>,
+    }
+    impl CredentialResolver for Vault {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<u64>,
+            _: bool,
+        ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>>
+        {
+            panic!("advertising account providers must not resolve tokens")
+        }
+
+        fn get_scoped<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>>
+        {
+            panic!("advertising account providers must not read tokens")
+        }
+
+        fn list_scoped(
+            &self,
+        ) -> CredentialResolverFuture<'_, Result<ScopedCredentialListing, CredentialResolverError>>
+        {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let answer = decode_list_scoped_reply(self.answer.lock().unwrap().clone());
+            Box::pin(async { answer })
+        }
+    }
+
+    let state = Arc::new(State::new(|harness| harness == "claude-code"));
+    let vault = Arc::new(Vault::default());
+    let _task = state.watch_vault(vault.clone());
+    tokio::task::yield_now().await;
+    let snapshot = || to_value(&*state.0.lock().unwrap()).unwrap();
+    let initial = snapshot();
+    assert_eq!(initial["harnesses"], json!({"opencode2":[], "pi":[]}));
+    assert_eq!(vault.reads.load(Ordering::Relaxed), 1);
+
+    let mut good: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/claustrum-gateway-keys-v1/gateway-list-scoped-v1.json"
+    ))
+    .unwrap();
+    let rows = good["result"]["credentials"].as_array_mut().unwrap();
+    rows[0]["provider_ids"] = json!([
+        "anthropic-gw-acme",
+        "another-alias",
+        "",
+        "anthropic-gw-acme"
+    ]);
+    rows.push(rows[0].clone());
+    for (field, value) in [
+        ("auth_method", json!("apikey")),
+        ("categories", json!(["provider"])),
+        ("serves", json!(["openai"])),
+        ("state", json!("disabled")),
+        ("operations", json!(["list"])),
+    ] {
+        let mut row = rows[0].clone();
+        row[field] = value;
+        row["provider_ids"] = json!([format!("ignored-{field}")]);
+        rows.push(row);
+    }
+    *vault.answer.lock().unwrap() = good;
+    tokio::time::advance(Duration::from_secs(299)).await;
+    assert_eq!(snapshot(), initial);
+    assert_eq!(vault.reads.load(Ordering::Relaxed), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let successful = snapshot();
+    assert_eq!(vault.reads.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        successful["harnesses"]["claude-code"],
+        json!([
+            {"provider":"another-alias", "models":"all"},
+            {"provider":"anthropic", "models":"all"},
+            {"provider":"anthropic-gw-acme", "models":"all"},
+        ])
+    );
+
+    *vault.answer.lock().unwrap() = Value::Null;
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(vault.reads.load(Ordering::Relaxed), 3);
+    assert_eq!(snapshot(), successful);
+}
+
+#[tokio::test(start_paused = true)]
+async fn serves_catalog_refreshes_after_attach_after_fifteen_minutes_and_on_replacement() {
+    let state = Arc::new(State::new(|harness| harness == "opencode2"));
+    let (tx, rx) = watch::channel(None);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let _task = state.watch_catalog_with(rx, {
+        let reads = reads.clone();
+        move |server: Arc<&'static str>| {
+            let mut reads = reads.lock().unwrap();
+            reads.push(*server);
+            let read = reads.len();
+            async move {
+                if *server == "replacement" {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Ok(vec![Provider::explicit(
+                    "openai".into(),
+                    BTreeSet::from([format!("{server}-{read}")]),
+                    None,
+                )])
+            }
+        }
+    });
+    let snapshot = || to_value(&*state.0.lock().unwrap()).unwrap();
+    tokio::task::yield_now().await;
+    assert!(snapshot()["harnesses"].get("opencode2").is_none());
+    assert!(reads.lock().unwrap().is_empty());
+
+    tx.send_replace(Some(Arc::new("first")));
+    tokio::task::yield_now().await;
+    let first = snapshot();
+    assert_eq!(
+        first["harnesses"]["opencode2"][0]["models"],
+        json!(["first-1"])
+    );
+    tokio::time::advance(Duration::from_secs(899)).await;
+    assert_eq!(snapshot(), first);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        snapshot()["harnesses"]["opencode2"][0]["models"],
+        json!(["first-2"])
+    );
+
+    tx.send_replace(Some(Arc::new("replacement")));
+    tokio::task::yield_now().await;
+    assert!(snapshot()["harnesses"].get("opencode2").is_none());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        snapshot()["harnesses"]["opencode2"][0]["models"],
+        json!(["replacement-3"])
+    );
+    assert_eq!(*reads.lock().unwrap(), ["first", "first", "replacement"]);
+}

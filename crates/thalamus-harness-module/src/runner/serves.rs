@@ -1,0 +1,387 @@
+use crate::opencode2::{Opencode2Host, MODEL_POLL};
+use cortexkit_claustrum_client::{CredentialResolver, ListedCredential};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use thalamus_harness_opencode::v2::Client;
+use tokio::sync::watch;
+
+pub(super) const CAPABILITY: &str = "serves";
+
+const MAX_PROVIDERS: usize = 1_024;
+const MAX_MODEL_IDS: usize = 4_096;
+const CATALOG_REFRESH: Duration = Duration::from_secs(15 * 60);
+// A settled plugin can still be registering its models. Don't let one provider
+// without a usable model indefinitely hide the models the others can serve.
+const PROVIDER_WAIT: Duration = Duration::from_secs(60);
+
+type Harnesses = BTreeMap<&'static str, Vec<Provider>>;
+
+#[derive(Debug, Serialize)]
+pub(super) struct Serves {
+    generation: String,
+    harnesses: Harnesses,
+}
+
+#[derive(Debug, Serialize)]
+struct Provider {
+    // Keep the keys in canonical JSON order for hashing the harnesses directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    except: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login: Option<Login>,
+    models: Models,
+    provider: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Models {
+    All(AllModels),
+    Explicit(BTreeSet<String>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AllModels {
+    All,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Login {
+    None,
+}
+
+impl Provider {
+    fn all(provider: String) -> Self {
+        Self {
+            except: None,
+            login: None,
+            models: Models::All(AllModels::All),
+            provider,
+        }
+    }
+
+    fn explicit(provider: String, models: BTreeSet<String>, login: Option<Login>) -> Self {
+        Self {
+            except: None,
+            login,
+            models: Models::Explicit(models),
+            provider,
+        }
+    }
+}
+
+impl Serves {
+    fn new(harnesses: Harnesses) -> Self {
+        let generation = Self::hash(&harnesses);
+        Self {
+            generation,
+            harnesses,
+        }
+    }
+
+    fn hash(harnesses: &Harnesses) -> String {
+        let canonical = serde_json::to_vec(harnesses).expect("harness lists are JSON encodable");
+        format!("{:x}", Sha256::digest(canonical))
+    }
+}
+
+/// Published harness lists. The host readers never hold the lock while doing I/O.
+pub(crate) struct State(Mutex<Serves>);
+
+impl State {
+    pub(super) fn new(configured: impl Fn(&str) -> bool) -> Self {
+        let mut harnesses = BTreeMap::new();
+        for harness in [crate::opencode2::HARNESS, crate::claude_code::HARNESS] {
+            if !configured(harness) {
+                harnesses.insert(harness, vec![]);
+            }
+        }
+        harnesses.insert(
+            crate::pi_head::HARNESS,
+            if configured(crate::pi_head::HARNESS) {
+                vec![Provider::all("anthropic".into())]
+            } else {
+                vec![]
+            },
+        );
+        Self(Mutex::new(Serves::new(harnesses)))
+    }
+
+    pub(super) fn describe(&self, params: &Value, description: &mut Value) {
+        if params.get(CAPABILITY).and_then(Value::as_bool) == Some(true) {
+            let snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            description[CAPABILITY] =
+                serde_json::to_value(&*snapshot).expect("serves is JSON encodable");
+        }
+    }
+
+    fn replace(&self, harness: &'static str, list: Option<Vec<Provider>>) {
+        let mut snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(list) = list {
+            snapshot.harnesses.insert(harness, list);
+        } else {
+            snapshot.harnesses.remove(harness);
+        }
+        snapshot.generation = Serves::hash(&snapshot.harnesses);
+    }
+
+    pub(crate) fn watch_catalog(
+        self: &Arc<Self>,
+        host: Arc<Opencode2Host>,
+        attachments: watch::Receiver<Option<Arc<Client>>>,
+    ) -> RefreshTask {
+        self.watch_catalog_with(attachments, move |client| {
+            let host = host.clone();
+            async move { read_catalog(&host, &client).await }
+        })
+    }
+
+    fn watch_catalog_with<T, F>(
+        self: &Arc<Self>,
+        mut attachments: watch::Receiver<Option<Arc<T>>>,
+        mut catalog: impl FnMut(Arc<T>) -> F + Send + 'static,
+    ) -> RefreshTask
+    where
+        T: Send + Sync + 'static,
+        F: Future<Output = Result<Vec<Provider>, String>> + Send,
+    {
+        let state = self.clone();
+        RefreshTask(tokio::spawn(async move {
+            let mut refresh = interval(CATALOG_REFRESH);
+            loop {
+                let client = attachments.borrow_and_update().clone();
+                state.replace(crate::opencode2::HARNESS, None);
+                refresh.reset_immediately();
+                if let Some(client) = client {
+                    loop {
+                        let read = async {
+                            refresh.tick().await;
+                            catalog(client.clone()).await
+                        };
+                        let answer = tokio::select! {
+                            biased;
+                            change = attachments.changed() => {
+                                if change.is_err() { return; }
+                                break;
+                            }
+                            answer = read => answer,
+                        };
+                        // Hold the attachment borrow through publication, so a completed
+                        // read cannot replace the list for a newly attached server.
+                        let attached = attachments.borrow();
+                        if !attached
+                            .as_ref()
+                            .is_some_and(|now| Arc::ptr_eq(now, &client))
+                        {
+                            continue;
+                        }
+                        let list = answer.map(Some).unwrap_or_else(|error| {
+                            tracing::warn!(%error, "could not refresh OpenCode 2's provider catalog");
+                            None
+                        });
+                        state.replace(crate::opencode2::HARNESS, list);
+                    }
+                } else if attachments.changed().await.is_err() {
+                    return;
+                }
+            }
+        }))
+    }
+
+    pub(crate) fn watch_vault(
+        self: &Arc<Self>,
+        resolver: Arc<dyn CredentialResolver>,
+    ) -> RefreshTask {
+        let state = self.clone();
+        RefreshTask(tokio::spawn(async move {
+            let mut refresh = interval(Duration::from_secs(5 * 60));
+            loop {
+                refresh.tick().await;
+                state.refresh_vault(resolver.as_ref()).await;
+            }
+        }))
+    }
+
+    async fn refresh_vault(&self, resolver: &dyn CredentialResolver) {
+        match tokio::time::timeout(Duration::from_secs(5), resolver.list_scoped()).await {
+            Ok(Ok(listing)) => {
+                if let Some(list) = claude_code_list(listing.credentials) {
+                    self.replace(crate::claude_code::HARNESS, Some(list));
+                } else {
+                    tracing::warn!("Claude Code's provider roster exceeds the serves limit");
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not refresh Claude Code's provider roster")
+            }
+            Err(_) => tracing::warn!("refreshing Claude Code's provider roster timed out"),
+        }
+    }
+}
+
+pub(crate) struct RefreshTask(tokio::task::JoinHandle<()>);
+
+impl Drop for RefreshTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn interval(period: Duration) -> tokio::time::Interval {
+    let mut refresh = tokio::time::interval(period);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    refresh
+}
+
+async fn read_catalog(host: &Opencode2Host, client: &Client) -> Result<Vec<Provider>, String> {
+    let (directory, settings) = host.settle_served_models(client).await?;
+    let enabled = settings["enabled_providers"]
+        .as_array()
+        .ok_or("no launch enabled provider list")?
+        .iter()
+        .map(|id| id.as_str().ok_or("invalid launch provider id"))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    wait_for_providers(&enabled, || client.models(directory)).await
+}
+
+async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<Value>, E>>>(
+    enabled: &BTreeSet<&str>,
+    mut read: impl FnMut() -> F,
+) -> Result<Vec<Provider>, String> {
+    let mut latest = None;
+    let mut last_error = None;
+    let poll = async {
+        loop {
+            match read().await {
+                Ok(rows) => {
+                    let models = opencode_models(enabled, rows);
+                    let ready = enabled
+                        .iter()
+                        .all(|provider| models.contains_key(*provider));
+                    latest = Some(models);
+                    if ready {
+                        break;
+                    }
+                }
+                Err(error) => last_error = Some(error.to_string()),
+            }
+            tokio::time::sleep(MODEL_POLL).await;
+        }
+    };
+    let timed_out = tokio::time::timeout(PROVIDER_WAIT, poll).await.is_err();
+    let models =
+        latest.ok_or_else(|| last_error.unwrap_or_else(|| "no model catalog read".into()))?;
+    if timed_out {
+        let missing: Vec<_> = enabled
+            .iter()
+            .filter(|id| !models.contains_key(**id))
+            .collect();
+        tracing::warn!(
+            ?missing,
+            "OpenCode 2 enabled providers reported no servable models"
+        );
+    }
+    let list = bounded_list(
+        models
+            .into_iter()
+            .map(|(provider, models)| {
+                let login = (provider == "opencode").then_some(Login::None);
+                Provider::explicit(provider, models, login)
+            })
+            .collect(),
+    );
+    list.ok_or_else(|| "OpenCode 2's model catalog exceeds the serves limit".into())
+}
+
+fn opencode_models(
+    enabled: &BTreeSet<&str>,
+    rows: Vec<Value>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut models = BTreeMap::<String, BTreeSet<String>>::new();
+    for row in rows {
+        let (Some(provider), Some(id)) = (row["providerID"].as_str(), row["id"].as_str()) else {
+            continue;
+        };
+        if id.is_empty() || !enabled.contains(provider) || row["enabled"] == false {
+            continue;
+        }
+        let driver = row["package"]
+            .as_str()
+            .or_else(|| row["api"]["npm"].as_str());
+        let serves = match provider {
+            "anthropic" | "openai" | "deepseek" | "cerebras" | "openrouter" | "ollama-cloud" => {
+                true
+            }
+            "google" => is_antigravity_model(id),
+            "opencode" => {
+                id.ends_with("-free")
+                    && matches!(
+                        driver,
+                        Some(
+                            "@opencode/ai/providers/openai-compatible"
+                                | "@ai-sdk/openai-compatible"
+                        )
+                    )
+            }
+            "opencode-go" => driver.is_some_and(|driver| {
+                !matches!(
+                    driver,
+                    "@opencode/ai/providers/anthropic"
+                        | "@opencode/ai/providers/google"
+                        | "@opencode/ai/providers/google-vertex"
+                        | "@ai-sdk/anthropic"
+                        | "@ai-sdk/google"
+                        | "@ai-sdk/google-vertex"
+                )
+            }),
+            _ => false,
+        };
+        if serves {
+            models.entry(provider.into()).or_default().insert(id.into());
+        }
+    }
+    models
+}
+
+fn is_antigravity_model(id: &str) -> bool {
+    id.starts_with("antigravity-")
+}
+
+fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<Provider>> {
+    let mut providers = BTreeSet::from(["anthropic".to_owned()]);
+    for row in credentials {
+        if row.auth_method.as_deref() == Some(crate::routing::GATEWAY_METHOD)
+            && row.categories.iter().any(|c| c == "llm-gateway")
+            && row.state == "active"
+            && row.operations.iter().any(|op| op == "read")
+            && row.serves.iter().any(|id| id == "anthropic")
+        {
+            providers.extend(row.provider_ids.into_iter().filter(|id| !id.is_empty()));
+        }
+    }
+    bounded_list(providers.into_iter().map(Provider::all).collect())
+}
+
+fn bounded_list(providers: Vec<Provider>) -> Option<Vec<Provider>> {
+    if providers.len() > MAX_PROVIDERS
+        || providers.iter().any(|provider| match &provider.models {
+            Models::All(_) => false,
+            Models::Explicit(models) => models.is_empty() || models.len() > MAX_MODEL_IDS,
+        })
+    {
+        return None;
+    }
+    Some(providers)
+}
+
+#[cfg(test)]
+mod tests;

@@ -163,3 +163,76 @@ async fn a_provider_that_never_registers_leaves_the_model_unknown() {
     };
     assert!(matches!(route, Err(ModelsUnknown)), "{route:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_install_describes_without_waiting_for_the_server_or_its_catalog() {
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&root.path().join("store.db"));
+    let host = Arc::new(Opencode2Host::new(
+        ledger.clone(),
+        Config {
+            executable: root.path().join("not-executed"),
+            plugin: root.path().to_owned(),
+            loader: None,
+            providers: json!({}),
+            hosts: Hosts::default(),
+            fork_tools: false,
+            drain_max_minutes: crate::config::default_drain_max_minutes(),
+        },
+        root.path(),
+    ));
+    let (entered, launching) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let launch = Mutex::new(Some((entered, blocked)));
+    assert!(host
+        .seams
+        .launch
+        .set(Box::new(move || {
+            if let Some((entered, blocked)) = launch.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(10));
+            }
+            Err(json!({"code":"stand-in launch failed"}))
+        }))
+        .is_ok());
+    let registered: Arc<dyn Host> = host.clone();
+    let runner = crate::runner::Runner::with_hosts(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        BTreeMap::from([(HARNESS.to_owned(), registered)]),
+        None,
+    )
+    .unwrap();
+    let startup = tokio::spawn({
+        let runner = runner.clone();
+        async move { start(&runner, host).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(2), launching)
+        .await
+        .unwrap()
+        .unwrap();
+    let _running = tokio::time::timeout(Duration::from_secs(2), startup)
+        .await
+        .expect("the module start waited for the server launch")
+        .unwrap();
+    let binding = crate::runner::stand_in::owner();
+    let describe = tokio::time::timeout(
+        Duration::from_secs(2),
+        runner.dispatch(
+            &binding,
+            br#"{"method":"role.describe","params":{"serves":true}}"#,
+        ),
+    )
+    .await
+    .expect("describe waited for the server launch")
+    .unwrap();
+    let describe: Value = serde_json::from_str(&describe).unwrap();
+    assert_eq!(
+        describe["serves"]["harnesses"],
+        json!({"claude-code":[], "pi":[]})
+    );
+    release.send(()).unwrap();
+}

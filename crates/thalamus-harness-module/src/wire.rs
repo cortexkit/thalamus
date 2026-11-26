@@ -125,97 +125,35 @@ pub(crate) const DISPLAY_NAME: &str = "Thalamus";
 /// antigravity-auth Google's Code Assist backend with an Antigravity sign-in (the
 /// `google` provider's models, Gemini and the Claude models Google serves alike). A pair
 /// is added once its plugin loads in the server's configuration and signs in there.
-const OPENCODE2_PAIRS: &[(&str, &str)] = &[
-    ("anthropic.messages", "oauth"),
-    ("openai.chatgpt_responses", "chatgpt"),
-    ("openai.chat_completions", "apikey"),
-    ("google.code_assist", "antigravity"),
-];
-
-// A harness entry can only narrow the runner-wide pairs, so Claude Code's gateway
-// pair must also appear here. Routing matches a gateway's provider limit by what it
-// serves; its own provider id is never listed in the provider limits below.
-const GATEWAY_PAIR: (&str, &str) = ("anthropic.messages", crate::routing::GATEWAY_METHOD);
-const RUNNER_PAIRS: &[(&str, &str)] = &[
-    OPENCODE2_PAIRS[0],
-    OPENCODE2_PAIRS[1],
-    OPENCODE2_PAIRS[2],
-    OPENCODE2_PAIRS[3],
-    GATEWAY_PAIR,
-];
-
-/// The providers the shared OpenCode 2 server signs in, by the model catalog's provider
-/// id (routing matches `standing_limits.explicit_providers` against it). The API-key
-/// pair alone would let routing pick any provider's key in the vault, including one the
-/// server doesn't enable. The limit applies to every pair, so the subscription
-/// providers are listed too. Keep it equal to the server's enabled providers that have
-/// a pair above.
-const OPENCODE2_PROVIDERS: &[&str] = &[
-    "anthropic",
-    "openai",
-    "google",
-    "deepseek",
-    "cerebras",
-    "openrouter",
-    "opencode",
-    "opencode-go",
-    "ollama-cloud",
-];
-
-/// Pi loads only anthropic-auth and relays its subscription choices through the extension.
-const PI_LIMIT: HarnessLimit = HarnessLimit {
-    pairs: &[("anthropic.messages", "oauth")],
-    providers: &["anthropic"],
-    exclude: &[],
-    starts_sessions: crate::pi_head::PiHeadHost::STARTS_SESSIONS,
-    starts_tool_free_sessions:
-        <crate::pi_head::PiHeadHost as crate::runner::host::Host>::starts_tool_free_sessions,
-};
-
-/// Claude Code's gateway can send with a subscription or the company key routing chose.
-const CLAUDE_CODE_LIMIT: HarnessLimit = HarnessLimit {
-    pairs: &[("anthropic.messages", "oauth"), GATEWAY_PAIR],
-    providers: &["anthropic"],
-    exclude: &[],
-    starts_sessions: crate::claude_code::host::ClaudeCodeHost::STARTS_SESSIONS,
-    starts_tool_free_sessions: <crate::claude_code::host::ClaudeCodeHost as crate::runner::host::Host>::starts_tool_free_sessions,
-};
-
-/// A harness's account limits and whether it starts a session from a send. `exclude`
-/// lists route keys (`provider/model`) the harness can't serve although a pair and a
-/// provider above would admit them.
+/// What a harness can start when configured.
 struct HarnessLimit {
-    pairs: &'static [(&'static str, &'static str)],
-    providers: &'static [&'static str],
-    exclude: &'static [&'static str],
     starts_sessions: bool,
     starts_tool_free_sessions: fn() -> bool,
 }
 
-/// Every harness has a limit: an unlisted harness would inherit the gateway pair,
-/// which only Claude Code can drive. OpenCode 2 retains its existing four pairs and
-/// providers, and Pi retains its subscription-only limit.
 const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
     (
         crate::opencode2::HARNESS,
         HarnessLimit {
-            pairs: OPENCODE2_PAIRS,
-            providers: OPENCODE2_PROVIDERS,
-            exclude: opencode_zen::OPENCODE_ZEN_EXCLUDE,
             starts_sessions: crate::opencode2::Opencode2Host::STARTS_SESSIONS,
             starts_tool_free_sessions: <crate::opencode2::Opencode2Host as crate::runner::host::Host>::starts_tool_free_sessions,
         },
     ),
-    (crate::pi_head::HARNESS, PI_LIMIT),
-    (crate::claude_code::HARNESS, CLAUDE_CODE_LIMIT),
+    (
+        crate::pi_head::HARNESS,
+        HarnessLimit {
+            starts_sessions: crate::pi_head::PiHeadHost::STARTS_SESSIONS,
+            starts_tool_free_sessions: <crate::pi_head::PiHeadHost as crate::runner::host::Host>::starts_tool_free_sessions,
+        },
+    ),
+    (
+        crate::claude_code::HARNESS,
+        HarnessLimit {
+            starts_sessions: crate::claude_code::host::ClaudeCodeHost::STARTS_SESSIONS,
+            starts_tool_free_sessions: <crate::claude_code::host::ClaudeCodeHost as crate::runner::host::Host>::starts_tool_free_sessions,
+        },
+    ),
 ];
-
-#[cfg(test)]
-pub(crate) const PI_PAIRS_FOR_TESTS: &[(&str, &str)] = PI_LIMIT.pairs;
-#[cfg(test)]
-pub(crate) const OPENCODE2_PAIRS_FOR_TESTS: &[(&str, &str)] = OPENCODE2_PAIRS;
-#[cfg(test)]
-pub(crate) const OPENCODE_ZEN_EXCLUDE_FOR_TESTS: &[&str] = opencode_zen::OPENCODE_ZEN_EXCLUDE;
 
 /// The harnesses routing may select this runner for: OpenCode 2, the default; Pi heads,
 /// whose relay lives in the Pi extension; and Claude Code, whose gateway asks routing for
@@ -228,29 +166,13 @@ const ROUTED_HARNESSES: &[&str] = &[
 ];
 
 /// This runner's entry in the manifest's `role_declarations["routing/v1"]` slot, which
-/// the routing provider reads from the daemon catalog. Its shape and spellings come from
-/// `cortexkit-role-routing` (CONTRACT.md §1.2 there). Routing selects this runner for a
-/// route only when one declared pair matches both the route's wire family (for example
-/// `anthropic.messages`) and the login method of the vault account serving it (for
-/// example `oauth`); `pairs` are those the module's hosts can drive. The runner asks
-/// routing for each account choice through the `cortexkit.routing` relay its host
-/// plugin exposes, so it follows that choice. Routing selects this runner for a session
-/// only once its policy lists it. `harnesses` are the harnesses the module hosts that
-/// relay account choices, the first being the default. Start support describes what
-/// this build can do when a host is configured; HELLO precedes configuration. `standing_limits`
-/// limits the runner to credentials of the named providers. `harness_limits` narrows
-/// pairs and providers for single harnesses; each must stay within the runner-wide
-/// values, which routing checks. The same per-harness entries carry start support and
-/// the task capabilities routing can select for.
+/// the routing provider reads from the daemon catalog. HELLO precedes configuration,
+/// so the entry describes this build's harnesses, start support and task capabilities.
+/// Routing asks `role.describe` separately for the providers and models each configured
+/// harness currently serves.
 fn routing_declarations(
     harnesses: &[&str],
 ) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
-    let pair_values = |pairs: &[(&str, &str)]| -> Vec<serde_json::Value> {
-        pairs
-            .iter()
-            .map(|(wire_api, auth_method)| serde_json::json!({"wire_api": wire_api, "auth_method": auth_method}))
-            .collect()
-    };
     let limits = HARNESS_LIMITS
         .iter()
         .filter(|(harness, _)| harnesses.contains(harness));
@@ -263,25 +185,18 @@ fn routing_declarations(
             if cfg!(feature = "test-support") && (limit.starts_tool_free_sessions)() {
                 groups.push(cortexkit_role_llm_runner::capabilities::NO_TOOLS);
             }
-            let mut entry = serde_json::json!({
-                "pairs": pair_values(limit.pairs),
-                "explicit_providers": limit.providers,
+            let entry = serde_json::json!({
                 "starts_sessions": limit.starts_sessions,
                 "capabilities": routing_capabilities(&groups, limit.starts_sessions),
             });
-            if !limit.exclude.is_empty() {
-                entry["exclude"] = serde_json::json!(limit.exclude);
-            }
             ((*harness).to_owned(), entry)
         })
         .collect();
     let slot = serde_json::json!({"runner": {
-        "pairs": pair_values(RUNNER_PAIRS),
         "follows_account_choice": true,
         "starts_sessions": starts_sessions,
         "harnesses": harnesses,
         "default_harness": harnesses.first(),
-        "standing_limits": {"explicit_providers": OPENCODE2_PROVIDERS},
     }});
     let serde_json::Value::Object(mut slot) = slot else {
         unreachable!("a JSON object literal")
@@ -966,7 +881,6 @@ pub async fn run(connection_file_path: PathBuf, user_path: PathBuf) -> Result<()
 
 mod config_gate;
 pub(crate) mod disabled_hosts;
-mod opencode_zen;
 mod registration;
 mod stream_services;
 #[cfg(feature = "test-support")]
@@ -1703,6 +1617,7 @@ struct ClaudeCode {
     host: Arc<crate::claude_code::host::ClaudeCodeHost>,
     _tools: crate::claude_code::mcp::Listener,
     _gateway: crate::claude_code::gateway::Gateway,
+    _serves: crate::runner::serves::RefreshTask,
 }
 
 /// Start the MCP server and the gateway for `host`, and hand both to it before any of
@@ -1721,7 +1636,7 @@ async fn start_claude_code(
         url: tools.url.clone(),
         lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
     });
-    let (upstream, vault) = claude_code_gateway_ends(resolver)?;
+    let (upstream, vault) = claude_code_gateway_ends(resolver.clone())?;
     let gateway = gateway::Gateway::start(gateway::GatewayConfig {
         upstream,
         sessions: host.clone(),
@@ -1736,6 +1651,7 @@ async fn start_claude_code(
         host,
         _tools: tools,
         _gateway: gateway,
+        _serves: runner.serves.watch_vault(resolver),
     })
 }
 

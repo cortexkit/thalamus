@@ -38,6 +38,7 @@ mod promote;
 mod say_live;
 mod sealed_launch;
 mod send_answers_early;
+mod serves;
 mod steer_before_start;
 mod structured_output;
 mod subscribe_replay_reach;

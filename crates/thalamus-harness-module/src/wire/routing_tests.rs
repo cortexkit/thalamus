@@ -1,7 +1,7 @@
 use super::*;
 use crate::runner::host::Host;
 use cortexkit_role_llm_runner::capabilities as groups;
-use cortexkit_role_routing::{parse_consumer_declarations, ROLE_DECLARATIONS_KEY};
+use cortexkit_role_routing::ROLE_DECLARATIONS_KEY;
 use serde_json::{json, Value};
 
 #[test]
@@ -75,34 +75,19 @@ fn routing_harness_starts_sessions_matches_each_host() {
 fn routing_harness_limits_pin_opencode2_only() {
     let manifest = serde_json::to_value(manifest_with_harnesses(None, &["opencode2"])).unwrap();
     let slot = &manifest["role_declarations"][ROLE_DECLARATIONS_KEY];
-    let runner = parse_consumer_declarations(slot).unwrap().runner.unwrap();
-    assert!(runner.starts_sessions);
-    assert_eq!(runner.harnesses.unwrap(), ["opencode2"]);
-    assert_eq!(runner.default_harness.as_deref(), Some("opencode2"));
     assert_eq!(
-        runner.harness_limits.unwrap(),
-        json!({"opencode2": {
+        slot,
+        &json!({"runner": {
             "starts_sessions": true,
-            "capabilities": ["plans", "fork_answer", "submit_tool", "final_text", "output_cap", "one_off"],
-            "pairs": [
-                {"wire_api": "anthropic.messages", "auth_method": "oauth"},
-                {"wire_api": "openai.chatgpt_responses", "auth_method": "chatgpt"},
-                {"wire_api": "openai.chat_completions", "auth_method": "apikey"},
-                {"wire_api": "google.code_assist", "auth_method": "antigravity"},
-            ],
-            "explicit_providers": [
-                "anthropic", "openai", "google", "deepseek", "cerebras", "openrouter", "opencode", "opencode-go", "ollama-cloud",
-            ],
-            "exclude": super::opencode_zen::OPENCODE_ZEN_EXCLUDE,
+            "harnesses": ["opencode2"],
+            "default_harness": "opencode2",
+            "follows_account_choice": true,
+            "harness_limits": {"opencode2": {
+                "starts_sessions": true,
+                "capabilities": ["plans", "fork_answer", "submit_tool", "final_text", "output_cap", "one_off"],
+            }},
         }})
     );
-    // The Zen exclude keeps the free Chat Completions models and drops the paid ones and
-    // the free ones OpenCode drives with another wire API, which go out without a key.
-    let exclude = super::opencode_zen::OPENCODE_ZEN_EXCLUDE;
-    assert!(exclude.contains(&"opencode/gpt-6.2-sol"));
-    assert!(exclude.contains(&"opencode/minimax-m3-free"));
-    assert!(!exclude.contains(&"opencode/deepseek-v4.1-flash-free"));
-    assert!(exclude.iter().all(|route| route.starts_with("opencode/")));
 }
 
 #[tokio::test]
@@ -153,10 +138,13 @@ async fn routing_hello_runner_entry_bytes() {
             std::fs::write(PathBuf::from(output).join(name), raw).unwrap();
         }
         #[cfg(unix)]
-        if harnesses.is_none() {
-            let shipping =
-                include_str!("../../test-vectors/routing-opencode-zen-v1/all-harnesses.json");
-            if cfg!(feature = "test-support") {
+        {
+            let shipping = if harnesses.is_none() {
+                include_str!("../../test-vectors/routing-runner-serves-v1/all-harnesses.json")
+            } else {
+                include_str!("../../test-vectors/routing-runner-serves-v1/opencode2-only.json")
+            };
+            if cfg!(feature = "test-support") && harnesses.is_none() {
                 let mut expected: Value = serde_json::from_str(shipping).unwrap();
                 expected["harness_limits"]["pi"]["capabilities"]
                     .as_array_mut()
