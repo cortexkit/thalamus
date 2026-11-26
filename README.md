@@ -1,5 +1,10 @@
 # thalamus
 
+> [!WARNING]
+> **Alpha.** Thalamus is in early development and is not yet released for general use.
+> Breaking changes will happen between versions, including changes to its settings,
+> stored data and interfaces. Pin an exact version if you depend on it.
+
 Thalamus runs agent sessions inside coding harnesses that CortexKit does not own,
 OpenCode 2 and Pi, and serves them to CortexKit as an llm-runner, with Magic Context
 managing their context through the compaction contract. One binary,
