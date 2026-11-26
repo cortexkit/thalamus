@@ -20,7 +20,7 @@ export type AsksAnswer = { every_step?: boolean; room_bytes?: number; rode?: str
 
 // Why a request must ask, or undefined when it has nothing to ask for.
 export type MustAsk =
-  | "no_facts" | "nothing_to_join" | "run_start" | "model" | "limit" | "room"
+  | "no_facts" | "nothing_to_join" | "run_start" | "model" | "limit" | "room" | "unanswered_call"
   | `waits:${string}`;
 
 type Session = {
@@ -38,6 +38,8 @@ type Session = {
   // The module, admitting the last prompt, said the run it starts has nothing to ask for
   // at its first request. Used up by the next request.
   runStart: boolean;
+  // The calls whose tool answers came since the last request went out.
+  answered: Set<string>;
 };
 
 // Whether `tail`, the messages a request appends, is a reply and the results of its tool
@@ -45,6 +47,15 @@ type Session = {
 // prompt, and a reply OpenCode continues by itself with a message it writes.
 export function followsToolResult(tail: readonly Message[]) {
   return tail.length > 0 && tail.at(-1)!.role === "tool" && tail.every((message) => message.role === "assistant" || message.role === "tool");
+}
+
+// Whether `tail` carries the result of a call the module never answered: OpenCode wrote
+// that result itself. It does so for a call whose arguments a reply cut off at its output
+// limit (it never runs one). The module counts such replies in a row and ends the run at
+// the third (runner contract §14.7), which it can only do when the request asks.
+function carriesUnanswered(tail: readonly Message[], answered: ReadonlySet<string>) {
+  return tail.some((message) => message.role === "tool" && Array.isArray(message.content)
+    && message.content.some((part) => part.type === "tool-result" && !answered.has(part.id)));
 }
 
 export function createAsks() {
@@ -60,6 +71,7 @@ export function createAsks() {
         : state.waits !== undefined ? `waits:${state.waits}`
         : !joinable ? "nothing_to_join"
         : !followsToolResult(tail) && !state.runStart ? "run_start"
+        : followsToolResult(tail) && carriesUnanswered(tail, state.answered) ? "unanswered_call"
         : state.model !== model ? "model"
         : state.everyStep ? "limit"
         : state.room !== undefined && state.grown + bytes >= state.room ? "room"
@@ -78,6 +90,7 @@ export function createAsks() {
       if (decided.must === undefined && state) {
         state.grown += decided.bytes;
         state.runStart = false;
+        state.answered.clear();
         return;
       }
       if (!answer) {
@@ -92,12 +105,14 @@ export function createAsks() {
         waits: undefined,
         act: answer.act === true,
         runStart: false,
+        answered: new Set(),
       });
     },
     // A tool call of the session settled, and its answer said what waits, if anything.
     // A call whose answer never came says nothing, which is taken as something waiting.
-    toolSettled(session: string, waits: string | undefined) {
+    toolSettled(session: string, waits: string | undefined, call?: string) {
       const state = sessions.get(session);
+      if (state && call !== undefined) state.answered.add(call);
       if (state && waits !== undefined) state.waits = waits;
     },
     // A prompt of the session was admitted, and the module's answer said whether the

@@ -18,7 +18,7 @@ import type { StepAsks } from "../wire.ts";
 
 // Why a request must ask, or undefined when it has nothing to ask for.
 export type MustAsk =
-  | "no_facts" | "nothing_to_join" | "run_start" | "model" | "limit" | "room"
+  | "no_facts" | "nothing_to_join" | "run_start" | "model" | "limit" | "room" | "output_limit"
   | `waits:${string}`;
 
 // Whether `tail`, what the entries a request appends hold (a message entry's message, or
@@ -30,6 +30,18 @@ export function followsToolResult(tail: readonly unknown[]) {
   const role = (item: unknown) => (item as { role?: unknown } | null | undefined)?.role;
   return tail.length > 0 && role(tail.at(-1)) === "toolResult"
     && tail.every((item) => role(item) === "assistant" || role(item) === "toolResult");
+}
+
+// Whether `tail` holds a reply Pi stopped at its output limit. The module counts replies
+// cut off mid-call in a row and ends the run at the third (runner contract §14.7), which
+// it can only do when the request asks.
+// Pi records the stop on the reply itself; the OpenCode 2 plugin, whose request messages
+// carry no stop reason, asks instead on a result of a call the module never answered.
+function holdsCutReply(tail: readonly unknown[]) {
+  return tail.some((item) => {
+    const message = item as { role?: unknown; stopReason?: unknown } | null | undefined;
+    return message?.role === "assistant" && message.stopReason === "length";
+  });
 }
 
 type Session = {
@@ -62,6 +74,7 @@ export function createAsks() {
         : state.waits !== undefined ? `waits:${state.waits}`
         : !joinable ? "nothing_to_join"
         : !followsToolResult(tail) && !state.runStart ? "run_start"
+        : holdsCutReply(tail) ? "output_limit"
         : state.model !== model ? "model"
         : state.everyStep ? "limit"
         : state.room !== undefined && state.grown + bytes >= state.room ? "room"

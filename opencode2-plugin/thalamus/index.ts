@@ -709,7 +709,7 @@ export function createThalamus({
   // call's result (`rides`). Also called by a replay of recorded requests, which runs no
   // tool and says here what the module's answer would have said.
   const toolAnswered = (session: string, call: string | undefined, reply: Pick<ToolReply, "step_asks" | "rides"> | null | undefined) => {
-    asks.toolSettled(session, typeof reply?.step_asks === "string" ? reply.step_asks : undefined);
+    asks.toolSettled(session, typeof reply?.step_asks === "string" ? reply.step_asks : undefined, call);
     const rides = (Array.isArray(reply?.rides) ? reply.rides : []).filter((ride) => typeof ride?.text === "string");
     if (call !== undefined && rides.length > 0) keepRides(session, call, rides);
   };

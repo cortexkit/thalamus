@@ -134,3 +134,13 @@ test("a step reports whether its request had to ask", async () => {
   assert.ok((after?.bytes ?? 0) > 0);
 });
 
+
+// Runner contract §14.7: after a reply Pi stopped at its output limit, the module counts
+// replies cut off mid-call in a row and ends the run at the third, so that request asks.
+test("a request appending a reply cut at its output limit asks", () => {
+  const asks = createAsks();
+  asks.sent("ses", asks.decide("ses", loop, true, M), {}, M);
+  assert.equal(asks.decide("ses", loop, true, M).must, undefined);
+  const cut = [{ ...said("assistant"), stopReason: "length" }, said("toolResult")];
+  assert.equal(asks.decide("ses", cut, true, M).must, "output_limit");
+});

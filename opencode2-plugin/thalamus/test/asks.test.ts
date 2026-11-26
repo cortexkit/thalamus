@@ -109,3 +109,19 @@ test("a request to another model than the last asked one asks", () => {
   assert.equal(asks.decide("ses", loop, true, M).must, undefined);
   assert.equal(asks.decide("ses", loop, true, "openai/gpt-6").must, "model");
 });
+
+// Runner contract §14.7: a reply cut off at its output limit mid-call leaves a result
+// OpenCode wrote itself, for a call the module never answered. The module counts such
+// replies in a row and ends the run at the third, so that request asks.
+test("a request carrying the result of a call the module never answered asks", () => {
+  const result = (id: string) => fake<Message>({ role: "tool", content: [{ type: "tool-result", id, result: { type: "text", value: "x" } }] });
+  const call = fake<Message>({ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "read", input: {} }] });
+  const asks = createAsks();
+  asks.sent("ses", asks.decide("ses", loop, true, M), {}, M);
+  asks.toolSettled("ses", undefined, "c1");
+  assert.equal(asks.decide("ses", [call, result("c1")], true, M).must, undefined);
+  assert.equal(asks.decide("ses", [call, result("c1"), result("c2")], true, M).must, "unanswered_call");
+  // Answers count only for the request that follows them.
+  asks.sent("ses", asks.decide("ses", [call, result("c1")], true, M), {}, M);
+  assert.equal(asks.decide("ses", [call, result("c1")], true, M).must, "unanswered_call");
+});
