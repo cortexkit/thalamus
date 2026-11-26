@@ -11,9 +11,9 @@ llm-runner 0.10.0 `role.describe` reply. None has a trailing newline.
   setting.
 - `describe-serves.json`: the raw opt-in reply from the real OpenCode 2.4.1
   catalog test. Only OpenCode 2 is configured. Its `opencode-go` stand-in lists
-  `probe` and `wide`; the catalog also contains `unsupported`, which is omitted
-  because it uses the Anthropic driver. Pi and Claude Code are unconfigured and
-  appear as empty lists.
+  `probe` and `wide` alongside compatible bundled models. The catalog also
+  contains `unsupported`, which is omitted because it uses the Anthropic driver.
+  Pi and Claude Code are unconfigured and appear as empty lists.
 
 On Linux, capture the declaration with the shipping build (no `test-support`,
 which adds a Pi capability):

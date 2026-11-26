@@ -84,11 +84,32 @@ async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driv
             && row["package"] == "@opencode/ai/providers/anthropic"),
         "{rows:?}"
     );
+    // OpenCode merges its bundled catalog into the stand-in provider. Check the
+    // whole live list, but pin both stand-in models and the rejected one separately
+    // so disclosing no models or using the wrong driver field still fails this test.
+    let expected: std::collections::BTreeSet<_> = rows
+        .iter()
+        .filter_map(|row| {
+            if row["providerID"] != "opencode-go" || row["enabled"] != true {
+                return None;
+            }
+            let (_, driver) = row["package"].as_str().unwrap().rsplit_once('/').unwrap();
+            if matches!(driver, "anthropic" | "google" | "google-vertex") {
+                return None;
+            }
+            Some(row["id"].as_str().unwrap())
+        })
+        .collect();
+    let models = answer["serves"]["harnesses"]["opencode2"][0]["models"]
+        .as_array()
+        .unwrap();
+    assert!(models.contains(&json!("probe")) && models.contains(&json!("wide")));
+    assert!(!models.contains(&json!("unsupported")));
     assert_eq!(
         answer["serves"]["harnesses"],
         json!({
             "claude-code": [], "pi": [],
-            "opencode2": [{"provider": "opencode-go", "models": ["probe", "wide"]}],
+            "opencode2": [{"provider": "opencode-go", "models": expected}],
         })
     );
     if let Some(output) = std::env::var_os("THALAMUS_RECORD_ROUTING_RUNNER") {
