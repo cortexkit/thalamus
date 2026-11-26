@@ -428,3 +428,84 @@ async fn serves_catalog_refreshes_after_attach_after_fifteen_minutes_and_on_repl
     );
     assert_eq!(*reads.lock().unwrap(), ["first", "first", "replacement"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn serves_catalog_failed_refresh_keeps_the_last_good_list_and_generation() {
+    let state = Arc::new(State::new(|harness| harness == "opencode2"));
+    let (_attachment, receiver) = watch::channel(Some(Arc::new(())));
+    let reads = Arc::new(Mutex::new(0));
+    let _task = state.watch_catalog_with(receiver, {
+        let reads = reads.clone();
+        move |_| {
+            let mut reads = reads.lock().unwrap();
+            *reads += 1;
+            ready(if *reads == 1 {
+                Ok(vec![Provider::explicit(
+                    "openai".into(),
+                    BTreeSet::from(["probe".into()]),
+                    None,
+                )])
+            } else {
+                Err("server is busy".into())
+            })
+        }
+    });
+    let snapshot = || to_value(&*state.0.lock().unwrap()).unwrap();
+    tokio::task::yield_now().await;
+    let good = snapshot();
+    assert_eq!(
+        good["harnesses"]["opencode2"][0]["models"],
+        json!(["probe"])
+    );
+
+    tokio::time::advance(Duration::from_secs(15 * 60)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(*reads.lock().unwrap(), 2);
+    assert_eq!(snapshot(), good);
+}
+
+#[tokio::test(start_paused = true)]
+async fn serves_catalog_failed_first_read_retries_after_thirty_seconds() {
+    let state = Arc::new(State::new(|harness| harness == "opencode2"));
+    let (_attachment, receiver) = watch::channel(Some(Arc::new(())));
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let start = tokio::time::Instant::now();
+    let _task = state.watch_catalog_with(receiver, {
+        let reads = reads.clone();
+        move |_| {
+            let mut reads = reads.lock().unwrap();
+            reads.push(start.elapsed().as_secs());
+            ready(if reads.len() == 1 {
+                Err("catalog not ready".into())
+            } else {
+                Ok(vec![Provider::explicit(
+                    "openai".into(),
+                    BTreeSet::from(["probe".into()]),
+                    None,
+                )])
+            })
+        }
+    });
+    let snapshot = || to_value(&*state.0.lock().unwrap()).unwrap();
+    tokio::task::yield_now().await;
+    assert!(snapshot()["harnesses"].get("opencode2").is_none());
+
+    tokio::time::advance(Duration::from_secs(29)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(*reads.lock().unwrap(), [0]);
+    assert!(snapshot()["harnesses"].get("opencode2").is_none());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(*reads.lock().unwrap(), [0, 30]);
+    assert_eq!(
+        snapshot()["harnesses"]["opencode2"][0]["models"],
+        json!(["probe"])
+    );
+
+    tokio::time::advance(Duration::from_secs(899)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(*reads.lock().unwrap(), [0, 30]);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(*reads.lock().unwrap(), [0, 30, 930]);
+}

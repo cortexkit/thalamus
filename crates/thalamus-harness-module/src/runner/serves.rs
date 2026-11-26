@@ -17,6 +17,8 @@ pub(super) const CAPABILITY: &str = "serves";
 const MAX_PROVIDERS: usize = 1_024;
 const MAX_MODEL_IDS: usize = 4_096;
 const CATALOG_REFRESH: Duration = Duration::from_secs(15 * 60);
+// Retry transient read failures sooner so a new server isn't left unlisted for a full refresh period.
+const CATALOG_READ_RETRY: Duration = Duration::from_secs(30);
 // A settled plugin can still be registering its models. Don't let one provider
 // without a usable model indefinitely hide the models the others can serve.
 const PROVIDER_WAIT: Duration = Duration::from_secs(60);
@@ -184,11 +186,16 @@ impl State {
                         {
                             continue;
                         }
-                        let list = answer.map(Some).unwrap_or_else(|error| {
-                            tracing::warn!(%error, "could not refresh OpenCode 2's provider catalog");
-                            None
-                        });
-                        state.replace(crate::opencode2::HARNESS, list);
+                        match answer {
+                            Ok(list) => {
+                                state.replace(crate::opencode2::HARNESS, Some(list));
+                                refresh.reset();
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "could not refresh OpenCode 2's provider catalog");
+                                refresh.reset_after(CATALOG_READ_RETRY);
+                            }
+                        }
                     }
                 } else if attachments.changed().await.is_err() {
                     return;
