@@ -284,16 +284,7 @@ impl Billing {
                 )),
             };
         };
-        let root = &current.roots[at];
-        let done = match (root.state, root.done_at_ms) {
-            (State::Done, Some(done)) => done,
-            _ => {
-                return Err(format!(
-                    "Claude Code session {session} isn't done; its folder is kept"
-                ))
-            }
-        };
-        if !acknowledged.contains(&id) || now < done.saturating_add(DELETE_AFTER_MS) {
+        if !Self::read_covers(&current.roots[at], &acknowledged, now)? {
             return Ok(Deletion::Waiting);
         }
         if let Some(folder) = folder {
@@ -315,6 +306,34 @@ impl Billing {
         self.write(&next)?;
         *current = next;
         Ok(Deletion::Deleted)
+    }
+
+    pub fn reader_ready(&self, session: uuid::Uuid, now: u64) -> Result<bool, String> {
+        let acknowledged = self.acknowledged();
+        let mut document = self.lock();
+        let current = self.loaded(&mut document)?;
+        let id = session.to_string();
+        match current.roots.iter().find(|root| root.session == id) {
+            Some(root) => Self::read_covers(root, &acknowledged, now),
+            None => Ok(self.session_folder(session)?.is_none()),
+        }
+    }
+
+    fn read_covers(
+        root: &Root,
+        acknowledged: &std::collections::BTreeSet<String>,
+        now: u64,
+    ) -> Result<bool, String> {
+        let done = match (root.state, root.done_at_ms) {
+            (State::Done, Some(done)) => done,
+            _ => {
+                return Err(format!(
+                    "Claude Code session {} isn't done; its folder is kept",
+                    root.session,
+                ))
+            }
+        };
+        Ok(acknowledged.contains(&root.session) && now >= done.saturating_add(DELETE_AFTER_MS))
     }
 
     fn sync_session_directory(&self) -> Result<(), String> {

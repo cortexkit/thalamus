@@ -13,6 +13,8 @@ pub(super) struct SweepSession {
     pub lineage: String,
     pub host: Option<SessionHandle>,
     pub retention: Option<u64>,
+    pub retention_policy: Option<retention::FrozenPolicy>,
+    pub released: Option<cortexkit_role_llm_runner::session_retention::Released>,
     pub last_activity: u64,
     pub expired_at: Option<u64>,
     pub parked: Option<bool>,
@@ -74,6 +76,8 @@ impl SweepSession {
         "$.lineage",
         "$.host",
         "$.retention",
+        "$.retention_policy",
+        "$.released",
         "$.last_activity",
         "$.expired_at",
         "$.parked",
@@ -101,8 +105,10 @@ impl SweepSession {
         mut session: Option<Self>,
     ) -> rusqlite::Result<Option<Self>> {
         if let Some(session) = &mut session {
-            session.eligible =
-                session.expired_at.is_some() || tx.has_window_on(&session.lineage)?;
+            session.eligible = session.expired_at.is_some()
+                || session.released.is_some()
+                || session.retention_policy.is_some()
+                || tx.has_window_on(&session.lineage)?;
         }
         Ok(session)
     }
@@ -170,6 +176,8 @@ impl From<&SessionRecord> for SweepSession {
             lineage: session.lineage.clone(),
             host: session.host.clone(),
             retention: session.retention,
+            retention_policy: session.retention_policy.clone(),
+            released: session.released,
             last_activity: session.last_activity,
             expired_at: session.expired_at,
             parked: Some(session.parked),

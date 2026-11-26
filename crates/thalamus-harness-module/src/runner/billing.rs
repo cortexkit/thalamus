@@ -26,6 +26,34 @@ const REQUEST_BUDGET: Duration = Duration::from_secs(2);
 /// once a minute delays no erasure that matters and never loops on a refusal.
 const WATERMARK_REUSE_MS: u64 = GRACE_MS;
 
+/// The kit owns a file-driven Astrocyte stand-in. It exercises the ordinary billing
+/// publication and watermark decoder without a live reader or live data.
+#[cfg(feature = "test-support")]
+struct TestReader(PathBuf);
+
+#[cfg(feature = "test-support")]
+#[async_trait::async_trait]
+impl Transport for TestReader {
+    async fn request(
+        &self,
+        body: Vec<u8>,
+        _budget: Duration,
+    ) -> Result<Vec<u8>, crate::compaction::client::Error> {
+        use crate::compaction::client::Error;
+        let request: Value = serde_json::from_slice(&body).map_err(|_| Error::Malformed)?;
+        if request != json!({"method":"watermark.get","params":{}}) {
+            return Err(Error::Invalid(
+                "unexpected call to the test log reader".into(),
+            ));
+        }
+        let watermark = std::fs::read_to_string(&self.0)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok());
+        serde_json::to_vec(&json!({"result":{"watermark_ms":watermark}}))
+            .map_err(|_| Error::Malformed)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Root {
     path: PathBuf,
@@ -161,12 +189,18 @@ pub(super) fn declared_part(session: &SessionRecord) -> DeclaredPart {
     DeclaredPart {
         harness: session.harness.clone(),
         native: shared
-            .then(|| session.host.as_ref().map(|host| host.native_id.0.clone()))
+            .then(|| {
+                session
+                    .host
+                    .as_ref()
+                    .map(|host| host.native_id.0.clone())
+                    .or_else(|| session.launch.native_id.as_ref().map(|id| id.0.clone()))
+            })
             .flatten(),
         folder: (!shared)
             .then(|| session.host.as_ref().map(|host| host.host.id.0.clone()))
             .flatten(),
-        head: shared && session.head,
+        head: shared && session.exempts_host_from_retirement(),
         owner: session.owner.principal.clone(),
     }
 }
@@ -276,8 +310,10 @@ impl Billing {
                 else {
                     continue;
                 };
-                let previous = previous_shared.get(reference.as_str());
-                // A head's session is the head's; it is never finished here.
+                let previous = previous_shared
+                    .get(reference.as_str())
+                    .filter(|item| item.session == native);
+                // An agent's long-lived head stays active on the default keep-forever policy.
                 let timestamp = previous
                     .filter(|_| !session.head)
                     .and_then(|item| item.done_at_ms);
@@ -508,6 +544,13 @@ impl Billing {
     }
 
     async fn permits(&self, done_at: u64, now: u64) -> bool {
+        self.permits_with(done_at, now, |watermark| {
+            watermark >= done_at.saturating_add(GRACE_MS)
+        })
+        .await
+    }
+
+    async fn permits_with(&self, done_at: u64, now: u64, covers: impl Fn(u64) -> bool) -> bool {
         // The watcher wakes every second and on delivery receipt changes. One answer,
         // a refusal or an unreachable Astrocyte included, serves every folder for
         // `WATERMARK_REUSE_MS`.
@@ -516,9 +559,7 @@ impl Billing {
             .0
             .is_some_and(|last| now >= last && now - last < WATERMARK_REUSE_MS)
         {
-            return cached
-                .1
-                .is_some_and(|watermark| watermark >= done_at.saturating_add(GRACE_MS));
+            return cached.1.is_some_and(covers);
         }
         cached.0 = Some(now);
         let Some(transport) = &self.transport else {
@@ -538,7 +579,7 @@ impl Billing {
             _ => None,
         };
         cached.1 = watermark;
-        if watermark.is_some_and(|watermark| watermark >= done_at.saturating_add(GRACE_MS)) {
+        if watermark.is_some_and(covers) {
             return true;
         }
         tracing::info!(target: "runner", ?watermark, done_at_ms = done_at, "Astrocyte watermark not ready; keeping OpenCode folder until next retention sweep");
@@ -547,9 +588,8 @@ impl Billing {
 
     fn health_reason(&self, now: u64) -> Option<String> {
         let document = self.document.lock().unwrap_or_else(|p| p.into_inner());
-        let overdue = |done: Option<u64>| {
-            done.is_some_and(|done| now >= done.saturating_add(GRACE_MS).saturating_add(OVERDUE_MS))
-        };
+        let overdue =
+            |done: Option<u64>| done.is_some_and(|done| now.saturating_sub(done) > OVERDUE_MS);
         (document.folders().any(|root| overdue(root.done_at_ms))
             || document
                 .shared_sessions()
@@ -564,6 +604,27 @@ pub(super) fn owner_principal(session: &SessionRecord) -> Result<String, Error> 
 }
 
 impl Runner {
+    /// The last possible native write precedes publication of a quiescent session as
+    /// done. The watermark only covers records strictly before it, and already
+    /// accounts for the reader's visibility grace period.
+    pub(crate) async fn billing_permits_shared_retirement(
+        &self,
+        reference: &str,
+    ) -> Result<bool, Error> {
+        let done_at = self.publish_billing(Some(reference))?;
+        let billing = self
+            .billing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match (billing, done_at) {
+            (Some(billing), Some(done_at)) => Ok(billing
+                .permits_with(done_at, self.now(), |watermark| watermark > done_at)
+                .await),
+            _ => Ok(false),
+        }
+    }
+
     /// Publish after a write changes a declaration input; writes of any new input
     /// must call this helper too. Retention sweeps reconcile missed write sites:
     /// a missed change delays the declaration until the next sweep, never loses it.
@@ -583,6 +644,10 @@ impl Runner {
         module_root: &Path,
         transport: Option<Arc<dyn Transport>>,
     ) -> Result<(), Error> {
+        #[cfg(feature = "test-support")]
+        let transport = std::env::var_os("THALAMUS_TEST_READER_WATERMARK_FILE")
+            .map(|path| Arc::new(TestReader(path.into())) as Arc<dyn Transport>)
+            .or(transport);
         let billing = Arc::new(Billing::open(module_root, transport)?);
         *self.billing.write().unwrap_or_else(|p| p.into_inner()) = Some(billing);
         self.publish_billing(None)?;
@@ -635,11 +700,21 @@ impl Runner {
     }
 
     pub(crate) fn billing_health_reason(&self) -> Option<String> {
+        let now = self.now();
+        if self
+            .store
+            .policy_host_cleanup_overdue(now.saturating_sub(OVERDUE_MS))
+            .unwrap_or(false)
+        {
+            return Some(
+                "a retired session's host copy has waited over 24 hours for cleanup".into(),
+            );
+        }
         self.billing
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .and_then(|billing| billing.health_reason(self.now()))
+            .and_then(|billing| billing.health_reason(now))
     }
 
     pub(super) fn billing_waiting(&self, reference: &str, lineage: &str) -> Option<u64> {

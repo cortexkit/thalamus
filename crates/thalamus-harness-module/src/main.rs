@@ -21,7 +21,7 @@ fn main() -> Result<(), Error> {
         }
         Command::Help => println!(
             "ck-thalamus-harness --subc <connection-file> | --version | --migration-chains\n\
-             ck-thalamus-harness restore-install <restored-db> [--into <dir>]\n\
+             ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup | --rollback-snapshot]\n\
              ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]\n\
              ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]\n\
              ck-thalamus-harness session-rows --rows <rows.jsonl> [--head --holder <holder-record> --model <provider>/<id> --directory <folder>]\n\

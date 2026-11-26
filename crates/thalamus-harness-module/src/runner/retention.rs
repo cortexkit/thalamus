@@ -1,8 +1,369 @@
 //! Shared permanent-deletion path for expiry and explicit deletion.
 use super::*;
+use crate::management::SessionScope;
+use cortexkit_role_llm_runner::{
+    describe::SessionRetention,
+    read::HeadMeta,
+    session_retention::{
+        check_policy, Keep, ReleaseReply, ReleaseRequest, ReleaseState, Released, RetentionPolicy,
+        RetentionSource, RetentionState, SessionReleasedDetail,
+    },
+};
 use store::tool_call_records::AwaitedCall;
 
+const MAX_DAYS: u32 = 365;
+const UNRELEASED_HOLD_MS: u64 = 300_000;
+const DAY_MS: u64 = 86_400_000;
+const POLICY_RELEASE_REASON: &str = "policy_released";
+const POLICY_EXPIRY_REASON: &str = "policy_expired";
+
+pub(super) fn limits() -> SessionRetention {
+    SessionRetention::new(MAX_DAYS, UNRELEASED_HOLD_MS, false).with_deletion_waits_for_readers()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FrozenPolicy {
+    pub(super) policy: RetentionPolicy,
+    pub(super) source: RetentionSource,
+}
+
+impl FrozenPolicy {
+    pub(super) fn starter(policy: RetentionPolicy) -> Self {
+        Self {
+            policy,
+            source: RetentionSource::Starter,
+        }
+    }
+
+    fn runner_default(session: &SessionRecord) -> Self {
+        Self {
+            policy: RetentionPolicy::new(
+                Keep::forever(),
+                0,
+                crate::agent_streams::is_agent_head(session),
+                false,
+            ),
+            source: RetentionSource::Runner,
+        }
+    }
+
+    pub(super) fn report(self, meta: HeadMeta) -> HeadMeta {
+        let mut state = RetentionState::new(self.source);
+        if self.policy.request_dumps {
+            state = state.with_request_dumps_unsupported();
+        }
+        meta.with_retention_policy(self.policy, state)
+    }
+}
+
+pub(super) fn decode_policy(
+    binding: &Binding,
+    object: &Map<String, Value>,
+) -> Result<Option<RetentionPolicy>, Refusal> {
+    let Some(value) = object.get("retention_policy") else {
+        return Ok(None);
+    };
+    if object.contains_key("retention")
+        || !declares_group(binding.harness(), groups::SESSION_RETENTION)
+    {
+        return Err(Refusal::invalid("retention_policy"));
+    }
+    let policy = RetentionPolicy::from_value(value).map_err(Refusal::invalid)?;
+    policy.check(MAX_DAYS).map_err(Refusal::invalid)?;
+    Ok(Some(policy))
+}
+
+pub(super) fn admit_policy(
+    requested: Option<&RetentionPolicy>,
+    record: Option<&SessionRecord>,
+    caller: Option<&Principal>,
+    backed_up: bool,
+) -> Result<(), Refusal> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    let frozen = record.and_then(|record| record.retention_policy.as_ref());
+    if let Some(record) = record {
+        if !record.awaiting_adopt
+            && frozen.is_none_or(|frozen| frozen.source == RetentionSource::Runner)
+            && !caller.is_some_and(|caller| {
+                crate::module_identity::same_principal(caller, &record.owner.principal)
+            })
+        {
+            return Err(Refusal::not_owner(Some(&record.owner)));
+        }
+    }
+    check_policy(
+        Some(requested),
+        false,
+        Some(&limits()),
+        record.is_none(),
+        frozen.map(|frozen| (&frozen.policy, frozen.source.clone())),
+        (!backed_up).then_some("message_bodies_not_backed_up"),
+    )
+    .map_err(|refusal| {
+        Refusal::new(
+            &refusal.code,
+            "the runner cannot accept this session retention policy",
+            Some(refusal.detail),
+        )
+    })
+}
+
+pub(super) fn admit_start_policy(
+    binding: &Binding,
+    policy: Option<&RetentionPolicy>,
+) -> Result<(), Refusal> {
+    let scope = binding.stamp.as_ref().map(|stamp| SessionScope {
+        owner: stamp.owner.clone(),
+        scope_ref: stamp.scope_ref.clone(),
+        epoch: stamp.scope_epoch,
+        project_id: stamp.project_id.clone(),
+    });
+    let agent = crate::session_events::session_agent(scope.as_ref(), binding.stamp.as_ref());
+    let backed_up = binding
+        .attested()
+        .is_some_and(|caller| crate::agent_streams::agent_head_identity(caller, agent.as_deref()));
+    admit_policy(policy, None, binding.attested(), backed_up)
+}
+
+impl SessionRecord {
+    pub(super) fn reported_policy(&self) -> Option<FrozenPolicy> {
+        if !declares_group(&self.harness, groups::SESSION_RETENTION) {
+            return None;
+        }
+        self.retention_policy.clone().or_else(|| {
+            (self.head || self.retention.is_none()).then(|| FrozenPolicy::runner_default(self))
+        })
+    }
+
+    pub(super) fn has_session_retention(&self) -> bool {
+        self.released.is_some() || self.retention_policy.is_some()
+    }
+
+    pub(super) fn check_released(&self) -> Result<(), Refusal> {
+        let Some(released) = self.released.filter(|_| self.expired_at.is_none()) else {
+            return Ok(());
+        };
+        Err(Refusal::new(
+            errors::SESSION_RELEASED,
+            "the owner has released this session",
+            Some(json!(SessionReleasedDetail::new(
+                released.delete_after_ms.max(self.last_activity)
+            ))),
+        ))
+    }
+
+    pub(crate) fn exempts_host_from_retirement(&self) -> bool {
+        (self.head
+            || self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.host.id.0.starts_with("launch-head-")))
+            && self.released.is_none()
+            && self.retention_policy.as_ref().is_none_or(|policy| {
+                policy.source == RetentionSource::Runner && policy.policy.keep == Keep::Forever
+            })
+    }
+}
+
+/// The earliest due time, before the run, queue and reader checks. A fallback hold
+/// uses a terminal run's time, not the time of a later read or maintenance write.
+pub(super) fn deadline(
+    legacy: Option<u64>,
+    frozen: Option<&FrozenPolicy>,
+    released: Option<Released>,
+    last_activity: u64,
+    last_run_end: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    if let Some(released) = released {
+        return Some(released.delete_after_ms.max(last_activity));
+    }
+    match frozen.map(|f| &f.policy.keep) {
+        Some(Keep::None) => last_run_end().map(|end| end.saturating_add(UNRELEASED_HOLD_MS)),
+        Some(Keep::Days { days }) => Some(last_activity.saturating_add(u64::from(*days) * DAY_MS)),
+        Some(_) => None,
+        None => legacy.map(|seconds| last_activity.saturating_add(seconds.saturating_mul(1000))),
+    }
+}
+
 impl Runner {
+    /// When the lineage expires: wall-clock last activity plus its retention, and never
+    /// while a run has not ended. `None` while it has not expired.
+    pub(super) fn expiry(&self, session_ref: &str, session: &SessionRecord) -> Option<u64> {
+        let deadline = self.retention_deadline(
+            session_ref,
+            &session.lineage,
+            session.retention,
+            session.retention_policy.as_ref(),
+            session.released,
+            session.last_activity,
+        );
+        self.expiry_for(session_ref, &session.lineage, deadline)
+    }
+
+    pub(super) fn retention_deadline(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        legacy: Option<u64>,
+        policy: Option<&FrozenPolicy>,
+        released: Option<cortexkit_role_llm_runner::session_retention::Released>,
+        last_activity: u64,
+    ) -> Option<u64> {
+        deadline(legacy, policy, released, last_activity, || {
+            self.store
+                .snapshot(session_ref, |tx| {
+                    tx.newest_run_summary::<RunRecord>(lineage, None)
+                })
+                .ok()??
+                .1
+                .ended_at
+        })
+    }
+
+    pub(super) fn expiry_for(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        deadline: Option<u64>,
+    ) -> Option<u64> {
+        let at = deadline?;
+        if self.now() < at {
+            return None;
+        }
+        if !self
+            .store
+            .snapshot(session_ref, |tx| tx.deferred_interrupts())
+            .ok()?
+            .is_empty()
+        {
+            return None;
+        }
+        let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.live_runs()).ok()?;
+        if runs
+            .iter()
+            .any(|r| r.lineage == lineage && matches!(r.state.as_str(), "pending" | "active"))
+        {
+            return None;
+        }
+        let sends: Vec<SendRecord> = self
+            .store
+            .snapshot(session_ref, |tx| tx.live_sends())
+            .ok()?;
+        if sends.iter().any(|s| {
+            s.lineage == lineage
+                && s.state == SendState::Accepted
+                && s.delivery.is_empty()
+                && s.ordered
+                    .as_ref()
+                    .is_some_and(|o| !o.expires_at_ms.is_some_and(|at| self.now() >= at))
+        }) {
+            return None;
+        }
+        Some(at)
+    }
+
+    /// Tombstone an expired lineage, then delete its transcript and every runner-held
+    /// copy. The tombstone is written first and survives, so a crash mid-deletion is
+    /// finished by the watcher and expiry stays distinguishable from a session never
+    /// written.
+    pub(super) async fn expire(
+        &self,
+        session_ref: &str,
+        mut session: SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Error> {
+        self.forget_display(session_ref);
+        self.forget_host_activity(session_ref);
+        let expired_at = session
+            .expired_at
+            .or_else(|| self.expiry(session_ref, &session))
+            .unwrap_or_else(|| self.now());
+        // A pre-upgrade tombstone may not yet have a resumable cleanup receipt.
+        let starting = !self
+            .store
+            .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
+        if starting {
+            if session.has_session_retention() {
+                if !self
+                    .retirement_reader_ready(session_ref, &session, guard)
+                    .await?
+                {
+                    return Ok(());
+                }
+                let Some(current) = self
+                    .store
+                    .snapshot(session_ref, |tx| tx.session::<SessionRecord>())?
+                else {
+                    return Ok(());
+                };
+                if current.lineage != session.lineage
+                    || self.expiry(session_ref, &current) != Some(expired_at)
+                {
+                    return Ok(());
+                }
+                session = current;
+            }
+            self.retire_live(session_ref, &mut session, expired_at, guard)
+                .await?;
+            // The tombstone and the content erasure are durable; the host's own copy
+            // is not yet deleted.
+            #[cfg(feature = "runner-crash-hooks")]
+            super::crash_hook::reached(cortexkit_role_llm_runner::points::RETENTION_TOMBSTONED);
+        }
+        self.finish_cleanup(session_ref, &session, guard).await?;
+        Ok(())
+    }
+
+    pub(super) async fn release_session(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let _: ReleaseRequest = decode_strict(params, &[])?;
+        let caller = binding.attested().ok_or_else(|| Refusal::not_owner(None))?;
+        let session_ref = binding.session_ref()?;
+        let _gate = self.send_gate(&session_ref).await;
+        let mut guard = Some(self.lock(&session_ref).await);
+        let answer = |state| json!(ReleaseReply::new(state));
+        let Some(mut session) = self.session(&session_ref)? else {
+            return Ok(answer(ReleaseState::Absent));
+        };
+        if session.expired_at.is_some() {
+            return Ok(answer(ReleaseState::Absent));
+        }
+        if session.awaiting_adopt
+            || !crate::module_identity::same_principal(caller, &session.owner.principal)
+        {
+            return Err(Refusal::not_owner(Some(&session.owner)));
+        }
+        if session.released.is_none() {
+            let now = self.now();
+            session.released = Some(Released::new(now, now.max(session.last_activity)));
+            self.store
+                .write(&session_ref, |tx| tx.put_session(&session, now))?;
+            self.wake.notify_one();
+        }
+        if self.expiry(&session_ref, &session).is_some() {
+            let lineage = session.lineage.clone();
+            if let Err(error) = self.expire(&session_ref, session, &mut guard).await {
+                tracing::warn!(target: "runner", %error, session = %session_ref, "released session cleanup will retry");
+            }
+            // The tombstone commits the wire-visible removal. External cleanup is
+            // still owed if the host could not erase its own copy on this attempt.
+            if self
+                .store
+                .snapshot(&session_ref, |tx| tx.cleanup_started(&lineage))?
+            {
+                return Ok(answer(ReleaseState::Deleted));
+            }
+        }
+        #[cfg(feature = "runner-crash-hooks")]
+        super::crash_hook::release_pending();
+        Ok(answer(ReleaseState::Pending))
+    }
+
     pub(super) async fn retire_live(
         &self,
         session_ref: &str,
@@ -43,10 +404,16 @@ impl Runner {
         expired_at: u64,
         calls: &[AwaitedCall],
     ) -> Result<(), Error> {
-        let reason = if session.ended_reason.as_deref() == Some("deleted") {
-            "deleted"
-        } else {
-            "expired"
+        let reason =
+            if session.released.is_some() || session.ended_reason.as_deref() == Some("deleted") {
+                "deleted"
+            } else {
+                "expired"
+            };
+        let journal_reason = match (session.has_session_retention(), reason) {
+            (true, "deleted") => POLICY_RELEASE_REASON,
+            (true, _) => POLICY_EXPIRY_REASON,
+            (false, _) => reason,
         };
         let now = self.now();
         self.dispatched_calls.forget(session_ref);
@@ -55,7 +422,7 @@ impl Runner {
         self.store.remove(
             session_ref,
             crate::removals::RUNNER_SESSION,
-            removal_ids(session_ref, &session.lineage, expired_at, reason),
+            removal_ids(session_ref, &session.lineage, expired_at, journal_reason),
             |tx| {
                 if tx.cleanup_started(&session.lineage)? {
                     return Ok(());
@@ -68,9 +435,27 @@ impl Runner {
         Ok(())
     }
 
+    pub(super) async fn retirement_reader_ready(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<bool, Error> {
+        let Some(id) = recorded_host_id(session) else {
+            return Ok(true);
+        };
+        self.session_io(
+            session_ref,
+            guard,
+            self.host_for(session)?
+                .retirement_reader_ready(self, session_ref, &session.key, &id),
+        )
+        .await?
+    }
+
     pub(super) fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {
         self.store.read(session_ref, |tx| {
-            Ok(tx.cleanup_pending(lineage)? == [false; 3])
+            Ok(tx.cleanup_started(lineage)? && tx.cleanup_pending(lineage)? == [false; 3])
         })
     }
 
@@ -84,14 +469,10 @@ impl Runner {
         let pending = self
             .store
             .snapshot(session_ref, |tx| tx.cleanup_pending(&session.lineage))?;
-        let head = session.head
-            || session
-                .host
-                .as_ref()
-                .is_some_and(|host| host.host.id.0.starts_with("launch-head-"));
+        let exempt = session.exempts_host_from_retirement();
         // Stop native writers before removing shared content. A failed stop leaves
         // all cleanup receipts pending; the watcher will try again.
-        if pending[2] && !head {
+        if pending[2] && !exempt {
             if let Some(host) = &session.host {
                 self.session_io(
                     session_ref,
@@ -119,9 +500,9 @@ impl Runner {
             }
         }
         if pending[2] {
-            // Head databases belong to the head. Retire module-owned content, but
-            // never stop or delete a head as part of retention.
-            if head {
+            // Keep the native history of an agent's long-lived head only while its
+            // keep-forever policy comes from the runner.
+            if exempt {
                 self.store
                     .write(session_ref, |tx| tx.cleanup_done(&session.lineage, "host"))?;
                 self.publish_billing(None)?;
@@ -130,30 +511,22 @@ impl Runner {
             // The session can no longer write: a private server has exited, and a shared
             // one no longer takes its prompts. Publish its final state before asking
             // whether Astrocyte committed a read covering that publication.
-            let permitted = self
-                .session_io(
+            let permitted = if session.has_session_retention() {
+                self.retirement_reader_ready(session_ref, session, guard)
+                    .await?
+            } else {
+                self.session_io(
                     session_ref,
                     guard,
                     self.billing_permits_delete(session_ref, session),
                 )
-                .await??;
+                .await??
+            };
             self.cleanup_current(session_ref, session)?;
             if !permitted {
                 return Ok(());
             }
-            let parked_private_id = session.launch.private_host_paths.as_ref().and_then(|_| {
-                session
-                    .launch
-                    .native_id
-                    .as_ref()
-                    .map(|native| thalamus_harness::contract::SessionId(native.0.clone()))
-            });
-            let id = session
-                .host
-                .as_ref()
-                .map(|host| &host.id)
-                .or(parked_private_id.as_ref());
-            let deleted = match id {
+            let deleted = match recorded_host_id(session).as_ref() {
                 Some(id) => {
                     self.session_io(
                         session_ref,
@@ -194,10 +567,52 @@ impl Runner {
     }
 }
 
+/// Apply one `restore-from-backup` removal while the module has the store lease and
+/// before any host, reader or recovery task can see the restored session.
+pub(crate) fn remove_restored_session(
+    db: &cortexkit_store::SqliteStore,
+    reference: &str,
+    lineage: &str,
+    now: u64,
+) -> Result<(), Error> {
+    let eligible = db.with_read(|conn| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1
+             AND json_extract(record, '$.lineage')=?2
+             AND json_extract(record, '$.retention_policy.source')='starter'
+             AND json_type(record, '$.retention_policy.policy.backup')='false'
+             AND json_extract(record, '$.expired_at') IS NULL)",
+            [reference, lineage],
+            |row| row.get::<_, bool>(0),
+        )
+    })?;
+    if eligible {
+        db.remove(
+            crate::removals::BACKUP_RESTORE_SESSION,
+            removal_ids(reference, lineage, now, "deleted"),
+            |tx, removal| replay_backup_removal(tx, &removal.ids, removal.at_ms),
+        )?;
+    }
+    Ok(())
+}
+
+fn recorded_host_id(session: &SessionRecord) -> Option<thalamus_harness::contract::SessionId> {
+    session
+        .host
+        .as_ref()
+        .map(|host| host.id.clone())
+        .or_else(|| {
+            session
+                .launch
+                .native_id
+                .as_ref()
+                .map(|native| thalamus_harness::contract::SessionId(native.0.clone()))
+        })
+}
+
 /// What a retired lifetime's removals-journal record names, in this order: the
-/// session, the lineage that was retired, when it expired (milliseconds) and why
-/// (`expired` or `deleted`). All four are needed to repeat the erase exactly on an
-/// older copy of the store, which may hold none of them any more.
+/// session, the lineage that was retired, when it expired (milliseconds) and why.
+/// All four are needed to repeat the erase on an older copy of the store.
 pub(crate) fn removal_ids(
     session_ref: &str,
     lineage: &str,
@@ -291,13 +706,29 @@ pub(crate) fn retire_lifetime(
 /// - A copy without the runner's tables, or without this session, holds nothing of it.
 /// - A copy whose session record already started its cleanup has had this erase (the
 ///   live store at adoption, or a copy restored twice), so nothing is written again.
-/// - A copy holding an older lineage of the session is retired as it stands: the live
-///   erase deleted every lineage's rows, since the content tables are keyed by session.
-///   The journaled lineage gets its tombstone as well, so it can never be written.
+/// - A legacy record also retires an older lineage under the name, as legacy expiry
+///   erased all its content. Policy records and backup removals match the exact lineage.
 pub(crate) fn replay_removal(
     tx: &rusqlite::Transaction<'_>,
     ids: &[String],
     at_ms: u64,
+) -> rusqlite::Result<()> {
+    replay_removal_with_scope(tx, ids, at_ms, false)
+}
+
+pub(crate) fn replay_backup_removal(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[String],
+    at_ms: u64,
+) -> rusqlite::Result<()> {
+    replay_removal_with_scope(tx, ids, at_ms, true)
+}
+
+fn replay_removal_with_scope(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[String],
+    at_ms: u64,
+    backup_restore: bool,
 ) -> rusqlite::Result<()> {
     let malformed = || {
         rusqlite::Error::ToSqlConversionFailure(
@@ -320,9 +751,22 @@ pub(crate) fn replay_removal(
     let Some(mut session) = handle.session::<SessionRecord>()? else {
         return Ok(());
     };
+    let exact = backup_restore
+        || matches!(
+            reason.as_str(),
+            POLICY_RELEASE_REASON | POLICY_EXPIRY_REASON
+        );
+    if exact && session.lineage != *lineage {
+        return Ok(());
+    }
     if handle.cleanup_started(&session.lineage)? {
         return Ok(());
     }
+    let reason = match reason.as_str() {
+        POLICY_RELEASE_REASON => "deleted",
+        POLICY_EXPIRY_REASON => "expired",
+        reason => reason,
+    };
     retire_lifetime(&mut handle, &mut session, expired_at, reason, at_ms)?;
     if session.lineage != *lineage {
         handle.tombstone(lineage, expired_at)?;

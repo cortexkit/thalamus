@@ -208,7 +208,26 @@ happens to the hosts is left to the outgoing module's check as the restart begin
 
 Placing an older `store.db` is a separate operation from rolling back a build; use
 [`restore-install`](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store).
-It refuses while the module holds its store (`module-running`), and also while any
+For an Engram capture, use `ck-thalamus-harness restore-install --from-backup <restored-db>`.
+The next start completes the journaled removal of sessions with a frozen `backup: false`
+policy before serving anything; any host copy still present is cleaned up after its log
+reader permits it. For a local pre-deploy snapshot, use `--rollback-snapshot` instead:
+those sessions are kept. A plain local snapshot copy-back also keeps them; opening an
+older store never authorizes backup-policy removal. A store containing such sessions
+cannot be placed with `restore-install` unless you specify one of the two flags.
+
+The policy and release marker on a session record require no migration. A rollback
+binary ignores both fields: it can serve a released session again and won't expire a
+head using the days policy. If the rollback binary rewrites a record, its older
+serializer also drops the new fields. A deletion that already committed stays deleted
+through the removals journal.
+
+After a `--from-backup` restore has removed an excluded session, a pre-restore
+snapshot needs a build that understands the `backup_restore_session` journal
+records. An older build refuses to open that snapshot before serving anything;
+it does not apply those records by session name and delete a later incarnation.
+
+The placement command refuses while the module holds its store (`module-running`), and also while any
 holder record names processes not proven gone (`hosts-may-be-alive`, exit `1`), even
 if the module itself has stopped. An unreadable holder record, including one written
 by a newer build, also refuses the restore and is named by file. Nothing in the data

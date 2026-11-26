@@ -102,13 +102,13 @@ pub fn container_ref(session_ref: &str) -> String {
 /// questions have no session record of their own, and Magic Context's summarizer
 /// children and other helpers belong to their own module, so none is streamed.
 pub(crate) fn is_agent_head(record: &crate::runner::SessionRecord) -> bool {
-    crate::module_identity::is_prefrontal(&record.owner.principal)
-        && record
-            .launch
-            .agent
-            .as_deref()
-            .is_some_and(|agent| !agent.is_empty())
-        && record.expired_at.is_none()
+    record.expired_at.is_none()
+        && agent_head_identity(&record.owner.principal, record.launch.agent.as_deref())
+}
+
+/// The same coverage check for a candidate whose record has not been written yet.
+pub(crate) fn agent_head_identity(owner: &subc_protocol::Principal, agent: Option<&str>) -> bool {
+    crate::module_identity::is_prefrontal(owner) && agent.is_some_and(|agent| !agent.is_empty())
 }
 
 /// A change a host noticed in a session's harness data.

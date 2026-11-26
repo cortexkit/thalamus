@@ -391,6 +391,13 @@ fn module_data_root(descriptor: &StorageDescriptor) -> Result<PathBuf, Error> {
 pub fn open_ledger(
     ack: &ModuleHelloAckBody,
 ) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
+    open_ledger_reporting(ack, |_| {})
+}
+
+fn open_ledger_reporting(
+    ack: &ModuleHelloAckBody,
+    restore_status: impl Fn(Option<String>),
+) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
     let descriptor = storage_descriptor(ack)?;
     let root = module_data_root(&descriptor)?;
     // Opened with the removals journal, which replays every deletion the database has
@@ -407,6 +414,7 @@ pub fn open_ledger(
         cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path),
         _ => unreachable!(),
     };
+    crate::restore_install::finish_backup_restore(&store, &path, restore_status)?;
     let handle = crate::high_water::open(store.clone(), &path)?;
     // The restart sweep of deliveries left in flight runs once the hosts have started
     // (`sweep_in_flight`), since one handed to a host its holder kept settles from that
@@ -788,7 +796,7 @@ pub(crate) struct CompatibleStart {
 /// preflight passed: the instance then exits without opening the store.
 async fn open_once_compatible(
     ack: &ModuleHelloAckBody,
-    health: &Health,
+    health: &Arc<Health>,
     drain: &crate::drain::Drain,
     serving: &tokio::sync::watch::Sender<Serving>,
     silent: &crate::holder::compat::SilentHolders,
@@ -815,7 +823,7 @@ async fn open_once_compatible(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_compatible_within(
     ack: &ModuleHelloAckBody,
-    health: &Health,
+    health: &Arc<Health>,
     drain: &crate::drain::Drain,
     serving: &tokio::sync::watch::Sender<Serving>,
     wait: Duration,
@@ -866,9 +874,12 @@ pub(crate) async fn open_compatible_within(
                 }
                 serving.send_replace(Serving::Starting);
                 let ack = ack.clone();
-                let opened = tokio::task::spawn_blocking(move || open_ledger(&ack))
-                    .await
-                    .unwrap_or_else(|error| Err(error.into()));
+                let start_health = health.clone();
+                let opened = tokio::task::spawn_blocking(move || {
+                    open_ledger_reporting(&ack, |reason| start_health.restore_retention(reason))
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.into()));
                 match opened {
                     Err(error) => match error.downcast::<crate::preflight::Refusal>() {
                         Ok(refusal) => *refusal,

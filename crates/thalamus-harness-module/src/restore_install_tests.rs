@@ -348,3 +348,227 @@ fn a_copy_ahead_of_the_live_journal_is_refused() {
     assert_eq!(refusal.code(), "copy-ahead-of-removals", "{refusal:?}");
     assert_eq!(snapshot(&live), before);
 }
+
+async fn session_retention_restore_fixture() -> Rig {
+    use crate::runner::stand_in::{fixture, owner};
+    use serde_json::json;
+    let f = fixture();
+    let live = f._dir.path().to_owned();
+    let restored = live.join("capture.db");
+    for name in ["withheld-a", "withheld-b", "runner-default"] {
+        let mut binding = owner();
+        binding.identity.session = name.into();
+        let mut send = json!({"prompt":"retained content", "send_id":"first"});
+        if name != "runner-default" {
+            send["retention_policy"] = json!({"keep":"forever", "archive_after_days":0, "backup":false, "request_dumps":false});
+        }
+        f.call(&binding, "session.send", send).await.unwrap();
+        f.handover_finished(&binding.session_ref().unwrap()).await;
+    }
+    backup(&live, &restored);
+    // Put the store ahead of the snapshot, the condition also seen after an Engram restore.
+    let mut later = owner();
+    later.identity.session = "newer-than-snapshot".into();
+    f.call(
+        &later,
+        "session.send",
+        json!({"prompt":"later", "send_id":"later"}),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&later.session_ref().unwrap()).await;
+    let crate::runner::stand_in::Fixture { _dir, .. } = f;
+    Rig {
+        _root: _dir,
+        live,
+        restored,
+    }
+}
+
+fn retention_ack(dir: &Path) -> ModuleHelloAckBody {
+    let mut ack = ack(dir);
+    ack.storage.as_mut().unwrap()["storage_namespace"] = serde_json::json!(MODULE_ID);
+    ack
+}
+
+fn start_retention(dir: &Path) -> (Arc<SqliteStore>, Arc<HighWater>) {
+    let (store, ledger, _) = crate::wire::open_ledger(&retention_ack(dir)).unwrap();
+    let handle = ledger.lock().unwrap().high_water().unwrap();
+    (store, handle)
+}
+
+fn retained_names(store: &SqliteStore) -> Vec<String> {
+    store.with_read(|conn| {
+        let mut statement = conn.prepare("SELECT json_extract(record, '$.session') FROM harness_runner_session WHERE json_extract(record, '$.expired_at') IS NULL ORDER BY 1")?;
+        let names = statement.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(names)
+    }).unwrap()
+}
+
+#[tokio::test]
+async fn session_retention_rollback_copy_and_placement_keep_every_backup_false_session() {
+    let rig = session_retention_restore_fixture().await;
+    let marker_path = rig.live.join(super::restore_install::RESTORE_FROM_BACKUP);
+    let args = || {
+        [
+            rig.restored.clone().into_os_string(),
+            "--into".into(),
+            rig.live.clone().into_os_string(),
+        ]
+    };
+    assert_eq!(
+        super::run(args()),
+        1,
+        "a backup origin is required when the copy has backup:false"
+    );
+    assert!(!marker_path.exists());
+    assert_eq!(
+        super::run(args().into_iter().chain(["--rollback-snapshot".into()])),
+        0
+    );
+    assert!(!marker_path.exists());
+    let (store, handle) = start_retention(&rig.live);
+    let expected = ["runner-default", "withheld-a", "withheld-b"];
+    assert_eq!(retained_names(&store), expected);
+    hand_out_a_tag(&store, &handle);
+    handle.close().unwrap();
+    drop(handle);
+    drop(store);
+    // A local rollback normally copies the snapshot back without invoking restore-install.
+    std::fs::copy(&rig.restored, rig.live.join("store.db")).unwrap();
+    let (store, _) = start_retention(&rig.live);
+    assert_eq!(retained_names(&store), expected);
+}
+
+#[tokio::test]
+async fn session_retention_backup_restore_resumes_removals_and_leaves_host_cleanup_owed() {
+    let rig = session_retention_restore_fixture().await;
+    let request = request(&rig);
+    let placed = super::restore_install::install_with_marker(
+        &module(rig.live.clone()),
+        &request,
+        Fault::None,
+        |incoming| super::backup_marker(incoming, super::Source::Backup),
+    )
+    .unwrap();
+    let marker_path = rig.live.join(super::restore_install::RESTORE_FROM_BACKUP);
+    let marker: super::BackupRestore =
+        serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+    assert_eq!(
+        marker.file,
+        super::restore_install::FileId::of(&placed.store).unwrap()
+    );
+    assert_eq!(marker.sessions.len(), 2);
+    // Stop after the first journal transaction, before clearing the placement marker.
+    let descriptor = serde_json::from_value(retention_ack(&rig.live).storage.unwrap()).unwrap();
+    let db = crate::removals::open(&descriptor).unwrap();
+    let (reference, lineage) = &marker.sessions[0];
+    crate::runner::retention::remove_restored_session(&db, reference, lineage, 2_000).unwrap();
+    assert_eq!(retained_names(&db).len(), 2);
+    assert!(marker_path.exists());
+    drop(db);
+    let (store, _) = start_retention(&rig.live);
+    assert_eq!(retained_names(&store), ["runner-default"]);
+    assert!(!marker_path.exists());
+    assert_eq!(
+        store
+            .with_read(|conn| conn.query_row(
+                "SELECT count(*) FROM harness_runner_cleanup WHERE host=1",
+                [],
+                |row| row.get::<_, i64>(0)
+            ))
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn session_retention_restore_marker_for_another_file_is_ignored_and_reported() {
+    let rig = session_retention_restore_fixture().await;
+    let marker_path = rig.live.join(super::restore_install::RESTORE_FROM_BACKUP);
+    std::fs::write(
+        &marker_path,
+        super::backup_marker(&rig.restored, super::Source::Backup)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let descriptor = serde_json::from_value(retention_ack(&rig.live).storage.unwrap()).unwrap();
+    let db = crate::removals::open(&descriptor).unwrap();
+    let observed = std::sync::Mutex::new(None);
+    super::finish_backup_restore(&db, &rig.live.join("store.db"), |reason| {
+        *observed.lock().unwrap() = reason
+    })
+    .unwrap();
+    assert!(observed
+        .into_inner()
+        .unwrap()
+        .unwrap()
+        .contains("different store file"));
+    assert!(marker_path.exists());
+    assert_eq!(retained_names(&db).len(), 4);
+}
+
+#[tokio::test]
+async fn session_retention_restore_replay_never_removes_a_later_lineage_but_legacy_entries_replay()
+{
+    let rig = session_retention_restore_fixture().await;
+    let (reference, _) = super::backup_exclusions(&rig.restored).unwrap().remove(0);
+    let descriptor = serde_json::from_value(retention_ack(&rig.live).storage.unwrap()).unwrap();
+    let db = crate::removals::open(&descriptor).unwrap();
+    let same_name_old =
+        crate::runner::retention::removal_ids(&reference, "older-lineage", 123, "deleted");
+    db.with_conn_fenced(|tx| {
+        crate::runner::retention::replay_backup_removal(tx, &same_name_old, 123)
+    })
+    .unwrap();
+    assert_eq!(retained_names(&db).len(), 4);
+    let legacy = crate::runner::retention::removal_ids(&reference, "older-lineage", 123, "expired");
+    db.with_conn_fenced(|tx| crate::runner::replay_removal(tx, &legacy, 123))
+        .unwrap();
+    assert_eq!(retained_names(&db).len(), 3);
+}
+
+#[tokio::test]
+async fn session_retention_legacy_open_refuses_unknown_backup_removal_without_erasing() {
+    struct Legacy;
+    impl cortexkit_store::RemovalsHandler for Legacy {
+        fn replay(
+            &self,
+            tx: &rusqlite::Transaction<'_>,
+            record: &cortexkit_store::RemovalRecord,
+        ) -> rusqlite::Result<()> {
+            match record.kind.as_str() {
+                crate::removals::RUNNER_SESSION => {
+                    crate::runner::replay_removal(tx, &record.ids, record.at_ms)
+                }
+                crate::removals::HEAD_BACKUP_STREAM => Ok(()),
+                _ => Err(crate::removals::unsupported_kind(record)),
+            }
+        }
+    }
+    let rig = session_retention_restore_fixture().await;
+    let (reference, lineage) = super::backup_exclusions(&rig.restored).unwrap().remove(0);
+    let descriptor = serde_json::from_value(retention_ack(&rig.live).storage.unwrap()).unwrap();
+    let db = crate::removals::open(&descriptor).unwrap();
+    crate::runner::retention::remove_restored_session(&db, &reference, &lineage, 123).unwrap();
+    assert_eq!(retained_names(&db).len(), 3);
+    drop(db);
+    let store_path = rig.live.join("store.db");
+    std::fs::copy(&rig.restored, &store_path).unwrap();
+    let result = cortexkit_store::open_sqlite_with_removals(
+        &descriptor,
+        cortexkit_store::SqliteOpenOptions::default(),
+        &Legacy,
+    );
+    let Err(refusal) = result else {
+        panic!("old handler opened a snapshot requiring unknown replay")
+    };
+    assert!(
+        refusal
+            .to_string()
+            .contains("kind \"backup_restore_session\", which this build does not know"),
+        "{refusal}"
+    );
+    assert_eq!(super::backup_exclusions(&store_path).unwrap().len(), 2);
+}

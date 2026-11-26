@@ -180,6 +180,16 @@ pub(super) use handoff::{
 /// it. If stopping fails, the calling thread still blocks forever, so the runner
 /// cannot write anything past the point while the rig's wait times out.
 pub(crate) fn reached(point: &str) {
+    record_point(point, true);
+}
+
+/// The test must receive the pending reply before it kills the process. Publish its
+/// identity without stopping it, so the reply can cross the module's connection.
+pub(crate) fn release_pending() {
+    record_point(cortexkit_role_llm_runner::points::RELEASE_PENDING, false);
+}
+
+fn record_point(point: &str, stop: bool) {
     let Some(dir) = std::env::var_os(CRASH_DIR_ENV).map(PathBuf::from) else {
         return;
     };
@@ -210,6 +220,10 @@ pub(crate) fn reached(point: &str) {
             file.sync_all()
         });
     if written.is_ok() {
+        if !stop {
+            let _ = std::fs::rename(&pending, dir.join("reached"));
+            return;
+        }
         // The helper stops this process first and publishes the acknowledgement
         // second, with an atomic rename. So the rig can never see `reached` while any
         // thread of the runner is still running. Absolute paths, because the module
@@ -226,6 +240,9 @@ pub(crate) fn reached(point: &str) {
             .arg(&pending)
             .arg(dir.join("reached"))
             .status();
+    }
+    if !stop {
+        return;
     }
     loop {
         std::thread::park();

@@ -240,7 +240,14 @@ impl Runner {
         let mut _guard = Some(self.lock(&key).await);
         self.observe_locked(&key, &mut _guard).await;
         let session = self
-            .readable_snapshot(&key)?
+            .readable_snapshot(&key)
+            .map_err(|refusal| {
+                if refusal.code == errors::UNKNOWN_SESSION {
+                    refused(errors::UNKNOWN_MEDIA)
+                } else {
+                    refusal
+                }
+            })?
             .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
         // Message media digests are in the media index, recorded with each message's
         // descriptor record (at intake, or for an older entry when a read backfills its

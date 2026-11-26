@@ -12452,6 +12452,85 @@ struct Astrocyte {
     response: std::sync::Mutex<Result<Value, crate::compaction::client::Error>>,
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_session_retention_released_head_rows_wait_for_strict_watermark() {
+    let rig = Rig::start("real-opencode2-session-release").await;
+    let astrocyte = Arc::new(Astrocyte {
+        response: std::sync::Mutex::new(Ok(json!({"watermark_ms":null}))),
+    });
+    rig.runner
+        .enable_billing(&rig.root, Some(astrocyte.clone()))
+        .unwrap();
+    let binding = rig.binding("ses_releasedhead0001");
+    let head_plan = plan(&["prefrontal-core"]);
+    rig.call(
+        &binding,
+        "harness.host_start",
+        json!({"send_id":"start", "plan":head_plan, "model":model()}),
+    )
+    .await;
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id":"adopt", "plan":head_plan}),
+    )
+    .await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":"The released head had a turn.", "send_id":"first"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let native = native_of(&rig, &binding);
+    let reference = binding.session_ref().unwrap();
+    let server_session = || server_api(&rig, "GET", &format!("/api/session/{native}"), None);
+    assert_eq!(server_session()["data"]["id"], native);
+    let release = rig.call(&binding, "session.release", json!({})).await;
+    assert_eq!(release, json!({"state":"pending"}));
+    let roots: Value = serde_json::from_slice(
+        &std::fs::read(rig.root.join("opencode-sessions/roots.json")).unwrap(),
+    )
+    .unwrap();
+    let item = &roots["roots"][0]["sessions"][0];
+    assert_eq!(item["state"], "done");
+    let done = item["done_at_ms"]
+        .as_u64()
+        .expect("released head declared done");
+    let transcript = rig
+        .call(&binding, "session.read", json!({"from_ordinal":0}))
+        .await;
+    assert!(transcript
+        .to_string()
+        .contains("The released head had a turn."));
+
+    // The watermark describes records strictly before it, so equality never deletes.
+    for watermark in [
+        json!({"code":"not_a_read_source"}),
+        json!({"watermark_ms":done}),
+    ] {
+        *astrocyte.response.lock().unwrap() = Ok(watermark);
+        rig.runner.billing_watermark_forget().await;
+        rig.runner.sweep_visits_next(&reference);
+        rig.runner.sweep().await;
+        assert_eq!(server_session()["data"]["id"], native);
+    }
+    *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms":done + 1}));
+    rig.runner.billing_watermark_forget().await;
+    rig.runner.sweep_visits_next(&reference);
+    rig.runner.sweep().await;
+    assert!(
+        server_session()["data"].is_null(),
+        "the released head remains in the server"
+    );
+    assert_eq!(
+        rig.call(&binding, "session.release", json!({})).await,
+        json!({"state":"absent"})
+    );
+    rig.running.shutdown().await;
+}
+
 #[async_trait::async_trait]
 impl crate::compaction::client::Transport for Astrocyte {
     async fn request(

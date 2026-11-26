@@ -24,12 +24,14 @@ Engram restores this module's store as a plain SQLite file, `store.db` with no
 Stop the module, then run:
 
 ```sh
-ck-thalamus-harness restore-install <restored-db> [--into <dir>]
+ck-thalamus-harness restore-install --from-backup <restored-db> [--into <dir>]
 ```
 
 `--into` defaults to the module's data directory, `<data home>/cortexkit/thalamus-harness`
-(set `XDG_DATA_HOME` to point the default elsewhere). The command
-takes one restored file and refuses any other argument before it reads anything.
+(set `XDG_DATA_HOME` to point the default elsewhere). Use `--rollback-snapshot`
+instead if you are placing a snapshot taken on this machine before deployment.
+A copy with any starter policy set to `backup: false` requires one of these
+flags; the command will not guess whether to keep those sessions.
 
 It refuses with one line naming the reason, and leaves the live directory as it
 was (once the lease is taken, the epoch in its lease file goes up; nothing else
@@ -51,8 +53,9 @@ changes), when:
   same rule as `--migration-chains` and the rollback-floor check;
 - this build cannot migrate and open the copy (`verify-failed`).
 
-On success the previous `store.db`, `store.db-wal`, `store.db-shm` and
-`store.db-journal` are in `<dir>/restore-undo/<UTC stamp>/` and the command
+On success the previous `store.db`, `store.db-wal`, `store.db-shm`,
+`store.db-journal` and any prior `restore-from-backup` marker are in
+`<dir>/restore-undo/<UTC stamp>/` and the command
 prints where. A live store that cannot be read does not stop the install: a damaged
 store is what a restore is for. The command says it could not read it, and its
 files go to the undo folder like any other. To undo, stop the module and move them back. `store.high-water`,
@@ -71,3 +74,14 @@ A restore brings back whatever the snapshot holds, except removals: expired sess
 are recorded in the removals journal (`removals/` beside `store.db`), which the command
 replays onto the restored copy before placing it and every start replays again, so
 they stay removed.
+
+`--from-backup` places a durable marker bound to that file and its excluded
+session lineages. At the next start, before serving or recovering hosts, the
+module journals and removes each marked session whose frozen starter policy
+says `backup: false`. If startup stops midway, it finishes on the next start.
+Host copies still present are cleaned up after startup through the host's
+reader gate. No restored session is served with only part of its data.
+`--rollback-snapshot` creates no marker, and replacing `store.db` for a local
+rollback never triggers this removal on its own. A marker naming a different
+file is reported in health and is not applied. The backup service may retain
+captured bytes until its own retention expires.

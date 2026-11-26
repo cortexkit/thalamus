@@ -891,6 +891,7 @@ impl Subject {
             return Err(error("could not isolate the scratch project repository"));
         }
         start_fork_clock(root)?;
+        std::fs::write(root.join(READER_WATERMARK_FILE), u64::MAX.to_string()).map_err(error)?;
         let harness_config = root.join("harness.json");
         json_file(&harness_config, &self.harness_config())?;
         json_file(
@@ -902,6 +903,9 @@ impl Subject {
         // daemon's own subc.jsonc sits in; the daemon gives a module no environment of its
         // own, so the folder is named here.
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"XDG_CONFIG_HOME":root.join("config"),"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        harness_env["THALAMUS_TEST_RETENTION_CLOCK_FILE"] = json!(root.join(RETENTION_CLOCK_FILE));
+        harness_env["THALAMUS_TEST_READER_WATERMARK_FILE"] =
+            json!(root.join(READER_WATERMARK_FILE));
         if self.host == Host::Pi {
             super::pi::stage(root, &self.repo, &self.model.address)?;
             harness_env["HOME"] = json!(root.join("home"));
@@ -1103,6 +1107,7 @@ impl Harness for Subject {
             (TOOL_RESULT_RECORDED, "after the transaction ingesting a finished host row that closes a tool call; the host may already be past it"),
             (TERMINAL, "after the transaction recording the run's terminal state"),
             (RETENTION_TOMBSTONED, "after the tombstone and content erasure, before the host copy is deleted"),
+            (RELEASE_PENDING, "after the owner receives the durable pending release reply"),
             (USER_COMMAND_FORWARDED, "after the durable command reservation and provider request, before storing the first reply"),
         ]
         .into_iter()
@@ -1112,8 +1117,12 @@ impl Harness for Subject {
         .filter(|(point, _)| self.host == Host::OpenCode2 || *point != TOOL_RESULT_RECORDED)
         .map(|(point, note)| PointDeclaration {
             point: KillPoint::new(point),
-            mechanisms: vec![cortexkit_role_harness::KillMechanism::FaultHookThenProcessKill],
-            note: format!("SQLite state; the runner stops itself {note}, then the rig sends SIGKILL"),
+            mechanisms: vec![if point == RELEASE_PENDING {
+                cortexkit_role_harness::KillMechanism::ProcessSignal
+            } else {
+                cortexkit_role_harness::KillMechanism::FaultHookThenProcessKill
+            }],
+            note: format!("SQLite state; the rig sends SIGKILL {note}"),
         })
         .collect()
     }
@@ -1153,12 +1162,18 @@ impl Harness for Subject {
         crash::arm(&dir, point.as_str())?;
         let reached = crash::reached(&dir, point.as_str());
         tokio::pin!(reached);
-        let pid = tokio::select! {
-            result = &mut reached => result?,
-            () = &mut trigger => {
-                if !dir.join("reached").exists() { return Err(error("trigger ended before the named crash point")); }
-                reached.await?
-            },
+        let after_reply = point.as_str() == cortexkit_role_llm_runner::points::RELEASE_PENDING;
+        let pid = if after_reply {
+            trigger.await;
+            reached.await?
+        } else {
+            tokio::select! {
+                result = &mut reached => result?,
+                () = &mut trigger => {
+                    if !dir.join("reached").exists() { return Err(error("trigger ended before the named crash point")); }
+                    reached.await?
+                },
+            }
         };
         // Stop supervision first so it cannot race the test's same-root restart.
         thalamus_harness_module::process_identity::signal_child(
@@ -1171,7 +1186,11 @@ impl Harness for Subject {
         drop(handle);
         Ok(KillReport {
             point: point.clone(),
-            mechanism: cortexkit_role_harness::KillMechanism::FaultHookThenProcessKill,
+            mechanism: if after_reply {
+                cortexkit_role_harness::KillMechanism::ProcessSignal
+            } else {
+                cortexkit_role_harness::KillMechanism::FaultHookThenProcessKill
+            },
         })
     }
 }
@@ -1306,6 +1325,7 @@ impl LlmRunnerSubject for Subject {
             Capability::MaxSteps,
             Capability::MaxOutputTokens,
             Capability::NoTools,
+            Capability::RetentionClock,
         ]);
         if self.host_survives_restart() {
             declared.extend(advertised(&[
@@ -1725,7 +1745,9 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<(), HarnessError> {
         use cortexkit_role_llm_runner_conformance::RunnerRoute as _;
         if self.host == Host::Pi {
-            return Err(error("the Pi adapter creates sessions by send, not host_start"));
+            return Err(error(
+                "the Pi adapter creates sessions by send, not host_start",
+            ));
         }
         let native = native::bound_name(session);
         let model = self.model(session);
@@ -2028,7 +2050,9 @@ impl LlmRunnerSubject for Subject {
             Host::ClaudeCode => {
                 claude_code::notices_stored_output(&handle.root, session, arguments)
             }
-            Host::Pi => Err(error("the Pi adapter has no native notice journal observer")),
+            Host::Pi => Err(error(
+                "the Pi adapter has no native notice journal observer",
+            )),
         }
     }
     /// The seeded call is one the session's history holds from before it moved here: the
@@ -2587,6 +2611,24 @@ impl LlmRunnerSubject for Subject {
             milliseconds,
         )
     }
+    async fn advance_retention_clock(
+        &self,
+        session: &str,
+        milliseconds: u64,
+    ) -> Result<(), HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let path = root.join(RETENTION_CLOCK_FILE);
+        let offset = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let staged = root.join("retention-clock.next");
+        std::fs::write(&staged, offset.saturating_add(milliseconds).to_string()).map_err(error)?;
+        std::fs::rename(staged, path).map_err(error)?;
+        // These are private scripted model calls. Let the real runner poll its normal
+        // retention path with an established reader watermark once the kit advances.
+        std::fs::write(root.join(READER_WATERMARK_FILE), u64::MAX.to_string()).map_err(error)
+    }
     async fn hold_next_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let model = self.model(session);
         self.model
@@ -2845,6 +2887,8 @@ impl LlmRunnerSubject for Subject {
 /// operation). The clock stands still between advances, so a case can put a fork exactly
 /// at the edge of its idle lifetime.
 const FORK_CLOCK_FILE: &str = "fork-clock";
+const RETENTION_CLOCK_FILE: &str = "retention-clock";
+const READER_WATERMARK_FILE: &str = "retention-reader-watermark";
 
 /// The time the forks' clock of the instance at `root` shows: the file's, or the wall
 /// clock's before the first advance.

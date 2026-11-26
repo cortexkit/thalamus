@@ -39,6 +39,7 @@ struct Readiness {
     observation: Option<String>,
     /// Why the start's compatibility preflight refused (`crate::preflight`), while it does.
     preflight: Option<String>,
+    restore_retention: Option<String>,
     /// Why the routing outbox is degraded: how many account observations it has parked
     /// because routing's answer couldn't be read, and the oldest one's event id. Cleared
     /// once none is parked.
@@ -91,6 +92,7 @@ impl Default for Health {
                 bridge: None,
                 observation: None,
                 preflight: None,
+                restore_retention: None,
                 routing_outbox: None,
                 held_settings: None,
                 host_errors: Default::default(),
@@ -320,6 +322,11 @@ impl Health {
         log_error_change("preflight", &r.preflight, &refusal);
         r.preflight = refusal;
     }
+    pub fn restore_retention(&self, reason: Option<String>) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("restore_retention", &r.restore_retention, &reason);
+        r.restore_retention = reason;
+    }
     /// Record the routing outbox's parked observations (`Some` naming them) or that none
     /// is parked (`None`).
     pub(crate) fn routing_outbox(&self, error: Option<String>) {
@@ -419,6 +426,7 @@ impl Health {
             // The store and lease stay unopened when settings are refused.
             &r.settings,
             &r.preflight,
+            &r.restore_retention,
             &r.store,
             &r.lease,
             &r.migration,
@@ -450,6 +458,7 @@ impl Health {
             "settings":{"ready":r.settings.is_none(),"reason":r.settings,"warnings":r.settings_warnings},
             "migration":component(&r.migration),
             "preflight":component(&r.preflight),
+            "restore_retention":component(&r.restore_retention),
             "engram_catalog":component(&r.catalog),
             "scan_cache":component(&r.scan_cache),
             "high_water":r.high_water,

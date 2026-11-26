@@ -879,6 +879,13 @@ expires at its last activity plus its retention; the removal is journaled outsid
 store and the session's records are erased within five minutes. Reads of an expired
 session are refused `expired`.
 
+OpenCode 2 and Claude Code also serve `session_retention`. A send can set a
+`retention_policy` instead of `retention`, and the session's owner can end it
+with `session.release`. A released session stays readable while it drains or
+waits on Astrocyte. After the runner commits the removal, retries of release
+answer `absent`. The host's copy is removed by retried cleanup and can briefly
+outlive the release if the host can't be reached.
+
 ## Forks (`fork_answer`)
 
 On OpenCode 2, Pi and Claude Code a fork answers side questions against a head's newest

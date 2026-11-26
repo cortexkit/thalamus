@@ -45,6 +45,23 @@ pub(in crate::runner) const LANDED_TEXT_CONVERT: &str = concat!(
 );
 
 impl Store {
+    /// A committed retirement can still owe the host's copy. `updated_at` is the
+    /// retirement transaction's time, not the earlier retention deadline.
+    pub(crate) fn policy_host_cleanup_overdue(&self, before: u64) -> Result<bool, Error> {
+        Ok(self.db.with_read(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_cleanup c
+                 JOIN harness_runner_session s USING (session_ref)
+                 WHERE c.host = 1 AND c.lineage = json_extract(s.record, '$.lineage')
+                 AND s.updated_at < ?1
+                 AND (json_type(s.record, '$.released') IS NOT NULL
+                      OR json_type(s.record, '$.retention_policy') IS NOT NULL))",
+                [before.min(i64::MAX as u64) as i64],
+                |row| row.get(0),
+            )
+        })?)
+    }
+
     pub(in crate::runner) fn scrub_landed_receipt_text(&self) -> Result<usize, Error> {
         use thalamus_harness::ledger::delivery_text_sha256;
 

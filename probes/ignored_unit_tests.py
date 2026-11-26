@@ -623,6 +623,7 @@ LOCAL_HOST_BINARY = {
     # from those messages read one at a time, with the whole transcript's bytes.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_before_the_window_answer_as_the_whole_transcript",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_worker_rows_wait_for_astrocyte_then_go",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_retention_released_head_rows_wait_for_strict_watermark",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_slow_server_is_kept",
     # The same server: one that exits is started again with no operation asking, and one
     # that answers no liveness probe for the (shortened) budget is kept and named degraded.

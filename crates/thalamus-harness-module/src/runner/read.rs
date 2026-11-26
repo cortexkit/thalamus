@@ -1051,6 +1051,16 @@ impl Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
         };
+        if session.has_session_retention() {
+            if session.expired_at.is_some() {
+                return Err(Refusal::new(
+                    errors::UNKNOWN_SESSION,
+                    "the session was deleted",
+                    None,
+                ));
+            }
+            return Ok(Some(session));
+        }
         if let Some(at) = session
             .expired_at
             .or_else(|| self.expiry(session_ref, &session))
@@ -2221,6 +2231,13 @@ impl Runner {
             catalog.first_ordinal,
             session.last_activity,
         );
+        if let Some(policy) = session.reported_policy() {
+            meta = policy.report(meta);
+        }
+        if let Some(mut released) = session.released {
+            released.delete_after_ms = released.delete_after_ms.max(session.last_activity);
+            meta = meta.with_released(released);
+        }
         if super::recovery_reads::local_only() {
             meta = meta.with_host(cortexkit_role_llm_runner::read::HostState::Unknown);
         }

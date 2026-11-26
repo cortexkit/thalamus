@@ -356,6 +356,8 @@ impl Runner {
                     admission_send_id: String::new(),
                     frozen: frozen.into(),
                     retention: None,
+                    retention_policy: None,
+                    released: None,
                     last_activity: self.now(),
                     launches: 1,
                     expired_at: None,
@@ -525,7 +527,10 @@ impl Runner {
         let Some(mut session) = self.readable_snapshot(reference)? else {
             return Ok(None);
         };
-        if session.parked && session.ended_reason.is_none() {
+        if session.parked
+            && session.ended_reason.is_none()
+            && !(session.has_session_retention() && self.expiry(reference, &session).is_some())
+        {
             let previous = session.clone();
             self.host_uncaptured(reference)?;
             drop(guard.take());

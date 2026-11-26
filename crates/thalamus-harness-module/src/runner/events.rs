@@ -3739,93 +3739,6 @@ impl Runner {
         Ok(state)
     }
 
-    /// When the lineage expires: wall-clock last activity plus its retention, and never
-    /// while a run has not ended. `None` while it has not expired.
-    pub(super) fn expiry(&self, session_ref: &str, session: &SessionRecord) -> Option<u64> {
-        self.expiry_for(
-            session_ref,
-            &session.lineage,
-            session.retention,
-            session.last_activity,
-        )
-    }
-
-    fn expiry_for(
-        &self,
-        session_ref: &str,
-        lineage: &str,
-        retention: Option<u64>,
-        last_activity: u64,
-    ) -> Option<u64> {
-        let seconds = retention?;
-        let at = last_activity.saturating_add(seconds.saturating_mul(1000));
-        if self.now() < at {
-            return None;
-        }
-        if !self
-            .store
-            .snapshot(session_ref, |tx| tx.deferred_interrupts())
-            .ok()?
-            .is_empty()
-        {
-            return None;
-        }
-        let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.live_runs()).ok()?;
-        if runs
-            .iter()
-            .any(|r| r.lineage == lineage && matches!(r.state.as_str(), "pending" | "active"))
-        {
-            return None;
-        }
-        let sends: Vec<SendRecord> = self
-            .store
-            .snapshot(session_ref, |tx| tx.live_sends())
-            .ok()?;
-        if sends.iter().any(|s| {
-            s.lineage == lineage
-                && s.state == SendState::Accepted
-                && s.delivery.is_empty()
-                && s.ordered
-                    .as_ref()
-                    .is_some_and(|o| !o.expires_at_ms.is_some_and(|at| self.now() >= at))
-        }) {
-            return None;
-        }
-        Some(at)
-    }
-
-    /// Tombstone an expired lineage, then delete its transcript and every runner-held
-    /// copy. The tombstone is written first and survives, so a crash mid-deletion is
-    /// finished by the watcher and expiry stays distinguishable from a session never
-    /// written.
-    pub(super) async fn expire(
-        &self,
-        session_ref: &str,
-        mut session: SessionRecord,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-    ) -> Result<(), Error> {
-        self.forget_display(session_ref);
-        self.forget_host_activity(session_ref);
-        let expired_at = session
-            .expired_at
-            .or_else(|| self.expiry(session_ref, &session))
-            .unwrap_or_else(|| self.now());
-        // A pre-upgrade tombstone may not yet have a resumable cleanup receipt.
-        let starting = !self
-            .store
-            .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
-        if starting {
-            self.retire_live(session_ref, &mut session, expired_at, guard)
-                .await?;
-            // The tombstone and the content erasure are durable; the host's own copy
-            // is not yet deleted.
-            #[cfg(feature = "runner-crash-hooks")]
-            super::crash_hook::reached(cortexkit_role_llm_runner::points::RETENTION_TOMBSTONED);
-        }
-        self.finish_cleanup(session_ref, &session, guard).await?;
-        Ok(())
-    }
-
     /// One tick of the watcher: refresh the sessions with work outstanding, and expire or
     /// finish deleting the ones past their retention.
     ///
@@ -4034,14 +3947,17 @@ impl Runner {
         if !listed && !session.eligible {
             return (Next::Gone, false);
         }
+        let deadline = self.retention_deadline(
+            session_ref,
+            &session.lineage,
+            session.retention,
+            session.retention_policy.as_ref(),
+            session.released,
+            session.last_activity,
+        );
         if session.expired_at.is_some()
             || self
-                .expiry_for(
-                    session_ref,
-                    &session.lineage,
-                    session.retention,
-                    session.last_activity,
-                )
+                .expiry_for(session_ref, &session.lineage, deadline)
                 .is_some()
         {
             drop(_guard.take());
@@ -4188,12 +4104,8 @@ impl Runner {
                 usize::from(self.change_visit(&session, now) == Next::Now),
             );
         }
-        if let Some(seconds) = session.retention {
-            next = next.and(Next::At(Some(
-                session
-                    .last_activity
-                    .saturating_add(seconds.saturating_mul(1000)),
-            )));
+        if let Some(deadline) = deadline {
+            next = next.and(Next::At(Some(deadline)));
         }
         // `park_if_idle` stops an idle private host once the session has been quiet for
         // the idle wait; a host event since moves that time on, and an early visit only
@@ -4835,6 +4747,8 @@ pub(crate) fn carry_concurrent_writes(
         head_selection: _,
         head_scope: _,
         retention: _,
+        retention_policy: _,
+        released: _,
         compaction: _,
         // `session.adopt` of a head records its owner.
         owner: _,
@@ -4904,6 +4818,8 @@ pub(crate) fn carry_concurrent_writes(
     carry!(head_selection);
     carry!(head_scope);
     carry!(retention);
+    carry!(retention_policy);
+    carry!(released);
     carry!(owner);
     carry!(awaiting_adopt);
     carry!(parked_recovery);

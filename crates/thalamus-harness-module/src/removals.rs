@@ -35,6 +35,11 @@ pub const HEAD_BACKUP_STREAM: &str = "head_backup_stream";
 /// session's binding, so it is the same in every copy of the store.
 pub const RUNNER_SESSION: &str = "runner_session";
 
+/// A backup restore can remove an older lifetime after a newer one already
+/// existed. The separate kind prevents an older binary from replaying this
+/// removal by session name and deleting the newer lifetime.
+pub const BACKUP_RESTORE_SESSION: &str = "backup_restore_session";
+
 /// The handler every open of the harness store passes to cortexkit-store.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Removals;
@@ -50,17 +55,14 @@ impl RemovalsHandler for Removals {
     fn replay(&self, tx: &Transaction<'_>, record: &RemovalRecord) -> rusqlite::Result<()> {
         match record.kind.as_str() {
             RUNNER_SESSION => crate::runner::replay_removal(tx, &record.ids, record.at_ms),
+            BACKUP_RESTORE_SESSION => {
+                crate::runner::retention::replay_backup_removal(tx, &record.ids, record.at_ms)
+            }
             HEAD_BACKUP_STREAM => Ok(()),
             // A record this build cannot apply must stop the open: serving without it
             // would serve content the journal says was removed. This happens only when
             // a newer build wrote the journal and an older one opens it.
-            other => Err(rusqlite::Error::ToSqlConversionFailure(
-                format!(
-                    "removals journal record {} has kind {other:?}, which this build does not know",
-                    record.seq
-                )
-                .into(),
-            )),
+            _ => Err(unsupported_kind(record)),
         }
     }
 
@@ -74,6 +76,16 @@ impl RemovalsHandler for Removals {
             .map(|(kind, ids)| Removal { kind, ids })
             .collect())
     }
+}
+
+pub(crate) fn unsupported_kind(record: &RemovalRecord) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(
+        format!(
+            "removals journal record {} has kind {:?}, which this build does not know",
+            record.seq, record.kind
+        )
+        .into(),
+    )
 }
 
 /// Open the harness store with its removals journal: the journal is created on the

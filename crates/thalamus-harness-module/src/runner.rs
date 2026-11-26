@@ -74,7 +74,7 @@ pub(crate) fn recovery_refusal_is_permanent(reply: &serde_json::Value) -> bool {
 mod recovery_reads;
 pub(crate) mod request_rides;
 pub(crate) mod restored;
-mod retention;
+pub(crate) mod retention;
 mod rich_ui;
 mod routing;
 pub(crate) mod run_params;
@@ -635,6 +635,7 @@ pub const OPS_PI: &[&str] = &[
 /// shape or need plugin behaviour OpenCode 2's plugin doesn't have yet, so they aren't
 /// declared.
 pub const GROUPS_OPENCODE2: &[&str] = &[
+    groups::SESSION_RETENTION,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
@@ -806,6 +807,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
     ops::SESSION_HEAD,
+    ops::SESSION_RELEASE,
     ops::RUN_RESULT,
     ops::RUN_STATUS,
     ops::RUN_CANCEL,
@@ -852,6 +854,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
 /// grant is served on `session.head` (`head_sender`); its named readers are admitted to
 /// reads (`app_readers`).
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
+    groups::SESSION_RETENTION,
     groups::SEND_IDS,
     groups::CALL_YIELD,
     groups::NOTICE_YIELD,
@@ -1028,6 +1031,7 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
     ops::SESSION_HEAD,
+    ops::SESSION_RELEASE,
     ops::RUN_RESULT,
     ops::RUN_STATUS,
     ops::RUN_CANCEL,
@@ -1152,6 +1156,7 @@ fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::desc
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
+    .with_session_retention(retention::limits())
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_step_events(step_events::policy())
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
@@ -1222,6 +1227,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
             .collect(),
     )
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
+    .with_session_retention(retention::limits())
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
     .with_step_events(step_events::policy());
@@ -1617,6 +1623,10 @@ pub(crate) struct SessionRecord {
     pub frozen: Shared<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retention_policy: Option<retention::FrozenPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<cortexkit_role_llm_runner::session_retention::Released>,
     pub last_activity: u64,
     #[serde(default)]
     pub launches: u64,
@@ -2258,14 +2268,20 @@ impl Runner {
         hosts: BTreeMap<String, Arc<dyn host::Host>>,
         plans: Option<Arc<dyn Provider>>,
     ) -> Result<Arc<Self>, Error> {
-        Self::with_hosts_and_clock(
-            store,
-            high_water,
-            ledger,
-            hosts,
-            plans,
-            Arc::new(|| crate::now().0),
-        )
+        let time = || crate::now().0;
+        #[cfg(feature = "test-support")]
+        let time = {
+            let path = std::env::var_os("THALAMUS_TEST_RETENTION_CLOCK_FILE");
+            move || {
+                let offset = path
+                    .as_ref()
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .and_then(|text| text.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                time().saturating_add(offset)
+            }
+        };
+        Self::with_hosts_and_clock(store, high_water, ledger, hosts, plans, Arc::new(time))
     }
 
     pub fn with_hosts_and_clock(
@@ -3025,6 +3041,16 @@ impl Runner {
         if !self.serves_method(binding.harness(), method) {
             return Err(self.unserved_method(binding, method)?);
         }
+        // Release uses the session's first starter, not a grant from the enclosing
+        // scope. The release transaction checks that owner under the session lock.
+        if method == ops::SESSION_RELEASE
+            && declares_group(binding.harness(), groups::SESSION_RETENTION)
+        {
+            return self
+                .release_session(binding, &params)
+                .await
+                .map(|v| v.to_string());
+        }
         // A harness without `send_promote` refuses the op as the contract names, before
         // anything is read or written (llm-runner §9.24).
         if method == ops::SESSION_PROMOTE
@@ -3116,6 +3142,7 @@ impl Runner {
         // plan's `yields` marks (`notice_yield`).
         if method == ops::SESSION_SEND {
             if let Some(object) = params.as_object() {
+                retention::decode_policy(binding, object)?;
                 send::message_marks(binding, groups_for_harness(binding.harness()), object)?;
                 let admission = self
                     .store

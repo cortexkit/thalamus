@@ -971,6 +971,17 @@ pub trait Host: Send + Sync {
     async fn delete_recorded(&self, key: &str, session: &SessionId, _launch: &Launch) -> bool {
         self.delete(key, session).await
     }
+    /// Publish that an idle session is due and query the host's reader without
+    /// erasing anything. Until the reader permits retirement, history stays live.
+    async fn retirement_reader_ready(
+        &self,
+        _runner: &super::Runner,
+        _reference: &str,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Result<bool, crate::Error> {
+        Ok(true)
+    }
     /// Undo `launched`, a launch whose session the runner refused before recording it, so
     /// the refusal leaves no host session behind (llm-runner §9.5.1). A session the launch
     /// created is deleted. One it found is left as it was, since its history isn't the

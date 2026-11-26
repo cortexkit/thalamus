@@ -4050,6 +4050,20 @@ impl Host for Opencode2Host {
         }
     }
 
+    async fn retirement_reader_ready(
+        &self,
+        runner: &crate::runner::Runner,
+        reference: &str,
+        _key: &str,
+        session: &SessionId,
+    ) -> Result<bool, crate::Error> {
+        let client = self.client().await.map_err(|error| error.to_string())?;
+        if client.active(&session.0).await? {
+            return Ok(false);
+        }
+        runner.billing_permits_shared_retirement(reference).await
+    }
+
     /// The server's own export of the session (`/api/experimental/session/:id/export`),
     /// written byte for byte as the server sent it, so the importer reads exactly what
     /// OpenCode 2 projects. Its `messages` list is what the answer counts. An export that

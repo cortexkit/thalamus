@@ -55,6 +55,7 @@ use cortexkit_store::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
+pub use crate::sidecar::FileId;
 use crate::sidecar::SIDECAR_FILE;
 
 /// The subcommand both binaries answer to.
@@ -65,6 +66,9 @@ pub const STORE_FILE: &str = "store.db";
 pub const UNDO_DIR: &str = "restore-undo";
 /// The verified copy's name inside its undo folder until it is renamed to `store.db`.
 pub const INCOMING_FILE: &str = "incoming.db";
+/// A module's explicit obligation to finish a backup restore before it serves.
+pub const RESTORE_FROM_BACKUP: &str = "restore-from-backup";
+const INCOMING_MARKER: &str = "incoming-restore-from-backup";
 /// Present in an undo folder from just before the live files move until the copy is
 /// in place. Finding it means an earlier install stopped part-way.
 pub const PLACING_FILE: &str = "PLACING";
@@ -72,11 +76,12 @@ pub const PLACING_FILE: &str = "PLACING";
 /// The live store's files that leave the directory with it. The `-wal`, `-shm` and
 /// `-journal` belong to the old file: replayed onto the restored copy they would
 /// write the old store's newest pages into it.
-pub const MOVED_ASIDE: [&str; 4] = [
+pub const MOVED_ASIDE: [&str; 5] = [
     "store.db",
     "store.db-wal",
     "store.db-shm",
     "store.db-journal",
+    RESTORE_FROM_BACKUP,
 ];
 
 /// The journal files SQLite may keep beside a database. A restored file with any of
@@ -405,6 +410,16 @@ pub fn parse(
 /// Run the subcommand with the arguments after its name and return the exit code:
 /// 0 placed (or help), 1 refused or failed, 2 usage.
 pub fn command(module: &Module<'_>, args: impl IntoIterator<Item = OsString>) -> i32 {
+    command_with_marker(module, args, |_| Ok(None))
+}
+
+/// Like [`command`], but lets the module verify the staged copy or prepare an explicit
+/// backup-restore marker. The callback runs under the lease before live files move.
+pub fn command_with_marker(
+    module: &Module<'_>,
+    args: impl IntoIterator<Item = OsString>,
+    marker: impl FnOnce(&Path) -> Result<Option<Vec<u8>>, Refusal>,
+) -> i32 {
     let request = match parse(args, &module.default_dir) {
         Ok(Parsed::Help) => {
             println!("{}", usage(module.binary));
@@ -417,7 +432,7 @@ pub fn command(module: &Module<'_>, args: impl IntoIterator<Item = OsString>) ->
             return 2;
         }
     };
-    match install(module, &request, Fault::None) {
+    match install_with_marker(module, &request, Fault::None, marker) {
         Ok(placed) => {
             println!(
                 "{} {SUBCOMMAND}: placed {} as {}; the previous {} are in {}; {SIDECAR_FILE} was left in place, so the module's next start runs restore detection",
@@ -467,6 +482,15 @@ struct Restored {
 /// Place `request.scratch` over the live store in `request.into`. See the module
 /// documentation for the order of steps.
 pub fn install(module: &Module<'_>, request: &Request, fault: Fault) -> Result<Placed, Refusal> {
+    install_with_marker(module, request, fault, |_| Ok(None))
+}
+
+pub fn install_with_marker(
+    module: &Module<'_>,
+    request: &Request,
+    fault: Fault,
+    marker: impl FnOnce(&Path) -> Result<Option<Vec<u8>>, Refusal>,
+) -> Result<Placed, Refusal> {
     let dir = &request.into;
     let live = dir.join(STORE_FILE);
 
@@ -505,7 +529,12 @@ pub fn install(module: &Module<'_>, request: &Request, fault: Fault) -> Result<P
 
     let undo = create_undo_dir(dir)?;
     let incoming = undo.join(INCOMING_FILE);
-    let staged = stage(module, &lease, &request.scratch, &incoming, dir);
+    let staged = stage(module, &lease, &request.scratch, &incoming, dir).and_then(|()| {
+        if let Some(bytes) = marker(&incoming)? {
+            write_marker(&undo, INCOMING_MARKER, &bytes)?;
+        }
+        Ok(())
+    });
     if let Err(refusal) = staged {
         discard_undo_dir(dir, &undo);
         return Err(refusal);
@@ -513,6 +542,19 @@ pub fn install(module: &Module<'_>, request: &Request, fault: Fault) -> Result<P
     let mut placed = place(dir, &undo, &incoming, fault)?;
     placed.live_unreadable = live_unreadable;
     Ok(placed)
+}
+
+fn write_marker(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = dir.join(format!(".{name}.tmp"));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temporary, dir.join(name))?;
+    sync_dir(dir)
 }
 
 /// Copy the restored file to `incoming`, replay the live removals journal onto it when
@@ -624,6 +666,8 @@ fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Place
     // Written before anything moves, so a crash in between is found by the next run.
     write_placing(undo, &present)?;
     let mut moved: Vec<&str> = Vec::new();
+    let mut installed_marker = false;
+    let mut installed_store = false;
     let result = (|| -> Result<(), String> {
         for name in &present {
             fs::rename(dir.join(name), undo.join(name))
@@ -637,14 +681,24 @@ fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Place
             Fault::FailAfterUndo => return Err("injected failure after the undo move".into()),
             Fault::CrashAfterUndo => return Err(CRASHED.into()),
         }
+        let staged_marker = undo.join(INCOMING_MARKER);
+        if staged_marker.exists() {
+            let bytes = fs::read(staged_marker).map_err(|e| e.to_string())?;
+            installed_marker = true;
+            // The new store's inode is already known on the staged file. Publish its
+            // marker before the rename, so a visible new store never lacks its marker.
+            write_marker(dir, RESTORE_FROM_BACKUP, &bytes).map_err(|e| e.to_string())?;
+        }
         fs::rename(incoming, dir.join(STORE_FILE))
             .map_err(|e| format!("rename the copy to {STORE_FILE}: {e}"))?;
+        installed_store = true;
         sync_dir(dir).map_err(|e| e.to_string())?;
         Ok(())
     })();
     match result {
         Ok(()) => {
             let _ = fs::remove_file(undo.join(PLACING_FILE));
+            let _ = fs::remove_file(undo.join(INCOMING_MARKER));
             let _ = sync_dir(undo);
             Ok(Placed {
                 store: dir.join(STORE_FILE),
@@ -658,6 +712,16 @@ fn place(dir: &Path, undo: &Path, incoming: &Path, fault: Fault) -> Result<Place
             rolled_back: false,
         }),
         Err(detail) => {
+            if installed_store && fs::rename(dir.join(STORE_FILE), incoming).is_err() {
+                return Err(Refusal::PlaceFailed {
+                    detail,
+                    rolled_back: false,
+                });
+            }
+            if installed_marker {
+                let _ = fs::remove_file(dir.join(RESTORE_FROM_BACKUP));
+                let _ = fs::remove_file(dir.join(format!(".{RESTORE_FROM_BACKUP}.tmp")));
+            }
             let rolled_back = roll_back(dir, undo, &moved).is_ok();
             if rolled_back {
                 discard_undo_dir(dir, undo);
@@ -717,6 +781,16 @@ fn recover_interrupted(binary: &str, dir: &Path) -> Result<(), Refusal> {
             fs::remove_file(undo.join(PLACING_FILE))?;
             sync_dir(&undo)?;
             continue;
+        }
+        // A crash could have published the marker but not yet installed its file.
+        // Remove only this attempt's marker, not an old one that had not moved yet.
+        let staged_marker = undo.join(INCOMING_MARKER);
+        let live_marker = dir.join(RESTORE_FROM_BACKUP);
+        if let Ok(bytes) = fs::read(staged_marker) {
+            if fs::read(&live_marker).ok().as_ref() == Some(&bytes) {
+                fs::remove_file(&live_marker)?;
+            }
+            let _ = fs::remove_file(dir.join(format!(".{RESTORE_FROM_BACKUP}.tmp")));
         }
         let back: Vec<&str> = names
             .iter()
@@ -867,12 +941,12 @@ fn sync_file(path: &Path) -> Result<(), Refusal> {
 }
 
 #[cfg(unix)]
-pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(windows)]
-pub(crate) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+pub fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     // Windows has no directory fsync. File sync_all flushes staged contents before
     // std::fs::rename atomically publishes them; the placing journal and undo copy
     // allow recovery of an interrupted install, but cannot guarantee that a rename

@@ -995,6 +995,7 @@ impl Runner {
         if object.get("send_id").is_none_or(Value::is_null) {
             return Err(unkeyed(binding, self.session(&session_ref)?.as_ref()));
         }
+        let policy = super::retention::decode_policy(binding, &object)?;
         super::attachments::upload_ids(&object)?;
         let media_only_send =
             super::groups_for_harness(binding.harness()).contains(&groups::MEDIA_ONLY_SEND);
@@ -1044,6 +1045,9 @@ impl Runner {
         }
         let fields = field_digests(&object)?;
         let mut record = self.session(&session_ref)?;
+        if let Some(session) = &record {
+            session.check_released()?;
+        }
         // The caller first: a stranger repeating the owner's exact send is still refused.
         match &record {
             None if binding.attested().is_none() => return Err(Refusal::not_owner(None)),
@@ -1101,6 +1105,22 @@ impl Runner {
         }
         if super::recovery_reads::local_only() {
             return Err(super::recovery_reads::recovering());
+        }
+
+        // Check the session's frozen policy and replacement owner before consulting the
+        // plan's delivery grants. A grant to send is not a grant to replace the policy.
+        let live = record.as_ref().filter(|session| {
+            session.expired_at.is_none() && self.expiry(&session_ref, session).is_none()
+        });
+        if let Some(session) = live {
+            super::retention::admit_policy(
+                policy.as_ref(),
+                Some(session),
+                binding.attested(),
+                crate::agent_streams::is_agent_head(session),
+            )?;
+        } else {
+            super::retention::admit_start_policy(binding, policy.as_ref())?;
         }
 
         // Decode, check declaration and compile before waking or observing the host:
@@ -1161,9 +1181,7 @@ impl Runner {
                     .session_run_limit_support(&session_ref, None),
             },
         )?;
-        if let Some(session) = record.as_ref().filter(|session| {
-            session.expired_at.is_none() && self.expiry(&session_ref, session).is_none()
-        }) {
+        if let Some(session) = live {
             self.check_follow_plan(session, &object)?;
             self.check_follow_settings(session, &object, retention)?;
         }
@@ -1379,6 +1397,9 @@ impl Runner {
         let session_ref = binding.session_ref()?;
         let mut guard = Some(self.lock(&session_ref).await);
         let record = self.session(&session_ref)?;
+        if let Some(session) = &record {
+            session.check_released()?;
+        }
         let Some(session) = record
             .as_ref()
             .filter(|session| !session.parked && !session.parked_recovery)
@@ -1406,6 +1427,7 @@ impl Runner {
         }
         // Validate the same request fields and retraction status as a retry that
         // takes the send gate before answering from stored records.
+        super::retention::decode_policy(binding, object)?;
         super::attachments::upload_ids(object)?;
         let media_only =
             super::groups_for_harness(binding.harness()).contains(&groups::MEDIA_ONLY_SEND);
@@ -1654,6 +1676,8 @@ impl Runner {
             epoch: stamp.scope_epoch,
             project_id: stamp.project_id.clone(),
         });
+        let retention_policy = super::retention::decode_policy(binding, &object)?;
+        super::retention::admit_start_policy(binding, retention_policy.as_ref())?;
         // A new session runs in the folder its scope names; nothing else on the route
         // says which project it belongs to. A plan send without a scope is refused for
         // its plan first, below.
@@ -2064,6 +2088,8 @@ impl Runner {
             admission_send_id: send_id.clone(),
             frozen: frozen.into(),
             retention,
+            retention_policy: retention_policy.map(super::retention::FrozenPolicy::starter),
+            released: None,
             last_activity: now,
             parked: false,
             parked_recovery: false,
@@ -2349,6 +2375,9 @@ impl Runner {
         let read = Box::new(session.clone());
         session.observe_head_scope(binding.stamp.as_ref());
         self.check_follow_settings(&session, &object, retention)?;
+        if let Some(policy) = super::retention::decode_policy(binding, &object)? {
+            session.retention_policy = Some(super::retention::FrozenPolicy::starter(policy));
+        }
         let head_selection = self.declares_head_selection(&session.harness);
         let send_model = if head_selection {
             // Only between runs: a run's own switch may still be on its way to the host.
@@ -3459,7 +3488,11 @@ impl Runner {
     }
 
     pub(super) async fn adopt(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
-        let request: AdoptRequest = decode_strict(params, &["send_id", "plan"])?;
+        if let Some(object) = params.as_object() {
+            super::retention::decode_policy(binding, object)?;
+        }
+        let request: AdoptRequest =
+            decode_strict(params, &["send_id", "plan", "retention_policy"])?;
         let session_ref = binding.session_ref()?;
         // A person-started Pi head applies its plan while holding this gate, across the
         // owner's reply and the write. The owner adopts right after replying, so the adopt
@@ -3503,6 +3536,7 @@ impl Runner {
             )
         })?;
         let mut record = record.expect("a plan was applied, so the session exists");
+        record.check_released()?;
         let before = billing::declared_part(&record);
         let mut reply = AdoptReply::new(&sent);
         let catalog = self
@@ -3514,7 +3548,8 @@ impl Runner {
         let adoption = Adoption { request, reply };
         // The first adoption of a host-started head records its caller as the owner,
         // in the same transaction as the adoption.
-        let bound = record.awaiting_adopt.then(|| {
+        let bound = record.awaiting_adopt;
+        if bound {
             record.awaiting_adopt = false;
             record.owner = Owner {
                 principal: binding
@@ -3523,19 +3558,32 @@ impl Runner {
                     .expect("adopt refuses a caller without an attested principal"),
                 scope_owner: binding.stamp.as_ref().map(|s| s.owner.clone()),
             };
-            record
-        });
+        }
+        super::retention::admit_policy(
+            adoption.request.retention_policy.as_ref(),
+            Some(&record),
+            binding.attested(),
+            crate::agent_streams::is_agent_head(&record),
+        )?;
+        if let Some(policy) = adoption.request.retention_policy.clone() {
+            record.retention_policy = Some(super::retention::FrozenPolicy::starter(policy));
+        }
         let now = self.now();
+        let records_activity = super::declares_group(binding.harness(), groups::SESSION_RETENTION)
+            && (record.retention_policy.is_some() || record.retention.is_none());
+        if records_activity {
+            record.last_activity = now;
+        }
         self.store.write(&session_ref, |tx| {
-            if let Some(record) = &bound {
-                tx.put_session(record, now)?;
+            if bound || records_activity {
+                tx.put_session(&record, now)?;
             }
             tx.put_adopt(&adoption.request.send_id, &adoption)?;
             tx.event(json!({"event": "adopted", "send_id": adoption.request.send_id}));
             Ok(())
         })?;
-        if let Some(record) = &bound {
-            self.publish_billing_change(Some(before), record)?;
+        if bound {
+            self.publish_billing_change(Some(before), &record)?;
         }
         Ok(serde_json::to_value(adoption.reply).expect("adopt reply is JSON"))
     }

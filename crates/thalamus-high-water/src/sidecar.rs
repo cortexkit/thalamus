@@ -35,7 +35,7 @@ pub fn sidecar_path(store_path: &Path) -> PathBuf {
 /// to the one it opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FileId {
+pub struct FileId {
     /// Unix device number, or the Windows volume serial number.
     pub dev: u64,
     /// Unix inode number, or the Windows file index.
@@ -44,7 +44,7 @@ pub(crate) struct FileId {
 
 impl FileId {
     #[cfg(unix)]
-    pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
+    pub fn of(path: &Path) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::metadata(path)?;
         Ok(Self {
@@ -54,7 +54,7 @@ impl FileId {
     }
 
     #[cfg(windows)]
-    pub(crate) fn of(path: &Path) -> std::io::Result<Self> {
+    pub fn of(path: &Path) -> std::io::Result<Self> {
         match file_id::get_low_res_file_id(path)? {
             file_id::FileId::LowRes {
                 volume_serial_number,

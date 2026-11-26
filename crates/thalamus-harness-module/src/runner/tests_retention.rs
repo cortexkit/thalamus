@@ -647,3 +647,429 @@ async fn expiry_does_not_commit_a_delete_receipt_for_a_session_changed_during_na
         "cleanup wrote a tombstone for the changed lifetime"
     );
 }
+
+fn session_policy(keep: Value, archive: u32, backup: bool, dumps: bool) -> Value {
+    json!({"keep":keep,"archive_after_days":archive,"backup":backup,"request_dumps":dumps})
+}
+
+#[tokio::test]
+async fn session_retention_validates_before_admission_and_rejects_undeclared_routes() {
+    let f = fixture();
+    let binding = owner();
+    let good = session_policy(json!({"days":7}), 1, false, false);
+    for (policy, field) in [
+        (Value::Null, "retention_policy"),
+        (
+            session_policy(json!({"days":366}), 0, false, false),
+            "retention_policy.keep.days",
+        ),
+        (
+            session_policy(json!({"days":7}), 7, false, false),
+            "retention_policy.archive_after_days",
+        ),
+        (
+            session_policy(json!("none"), 0, true, false),
+            "retention_policy.backup",
+        ),
+        (
+            json!({"keep":"forever","typo":true}),
+            "retention_policy.typo",
+        ),
+    ] {
+        let mut request = send("hello", "bad");
+        request["retention_policy"] = policy;
+        let refused = f
+            .call(&binding, ops::SESSION_SEND, request)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, errors::INVALID_PARAMS);
+        assert_eq!(refused.detail.unwrap()["field"], field);
+    }
+    let mut request = send("hello", "mixed");
+    request["retention_policy"] = good.clone();
+    request["retention"] = json!(60);
+    let error = f
+        .call(&binding, ops::SESSION_SEND, request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.detail.unwrap()["field"], "retention_policy");
+    assert!(f.host.launches.lock().unwrap().is_empty());
+    assert!(f
+        .runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .is_none());
+    let pi = super::stand_in::fixture_for(crate::pi_head::HARNESS);
+    let mut binding = binding;
+    binding.identity.harness = crate::pi_head::HARNESS.into();
+    let mut request = send("hello", "undeclared");
+    request["retention_policy"] = good;
+    let error = pi
+        .call(&binding, ops::SESSION_SEND, request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.detail.unwrap()["field"], "retention_policy");
+    assert!(pi
+        .call(&binding, ops::SESSION_RELEASE, json!({}))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn session_retention_release_waits_for_run_and_reader_and_survives_a_restart() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let policy = session_policy(json!({"days":7}), 0, false, false);
+    let mut first = send("probe transcript", "first");
+    first["retention_policy"] = policy.clone();
+    let accepted = f
+        .call(&binding, ops::SESSION_SEND, first.clone())
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let head = f
+        .call(&binding, ops::SESSION_HEAD, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(head["retention_policy"], policy);
+    assert_eq!(head["retention_state"], json!({"source":"starter"}));
+    let nonowner = super::stand_in::binding_as("aft");
+    let not_owner = f
+        .call(&nonowner, ops::SESSION_RELEASE, json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(not_owner.code, errors::SCOPE_OWNER_MISMATCH);
+    let mut conflict = send("another turn", "conflict");
+    conflict["retention_policy"] = session_policy(json!("forever"), 0, false, false);
+    let conflict = f
+        .call(&binding, ops::SESSION_SEND, conflict)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, errors::RETENTION_CONFLICT);
+    assert_eq!(conflict.detail.as_ref().unwrap()["frozen"], policy);
+
+    let pending = f
+        .call(&binding, ops::SESSION_RELEASE, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(pending, json!({"state":"pending"}));
+    let released_head = f
+        .call(&binding, ops::SESSION_HEAD, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(released_head["last_run_state"], head["last_run_state"]);
+    assert_eq!(
+        released_head["released"],
+        json!({"at_ms":f.runner.now(),"delete_after_ms":f.runner.now()})
+    );
+    let rejected = f
+        .call(
+            &binding,
+            ops::SESSION_SEND,
+            send("not admitted", "after-release"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code, errors::SESSION_RELEASED);
+    assert_eq!(
+        rejected.detail.as_ref().unwrap()["delete_after_ms"],
+        released_head["released"]["delete_after_ms"]
+    );
+
+    f.host.retirement_reader_ready.store(false, SeqCst);
+    f.restart();
+    assert_eq!(
+        f.call(&binding, ops::SESSION_RELEASE, json!({}))
+            .await
+            .unwrap(),
+        pending
+    );
+    f.host
+        .answer(&f.host.only(), "retained until the reader leaves");
+    f.observe(&reference).await;
+    f.runner.sweep().await;
+    let history = f
+        .call(&binding, ops::SESSION_READ, json!({}))
+        .await
+        .unwrap();
+    assert!(history
+        .to_string()
+        .contains("retained until the reader leaves"));
+    assert_eq!(
+        f.call(&binding, ops::SESSION_RELEASE, json!({}))
+            .await
+            .unwrap(),
+        pending
+    );
+
+    f.host.retirement_reader_ready.store(true, SeqCst);
+    f.clock.fetch_add(61_000, SeqCst);
+    f.runner.sweep().await;
+    assert!(f.host.session(|host| host.deleted && host.rows.is_empty()));
+    let absent = f
+        .call(&binding, ops::SESSION_RELEASE, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(absent, json!({"state":"absent"}));
+    assert_eq!(
+        f.call(&binding, ops::SESSION_HEAD, json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        errors::UNKNOWN_SESSION
+    );
+
+    let mut backup_request = send("not an agent head", "backup");
+    backup_request["retention_policy"] = session_policy(json!("forever"), 0, true, false);
+    let backup_unsupported = f
+        .call(&binding, ops::SESSION_SEND, backup_request)
+        .await
+        .unwrap_err();
+    assert_eq!(backup_unsupported.code, errors::BACKUP_UNSUPPORTED);
+    assert_eq!(
+        backup_unsupported.detail.as_ref().unwrap()["reason"],
+        "message_bodies_not_backed_up"
+    );
+    f.call(&binding, ops::SESSION_SEND, send("new incarnation", "new"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let recreated = f
+        .call(&binding, ops::SESSION_HEAD, json!({}))
+        .await
+        .unwrap();
+    assert_ne!(recreated["incarnation"], head["incarnation"]);
+
+    let idle = fixture();
+    let run = idle
+        .call(&binding, ops::SESSION_SEND, send("completed turn", "idle"))
+        .await
+        .unwrap();
+    idle.handover_finished(&reference).await;
+    idle.host.answer(&idle.host.only(), "done");
+    let ended = settle(&idle.runner, &binding, &run["run_id"], 3).await;
+    assert_eq!(ended["state"], "completed");
+    let deleted = idle
+        .call(&binding, ops::SESSION_RELEASE, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(deleted, json!({"state":"deleted"}));
+
+    if let Some(path) = std::env::var_os("THALAMUS_RECORD_SESSION_RETENTION") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path).unwrap();
+        let record = |name: &str, body: &Value| {
+            let bytes = serde_json::to_string_pretty(body).unwrap() + "\n";
+            std::fs::write(path.join(format!("{name}.json")), bytes).unwrap();
+        };
+        record(
+            "role-describe-opencode2",
+            &f.call(&binding, ops::ROLE_DESCRIBE, json!({}))
+                .await
+                .unwrap(),
+        );
+        let cc = super::stand_in::fixture_for(crate::claude_code::HARNESS);
+        let mut cc_binding = binding.clone();
+        cc_binding.identity.harness = crate::claude_code::HARNESS.into();
+        record(
+            "role-describe-claude-code",
+            &cc.call(&cc_binding, ops::ROLE_DESCRIBE, json!({}))
+                .await
+                .unwrap(),
+        );
+        for (name, value) in [
+            ("first-send", accepted),
+            ("first-send-request", first),
+            ("head", head),
+            ("head-released", released_head),
+            ("release-pending", pending),
+            ("release-deleted", deleted),
+            ("release-absent", absent),
+            ("retention-conflict", json!(conflict)),
+            ("session-released", json!(rejected)),
+            ("scope-owner-mismatch", json!(not_owner)),
+            ("backup-unsupported", json!(backup_unsupported)),
+        ] {
+            record(name, &value);
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_retention_runner_policy_is_replaced_once_by_the_owner() {
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let mut first = send("hello", "first");
+    let mut plan = worker_plan();
+    plan["senders"] = json!([{"module":"aft"}]);
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "plan text".into());
+    first["plan"] = plan;
+    f.call(&binding, ops::SESSION_SEND, first).await.unwrap();
+    f.handover_finished(&reference).await;
+    let head = f
+        .call(&binding, ops::SESSION_HEAD, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(head["retention_policy"]["keep"], "forever");
+    assert_eq!(head["retention_state"], json!({"source":"runner"}));
+    let mut next = send("queued turn", "next");
+    next["retention_policy"] = session_policy(json!({"days":7}), 3, false, true);
+    let nonowner = super::stand_in::binding_as("aft");
+    assert_eq!(
+        f.call(&nonowner, ops::SESSION_SEND, next.clone())
+            .await
+            .unwrap_err()
+            .code,
+        errors::SCOPE_OWNER_MISMATCH
+    );
+    f.call(&binding, ops::SESSION_SEND, next.clone())
+        .await
+        .unwrap();
+    let head = f
+        .call(&binding, ops::SESSION_HEAD, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(head["retention_policy"], next["retention_policy"]);
+    assert_eq!(
+        head["retention_state"],
+        json!({"source":"starter","request_dumps_unsupported":true})
+    );
+    next["send_id"] = json!("same-policy");
+    f.call(&binding, ops::SESSION_SEND, next).await.unwrap();
+}
+
+#[tokio::test]
+async fn session_retention_backup_true_is_accepted_only_for_the_streamed_agent_head() {
+    let f = fixture();
+    let mut binding = owner();
+    let mut first = send("agent prompt", "first");
+    let policy = session_policy(json!("forever"), 0, true, false);
+    first["retention_policy"] = policy.clone();
+    let stamp = binding.stamp.as_mut().unwrap();
+    stamp.owner_authorized = true;
+    stamp.attributes.agent_id = Some("retention-agent".into());
+    f.call(&binding, ops::SESSION_SEND, first).await.unwrap();
+    let reference = binding.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    let record = f.runner.session(&reference).unwrap().unwrap();
+    assert!(crate::agent_streams::is_agent_head(&record));
+    let head = f
+        .call(&binding, ops::SESSION_HEAD, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(head["retention_policy"], policy);
+}
+
+#[test]
+fn session_retention_deadlines_ignore_archive_and_anchor_none_at_run_end() {
+    use super::retention::{deadline, FrozenPolicy};
+    use cortexkit_role_llm_runner::session_retention::{Keep, Released, RetentionPolicy};
+    let policy =
+        |keep, archive| FrozenPolicy::starter(RetentionPolicy::new(keep, archive, false, false));
+    assert_eq!(
+        deadline(Some(2), None, None, 100, || unreachable!()),
+        Some(2_100)
+    );
+    assert_eq!(
+        deadline(
+            None,
+            Some(&policy(Keep::days(7), 3)),
+            None,
+            100,
+            || unreachable!()
+        ),
+        Some(604_800_100)
+    );
+    assert_eq!(
+        deadline(None, Some(&policy(Keep::none(), 0)), None, 100, || Some(
+            222
+        )),
+        Some(300_222)
+    );
+    assert_eq!(
+        deadline(
+            None,
+            Some(&policy(Keep::forever(), 9)),
+            None,
+            100,
+            || unreachable!()
+        ),
+        None
+    );
+    assert_eq!(
+        deadline(
+            None,
+            Some(&policy(Keep::forever(), 0)),
+            Some(Released::new(222, 222)),
+            333,
+            || unreachable!()
+        ),
+        Some(333)
+    );
+}
+
+#[tokio::test]
+async fn session_retention_tombstone_completes_release_while_host_cleanup_retries() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let run = f
+        .call(
+            &binding,
+            ops::SESSION_SEND,
+            send("retained by the host", "first"),
+        )
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "done");
+    assert_eq!(
+        settle(&f.runner, &binding, &run["run_id"], 3).await["state"],
+        "completed"
+    );
+
+    f.host.fail_retirement_delete.store(true, SeqCst);
+    assert_eq!(
+        f.call(&binding, ops::SESSION_RELEASE, json!({}))
+            .await
+            .unwrap(),
+        json!({"state":"deleted"})
+    );
+    assert_eq!(
+        f.call(&binding, ops::SESSION_RELEASE, json!({}))
+            .await
+            .unwrap(),
+        json!({"state":"absent"})
+    );
+    assert_eq!(
+        f.call(&binding, ops::SESSION_HEAD, json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        errors::UNKNOWN_SESSION
+    );
+    assert!(f
+        .host
+        .session(|host| !host.deleted && !host.rows.is_empty()));
+    f.clock.fetch_add(24 * 60 * 60 * 1000, SeqCst);
+    assert_eq!(f.runner.billing_health_reason(), None);
+    f.clock.fetch_add(1, SeqCst);
+    assert!(f
+        .runner
+        .billing_health_reason()
+        .unwrap()
+        .contains("host copy"));
+
+    f.host.fail_retirement_delete.store(false, SeqCst);
+    f.runner.sweep().await;
+    assert!(f.host.session(|host| host.deleted && host.rows.is_empty()));
+    assert_eq!(f.runner.billing_health_reason(), None);
+}

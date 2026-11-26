@@ -1074,7 +1074,7 @@ impl ClaudeCodeHost {
         };
         self.runner()
             .and_then(|runner| runner.session(reference).ok().flatten())
-            .is_some_and(|record| record.head)
+            .is_some_and(|record| record.exempts_host_from_retirement())
     }
 
     /// Retire Claude Code session `id` as done, if it isn't yet, then delete its folder if
@@ -1082,24 +1082,26 @@ impl ClaudeCodeHost {
     /// True once the folder and its entry are gone. A session the roots file doesn't list
     /// (one that ran before sessions were declared) is declared done first, owned as the
     /// runner records it; without that record its folder is kept.
+    fn ensure_retired(&self, key: &str, id: uuid::Uuid, now: u64) -> Result<(), String> {
+        if self.billing.retire(id, now)?.is_none() && self.billing.session_folder(id)?.is_some() {
+            let reference = reference_of(key).ok_or("the host key names no session")?;
+            let record = self
+                .runner()
+                .ok_or("the runner isn't attached")?
+                .session(reference)
+                .map_err(|refusal| refusal.message)?
+                .ok_or("the runner holds no record of the session")?;
+            let owner = super::billing::owner_principal(&record.owner.principal)?;
+            self.billing
+                .declare(id, reference, &owner, &record.session)?;
+            self.billing.retire(id, now)?;
+        }
+        Ok(())
+    }
+
     fn retire_and_delete(&self, key: &str, id: uuid::Uuid, now: u64) -> bool {
         let result = (|| -> Result<super::billing::Deletion, String> {
-            if self.billing.retire(id, now)?.is_none() {
-                if self.billing.session_folder(id)?.is_none() {
-                    return Ok(super::billing::Deletion::Deleted);
-                }
-                let reference = reference_of(key).ok_or("the host key names no session")?;
-                let record = self
-                    .runner()
-                    .ok_or("the runner isn't attached")?
-                    .session(reference)
-                    .map_err(|refusal| refusal.message)?
-                    .ok_or("the runner holds no record of the session")?;
-                let owner = super::billing::owner_principal(&record.owner.principal)?;
-                self.billing
-                    .declare(id, reference, &owner, &record.session)?;
-                self.billing.retire(id, now)?;
-            }
+            self.ensure_retired(key, id, now)?;
             self.billing.delete_if_read(id, now)
         })();
         match result {
@@ -4771,7 +4773,7 @@ impl Host for ClaudeCodeHost {
     /// Retire the session for good: its process stops, and its roots entry becomes done.
     /// Its folder is deleted, and true answered, only once Astrocyte has acknowledged
     /// reading it and an hour has passed since it became done; until then this answers
-    /// false, and the runner's retention asks again. A head's folder is never deleted.
+    /// false, and the runner's retention asks again.
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         if let Some(found) = self.detach(key, session) {
             Self::stop_process(&found).await;
@@ -4791,6 +4793,25 @@ impl Host for ClaudeCodeHost {
         let deleted = self.retire_and_delete(key, id, self.now_ms());
         self.report_billing();
         deleted
+    }
+
+    async fn retirement_reader_ready(
+        &self,
+        _runner: &Runner,
+        _reference: &str,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<bool, crate::Error> {
+        if let Some(found) = self.matching(key, session) {
+            // Leave the native attachment available to readers but stop the writer
+            // before publishing the session as done.
+            Self::stop_process(&found).await;
+        }
+        let id = session.0.parse()?;
+        let now = self.now_ms();
+        self.ensure_retired(key, id, now)?;
+        self.report_billing();
+        Ok(self.billing.reader_ready(id, now)?)
     }
 
     /// Undo a launch the runner refused to record: the session is no longer hosted here,

@@ -59,6 +59,8 @@ pub(crate) struct StandInHost {
     /// Session id per runner key: which host session each runner lineage holds.
     pub keys: Mutex<BTreeMap<String, String>>,
     pub launches: Mutex<Vec<Launch>>,
+    pub retirement_reader_ready: std::sync::atomic::AtomicBool,
+    pub fail_retirement_delete: std::sync::atomic::AtomicBool,
     /// The reply the next launch refuses with, if any.
     pub refuse: Mutex<Option<Value>>,
     /// While set, a launch reports the session as one it found rather than created, as a
@@ -221,6 +223,8 @@ impl StandInHost {
             sessions: Mutex::default(),
             keys: Mutex::default(),
             launches: Mutex::default(),
+            retirement_reader_ready: std::sync::atomic::AtomicBool::new(true),
+            fail_retirement_delete: std::sync::atomic::AtomicBool::new(false),
             refuse: Mutex::default(),
             found: std::sync::atomic::AtomicBool::new(false),
             refuse_record: Mutex::default(),
@@ -382,6 +386,15 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    async fn retirement_reader_ready(
+        &self,
+        _runner: &Runner,
+        _reference: &str,
+        _key: &str,
+        _id: &SessionId,
+    ) -> Result<bool, crate::Error> {
+        Ok(self.retirement_reader_ready.load(Ordering::SeqCst))
+    }
     fn declares_tool_versions(&self) -> bool {
         true
     }
@@ -910,6 +923,9 @@ impl host::Host for StandInHost {
         Ok((state, None))
     }
     async fn delete(&self, _key: &str, session: &SessionId) -> bool {
+        if self.fail_retirement_delete.load(Ordering::SeqCst) {
+            return false;
+        }
         let pause = self.pause_next_delete.lock().unwrap().take();
         if let Some((entered, resume)) = pause {
             let _ = entered.send(());
