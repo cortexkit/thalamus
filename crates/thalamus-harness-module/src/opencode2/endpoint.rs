@@ -2511,6 +2511,136 @@ mod tests {
             .all(|(_, body)| body["name"] != "bash"));
     }
 
+    #[tokio::test]
+    async fn structured_submit_records_an_early_sibling_skipped_before_dispatch() {
+        let f = request_fixture(json!({
+            "structured_output":{"mode":"submit_tool","schema":{"type":"object"}}
+        }))
+        .await;
+        let endpoint = endpoint_for(&f);
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        let session = f.host.only();
+        assert_ne!(step(&endpoint, &f).await["limits"]["final_step"], true);
+        let run_id = f.runner.active_run_id(&reference).unwrap();
+        let mid = "m0900";
+        let key = |id: &str| format!("{mid}/{id}");
+        let execute = |id: &str, tool: &str, args: Value| {
+            endpoint.exchange(
+                endpoint.token(),
+                TOOLS_EXECUTE,
+                json!({"session_id":session,"call_id":id,"call_key":key(id),"tool":tool,"args":args}),
+            )
+        };
+
+        // The early tool was emitted first, but the submit reaches the gate first.
+        let early = execute("early", "bash", json!({}));
+        let first = json!({"n":3});
+        let second = json!({"n":9});
+        let (status, submit) = execute("submit", "submit_result", first.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{submit}");
+        assert_eq!(submit["run_over"], true, "{submit}");
+        assert_eq!(
+            submit["result"]["result"]["validation"], "passed",
+            "{submit}"
+        );
+
+        let early = early.await;
+        let late = execute("late", "bash", json!({})).await;
+        let second_submit = execute("second-submit", "submit_result", second.clone()).await;
+        for (status, answer) in [&early, &late, &second_submit] {
+            assert_eq!(*status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["reason"], "skipped_after_submit", "{answer}");
+        }
+        assert!(f
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, body)| { !matches!(body["name"].as_str(), Some("bash" | "submit_result")) }));
+
+        let skipped = |id, tool, args, answer: &Value| {
+            json!({"type":"tool","id":id,"name":tool,"state":{
+                "status":"error","input":args,"error":{"message":answer["reason"]}
+            }})
+        };
+        f.host.reply(
+            &session,
+            json!([
+                skipped("early", "bash", json!({}), &early.1),
+                {"type":"tool","id":"submit","name":"submit_result","state":{
+                    "status":"completed","input":first,"content":[{"type":"text","text":"recorded"}]
+                }},
+                skipped("late", "bash", json!({}), &late.1),
+                skipped("second-submit", "submit_result", second, &second_submit.1)
+            ]),
+        );
+        // Use the same assistant message ID in history and the execute keys.
+        f.host
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&session)
+            .unwrap()
+            .rows
+            .last_mut()
+            .unwrap()["id"] = json!(mid);
+        f.observe(&reference).await;
+
+        let read = f
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal":0,"limit":50}),
+            )
+            .await
+            .unwrap();
+        let reply = read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap();
+        let native = reply["message"]["content"].as_array().unwrap();
+        let listed = f
+            .call(&binding, "run.tool_calls", json!({"run_id":run_id}))
+            .await
+            .unwrap();
+        for id in ["early", "late", "second-submit"] {
+            let item = native.iter().find(|item| item["id"] == id).unwrap();
+            assert_eq!(item["state"]["status"], "error", "{item}");
+            assert_eq!(
+                item["state"]["error"]["message"], "skipped_after_submit",
+                "{item}"
+            );
+            let call_key = key(id);
+            let call = listed["calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|call| call["call_key"] == call_key)
+                .unwrap();
+            assert_eq!(call["outcome"], "not_executed", "{call}");
+            assert!(call["dispatched_to"].is_null(), "{call}");
+        }
+
+        let result = f
+            .call(&binding, "run.result", json!({"run_id":run_id}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "completed", "{result}");
+        assert_eq!(result["structured_output"]["value"], first, "{result}");
+        assert_eq!(
+            result["structured_output"]["skipped_siblings"],
+            json!([
+                {"tool_call_id":"early","tool":"bash"},
+                {"tool_call_id":"late","tool":"bash"},
+                {"tool_call_id":"second-submit","tool":"submit_result"}
+            ])
+        );
+    }
+
     async fn ended_at_output_cap() -> Fixture {
         let f = request_fixture(json!({"generation":{"max_output_tokens":3}})).await;
         let endpoint = endpoint_for(&f);

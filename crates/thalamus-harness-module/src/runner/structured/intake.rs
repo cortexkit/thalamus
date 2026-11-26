@@ -102,10 +102,15 @@ fn finish_calls(
         return Ok(false);
     }
     let mut skipped = Vec::new();
-    for call in &calls[counted + 1..] {
+    // A streamed sibling can reach the submit gate after the counted submit even
+    // if its stored row comes before the submit in emission order.
+    for (index, call) in calls.iter().enumerate() {
+        if index == counted {
+            continue;
+        }
         if super::lane::skipped(call) {
             skipped.push(SkippedSibling::new(&call.tool_call_id, &call.name));
-        } else {
+        } else if index > counted {
             tracing::error!(target: "runner", run = %owner, call = %call.tool_call_id,
                 "a call after submit_result was dispatched instead of skipped");
         }
