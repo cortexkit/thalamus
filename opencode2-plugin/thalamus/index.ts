@@ -40,6 +40,7 @@ import type { FailedEdit, Message } from "./render.ts";
 import { conversionFor, restoreRow } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
+import { withOutputCap } from "./limits.ts";
 import { load } from "./vendor/compaction-view/index.mjs";
 import type {
   ConfirmAnswer,
@@ -1223,13 +1224,10 @@ export function createThalamus({
     event.messages = asRequestMessages(withoutUnsignedReasoning(placed.messages, event.model?.providerID));
     timing.missing = placed.missing;
     lap("notes");
-    // The run's output cap (runner contract `max_output_tokens`): never above what the
-    // send asked for, nor above the model's own limit, which OpenCode puts here first.
-    const cap = surface.limits?.max_output_tokens;
-    if (Number.isSafeInteger(cap) && cap! > 0) {
-      const own = event.options?.maxTokens;
-      event.options = { ...event.options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
-    }
+    // Every request's output cap (runner contract §9.3.1): the run's, never above the
+    // model's own limit, which OpenCode puts here first; the runner's default where
+    // OpenCode puts none.
+    event.options = withOutputCap(event.options, surface.limits?.max_output_tokens);
     event.tools = planned;
     lap("tools");
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
@@ -1276,11 +1274,7 @@ export function createThalamus({
     event.messages = asRequestMessages(messages);
     // A note whose message is among those already sent was placed when that one was.
     timing.missing = missing.filter((after) => !prepared.holds(after));
-    const cap = surface.limits?.max_output_tokens;
-    if (Number.isSafeInteger(cap) && cap! > 0) {
-      const own = event.options?.maxTokens;
-      event.options = { ...event.options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
-    }
+    event.options = withOutputCap(event.options, surface.limits?.max_output_tokens);
     stitcher.keep(event.sessionID, under, handed, event.messages, prepared.next, head, keptTurnNotes(event.sessionID));
     timing.joined = { tail: prepared.tail, short: true };
     (timing.parts_us ??= {}).short = Math.round((performance.now() - began) * 1000);
@@ -1509,12 +1503,7 @@ export function createThalamus({
       if (!answer || !("managed" in answer) || answer.managed !== true) throw failure("fork_not_asking");
       if (typeof answer.refused === "string") throw failure(answer.refused);
     }
-    let options = event.options;
-    const cap = fork.limits?.max_output_tokens;
-    if (Number.isSafeInteger(cap) && cap! > 0) {
-      const own = options?.maxTokens;
-      options = { ...options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
-    }
+    const options = withOutputCap(event.options, fork.limits?.max_output_tokens);
     event.system = base.head.system as SessionContext["system"];
     const asked = forkQuestionMessages(event.messages, new Set([...fork.branch, fork.question]), fork.question, surface.effort, surface.framing);
     if (!asked) throw failure("thalamus_fork_effort_unplaced");
