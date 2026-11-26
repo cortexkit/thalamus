@@ -179,7 +179,7 @@ build it first and name it in `THALAMUS_TEST_HOLDER_IMAGE` to skip that build.
 
 | Probe | Refuses |
 |---|---|
-| `scripts/check-cortexkit-layout.sh` | A tracked file under `.cortexkit/` other than `release-notes/`, `skills/`, `rules/` and `WORKER.md`. |
+| `scripts/check-cortexkit-layout.sh` | A tracked file under `.cortexkit/` other than `release-notes/`, `skills/`, `rules/`, `WORKER.md` and top-level project settings files (`.cortexkit/<module>.jsonc`), or a `git ls-files` that fails. |
 | `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, a CI daemon checkout that disagrees with `[workspace.metadata.subc-test-daemon]`, or a test daemon older than a linked subc crate. |
 | `probes/no_external_path_deps.py` | A Cargo path dependency outside this repository. |
 | `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not in its register: neither `cargo test` nor the nextest slice would run it. |
