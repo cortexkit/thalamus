@@ -2618,16 +2618,41 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<(), HarnessError> {
         let root = self.captures.lock().unwrap().root_for(session)?;
         let path = root.join(RETENTION_CLOCK_FILE);
-        let offset = std::fs::read_to_string(&path)
+        let previous = std::fs::read(&path)
             .ok()
-            .and_then(|text| text.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        let staged = root.join("retention-clock.next");
-        std::fs::write(&staged, offset.saturating_add(milliseconds).to_string()).map_err(error)?;
-        std::fs::rename(staged, path).map_err(error)?;
-        // These are private scripted model calls. Let the real runner poll its normal
-        // retention path with an established reader watermark once the kit advances.
-        std::fs::write(root.join(READER_WATERMARK_FILE), u64::MAX.to_string()).map_err(error)
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .unwrap_or(Value::Null);
+        let sequence = previous["sequence"].as_u64().unwrap_or(0).saturating_add(1);
+        let offset = previous["offset_ms"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(milliseconds);
+        let staged = path.with_extension("next");
+        json_file(
+            &staged,
+            &json!({"offset_ms":offset,"sequence":sequence,"session_ref":native::session_ref(session)?}),
+        )?;
+        std::fs::rename(staged, &path).map_err(error)?;
+
+        // The reader stand-in already leaves its watermark at startup. Wait for the
+        // real watcher to apply this advance, rather than racing the next read against it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let applied = path.with_extension("applied");
+        loop {
+            if std::fs::read_to_string(&applied)
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+                == Some(sequence)
+            {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(error(format!(
+                    "runner did not finish retention clock advance {sequence} for {session}"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
     async fn hold_next_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let model = self.model(session);

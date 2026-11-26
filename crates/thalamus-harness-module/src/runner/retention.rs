@@ -17,6 +17,59 @@ const DAY_MS: u64 = 86_400_000;
 const POLICY_RELEASE_REASON: &str = "policy_released";
 const POLICY_EXPIRY_REASON: &str = "policy_expired";
 
+/// One test clock advance. The watcher acknowledges it only after the addressed
+/// session has no due retirement work left at the new time.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Deserialize)]
+pub(super) struct TestClockRequest {
+    pub(super) offset_ms: u64,
+    pub(super) sequence: u64,
+    pub(super) session_ref: String,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestClockRequest {
+    pub(super) const ENV: &str = "THALAMUS_TEST_RETENTION_CLOCK_FILE";
+
+    pub(super) fn read(path: &std::path::Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    pub(super) fn pending(path: &std::path::Path) -> Option<Self> {
+        let request = Self::read(path)?;
+        let applied = std::fs::read_to_string(path.with_extension("applied"))
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok());
+        (applied != Some(request.sequence)).then_some(request)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Runner {
+    pub(super) fn acknowledge_test_retention_clock(
+        &self,
+        path: &std::path::Path,
+        request: &TestClockRequest,
+    ) -> Result<(), Refusal> {
+        if let Some(session) = self.session(&request.session_ref)? {
+            let still_due = if session.expired_at.is_some() {
+                !self.cleanup_complete(&request.session_ref, &session.lineage)?
+            } else {
+                self.expiry(&request.session_ref, &session).is_some()
+            };
+            if still_due {
+                return Ok(());
+            }
+        }
+        let temporary = path.with_extension("applied-next");
+        std::fs::write(&temporary, request.sequence.to_string())
+            .map_err(|error| Refusal::transient(&error.to_string()))?;
+        std::fs::rename(temporary, path.with_extension("applied"))
+            .map_err(|error| Refusal::transient(&error.to_string()))?;
+        Ok(())
+    }
+}
+
 pub(super) fn limits() -> SessionRetention {
     SessionRetention::new(MAX_DAYS, UNRELEASED_HOLD_MS, false).with_deletion_waits_for_readers()
 }

@@ -12454,6 +12454,63 @@ struct Astrocyte {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_session_retention_adopts_native_fixture_name() {
+    let rig = Rig::start("real-opencode2-retention-adopt").await;
+    let plan = plan(&["prefrontal-core"]);
+    let start = json!({"send_id":"start","plan":plan,"model":model()});
+    let start_body = json!({"method":"harness.host_start","params":start}).to_string();
+    let raw = rig.binding("cf-session-retention-23");
+    let refusal = rig
+        .runner
+        .dispatch(&raw, start_body.as_bytes())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "transient");
+    assert!(
+        refusal.message.contains("OpenCode client: InvalidResponse"),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.detail.unwrap()["host_error"], "host_unavailable");
+
+    let binding = rig.binding("ses_cf-session-retention-23");
+    assert_eq!(
+        rig.call(&binding, "harness.host_start", start).await["started"],
+        true
+    );
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id":"first","plan":plan}),
+    )
+    .await;
+    let frozen =
+        json!({"keep":"forever","archive_after_days":0,"backup":false,"request_dumps":false});
+    for id in ["set-policy", "repeat-policy"] {
+        rig.call(
+            &binding,
+            "session.adopt",
+            json!({"send_id":id,"plan":plan,"retention_policy":frozen}),
+        )
+        .await;
+    }
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(head["retention_policy"], frozen);
+    assert_eq!(head["retention_state"]["source"], "starter");
+    let mut different = frozen.clone();
+    different["keep"] = json!({"days":1});
+    let conflict = json!({"method":"session.adopt","params":{"send_id":"conflict","plan":plan,"retention_policy":different}}).to_string();
+    let refusal = rig
+        .runner
+        .dispatch(&binding, conflict.as_bytes())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "retention_conflict");
+    assert_eq!(refusal.detail.unwrap()["frozen"], frozen);
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_retention_released_head_rows_wait_for_strict_watermark() {
     let rig = Rig::start("real-opencode2-session-release").await;
     let astrocyte = Arc::new(Astrocyte {

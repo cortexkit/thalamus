@@ -2271,13 +2271,13 @@ impl Runner {
         let time = || crate::now().0;
         #[cfg(feature = "test-support")]
         let time = {
-            let path = std::env::var_os("THALAMUS_TEST_RETENTION_CLOCK_FILE");
+            let path =
+                std::env::var_os(retention::TestClockRequest::ENV).map(std::path::PathBuf::from);
             move || {
                 let offset = path
-                    .as_ref()
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                    .and_then(|text| text.trim().parse::<u64>().ok())
-                    .unwrap_or(0);
+                    .as_deref()
+                    .and_then(retention::TestClockRequest::read)
+                    .map_or(0, |request| request.offset_ms);
                 time().saturating_add(offset)
             }
         };

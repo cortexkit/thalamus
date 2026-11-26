@@ -1073,3 +1073,151 @@ async fn session_retention_tombstone_completes_release_while_host_cleanup_retrie
     assert!(f.host.session(|host| host.deleted && host.rows.is_empty()));
     assert_eq!(f.runner.billing_health_reason(), None);
 }
+
+const TEST_DAY_MS: u64 = 86_400_000;
+
+fn request_retention_advance(f: &Fixture, binding: &Binding, by: u64) -> (std::path::PathBuf, u64) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let path = f._dir.path().join("retention-clock");
+    let previous = super::retention::TestClockRequest::read(&path);
+    let sequence = previous.as_ref().map_or(1, |request| request.sequence + 1);
+    let offset = previous.as_ref().map_or(0, |request| request.offset_ms) + by;
+    f.clock.fetch_add(by, SeqCst);
+    std::fs::write(&path, json!({"offset_ms":offset,"sequence":sequence,"session_ref":binding.session_ref().unwrap()}).to_string()).unwrap();
+    (path, sequence)
+}
+
+async fn wait_retention_advance(f: &Fixture, request: (std::path::PathBuf, u64)) {
+    let (path, sequence) = request;
+    f.runner.sweep_inner(Some(&path)).await;
+    assert_eq!(
+        std::fs::read_to_string(path.with_extension("applied")).unwrap(),
+        sequence.to_string()
+    );
+}
+
+async fn start_policy_turn(
+    f: &Fixture,
+    binding: &Binding,
+    keep: Value,
+    archive: u32,
+    id: &str,
+) -> Value {
+    let mut request = send(id, id);
+    request["retention_policy"] = session_policy(keep, archive, false, false);
+    let reply = f.call(binding, ops::SESSION_SEND, request).await.unwrap();
+    f.handover_finished(&binding.session_ref().unwrap()).await;
+    reply
+}
+
+async fn complete_policy_turn(f: &Fixture, binding: &Binding, reply: &Value) {
+    f.host.answer(&f.host.only(), "done");
+    assert_eq!(
+        settle(&f.runner, binding, &reply["run_id"], 3).await["state"],
+        "completed"
+    );
+}
+
+async fn assert_policy_session_gone(f: &Fixture, binding: &Binding) {
+    for method in [ops::SESSION_HEAD, ops::SESSION_READ] {
+        assert_eq!(
+            f.call(binding, method, json!({})).await.unwrap_err().code,
+            errors::UNKNOWN_SESSION
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_retention_clock_waits_for_due_none_fallback_and_reader() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = fixture();
+    let binding = owner();
+    let reply = start_policy_turn(&f, &binding, json!("none"), 0, "held").await;
+    complete_policy_turn(&f, &binding, &reply).await;
+    f.runner.sweep().await;
+    let request = request_retention_advance(&f, &binding, 300_001);
+    // Moving the clock alone leaves a live, readable record until the watcher runs.
+    assert_eq!(
+        f.call(&binding, ops::SESSION_HEAD, json!({}))
+            .await
+            .unwrap()["last_run_state"]["state"],
+        "completed"
+    );
+    f.host.retirement_reader_ready.store(false, SeqCst);
+    f.runner.sweep_inner(Some(&request.0)).await;
+    assert!(!request.0.with_extension("applied").exists());
+    f.call(&binding, ops::SESSION_READ, json!({}))
+        .await
+        .unwrap();
+    f.host.retirement_reader_ready.store(true, SeqCst);
+    wait_retention_advance(&f, request).await;
+    assert_policy_session_gone(&f, &binding).await;
+}
+
+#[tokio::test]
+async fn session_retention_clock_preserves_archive_then_finishes_days_expiry() {
+    let f = fixture();
+    let binding = owner();
+    let reply = start_policy_turn(&f, &binding, json!({"days":2}), 1, "archived").await;
+    complete_policy_turn(&f, &binding, &reply).await;
+    let params = json!({"from_ordinal":0});
+    let before = f
+        .call(&binding, ops::SESSION_READ, params.clone())
+        .await
+        .unwrap();
+    wait_retention_advance(&f, request_retention_advance(&f, &binding, TEST_DAY_MS)).await;
+    assert_eq!(
+        f.call(&binding, ops::SESSION_READ, params).await.unwrap(),
+        before
+    );
+    wait_retention_advance(&f, request_retention_advance(&f, &binding, TEST_DAY_MS + 1)).await;
+    assert_policy_session_gone(&f, &binding).await;
+}
+
+#[tokio::test]
+async fn session_retention_clock_defers_active_and_queued_then_counts_from_run_end() {
+    let f = fixture();
+    let binding = owner();
+    let keep = json!({"days":1});
+    let held = start_policy_turn(&f, &binding, keep.clone(), 0, "held").await;
+    let queued = start_policy_turn(&f, &binding, keep, 0, "queued").await;
+    assert_eq!(queued["state"], "pending");
+    wait_retention_advance(&f, request_retention_advance(&f, &binding, TEST_DAY_MS + 1)).await;
+    assert_eq!(
+        f.call(&binding, ops::SESSION_HEAD, json!({}))
+            .await
+            .unwrap()["retention_policy"]["keep"],
+        json!({"days":1})
+    );
+    complete_policy_turn(&f, &binding, &held).await;
+    let queued_run = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            f.runner.sweep().await;
+            let head = f
+                .call(&binding, ops::SESSION_HEAD, json!({}))
+                .await
+                .unwrap();
+            let run_id = &head["last_run_state"]["run_id"];
+            if run_id.is_string() && run_id != &held["run_id"] {
+                break run_id.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the queued send did not start after the held run finished");
+    complete_policy_turn(&f, &binding, &json!({"run_id":queued_run})).await;
+    wait_retention_advance(&f, request_retention_advance(&f, &binding, TEST_DAY_MS / 2)).await;
+    assert_eq!(
+        f.call(&binding, ops::SESSION_HEAD, json!({}))
+            .await
+            .unwrap()["last_run_state"]["state"],
+        "completed"
+    );
+    wait_retention_advance(
+        &f,
+        request_retention_advance(&f, &binding, TEST_DAY_MS / 2 + 1),
+    )
+    .await;
+    assert_policy_session_gone(&f, &binding).await;
+}

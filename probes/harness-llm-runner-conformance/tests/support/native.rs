@@ -24,12 +24,14 @@ fn harness() -> &'static str {
 }
 /// The session a kit session's route is bound to. The adopt cases start their sessions
 /// the way a person's own OpenCode does, and the host-start cases start theirs with
-/// `harness.host_start`: either way the route is bound to a head's native-style session
-/// id, the id OpenCode creates the session under, which OpenCode requires to start with
-/// `ses`. Those sessions are bound as `ses_<kit name>`; every other session keeps the
-/// kit's name.
+/// `harness.host_start`, as does the retention adoption case. OpenCode requires
+/// those native session IDs to start with `ses`. Name the route consistently even
+/// before the case chooses whether to create the session by start or by send.
 pub fn bound_name(session: &str) -> String {
-    if session.starts_with("cf-adopt-") || session.starts_with("cf-host-start-") {
+    if ["cf-adopt-", "cf-host-start-", "cf-session-retention-"]
+        .iter()
+        .any(|prefix| session.starts_with(prefix))
+    {
         format!("ses_{session}")
     } else {
         session.to_owned()
@@ -37,13 +39,7 @@ pub fn bound_name(session: &str) -> String {
 }
 
 pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
-    let name = bound_name(name);
-    let binding = thalamus_harness_module::runner::Binding {
-        identity: subc_protocol::BindIdentity::new(harness(), &name),
-        principal: None,
-        stamp: None,
-        role_versions: None,
-    };
+    let reference = session_ref(name)?;
     let conn = Connection::open_with_flags(
         root.join("data/cortexkit/thalamus-harness/store.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -52,11 +48,31 @@ pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
     let record: String = conn
         .query_row(
             "SELECT record FROM harness_runner_session WHERE session_ref=?1",
-            [binding.session_ref().map_err(|r| error(r.message))?],
+            [reference],
             |r| r.get(0),
         )
         .map_err(error)?;
     serde_json::from_str(&record).map_err(error)
+}
+
+pub fn session_ref(name: &str) -> Result<String, HarnessError> {
+    let name = bound_name(name);
+    let binding = thalamus_harness_module::runner::Binding {
+        identity: subc_protocol::BindIdentity::new(harness(), &name),
+        principal: None,
+        stamp: None,
+        role_versions: None,
+    };
+    binding.session_ref().map_err(|r| error(r.message))
+}
+
+#[test]
+fn retention_adopt_fixture_uses_native_style_binding() {
+    assert_eq!(
+        bound_name("cf-session-retention-23"),
+        "ses_cf-session-retention-23"
+    );
+    assert_eq!(bound_name("cf-send-23"), "cf-send-23");
 }
 
 /// Every row the module's store holds for kit session `name`: the rows of each table

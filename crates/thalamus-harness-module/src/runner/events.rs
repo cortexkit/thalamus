@@ -3749,6 +3749,23 @@ impl Runner {
     /// [`SWEEP_PASS`] to catch anything the others missed. The first sweep after a start
     /// visits every session at once.
     pub async fn sweep(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.sweep_inner(
+            std::env::var_os(super::retention::TestClockRequest::ENV)
+                .as_deref()
+                .map(std::path::Path::new),
+        )
+        .await;
+        #[cfg(not(any(test, feature = "test-support")))]
+        self.sweep_inner().await;
+    }
+
+    pub(super) async fn sweep_inner(
+        &self,
+        #[cfg(any(test, feature = "test-support"))] clock: Option<&std::path::Path>,
+    ) {
+        #[cfg(any(test, feature = "test-support"))]
+        let advance = clock.and_then(super::retention::TestClockRequest::pending);
         if let Err(error) = self.store.scrub_landed_receipt_text() {
             tracing::warn!(target: "runner", %error, "landed receipt text conversion will retry on the next sweep");
         }
@@ -3844,6 +3861,10 @@ impl Runner {
                 visits.entry(session).or_insert(false);
             }
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(request) = &advance {
+            visits.insert(request.session_ref.clone(), true);
+        }
         let mut backfilled = false;
         #[cfg(test)]
         super::tests_sweep_cost::count("selected", visits.len());
@@ -3877,6 +3898,12 @@ impl Runner {
         // A media backfill step changed the pass's list: see whether the pass finished.
         if backfilled {
             self.settle_media_backfill();
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let (Some(path), Some(request)) = (clock, advance) {
+            if let Err(refusal) = self.acknowledge_test_retention_clock(path, &request) {
+                tracing::warn!(target: "runner", reason = %refusal.message, "retention clock acknowledgement will retry");
+            }
         }
     }
 
