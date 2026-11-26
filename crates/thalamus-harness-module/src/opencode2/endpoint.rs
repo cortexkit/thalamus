@@ -70,9 +70,12 @@ pub struct Endpoint {
     /// The sessions this module instance has answered a model request of, by session
     /// reference. Never restored from the store: it says what this instance has seen.
     answered: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// The run whose last allowed model step each session is in, by session reference:
-    /// a tool call that step asks for is not run (runner contract `max_steps`).
-    final_steps: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// By session reference, the run whose model requests the session's run limits
+    /// guard ([`Endpoint::step_limits`]). A run is remembered while it is in its last
+    /// allowed step, whose tool calls are not run (runner contract `max_steps`), and for
+    /// every request of a run with an output limit, so a continuation of either after
+    /// the run ends is refused.
+    final_steps: std::sync::Mutex<std::collections::HashMap<String, LimitedRun>>,
     /// By OpenCode session id, the JSON text OpenCode wrote for each row the session
     /// keeps below its compaction marker ([`Endpoint::row_texts`]).
     row_texts: std::sync::Mutex<std::collections::HashMap<String, KeptTexts>>,
@@ -133,6 +136,15 @@ pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
 pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 /// The reason a tool call in a run's last allowed step is not run.
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
+
+/// A run whose model requests a session's run limits guard ([`Endpoint::step_limits`]).
+#[derive(Clone, Debug, PartialEq)]
+struct LimitedRun {
+    run_id: String,
+    /// The run is in its last allowed step: the tool calls that step asks for are not
+    /// run. False for a run remembered only because it has an output limit.
+    final_step: bool,
+}
 
 /// The sessions whose request waited for their plugin's report queue, for a test.
 #[cfg(test)]
@@ -393,7 +405,10 @@ impl Endpoint {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .entry(reference.to_owned())
-                    .or_insert(facts.run_id);
+                    .or_insert(LimitedRun {
+                        run_id: facts.run_id,
+                        final_step: true,
+                    });
             }
         }
         Ok(())
@@ -1229,12 +1244,15 @@ impl Endpoint {
                 let mut structured = None;
                 if path == TOOLS_EXECUTE && !self.tools.recorded(reference, &value) {
                     self.restore_request_guards(reference)?;
+                    // Only a run in its last allowed step refuses calls. A run remembered
+                    // only for its output limit runs its tools like any other.
                     let last = self
                         .final_steps
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .get(reference)
-                        .cloned();
+                        .filter(|run| run.final_step)
+                        .map(|run| run.run_id.clone());
                     if last.is_some() && last == self.runner.active_run_id(reference) {
                         structured = self
                             .tools
@@ -1702,7 +1720,13 @@ impl Endpoint {
         }
         match limits["run_id"].as_str() {
             Some(run) if limits["final_step"] == true || limits["max_output_tokens"].is_u64() => {
-                finals.insert(reference.to_owned(), run.to_owned());
+                finals.insert(
+                    reference.to_owned(),
+                    LimitedRun {
+                        run_id: run.to_owned(),
+                        final_step: limits["final_step"] == true,
+                    },
+                );
             }
             _ => {
                 finals.remove(reference);
@@ -2424,6 +2448,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_output_capped_run_runs_its_tools_before_its_last_step() {
+        let f = request_fixture(json!({"generation":{"max_output_tokens":32000}})).await;
+        let endpoint = endpoint_for(&f);
+        let answer = step(&endpoint, &f).await;
+        assert_eq!(answer["limits"]["max_output_tokens"], 32000, "{answer}");
+        assert_eq!(answer["limits"]["final_step"], false, "{answer}");
+        let (status, answer) = endpoint
+            .exchange(
+                endpoint.token(),
+                TOOLS_EXECUTE,
+                json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+                "call_id":"capped-tool","tool":"bash","args":{"command":"true"}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(answer["reason"], NOT_EXECUTED_AT_STEP_LIMIT, "{answer}");
+        assert!(
+            f.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| body["name"] == "bash"),
+            "an output-capped run's first tool call never reached its provider: {answer}"
+        );
+    }
+
+    #[tokio::test]
     async fn structured_submit_takes_precedence_over_the_step_limit_for_later_calls() {
         let f = request_fixture(json!({
             "stop_when":{"max_steps":1},
@@ -2575,7 +2627,10 @@ mod tests {
         );
         assert_eq!(
             endpoint.final_steps.lock().unwrap().get(&reference),
-            Some(&facts.run_id)
+            Some(&LimitedRun {
+                run_id: facts.run_id.clone(),
+                final_step: true,
+            })
         );
     }
 
