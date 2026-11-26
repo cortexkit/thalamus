@@ -16837,12 +16837,15 @@ async fn vault_probe_rig(
         [
             r#"import { existsSync, writeFileSync } from "node:fs";"#,
             real_tests::ACROSS_RESTARTS,
-            r#"let started = false;
+            // OpenCode loads the plugin once per folder it serves, and the module's
+            // catalog reader opens a folder of its own, so the guard is per process:
+            // a second probe would write the same report.
+            r#"const probe = Symbol.for("thalamus.test.vault-restart-probe");
 export default {
   id: "vault-restart-stand-in-auth",
   async setup() {
-    if (started) return;
-    started = true;
+    if (globalThis[probe]) return;
+    globalThis[probe] = true;
     void vaultAcrossRestarts(process.env.VAULT_RESTART_REPORT, process.env.VAULT_RESTART_ASK);
   },
 };
