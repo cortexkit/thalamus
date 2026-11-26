@@ -1,8 +1,8 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.53` in `Cargo.toml`), for OpenCode 2
-sessions and Pi heads alike. This document says what it declares to each harness's
+`cortexkit-role-llm-runner` (pinned at `=0.10.1` in `Cargo.toml`), for OpenCode 2,
+Pi, and Claude Code sessions. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
 
@@ -265,6 +265,32 @@ out through anthropic-auth, which places it in the request it signs.
   `generation.max_output_tokens` and `stop_when.max_steps` are frozen at admission; the
   plugin sets each request's output cap, and the last allowed step's tool calls do not
   run.
+- **Output bounds** (all three hosts). Without `generation.max_output_tokens`, each
+  step uses the model's output maximum as known to the host, or 32,000 tokens where
+  the runner must supply a bound and the host knows none. The provider enforces the
+  limit; Thalamus does not count tokens in the stream.
+
+  | Route | Default output bound |
+  |---|---|
+  | OpenCode 2: Anthropic Messages, Chat Completions, OpenRouter, Ollama Cloud | The catalog's output limit |
+  | OpenCode 2: OpenAI Responses, including OpenCode Go's Responses models and direct OpenAI | The catalog's output limit, or 32,000 tokens |
+  | OpenCode 2: Google Antigravity | The model's native maximum set by antigravity-auth |
+  | Pi: Anthropic through anthropic-auth | The model's `maxTokens` |
+  | Claude Code | Claude Code's model default |
+  | OpenCode 2: ChatGPT through openai-auth | Unbounded by the runner until openai-auth passes `max_output_tokens` through, even when the run supplies a cap |
+
+  When the output limit cuts a tool call's arguments, the runner records it as
+  not executed (`arguments_incomplete`) and the model can try again. Three such
+  length stops in a row end the run with `output_limit`. The model receives the
+  host's own error text. Pi fails the entire tool batch on a length stop and warns
+  that the arguments may be truncated, without suggesting smaller calls. Claude
+  Code reports that the arguments could not be parsed as JSON. OpenCode 2's Chat
+  Completions driver can also fail calls that had complete arguments because it has
+  no separate end-of-tool marker.
+- **Tool loops.** After 19 consecutive calls of the same tool with identical arguments
+  (JSON object member order does not matter) and byte-identical results, the runner
+  stops before dispatching the 20th.
+  The run ends with `tool_loop`.
 - **Uploads** (OpenCode 2). `session.upload_begin`, `_append`, `_status` and `_commit`
   stage a file for a send, verified by size and SHA-256 before it can be sent. A send's
   uploads go into its prompt as OpenCode's inline files, refused by name when the model's
