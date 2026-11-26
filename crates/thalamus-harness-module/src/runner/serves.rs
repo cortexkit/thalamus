@@ -87,12 +87,25 @@ impl State {
             .harnesses
             .as_mut()
             .expect("runner has named harnesses");
+        let providers = list.as_ref().map(Vec::len);
         if let Some(list) = list {
             harnesses.insert(harness.to_owned(), list);
         } else {
             harnesses.remove(harness);
         }
-        snapshot.generation = generation(harnesses);
+        let next = generation(harnesses);
+        // Operators and placement scripts wait on this line to know a harness is
+        // listed after a restart; it is written only when the served lists change.
+        if next != snapshot.generation {
+            tracing::info!(
+                harness,
+                listed = providers.is_some(),
+                providers = providers.unwrap_or(0),
+                generation = %next,
+                "serves list changed"
+            );
+        }
+        snapshot.generation = next;
     }
 
     pub(crate) fn watch_catalog(
@@ -219,18 +232,68 @@ async fn read_catalog(host: &Opencode2Host, client: &Client) -> Result<Vec<Serve
     wait_for_providers(&enabled, || client.models(directory)).await
 }
 
+/// Providers whose every catalog model OpenCode 2 can drive here.
+const WHOLE_PROVIDERS: [&str; 6] = [
+    "anthropic",
+    "openai",
+    "deepseek",
+    "cerebras",
+    "openrouter",
+    "ollama-cloud",
+];
+
+/// Whether `provider` can have any model served here: the whole providers, and the
+/// three [`served`] lists some models of. A provider the server enables for another
+/// reason (such as `meta`) never shows a served model, so the catalog read doesn't
+/// wait for one.
+fn may_serve(provider: &str) -> bool {
+    WHOLE_PROVIDERS.contains(&provider) || matches!(provider, "google" | "opencode" | "opencode-go")
+}
+
+/// Whether catalog model `id` of `provider`, driven by `driver`, is served here.
+fn served(provider: &str, id: &str, driver: Option<&str>) -> bool {
+    match provider {
+        provider if WHOLE_PROVIDERS.contains(&provider) => true,
+        "google" => is_antigravity_model(id),
+        "opencode" => {
+            id.ends_with("-free")
+                && matches!(
+                    driver,
+                    Some("@opencode/ai/providers/openai-compatible" | "@ai-sdk/openai-compatible")
+                )
+        }
+        "opencode-go" => driver.is_some_and(|driver| {
+            !matches!(
+                driver,
+                "@opencode/ai/providers/anthropic"
+                    | "@opencode/ai/providers/google"
+                    | "@opencode/ai/providers/google-vertex"
+                    | "@ai-sdk/anthropic"
+                    | "@ai-sdk/google"
+                    | "@ai-sdk/google-vertex"
+            )
+        }),
+        _ => false,
+    }
+}
+
 async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<Value>, E>>>(
     enabled: &BTreeSet<&str>,
     mut read: impl FnMut() -> F,
 ) -> Result<Vec<ServesEntry>, String> {
     let mut latest = None;
     let mut last_error = None;
+    let awaited: BTreeSet<&str> = enabled
+        .iter()
+        .copied()
+        .filter(|provider| may_serve(provider))
+        .collect();
     let poll = async {
         loop {
             match read().await {
                 Ok(rows) => {
                     let models = opencode_models(enabled, rows);
-                    let ready = enabled
+                    let ready = awaited
                         .iter()
                         .all(|provider| models.contains_key(*provider));
                     latest = Some(models);
@@ -247,7 +310,7 @@ async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<
     let models =
         latest.ok_or_else(|| last_error.unwrap_or_else(|| "no model catalog read".into()))?;
     if timed_out {
-        let missing: Vec<_> = enabled
+        let missing: Vec<_> = awaited
             .iter()
             .filter(|id| !models.contains_key(**id))
             .collect();
@@ -283,35 +346,7 @@ fn opencode_models(
         let driver = row["package"]
             .as_str()
             .or_else(|| row["api"]["npm"].as_str());
-        let serves = match provider {
-            "anthropic" | "openai" | "deepseek" | "cerebras" | "openrouter" | "ollama-cloud" => {
-                true
-            }
-            "google" => is_antigravity_model(id),
-            "opencode" => {
-                id.ends_with("-free")
-                    && matches!(
-                        driver,
-                        Some(
-                            "@opencode/ai/providers/openai-compatible"
-                                | "@ai-sdk/openai-compatible"
-                        )
-                    )
-            }
-            "opencode-go" => driver.is_some_and(|driver| {
-                !matches!(
-                    driver,
-                    "@opencode/ai/providers/anthropic"
-                        | "@opencode/ai/providers/google"
-                        | "@opencode/ai/providers/google-vertex"
-                        | "@ai-sdk/anthropic"
-                        | "@ai-sdk/google"
-                        | "@ai-sdk/google-vertex"
-                )
-            }),
-            _ => false,
-        };
-        if serves {
+        if served(provider, id, driver) {
             models.entry(provider.into()).or_default().insert(id.into());
         }
     }

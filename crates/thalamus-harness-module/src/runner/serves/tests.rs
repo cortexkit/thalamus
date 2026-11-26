@@ -174,6 +174,27 @@ async fn serves_catalog_waits_for_filtered_models_and_finishes_early_when_all_ar
 }
 
 #[tokio::test(start_paused = true)]
+async fn serves_catalog_does_not_wait_for_an_enabled_provider_it_never_serves() {
+    // A server may enable a provider this module never drives, such as `meta`: the
+    // list must not wait out the minute for it on every read.
+    let start = tokio::time::Instant::now();
+    let enabled = BTreeSet::from(["meta", "openai"]);
+    let list = wait_for_providers(&enabled, || {
+        ready(Ok::<_, &str>(vec![
+            row("meta", "llama", "@ai-sdk/openai-compatible"),
+            row("openai", "gpt", "@ai-sdk/openai"),
+        ]))
+    })
+    .await
+    .unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(
+        to_value(list).unwrap(),
+        json!([{"provider":"openai", "models":["gpt"]}])
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn serves_catalog_omits_an_enabled_provider_with_no_usable_models_after_one_minute() {
     let start = tokio::time::Instant::now();
     let enabled = BTreeSet::from(["google", "openai"]);
