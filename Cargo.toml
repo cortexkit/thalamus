@@ -185,20 +185,22 @@ tokio-stream = "0.1"
 # where the workflow disagrees with this table, or where the daemon source at this
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 #
-# The daemon at this commit is subc-daemon 0.53.0. Since 0.41.0 it carries a module's
+# The daemon at this commit is subc-daemon 0.54.4. Since 0.41.0 it carries a module's
 # containment (its process group and the hosted processes in it)
 # across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
 # `module.draining {reason, deadline_ms}` before every stop. The module's own
 # `carry_containment` setting (`crates/thalamus-harness-module/src/drain.rs`) mirrors
-# that daemon setting, so the tests need a daemon at least this new. `subc-daemon`
-# below records that version beside the commit; move both together. The same commit
-# also has SUBC's `place-module.sh --terminal`, which stops a module and everything in
+# that daemon setting, so the tests need a daemon at least this new. Since 0.54.3 an
+# in-place upgrade also resumes a module that carries its containment without a cgroup,
+# as every macOS module does; the in-place upgrade test with carry on needs that.
+# `subc-daemon` below records the version beside the commit; move both together. The
+# daemon also has SUBC's `place-module.sh --terminal`, which stops a module and everything in
 # its containment before it places a new build: the way a rollback to a build from
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "7395729f98fdcae805350d179d44a3efdbcdd004"
-subc-daemon = "0.53.0"
+rev = "54fe870cfe53828722d3b6492c3f8a908e736ff6"
+subc-daemon = "0.54.4"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,
