@@ -202,9 +202,14 @@ async fn a_request_provider_refusal_and_route_error_codes_stay_refused() {
         "unknown_channel",
         "stale_route_epoch",
     ] {
+        let error = request_error(code).await;
+        if code == "stale_route_epoch" {
+            assert!(error.is_route_dead(), "{error:?}");
+        }
         assert!(
-            matches!(call_error(request_error(code).await), CallError::Refused(body)
-            if body.code == code && body.detail == Some(json!({"reason": "test"})))
+            matches!(call_error(error), CallError::Refused(body)
+            if body.code == code && body.detail == Some(json!({"reason": "test"}))),
+            "did not preserve the refusal for {code}"
         );
     }
 }

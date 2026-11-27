@@ -279,6 +279,11 @@ fn call_error(error: subc_client_rs::CallError) -> CallError {
         subc_client_rs::CallError::Module(body) => {
             CallError::Refused(Refusal::new(&body.code, body.message, body.detail))
         }
+        // A dead route does not establish whether the request was delivered.
+        // Keep the refusal's code and detail without replaying the request.
+        subc_client_rs::CallError::RouteDead(body) => {
+            CallError::Refused(Refusal::new(&body.code, body.message, body.detail))
+        }
         other => CallError::Failed(other.to_string()),
     }
 }
