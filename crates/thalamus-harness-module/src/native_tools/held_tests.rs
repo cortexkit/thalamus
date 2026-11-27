@@ -441,7 +441,7 @@ fn refusing(code: &'static str) -> Arc<RefusingSource> {
 }
 
 #[derive(Default)]
-struct ScopedProvider {
+pub(super) struct ScopedProvider {
     feed: Arc<Feed>,
     refusals: std::sync::Mutex<std::collections::BTreeMap<u64, &'static str>>,
     opens: std::sync::Mutex<Vec<u64>>,
@@ -541,15 +541,35 @@ impl Provider for ScopedProvider {
     }
 }
 impl ScopedProvider {
-    fn source(self: &Arc<Self>, epoch: u64) -> Arc<dyn LateSource> {
+    pub(super) fn refuse(&self, epoch: u64, code: &'static str) {
+        self.refusals.lock().unwrap().insert(epoch, code);
+    }
+    pub(super) fn allow(&self, epoch: u64) {
+        self.refusals.lock().unwrap().remove(&epoch);
+    }
+    pub(super) fn source(self: &Arc<Self>, epoch: u64) -> Arc<dyn LateSource> {
         self.source_bound(epoch, &format!("head-{epoch}"))
     }
     fn source_bound(self: &Arc<Self>, epoch: u64, bind: &str) -> Arc<dyn LateSource> {
+        self.source_for("aft", epoch, bind)
+    }
+    pub(super) fn source_for(
+        self: &Arc<Self>,
+        module: &str,
+        epoch: u64,
+        bind: &str,
+    ) -> Arc<dyn LateSource> {
         let mut scope = tests::scope();
         scope.epoch = epoch;
-        Arc::new(RouteSource::opening(self.clone(), "aft", bind, None, scope))
+        Arc::new(RouteSource::opening(
+            self.clone(),
+            module,
+            bind,
+            None,
+            scope,
+        ))
     }
-    fn opens(&self, epoch: u64) -> usize {
+    pub(super) fn opens(&self, epoch: u64) -> usize {
         self.opens
             .lock()
             .unwrap()
@@ -1045,6 +1065,94 @@ async fn an_ended_feed_source_is_never_retried_but_a_not_live_source_is() {
     assert_eq!(ended.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(retryable.reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     assert!(unknown.reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_not_live_scope_shares_backoff_until_a_head_moves() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.refuse(1, "scope_not_live");
+    for name in ["aft", "other-provider"] {
+        keep_late_source(&ledger, name, "first", || {
+            provider.source_for(name, 1, "first")
+        });
+        keep_late_source(&ledger, name, "second", || {
+            provider.source_for(name, 1, "second")
+        });
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(provider.opens(1), 1, "one open for the same scope epoch");
+
+    for (delay, before) in [(2, 1), (4, 2)] {
+        tokio::time::advance(Duration::from_secs(delay - 1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(provider.opens(1), before, "the retry is still deferred");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            provider.opens(1),
+            before + 1,
+            "only one retry at the deadline"
+        );
+    }
+
+    keep_late_source(&ledger, "aft", "first", || {
+        provider.source_bound(2, "first")
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(provider.opens(2), 1, "a fresh epoch is usable at once");
+    assert_eq!(provider.opens(1), 3, "the old epoch is still cooling down");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unavailable_scope_probes_at_most_twice_an_hour_after_backoff_caps() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.refuse(1, "scope_not_live");
+    let offer = || keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    offer();
+    tokio::task::yield_now().await;
+
+    let mut probes = 1;
+    for delay in [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1800, 1800] {
+        // Keep offering the same hosted session while the clock moves through its
+        // retry window, as the live-session scan does.
+        let mut left = delay - 1;
+        while left > 0 {
+            let step = left.min(120);
+            tokio::time::advance(Duration::from_secs(step)).await;
+            tokio::task::yield_now().await;
+            offer();
+            left -= step;
+        }
+        assert_eq!(provider.opens(1), probes, "opened before {delay}s");
+        assert_eq!(
+            late_stream_snapshot(&ledger)["providers"]["aft"]["reads"],
+            probes
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        probes += 1;
+        assert_eq!(provider.opens(1), probes, "did not open after {delay}s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_open_refusal_keeps_the_idle_cadence() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.refuse(1, "module_reloading");
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    tokio::task::yield_now().await;
+    assert_eq!(provider.opens(1), 1);
+
+    provider.allow(1);
+    tokio::time::advance(LATE_IDLE - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(provider.opens(1), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(provider.opens(1), 2, "a reload is retried at the idle pace");
 }
 
 fn session(id: &str) -> SessionHandle {

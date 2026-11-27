@@ -1189,6 +1189,8 @@ const LATE_SLOW: Duration = Duration::from_secs(4);
 /// more (the module restarted, or the call gave up), so the feed is still read, stored
 /// and acknowledged now and then.
 const LATE_IDLE: Duration = Duration::from_secs(60);
+const LATE_OPEN_RETRY_FIRST: Duration = Duration::from_secs(2);
+const LATE_OPEN_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
 /// Events normally wake the reader. Keep a slow backstop because an event can precede
 /// its feed entry, or be lost while a provider is starting or reconnecting to the bus.
 const LATE_BACKSTOP: Duration = Duration::from_secs(180);
@@ -1357,6 +1359,7 @@ impl LateSource for RouteSource {
 struct LateFeed {
     ledger: SharedLedger,
     provider: String,
+    open_retries: Arc<OpenRetries>,
     state: std::sync::Mutex<FeedState>,
     ended_scopes: Arc<std::sync::Mutex<HashSet<String>>>,
     scope_retired: Arc<tokio::sync::Notify>,
@@ -1545,6 +1548,101 @@ struct FeedState {
     polling: bool,
 }
 
+struct OpenRetry {
+    delay: Duration,
+    at: tokio::time::Instant,
+}
+
+#[derive(Default)]
+struct OpenRetryState {
+    scopes: HashMap<String, OpenRetry>,
+    providers: HashMap<String, OpenRetry>,
+    scope_opens: HashMap<String, Weak<Mutex<()>>>,
+}
+
+/// Hosted routes are optional. After a restart, an owner can register a session's
+/// scope again without changing its reference or epoch. A missing provider can also
+/// return. Probe both in the background without imposing the delay on callers.
+#[derive(Default)]
+struct OpenRetries {
+    state: std::sync::Mutex<OpenRetryState>,
+    changed: tokio::sync::Notify,
+}
+
+impl OpenRetries {
+    fn state(&self) -> std::sync::MutexGuard<'_, OpenRetryState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn retry_at(&self, provider: &str, scope: Option<&str>) -> Option<tokio::time::Instant> {
+        let state = self.state();
+        state
+            .providers
+            .get(provider)
+            .into_iter()
+            .chain(scope.and_then(|scope| state.scopes.get(scope)))
+            .map(|retry| retry.at)
+            .max()
+    }
+
+    async fn lock_scope(&self, scope: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut state = self.state();
+            if let Some(gate) = state.scope_opens.get(scope).and_then(Weak::upgrade) {
+                gate
+            } else {
+                state.scope_opens.retain(|_, gate| gate.strong_count() > 0);
+                let gate = Arc::new(Mutex::new(()));
+                state
+                    .scope_opens
+                    .insert(scope.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
+    }
+
+    fn record_open(
+        &self,
+        provider: &str,
+        scope: Option<&str>,
+        hosted: bool,
+        result: &Result<LateRoute, LateReadError>,
+    ) {
+        let changed = match result {
+            Ok(LateRoute::Owned(_)) => {
+                let mut state = self.state();
+                let provider_cleared = state.providers.remove(provider).is_some();
+                let scope_cleared = scope.is_some_and(|scope| state.scopes.remove(scope).is_some());
+                provider_cleared || scope_cleared
+            }
+            Err(error) if hosted && error.stage == "open" => {
+                let mut state = self.state();
+                let (retries, key) = match (error.code.as_str(), scope) {
+                    ("scope_not_live", Some(scope)) => (&mut state.scopes, scope),
+                    ("unknown_module", _) => (&mut state.providers, provider),
+                    _ => return,
+                };
+                let delay = retries.get(key).map_or(LATE_OPEN_RETRY_FIRST, |retry| {
+                    (retry.delay * 2).min(LATE_OPEN_RETRY_MAX)
+                });
+                retries.insert(
+                    key.to_owned(),
+                    OpenRetry {
+                        delay,
+                        at: tokio::time::Instant::now() + delay,
+                    },
+                );
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.changed.notify_waiters();
+        }
+    }
+}
+
 /// A feed's run of failed reads, kept by its poller so the log says when reads start
 /// failing and when they recover, once each, not once per read.
 #[derive(Default)]
@@ -1583,6 +1681,8 @@ impl ReadHealth {
 struct LedgerFeeds {
     ledger: Weak<<SharedLedger as std::ops::Deref>::Target>,
     providers: HashMap<String, Weak<LateFeed>>,
+    /// A deferred open is still deferred if all of the feed's offers lapse and it exits.
+    open_retries: Arc<OpenRetries>,
     /// The scopes the daemon said have ended, for every feed of this ledger. Kept while
     /// the ledger lives, not only while a feed does: a feed stops when it has no source
     /// left, and a session still recorded would otherwise offer its ended scope to the
@@ -1598,6 +1698,7 @@ impl LedgerFeeds {
         Self {
             ledger: Arc::downgrade(ledger),
             providers: Default::default(),
+            open_retries: Default::default(),
             ended_scopes: Default::default(),
             scope_retired: Default::default(),
             streams: Default::default(),
@@ -1650,6 +1751,7 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
     let feed = Arc::new(LateFeed {
         ledger: ledger.clone(),
         provider: provider.to_owned(),
+        open_retries: feeds.open_retries.clone(),
         ended_scopes: feeds.ended_scopes.clone(),
         scope_retired: feeds.scope_retired.clone(),
         owned_route: Default::default(),
@@ -1695,18 +1797,23 @@ pub(crate) fn keep_late_source(
     let now = tokio::time::Instant::now();
     let until = now + LATE_SOURCE_KEPT;
     let key = format!("session:{key}");
-    if feed.source_ended(source.as_ref()) {
-        state.sources.remove(&key);
+    let changed = if feed.source_ended(source.as_ref()) {
+        state.sources.remove(&key).is_some()
     } else if let Some((_, lapses)) = state.sources.get_mut(&key).filter(|(old, lapses)| {
         lapses.is_none_or(|lapses| lapses > now) && same_late_source(old, &source)
     }) {
         *lapses = Some(until);
+        false
     } else {
         state.sources.insert(key, (source, Some(until)));
-    }
+        true
+    };
     feed.discard_stale_lease(&mut state);
     if !state.sources.is_empty() {
         feed.start(&mut state);
+    }
+    if changed {
+        feed.kick.notify_waiters();
     }
 }
 
@@ -1742,7 +1849,13 @@ async fn read_late_event(ledger: &SharedLedger, provider: &str) -> bool {
     let mut committed = feed.committed.subscribe();
     let target = {
         let mut state = feed.state();
-        if state.sources.is_empty() {
+        let now = tokio::time::Instant::now();
+        if !state.sources.iter().any(|(key, (source, _))| {
+            feed.source_live(&state, key, source)
+                && feed
+                    .source_deferred_until(&state, key, source, now)
+                    .is_none()
+        }) {
             return false;
         }
         feed.start(&mut state);
@@ -1814,7 +1927,13 @@ impl Drop for LateWaiter {
         if state.waiters.remove(&self.id).is_some() && state.waiters.is_empty() {
             self.feed.log_pace(&state);
         }
-        state.sources.remove(&format!("waiter:{}", self.id));
+        if state
+            .sources
+            .remove(&format!("waiter:{}", self.id))
+            .is_some()
+        {
+            self.feed.kick.notify_waiters();
+        }
         self.feed.discard_stale_lease(&mut state);
     }
 }
@@ -1849,6 +1968,27 @@ impl LateFeed {
         Self::source_offered(state, key, source) && !self.source_ended(source.as_ref())
     }
 
+    fn source_deferred_until(
+        &self,
+        state: &FeedState,
+        key: &str,
+        source: &Arc<dyn LateSource>,
+        now: tokio::time::Instant,
+    ) -> Option<tokio::time::Instant> {
+        if !key.starts_with("session:")
+            || state.lease.as_ref().is_some_and(|lease| {
+                lease.key == key
+                    && Arc::ptr_eq(&lease.source, source)
+                    && self.lease_due(state).is_some()
+            })
+        {
+            return None;
+        }
+        self.open_retries
+            .retry_at(&self.provider, source.scope_key().as_deref())
+            .filter(|&at| at > now)
+    }
+
     fn lease_due(&self, state: &FeedState) -> Option<tokio::time::Instant> {
         let lease = state.lease.as_ref()?;
         if lease.page.route.is_closed()
@@ -1871,7 +2011,7 @@ impl LateFeed {
         self: &Arc<Self>,
         key: &str,
         source: &Arc<dyn LateSource>,
-    ) -> Result<Arc<PageRoute>, LateReadError> {
+    ) -> Result<Option<Arc<PageRoute>>, LateReadError> {
         {
             let mut state = self.state();
             self.discard_stale_lease(&mut state);
@@ -1884,22 +2024,42 @@ impl LateFeed {
                 .filter(|lease| lease.key == key && Arc::ptr_eq(&lease.source, source))
             {
                 lease.idle_at = tokio::time::Instant::now() + LATE_ROUTE_IDLE;
-                return Ok(lease.page.clone());
+                return Ok(Some(lease.page.clone()));
             }
             state.lease = None;
         }
 
         let guard = self.owned_route.clone().lock_owned().await;
+        let scope = source.scope_key();
+        let hosted = key.starts_with("session:");
+        // Different providers may be ready to probe the same scope at once. Let the
+        // first open decide whether the rest should defer without making a request.
+        let scope_open = match (hosted, scope.as_deref()) {
+            (true, Some(scope)) => Some(self.open_retries.lock_scope(scope).await),
+            _ => None,
+        };
         if !self.source_live(&self.state(), key, source) {
             return Err(LateReadError::cancelled("lease_invalidated"));
         }
-        let OpenedRoute { route, pushes } = match source.clone().open().await? {
+        if hosted
+            && self
+                .open_retries
+                .retry_at(&self.provider, scope.as_deref())
+                .is_some_and(|at| at > tokio::time::Instant::now())
+        {
+            return Ok(None);
+        }
+        let opened = source.clone().open().await;
+        self.open_retries
+            .record_open(&self.provider, scope.as_deref(), hosted, &opened);
+        drop(scope_open);
+        let OpenedRoute { route, pushes } = match opened? {
             LateRoute::Owned(opened) => opened,
             LateRoute::Borrowed(route) => {
-                return Ok(Arc::new(PageRoute {
+                return Ok(Some(Arc::new(PageRoute {
                     route,
                     owned: false,
-                }))
+                })))
             }
         };
         let page = Arc::new(PageRoute { route, owned: true });
@@ -1924,7 +2084,7 @@ impl LateFeed {
             stopped,
             guard,
         ));
-        Ok(page)
+        Ok(Some(page))
     }
 
     /// Watch the owned route even when the feed has no reads scheduled. Every exit
@@ -2044,12 +2204,13 @@ impl LateFeed {
                 continue;
             }
             let read = match self.route_for(&key, &source).await {
-                Ok(route) => {
+                Ok(Some(route)) => {
                     pull_late(&self.ledger, &self.provider, &self.stream, |body| {
                         self.page_request(&key, &source, &route, body)
                     })
                     .await
                 }
+                Ok(None) => continue,
                 Err(error) => Err(error),
             };
             {
@@ -2108,6 +2269,7 @@ impl LateFeed {
         state.next_waiter += 1;
         if !self.source_ended(source.as_ref()) {
             state.sources.insert(format!("waiter:{id}"), (source, None));
+            self.kick.notify_waiters();
         }
         self.start(state);
         LateWaiter {
@@ -2141,13 +2303,23 @@ impl LateFeed {
         waiter
     }
 
-    /// Read the feed until no route to it is left: a page at once while the feed has
-    /// more or a read is asked for, otherwise after a pause, at the waiting pace while a
-    /// held call waits and every [`LATE_IDLE`] while none does.
-    async fn poll(self: Arc<Self>) {
-        let mut health = ReadHealth::default();
+    /// Wait for the normal read cadence, or, when every offer is deferred, for the
+    /// first route that can be used instead of polling an empty feed.
+    async fn next_read(
+        &self,
+        mut after: Option<(tokio::time::Instant, Duration)>,
+    ) -> Option<Vec<(String, Arc<dyn LateSource>)>> {
         loop {
-            let sources = {
+            // Register the wakes before reading state so a change cannot be lost
+            // between choosing a deadline and starting to wait on it.
+            let kicked = self.kick.notified();
+            let retry_changed = self.open_retries.changed.notified();
+            let retired = self.scope_retired.notified();
+            tokio::pin!(kicked, retry_changed, retired);
+            kicked.as_mut().enable();
+            retry_changed.as_mut().enable();
+            retired.as_mut().enable();
+            let due = {
                 let mut state = self.state();
                 let now = tokio::time::Instant::now();
                 state.sources.retain(|_, (source, lapses)| {
@@ -2156,28 +2328,90 @@ impl LateFeed {
                 self.discard_stale_lease(&mut state);
                 if state.sources.is_empty() {
                     state.polling = false;
-                    return;
+                    return None;
                 }
-                let mut sources: Vec<_> = state
-                    .sources
-                    .iter()
-                    .map(|(key, (source, _))| (key.clone(), source.clone()))
-                    .collect();
-                if state.waiters.is_empty() {
-                    let turn = state.turn % sources.len();
-                    sources.rotate_left(turn);
+                let mut sources = Vec::new();
+                let mut next_due = None;
+                for (key, (source, lapses)) in &state.sources {
+                    if let Some(retry) = self.source_deferred_until(&state, key, source, now) {
+                        let due = lapses.map_or(retry, |lapses| retry.min(lapses));
+                        next_due = Some(
+                            next_due.map_or(due, |earlier: tokio::time::Instant| earlier.min(due)),
+                        );
+                    } else {
+                        sources.push((key, source));
+                    }
+                }
+                if sources.is_empty() {
+                    after = None;
+                    next_due.expect("at least one deferred source has a deadline")
+                } else if let Some(due) = after
+                    .filter(|_| !state.asked)
+                    .map(|(read_at, pause)| self.poll_due(&state, read_at, pause))
+                    .filter(|&at| at > now)
+                {
+                    due
                 } else {
-                    // The call waiting for this read lends a route known to carry
-                    // its own scope; unrelated recorded heads may have ended scopes.
-                    sources.sort_by_key(|(key, _)| !key.starts_with("waiter:"));
+                    if state.waiters.is_empty() {
+                        let turn = state.turn % sources.len();
+                        sources.rotate_left(turn);
+                    } else {
+                        // Prefer each waiting call's own route. Other hosted sessions
+                        // may be offering scopes that have already ended.
+                        sources.sort_by_key(|(key, _)| !key.starts_with("waiter:"));
+                    }
+                    let sources = sources
+                        .into_iter()
+                        .map(|(key, source)| (key.clone(), source.clone()))
+                        .collect();
+                    state.started += 1;
+                    self.stream
+                        .reads
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    state.asked = false;
+                    return Some(sources);
                 }
-                state.started += 1;
-                self.stream
-                    .reads
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                state.asked = false;
-                sources
             };
+            tokio::select! {
+                _ = tokio::time::sleep_until(due) => {}
+                _ = kicked => {}
+                _ = retry_changed => {}
+                _ = retired => {}
+            }
+        }
+    }
+
+    fn poll_due(
+        &self,
+        state: &FeedState,
+        read_at: tokio::time::Instant,
+        pause: Duration,
+    ) -> tokio::time::Instant {
+        let due = read_at
+            + if self
+                .stream
+                .events
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+            {
+                LATE_BACKSTOP
+            } else if state.waiters.is_empty() {
+                LATE_IDLE
+            } else {
+                pause
+            };
+        // An unconfirmed ACK gets its own bounded retry cadence while the feed is quiet.
+        self.stream.ack_time().map_or(due, |ack_due| {
+            ack_due.max(read_at + LATE_ACK_RETRY_FIRST).min(due)
+        })
+    }
+
+    /// Read until no route is offered: a page at once while the feed has more or a
+    /// read is requested, otherwise at the waiting or idle pace.
+    async fn poll(self: Arc<Self>) {
+        let mut health = ReadHealth::default();
+        let mut after = None;
+        while let Some(sources) = self.next_read(after).await {
             let read = match tokio::time::timeout(
                 LATE_READ_LIMIT,
                 self.read_sources(sources, &mut health),
@@ -2208,51 +2442,11 @@ impl LateFeed {
                 state.pace = (pause * 2).min(LATE_SLOW);
                 pause
             };
-            if matches!(&read, Ok(page) if page.more) {
-                continue;
-            }
-            if read.is_ok() {
+            let more = matches!(&read, Ok(page) if page.more);
+            if read.is_ok() && !more {
                 self.committed.send_replace(self.state().started);
             }
-            let read_at = tokio::time::Instant::now();
-            loop {
-                // Registered before `asked` is read, so an ask made after that read
-                // still wakes this pause.
-                let kicked = self.kick.notified();
-                tokio::pin!(kicked);
-                kicked.as_mut().enable();
-                let due = {
-                    let state = self.state();
-                    if state.asked {
-                        break;
-                    }
-                    let poll_due = read_at
-                        + if self
-                            .stream
-                            .events
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            > 0
-                        {
-                            LATE_BACKSTOP
-                        } else if state.waiters.is_empty() {
-                            LATE_IDLE
-                        } else {
-                            pause
-                        };
-                    // A pending ACK gets its own bounded retry cadence even when the
-                    // provider is quiet and the feed otherwise uses the idle backstop.
-                    self.stream.ack_time().map_or(poll_due, |ack_due| {
-                        ack_due.max(read_at + LATE_ACK_RETRY_FIRST).min(poll_due)
-                    })
-                };
-                if tokio::time::Instant::now() >= due {
-                    break;
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep_until(due) => {}
-                    _ = kicked => {}
-                }
-            }
+            after = (!more).then(|| (tokio::time::Instant::now(), pause));
         }
     }
 }

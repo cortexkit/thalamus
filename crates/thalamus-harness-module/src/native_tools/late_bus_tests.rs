@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_tools::held_tests::ScopedProvider;
 use crate::native_tools::late_events::sdk::{self, Connector, Reader, SdkBus};
 use crate::native_tools::late_events::{self, Delivery, Receipt};
 use std::collections::VecDeque;
@@ -297,6 +298,50 @@ async fn late_bus_health_counts_events_even_without_a_route_and_logs_first_reade
         let bytes = format!("{}\n", serde_json::to_string_pretty(&component).unwrap());
         std::fs::write(std::path::Path::new(&path).join("health.json"), bytes).unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_bus_wakes_do_not_probe_an_unknown_provider_during_backoff() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    for epoch in 1..=2 {
+        provider.refuse(epoch, "unknown_module");
+        keep_late_source(&ledger, "prefrontal-core", &format!("head-{epoch}"), || {
+            provider.source_for("prefrontal-core", epoch, &format!("head-{epoch}"))
+        });
+    }
+    tokio::task::yield_now().await;
+    assert_eq!((provider.opens(1), provider.opens(2)), (1, 0));
+
+    let bus = MemoryBus::default();
+    bus.publish();
+    bus.deliver(&ledger).await.unwrap();
+    bus.deliver(&ledger).await.unwrap();
+    assert_eq!((provider.opens(1), provider.opens(2)), (1, 0));
+    assert_eq!(bus.state.lock().unwrap().pending.len(), 1);
+    assert_eq!(
+        late_stream_snapshot(&ledger)["providers"]["prefrontal-core"]["reads"],
+        1
+    );
+
+    let feed = late_feed(&ledger, "prefrontal-core");
+    provider.allow(1);
+    provider.allow(2);
+    let waiter = feed.wait(
+        "msg_1/call_1",
+        provider.source_for("prefrontal-core", 2, "caller"),
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(provider.opens(2), 1, "the waiter bypasses backoff");
+    drop(waiter);
+
+    bus.deliver(&ledger).await.unwrap();
+    assert_eq!(bus.state.lock().unwrap().acks, 1);
+    assert_eq!(
+        provider.opens(1) + provider.opens(2),
+        3,
+        "the successful open cleared the provider's backoff"
+    );
 }
 
 #[derive(Default)]
