@@ -114,7 +114,7 @@ fn the_live_pages_scan_names_where_it_found_private_text() {
         );
     }
     assert_eq!(
-        private_at(&json!({"a/b": {"x@y.org": 1}}), None),
+        private_at(&json!({"a/b": {"x@example.org": 1}}), None),
         Some((
             "/a~1b".to_owned(),
             "an email address in a member name".to_owned()

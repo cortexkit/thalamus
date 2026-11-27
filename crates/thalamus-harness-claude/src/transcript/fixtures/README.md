@@ -25,9 +25,10 @@ file names, sizes and modification times therefore reads only that private HOME,
 not the operator's configuration. `CC_KEEP=1` retains the session files under the
 temporary directory for copying; it is not needed by the Rust tests.
 
-Only machine-specific path strings were replaced: each session's scratch root
-became `<probe>`, and any repository root became `<repo>`. UUIDs, parent links,
-timestamps, content, unknown fields, bookkeeping rows and ordering are unchanged.
+Each session's scratch root became `<probe>` and any repository root became
+`<repo>`. The commit attribution in the attachments uses a reserved example email.
+UUIDs, parent links, timestamps, other content, unknown fields, bookkeeping rows
+and ordering are unchanged.
 The large prompt snapshots are retained because removing them would remove
 links from the real parent chain.
 
