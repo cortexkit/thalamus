@@ -254,9 +254,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-client"
-version = "0.1.19"
+version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c70cb368255f1f41a0a850b50eed2780e498f4d272089459f5bdb97b309737a6"
+checksum = "3dbdeb7a423ebdbd54ea53e85a337148f586a14c4081b80d12579b5958e30696"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -330,9 +330,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-claustrum-client"
-version = "0.17.2"
+version = "0.17.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb15de64dcf7f6d790f062cce0e3d3f9647fce1bd2637fb6003fc215a03e8dae"
+checksum = "b5395a10a2748ee5d0c039098678703f35febc192bd87582cbb60e8da501bd56"
 dependencies = [
  "base64",
  "serde",

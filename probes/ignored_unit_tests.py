@@ -49,12 +49,6 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # absent, so none can pass without the evidence it claims to check.
 CORPUS_REPLAYS: set[str] = set()
 
-# The vault client must classify daemon route_busy as transient without replaying.
-CLAUSTRUM_ROUTE_BUSY = {
-    "thalamus-harness-module claude_code::gateway::credential::live::tests::an_established_busy_route_gets_503_without_replay",
-    "thalamus-harness-module claude_code::gateway::credential::live::tests::route_busy_stays_retryable_and_the_next_scoped_read_reuses_the_consumer",
-}
-
 # This writes a private store read by a test executable built from a pinned runner.
 LOCAL_ROLLBACK_PROBES = {
     # Run crates/thalamus-harness-module/tests/tool_version_downgrade/run.sh.
@@ -1204,7 +1198,7 @@ LOCAL_STRESS = {
 
 
 REGISTERED = (
-    CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS | CLAUSTRUM_ROUTE_BUSY
+    CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
 )
 
 # Test modules that compile only on Linux (`#![cfg(target_os = "linux")]`): they start and

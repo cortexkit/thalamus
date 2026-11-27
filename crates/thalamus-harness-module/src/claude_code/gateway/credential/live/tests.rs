@@ -22,8 +22,11 @@ impl Drop for Fixture {
     }
 }
 
+const REQUEST_WINDOW: usize = 8;
+
 enum Reply {
     EmptyListing,
+    BusyThenListing,
     VaultError {
         code: &'static str,
         class: &'static str,
@@ -31,7 +34,7 @@ enum Reply {
     RouteError(&'static str),
 }
 
-async fn fixture(reply: Reply, busy_opens: usize) -> Fixture {
+async fn fixture(reply: Reply) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let info = ConnectionInfo {
@@ -83,34 +86,33 @@ async fn fixture(reply: Reply, busy_opens: usize) -> Fixture {
                         assert_eq!(body["target"]["module_id"], "claustrum");
                         assert!(body["consumer_identity"].is_null());
                         let attempt = observed_opens.fetch_add(1, Ordering::SeqCst);
-                        if attempt < busy_opens {
-                            (
-                                FrameType::Error,
-                                json!({"code":"route_busy","message":"try again","detail":{"retry_after_ms":1}}),
-                            )
-                        } else {
-                            (
-                                FrameType::Response,
-                                json!({"op":"route.open","route_channel":7 + attempt,"route_epoch":1}),
-                            )
-                        }
+                        (
+                            FrameType::Response,
+                            json!({"op":"route.open","route_channel":7 + attempt,"route_epoch":1,"request_window":REQUEST_WINDOW}),
+                        )
                     }
                     other => panic!("unexpected control request {other}"),
                 }
             } else {
                 let method = body["method"].as_str().unwrap();
-                observed_methods.lock().unwrap().push(method.into());
+                let attempt = {
+                    let mut methods = observed_methods.lock().unwrap();
+                    methods.push(method.into());
+                    methods.len()
+                };
                 observed_requests.lock().unwrap().push(body.clone());
                 match reply {
+                    Reply::BusyThenListing if attempt == 1 => route_busy_reply(),
+                    Reply::RouteError("route_busy") => route_busy_reply(),
                     Reply::RouteError(code) => (
                         FrameType::Error,
-                        json!({"code":code,"message":"route refused","detail":{"retry_after_ms":1}}),
+                        json!({"code":code,"message":"route refused"}),
                     ),
                     Reply::VaultError { code, class } => (
                         FrameType::Response,
                         json!({"result":{"error":{"code":code,"class":class}}}),
                     ),
-                    Reply::EmptyListing => {
+                    Reply::EmptyListing | Reply::BusyThenListing => {
                         assert_eq!(method, "credential.list_scoped");
                         (
                             FrameType::Response,
@@ -149,13 +151,28 @@ async fn fixture(reply: Reply, busy_opens: usize) -> Fixture {
     }
 }
 
+fn route_busy_reply() -> (FrameType, Value) {
+    // The SDK only treats a daemon refusal as proof of non-delivery when the
+    // established route negotiated a request window.
+    (
+        FrameType::Error,
+        json!({"code":"route_busy","message":"try again","detail": subc_protocol::RouteBusyDetail {
+            reason: "no_credit".into(),
+            request_in_flight: REQUEST_WINDOW,
+            watch_in_flight: 0,
+            request_window: REQUEST_WINDOW,
+            watch_window: None,
+        }}),
+    )
+}
+
 fn resolver(fixture: &Fixture) -> ModuleResolver {
     ModuleResolver::new(fixture.path.clone())
 }
 
 #[tokio::test]
 async fn connection_is_lazy_a_failed_first_connect_is_not_cached_and_success_is_shared() {
-    let fixture = fixture(Reply::EmptyListing, 0).await;
+    let fixture = fixture(Reply::EmptyListing).await;
     let vault = super::super::Vault::claustrum(fixture.path.clone());
     tokio::task::yield_now().await;
     assert_eq!(
@@ -187,9 +204,8 @@ async fn connection_is_lazy_a_failed_first_connect_is_not_cached_and_success_is_
 }
 
 #[tokio::test]
-#[ignore = "needs claustrum-client 0.17.3: route_busy is Transient"]
 async fn route_busy_stays_retryable_and_the_next_scoped_read_reuses_the_consumer() {
-    let fixture = fixture(Reply::EmptyListing, 1).await;
+    let fixture = fixture(Reply::BusyThenListing).await;
     let vault = super::super::Vault::claustrum(fixture.path.clone());
     // Scoped reads are single attempts in the vault client. The refusal remains
     // retryable for the next gateway request, rather than an SDK replay.
@@ -197,19 +213,23 @@ async fn route_busy_stays_retryable_and_the_next_scoped_read_reuses_the_consumer
     assert_eq!(busy.status, hyper::StatusCode::SERVICE_UNAVAILABLE);
     assert!(busy.message.contains("route_busy"));
     assert!(busy.retry);
-    assert!(
-        fixture.methods.lock().unwrap().is_empty(),
-        "a busy route forwarded a vault read"
+    assert_eq!(
+        fixture.methods.lock().unwrap().as_slice(),
+        ["credential.list_scoped"],
+        "the client must not replay the first read"
     );
     assert!(vault.roster().await.unwrap().is_empty());
+    assert_eq!(
+        fixture.methods.lock().unwrap().as_slice(),
+        ["credential.list_scoped", "credential.list_scoped"]
+    );
     assert_eq!(fixture.connections.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.opens.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.opens.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-#[ignore = "needs claustrum-client 0.17.3: route_busy is Transient"]
 async fn an_established_busy_route_gets_503_without_replay() {
-    let fixture = fixture(Reply::RouteError("route_busy"), 0).await;
+    let fixture = fixture(Reply::RouteError("route_busy")).await;
     let vault = super::super::Vault::claustrum(fixture.path.clone());
     let busy = vault.roster().await.unwrap_err();
     assert_eq!(busy.status, hyper::StatusCode::SERVICE_UNAVAILABLE);
@@ -224,7 +244,7 @@ async fn an_established_busy_route_gets_503_without_replay() {
 
 #[tokio::test]
 async fn resolve_reopens_a_dead_route_and_resends_only_once() {
-    let fixture = fixture(Reply::RouteError("stale_route_epoch"), 0).await;
+    let fixture = fixture(Reply::RouteError("stale_route_epoch")).await;
     let error = resolver(&fixture)
         .resolve("raw-capability", None, false)
         .await
@@ -241,13 +261,10 @@ async fn resolve_reopens_a_dead_route_and_resends_only_once() {
 
 #[tokio::test]
 async fn scoped_reads_keep_min_ttl_and_auth_failure_reports_keep_the_record_version() {
-    let fixture = fixture(
-        Reply::VaultError {
-            code: "vault_unavailable",
-            class: "transient",
-        },
-        0,
-    )
+    let fixture = fixture(Reply::VaultError {
+        code: "vault_unavailable",
+        class: "transient",
+    })
     .await;
     let resolver = resolver(&fixture);
     assert!(resolver
@@ -271,13 +288,10 @@ async fn scoped_reads_keep_min_ttl_and_auth_failure_reports_keep_the_record_vers
 
 #[tokio::test]
 async fn transient_vault_replies_are_outages_for_gateway_listing_and_token_reads() {
-    let fixture = fixture(
-        Reply::VaultError {
-            code: "vault_unavailable",
-            class: "transient",
-        },
-        0,
-    )
+    let fixture = fixture(Reply::VaultError {
+        code: "vault_unavailable",
+        class: "transient",
+    })
     .await;
     let resolver = resolver(&fixture);
     let vault = super::super::Vault::new(Arc::new(resolver));
@@ -316,7 +330,7 @@ async fn permanent_and_auth_vault_replies_get_400_without_replay() {
         ("no_grant", "permanent"),
         ("reauth_needed", "auth_required"),
     ] {
-        let fixture = fixture(Reply::VaultError { code, class }, 0).await;
+        let fixture = fixture(Reply::VaultError { code, class }).await;
         let vault = super::super::Vault::claustrum(fixture.path.clone());
         let error = vault.roster().await.unwrap_err();
         assert_eq!(error.status, hyper::StatusCode::BAD_REQUEST);
