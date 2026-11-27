@@ -99,6 +99,11 @@ impl SubcDoor {
                         "session-door unavailable; retrying in the background");
                 }
             }
+            // Engram answers `lease_acquiring` at once while it takes the stream's lease,
+            // as designed, and the caller logs its retry; it is no failure to warn about.
+            Err(error) if error.code == "lease_acquiring" => {
+                self.unavailable.store(false, Ordering::Relaxed);
+            }
             result => {
                 self.unavailable.store(false, Ordering::Relaxed);
                 if let Err(error) = result {
