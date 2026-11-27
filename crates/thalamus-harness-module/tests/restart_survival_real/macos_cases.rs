@@ -451,8 +451,6 @@ async fn macos_disable_after_recovered_crash_seals_active_turn_before_stopping_h
 /// handler has an explicit Unix SIGCONT. macOS sends SIGHUP then SIGCONT when a
 /// process group becomes orphaned with stopped members; preserving the process
 /// group alone does not preserve a deliberate SIGSTOP across that transition.
-/// The full observations are kept in
-/// `.cortexkit/internal-docs/investigations/restart-survival-macos-paused-exit.md`.
 #[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "macOS: pinned daemon/Claude Code and test-support stand-in gateway"]

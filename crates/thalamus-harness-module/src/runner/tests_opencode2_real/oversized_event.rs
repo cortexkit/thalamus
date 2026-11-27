@@ -17,7 +17,7 @@ fn passes(native: &str) -> u64 {
 async fn real_opencode2_an_oversized_person_message_only_wakes_its_session() {
     let rig = Rig::start("real-opencode2-oversized-person").await;
     let mut managed = plan(&["aft", "prefrontal-core"]);
-    managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
+    managed["senders"] = json!([{"module": "phone-sender", "idle_start": true, "person": true}]);
     let mut sessions = Vec::new();
     for n in 0..4 {
         let binding = rig.binding(&format!("ses_oversizeidle{n:03}"));
@@ -46,7 +46,7 @@ async fn real_opencode2_an_oversized_person_message_only_wakes_its_session() {
     let (binding, reference, native) = &sessions[0];
     let mut phone = binding.clone();
     phone.principal = Some(subc_protocol::Principal::Reserved {
-        module_id: "occipital".into(),
+        module_id: "phone-sender".into(),
     });
     let text = format!("OVERSIZED_PERSON_WORDS {}", "x".repeat((1 << 20) + 4096));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);

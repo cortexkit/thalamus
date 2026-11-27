@@ -1,9 +1,6 @@
 //! JSONL client over a Pi RPC child's stdio. It uses LF-only framing and request-ID
-//! correlation while delivering host events. The Pi host record includes unescaped
-//! U+2028/U+2029 examples that make LF-only splitting necessary:
-//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1-§2.3. Pi 1.3.0's RPC mode is
-//! byte-identical to 1.1.0's and its record shape was re-measured in
-//! `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
+//! correlation while delivering host events. Pi 1.3.0 produced the same RPC record
+//! bytes as 1.1.0 in measurements, including unescaped U+2028 and U+2029.
 //!
 //! The client takes any async byte pipe pair, so it runs unchanged over a real child's
 //! stdin/stdout and over an in-memory duplex in tests. Records are split on LF only:

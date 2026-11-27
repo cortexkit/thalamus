@@ -48,9 +48,11 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   are `src/pi_head.rs`, `src/pi_head/` and `src/pi_hosted.rs`, over
   `thalamus-harness-pi`. Claude Code's process host, session-file reader, and the MCP
   (Model Context Protocol) server that serves the plan's tools are in `src/claude_code/`.
-- **Plugin and extension**: code that runs inside the host process and asks the module
-  for every model request's plan: `opencode2-plugin/thalamus/` and
-  `pi-extension/thalamus/`. Claude Code has no such hook, so its requests go through a
+- **Plugin and extension**: code that runs inside the host process and renders model
+  requests: `opencode2-plugin/thalamus/` and `pi-extension/thalamus/`. The hook asks the
+  module when it needs a fresh plan. If the module has pre-authorized reuse and the held
+  request can be joined, the hook renders locally and reports the step afterwards.
+  Claude Code has no such hook, so its requests go through a
   gateway in the module instead, and `claude-code-plugin/thalamus/` only strips the text
   Claude Code adds to each request.
 - **Vault relay** (`src/vault_relay.rs`, `src/vault_relay/`): gives the auth plugins
@@ -102,15 +104,17 @@ For a Pi head, it also asks Prefrontal core for the head's plan when the head at
    (`POST /api/session/{id}/prompt`) under a message id the module chose and recorded
    first. The server starts the first time a session needs it. OpenCode runs the model
    loop.
-3. **Model request.** Before each model request, the plugin's `context` hook asks the
-   module for that request's plan: `POST /oc2/surface` on the module's loopback
-   endpoint, with a token the module passed on an inherited pipe. The module answers
+3. **Model request.** When the plugin's `context` hook needs a fresh plan, it asks the
+   module via `POST /oc2/surface` on its loopback endpoint, with a token the module
+   passed on an inherited pipe. The module answers
    from its in-memory copy of the session's window, which the driver keeps current from
    OpenCode's event stream, so a step makes no request to the server. It answers the
    session's system text and tools from the frozen plan and, when the plan names a
    compaction provider, the render plan from the applied view. The plugin replaces the request's
    system text and tools, renders its messages from the render plan, and lets OpenCode
-   send it. When the module can't answer, the request is refused.
+   send it. If the module has pre-authorized reuse and the held request can be joined,
+   the hook renders locally and reports the step afterwards. If a fresh answer is
+   needed and the module can't provide it, the request is refused.
 4. **Tools.** The server's built-in tools are removed, so a session sees only its
    plan's tools. A call goes to the module (`/oc2/tools/execute`, then
    `/oc2/tools/wait` while it is pending), which runs it through the provider that
@@ -181,13 +185,16 @@ A Pi head runs the same runner with a different host:
   the background, each attempt bounded at 25 s, and waits out an outage on its holder's
   link for up to 5 minutes; an attach that fails for good (refused, or still unanswered
   then) shuts its Pi down, since the module may have bound it.
-- **Model request.** The extension's `context` hook asks for the request's plan
-  (`POST /pi/step`), renders the messages from Pi's own entries with it, and returns
-  them to Pi. The module reads the session's journal before it answers, so the plan
-  covers everything Pi wrote before the request.
+- **Model request.** When the extension's `context` hook needs a fresh plan, it asks
+  the module (`POST /pi/step`). The module reads the session's journal before it answers,
+  so the plan covers everything Pi wrote before the request. The hook renders the messages
+  from Pi's own entries and returns them to Pi. If the module has pre-authorized reuse
+  and the held request can be joined, the hook renders locally and reports the step
+  afterwards. If a fresh answer is needed and the module can't provide it, the request
+  is refused.
 - **History.** Pi is the only writer of its session journal, and writes each entry
   there as it appends it. The module reads the journal itself, read-only, as it follows
-  OpenCode's store: before each model request, when the extension says a turn ended
+  OpenCode's store: when a step asks for a fresh plan, when the extension says a turn ended
   (`POST /pi/wrote`, which names no entry), when Pi's run state changes, and at attach.
   Each read takes the entries after the newest one taken before, in bounded store
   writes, so its cost follows what is new. When the journal changes an entry the

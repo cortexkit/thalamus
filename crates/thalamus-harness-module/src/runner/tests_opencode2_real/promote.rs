@@ -48,7 +48,7 @@ async fn promoted_send_joins_the_turn(delivery: Value) {
     let binding = rig.binding("ses_promotesendnow1");
     let mut named = plan(&["aft", "prefrontal-core"]);
     // The phone may start runs, which is the steer grant `session.promote` checks.
-    named["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    named["senders"] = json!([{"module": "phone-sender", "idle_start": true}]);
     let started = rig
         .call(
             &binding,
@@ -76,7 +76,7 @@ async fn promoted_send_joins_the_turn(delivery: Value) {
     }
     let mut phone = binding.clone();
     phone.principal = Some(subc_protocol::Principal::Reserved {
-        module_id: "occipital".into(),
+        module_id: "phone-sender".into(),
     });
     let queued = rig
         .call(

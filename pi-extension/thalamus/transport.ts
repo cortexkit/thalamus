@@ -1,6 +1,6 @@
-// Implements bridge v2's loopback POST envelope with the pipe-scoped bearer token, echoed
-// request IDs, response validation and fixed deadlines; the host contract is recorded in
-// `.cortexkit/internal-docs/designs/harness-bridge-protocol.md`.
+// This module defines the transport shared by the Pi extension and the runner.
+// Bridge v2 uses loopback POSTs with a pipe-scoped bearer token, echoed request IDs,
+// response validation and fixed deadlines.
 // Pi loads the extension from wherever the module stages this directory, so it imports nothing
 // from outside it.
 export const PROTOCOL_VERSION = 2;

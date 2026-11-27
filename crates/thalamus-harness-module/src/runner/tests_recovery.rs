@@ -277,7 +277,7 @@ async fn a_closed_route_ends_its_subscriptions() {
 /// A cancelled `session.subscribe` is answered with a terminal frame. The daemon and the
 /// caller's client keep a stream's flow-control slot until one arrives, so a stream
 /// cancelled without one held its slot until its route closed, and a caller that keeps
-/// one route per session (Occipital) found that route's watch window full after enough
+/// one route per session found that route's watch window full after enough
 /// display watches were cancelled.
 #[tokio::test]
 async fn a_cancelled_subscription_is_answered_with_a_terminal_frame() {

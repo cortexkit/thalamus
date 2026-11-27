@@ -1,6 +1,5 @@
-//! A main-thread request of a session whose plan names a compaction provider, rendered
-//! from the session's compaction view, as
-//! `.cortexkit/internal-docs/designs/claude-code-compaction.md` (section 2) lays out.
+//! Renders main-thread requests from the session's compaction view when the plan names
+//! a compaction provider.
 //!
 //! For each such request the gateway:
 //! 1. takes Claude Code's compaction marker out of the request's first message, when it
@@ -31,9 +30,7 @@ use crate::claude_code::journal::message_hash;
 use std::time::{Duration, Instant};
 
 /// The record Claude Code 2.1.318 merges after a compaction marker, first: the caveat
-/// Claude Code writes before a command's own records, as its session file holds it
-/// (`.cortexkit/internal-docs/investigations/claude-code-2.1.318-compaction.md`,
-/// section 3).
+/// Claude Code writes before a command's own records, as stored in its session file.
 pub(super) const CAVEAT_RECORD: &str = "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It's recorded here as context for later messages.</local-command-caveat>";
 
 /// The record Claude Code 2.1.318 merges third: the compaction command's output. The space
@@ -554,8 +551,8 @@ fn render_once(
 
 /// The request rendered again with its newest messages, those the session file didn't
 /// hold when the gateway first asked (from `from` on), numbered by counting on instead of
-/// by the plan, as a request sent without waiting for the file would carry them
-/// (`.cortexkit/internal-docs/designs/step-path.md`, 6.6 (a)). Each of those messages is
+/// by the plan, as a request sent without waiting for the file would carry them.
+/// Each of those messages is
 /// mapped to its entry as the runner maps a session file's row, from the message as the
 /// request carries it, and numbered from one above the number the plan gives the first of
 /// them (above the plan's last number when the plan numbers none of them). The plan's

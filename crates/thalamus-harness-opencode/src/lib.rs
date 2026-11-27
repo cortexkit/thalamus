@@ -1,7 +1,5 @@
 //! The harness adapter for OpenCode 2: it launches the private shared OpenCode 2 server,
-//! verifies its version, and drives its sessions over the server's HTTP API. Launch and
-//! recovery details are recorded in
-//! `.cortexkit/internal-docs/investigations/harness-step3-opencode2.md`.
+//! verifies its version, and drives its sessions over the server's HTTP API.
 //!
 //! `host` owns the private `opencode serve` process (spawn, version check, credential,
 //! process inventory and identity-checked shutdown), `http` is the authenticated

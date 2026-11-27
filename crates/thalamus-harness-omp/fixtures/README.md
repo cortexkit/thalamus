@@ -1,28 +1,24 @@
 # OMP v1 edge fixtures
 
-`measured.jsonl` retains exact JSON bytes after the log prefix, in the following order.
-These are private probe logs retained under `.cortexkit/internal-docs/designs/`, not
-committed fixtures. The table identifies the original record for each copied row:
+`measured.jsonl` contains exact JSON records extracted from an OMP 18.11.1 probe.
 
-| Row | Source |
+| Row | Observation |
 | --- | --- |
-| 1 | `harness-step3-omp-hooks.log:4` |
-| 2 | `harness-step3-omp-hooks.log:12` |
-| 3 | `harness-step3-omp-hooks.log:27` |
-| 4 | `harness-step3-omp-hooks.log:11` |
-| 5 | `harness-step3-omp-hooks.log:68` |
-| 6 | `harness-step3-omp-hooks.log:51` |
-| 7 | `harness-step3-omp-summary.log:50`, nested `response` |
-| 8 | `harness-step3-omp-summary.log:18` |
-| 9 | `harness-step3-omp-process.log:5` |
-| 10 | `harness-step3-omp-process.log:21` |
+| 1 | Ready notification with supported versions and frame limits |
+| 2 | Prompt acknowledgement |
+| 3 | Completed prompt that invoked the agent |
+| 4 | Completed prompt that did not invoke the agent |
+| 5 | Aborted prompt |
+| 6 | Session settled notification |
+| 7 | Restored follow-up message after abort |
+| 8 | Refusal of the unknown `clear_queue` command |
+| 9 | Extension widget request |
+| 10 | End of a user's steering message |
 
 `state-projection.json` is **not a measured complete frame**: the retained `FRAME get_state`
-lines truncate the model before the state fields. It combines the model identity projection
-from `harness-step3-omp-process.log:8`, the generated session id, session-file path and
-`autoCompactionEnabled:false` observation from
-`harness-step3-omp-summary.log:5` (private path anonymized), and the settled-state projection
-from `harness-step3-omp-summary.log:9`. The envelope/schema is source-derived from
+records truncate the model before the state fields. It combines observations of model
+identity, the generated session ID, the anonymized session-file path,
+`autoCompactionEnabled: false`, and settled state. The envelope/schema is source-derived from
 `@oh-my-pi/pi-coding-agent@18.11.1/src/modes/rpc/rpc-types.ts:151–197,371–603`.
 
 `source-image-restore.json` is a synthetic schema exercise, **not measured**. Image-bearing

@@ -33,10 +33,8 @@ The smaller fixtures are deliberate extensions, not claimed CLI captures:
   result or message frame, proving the decoder does not validate opaque types.
 - `unknown-fields.jsonl`: unknown fields in retained system, assistant, user,
   result and control-request JSON, plus an error control response. `Inbound::Lifecycle`, `ControlRequest` and
-  `ControlResponse` in `protocol.rs` project only their named envelope fields;
-  their public shapes are fixed by the adapter/runner contract in
-  `.cortexkit/internal-docs/investigations/harness-step3-claude-code.md` §7. Control responses retain the entire
-  inner envelope.
+  `ControlResponse` in `protocol.rs` project only their named envelope fields.
+  Control responses retain the entire inner envelope.
 - `lifecycle-extra.json`: an extra lifecycle field must not hide the UUID/state.
 - `unicode.json`: literal UTF-8 U+2028 and U+2029 inside a string, not escaped
   spellings that could conceal Unicode-based line splitting.

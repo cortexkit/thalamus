@@ -2,11 +2,7 @@
 resolver = "2"
 members = ["crates/thalamus-harness", "crates/thalamus-host-supervisor", "crates/thalamus-harness-module", "crates/thalamus-harness-claude", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-harness-omp", "crates/thalamus-harness-codex", "crates/thalamus-test-procinfo", "crates/thalamus-high-water"]
 
-# thalamus — the CortexKit harness module (`ck-thalamus-harness`): it hosts agent sessions in
-# harnesses we don't own (OpenCode 2, Pi) as an llm-runner, and applies Magic Context
-# through the compaction contract. The project charter is in
-# .cortexkit/internal-docs/designs/charter.md. The Claude Code gateway that this
-# workspace used to hold is kept under the git tag `claude-code-gateway-old-mode3`.
+# This workspace builds `ck-thalamus-harness`, the CortexKit runner for OpenCode 2, Pi and Claude Code.
 #
 # Wire contract crates are the subc releases on crates.io, taken from the crate that
 # defines each symbol rather than from the daemon library that re-exports it.
@@ -187,7 +183,7 @@ tokio-stream = "0.1"
 # in-place upgrade also resumes a module that carries its containment without a cgroup,
 # as every macOS module does; the in-place upgrade test with carry on needs that.
 # `subc-daemon` below records the version beside the commit; move both together. The
-# daemon also has SUBC's `place-module.sh --terminal`, which stops a module and everything in
+# daemon's `place-module.sh --terminal` stops a module and everything in
 # its containment before it places a new build: the way a rollback to a build from
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]

@@ -1,8 +1,7 @@
 //! Claude Code 2.1.318's stream-json control, both ways: the lines the host writes to a
 //! session's stdin, and the events it reads from its stdout.
 //!
-//! Measured on 2.1.318 (`.cortexkit/internal-docs/investigations/claude-code-2.1.318-
-//! spike.md` §4, and the host's own captures): a prompt is one `user` line, and the
+//! In measurements on 2.1.318, a prompt is one `user` line, and the
 //! `uuid` it carries becomes the uuid of the conversation row Claude Code writes for it;
 //! Claude Code then reports that prompt's progress as `command_lifecycle` events under
 //! the same uuid (`queued`, `started` when the model loop takes it, then `completed` or

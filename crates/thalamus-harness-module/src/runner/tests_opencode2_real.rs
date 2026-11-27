@@ -3887,7 +3887,7 @@ async fn real_opencode2_reply_references_resolve_to_shown_outputs() {
 /// A 1x1 PNG.
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
-/// Upload `bytes` on `binding`'s session, as Occipital does before a send.
+/// Upload `bytes` on `binding`'s session, as a phone sender does before a send.
 async fn upload(rig: &Rig, binding: &super::Binding, bytes: &[u8]) -> String {
     upload_typed(rig, binding, "image/png", bytes).await
 }
@@ -4195,7 +4195,8 @@ async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text()
         let binding = rig.binding(session);
         let mut managed = plan(&["prefrontal-core"]);
         managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-        managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
+        managed["senders"] =
+            json!([{"module": "phone-sender", "idle_start": true, "person": true}]);
         let first = rig
             .turn(
                 &binding,
@@ -4207,7 +4208,7 @@ async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text()
         // The person's words and note arrive from their app through its module.
         let mut phone = binding.clone();
         phone.principal = Some(subc_protocol::Principal::Reserved {
-            module_id: "occipital".into(),
+            module_id: "phone-sender".into(),
         });
         let note = format!("TEXT_NOTE kept for {session}");
         let upload = upload_typed(&rig, &phone, "text/plain", note.as_bytes()).await;
@@ -4363,8 +4364,8 @@ async fn real_opencode2_display_rows_name_each_messages_sender() {
     let rig = Rig::start("real-opencode2-senders").await;
     let binding = rig.binding("ses_sendersnamed001");
     let mut named = plan(&["prefrontal-core"]);
-    // Occipital may start a run on an idle session, as the apps' sends do.
-    named["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    // The phone sender may start a run on an idle session.
+    named["senders"] = json!([{"module": "phone-sender", "idle_start": true}]);
     let first = rig
         .turn(
             &binding,
@@ -4375,7 +4376,7 @@ async fn real_opencode2_display_rows_name_each_messages_sender() {
     assert_eq!(first["state"], "completed", "{first}");
     let mut phone = binding.clone();
     phone.principal = Some(subc_protocol::Principal::Reserved {
-        module_id: "occipital".into(),
+        module_id: "phone-sender".into(),
     });
     // A plan-named sender names how its message is delivered; the session is idle, so
     // the phone's message starts a run.
@@ -4411,7 +4412,7 @@ async fn real_opencode2_display_rows_name_each_messages_sender() {
         "{display}"
     );
     let phoned = row("From the phone.");
-    assert_eq!(phoned["row"]["sender"], "occipital", "{display}");
+    assert_eq!(phoned["row"]["sender"], "phone-sender", "{display}");
     assert_eq!(
         phoned["row"]["client_message_id"], "app-message-1",
         "{display}"
@@ -4452,7 +4453,7 @@ async fn real_opencode2_module_messages_name_their_send_ids() {
     let rig = Rig::start("real-opencode2-send-ids").await;
     let binding = rig.binding("ses_sendidsnamed001");
     let mut named = plan(&["prefrontal-core"]);
-    named["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    named["senders"] = json!([{"module": "phone-sender", "idle_start": true}]);
     let first = rig
         .turn(
             &binding,
@@ -4463,7 +4464,7 @@ async fn real_opencode2_module_messages_name_their_send_ids() {
     assert_eq!(first["state"], "completed", "{first}");
     let mut phone = binding.clone();
     phone.principal = Some(subc_protocol::Principal::Reserved {
-        module_id: "occipital".into(),
+        module_id: "phone-sender".into(),
     });
     let unkeyed = json!({"method": "session.send", "params":
         {"prompt": "Unkeyed from the phone.", "delivery": ["idle_start"]}})
@@ -4519,7 +4520,7 @@ async fn real_opencode2_module_messages_name_their_send_ids() {
     };
     for (text, sender, key) in [
         ("From core.", "prefrontal-core", "core-wake-1"),
-        ("From the phone.", "occipital", "phone-wake-7"),
+        ("From the phone.", "phone-sender", "phone-wake-7"),
     ] {
         let default = user(&plain, text);
         assert!(
@@ -5341,7 +5342,7 @@ async fn real_opencode2_marks_are_served_and_refused_before_any_write() {
     let rig = Rig::start("real-opencode2-marks").await;
     let binding = rig.binding("ses_marksservedone1");
     let mut named = plan(&["prefrontal-core"]);
-    named["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    named["senders"] = json!([{"module": "phone-sender", "idle_start": true}]);
     let first = rig
         .turn(
             &binding,
@@ -5443,7 +5444,7 @@ async fn real_opencode2_marks_are_served_and_refused_before_any_write() {
     assert_eq!(misnamed.detail.unwrap()["field"], "speaks_for.name");
     let mut phone = binding.clone();
     phone.principal = Some(subc_protocol::Principal::Reserved {
-        module_id: "occipital".into(),
+        module_id: "phone-sender".into(),
     });
     let carried = refusal(
         json!({"prompt": "Not mine to carry.", "send_id": "phone-1",
@@ -7592,7 +7593,7 @@ async fn real_opencode2_a_live_attach_mid_call_replays_the_steps_controls() {
 }
 
 /// The replies apps read from an OpenCode 2 session, recorded from a real 2.2.3 server:
-/// a turn with one plan tool call and a plain turn, then the reads Occipital makes. With
+/// a turn with one plan tool call and a plain turn, then the reads a history client makes. With
 /// `THALAMUS_RECORD_DIR` set (a folder relative to the repository root), each reply is
 /// written there as one file, with the test's scratch folder replaced by `/scratch`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11105,7 +11106,7 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
         &rig,
         "POST",
         &format!("/api/session/{id}/agent"),
-        Some(&json!({"agent": "Alfonso"})),
+        Some(&json!({"agent": "example-agent"})),
     );
     assert!(switched.is_null(), "{switched}");
     let status = rig
@@ -16117,7 +16118,7 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
     let reference = binding.session_ref().unwrap();
     let mut managed = plan(&["aft", "prefrontal-core"]);
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-    managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
+    managed["senders"] = json!([{"module": "phone-sender", "idle_start": true, "person": true}]);
     let first = rig
         .turn(
             &binding,
@@ -16129,7 +16130,7 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
     // The person's words arrive from their app through its module, as on a phone.
     let mut phone = binding.clone();
     phone.principal = Some(subc_protocol::Principal::Reserved {
-        module_id: "occipital".into(),
+        module_id: "phone-sender".into(),
     });
     let run_id = loop {
         let reply = rig
@@ -16240,7 +16241,7 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
         .await;
     assert_eq!(answer["entry"], person, "{answer}");
     assert_eq!(answer["entry"]["client_message_id"], "app-person-1");
-    assert_eq!(answer["entry"]["sender"], "occipital");
+    assert_eq!(answer["entry"]["sender"], "phone-sender");
     assert_eq!(answer["part"], 0, "{answer}");
 
     // The provider cuts through the reply to the person's message, so later requests no

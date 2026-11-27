@@ -193,9 +193,9 @@ deletion rule are the contract's. The module is its only writer (`crate::payer`)
   writes a new incarnation and moves `payer_record`'s `seq` past every number handed
   out, so Astrocyte reads the copy again from its lowest `seq`.
 - **Sessions.** `payer_session` is written for the hosts the module configuration's
-  `payer.declare` names ([module surface](module-surface.md#21-configuration); Claude
-  Code alone by default): in the runner write that records a session with its host
-  session (created, adopted or relaunched), and at start for every session already
+  `payer.declare` names ([module surface](module-surface.md#21-configuration);
+  `claude_code`, `opencode`, and `pi` by default): in the runner write that records a
+  session with its host session (created, adopted or relaunched), and at start for every session already
   recorded, so it exists before the session's first request goes out, and a host added
   to the setting has its live sessions declared at the start that adds it.
   `harness` is the step feed's host name (`claude-code`, `opencode`, `pi`), `session`

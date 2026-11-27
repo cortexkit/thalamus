@@ -5,8 +5,7 @@ OMP launch and RPC transport, not a conversation runner, Magic Context support, 
 or release qualification. The shared identity is `omp`, never a Pi alias.
 
 The exact accepted pair is **`omp/18.11.1` and Bun `1.4.2`**. The retained probes measured
-launch, hook refusal and RPC behavior on that pair, not a semver range; see
-`.cortexkit/internal-docs/designs/harness-step3-omp.md` §2/§9/§11.
+launch, hook refusal and RPC behavior on that pair, not a semver range.
 The installed `omp/18.10.4` is deliberately refused.
 The caller names the absolute Bun executable and private OMP `dist/cli.js`, not a moving
 global `omp` launcher. Both version probes use the private environment and an owned process.

@@ -98,7 +98,7 @@ fn the_backup_catalog_is_the_modules_own() {
 fn a_hosted_pi_agent_folder_is_in_the_data_folder() {
     let root = std::path::Path::new("/data/cortexkit/thalamus-harness");
     assert_eq!(
-        thalamus_harness_module::pi_hosted::agent_folder(root, "antauth"),
-        root.join("pi-heads/antauth/agent")
+        thalamus_harness_module::pi_hosted::agent_folder(root, "example-head"),
+        root.join("pi-heads/example-head/agent")
     );
 }

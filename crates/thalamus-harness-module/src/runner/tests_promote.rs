@@ -617,7 +617,7 @@ async fn sample(
 /// Check `samples` against the published set, byte for byte, with its `SHA256SUMS`. With
 /// `THALAMUS_RECORD_DIR` set (relative to the repository root) they are written there
 /// instead, with the published README and the sums: only to publish a new set, never to
-/// change this one, which the apps' bridge (Occipital) pins.
+/// change this one, which the client apps pin.
 fn pin_samples(samples: &[(&str, String)]) {
     use sha2::{Digest, Sha256};
     let published = std::path::Path::new(SAMPLES);

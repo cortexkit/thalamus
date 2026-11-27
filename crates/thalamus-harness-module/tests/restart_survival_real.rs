@@ -1,5 +1,4 @@
-//! Restart survival against the module as production runs it
-//! (`.cortexkit/internal-docs/designs/restart-survival.md`). Cases here kill,
+//! Restart survival against the module as production runs it. These cases kill,
 //! restart or drain the module, or shut down its daemon. The in-process rigs can't run
 //! them: they stop the server on a restart. This rig instead runs the module as a child of the pinned daemon,
 //! with the daemon carrying the module's containment across a restart (`carry_containment:

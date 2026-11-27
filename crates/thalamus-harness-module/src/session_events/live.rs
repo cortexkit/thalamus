@@ -238,7 +238,7 @@ mod tests {
     mod sdk_fact;
     #[test]
     fn send_state_wire_is_the_raw_json_notice_with_a_dedup_id() {
-        for sender in ["occipital", "aft", "readerless-module"] {
+        for sender in ["phone-sender", "tool-provider", "readerless-module"] {
             let kind = format!("send_state.{sender}");
             let body = r#"{"v":1,"session_ref":"s","send_id":"id","seq":1,"state":"pending"}"#;
             let notice = super::Notice::fact(&kind, "s:id:1".into(), body.into());

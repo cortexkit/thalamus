@@ -1,7 +1,6 @@
 //! Reads Claude Code's session JSONL by UUID. A delivery counts as landed only when exactly
 //! one persisted row has both its delivery UUID and exact text; transcript pages expose the
-//! active history chain incrementally to the runner. The version-specific row and cursor rules
-//! are recorded in `.cortexkit/internal-docs/investigations/harness-step3-claude-code.md` §2.4 and §6.
+//! active history chain incrementally to the runner.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

@@ -54,7 +54,7 @@ async fn effort_session(fact: bool) -> (Fixture, String) {
 }
 
 #[tokio::test]
-async fn effort_change_antauth_refresh_never_fetches_and_keeps_the_frozen_surface() {
+async fn effort_change_refresh_never_fetches_and_keeps_the_frozen_surface() {
     let (f, reference) = effort_session(true).await;
     let before = crate::runner::session_change::surface(&record(&f, &reference));
     assert_eq!(before["system_text"], "Frozen system text.");

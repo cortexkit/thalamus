@@ -1,8 +1,6 @@
 //! The Pi host launches one RPC child and a private agent directory per session. Pi's
 //! shutdown probe found that EOF/SIGTERM stops its shell tools, while SIGKILL leaves them
-//! behind (measured on 1.1.0 and again on the pinned 1.3.0); launch and shutdown observations
-//! are recorded in `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1 and
-//! re-measured for 1.3.0 in `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
+//! behind. Launch and shutdown behavior was measured on Pi 1.1.0 and again on the pinned 1.3.0.
 //!
 //! One Pi process serves one session. The module owns it through its stdin pipe: closing
 //! stdin is Pi's clean shutdown, and a module crash closes it too, so Pi never outlives
@@ -18,9 +16,7 @@
 //! and removes the record; this both reaps orphans and avoids signalling a reused PID. Every
 //! signal is identity-checked. The stop ladder closes stdin and sends SIGTERM before SIGKILL:
 //! Pi kills its shell tools on stdin EOF and SIGTERM, but SIGKILL leaves them running in
-//! the module's process group. These shutdown findings are recorded in
-//! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1 and
-//! `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
+//! the module's process group.
 //!
 //! [`start_head`] runs a person's own Pi session the same way, without a terminal: the
 //! same stdin ownership, record, sweep and stop ladder, but Pi reads the head's own agent
@@ -56,7 +52,7 @@ use thalamus_harness::process_identity as identity;
 use crate::session_file::read_header as read_session_header;
 
 /// The one Pi release the adapter runs: its RPC, session, process and extension behaviour were
-/// measured (`.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`). The harness module
+/// measured. The harness module
 /// reads this constant for the version the bridge extension must report at admission.
 pub const PINNED_VERSION: &str = "1.3.0";
 /// Runtime qualified with the managed Pi release, not a moving PATH launcher.
@@ -1239,11 +1235,8 @@ fn settings_json(config: &HostConfig) -> serde_json::Value {
 /// cannot add hooks that run outside the bridge's model/tool refusal checks. The pinned
 /// 1.3.0 command uses `--mode rpc`, `--session-dir`, `--session-id`, `--extension`,
 /// `--no-skills`, `--no-prompt-templates`, `--no-context-files`, `--no-mcp`, `--no-approve`,
-/// `--offline`, `--provider` and `--model`; details are in
-/// `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1. Pi 1.3.0's CLI parser is
-/// unchanged from 1.1.0, and `--no-extensions` was re-measured to keep an auto-discovered
-/// extension from loading while the explicit `--extension` still loads
-/// (`.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`).
+/// `--offline`, `--provider` and `--model`. Pi 1.3.0 parses these flags as 1.1.0 did:
+/// `--no-extensions` blocks auto-discovered extensions without blocking the explicit `--extension`.
 fn pi_arguments(
     session_dir: &Path,
     session_id: &str,

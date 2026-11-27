@@ -38,7 +38,7 @@ fn block(kind: &str, mime: &str, bytes: &[u8]) -> Value {
     json!({"type": kind, "source": {"type": "base64", "media_type": mime, "data": encoded(bytes)}})
 }
 
-/// Upload `bytes` of type `mime` on `binding`'s session as Occipital does before a send:
+/// Upload `bytes` of type `mime` on `binding`'s session as a phone sender does before a send:
 /// begin, append and commit, the commit answering `committed` with the upload's digest,
 /// type and size. Returns the upload's id.
 pub(super) async fn upload(

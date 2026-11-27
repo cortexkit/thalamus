@@ -27,7 +27,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness pi-head remove --data <module data folder> --name <head>` | Unlist a head; a running module stops it. |
 | `ck-thalamus-harness pi-head list --data <module data folder>` | Print each listed head as one JSON line. |
 | `ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]` | Copy sessions another runner hosted into this module's store, with both modules stopped (§3.3). |
-| `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Requests an agent-session restore (§4). The running module refuses it as `unavailable` because agent streaming is off. |
+| `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Ask the running module to rebuild missing harness data from agent streams as an unscoped operator (§4). |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
 
 Exactly one command is accepted. The whole argument list is parsed first, so an
@@ -402,9 +402,10 @@ running it on the live store.
 
 The module declares `events_get` (query), described in
 [session events](harness-session-events.md#events_get). It also declares
-`agent_streams.restore` (mutate), which `restore-agents` calls. Other modules are
-refused `caller_forbidden`; the unscoped operator is refused `unavailable` because
-the module does not stream agent history.
+`agent_streams.restore` (mutate), which `restore-agents` calls. An unscoped operator
+can rebuild missing harness data from agent streams. Other callers are refused
+`caller_forbidden`; a restorer that is not running or cannot complete the request
+returns `unavailable`.
 
 `scenario.copy` (mutate) takes `{session}`, the native id of an idle session on the
 shared OpenCode 2 server. It admits the same unscoped operator as

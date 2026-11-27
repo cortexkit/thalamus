@@ -663,7 +663,7 @@ async fn real_claude_code_a_senders_message_names_it_when_it_starts() {
     let routed = rig.route_through_gateway().await;
     let binding = rig.binding("cc-live-senders");
     let mut session_plan = plan();
-    session_plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    session_plan["senders"] = json!([{"module": "phone-sender", "idle_start": true}]);
     routed.answer([
         answer("msg_senders_owner", "Owner answered.", None),
         answer("msg_senders_phone", "Phone answered.", None),
@@ -677,7 +677,7 @@ async fn real_claude_code_a_senders_message_names_it_when_it_starts() {
         .await;
     assert_eq!(ready["state"], "completed", "{ready}");
     let mut watch = Watch::live(&rig, &binding).await;
-    let phone = as_module(&binding, "occipital");
+    let phone = as_module(&binding, "phone-sender");
     let run = rig
         .start_run(
             &phone,
@@ -710,7 +710,7 @@ async fn real_claude_code_a_senders_message_names_it_when_it_starts() {
                 .await;
             let entry = &entries(&page)[0];
             if entry["row"]["role"] == "user" && entry.to_string().contains("phone words") {
-                assert_eq!(entry["row"]["sender"], "occipital", "{entry}");
+                assert_eq!(entry["row"]["sender"], "phone-sender", "{entry}");
                 named = Some(mid);
             }
         }
@@ -730,7 +730,7 @@ async fn real_claude_code_a_senders_message_names_it_when_it_starts() {
             json!({"from_mid": mid, "limit": 1}),
         )
         .await;
-    assert_eq!(entries(&raw)[0]["sender"], "occipital", "{raw}");
+    assert_eq!(entries(&raw)[0]["sender"], "phone-sender", "{raw}");
 }
 
 /// Kit case `message_senders_rows_name_their_sender`: a plan sender starts a run, then sends
@@ -744,7 +744,7 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
     let rig = Rig::start("real-claude-code-live-two-sends").await;
     let binding = rig.binding("cc-live-two-sends");
     let mut session_plan = plan();
-    session_plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    session_plan["senders"] = json!([{"module": "phone-sender", "idle_start": true}]);
     let ready = rig
         .turn(
             &binding,
@@ -754,7 +754,7 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
         .await;
     assert_eq!(ready["state"], "completed", "{ready}");
     let mut watch = Watch::live(&rig, &binding).await;
-    let phone = as_module(&binding, "occipital");
+    let phone = as_module(&binding, "phone-sender");
     let start = "[[script:cc-steer]] phone starts";
     let join = "phone joins the turn";
     let run = rig
@@ -812,7 +812,7 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
                 panic!("no started row holds {text:?} (joined: {joined}): {rows:#?}")
             });
         assert_eq!(row["row"]["role"], "user", "{row}");
-        assert_eq!(row["row"]["sender"], "occipital", "{row}");
+        assert_eq!(row["row"]["sender"], "phone-sender", "{row}");
         assert_eq!(row["row"]["client_message_id"], client, "{row}");
     }
     // The steer joined the turn as Claude Code's own mid-turn message, which the model got
@@ -847,7 +847,7 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
             .find(|entry| entry["mid"] == mid)
             .unwrap_or_else(|| panic!("no entry {mid}: {read}"));
         assert_eq!(entry["role"], "user", "{entry}");
-        assert_eq!(entry["sender"], "occipital", "{entry}");
+        assert_eq!(entry["sender"], "phone-sender", "{entry}");
         assert_eq!(entry["send_id"], "two-2", "{entry}");
         assert_eq!(entry["client_message_id"], "client-join", "{entry}");
         assert_eq!(
@@ -874,7 +874,7 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
         )
         .await;
     assert_eq!(entries(&raw)[0]["role"], "user", "{raw}");
-    assert_eq!(entries(&raw)[0]["sender"], "occipital", "{raw}");
+    assert_eq!(entries(&raw)[0]["sender"], "phone-sender", "{raw}");
 }
 
 /// A response cut mid-stream by an overload error, after some of its words streamed, is

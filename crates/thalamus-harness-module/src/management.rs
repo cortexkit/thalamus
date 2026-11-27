@@ -77,7 +77,7 @@ fn scope_owner<'de, D: serde::Deserializer<'de>>(
         owner = serde_json::json!({"kind":"reserved","module_id":module});
     }
     // Accept the short reserved:<module> spelling as well as the object form, then use
-    // SUBC's owner decoder to reject a direct local client's non-module identity.
+    // the daemon wire crate's owner decoder to reject a direct local client's non-module identity.
     let selector: subc_protocol::scope::ScopeSelector = serde_json::from_value(
         serde_json::json!({"owner":owner,"ref":"decode-owner","scope_epoch":1}),
     )

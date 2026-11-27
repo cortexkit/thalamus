@@ -1,4 +1,4 @@
-//! Exercise SUBC's placement safety checks on signed Mach-O module executables, using
+//! Exercise the daemon's placement safety checks on signed Mach-O module executables, using
 //! only the rig's private daemon, binary destination, staging folder and stores.
 use super::held_hosts::{active, live_opencode_servers};
 use super::staging_cases::{config, no_tools_plan};

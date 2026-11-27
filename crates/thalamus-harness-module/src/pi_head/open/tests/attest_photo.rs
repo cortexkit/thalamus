@@ -95,7 +95,7 @@ async fn real_pi_tag_read_answers_an_app_photo_message() {
     let mut pi = start_real_pi(&f).await;
     let runner = &f.endpoint.runner;
     let core = head_binding(&pi.session, "prefrontal-core");
-    let app = head_binding(&pi.session, "occipital");
+    let app = head_binding(&pi.session, PHONE_SENDER);
     let plan = with_person_sender(head_plan(true, false, true));
     let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
     call_as(
@@ -255,7 +255,7 @@ async fn real_pi_tag_read_answers_an_app_photo_message() {
 
     assert_eq!(tag_read["part"], 0, "{tag_read}");
     assert_eq!(tag_read["entry"]["client_message_id"], APP_MESSAGE_ID);
-    assert_eq!(tag_read["entry"]["sender"], "occipital");
+    assert_eq!(tag_read["entry"]["sender"], PHONE_SENDER);
     assert_eq!(
         tag_read["entry"]["message"]["message"]["content"][0]["text"], WORDS,
         "the tag read did not return the person's typed text: {tag_read}"

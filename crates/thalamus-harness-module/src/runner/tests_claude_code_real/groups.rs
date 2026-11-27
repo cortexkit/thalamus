@@ -528,7 +528,7 @@ async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_l
     let routed = rig.route_through_gateway().await;
     let binding = rig.binding("cc-marks");
     let mut session_plan = plan();
-    session_plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    session_plan["senders"] = json!([{"module": "phone-sender", "idle_start": true}]);
     let notice_send = json!({"prompt": "[[script:plain]] marked notice", "send_id": "marks-notice",
         "model": model(), "plan": session_plan, "notice": true, "client_message_id": "cmid-notice"});
     let sends = [
@@ -687,7 +687,7 @@ async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_l
     names(
         &refused(
             &rig,
-            &as_module(&binding, "occipital"),
+            &as_module(&binding, "phone-sender"),
             "session.send",
             json!({"prompt": "carried words", "send_id": "marks-both", "model": model(),
                 "speaks_for": {"agent_id": "agent-a"}, "notice": true, "delivery": ["idle_start"]}),
@@ -699,7 +699,7 @@ async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_l
     names(
         &refused(
             &rig,
-            &as_module(&binding, "occipital"),
+            &as_module(&binding, "phone-sender"),
             "session.send",
             json!({"prompt": "carried words", "send_id": "marks-carrier",
                 "speaks_for": {"agent_id": "agent-a"}, "delivery": ["idle_start"]}),
@@ -1101,7 +1101,7 @@ async fn real_claude_code_relays_user_commands_to_their_provider_and_never_to_cl
     assert_eq!(calls[0]["call_key"], key.as_str(), "{calls:?}");
     assert_eq!(calls[0]["arguments"]["input"], input, "{calls:?}");
     // Only the owner invokes a command or reads one.
-    let stranger = as_module(&binding, "hippocampus");
+    let stranger = as_module(&binding, "other-module");
     for (op, params) in [
         (
             "session.user_command",
@@ -1283,8 +1283,8 @@ async fn real_claude_code_a_successor_sender_retries_and_reads_its_predecessors_
     let rig = Rig::start("real-claude-code-succession").await;
     let binding = rig.binding("cc-succession");
     let mut succession = plan();
-    succession["senders"] = json!([{"module": "occipital", "idle_start": true},
-        {"module": "hippocampus", "idle_start": true, "succeeds": "occipital"}]);
+    succession["senders"] = json!([{"module": "phone-sender", "idle_start": true},
+        {"module": "other-module", "idle_start": true, "succeeds": "phone-sender"}]);
     let (_, status) = run_to_end(
         &rig,
         &binding,
@@ -1294,8 +1294,8 @@ async fn real_claude_code_a_successor_sender_retries_and_reads_its_predecessors_
     )
     .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let predecessor = as_module(&binding, "occipital");
-    let successor = as_module(&binding, "hippocampus");
+    let predecessor = as_module(&binding, "phone-sender");
+    let successor = as_module(&binding, "other-module");
     let original = json!({"prompt": "[[script:plain]] the predecessor's payload",
         "send_id": "succession-1", "delivery": ["idle_start"]});
     // A plan sender reads no run's status: the owner follows the run.
@@ -1372,8 +1372,8 @@ async fn real_claude_code_a_granted_interrupt_cancels_the_running_turn_for_its_m
     let rig = Rig::start("real-claude-code-interrupt").await;
     let binding = rig.binding("cc-interrupt");
     let mut granted = plan();
-    granted["senders"] = json!([{"module": "occipital", "idle_start": true, "interrupt": true}]);
-    let phone = as_module(&binding, "occipital");
+    granted["senders"] = json!([{"module": "phone-sender", "idle_start": true, "interrupt": true}]);
+    let phone = as_module(&binding, "phone-sender");
     let running = rig
         .start_run(
             &binding,

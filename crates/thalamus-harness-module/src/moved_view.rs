@@ -61,8 +61,7 @@ fn check(bytes: &[u8]) -> Result<Waiting, String> {
 
 /// The moved view waiting for `session`, if there is one.
 pub fn waiting(dir: &Path, session: &str) -> Result<Option<Waiting>, String> {
-    // A session whose name can't be a file name has no view waiting: [`put`] refuses
-    // such a name. Workers' names (`alfonso:bg_…`) are such names.
+    // A session name that cannot be used as a file name cannot have a pending moved view.
     let Ok(path) = file(dir, session) else {
         return Ok(None);
     };

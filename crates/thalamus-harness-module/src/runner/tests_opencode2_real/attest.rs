@@ -57,7 +57,7 @@ async fn exchange(
 /// Five user rows, each cited by the number shown on its own text: one with text only,
 /// one with a photo attached (the text is part 0, before the file), one with a skill
 /// whose text the model sees before the row's own (the row's text is part 1), and a
-/// person's text and a person's photo sent from their app through Occipital.
+/// person's text and photo sent from their app through a phone sender.
 ///
 /// OpenCode 2.3.0 writes a skill into a user row only for a prompt that attaches a skill
 /// its registry holds; a module-launched server finds no skill folders, so the skill row
@@ -74,7 +74,7 @@ async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
     let reference = binding.session_ref().unwrap();
     let mut managed = plan(&["aft", "prefrontal-core"]);
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-    // Occipital may start a turn on the idle session for the person, as the apps do.
+    // The phone sender may start a turn on the idle session for the person.
     managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
 
     // The skill row, in the shape OpenCode 2.3.0's prompt gives it: the skill's id and
@@ -137,8 +137,8 @@ async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    // The person's words arrive from their app through Occipital, with the app's own
-    // message id, as on a phone: the upload and the send are both Occipital's.
+    // The phone sender uploads the attachment and sends the person's words with the
+    // app's own message id.
     let mut phone = binding.clone();
     phone.principal = Some(subc_protocol::Principal::Reserved {
         module_id: "occipital".into(),
@@ -337,7 +337,7 @@ async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
         .await;
         let read: Value = serde_json::from_str(&read_reply).unwrap();
         assert_eq!(read["messages"][0], answer["entry"], "{case}: {read}");
-        // A person's message through the apps names Occipital as its sender and carries
+        // A message from the person's app names the phone sender and carries
         // the app's message id; the runner's own sends name the plan's sender and carry
         // none.
         let read_entry = &read["messages"][0];

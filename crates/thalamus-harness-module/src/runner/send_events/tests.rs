@@ -121,7 +121,7 @@ async fn flush(f: &Fixture, bus: &Capture) {
 
 #[tokio::test]
 async fn send_state_life_publishes_pending_active_finished_in_commit_order() {
-    let mut s = seed("occipital", "life", "pending", false).await;
+    let mut s = seed("phone-sender", "life", "pending", false).await;
     for state in ["active", "completed"] {
         s.run.state = state.into();
         s.f.runner
@@ -138,7 +138,7 @@ async fn send_state_life_publishes_pending_active_finished_in_commit_order() {
         let seq = index + 1;
         assert_eq!(
             notice.subject("acct1").unwrap(),
-            "ck.acct1.event.thalamus-harness.send_state.v1.occipital"
+            "ck.acct1.event.thalamus-harness.send_state.v1.phone-sender"
         );
         assert_eq!(
             notice.headers()["Nats-Msg-Id"],
@@ -515,7 +515,7 @@ async fn send_state_receipt_only_change_wakes_active_send_and_rollback_is_silent
 
 #[tokio::test]
 async fn send_state_republish_after_restart_keeps_the_same_message_id() {
-    let mut s = seed("occipital", "restart", "pending", false).await;
+    let mut s = seed("phone-sender", "restart", "pending", false).await;
     let bus = Capture::default();
     // Simulate an acknowledgement lost after the broker accepted the body.
     s.f.store.with_conn(|c|c.execute_batch("CREATE TRIGGER lose_ack BEFORE UPDATE OF published ON harness_fact_outbox BEGIN SELECT RAISE(ABORT,'lost acknowledgement'); END;")).unwrap();

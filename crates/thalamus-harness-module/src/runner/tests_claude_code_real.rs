@@ -942,9 +942,8 @@ fn as_module(binding: &super::Binding, module: &str) -> super::Binding {
     other
 }
 
-/// A worker plan naming `occipital` as a sender that may start a run, and the modules
-/// besides the owner that read the session: `occipital` (which reads its grant on
-/// `session.head`) and `hippocampus`, which only reads.
+/// A plan that lets the phone sender start a run and read its grant on `session.head`.
+/// The separate history reader can read the session but cannot send to it.
 fn head_plan() -> Value {
     let mut plan = plan();
     plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);

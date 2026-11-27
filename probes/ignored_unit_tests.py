@@ -1036,9 +1036,9 @@ LOCAL_HOST_BINARY = {
     "harness-llm-runner-conformance::live real_runner_conformance",
     "harness-llm-runner-conformance::live real_runner_preflight_spawn",
     # CK_SUBC_BIN and CK_BUS_BIN select test builds; CK_NATS_SERVER_BIN (or PATH)
-    # selects nats-server. CK_BUS_TESTKIT_REQUIRE=1 refuses missing prerequisites.
+    # selects nats-server. Missing prerequisites fail the test.
     # The kit starts isolated processes/state, never installed ck-* defaults or operator data.
-    # Separate workspace because testkit 0.1.0 links newer SUBC wire crates.
+    # Separate workspace to keep the testkit out of the production dependency graph.
     "harness-session-events-bus-smoke::bus session_events::live::tests::private_daemon_publication_smoke",
     # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 from `probes/opencode2/install.sh`, never
     # the operator's install. Readiness, auth, stop and failed-bridge refusal; the bridge token

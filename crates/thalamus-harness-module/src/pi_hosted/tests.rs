@@ -121,7 +121,7 @@ fn pi_on_demand_cli_refuses_a_reserved_journal_even_through_a_symlink() {
 /// A head name is also a folder and a file name: lowercase letters, digits, - and _.
 #[test]
 fn head_names_are_safe_folder_and_file_names() {
-    for good in ["antauth", "a", "0x", "head_2-b", &"a".repeat(40)] {
+    for good in ["example-head", "a", "0x", "head_2-b", &"a".repeat(40)] {
         assert!(valid_name(good), "{good}");
     }
     for bad in [

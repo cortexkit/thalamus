@@ -1,7 +1,6 @@
 //! The runner's compaction on real Claude Code 2.1.326: the model limits the host sizes a
 //! session's compaction by, the compaction marker the host has Claude Code write, and the
-//! module's gateway rendering every model request from the session's compaction view
-//! (`.cortexkit/internal-docs/designs/claude-code-compaction.md`, build step C): across a
+//! module's gateway rendering every model request from the session's compaction view across a
 //! marker, a module restart and a `--resume`, refusing what it can't render, and leaving a
 //! session whose plan names no compaction provider as it was.
 use super::*;

@@ -137,7 +137,7 @@ fn an_atomic_rewrite_keeps_the_other_entries() {
         .declare(a, "runner/a", "prefrontal-core", "runner-session")
         .unwrap();
     home.billing
-        .declare(b, "runner/b", "alfonso", "runner-session")
+        .declare(b, "runner/b", "example-owner", "runner-session")
         .unwrap();
     // The module restarts: a new host reads the file it finds.
     let again = Billing::new(&home.host_folder());
@@ -154,7 +154,7 @@ fn an_atomic_rewrite_keeps_the_other_entries() {
             .map(|root| (root["state"].clone(), root["owner_principal"].clone()))
     };
     assert_eq!(state(a), Some((json!("done"), json!("prefrontal-core"))));
-    assert_eq!(state(b), Some((json!("active"), json!("alfonso"))));
+    assert_eq!(state(b), Some((json!("active"), json!("example-owner"))));
     assert_eq!(state(c), Some((json!("active"), json!("prefrontal-core"))));
     assert_eq!(roots.len(), 3);
     let leftovers: Vec<_> = std::fs::read_dir(home.host_folder())

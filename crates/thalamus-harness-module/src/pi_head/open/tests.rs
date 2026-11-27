@@ -25,7 +25,7 @@ struct Source {
     senders: AtomicBool,
     /// Whether the plan subscribes Magic Context's `pre_user` hook (see `with_pre_user`).
     pre_user: AtomicBool,
-    /// Whether the plan also names `occipital`, the person's own sender (see
+    /// Whether the plan also names the phone sender acting for the person (see
     /// `with_person_sender`).
     person: AtomicBool,
     /// Whether the plan carries [`PLAN_CACHE`] as its `plan.cache`.
@@ -33,14 +33,15 @@ struct Source {
     plan_override: std::sync::OnceLock<Value>,
 }
 
-/// `plan` with `occipital` named as the person's own sender (llm-runner `call_yield`'s
-/// `person`), which may start a run, as the phone's module is.
+const PHONE_SENDER: &str = "phone-sender";
+
+/// Allow the phone sender to start a run and act for the person (`call_yield`'s `person`).
 fn with_person_sender(mut plan: Value) -> Value {
     use cortexkit_role_llm_runner::delivery_order::PlanSender;
     plan["senders"]
         .as_array_mut()
         .expect("the plan names senders")
-        .push(json!(PlanSender::new("occipital")
+        .push(json!(PlanSender::new(PHONE_SENDER)
             .with_idle_start()
             .with_person()));
     plan
@@ -8692,7 +8693,7 @@ async fn real_pi_tag_read_answers_a_person_message() {
     let session = pi.session.clone();
     let runner = f.endpoint.runner.clone();
     let core = head_binding(&session, "prefrontal-core");
-    let phone = head_binding(&session, "occipital");
+    let phone = head_binding(&session, PHONE_SENDER);
     let reference = core.session_ref().unwrap();
     let plan = with_person_sender(head_plan(true, false, true));
     let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
@@ -8789,7 +8790,7 @@ async fn real_pi_tag_read_answers_a_person_message() {
     .unwrap_or_else(|refusal| panic!("the tag read was refused: {refusal:?}"));
     assert_eq!(answer["entry"], person, "{answer}");
     assert_eq!(answer["entry"]["client_message_id"], "app-person-1");
-    assert_eq!(answer["entry"]["sender"], "occipital");
+    assert_eq!(answer["entry"]["sender"], PHONE_SENDER);
     assert_eq!(answer["part"], 0, "{answer}");
 }
 

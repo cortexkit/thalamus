@@ -34,11 +34,12 @@ fn plans() -> Value {
     })
 }
 
-/// The owner's session with a plan naming `occipital` (the phone) as a sender that may
-/// start runs, after one turn, and the phone's binding.
+const PHONE_SENDER: &str = "phone-sender";
+
+/// Run one turn with a plan that lets the phone sender start runs, then return its binding.
 async fn ready(rig: &Rig, binding: &super::super::Binding) -> super::super::Binding {
     let mut session_plan = plan();
-    session_plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    session_plan["senders"] = json!([{"module": PHONE_SENDER, "idle_start": true}]);
     let ready = rig
         .turn(
             binding,
@@ -47,7 +48,7 @@ async fn ready(rig: &Rig, binding: &super::super::Binding) -> super::super::Bind
         )
         .await;
     assert_eq!(ready["state"], "completed", "{ready}");
-    as_module(binding, "occipital")
+    as_module(binding, PHONE_SENDER)
 }
 
 /// The session's runs other than the one the setup turn ran. Stored send ids name
@@ -248,7 +249,7 @@ async fn real_claude_code_steer_during_a_tool_call_joins_after_its_result() {
         &binding,
         &receipt,
         TOOL_STEER,
-        "occipital",
+        PHONE_SENDER,
         "tool-steer",
         part,
     )
@@ -776,7 +777,7 @@ async fn queued_send_during_tool(delivery: Value, promote_now: bool) {
         &binding,
         &receipt,
         PROMOTED,
-        "occipital",
+        PHONE_SENDER,
         "queued",
         part,
     )

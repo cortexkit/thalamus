@@ -96,7 +96,7 @@ fn staging_restarts_with_an_on_demand_pi_session_missing_from_candidate_digests(
         record.plugin.protocols_in_use = [crate::pi_head::open::plugin_protocol()].into();
         record
     };
-    for head in ["agauth", "antauth"] {
+    for head in ["example-head", "second-head"] {
         let record = pi(&format!("pi-{head}"), head);
         compat.digests.insert(
             record.host_id.clone(),

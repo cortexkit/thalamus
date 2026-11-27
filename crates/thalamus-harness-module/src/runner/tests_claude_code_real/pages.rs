@@ -1,5 +1,5 @@
-//! Records the sample set `runner-pages-claude-code-v1`, which Occipital (the phone and
-//! desktop app reader) copies unchanged into its tests: what a reader is served of real
+//! Records the sample set `runner-pages-claude-code-v1` for phone and desktop history readers:
+//! what a reader is served of real
 //! Claude Code 2.1.318 sessions, one folder per case. Every folder holds the case's
 //! `session.read` pages (with display facts) and `session.history` pages (raw and display)
 //! in each media mode, the session's head, and the frames of a `session.subscribe` opened
@@ -821,7 +821,7 @@ fn unanswered_marks(page: &Value) -> Vec<(Value, Value)> {
     marks
 }
 
-/// Case 3: a photo and a file, each uploaded as Occipital uploads them and sent with a
+/// Case 3: a photo and a file, each uploaded by the phone sender and sent with a
 /// prompt, and the photo's bytes read back with `session.media_read`. Claude Code writes
 /// its note naming its saved copy of the photo into the session file, and neither the
 /// model's requests nor any recorded page holds it.
@@ -1198,8 +1198,8 @@ async fn legacy_upgrade(rig: &mut Rig) -> Case {
     case
 }
 
-/// Case 7: the module's `role.describe`, and `session.head` as the owner, as a sender the
-/// plan names (`occipital`) and as a reader it names (`hippocampus`).
+/// Case 7: `role.describe` and `session.head` as the owner, the phone sender and the
+/// history reader named in the plan.
 async fn describe_and_head(rig: &Rig, routed: &Routed) -> Case {
     let mut case = Case::open(rig, "07-describe-and-head", "cc-pages-head").await;
     let owner = case.owner();
@@ -1323,7 +1323,7 @@ async fn notices_and_marks(rig: &Rig, routed: &Routed) -> Case {
     case
 }
 
-/// Case 9: an Occipital-style send (from the plan's sender `occipital`, with a
+/// Case 9: a phone send (from the plan's sender, with a
 /// `client_message_id`) and a module's send (the owner's, with its `send_id`), both shown
 /// on the display facts of the messages they landed as.
 async fn client_and_send_ids(rig: &Rig, routed: &Routed) -> Case {

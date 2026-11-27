@@ -198,14 +198,10 @@ fn arguments_are_checked_before_anything_is_read() {
     assert!(parse(&["--data", "d", "--session", "s", "--from", "f", "--bad"]).is_err());
 }
 
-/// A session whose name can't be a file name, as a worker's `alfonso:bg_…` can't, has no
-/// view waiting and nothing to remove: a step on it goes on as for any session with none,
-/// never refusing the step.
+/// A session name that cannot be used as a file name has no view to read or remove.
 #[test]
 fn a_name_no_file_can_have_has_no_waiting_view() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(waiting(dir.path(), "alfonso:bg_0e85e87d0848bb6d")
-        .unwrap()
-        .is_none());
-    assert_eq!(remove(dir.path(), "alfonso:bg_0e85e87d0848bb6d"), Ok(()));
+    assert!(waiting(dir.path(), "worker:example").unwrap().is_none());
+    assert_eq!(remove(dir.path(), "worker:example"), Ok(()));
 }

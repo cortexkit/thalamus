@@ -629,7 +629,7 @@ mod relay {
         for outside in [
             "chatgpt:openai",
             "apikey:anthropic-platform",
-            "github_app:plex-alfonso",
+            "github_app:example-app",
             "no:such",
         ] {
             let id = json!({"credential_id": outside});

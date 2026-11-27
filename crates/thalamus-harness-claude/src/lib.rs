@@ -1,7 +1,5 @@
 //! Claude Code adapter for the harness module. It launches one isolated headless process per
-//! session, encodes Claude's stream-json protocol, and reads native session files;
-//! the version-specific launch and transcript requirements are recorded in
-//! `.cortexkit/internal-docs/investigations/harness-step3-claude-code.md`.
+//! session, encodes Claude Code's stream-json protocol, and reads native session files.
 //!
 //! Each part is its own module so the parts can be built and reviewed independently:
 //! `host` owns the process (argv, private settings, version check, process identity and the
