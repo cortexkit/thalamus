@@ -974,7 +974,7 @@ fn session_retention_deadlines_ignore_archive_and_anchor_none_at_run_end() {
     let policy =
         |keep, archive| FrozenPolicy::starter(RetentionPolicy::new(keep, archive, false, false));
     assert_eq!(
-        deadline(Some(2), None, None, 100, || unreachable!()),
+        deadline(Some(2), None, None, 100, || unreachable!()).map(|d| d.at),
         Some(2_100)
     );
     assert_eq!(
@@ -984,13 +984,15 @@ fn session_retention_deadlines_ignore_archive_and_anchor_none_at_run_end() {
             None,
             100,
             || unreachable!()
-        ),
+        )
+        .map(|d| d.at),
         Some(604_800_100)
     );
     assert_eq!(
         deadline(None, Some(&policy(Keep::none(), 0)), None, 100, || Some(
             222
-        )),
+        ))
+        .map(|d| d.at),
         Some(300_222)
     );
     assert_eq!(
@@ -1000,7 +1002,8 @@ fn session_retention_deadlines_ignore_archive_and_anchor_none_at_run_end() {
             None,
             100,
             || unreachable!()
-        ),
+        )
+        .map(|d| d.at),
         None
     );
     assert_eq!(
@@ -1010,7 +1013,8 @@ fn session_retention_deadlines_ignore_archive_and_anchor_none_at_run_end() {
             Some(Released::new(222, 222)),
             333,
             || unreachable!()
-        ),
+        )
+        .map(|d| d.at),
         Some(333)
     );
 }
@@ -1076,33 +1080,117 @@ async fn session_retention_tombstone_completes_release_while_host_cleanup_retrie
 
 const TEST_DAY_MS: u64 = 86_400_000;
 
-#[test]
-fn the_daemon_runner_obeys_the_test_retention_clock_only_with_test_support() {
-    use super::retention::TestClockRequest;
+fn clock_file_in_child(test_name: &str) -> Option<std::path::PathBuf> {
+    use super::retention::TEST_CLOCK_FILE_ENV;
 
     const CHILD: &str = "THALAMUS_RETENTION_CLOCK_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        // The clock path comes from the process environment at startup. Set it in a
-        // child so parallel tests in this process cannot pick it up.
-        let dir = tempfile::tempdir().unwrap();
-        let test_name = concat!(
-            "runner::tests::retention_tests::",
-            "the_daemon_runner_obeys_the_test_retention_clock_only_with_test_support"
-        );
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test_name])
-            .env(CHILD, "1")
-            .env(TestClockRequest::ENV, dir.path().join("retention-clock"))
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
+    if std::env::var_os(CHILD).is_some() {
+        return Some(std::env::var_os(TEST_CLOCK_FILE_ENV).unwrap().into());
     }
+    // Set the clock path in a child so parallel tests in this process cannot see it.
+    let dir = tempfile::tempdir().unwrap();
+    let (_, test_name) = test_name.split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name])
+        .env(CHILD, "1")
+        .env(TEST_CLOCK_FILE_ENV, dir.path().join("retention-clock"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+macro_rules! retention_clock_file {
+    ($name:ident) => {
+        clock_file_in_child(concat!(module_path!(), "::", stringify!($name)))
+    };
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_retention_advance_does_not_hide_another_sessions_adopted_host_turn() {
+    use crate::runner::tests::fakes::ProviderHandle;
+
+    let Some(path) =
+        retention_clock_file!(a_retention_advance_does_not_hide_another_sessions_adopted_host_turn)
+    else {
+        return;
+    };
+
+    let mut f = fixture();
+    f.runner = Runner::with_hosts(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        f.runner.hosts.clone(),
+        Some(Arc::new(ProviderHandle(f.provider.clone()))),
+    )
+    .unwrap();
+    f.host.serve(&f.runner);
+    let retained = owner();
+    let reply = start_policy_turn(&f, &retained, json!("none"), 0, "retained").await;
+    complete_policy_turn(&f, &retained, &reply).await;
+    let reference = retained.session_ref().unwrap();
+    let at_ms = crate::now().0 + 1;
+    std::fs::write(
+        &path,
+        json!({"offset_ms":TEST_DAY_MS,"sequence":1,"session_ref":reference,
+            "timeline":{reference:[{"at_ms":at_ms,"offset_ms":TEST_DAY_MS}]}})
+        .to_string(),
+    )
+    .unwrap();
+    wait_retention_advance(&f, &path, 1).await;
+    assert_policy_session_gone(&f, &retained).await;
+
+    let mut adopted = owner();
+    adopted.identity = BindIdentity::new(crate::opencode2::HARNESS, "adopted");
+    adopted.set_folder("/tmp/project");
+    let reference = adopted.session_ref().unwrap();
+    let earliest = crate::now().0;
+    f.call(
+        &adopted,
+        HOST_START_EXTENSION,
+        json!({"send_id":"start", "plan":worker_plan(),
+            "model":{"provider":"anthropic", "model":"claude-opus-5-5"}}),
+    )
+    .await
+    .unwrap();
+    f.call(
+        &adopted,
+        ops::SESSION_ADOPT,
+        json!({"send_id":"adopt", "plan":worker_plan()}),
+    )
+    .await
+    .unwrap();
+    let hosted_since = f.runner.session(&reference).unwrap().unwrap().hosted_since;
+    let host_created = crate::now().0;
+    f.host.push(json!({"id":"person-turn", "type":"user",
+        "time":{"created":host_created}, "text":"typed in the host"}));
+    f.observe(&reference).await;
+    assert!(
+        f.runner
+            .event_log(&reference)
+            .iter()
+            .any(|event| event["event"] == "run_started"),
+        "host turn stamped {host_created} did not start a run (hosted_since: {hosted_since:?})"
+    );
+    assert!((earliest..=host_created).contains(&hosted_since.unwrap()));
+}
+
+#[tokio::test]
+async fn the_daemon_runner_obeys_a_session_scoped_retention_clock_only_with_test_support() {
+    use super::retention::Deadline;
+
+    let Some(path) = retention_clock_file!(
+        the_daemon_runner_obeys_a_session_scoped_retention_clock_only_with_test_support
+    ) else {
+        return;
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
@@ -1116,46 +1204,70 @@ fn the_daemon_runner_obeys_the_test_retention_clock_only_with_test_support() {
         Arc::default(),
     )
     .unwrap();
-    let path = std::env::var_os(TestClockRequest::ENV).unwrap();
+    let at_ms = crate::now().0;
     std::fs::write(
-        path,
-        json!({"offset_ms":TEST_DAY_MS,"sequence":1,"session_ref":"not-yet-created"}).to_string(),
+        &path,
+        json!({"offset_ms":TEST_DAY_MS,"sequence":1,"session_ref":"addressed",
+            "timeline":{"addressed":[{"at_ms":at_ms,"offset_ms":TEST_DAY_MS}]}})
+        .to_string(),
     )
     .unwrap();
-    let expected_offset = if cfg!(feature = "test-support") {
-        TEST_DAY_MS
-    } else {
-        0
-    };
-    let earliest = crate::now().0 + expected_offset;
+    let deadline = Deadline::after(at_ms - 1, TEST_DAY_MS / 2);
+    assert_eq!(
+        runner.expiry_for("addressed", "lineage", Some(deadline)),
+        cfg!(feature = "test-support").then_some(deadline.at)
+    );
+    assert_eq!(runner.expiry_for("other", "lineage", Some(deadline)), None);
     let observed = runner.now();
-    let latest = crate::now().0 + expected_offset;
-    assert!(
-        (earliest..=latest).contains(&observed),
-        "daemon runner clock {observed} did not reflect the expected offset {expected_offset} ms (expected {earliest}..={latest})"
+    assert!((at_ms..=crate::now().0).contains(&observed));
+    runner.sweep().await;
+    assert_eq!(
+        path.with_extension("applied").exists(),
+        cfg!(feature = "test-support")
     );
 }
 
-fn request_retention_advance(f: &Fixture, binding: &Binding, by: u64) -> (std::path::PathBuf, u64) {
+#[cfg(feature = "test-support")]
+fn request_retention_advance(
+    f: &Fixture,
+    path: &std::path::Path,
+    binding: &Binding,
+    by: u64,
+) -> u64 {
     use std::sync::atomic::Ordering::SeqCst;
-    let path = f._dir.path().join("retention-clock");
-    let previous = super::retention::TestClockRequest::read(&path);
-    let sequence = previous.as_ref().map_or(1, |request| request.sequence + 1);
-    let offset = previous.as_ref().map_or(0, |request| request.offset_ms) + by;
-    f.clock.fetch_add(by, SeqCst);
-    std::fs::write(&path, json!({"offset_ms":offset,"sequence":sequence,"session_ref":binding.session_ref().unwrap()}).to_string()).unwrap();
-    (path, sequence)
+    let session_ref = binding.session_ref().unwrap();
+    let previous = std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .unwrap_or(Value::Null);
+    let sequence = previous["sequence"].as_u64().unwrap_or(0) + 1;
+    let offset = previous["offset_ms"].as_u64().unwrap_or(0) + by;
+    let mut advances = previous["timeline"][&session_ref]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let at_ms = f.clock.fetch_add(1, SeqCst) + 1;
+    advances.push(json!({"at_ms":at_ms,"offset_ms":offset}));
+    std::fs::write(
+        path,
+        json!({"offset_ms":offset,"sequence":sequence,"session_ref":session_ref,
+        "timeline":{session_ref:advances}})
+        .to_string(),
+    )
+    .unwrap();
+    sequence
 }
 
-async fn wait_retention_advance(f: &Fixture, request: (std::path::PathBuf, u64)) {
-    let (path, sequence) = request;
-    f.runner.sweep_inner(Some(&path)).await;
+#[cfg(feature = "test-support")]
+async fn wait_retention_advance(f: &Fixture, path: &std::path::Path, sequence: u64) {
+    f.runner.sweep().await;
     assert_eq!(
         std::fs::read_to_string(path.with_extension("applied")).unwrap(),
         sequence.to_string()
     );
 }
 
+#[cfg(feature = "test-support")]
 async fn start_policy_turn(
     f: &Fixture,
     binding: &Binding,
@@ -1170,6 +1282,7 @@ async fn start_policy_turn(
     reply
 }
 
+#[cfg(feature = "test-support")]
 async fn complete_policy_turn(f: &Fixture, binding: &Binding, reply: &Value) {
     f.host.answer(&f.host.only(), "done");
     assert_eq!(
@@ -1178,6 +1291,7 @@ async fn complete_policy_turn(f: &Fixture, binding: &Binding, reply: &Value) {
     );
 }
 
+#[cfg(feature = "test-support")]
 async fn assert_policy_session_gone(f: &Fixture, binding: &Binding) {
     for method in [ops::SESSION_HEAD, ops::SESSION_READ] {
         assert_eq!(
@@ -1187,15 +1301,21 @@ async fn assert_policy_session_gone(f: &Fixture, binding: &Binding) {
     }
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn session_retention_clock_waits_for_due_none_fallback_and_reader() {
     use std::sync::atomic::Ordering::SeqCst;
+    let Some(path) =
+        retention_clock_file!(session_retention_clock_waits_for_due_none_fallback_and_reader)
+    else {
+        return;
+    };
     let f = fixture();
     let binding = owner();
     let reply = start_policy_turn(&f, &binding, json!("none"), 0, "held").await;
     complete_policy_turn(&f, &binding, &reply).await;
     f.runner.sweep().await;
-    let request = request_retention_advance(&f, &binding, 300_001);
+    let sequence = request_retention_advance(&f, &path, &binding, 300_001);
     // Moving the clock alone leaves a live, readable record until the watcher runs.
     assert_eq!(
         f.call(&binding, ops::SESSION_HEAD, json!({}))
@@ -1204,18 +1324,24 @@ async fn session_retention_clock_waits_for_due_none_fallback_and_reader() {
         "completed"
     );
     f.host.retirement_reader_ready.store(false, SeqCst);
-    f.runner.sweep_inner(Some(&request.0)).await;
-    assert!(!request.0.with_extension("applied").exists());
+    f.runner.sweep().await;
+    assert!(!path.with_extension("applied").exists());
     f.call(&binding, ops::SESSION_READ, json!({}))
         .await
         .unwrap();
     f.host.retirement_reader_ready.store(true, SeqCst);
-    wait_retention_advance(&f, request).await;
+    wait_retention_advance(&f, &path, sequence).await;
     assert_policy_session_gone(&f, &binding).await;
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn session_retention_clock_preserves_archive_then_finishes_days_expiry() {
+    let Some(path) =
+        retention_clock_file!(session_retention_clock_preserves_archive_then_finishes_days_expiry)
+    else {
+        return;
+    };
     let f = fixture();
     let binding = owner();
     let reply = start_policy_turn(&f, &binding, json!({"days":2}), 1, "archived").await;
@@ -1225,24 +1351,33 @@ async fn session_retention_clock_preserves_archive_then_finishes_days_expiry() {
         .call(&binding, ops::SESSION_READ, params.clone())
         .await
         .unwrap();
-    wait_retention_advance(&f, request_retention_advance(&f, &binding, TEST_DAY_MS)).await;
+    let sequence = request_retention_advance(&f, &path, &binding, TEST_DAY_MS);
+    wait_retention_advance(&f, &path, sequence).await;
     assert_eq!(
         f.call(&binding, ops::SESSION_READ, params).await.unwrap(),
         before
     );
-    wait_retention_advance(&f, request_retention_advance(&f, &binding, TEST_DAY_MS + 1)).await;
+    let sequence = request_retention_advance(&f, &path, &binding, TEST_DAY_MS + 1);
+    wait_retention_advance(&f, &path, sequence).await;
     assert_policy_session_gone(&f, &binding).await;
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn session_retention_clock_defers_active_and_queued_then_counts_from_run_end() {
+    let Some(path) = retention_clock_file!(
+        session_retention_clock_defers_active_and_queued_then_counts_from_run_end
+    ) else {
+        return;
+    };
     let f = fixture();
     let binding = owner();
     let keep = json!({"days":1});
     let held = start_policy_turn(&f, &binding, keep.clone(), 0, "held").await;
     let queued = start_policy_turn(&f, &binding, keep, 0, "queued").await;
     assert_eq!(queued["state"], "pending");
-    wait_retention_advance(&f, request_retention_advance(&f, &binding, TEST_DAY_MS + 1)).await;
+    let sequence = request_retention_advance(&f, &path, &binding, TEST_DAY_MS + 1);
+    wait_retention_advance(&f, &path, sequence).await;
     assert_eq!(
         f.call(&binding, ops::SESSION_HEAD, json!({}))
             .await
@@ -1267,17 +1402,15 @@ async fn session_retention_clock_defers_active_and_queued_then_counts_from_run_e
     .await
     .expect("the queued send did not start after the held run finished");
     complete_policy_turn(&f, &binding, &json!({"run_id":queued_run})).await;
-    wait_retention_advance(&f, request_retention_advance(&f, &binding, TEST_DAY_MS / 2)).await;
+    let sequence = request_retention_advance(&f, &path, &binding, TEST_DAY_MS / 2);
+    wait_retention_advance(&f, &path, sequence).await;
     assert_eq!(
         f.call(&binding, ops::SESSION_HEAD, json!({}))
             .await
             .unwrap()["last_run_state"]["state"],
         "completed"
     );
-    wait_retention_advance(
-        &f,
-        request_retention_advance(&f, &binding, TEST_DAY_MS / 2 + 1),
-    )
-    .await;
+    let sequence = request_retention_advance(&f, &path, &binding, TEST_DAY_MS / 2 + 1);
+    wait_retention_advance(&f, &path, sequence).await;
     assert_policy_session_gone(&f, &binding).await;
 }

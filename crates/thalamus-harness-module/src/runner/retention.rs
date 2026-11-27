@@ -17,22 +17,55 @@ const DAY_MS: u64 = 86_400_000;
 const POLICY_RELEASE_REASON: &str = "policy_released";
 const POLICY_EXPIRY_REASON: &str = "policy_expired";
 
-/// One test clock advance. The watcher acknowledges it only after the addressed
-/// session has no due retirement work left at the new time.
 #[cfg(any(test, feature = "test-support"))]
+pub(super) const TEST_CLOCK_FILE_ENV: &str = "THALAMUS_TEST_RETENTION_CLOCK_FILE";
+
+/// The conformance adapter writes the latest request for the watcher to acknowledge.
+/// Its per-session timeline lets a fresh retention window ignore advances made before
+/// the activity that started it, without shifting the stored activity timestamp.
+#[cfg(feature = "test-support")]
 #[derive(Deserialize)]
 pub(super) struct TestClockRequest {
-    pub(super) offset_ms: u64,
+    offset_ms: u64,
     pub(super) sequence: u64,
     pub(super) session_ref: String,
+    #[serde(default)]
+    timeline: BTreeMap<String, Vec<TestClockAdvance>>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-impl TestClockRequest {
-    pub(super) const ENV: &str = "THALAMUS_TEST_RETENTION_CLOCK_FILE";
+#[cfg(feature = "test-support")]
+#[derive(Deserialize)]
+struct TestClockAdvance {
+    at_ms: u64,
+    offset_ms: u64,
+}
 
-    pub(super) fn read(path: &std::path::Path) -> Option<Self> {
+#[cfg(feature = "test-support")]
+impl TestClockRequest {
+    pub(super) fn path() -> Option<std::path::PathBuf> {
+        std::env::var_os(TEST_CLOCK_FILE_ENV).map(std::path::PathBuf::from)
+    }
+
+    fn read(path: &std::path::Path) -> Option<Self> {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    fn offset_since(&self, session_ref: &str, since: u64) -> u64 {
+        let Some(advances) = self.timeline.get(session_ref) else {
+            // A one-off request without a timeline can still advance its named session.
+            return if self.session_ref == session_ref {
+                self.offset_ms
+            } else {
+                0
+            };
+        };
+        let latest = advances.last().map_or(0, |advance| advance.offset_ms);
+        let at_start = advances
+            .iter()
+            .rev()
+            .find(|advance| advance.at_ms <= since)
+            .map_or(0, |advance| advance.offset_ms);
+        latest.saturating_sub(at_start)
     }
 
     pub(super) fn pending(path: &std::path::Path) -> Option<Self> {
@@ -44,7 +77,7 @@ impl TestClockRequest {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 impl Runner {
     pub(super) fn acknowledge_test_retention_clock(
         &self,
@@ -222,21 +255,58 @@ impl SessionRecord {
 
 /// The earliest due time, before the run, queue and reader checks. A fallback hold
 /// uses a terminal run's time, not the time of a later read or maintenance write.
+#[derive(Clone, Copy)]
+pub(super) struct Deadline {
+    pub(super) at: u64,
+    #[cfg(feature = "test-support")]
+    since: u64,
+}
+
+impl Deadline {
+    pub(super) fn after(since: u64, delay: u64) -> Self {
+        Self {
+            at: since.saturating_add(delay),
+            #[cfg(feature = "test-support")]
+            since,
+        }
+    }
+
+    /// When the watcher should visit on its wall clock. Expiry still reports `at`,
+    /// the original deadline calculated from stored activity.
+    pub(super) fn wall_due(self, _session_ref: &str) -> u64 {
+        #[cfg(feature = "test-support")]
+        if let Some(request) = TestClockRequest::path()
+            .as_deref()
+            .and_then(TestClockRequest::read)
+        {
+            return self
+                .at
+                .saturating_sub(request.offset_since(_session_ref, self.since));
+        }
+        self.at
+    }
+}
+
 pub(super) fn deadline(
     legacy: Option<u64>,
     frozen: Option<&FrozenPolicy>,
     released: Option<Released>,
     last_activity: u64,
     last_run_end: impl FnOnce() -> Option<u64>,
-) -> Option<u64> {
+) -> Option<Deadline> {
     if let Some(released) = released {
-        return Some(released.delete_after_ms.max(last_activity));
+        return Some(Deadline::after(
+            released.delete_after_ms.max(last_activity),
+            0,
+        ));
     }
     match frozen.map(|f| &f.policy.keep) {
-        Some(Keep::None) => last_run_end().map(|end| end.saturating_add(UNRELEASED_HOLD_MS)),
-        Some(Keep::Days { days }) => Some(last_activity.saturating_add(u64::from(*days) * DAY_MS)),
+        Some(Keep::None) => last_run_end().map(|end| Deadline::after(end, UNRELEASED_HOLD_MS)),
+        Some(Keep::Days { days }) => {
+            Some(Deadline::after(last_activity, u64::from(*days) * DAY_MS))
+        }
         Some(_) => None,
-        None => legacy.map(|seconds| last_activity.saturating_add(seconds.saturating_mul(1000))),
+        None => legacy.map(|seconds| Deadline::after(last_activity, seconds.saturating_mul(1000))),
     }
 }
 
@@ -263,7 +333,7 @@ impl Runner {
         policy: Option<&FrozenPolicy>,
         released: Option<cortexkit_role_llm_runner::session_retention::Released>,
         last_activity: u64,
-    ) -> Option<u64> {
+    ) -> Option<Deadline> {
         deadline(legacy, policy, released, last_activity, || {
             self.store
                 .snapshot(session_ref, |tx| {
@@ -279,10 +349,10 @@ impl Runner {
         &self,
         session_ref: &str,
         lineage: &str,
-        deadline: Option<u64>,
+        deadline: Option<Deadline>,
     ) -> Option<u64> {
-        let at = deadline?;
-        if self.now() < at {
+        let deadline = deadline?;
+        if self.now() < deadline.wall_due(session_ref) {
             return None;
         }
         if !self
@@ -314,7 +384,7 @@ impl Runner {
         }) {
             return None;
         }
-        Some(at)
+        Some(deadline.at)
     }
 
     /// Tombstone an expired lineage, then delete its transcript and every runner-held

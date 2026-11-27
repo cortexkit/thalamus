@@ -2279,23 +2279,8 @@ impl Runner {
         )
     }
 
-    // The daemon startup and standalone constructors must share the same clock: in
-    // test builds the watcher acknowledges clock advances against this clock.
     fn default_clock() -> Clock {
-        let time = || crate::now().0;
-        #[cfg(feature = "test-support")]
-        let time = {
-            let path =
-                std::env::var_os(retention::TestClockRequest::ENV).map(std::path::PathBuf::from);
-            move || {
-                let offset = path
-                    .as_deref()
-                    .and_then(retention::TestClockRequest::read)
-                    .map_or(0, |request| request.offset_ms);
-                time().saturating_add(offset)
-            }
-        };
-        Arc::new(time)
+        Arc::new(|| crate::now().0)
     }
 
     pub fn with_hosts_and_clock(

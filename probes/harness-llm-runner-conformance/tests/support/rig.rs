@@ -2631,14 +2631,38 @@ impl LlmRunnerSubject for Subject {
             .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
             .unwrap_or(Value::Null);
         let sequence = previous["sequence"].as_u64().unwrap_or(0).saturating_add(1);
-        let offset = previous["offset_ms"]
-            .as_u64()
+        let session_ref = native::session_ref(session)?;
+        let mut timeline = previous["timeline"].as_object().cloned().unwrap_or_default();
+        let advances = timeline
+            .entry(session_ref.clone())
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| error("retention clock timeline is not an array"))?;
+        let offset = advances.last()
+            .and_then(|advance| advance["offset_ms"].as_u64())
             .unwrap_or(0)
             .saturating_add(milliseconds);
+        let wall_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_millis() as u64)
+                .map_err(error)
+        };
+        // The runner stores activity in whole milliseconds. Give an advance made
+        // after a case's last observation a distinct timestamp from that activity.
+        let before = wall_ms()?;
+        let at_ms = loop {
+            let now = wall_ms()?;
+            if now > before {
+                break now;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        advances.push(json!({"at_ms":at_ms,"offset_ms":offset}));
         let staged = path.with_extension("next");
         json_file(
             &staged,
-            &json!({"offset_ms":offset,"sequence":sequence,"session_ref":native::session_ref(session)?}),
+            &json!({"offset_ms":offset,"sequence":sequence,"session_ref":session_ref,"timeline":timeline}),
         )?;
         std::fs::rename(staged, &path).map_err(error)?;
 

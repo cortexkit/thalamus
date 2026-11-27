@@ -3753,23 +3753,12 @@ impl Runner {
     /// [`SWEEP_PASS`] to catch anything the others missed. The first sweep after a start
     /// visits every session at once.
     pub async fn sweep(&self) {
-        #[cfg(any(test, feature = "test-support"))]
-        self.sweep_inner(
-            std::env::var_os(super::retention::TestClockRequest::ENV)
-                .as_deref()
-                .map(std::path::Path::new),
-        )
-        .await;
-        #[cfg(not(any(test, feature = "test-support")))]
-        self.sweep_inner().await;
-    }
-
-    pub(super) async fn sweep_inner(
-        &self,
-        #[cfg(any(test, feature = "test-support"))] clock: Option<&std::path::Path>,
-    ) {
-        #[cfg(any(test, feature = "test-support"))]
-        let advance = clock.and_then(super::retention::TestClockRequest::pending);
+        #[cfg(feature = "test-support")]
+        let clock = super::retention::TestClockRequest::path();
+        #[cfg(feature = "test-support")]
+        let advance = clock
+            .as_deref()
+            .and_then(super::retention::TestClockRequest::pending);
         if let Err(error) = self.store.scrub_landed_receipt_text() {
             tracing::warn!(target: "runner", %error, "landed receipt text conversion will retry on the next sweep");
         }
@@ -3865,7 +3854,7 @@ impl Runner {
                 visits.entry(session).or_insert(false);
             }
         }
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         if let Some(request) = &advance {
             visits.insert(request.session_ref.clone(), true);
         }
@@ -3903,8 +3892,8 @@ impl Runner {
         if backfilled {
             self.settle_media_backfill();
         }
-        #[cfg(any(test, feature = "test-support"))]
-        if let (Some(path), Some(request)) = (clock, advance) {
+        #[cfg(feature = "test-support")]
+        if let (Some(path), Some(request)) = (clock.as_deref(), advance) {
             if let Err(refusal) = self.acknowledge_test_retention_clock(path, &request) {
                 tracing::warn!(target: "runner", reason = %refusal.message, "retention clock acknowledgement will retry");
             }
@@ -4136,7 +4125,7 @@ impl Runner {
             );
         }
         if let Some(deadline) = deadline {
-            next = next.and(Next::At(Some(deadline)));
+            next = next.and(Next::At(Some(deadline.wall_due(session_ref))));
         }
         // `park_if_idle` stops an idle private host once the session has been quiet for
         // the idle wait; a host event since moves that time on, and an early visit only
