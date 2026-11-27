@@ -881,8 +881,9 @@ impl Endpoint {
                 // the request's run, and reads made while the request is in flight serve
                 // the prompt it carries. When the runner already stores the newest message
                 // the request carries, there is nothing to bring in and the OpenCode server
-                // is not asked. `fresh` is whether this request's pass found anything new.
-                let mut fresh = false;
+                // is not asked. The pass reads until it reaches what the runner stores, and
+                // OpenCode writes nothing to the session while this request waits for its
+                // answer, so the run's limits below count from what this pass stored.
                 // For a test that counts which model requests asked the module: each names
                 // the newest stored message it carries, and one asked again while the
                 // module is busy names the same.
@@ -896,7 +897,7 @@ impl Endpoint {
                 if step {
                     let newest = value["newest"].as_str().filter(|mid| !mid.is_empty());
                     if self.bring_in_needed(session, newest) {
-                        fresh = self.bring_in(session).await?;
+                        self.bring_in(session).await?;
                     }
                     phases.mark("bring_in");
                 }
@@ -1102,7 +1103,7 @@ impl Endpoint {
                         .await
                         .map_err(|_| "shim_unavailable")?;
                     if let Some(refused) = self
-                        .step_limits(reference, session, &mut surface, fresh)
+                        .step_limits(reference, &mut surface)
                         .await?
                     {
                         return Ok(json!({"managed": true, "refused": refused}));
@@ -1567,10 +1568,8 @@ impl Endpoint {
         newest.is_none_or(|mid| self.host.bring_in_needed(native, mid))
     }
 
-    /// Bring session `native`'s new messages in, answering whether the pass handed the
-    /// runner anything (new or changed messages, or an undo), so a request's limits can
-    /// skip a second pass when the first found nothing.
-    async fn bring_in(&self, native: &str) -> Result<bool, &'static str> {
+    /// Bring session `native`'s new messages in before a model request is answered.
+    async fn bring_in(&self, native: &str) -> Result<(), &'static str> {
         #[cfg(test)]
         {
             *STEP_PASSES
@@ -1582,6 +1581,7 @@ impl Endpoint {
         self.host
             .bring_in(native)
             .await
+            .map(|_| ())
             .map_err(|error| bring_in_failure(&error))
     }
 
@@ -1679,22 +1679,14 @@ impl Endpoint {
     async fn step_limits(
         &self,
         reference: &str,
-        session: &str,
         surface: &mut Value,
-        fresh: bool,
     ) -> Result<Option<&'static str>, &'static str> {
-        let mut limits = self
+        // The step count and the output cut are both read from the run's stored answers,
+        // which the request's own pass brought in before this.
+        let limits = self
             .runner
             .step_limits(reference)
             .map_err(|_| "shim_unavailable")?;
-        // The step count and the output cut are both read from the run's stored answers.
-        if fresh && (limits["max_steps"].is_u64() || limits["max_output_tokens"].is_u64()) {
-            self.bring_in(session).await?;
-            limits = self
-                .runner
-                .step_limits(reference)
-                .map_err(|_| "shim_unavailable")?;
-        }
         if limits.as_object().is_none_or(|limits| limits.is_empty()) {
             return Ok(None);
         }

@@ -80,6 +80,12 @@ async fn opencode2_server_cost_by_concurrent_capped_sessions() {
         };
         let windows: usize = natives.iter().map(|native| window_requests(native)).sum();
         let steps = n * 7;
+        // A step brings the session in at most once: its run limits count from what that
+        // pass stored.
+        assert!(
+            step_passes <= steps as u64,
+            "{step_passes} step passes for {steps} steps"
+        );
         println!(
             "LOAD sessions={n} steps={steps} wall_ms={wall_ms} server_cpu_ms={server_ms} \
              server_cpu_share={:.2} server_cpu_per_step_ms={} turn_p50_ms={} turn_p95_ms={} \

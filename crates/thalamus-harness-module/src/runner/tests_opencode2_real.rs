@@ -6423,9 +6423,9 @@ async fn real_opencode2_reads_on_an_idle_session_cost_a_few_messages() {
 }
 
 /// A model request whose newest message the runner already stores asks the server
-/// nothing before its step is answered: neither the step's own pass nor its run limits'
-/// second one runs, though the run has a step limit. A request whose newest message the
-/// runner doesn't store yet brings the session's messages in first, as before.
+/// nothing before its step is answered, though its run has a step limit. A request whose
+/// newest message the runner doesn't store yet brings the session's messages in first, as
+/// before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_step_with_nothing_new_asks_the_server_nothing() {
