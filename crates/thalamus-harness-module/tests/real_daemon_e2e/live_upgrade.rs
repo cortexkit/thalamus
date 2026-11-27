@@ -7,6 +7,9 @@ use std::{
 use thalamus_harness::{process_identity::read_identity, test_support::write_executable};
 
 const SESSION: &str = "daemon-upgrade-session";
+const MODULE_START: &str = "harness module starting";
+const KEEPS_HOSTS: &str = "a restart keeps this module's hosts";
+const STOPS_HOSTS: &str = "a restart stops this module's hosts";
 
 fn upgrade_tools() -> (PathBuf, PathBuf) {
     if let (Some(daemon), Some(ck)) = (
@@ -75,6 +78,10 @@ fn upgrade_logs(data: &Path) -> Vec<String> {
                 line.contains("upgrad")
                     || line.contains("resum")
                     || line.contains("control connection")
+                    || line.contains(MODULE_START)
+                    || line.contains(KEEPS_HOSTS)
+                    || line.contains(STOPS_HOSTS)
+                    || line.contains("stopping row=")
             })
             .map(str::to_owned)
             .collect::<Vec<_>>()
@@ -233,6 +240,16 @@ async fn baseline(path: &Path, evidence: &Path) -> Value {
 #[tokio::test]
 #[ignore = "requires the pinned Linux daemon with test-support and its ck operator CLI"]
 async fn real_daemon_in_place_upgrade_resumes_runner_process_and_session() {
+    in_place_upgrade(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Linux daemon 0.54.3 or newer with test-support and its ck operator CLI"]
+async fn real_daemon_in_place_upgrade_resumes_runner_with_containment_carry() {
+    in_place_upgrade(true).await;
+}
+
+async fn in_place_upgrade(carry_containment: bool) {
     // The daemon publishes a Unix rendezvous socket under this root. Keep the path
     // short enough for sockaddr_un even on builders with a long temporary directory.
     let scratch = tempfile::Builder::new().prefix("tu-").tempdir().unwrap();
@@ -257,6 +274,11 @@ async fn real_daemon_in_place_upgrade_resumes_runner_process_and_session() {
     std::fs::write(&approval, "approve\n".repeat(16)).unwrap();
     let harness_config = root.join("harness-config.json");
     std::fs::write(&harness_config, br#"{"format":2}"#).unwrap();
+    std::fs::write(
+        config.join("thalamus-harness.jsonc"),
+        json!({"carry_containment":carry_containment}).to_string(),
+    )
+    .unwrap();
     let vault_evidence = root.join("vault.json");
     let core_evidence = root.join("core.json");
     std::fs::write(config.join("subc.jsonc"), json!({
@@ -264,6 +286,7 @@ async fn real_daemon_in_place_upgrade_resumes_runner_process_and_session() {
         "privileged_operator_prompt":"log",
         "modules": {
             MODULE_ID:{"program":binary,"reserved":true,"registration_channel":true,"args":[],
+                "carry_containment":carry_containment,
                 "env":{"THALAMUS_HARNESS_CONFIG":harness_config,"XDG_CONFIG_HOME":root.join("config"),"XDG_DATA_HOME":data,"HOME":home}},
             "claustrum":{"program":fixture,"reserved":true,"env":{"FIXTURE_EVIDENCE":vault_evidence,
                 "FIXTURE_VAULT_STATE":root.join("vault-state.json")}},
@@ -357,7 +380,12 @@ async fn real_daemon_in_place_upgrade_resumes_runner_process_and_session() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     let upgraded = cli(&["daemon", "upgrade", "--in-place"]);
-    assert_eq!(upgraded["outcome"], "upgraded", "{upgraded}");
+    assert_eq!(
+        upgraded["outcome"],
+        "upgraded",
+        "{upgraded}; {:?}",
+        upgrade_logs(&data)
+    );
     let described = cli(&["daemon"]);
     let report = &described["counters"]["last_upgrade"];
     assert_eq!(report["attempt_id"], upgraded["attempt_id"], "{report}");
@@ -375,4 +403,26 @@ async fn real_daemon_in_place_upgrade_resumes_runner_process_and_session() {
     assert_eq!(registered_pid(&connection_path).await, pid);
     assert_eq!(read_identity(pid).unwrap(), Some(before));
     assert_eq!(baseline(&connection_path, &core_evidence).await, initial);
+
+    let logs = upgrade_logs(&data);
+    let carry_message = if carry_containment {
+        KEEPS_HOSTS
+    } else {
+        STOPS_HOSTS
+    };
+    assert!(
+        logs.iter().any(|line| line.contains(carry_message)),
+        "module did not load carry_containment={carry_containment}: {logs:#?}"
+    );
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains(MODULE_START))
+            .count(),
+        1,
+        "expected exactly one module start: {logs:#?}"
+    );
+    assert!(
+        !logs.iter().any(|line| line.contains("stopping row=")),
+        "module took a stop path during the upgrade: {logs:#?}"
+    );
 }

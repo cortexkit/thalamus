@@ -99,7 +99,7 @@ grep -E 'Summary' $T/daemon | tail -1
 # This case opts in through test-support; leave the ordinary integration slice on the shipping surface.
 THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked -p thalamus-harness-module --features test-support \
   --test real_daemon_e2e --run-ignored only \
-  -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session)' >$T/daemon-upgrade 2>&1 \
+  -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session) | test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_with_containment_carry)' >$T/daemon-upgrade 2>&1 \
   || { grep -E 'FAIL|Summary' $T/daemon-upgrade | tail; fail "real-daemon in-place upgrade" $T/daemon-upgrade; }
 grep -E 'Summary' $T/daemon-upgrade | tail -1
 step "real-daemon suite passed"

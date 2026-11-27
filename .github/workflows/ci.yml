@@ -171,7 +171,8 @@ jobs:
         run: >-
           cargo nextest run --locked -p thalamus-harness-module --features test-support
           --test real_daemon_e2e --run-ignored only
-          -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session)'
+          -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session)
+          | test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_with_containment_carry)'
 
       # A revision pin resolves for as long as the object exists upstream, and an upstream
       # that rewrites history takes it away without anything here going red: every machine
