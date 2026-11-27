@@ -1,26 +1,9 @@
-//! `session-rows`: every row of a session on the module's OpenCode 2 server, in the
-//! server's order, as JSON lines `{"id", "number", "compaction"}`. `number` is the row's
-//! transcript number when it is an entry, counted from 1 by the same rule the runner
-//! numbers entries with, and is absent otherwise; `compaction` is `true` on OpenCode's
-//! compaction marker rows. A compaction provider joins this list with its own records of
-//! a session's earlier rows when the session moves onto the runner, since OpenCode keeps
-//! each message's id when it imports a session.
-//!
-//! With `--head`, it prints one line instead: the session's model, the facts the runner
-//! sends its compaction provider at Setup (the model's context window, the output
-//! reserve and the provider rules), and the cursor of its newest entry (`newest`:
-//! number, message id and the entry checksum the runner computes), read from the same
-//! server the runner reads them from.
-//!
-//! `ck-thalamus-harness session-rows --holder <record> --session <id> [--head]` reads
-//! through the server's holder: `<record>` is its holder record
-//! (`holders/opencode2.json` in the module's data folder), and the holder's secret beside it
-//! proves this command to the holder, which grants it reads, never changes, for as long as
-//! the command runs. The command never learns the server's own address or password. The
-//! holder runs while its server does, with the module running or not.
+//! `session-rows` reads saved session data offline. The old forms connected to the
+//! OpenCode 2 server through the process that keeps it running (the holder). They are
+//! refused because the holder's credentials are private to the module.
 //!
 //! `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]`
-//! reads a Pi session's journal read-only instead, best a stopped copy, and lists its
+//! reads a Pi session's journal read-only, best a stopped copy, and lists its
 //! active branch from the root to the leaf in the shape Magic Context's move-in reads:
 //! `{"mid", "entry", "pi": {"type", "role", "has_tool_call_id"}}`. `mid` is the journal
 //! entry's id and `pi.type` its `type`; only message, custom message and branch summary
@@ -34,44 +17,28 @@
 //! with that model's provider rules; a journal holds no context window, which the head
 //! reports when it attaches.
 //!
-//! `ck-thalamus-harness session-rows --rows <rows.jsonl>` lists a moved session from the
-//! rows file a move saved (one message per line, oldest first, as the server's API serves
-//! them; [`crate::moved_rows`]) instead of from a server, with the same lines the server
-//! source gives for the same rows. The file is read as a stream. With `--head` it also
-//! needs the session's model and folder, which the file doesn't hold, and that model's
-//! limits: `--head --holder <record> --model <provider>/<id> --directory <folder>`, where
-//! the holder is asked only for the folder's model list.
+//! `ck-thalamus-harness session-rows --rows <rows.jsonl>` streams the rows a move saved
+//! from an OpenCode 2 session (one message per line, oldest first; [`crate::moved_rows`]).
+//! It prints one JSON object with `id` per row. Entries have a `number`, counted from 1
+//! by the same rule the runner uses, and compaction markers have `compaction: true`.
+//! A compaction provider can join the list to its records of earlier rows because
+//! OpenCode keeps a message's id when it imports a session.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use thalamus_harness_opencode::v2::Client;
 
 pub const SUBCOMMAND: &str = "session-rows";
 
-/// Rows read per page from the server.
-const PAGE: u32 = 200;
-
 #[derive(Debug, PartialEq, Eq)]
 enum Source {
-    /// The module's OpenCode 2 server, through the holder whose record this is.
-    Server(PathBuf),
+    /// A legacy holder-backed invocation. Recognized so it can be refused explicitly.
+    Holder,
     /// A Pi session's journal file.
     PiJournal(PathBuf),
-    /// A moved OpenCode 2 session's rows file, and with `--head` where its model's limits
-    /// are read.
-    Rows { file: PathBuf, head: Option<HeadOf> },
-}
-
-/// What `--head` needs besides a rows file: the server's holder record, to read the model
-/// list through, and the session's model (provider and id) and folder.
-#[derive(Debug, PartialEq, Eq)]
-struct HeadOf {
-    holder: PathBuf,
-    provider: String,
-    model: String,
-    directory: String,
+    /// A moved OpenCode 2 session's rows file.
+    Rows(PathBuf),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,7 +50,7 @@ struct Args {
 }
 
 fn parse(args: Vec<OsString>) -> Result<Args, String> {
-    let mut attach = None;
+    let mut holder = None;
     let mut file = None;
     let mut rows = None;
     let mut model: Option<String> = None;
@@ -99,9 +66,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
                 .ok_or(format!("{name} requires a value"))
         };
         match arg.to_str() {
-            Some("--holder") if attach.is_none() => {
-                attach = Some(PathBuf::from(value("--holder", &mut args)?))
-            }
+            Some("--holder") if holder.is_none() => holder = Some(value("--holder", &mut args)?),
             Some("--file") if file.is_none() => {
                 file = Some(PathBuf::from(value("--file", &mut args)?))
             }
@@ -147,35 +112,22 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
                     .into(),
             );
         }
-        let head_of = match (head, attach, model, directory) {
-            (false, None, None, None) => None,
+        let source = match (head, holder, model, directory) {
+            (false, None, None, None) => Source::Rows(rows),
             (false, _, _, _) => {
-                return Err("--holder, --model and --directory go with --rows only for --head".into())
+                return Err("plain --rows takes no other options".into());
             }
-            (true, Some(holder), Some(model), Some(directory)) => {
-                let (provider, model) = model
+            (true, Some(_), Some(model), Some(_)) => {
+                model
                     .split_once('/')
                     .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
                     .ok_or("--model is <provider>/<id>")?;
-                Some(HeadOf {
-                    holder,
-                    provider: provider.to_owned(),
-                    model: model.to_owned(),
-                    directory,
-                })
+                Source::Holder
             }
-            (true, _, _, _) => {
-                return Err(
-                    "--rows with --head needs --holder <record>, --model <provider>/<id> and --directory <folder>"
-                        .into(),
-                )
-            }
+            (true, _, _, _) => return Err("plain --rows does not support --head".into()),
         };
         return Ok(Args {
-            source: Source::Rows {
-                file: rows,
-                head: head_of,
-            },
+            source,
             session: None,
             head,
         });
@@ -183,14 +135,16 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
     if model.is_some() || directory.is_some() {
         return Err("--model and --directory go only with --rows".into());
     }
-    let source = match (harness.as_deref(), attach, file) {
-        (None | Some(crate::opencode2::HARNESS), Some(attach), None) => Source::Server(attach),
+    let source = match (harness.as_deref(), holder, file) {
+        (None | Some(crate::opencode2::HARNESS), Some(_), None) => Source::Holder,
         (Some("pi"), None, Some(file)) => Source::PiJournal(file),
         (Some("pi"), _, _) => {
             return Err("--harness pi reads --file <journal>, not --holder".into())
         }
         (None | Some(crate::opencode2::HARNESS), _, _) => {
-            return Err("--holder <record> is required, without --file".into())
+            return Err(
+                "use --rows <rows.jsonl> or --harness pi --file <journal> --session <id>".into(),
+            )
         }
         (Some(other), _, _) => return Err(format!("unknown harness: {other}")),
     };
@@ -278,13 +232,6 @@ fn pi_rows(file: &std::path::Path, session: &str) -> Result<Vec<Value>, String> 
     Ok(rows)
 }
 
-/// The list's line for each of `rows`, oldest first: entries are numbered from 1 in
-/// order, by the rule the runner stores them with.
-fn lines(rows: &[Value]) -> Vec<Value> {
-    let mut number = 0u64;
-    rows.iter().map(|row| line(row, &mut number)).collect()
-}
-
 /// The list's line for `row`, given `number`, the number of the entry before it, which
 /// it advances when `row` is an entry.
 fn line(row: &Value, number: &mut u64) -> Value {
@@ -299,148 +246,25 @@ fn line(row: &Value, number: &mut u64) -> Value {
     line
 }
 
-/// The cursor of the newest entry of a session's `rows`, oldest first, mapped and
-/// numbered as the runner maps a session it has just taken over. The rows are read one
-/// at a time and only the newest entry is kept: its parts are numbered from one above
-/// the numbered parts of every entry before it, which is what numbering the whole session
-/// by position gives it.
-fn newest_cursor<R: std::borrow::Borrow<Value>>(
-    rows: impl IntoIterator<Item = Result<R, String>>,
-) -> Result<Option<cortexkit_role_compaction::read::Cursor>, String> {
-    let known = crate::neutral::Known::default();
-    let mut ordinal = 0u64;
-    let mut numbered = 0u64;
-    let mut newest = None;
-    for (index, row) in rows.into_iter().enumerate() {
-        let row = row?;
-        let entry = crate::neutral::opencode2::entry(index, row.borrow(), ordinal + 1, &known)
-            .map_err(|unreadable| {
-                format!(
-                    "message {} can't be read as an entry: {}",
-                    unreadable.message, unreadable.reason
-                )
-            })?;
-        if let Some(entry) = entry {
-            ordinal += 1;
-            let before = numbered;
-            numbered += crate::neutral::numbered_parts(&entry);
-            newest = Some((entry, before));
-        }
-    }
-    Ok(newest.map(|(entry, before)| {
-        let mut one = [entry];
-        crate::neutral::number(before, &mut one);
-        let [entry] = one;
-        cortexkit_role_compaction::read::Cursor::new(entry.ordinal, entry.mid, entry.digest)
-    }))
-}
-
-/// The `--head` line for session `info` (the server's session record), given the models
-/// the server offers in the session's folder and the session's `rows`, oldest first: its
-/// model, that model's context window, the reserve the runner keeps for the reply (as
-/// Setup reports it), the provider rules, and the cursor of its newest entry. The entries
-/// are mapped and numbered as the runner maps a session it has just taken over, so
-/// the checksum is the one the runner checks when it installs a compaction provider's
-/// first view of the moved session (the view names the newest entry it covers).
-fn head(info: &Value, models: &[Value], rows: &[Value]) -> Result<Value, String> {
-    head_line(info, models, newest_cursor(rows.iter().map(Ok))?)
-}
-
-/// The `--head` line for session `info`, given the models the server offers in its folder
-/// and its `newest` entry's cursor.
-fn head_line(
-    info: &Value,
-    models: &[Value],
-    newest: Option<cortexkit_role_compaction::read::Cursor>,
-) -> Result<Value, String> {
-    let provider = info["model"]["providerID"]
-        .as_str()
-        .ok_or("the session names no model")?;
-    let id = info["model"]["id"]
-        .as_str()
-        .ok_or("the session names no model")?;
-    let listed = models
-        .iter()
-        .find(|model| {
-            model["providerID"] == provider && (model["id"] == id || model["modelID"] == id)
-        })
-        .ok_or_else(|| {
-            format!("the server offers no model {provider}/{id} in the session's folder")
-        })?;
-    let (Some(context_window), Some(output_limit)) = (
-        listed["limit"]["context"].as_u64(),
-        listed["limit"]["output"].as_u64(),
-    ) else {
-        return Err(format!("the server lists no limits for {provider}/{id}"));
-    };
-    let output_reserve = crate::runner::compaction::output_reserve(context_window, output_limit);
-    let model = cortexkit_role_compaction::setup::ModelRef::new(provider, id);
-    Ok(json!({
-        "model": model,
-        "context_window": context_window,
-        "output_reserve": output_reserve,
-        "rules": crate::neutral::setup::rules(&model),
-        "newest": newest,
-    }))
-}
-
-/// Offline commands cannot attest as the module to read its private vault space.
-async fn client(
-    _record: &std::path::Path,
-) -> Result<(Client, crate::holder::client::ReadGrantConnection), String> {
-    Err("the holder's secret now lives in the module's vault space; read rows from a private copy of the server's store using the saved-rows source instead".into())
-}
-
-async fn read(args: &Args) -> Result<Vec<Value>, String> {
-    let session = args.session.as_deref().unwrap_or_default();
-    let attach = match &args.source {
-        Source::Server(attach) => attach,
+fn read(args: &Args) -> Result<Vec<Value>, String> {
+    match &args.source {
+        Source::Holder => Err("the holder's secret now lives in the module's vault space; read rows from a private copy of the server's store using the saved-rows source instead".into()),
         Source::PiJournal(file) => {
+            let session = args.session.as_deref().unwrap_or_default();
             let rows = pi_rows(file, session)?;
-            return if args.head {
+            if args.head {
                 Ok(vec![pi_head(&rows)?])
             } else {
                 Ok(pi_lines(&rows))
-            };
+            }
         }
-        Source::Rows { file, head: None } => {
+        Source::Rows(file) => {
             let mut number = 0u64;
-            return file_rows(file)?
+            file_rows(file)?
                 .map(|row| Ok(line(&row?, &mut number)))
-                .collect();
+                .collect()
         }
-        Source::Rows {
-            file,
-            head: Some(of),
-        } => {
-            let (client, _grant) = client(&of.holder).await?;
-            let newest = newest_cursor(file_rows(file)?)?;
-            let models = client
-                .models(&of.directory)
-                .await
-                .map_err(|error| error.to_string())?;
-            let info = json!({"model": {"providerID": of.provider, "id": of.model}});
-            return Ok(vec![head_line(&info, &models, newest)?]);
-        }
-    };
-    let (client, _grant) = client(attach).await?;
-    let rows = rows(&client, session).await?;
-    if args.head {
-        let info = client
-            .session(session)
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or("the server holds no such session")?;
-        let directory = info["location"]["directory"]
-            .as_str()
-            .ok_or("the session has no folder")?;
-        let models = client
-            .models(directory)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(vec![head(&info, &models, &rows)?]);
     }
-    Ok(lines(&rows))
 }
 
 /// The rows of the rows file `file`, oldest first, read one at a time.
@@ -449,23 +273,6 @@ fn file_rows(
 ) -> Result<impl Iterator<Item = Result<Value, String>>, String> {
     let mut lines = crate::moved_rows::Lines::open(file)?;
     Ok(std::iter::from_fn(move || lines.next_row().transpose()))
-}
-
-/// Every row of `session`, oldest first.
-async fn rows(client: &Client, session: &str) -> Result<Vec<Value>, String> {
-    let mut all = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let (rows, cursors) = client
-            .messages(session, "asc", cursor.as_deref(), PAGE)
-            .await
-            .map_err(|error| error.to_string())?;
-        all.extend(rows);
-        match cursors["next"].as_str() {
-            Some(next) => cursor = Some(next.to_owned()),
-            None => return Ok(all),
-        }
-    }
 }
 
 /// Run the subcommand; answers the process exit code.
@@ -477,12 +284,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             return 2;
         }
     };
-    let read = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())
-        .and_then(|runtime| runtime.block_on(read(&args)));
-    match read {
+    match read(&args) {
         Ok(lines) => {
             for line in lines {
                 println!("{line}");
@@ -500,8 +302,8 @@ pub fn run(args: Vec<OsString>) -> i32 {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn holder_sources_refuse_before_reading_files_or_requesting_a_grant() {
+    #[test]
+    fn holder_sources_refuse_before_reading_files_or_requesting_a_grant() {
         for args in [
             vec!["--holder", "/missing/holder.json", "--session", "one"],
             vec![
@@ -517,7 +319,7 @@ mod tests {
             ],
         ] {
             let args = parse(args.into_iter().map(OsString::from).collect()).unwrap();
-            let error = read(&args).await.unwrap_err();
+            let error = read(&args).unwrap_err();
             assert!(error.contains("secret now lives in the module's vault space"));
             assert!(error.contains("private copy of the server's store"));
         }
@@ -534,8 +336,11 @@ mod tests {
             json!({"id": "b1", "type": "shell", "metadata": {"background": true}}),
             json!({"id": "a2", "type": "assistant"}),
         ];
+        let mut number = 0;
         assert_eq!(
-            lines(&rows),
+            rows.iter()
+                .map(|row| line(row, &mut number))
+                .collect::<Vec<_>>(),
             [
                 json!({"id": "u1", "number": 1}),
                 json!({"id": "a1", "number": 2}),
@@ -549,44 +354,12 @@ mod tests {
     }
 
     #[test]
-    fn head_names_the_sessions_model_its_limits_and_rules() {
-        let info = json!({"model": {"providerID": "anthropic", "id": "claude-opus-5-5"}});
-        let models = [
-            json!({"providerID": "anthropic", "id": "claude-sonnet-5-5",
-                "limit": {"context": 200_000, "output": 64_000}}),
-            json!({"providerID": "anthropic", "id": "claude-opus-5-5",
-                "limit": {"context": 1_000_000, "output": 128_000}}),
-        ];
-        let rows = [
-            json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "first"}),
-            json!({"id": "a1", "type": "assistant", "time": {"created": 2, "completed": 3},
-                "finish": "stop", "content": [{"type": "text", "text": "one"}]}),
-        ];
-        let line = head(&info, &models, &rows).unwrap();
-        // The newest entry's cursor is the one the runner computes for the same rows.
-        let mut entries =
-            crate::neutral::opencode2::entries(&rows, 1, &crate::neutral::Known::default())
-                .unwrap();
-        crate::neutral::number_session(&mut entries, None);
-        assert_eq!(line["newest"]["ordinal"], 2);
-        assert_eq!(line["newest"]["mid"], "a1");
-        assert_eq!(line["newest"]["digest"], entries[1].digest.to_string());
-        assert_eq!(line["model"]["provider"], "anthropic");
-        assert_eq!(line["model"]["model"], "claude-opus-5-5");
-        assert_eq!(line["context_window"], 1_000_000);
-        assert_eq!(line["output_reserve"], 128_000);
-        assert!(line["rules"].is_object(), "{line}");
-        let unlisted = json!({"model": {"providerID": "anthropic", "id": "claude-haiku-5-5"}});
-        assert!(head(&unlisted, &models, &rows).is_err());
-    }
-
-    #[test]
     fn arguments_are_checked_before_anything_is_read() {
         let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
         assert_eq!(
             parse(&["--holder", "a.json", "--session", "ses_1", "--head"]).unwrap(),
             Args {
-                source: Source::Server("a.json".into()),
+                source: Source::Holder,
                 session: Some("ses_1".into()),
                 head: true,
             }
@@ -604,7 +377,7 @@ mod tests {
         assert!(parse(&["--holder", "a", "--holder", "b", "--session", "s"]).is_err());
         assert!(parse(&["--session"]).is_err());
         assert!(parse(&["--harness", "pi", "--holder", "a", "--session", "s"]).is_err());
-        // The attach file and its password are gone: the server is read through its holder.
+        // The old attach-file option must stay unrecognized.
         assert!(parse(&["--attach", "a.json", "--session", "s"]).is_err());
         assert!(parse(&["--file", "s.jsonl", "--session", "s"]).is_err());
         assert!(parse(&["--harness", "codex", "--file", "f", "--session", "s"]).is_err());
@@ -634,74 +407,38 @@ mod tests {
         ]
     }
 
-    /// A rows file gives the lines the server source gives for the same rows, read with
-    /// no server.
-    #[tokio::test]
-    async fn a_rows_file_lists_the_lines_the_server_source_lists() {
+    #[test]
+    fn a_rows_file_lists_its_entries_and_markers_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("rows.jsonl");
         let rows = moved_rows();
         let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
         std::fs::write(&file, text).unwrap();
-        let args = Args {
-            source: Source::Rows {
-                file: file.clone(),
-                head: None,
-            },
-            session: None,
-            head: false,
-        };
-        let listed = read(&args).await.unwrap();
-        assert_eq!(listed, lines(&rows));
-        assert_eq!(listed[7], json!({"id": "a3", "number": 6}));
-        assert_eq!(listed[5], json!({"id": "c1", "compaction": true}));
+        let args = parse(vec!["--rows".into(), file.clone().into_os_string()]).unwrap();
+        assert_eq!(
+            read(&args).unwrap(),
+            [
+                json!({"id": "u1", "number": 1}),
+                json!({"id": "a1", "number": 2}),
+                json!({"id": "i1"}),
+                json!({"id": "u2", "number": 3}),
+                json!({"id": "a2", "number": 4}),
+                json!({"id": "c1", "compaction": true}),
+                json!({"id": "u3", "number": 5}),
+                json!({"id": "a3", "number": 6}),
+            ]
+        );
         std::fs::write(&file, format!("{}\nnot json\n", rows[0])).unwrap();
-        assert!(read(&args).await.unwrap_err().contains("line 2"));
-    }
-
-    /// The newest entry's cursor, computed a row at a time, is the one numbering the
-    /// whole session gives it.
-    #[test]
-    fn the_newest_cursor_read_row_by_row_is_the_whole_sessions() {
-        let rows = moved_rows();
-        let mut entries =
-            crate::neutral::opencode2::entries(&rows, 1, &crate::neutral::Known::default())
-                .unwrap();
-        crate::neutral::number_session(&mut entries, None);
-        let newest = entries.last().unwrap();
-        let cursor = newest_cursor(rows.iter().map(Ok)).unwrap().unwrap();
-        assert_eq!(
-            cursor,
-            cortexkit_role_compaction::read::Cursor::new(
-                newest.ordinal,
-                newest.mid.clone(),
-                newest.digest.clone()
-            )
-        );
-        assert_eq!(newest.ordinal, 6);
-        // The newest entry's numbers follow every earlier entry's, so its checksum isn't
-        // the one it would have numbered alone.
-        let mut alone =
-            crate::neutral::opencode2::entries(&rows[7..], 6, &crate::neutral::Known::default())
-                .unwrap();
-        crate::neutral::number_session(&mut alone, None);
-        assert_ne!(alone[0].digest, newest.digest);
-        assert_eq!(
-            newest_cursor(Vec::<Result<Value, String>>::new()).unwrap(),
-            None
-        );
+        assert!(read(&args).unwrap_err().contains("line 2"));
     }
 
     #[test]
-    fn a_rows_source_takes_a_holder_model_and_folder_only_for_its_head() {
+    fn rows_arguments_distinguish_plain_rows_from_the_refused_holder_form() {
         let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
         assert_eq!(
             parse(&["--rows", "r.jsonl"]).unwrap(),
             Args {
-                source: Source::Rows {
-                    file: "r.jsonl".into(),
-                    head: None
-                },
+                source: Source::Rows("r.jsonl".into()),
                 session: None,
                 head: false,
             }
@@ -720,23 +457,15 @@ mod tests {
             ])
             .unwrap(),
             Args {
-                source: Source::Rows {
-                    file: "r.jsonl".into(),
-                    head: Some(HeadOf {
-                        holder: "h.json".into(),
-                        provider: "anthropic".into(),
-                        model: "claude-opus-5-5".into(),
-                        directory: "/w".into(),
-                    })
-                },
+                source: Source::Holder,
                 session: None,
                 head: true,
             }
         );
-        // Without --head no holder is used, so none is taken.
+        // Plain saved rows need no holder or model.
         assert!(parse(&["--rows", "r.jsonl", "--holder", "h.json"]).is_err());
         assert!(parse(&["--rows", "r.jsonl", "--model", "a/b"]).is_err());
-        // --head needs all three.
+        // Only the complete legacy form gets the holder refusal.
         assert!(parse(&["--rows", "r", "--head", "--holder", "h", "--model", "a/b"]).is_err());
         assert!(parse(&[
             "--rows",
