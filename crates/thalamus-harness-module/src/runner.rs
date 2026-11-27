@@ -2269,6 +2269,19 @@ impl Runner {
         hosts: BTreeMap<String, Arc<dyn host::Host>>,
         plans: Option<Arc<dyn Provider>>,
     ) -> Result<Arc<Self>, Error> {
+        Self::with_hosts_and_clock(
+            store,
+            high_water,
+            ledger,
+            hosts,
+            plans,
+            Self::default_clock(),
+        )
+    }
+
+    // The daemon startup and standalone constructors must share the same clock: in
+    // test builds the watcher acknowledges clock advances against this clock.
+    fn default_clock() -> Clock {
         let time = || crate::now().0;
         #[cfg(feature = "test-support")]
         let time = {
@@ -2282,7 +2295,7 @@ impl Runner {
                 time().saturating_add(offset)
             }
         };
-        Self::with_hosts_and_clock(store, high_water, ledger, hosts, plans, Arc::new(time))
+        Arc::new(time)
     }
 
     pub fn with_hosts_and_clock(
@@ -2318,7 +2331,7 @@ impl Runner {
             ledger,
             hosts,
             plans,
-            Arc::new(|| crate::now().0),
+            Self::default_clock(),
             upgrade,
         )
     }

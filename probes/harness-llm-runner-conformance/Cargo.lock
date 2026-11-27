@@ -475,9 +475,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner-conformance"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56fd481d0cf4b0fb1dc8b728fd3dfee83a01ae8ba23040c8703b955a08cdf03e"
+checksum = "ed272b0b43d5bc413e24397279ef30f78113d278d14e8b893d1d33fae48f2866"
 dependencies = [
  "async-trait",
  "base64",

@@ -131,6 +131,125 @@ pub fn session_rows(root: &Path, name: &str) -> Result<Vec<u8>, HarnessError> {
     Ok(out)
 }
 
+/// Observe deletion in the private runner store, independently of its management replies.
+pub(super) fn retention_deletion_finished(root: &Path, name: &str) -> Result<bool, HarnessError> {
+    let reference = session_ref(name)?;
+    let conn = Connection::open_with_flags(
+        root.join("data/cortexkit/thalamus-harness/store.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(error)?;
+    let tx = conn.unchecked_transaction().map_err(error)?;
+    retention_deletion_in_snapshot(&tx, &reference).map_err(error)
+}
+
+fn retention_deletion_in_snapshot(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
+    // Require the completion receipt of the current incarnation, not an old tombstone
+    // under the same reference. The tombstone hides reads before cleanup completes.
+    let complete: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_session s
+            JOIN harness_runner_tombstone t USING(session_ref)
+            JOIN harness_runner_cleanup c USING(session_ref, lineage)
+            WHERE s.session_ref = ?1 AND t.lineage = json_extract(s.record, '$.lineage')
+              AND json_extract(s.record, '$.expired_at') IS NOT NULL
+              AND t.deleted = 1 AND c.compaction = 0 AND c.shim = 0 AND c.host = 0)",
+        [reference],
+        |row| row.get(0),
+    )?;
+    if !complete {
+        return Ok(false);
+    }
+
+    // Check the transcript and derived stores themselves. A completion receipt would
+    // not catch a deletion that omitted one of these projections.
+    for table in [
+        "harness_runner_entry",
+        "harness_runner_entry_part",
+        "harness_runner_entry_fact",
+        "harness_runner_entry_media",
+        "harness_runner_run",
+        "harness_runner_run_summary",
+        "harness_runner_window_view",
+        "harness_runner_media",
+        "harness_runner_output_ref_content",
+        "runner_compaction_session",
+        "runner_compaction_progress",
+    ] {
+        let remains: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE session_ref = ?1)"),
+            [reference],
+            |row| row.get(0),
+        )?;
+        if remains {
+            return Ok(false);
+        }
+    }
+
+    // Send and ledger rows may remain as receipts, but may not retain the prompt text.
+    conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM harness_runner_send WHERE session_ref = ?1
+                           AND json_extract(record, '$.prompt') IS NOT NULL)
+            AND NOT EXISTS(SELECT 1 FROM harness_delivery WHERE id >= ?2 AND id < ?3
+                           AND COALESCE(json_extract(receipt, '$.request.text'), '') <> '')",
+        rusqlite::params![
+            reference,
+            format!("llmr:{reference}:"),
+            format!("llmr:{reference};")
+        ],
+        |row| row.get(0),
+    )
+}
+
+#[test]
+fn retention_deletion_checks_the_current_receipt_and_stored_content() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE harness_runner_session(session_ref TEXT, record TEXT);
+         CREATE TABLE harness_runner_tombstone(session_ref TEXT, lineage TEXT, deleted INTEGER);
+         CREATE TABLE harness_runner_cleanup(session_ref TEXT, lineage TEXT, compaction INTEGER, shim INTEGER, host INTEGER);
+         CREATE TABLE harness_runner_entry(session_ref TEXT);
+         CREATE TABLE harness_runner_entry_part(session_ref TEXT);
+         CREATE TABLE harness_runner_entry_fact(session_ref TEXT);
+         CREATE TABLE harness_runner_entry_media(session_ref TEXT);
+         CREATE TABLE harness_runner_run(session_ref TEXT);
+         CREATE TABLE harness_runner_run_summary(session_ref TEXT);
+         CREATE TABLE harness_runner_window_view(session_ref TEXT);
+         CREATE TABLE harness_runner_media(session_ref TEXT);
+         CREATE TABLE harness_runner_output_ref_content(session_ref TEXT);
+         CREATE TABLE runner_compaction_session(session_ref TEXT);
+         CREATE TABLE runner_compaction_progress(session_ref TEXT);
+         CREATE TABLE harness_runner_send(session_ref TEXT, record TEXT);
+         CREATE TABLE harness_delivery(id TEXT, receipt TEXT);
+         INSERT INTO harness_runner_session VALUES ('s', '{\"lineage\":\"new\",\"expired_at\":42}');
+         INSERT INTO harness_runner_tombstone VALUES ('s','old',1), ('s','new',0);
+         INSERT INTO harness_runner_cleanup VALUES ('s','old',0,0,0), ('s','new',0,0,1);
+         INSERT INTO harness_runner_entry_part VALUES ('other'), ('s');
+         INSERT INTO harness_runner_send VALUES ('s', '{\"prompt\":\"private\"}');
+         INSERT INTO harness_delivery VALUES ('llmr:s:1:start', '{\"request\":{\"text\":\"private\"}}');",
+    )
+    .unwrap();
+    let finished = || retention_deletion_in_snapshot(&db, "s").unwrap();
+    assert!(!finished(), "an earlier incarnation's receipt is not enough");
+    db.execute_batch(
+        "UPDATE harness_runner_tombstone SET deleted=1;
+         UPDATE harness_runner_cleanup SET host=0;",
+    )
+    .unwrap();
+    assert!(!finished(), "the transcript projection is still present");
+    db.execute("DELETE FROM harness_runner_entry_part WHERE session_ref='s'", [])
+        .unwrap();
+    assert!(!finished(), "the send prompt is still present");
+    db.execute("UPDATE harness_runner_send SET record='{}'", [])
+        .unwrap();
+    assert!(!finished(), "the ledger prompt is still present");
+    db.execute(
+        "UPDATE harness_delivery SET receipt='{\"request\":{\"text\":\"\"}}'",
+        [],
+    )
+    .unwrap();
+    assert!(finished(), "only content-free receipts may remain");
+}
+
 /// Records on kit session `name`'s runner record that its call keyed `own` here was keyed
 /// `key` by runner `carrier`, the way `ck-thalamus-harness move-sessions` records the calls
 /// of a session it copied in from another runner: the record's `imported_calls`, which every

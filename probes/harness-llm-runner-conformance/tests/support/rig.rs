@@ -2894,6 +2894,13 @@ impl LlmRunnerSubject for Subject {
     fn serializer_profile(&self, _session: &str) -> Option<String> {
         (self.host == Host::ClaudeCode).then(|| "anthropic-messages".to_owned())
     }
+    async fn retention_deletion_finished(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<bool, HarnessError> {
+        native::retention_deletion_finished(&handle.root, session)
+    }
     fn retention_probe_params(
         &self,
         _session: &str,

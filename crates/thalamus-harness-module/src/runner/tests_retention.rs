@@ -1076,6 +1076,66 @@ async fn session_retention_tombstone_completes_release_while_host_cleanup_retrie
 
 const TEST_DAY_MS: u64 = 86_400_000;
 
+#[test]
+fn the_daemon_runner_obeys_the_test_retention_clock_only_with_test_support() {
+    use super::retention::TestClockRequest;
+
+    const CHILD: &str = "THALAMUS_RETENTION_CLOCK_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // The clock path comes from the process environment at startup. Set it in a
+        // child so parallel tests in this process cannot pick it up.
+        let dir = tempfile::tempdir().unwrap();
+        let test_name = concat!(
+            "runner::tests::retention_tests::",
+            "the_daemon_runner_obeys_the_test_retention_clock_only_with_test_support"
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD, "1")
+            .env(TestClockRequest::ENV, dir.path().join("retention-clock"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let high_water = crate::high_water::test_handle(&store);
+    let runner = Runner::with_upgrade(
+        store,
+        high_water,
+        ledger,
+        BTreeMap::new(),
+        None,
+        Arc::default(),
+    )
+    .unwrap();
+    let path = std::env::var_os(TestClockRequest::ENV).unwrap();
+    std::fs::write(
+        path,
+        json!({"offset_ms":TEST_DAY_MS,"sequence":1,"session_ref":"not-yet-created"}).to_string(),
+    )
+    .unwrap();
+    let expected_offset = if cfg!(feature = "test-support") {
+        TEST_DAY_MS
+    } else {
+        0
+    };
+    let earliest = crate::now().0 + expected_offset;
+    let observed = runner.now();
+    let latest = crate::now().0 + expected_offset;
+    assert!(
+        (earliest..=latest).contains(&observed),
+        "daemon runner clock {observed} did not reflect the expected offset {expected_offset} ms (expected {earliest}..={latest})"
+    );
+}
+
 fn request_retention_advance(f: &Fixture, binding: &Binding, by: u64) -> (std::path::PathBuf, u64) {
     use std::sync::atomic::Ordering::SeqCst;
     let path = f._dir.path().join("retention-clock");
