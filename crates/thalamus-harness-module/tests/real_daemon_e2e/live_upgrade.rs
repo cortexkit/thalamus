@@ -185,7 +185,28 @@ async fn registered_pid(path: &Path) -> u32 {
         .expect("supervisor snapshot names the registered runner")
 }
 
-async fn baseline(path: &Path, evidence: &Path) -> Value {
+/// The last lines of every log the daemon and the module wrote under `data`, for a
+/// failure that needs to show what the module was doing.
+fn log_tails(data: &Path) -> String {
+    [
+        data.join("cortexkit/run/logs"),
+        data.join("cortexkit").join(MODULE_ID).join("logs"),
+    ]
+    .into_iter()
+    .filter_map(|dir| std::fs::read_dir(dir).ok())
+    .flatten()
+    .filter_map(Result::ok)
+    .filter_map(|entry| {
+        let text = std::fs::read_to_string(entry.path()).ok()?;
+        let lines: Vec<&str> = text.lines().collect();
+        let tail = lines[lines.len().saturating_sub(80)..].join("\n");
+        Some(format!("== {}\n{tail}", entry.path().display()))
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+async fn baseline(path: &Path, evidence: &Path, data: &Path) -> Value {
     let core = wait_json(evidence, |body| {
         body["consumer_identity"]["launch_nonce"].is_string()
     })
@@ -195,7 +216,7 @@ async fn baseline(path: &Path, evidence: &Path) -> Value {
     let route = route_open(&mut client, &mut corr, json!({
         "op":"route.open", "target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },
         "identity":BindIdentity::new("opencode2", SESSION), "consumer_identity":core["consumer_identity"],
-    }), Instant::now()+Duration::from_secs(60)).await.unwrap_or_else(|error| panic!("{error}"));
+    }), Instant::now()+Duration::from_secs(60)).await.unwrap_or_else(|error| panic!("{error}\n{}", log_tails(data)));
     let channel = route["route_channel"].as_u64().unwrap() as u16;
     let epoch = route["route_epoch"].as_u64().unwrap() as u32;
     let (ty, described) = rpc_frame(
@@ -331,7 +352,7 @@ async fn in_place_upgrade(carry_containment: bool) {
         ),
         "the pinned daemon did not publish a local Unix endpoint"
     );
-    let initial = baseline(&connection_path, &core_evidence).await;
+    let initial = baseline(&connection_path, &core_evidence, &data).await;
     let pid = registered_pid(&connection_path).await;
     let before = read_identity(pid).unwrap().unwrap();
 
@@ -402,7 +423,10 @@ async fn in_place_upgrade(carry_containment: bool) {
     );
     assert_eq!(registered_pid(&connection_path).await, pid);
     assert_eq!(read_identity(pid).unwrap(), Some(before));
-    assert_eq!(baseline(&connection_path, &core_evidence).await, initial);
+    assert_eq!(
+        baseline(&connection_path, &core_evidence, &data).await,
+        initial
+    );
 
     let logs = upgrade_logs(&data);
     let carry_message = if carry_containment {
