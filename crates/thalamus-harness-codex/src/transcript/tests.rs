@@ -49,6 +49,25 @@ fn codex_home(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
 }
 
 #[test]
+fn rollout_fixtures_use_synthetic_git_metadata() {
+    for (name, bytes) in [
+        ("measured", MEASURED),
+        ("partial-tail", PARTIAL_TAIL),
+        ("unknown-event", UNKNOWN_EVENT),
+        ("unknown-critical", UNKNOWN_CRITICAL),
+        ("duplicate-client-id", DUPLICATE),
+    ] {
+        let first_row: serde_json::Value = serde_json::from_slice(lines(bytes)[0]).unwrap();
+        let git = &first_row["payload"]["git"];
+        assert!(
+            git["branch"] == "example-branch"
+                && git["commit_hash"] == "0123456789abcdef0123456789abcdef01234567",
+            "{name} fixture did not scrub its Git branch and commit"
+        );
+    }
+}
+
+#[test]
 fn measured_rollout_reads_every_row() {
     let transcript = parse(MEASURED).unwrap();
     assert_eq!(transcript.rows().len(), 48);

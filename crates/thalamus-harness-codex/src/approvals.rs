@@ -2,7 +2,7 @@
 //! the person. Every request is refused in a form Codex reports to the model as denied, and
 //! nothing is ever approved or granted. Each request is answered as soon as it is read,
 //! because Codex holds the turn until a request is answered: with no reply the app-server
-//! waits indefinitely (measured, `harness-step3-codex.md` §3.3).
+//! waits indefinitely.
 use crate::protocol::ReverseKind;
 use serde_json::{json, Value};
 

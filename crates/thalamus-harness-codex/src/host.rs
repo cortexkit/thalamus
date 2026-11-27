@@ -302,9 +302,9 @@ impl Host {
     }
 
     /// A resumed thread must belong to this sealed root. Resuming by id in the same private
-    /// home was measured (`harness-step3-codex.md` §1.2). The resume reply carries the
+    /// home works by thread ID. The resume reply carries the
     /// thread's historical `thread.cwd` beside the new process's effective `cwd`, and the two
-    /// differ when a rollout is moved to another workspace (§7.4); this profile only reopens
+    /// differ when a rollout is moved to another workspace; this profile only reopens
     /// the root that created the thread, so both must name this workspace.
     fn audit_resume(&self, result: &Value) -> Result<()> {
         let workspace = self.config.workspace();
@@ -355,7 +355,7 @@ impl Host {
 
     /// The next notification or reverse request. Reaching the deadline returns `Timeout`
     /// and leaves the process running: an idle thread sends nothing, and a stalled model
-    /// stream is not proof the app-server died (`harness-step3-codex.md` §7.2). Transport
+    /// stream is not proof the app-server died. Transport
     /// loss and protocol violations stop the process.
     pub fn next_event(&mut self, timeout: Duration) -> std::result::Result<Event, HostError> {
         if let Some(event) = self.events.pop_front() {

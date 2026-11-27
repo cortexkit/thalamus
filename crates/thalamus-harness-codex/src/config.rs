@@ -7,8 +7,8 @@
 //! (`crate::mcp`), registered as `[mcp_servers.thalamus]` with
 //! `default_tools_approval_mode = "approve"`. Without that setting Codex 0.144.0 sent an
 //! `mcpServer/elicitation/request` for each MCP tool call and the turn waited on it, even
-//! with approval policy `never` (`harness-step3-codex.md` §3.1). The effective-layer audit checks all of this against what Codex reports and records it as an
-//! `EffectiveToolPolicy`.
+//! with approval policy `never`. The effective-layer audit checks the policy against what
+//! Codex reports and records it as an `EffectiveToolPolicy`.
 use crate::gateway::{INSTANCE_ENV, INSTANCE_HEADER};
 use crate::Result;
 use serde_json::{json, Value};
