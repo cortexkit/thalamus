@@ -251,7 +251,12 @@ def main() -> int:
         return 2
 
     cargo_text = CARGO.read_text()
-    pins = pinned_revisions(cargo_text)
+    # Git pins sit in member manifests too (a dependency only one crate takes, such as a
+    # target-specific one), and a cold clone needs every one of them.
+    manifests = [cargo_text] + [
+        path.read_text() for path in sorted((ROOT / "crates").glob("*/Cargo.toml"))
+    ]
+    pins = pinned_revisions("\n".join(manifests))
     if not pins:
         print("no cortexkit revision pins found at all, so this check cannot see "
               "anything -- the manifest format or the pattern has changed")

@@ -58,7 +58,8 @@ opt-level = 3
 # `[workspace.metadata.subc-test-daemon]` below: a subconscious commit on the
 # production daemon line, which may be newer than these releases, as production is.
 #
-# A git rev (the commons and broca pins below, and that daemon commit) is only as
+# A git rev (the `broca-owner-only` pin in the module and high-water crates, and that
+# daemon commit) is only as
 # durable as the upstream history containing it. If that history is rewritten, the
 # old commit stops being reachable from any branch and a fresh clone no longer
 # carries it. The failure is cold-build only: machines that already fetched the
@@ -92,14 +93,6 @@ cortexkit-paths = "=0.1.2"
 # must derive the keys with the same release.
 cortexkit-usage-steps = "=0.2.7"
 
-# The Anthropic /v1/messages codec lives in Broca. broca-ck carries the conversation
-# message types shared with Magic Context's transform; broca-provider carries the
-# feature-free Anthropic decoder and deterministic full-array encoder used by the gateway.
-# Pin public broca master at an immutable commit: the first one whose crates take the
-# Anthropic policy crate from crates.io, so the lock holds a single copy of it. Default features only, so the
-# `live` transport feature remains OFF.
-broca-ck = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
-broca-provider = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 cortexkit-anthropic-policy = "=0.1.0"
 cortexkit-length-refusal = "=0.1.0"
 cortexkit-claustrum-client = "=0.13.0"
