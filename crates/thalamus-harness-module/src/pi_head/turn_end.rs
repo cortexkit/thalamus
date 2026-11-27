@@ -294,7 +294,7 @@ impl PiHeadHost {
             }
             let send = |index: usize, result: Result<Value, RpcError>| {
                 let id = &replay.members[index];
-                if let Err(error @ (RpcError::Refused(_) | RpcError::InputHandled)) =
+                if let Err(error @ (RpcError::Refused { .. } | RpcError::InputHandled)) =
                     PiRpc::delivery_result(result)
                 {
                     if let Some(current) = attached.lock().unwrap().get_mut(&key) {

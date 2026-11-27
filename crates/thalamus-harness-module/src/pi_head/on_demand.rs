@@ -2,6 +2,7 @@ use super::*;
 use crate::pi_hosted::{
     self,
     on_demand::{Generation, PendingLaunch, SessionLaunch, Started},
+    rpc::RpcError,
     sessions::plan_paths,
 };
 use crate::runner::host::{LaunchCommit, LaunchLease};
@@ -9,6 +10,26 @@ use std::sync::Weak;
 
 fn refused(code: &str) -> Value {
     json!({"ok":false,"error":code})
+}
+
+fn start_rpc_message(error: RpcError) -> Option<String> {
+    let RpcError::Refused {
+        command,
+        message: Some(message),
+    } = error
+    else {
+        return None;
+    };
+    let message = message.trim();
+    if message.is_empty() {
+        return None;
+    }
+    let end = message
+        .char_indices()
+        .nth(500)
+        .map_or(message.len(), |(end, _)| end);
+    let command = command.unwrap_or("the command");
+    Some(format!("Pi refused {command}: {}", &message[..end]))
 }
 
 pub(super) fn session_file_missing(file: &Path) -> bool {
@@ -266,7 +287,7 @@ impl PiHeadHost {
         let ready = pending.ready().await?;
         let generation = pending.generation().clone();
         let Some(metadata) = generation.open_metadata.get() else {
-            return Err(pending.fail("pi_start_failed").await);
+            return Err(pending.fail("pi_start_failed", None).await);
         };
         let model = launch.model.as_ref().unwrap_or(&metadata.model.model);
         let switch = *model != metadata.model.model;
@@ -276,28 +297,30 @@ impl PiHeadHost {
                     .rpc
                     .reset_level(&model.provider, &model.id, switch)
                     .await
-                    .map_err(|_| ()),
+                    .map_err(Some),
                 Some(level) => {
                     if !crate::pi_hosted::rpc::THINKING_LEVELS.contains(&level) {
-                        return Err(());
+                        return Err(None);
                     }
                     if switch {
                         ready
                             .rpc
                             .set_model(&model.provider, &model.id)
                             .await
-                            .map_err(|_| ())?;
+                            .map_err(Some)?;
                     }
-                    match ready.rpc.set_thinking_level(level).await.map_err(|_| ())? {
-                        Some(running) if running != level => Err(()),
+                    match ready.rpc.set_thinking_level(level).await.map_err(Some)? {
+                        Some(running) if running != level => Err(None),
                         _ => Ok(()),
                     }
                 }
             }
         }
         .await;
-        if configured.is_err() {
-            return Err(pending.fail("pi_model_failed").await);
+        if let Err(error) = configured {
+            return Err(pending
+                .fail("pi_model_failed", error.and_then(start_rpc_message))
+                .await);
         }
         let session = SessionId(ready.native_id);
         if self
@@ -319,7 +342,7 @@ impl PiHeadHost {
                 .is_err()
         {
             self.detach(key, &session);
-            return Err(pending.fail("pi_session_mismatch").await);
+            return Err(pending.fail("pi_session_mismatch", None).await);
         }
         self.set_answers_forks(key, metadata.forks);
         self.associate_session_file(key, generation.request.paths.session_file.clone());

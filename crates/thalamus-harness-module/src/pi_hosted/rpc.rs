@@ -70,8 +70,11 @@ pub enum RpcError {
     Closed,
     /// Pi didn't answer in time. It may still act on the command.
     Timeout,
-    /// Pi answered `success: false`; this is its own error text.
-    Refused(String),
+    /// Pi answered `success: false`, with its own error text if supplied.
+    Refused {
+        command: Option<&'static str>,
+        message: Option<String>,
+    },
     /// Pi answered a delivery with `disposition: "handled"`; it did not take the input
     /// into a turn or queue it.
     InputHandled,
@@ -85,7 +88,11 @@ impl std::fmt::Display for RpcError {
             Self::NotWritten => f.write_str("nothing of the command was written to Pi"),
             Self::Closed => f.write_str("Pi's RPC pipe is closed"),
             Self::Timeout => f.write_str("Pi didn't answer in time"),
-            Self::Refused(error) => write!(f, "Pi refused the command: {error}"),
+            Self::Refused { message, .. } => write!(
+                f,
+                "Pi refused the command: {}",
+                message.as_deref().unwrap_or("no reason given")
+            ),
             Self::InputHandled => {
                 f.write_str("a Pi extension took the input without starting a turn")
             }
@@ -303,6 +310,16 @@ impl PiRpc {
             }
         }
         match tokio::time::timeout(deadline, answer).await {
+            Ok(Ok(Err(RpcError::Refused { message, .. }))) => {
+                // Launch refusals label the RPC using the command we sent, not the reply.
+                let command = match command["type"].as_str() {
+                    Some("set_model") => Some("set_model"),
+                    Some("set_thinking_level") => Some("set_thinking_level"),
+                    Some("get_state") => Some("get_state"),
+                    _ => None,
+                };
+                Err(RpcError::Refused { command, message })
+            }
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(RpcError::Closed),
             Err(_) => {
@@ -623,8 +640,10 @@ impl PiRpc {
             return;
         };
         if record["success"] != true {
-            let error = record["error"].as_str().unwrap_or("no reason given");
-            let _ = answer.send(Err(RpcError::Refused(error.to_owned())));
+            let _ = answer.send(Err(RpcError::Refused {
+                command: None,
+                message: record["error"].as_str().map(str::to_owned),
+            }));
             return;
         }
         let data = record.get("data").cloned().unwrap_or(Value::Null);
@@ -743,12 +762,10 @@ impl PiRpc {
                     return;
                 };
                 let result = match record.success {
-                    Some(false) => Err(RpcError::Refused(
-                        record
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "no reason given".into()),
-                    )),
+                    Some(false) => Err(RpcError::Refused {
+                        command: None,
+                        message: record.error.clone(),
+                    }),
                     _ => Err(RpcError::Unreadable),
                 };
                 let _ = answer.send(result);

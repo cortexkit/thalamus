@@ -25,7 +25,10 @@ fn only_an_explicit_handled_disposition_proves_input_was_consumed() {
         RpcError::Closed,
         RpcError::NotWritten,
         RpcError::Unreadable,
-        RpcError::Refused("handled".into()),
+        RpcError::Refused {
+            command: None,
+            message: Some("handled".into()),
+        },
     ] {
         assert_eq!(PiRpc::delivery_result(Err(error.clone())), Err(error));
     }
@@ -527,7 +530,10 @@ async fn answers_are_matched_by_id_and_a_refusal_carries_pis_error() {
     pi_out.write_all(records.as_bytes()).await.unwrap();
     assert_eq!(
         second.await.unwrap(),
-        Err(RpcError::Refused("Model not found: x/y".into()))
+        Err(RpcError::Refused {
+            command: Some("set_model"),
+            message: Some("Model not found: x/y".into()),
+        })
     );
     assert_eq!(first.await.unwrap().unwrap()["isStreaming"], true);
     assert_eq!(rpc.busy(), Some(true));

@@ -530,7 +530,7 @@ async fn pi_session_timeout_and_rpc_failure_stop_uncommitted_holders() {
         .to_string()
         .contains("model unavailable"));
     assert_eq!(
-        failed.fail("model_unavailable").await["error"],
+        failed.fail("model_unavailable", None).await["error"],
         "model_unavailable"
     );
     assert!(!alive(failed_pid));

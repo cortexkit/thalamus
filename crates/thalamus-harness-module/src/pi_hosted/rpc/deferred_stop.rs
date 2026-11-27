@@ -21,18 +21,20 @@ async fn finish(
     tokio::time::timeout(bound, async {
         let state = link.state().await?;
         if state["sessionId"].as_str() != Some(session) {
-            return Err(RpcError::Refused(
-                "the deferred Stop's native session changed".into(),
-            ));
+            return Err(RpcError::Refused {
+                command: None,
+                message: Some("the deferred Stop's native session changed".into()),
+            });
         }
         link.write_once(&format!("{key}-abort"), "abort").await?;
         on_written();
         loop {
             let state = link.state().await?;
             if state["sessionId"].as_str() != Some(session) {
-                return Err(RpcError::Refused(
-                    "the deferred Stop's native session changed".into(),
-                ));
+                return Err(RpcError::Refused {
+                    command: None,
+                    message: Some("the deferred Stop's native session changed".into()),
+                });
             }
             match (
                 state["isStreaming"].as_bool(),
@@ -224,7 +226,7 @@ mod tests {
                 || {},
             )
             .await,
-            Err(RpcError::Refused(_))
+            Err(RpcError::Refused { .. })
         ));
         assert_eq!(native.lock().unwrap().aborts, 0);
     }

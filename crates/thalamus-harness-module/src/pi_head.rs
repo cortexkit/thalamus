@@ -1346,7 +1346,7 @@ impl PiHeadHost {
                         }
                     }
                 }
-                Err(error @ (RpcError::Refused(_) | RpcError::InputHandled)) => {
+                Err(error @ (RpcError::Refused { .. } | RpcError::InputHandled)) => {
                     // Pi didn't take the message, so it never lands.
                     tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error,
                         "Pi refused a message the runner sent; it is recorded as not delivered");
@@ -2204,8 +2204,13 @@ impl PiHeadHost {
                 Ok(()) => {
                     tracing::info!(target: "pi_head", session = %reference, provider = %model.provider, model = %model.model, variant = ?model.variant, "Pi runs the model of the run its next delivery starts")
                 }
-                Err(RpcError::Refused(error)) => {
-                    return self.refuse_model(key, reference, request, error)
+                Err(RpcError::Refused { message, .. }) => {
+                    return self.refuse_model(
+                        key,
+                        reference,
+                        request,
+                        message.unwrap_or_else(|| "no reason given".into()),
+                    );
                 }
                 Err(error) => {
                     tracing::warn!(target: "pi_head", session = %reference, %error, "Pi could not be asked to run a delivery's model; the runner offers it again");

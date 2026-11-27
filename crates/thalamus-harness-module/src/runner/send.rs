@@ -584,7 +584,10 @@ pub(super) const OPERATOR_FAULTS: &[&str] = &[
 /// the host's code.
 fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
     let error = reply["error"].as_str().unwrap_or_default().to_owned();
-    let host_message = reply["message"].as_str().unwrap_or_default();
+    let with_host_message = |summary: &str| match reply["message"].as_str() {
+        Some(message) if !message.trim().is_empty() => format!("{summary}: {message}"),
+        _ => summary.to_owned(),
+    };
     match error.as_str() {
         "native_catalog_unavailable" => Refusal::new(
             errors::FETCH_UNAVAILABLE,
@@ -628,7 +631,7 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
         ),
         code if OPERATOR_FAULTS.contains(&code) => Refusal::new(
             errors::HOST_UNAVAILABLE,
-            &format!("the host can't start sessions until an operator fixes it: {host_message}"),
+            &with_host_message("the host can't start sessions until an operator fixes it"),
             Some(json!({"host_error": error})),
         ),
         "host_supervisor_startup_failed" => Refusal::new(
@@ -643,7 +646,7 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
         ),
         _ => Refusal::new(
             errors::TRANSIENT,
-            &format!("the host couldn't start the session: {host_message}"),
+            &with_host_message("the host couldn't start the session"),
             Some(json!({"host_error": error})),
         ),
     }

@@ -1127,10 +1127,67 @@ async fn pi_session_relaunch_rebinds_an_empty_journal_at_the_persisted_path() {
 
 #[tokio::test]
 async fn pi_session_failed_model_rpc_never_commits_or_sends_a_prompt() {
+    refuse_start(json!({"provider":"mock", "model":"missing"}), None).await;
+}
+
+#[tokio::test]
+async fn pi_session_send_reports_the_start_rpc_refusal() {
+    let refusal = refuse_start(json!({"provider":"mock", "model":"missing"}), None).await;
+    assert_eq!(refusal.code, "transient");
+    assert_eq!(
+        refusal.message,
+        "the host couldn't start the session: Pi refused set_model: model unavailable"
+    );
+
+    let prefix = "Thinking level unavailable: ";
+    let reason = format!("{prefix}{}", "🧠".repeat(600));
+    let response = format!(
+        r#"{{"type":"response","id":"%s","command":"%s","success":false,"error":{},"data":"not part of the refusal"}}"#,
+        json!(reason)
+    );
+    let refusal = refuse_start(
+        json!({"provider":"mock", "model":"stand-in", "variant":"high"}),
+        Some(&response),
+    )
+    .await;
+    assert_eq!(refusal.code, "transient");
+    assert_eq!(
+        refusal.message,
+        format!(
+            "the host couldn't start the session: Pi refused set_thinking_level: {prefix}{}",
+            "🧠".repeat(500 - prefix.chars().count())
+        )
+    );
+
+    let refusal = refuse_start(
+        json!({"provider":"mock", "model":"stand-in", "variant":"high"}),
+        Some(
+            r#"{"type":"response","id":"%s","command":"%s","success":false,"data":"not a reason"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(refusal.code, "transient");
+    assert!(!refusal.message.trim_end().ends_with(':'), "{refusal:?}");
+    assert!(!refusal.message.contains("not a reason"), "{refusal:?}");
+}
+
+async fn refuse_start(model: Value, thinking_response: Option<&str>) -> Refusal {
     let rig = SessionRig::new();
+    if let Some(response) = thinking_response {
+        let script = RESPONDING_PI.replace(
+            "      *)\n",
+            &format!(
+                "      *'\"type\":\"set_thinking_level\"'*)\n        printf '{response}\\n' \"$id\" \"$command\" ;;\n      *)\n"
+            ),
+        );
+        thalamus_harness::test_support::write_executable(
+            &rig.supervisor.settings.hosted.pi,
+            script.as_bytes(),
+        )
+        .unwrap();
+    }
     let mut send = rig.send(
-        json!({"prompt":"not sent", "send_id":"first", "tools":[],
-        "model":{"provider":"mock", "model":"missing"}}),
+        json!({"prompt":"not sent", "send_id":"first", "tools":[], "model":model}),
         None,
     );
     let (generation, pid, token) = rig.await_spawn(None, &mut send).await;
@@ -1141,10 +1198,18 @@ async fn pi_session_failed_model_rpc_never_commits_or_sends_a_prompt() {
             .0,
         503
     );
-    let refusal = send.await.unwrap().unwrap_err();
-    assert_eq!(refusal.detail.unwrap()["host_error"], "pi_model_failed");
+    let refusal = tokio::time::timeout(WAIT, send)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"host_error":"pi_model_failed"}))
+    );
     assert!(!alive(pid));
     assert!(rig.runner.session(&rig.reference).unwrap().is_none());
     assert!(!rig.rpc(&generation, pid).contains("\"type\":\"prompt\""));
     rig.close().await;
+    refusal
 }

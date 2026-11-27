@@ -432,11 +432,14 @@ impl PendingLaunch {
     }
 
     /// On an RPC refusal or an explicit abandon, retire this generation and
-    /// wait for the stop. Preserve the host's named error in the send reply.
-    pub async fn fail(self, reason: &str) -> Value {
+    /// wait for the stop. Keep the error code separate from the send reply's message.
+    pub async fn fail(self, reason: &str, message: Option<String>) -> Value {
         self.generation.retire(reason, false);
         let _ = self.generation.abandon().await;
-        error(reason)
+        match message {
+            Some(message) => json!({"ok": false, "error": reason, "message": message}),
+            None => error(reason),
+        }
     }
 
     /// Transfer ownership immediately after the record commits, without an
