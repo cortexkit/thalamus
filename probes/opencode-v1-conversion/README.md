@@ -19,11 +19,14 @@ build server, never on a development machine: the larger runs write several GB a
 the server uses several GB of memory. `--root` must be a new folder outside the
 checkout.
 
+Supply an independently obtained and verified OpenCode 2.2.3 Linux binary; the
+in-tree Linux fetcher does not stage this historical release.
+
 ```sh
+OC223_BIN=/absolute/path/to/opencode-2.2.3
 job=$(mktemp -d "${TMPDIR:-/tmp}/oc1conv.XXXXXX")
-bash probes/opencode-linux/fetch.sh "$job/oc2"
 python3 -B probes/opencode-v1-conversion/conversion.py run \
-  --binary "$job/oc2/opencode" --root "$job/run" --messages 30000 123000 --variants full
+  --binary "$OC223_BIN" --root "$job/run" --messages 30000 123000 --variants full
 ```
 
 Options of `run`:
@@ -53,8 +56,8 @@ Offline checks of the generator and of the conversion model (no binary):
 TMPDIR="$job" python3 -B -m unittest discover -s probes/opencode-v1-conversion -p test_conversion.py -v
 ```
 
-Use a Linux build server with 8 CPUs, 32 GB of memory and network access (for the
-binary download). 123,000 messages alone take about 3 minutes in all;
+Use a Linux build server with 8 CPUs and 32 GB of memory.
+123,000 messages alone take about 3 minutes in all;
 123,000 beside 20,000 other sessions and 5 million event rows take about 4 minutes to
 generate and up to 10 minutes per conversion.
 
@@ -71,11 +74,10 @@ generate and up to 10 minutes per conversion.
    The session also holds a finished compaction pair, an unfinished one (summary with
    no completion time), user messages with an extra synthetic text part, user
    messages of synthetic text only, an inline image and a file attached by path.
-2. **Prepare** a working copy the way the session-move script
-   (`.cortexkit/scripts/oc2-move-head.py`, an operator script that is not committed) does: SQLite backup copy, empty
+2. **Prepare** an isolated working copy: make a SQLite backup, then empty
    `credential`, `account`, `account_state` and `control_account`, delete the
-   `migration.v1-v2` entry, integrity check; then the variant's deletions. Each step is
-   timed.
+   `migration.v1-v2` entry, run an integrity check and apply the variant's deletions.
+   Each step is timed.
 3. **Convert**: start `opencode serve --hostname 127.0.0.1 --port 0 --print-logs` with
    `OPENCODE_DB` set to the working copy, a private home, config, data and temp
    folder, a config with no providers and no plugins, project config, external skills,
@@ -83,8 +85,8 @@ generate and up to 10 minutes per conversion.
    service mode's watchdog would stop a server that is busy converting. Then poll
    `GET /api/experimental/migration/v1` (OpenCode's own conversion status) every
    0.5 s until it reads `{"status":"completed"}` or `"error"`, and separately poll
-   `GET /api/session/<id>` once a second: that session-move script treats the first
-   200 from this route as "converted".
+   `GET /api/session/<id>` once a second: the probe treats the first HTTP 200 from
+   this route as the point when the converted session is ready to read.
    Stop the server with SIGTERM to its recorded pid (SIGKILL after 60 s), and read
    the `kv` entry from the stopped database.
 4. **Verify** the converted session against its source rows, which stay in the same

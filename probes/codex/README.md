@@ -54,7 +54,7 @@ python3 probes/codex/export.py probes/codex/scratch/my-run probes/codex/my-evide
 python3 probes/codex/verify.py probes/codex/my-evidence
 ```
 
-`export.py` copies only top-level synthetic captures plus one rollout, omits private homes/caches/databases and the redundant parsed HTTP `body`, retains the exact request JSON text as `raw`, checks the source checkout against the tag, and writes a SHA-256 manifest. Treat generated directories such as `probes/codex/my-evidence/` as disposable. Exported evidence contains machine and scratch paths and host metadata (no credentials or conversations), so it is never committed; the measured run behind the design is kept with the internal design docs. `scratch/` is ignored.
+`export.py` copies only top-level synthetic captures plus one rollout, omits private homes/caches/databases and the redundant parsed HTTP `body`, retains the exact request JSON text as `raw`, checks the source checkout against the tag, and writes a SHA-256 manifest. Treat generated directories such as `probes/codex/my-evidence/` as disposable. Exported evidence contains machine and scratch paths and host metadata (no credentials or conversations), so it is never committed. `scratch/` is ignored.
 
 ## Capture map
 
@@ -78,7 +78,7 @@ App-server RPC records have `direction: in|out`. Some `in` records (approval rep
 
 - The gateway fixture really forwards a replacement input array to a second handler, changes the upstream Authorization header and returns its SSE to Codex. Acceptance proves no client-side history checksum blocks the rewrite; it does not establish real provider semantics or compaction quality.
 - No real ChatGPT/API-key authentication, real encrypted-reasoning validation, real model quota, human TUI, T3 Code installation, remote OS migration, managed enterprise policy injection, hooks or third-party plugins were exercised.
-- On the measured worker, native sandbox policy **refused `/bin/ps`**; host escalation was unavailable. `cleanup` truthfully records that limitation. All launched process groups were nevertheless killed/reaped and `killpg(pgid, 0)` returned ESRCH for every owned group. Thus no owned group remains pointing into scratch; a machine-wide command-line census was not obtainable here. On a less restricted host the probe additionally reports processes whose arguments name the private directory.
+- If the host refuses the optional process census, `cleanup` records the limitation and verifies only the probe's owned process groups.
 - Exported evidence is a frozen observation, not proof of today's installed binary. Rerun the live probe after a Codex upgrade. This is an experimental external protocol and needs a version gate.
 
 ## Gateway-facing wire facts: `chatgpt_gateway.py`

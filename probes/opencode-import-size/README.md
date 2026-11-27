@@ -6,11 +6,14 @@ Run on a Linux build-server job, not on the development machine. The driver read
 the checkout but writes binaries, payloads, databases and logs only below `--root`,
 which must be outside the checkout. Always put it under the job's `$TMPDIR`.
 
+Supply an independently obtained and verified OpenCode 2.2.3 Linux binary; the
+in-tree Linux fetcher does not stage this historical release.
+
 ```sh
+OC223_BIN=/absolute/path/to/opencode-2.2.3
 job=$(mktemp -d "${TMPDIR:-/tmp}/opencode-import.XXXXXX")
-bash probes/opencode-linux/fetch.sh "$job/oc2"
 python3 -B probes/opencode-import-size/probe.py \
-  --binary "$job/oc2/opencode" --root "$job/run" --mode scale
+  --binary "$OC223_BIN" --root "$job/run" --mode scale
 ```
 
 Use `runon: "linux,8c,32gb,net"` for scale and diagnose (32 GiB was approved for

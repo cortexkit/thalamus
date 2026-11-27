@@ -10,17 +10,20 @@ library. Run it in a Linux build-server job, never on a development machine. Eve
 file it writes (binaries, row databases, server stores, logs) goes under `--root`,
 which must be outside the checkout: use the job's `$TMPDIR`.
 
+Supply an independently obtained and verified OpenCode 2.2.3 Linux binary; the
+in-tree Linux fetcher does not stage this historical release.
+
 ```sh
+OC223_BIN=/absolute/path/to/opencode-2.2.3
 job=$(mktemp -d "${TMPDIR:-/tmp}/rowmove.XXXXXX")
-bash probes/opencode-linux/fetch.sh "$job/oc2"
 python3 -B probes/opencode-row-move/rehearse.py --part functional \
-  --binary "$job/oc2/opencode" --root "$job/run" > "$job/functional.jsonl"
+  --binary "$OC223_BIN" --root "$job/run" > "$job/functional.jsonl"
 python3 -B probes/opencode-row-move/rehearse.py --part load \
-  --binary "$job/oc2/opencode" --root "$job/run2" > "$job/load.jsonl"
+  --binary "$OC223_BIN" --root "$job/run2" > "$job/load.jsonl"
 ```
 
-Run it as a build-server job with 8 processors, 32 GiB of memory and network access
-(the fetch script downloads OpenCode). The load part generates a 1.27 GB source of
+Run it as a build-server job with 8 processors and 32 GiB of memory.
+The load part generates a 1.27 GB source of
 123,000 rows, and the writer holds those rows in memory. The functional part takes
 about a minute and the load part about five.
 `python3 -B probes/opencode-row-move/summarize.py <transcript> [kind ...]` prints a

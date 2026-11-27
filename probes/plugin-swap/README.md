@@ -1,7 +1,7 @@
 # Plugin swap and fixed-loader probes
 
 An observational rehearsal, **not a deployment mechanism or a hot-swap safety gate**.
-It starts a real OpenCode 2.3.0 server or a legacy Pi 1.5.0 RPC process in private
+It starts a real OpenCode 2.3.2 server or a legacy Pi 1.5.0 RPC process in private
 state trees. All model and harness-module replies come from a loopback stand-in;
 no installed login, live store or paid model is used. Production source is never
 edited. OpenCode's plugin is copied from this checkout and instrumented only in
@@ -12,7 +12,7 @@ root. When launching through the Agent Foundational Toolkit (AFT) `bash` tool, s
 `runon: "linux,4c,net"` in that tool call:
 
 ```sh
-bash probes/opencode-linux/fetch.sh /tmp/oc2
+bash probes/opencode-linux/fetch.sh /tmp/oc2 2.3.2
 python3 probes/plugin-swap/probe.py \
   --opencode /tmp/oc2/opencode \
   --opencode-links \
@@ -42,7 +42,7 @@ a direct HTTP prompt with production-style delivery metadata. It does not run
 the Rust module or its readiness function. The ordinary swap run leaves native
 tool plugins enabled, so its native-tool count is not shipping-config parity.
 
-## Fixed-loader rehearsal (OpenCode 2.3.0 / Pi 1.7.0)
+## Fixed-loader rehearsal (OpenCode 2.3.2 / Pi 1.7.0)
 
 The loader modes use probe implementations, not the production plugin. The host
 loads the same entry file as implementation versions change. That entry registers stable tool/hook delegates and serializes calls into the active
@@ -56,7 +56,7 @@ On the Linux build server (the Agent Foundational Toolkit `bash` tool's
 `runon: "linux,4c,net"` selects four vCPUs with network access for fetching hosts):
 
 ```sh
-bash probes/opencode-linux/fetch.sh /tmp/oc2
+bash probes/opencode-linux/fetch.sh /tmp/oc2 2.3.2
 npm ci --prefix pi-extension/thalamus
 PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi
 python3 probes/plugin-swap/probe.py --opencode /tmp/oc2/opencode --opencode-loader \
@@ -88,12 +88,12 @@ then dropped. It does not silently replace the original `execute`-only case.
 
 ### macOS command (not run by the Linux rehearsal)
 
-From the checkout root, supply the real **2.3.0 macOS binary** as `--opencode`'s
-argument. This single command runs original OpenCode cases 1–6, not Pi or the
+Supply the OpenCode 2.3.2 macOS binary as `--opencode`'s argument. From the
+checkout root, this command runs original OpenCode cases 1–6, not Pi or the
 legacy Linux-only directory-exchange cases:
 
 ```sh
-python3 probes/plugin-swap/probe.py --opencode /absolute/path/to/opencode-2.3.0 \
+python3 probes/plugin-swap/probe.py --opencode /absolute/path/to/opencode-2.3.2 \
   --opencode-loader --output "$PWD/loader-results/macos"
 ```
 
@@ -191,7 +191,7 @@ is removed. Do not commit the private host-state trees or archives.
   at evaluation; recovery; sign-in stand-in path replacement and throwing path.
   The sign-in stand-in registers an integration key method and a context hook; it
   does not sign into an external provider. These are the legacy cases selected
-  when no link-mode flag is given, now run against the 2.3.0 pin.
+  when no link-mode flag is given, run against the current 2.3.2 pin.
 - Pi: idle and mid-turn entry-file edits; idle and mid-turn atomic directory
   exchanges; a new extension path in settings; and redirecting the explicit path
   through a symlink. Each reload is invoked over RPC with

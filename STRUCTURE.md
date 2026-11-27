@@ -79,32 +79,19 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
 
 ## Gates
 
+Run the local Linux checks below or use the CI workflow; a daemon checkout at the
+pinned revision is required for the real-daemon tests.
+
 ### Maintainer landing checks
 
-The parallel launcher prepares and submits build-server jobs; it compiles nothing locally:
+The parallel launcher is optional and requires a configured build server:
 
 ```sh
 scripts/gate-parallel.sh <full commit sha> [path to a subconscious checkout]
 ```
 
 The default is a checkout of subconscious beside this one. It must contain the daemon
-commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`. Five Linux jobs
-reuse detached worktrees beside this checkout, `thalamus-gatepart-<part>` (override the
-folder with `GATE_PART_ROOT`),
-so build outputs stay warm. The launcher checks every destination and the daemon checkout
-before changing any checkout.
-
-| Part | Checks | vCPUs | Memory (GiB) | Network |
-| --- | --- | ---: | ---: | --- |
-| `lint` | Formatting, probe lockfiles, both Clippy modes, Windows | 8 | 9 | no |
-| `tests` | Workspace unit/integration tests and all three repository scans | 8 | 9 | no |
-| `start-gap` | Keeper start-acknowledgement gap, with its test-only feature | 4 | 6 | no |
-| `daemon` | Complete real-daemon suite against the pinned sibling | 8 | 9 | yes |
-| `plugins` | npm installs, typechecks, all CI Node and Python unit suites | 2 | 3 | yes |
-
-Logs are retained in the `lint` part's worktree, under `.cortexkit/gate-logs/`. Success requires exit
-zero and exactly one `GATE_PART_OK <part> <full sha>` in each job's log; `LINUX_GATE_OK <sha>`
-is the launcher's last line only after every part passes.
+commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`.
 
 `scripts/gate.sh <full commit sha> <path to a subconscious checkout> [part]` runs the same
 checks serially on a 16-core Linux machine (or one named part) from a clean checkout:
@@ -119,15 +106,13 @@ the network is reachable.
 
 ### Maintainer conformance checks
 
-To run the pinned OpenCode 2 conformance checks for a release candidate, use
+For the standalone invocation and prerequisites, see the
+[conformance probe README](probes/harness-llm-runner-conformance/README.md).
+On a configured build server, the same OpenCode 2 checks can be run with
 `KIT_LOADER=1 KIT_OPENCODE_VERSION=2.4.2 probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha>`.
-On success it prints `KIT_SHARDS_OK <sha> loader=on opencode=2.4.2`. It runs every case
-of the pinned llm-runner conformance kit against a real OpenCode 2 under a real daemon,
-with the OpenCode plugin behind its loader as production runs it, split over parallel
-build-server jobs, and passes only when every case ran once, each failure is listed in
-`known-adapter-gaps.txt` and the module never exited abnormally. Without
-`KIT_OPENCODE_VERSION` the shards fetch OpenCode 2.4.2, the version the live server
-runs. OpenCode 2.4.1 remains accepted for rollback. The launcher submits its own jobs.
+The probe runs the pinned llm-runner conformance kit against real OpenCode 2 under a
+real daemon, with the OpenCode plugin behind its loader. The default OpenCode version
+is 2.4.2; 2.4.1 remains accepted for rollback.
 
 ### CI
 

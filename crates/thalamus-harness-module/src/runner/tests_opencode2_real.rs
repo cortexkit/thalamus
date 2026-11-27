@@ -10735,12 +10735,12 @@ async fn real_opencode2_a_thousand_message_head_takes_tool_turns() {
 /// per size; `THALAMUS_COST_WINDOWS` (comma-separated) selects sizes. Prints request counts
 /// and median/p95/p99 hook and module-wait times, plus unasked render-part sums.
 /// Run alone in release mode: it owns the process's tracing subscriber. With OpenCode
-/// 2.2.3 in `THALAMUS_OPENCODE2_BIN` and the release holder in `THALAMUS_TEST_HOLDER_IMAGE`:
+/// 2.4.2 in `THALAMUS_OPENCODE2_BIN` and the release holder in `THALAMUS_TEST_HOLDER_IMAGE`:
 /// `THALAMUS_COST_TURNS=60 cargo test --locked --release -p thalamus-harness-module
 /// --features test-support --lib -- --ignored --exact
 /// runner::tests_opencode2_real::opencode2_unasked_step_cost_by_window_size --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "a measurement: OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
+#[ignore = "a measurement: OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
 async fn opencode2_unasked_step_cost_by_window_size() {
     const SIZE: usize = 1_400;
     const WARM_UP: usize = 3;

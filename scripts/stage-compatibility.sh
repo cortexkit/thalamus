@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sourced by .cortexkit/scripts/stage-module.sh. None of these functions opens a
+# Shared staging checks used by the restart-survival probe. None of these functions opens a
 # store or a holder secret. probes/rollback_floor_check.py separately checks whether
 # the staged and rollback executables support the backup store's migration versions.
 

@@ -6,14 +6,15 @@
 > stored data and interfaces. Pin an exact version if you depend on it.
 
 Thalamus runs agent sessions inside coding harnesses that CortexKit does not own,
-OpenCode 2 and Pi, and serves them to CortexKit as an llm-runner, with Magic Context
-managing their context through the compaction contract. One binary,
+OpenCode 2, Pi and Claude Code, and serves them to CortexKit as an llm-runner, with
+Magic Context managing their context through the compaction contract. One binary,
 `ck-thalamus-harness`, runs under the subconscious daemon as one module,
 `thalamus-harness`, which hosts OpenCode 2 sessions, Pi heads and Claude Code sessions.
 
 ## Build and test
 
-You need a stable Rust toolchain, and Node 22 for the plugin and extension tests.
+You need a stable Rust toolchain. For the plugin and extension tests, use Node 24 as CI
+does, or Node 22.19+ in the 22.x series.
 Dependencies come from crates.io through the committed `Cargo.lock`, apart from one
 Windows-only crate taken from the public `cortexkit/broca` repository at a pinned
 commit. Pass `--locked` to every Cargo command that resolves dependencies, as CI does.

@@ -17,8 +17,9 @@
 //! with that model's provider rules; a journal holds no context window, which the head
 //! reports when it attaches.
 //!
-//! `ck-thalamus-harness session-rows --rows <rows.jsonl>` streams the rows a move saved
-//! from an OpenCode 2 session (one message per line, oldest first; [`crate::moved_rows`]).
+//! `ck-thalamus-harness session-rows --rows <rows.jsonl>` reads the input JSONL a move saved
+//! from an OpenCode 2 session one row at a time, oldest first (see [`crate::moved_rows`]).
+//! It validates and collects all projected rows before printing; no server is contacted.
 //! It prints one JSON object with `id` per row. Entries have a `number`, counted from 1
 //! by the same rule the runner uses, and compaction markers have `compaction: true`.
 //! A compaction provider can join the list to its records of earlier rows because

@@ -39,5 +39,5 @@ __pycache__/
 
 # Claude Code writes these into any plugin directory it loads (generated types and a
 # TypeScript config); they are never part of the plugin.
-claude-plugin/thalamus/tsconfig.json
-claude-plugin/thalamus/.claude-plugin/types/
+claude-code-plugin/thalamus/tsconfig.json
+claude-code-plugin/thalamus/.claude-plugin/types/
