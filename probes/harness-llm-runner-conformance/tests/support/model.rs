@@ -10,6 +10,9 @@ use std::{
     time::Duration,
 };
 use thalamus_harness_module::native_tools::Outcome;
+
+use super::host::Host;
+
 #[path = "user_commands.rs"]
 mod user_commands;
 pub use user_commands::UserCommandScript;
@@ -226,28 +229,42 @@ pub fn model_id(state: &mut State, session: &str) -> String {
         state.sessions.len() < 1024,
         "scripted model catalog exhausted"
     );
-    let n = state.sessions.len();
-    // OpenCode 2.2.3 sends a system message placed inside the conversation as one only to
-    // Claude 5 and later on the Anthropic protocol, so the plan-note cases, whose notes
-    // take that form, run under a Claude 5 id. Claude Code takes only full Claude model
-    // ids (`claude-` and then lowercase letters, digits, `-` or `.`), so every one of its
-    // sessions runs under one.
-    let id = if session.contains("signed_tool_") {
-        // The signed-tool-change cases need a route whose rules bind signed reasoning to
-        // the request prefix, which the view library reports for Opus 5.5.
-        bound_claude_id(n)
-    } else if session.contains("plan_notes_")
-        || super::host::Host::selected() == super::host::Host::ClaudeCode
-    {
-        claude_id(n)
-    } else {
-        format!("script-{n}")
-    };
+    let id = script_model_id(Host::selected(), session, state.sessions.len());
     state.sessions.insert(session.into(), id.clone());
     if let Some(clears) = state.cleared.pending {
         state.cleared.set(&id, clears);
     }
     id
+}
+
+// Claude Code only takes Claude model IDs. For plan notes, OpenCode 2 needs Claude 5
+// or later on its Anthropic route to preserve system messages inside the conversation.
+// Pi's loopback catalog registers only `script-N` IDs and has no such requirement.
+fn script_model_id(host: Host, session: &str, n: usize) -> String {
+    if session.contains("signed_tool_") {
+        // The signed-tool-change cases need a model that binds signed reasoning to
+        // the request prefix.
+        bound_claude_id(n)
+    } else if host == Host::ClaudeCode
+        || (host == Host::OpenCode2 && session.contains("plan_notes_"))
+    {
+        claude_id(n)
+    } else {
+        format!("script-{n}")
+    }
+}
+
+#[test]
+fn plan_note_scripts_use_a_model_registered_for_the_host() {
+    let plan_notes = "cf-plan_notes_pending_until_reconcile-11";
+    let ordinary = "cf-send_promote_turn_ended_first-4";
+    assert_eq!(script_model_id(Host::Pi, plan_notes, 2), "script-2");
+    assert_eq!(script_model_id(Host::Pi, ordinary, 1), "script-1");
+    assert_eq!(
+        script_model_id(Host::OpenCode2, plan_notes, 2),
+        claude_id(2)
+    );
+    assert_eq!(script_model_id(Host::ClaudeCode, ordinary, 1), claude_id(1));
 }
 
 /// The Claude 5 model id of script `n`, which the Anthropic-protocol provider lists.
