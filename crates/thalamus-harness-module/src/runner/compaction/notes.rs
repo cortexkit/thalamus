@@ -44,7 +44,9 @@ impl Notes {
                     .as_ref()
                     .is_some_and(|pending| pending.generation == note.generation)
                 && !session.change.notes.iter().any(|listed| {
-                    listed.generation == note.generation && listed.lost_at_ms.is_none()
+                    listed.after == note.after
+                        && listed.texts == note.texts
+                        && listed.lost_at_ms.is_none()
                 })
         }) {
             plan.push(ListedNote {

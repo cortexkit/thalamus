@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.10.1` in `Cargo.toml`), for OpenCode 2,
+`cortexkit-role-llm-runner` (pinned at `=0.10.2` in `Cargo.toml`), for OpenCode 2,
 Pi, and Claude Code sessions. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -196,9 +196,13 @@ change to whether the session is interactive is refused on its own, as
 compaction provider is admitted on OpenCode 2, Pi and Claude Code alike: each host
 renders its steps from a compaction view.
 
-On OpenCode 2 the owner may also choose `notes_until_rebuild` (`plan_notes`), with a
-short `system_note` when the system text changes. The change waits for the reconcile
-point as above, and the model is told of it meanwhile: the first request of the next
+On OpenCode 2 and Pi the owner may also choose `notes_until_rebuild` (`plan_notes`).
+A short `system_note` is required if the system text differs from the last plan the
+owner sent. Delivery compares the new plan with the applied plan plus delivered
+notes: undoing a delivered change appends a correction, while undoing an undelivered
+change that restores the applied surface needs no new note. Even an unchanged
+surface waits if applying would retire a delivered note. The change waits for the
+reconcile point as above, and the model is told of it meanwhile: the first request of the next
 run carries a plan note, a system message right after the run's prompt holding the
 owner's note and `Tool "{name}" is no longer available. Do not call it.` for each tool
 the new plan drops. The note is a runner record, never a stored message: every later
@@ -208,9 +212,10 @@ acceptance on, while requests still offer it. OpenCode 2.2.3 sends such a messag
 the model as a system message only on Anthropic Messages to Claude Opus 4.8 and Claude 5
 or later, and as a `developer` item on OpenAI Responses; on any other route it would
 reach the model as the person's text, so there a change to the system text applies at
-the next run's start (`no_note_form`) and a change to tools alone keeps waiting, with no
-note. Pi would fold a system message into the leading prompt, so on Pi the note goes
-out through anthropic-auth, which places it in the request it signs.
+the next run's start (`no_note_form`) if that would not drop a delivered note; a change
+to tools alone keeps waiting, with no note. Pi would fold a system message into the
+leading prompt, so on Pi the note goes out through anthropic-auth, which places it in
+the request it signs.
 
 ## Sends and runs
 

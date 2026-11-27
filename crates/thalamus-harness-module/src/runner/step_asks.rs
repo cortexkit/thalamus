@@ -144,27 +144,17 @@ impl Runner {
         session_ref: &str,
         change: &super::session_change::ChangeState,
     ) -> bool {
-        // A metadata-only change is committed by run-start bookkeeping, without
-        // changing anything the first model request needs from the module, unless the
-        // session lists a plan note. Applying any change stops listing every note, and a
-        // note can outlive the change it told of: a later refresh that replaces that change
-        // with one changing nothing still applies here. The request must then ask, so it
-        // goes out without the note from this run's start. Unasked, the plugin would keep
-        // listing the note from its kept request, until some later request that asks is
-        // answered without it: a rewrite of the prompt cache from the note on, mid-run.
-        if change
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.surfaces().is_empty())
-        {
-            return change.flush_requested || !super::plan_notes::listed(change).is_empty();
-        }
         if change.flush_requested || change.reconcile.is_some() {
             return true;
         }
         let Some(pending) = &change.pending else {
             return false;
         };
+        // A change that only advances the generation can be committed by run-start
+        // bookkeeping if no note needs to be removed, added or replayed.
+        if change.applies_without_reconcile(pending) {
+            return false;
+        }
         pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
             || super::plan_notes::aged(change, self.now())
             || !self.pending_note_texts(session_ref, change).is_empty()
@@ -378,11 +368,10 @@ mod tests {
         }
     }
 
-    /// A change that changes nothing still makes the first request ask while the session
-    /// lists a note: the note told of a change this one replaced, and applying it stops
-    /// listing the note. A note the host already reported lost is not listed.
+    /// Even on an unchanged surface the first request asks if it owes the model a
+    /// correction or if it must replay a note that the previous request discarded.
     #[tokio::test]
-    async fn a_no_surface_change_asks_while_a_note_of_the_change_it_replaced_is_listed() {
+    async fn a_no_surface_change_asks_to_deliver_or_replay_a_note() {
         let shape = Shape::Opencode2;
         let (system, tools) = surface();
         let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
@@ -399,8 +388,14 @@ mod tests {
                     change.tools_changed = false;
                     change.system_changed = false;
                     change.removed.clear();
-                    change.system_note = None;
+                    change.system_note = Some("Go back to the original language.".into());
                     session.change.pending = Some(change);
+                    session.change.noted = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "system": "not-the-applied-system-digest", "removed": [],
+                        }))
+                        .unwrap(),
+                    );
                     session.change.notes = vec![serde_json::from_value(serde_json::json!({
                         "generation": 2, "run_id": "earlier-run", "after": "msg_a",
                         "texts": ["Answer in French from now on."], "form": "system",
@@ -413,7 +408,7 @@ mod tests {
         set(None);
         assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
         set(Some(2));
-        assert_eq!(rig.runner.run_start_asks(&rig.key), None);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
     }
 
     /// A pending change under `policy`, generation 2, changing the system text with a note

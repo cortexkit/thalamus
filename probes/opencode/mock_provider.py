@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Serve the probe's simulated model responses and count requests for dispatch-fence tests."""
 import json
+import os
 from http.server import ThreadingHTTPServer
 from probe import Mock
 
 
 class Provider(Mock):
+    record_raw_body = os.environ.get("THALAMUS_PROBE_RAW_MODEL_REQUESTS") == "1"
+
     def do_GET(self):
         body = json.dumps({"requests": len(Mock.requests), "captures": Mock.requests}).encode()
         self.send_response(200)

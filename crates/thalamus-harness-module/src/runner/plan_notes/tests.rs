@@ -205,7 +205,7 @@ fn pending(policy: &str) -> PendingPlan {
 fn a_note_holds_the_system_note_then_each_removal() {
     let plan = pending(NOTES_UNTIL_REBUILD);
     assert_eq!(
-        note_texts(&plan),
+        note_texts(&ChangeState::default(), &plan),
         [
             "Answer in French from now on.",
             "Tool \"bash\" is no longer available. Do not call it.",
@@ -214,7 +214,7 @@ fn a_note_holds_the_system_note_then_each_removal() {
     );
     let mut tools_only = plan;
     tools_only.system_changed = false;
-    assert_eq!(note_texts(&tools_only).len(), 2);
+    assert_eq!(note_texts(&ChangeState::default(), &tools_only).len(), 2);
 }
 
 /// The six-hour ceiling counts from the oldest change still pending.

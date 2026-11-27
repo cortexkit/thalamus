@@ -32,15 +32,16 @@
 //!
 //! A note needs a system-authority form on the request's route: one that reaches the model
 //! as the plan owner's words, not the person's. When the route has none, a change to the
-//! system text applies in full at that run's start instead (reason `no_note_form`), and a
+//! system text applies at that run's start if no delivered notes would be dropped. A
 //! change to tools alone keeps waiting, its removals refused at the per-call gate.
 use cortexkit_compaction_view::render::PlanItem;
-use cortexkit_role_llm_runner::plan_notes::{tool_removal, NOTES_UNTIL_REBUILD};
+use cortexkit_role_llm_runner::content_digest::sha256_hex;
+use cortexkit_role_llm_runner::plan_notes::{tool_addition, tool_removal, NOTES_UNTIL_REBUILD};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::session_change::{ChangeState, PendingPlan};
-use super::{Error, Refusal, RunRecord, Runner};
+use super::{Error, Refusal, RunRecord, Runner, SessionRecord};
 
 /// How long a deferred change may wait for a reconcile point before it applies anyway.
 pub(crate) const PENDING_CEILING_MS: u64 = 6 * 60 * 60 * 1000;
@@ -293,6 +294,98 @@ pub(crate) struct PlanNote {
     pub lost_at_ms: Option<u64>,
 }
 
+/// What the delivered notes say about the applied surface. Tool names here are only
+/// removals: text can restore a tool still offered, not install an unoffered tool.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NotedSurface {
+    /// No digest means an older build delivered a note whose target we cannot recover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    system: Option<String>,
+    removed: Vec<String>,
+}
+
+fn system_digest(text: Option<&str>) -> String {
+    text.map_or_else(String::new, |text| sha256_hex(text.as_bytes()))
+}
+
+pub(super) fn system_differs(
+    change: &ChangeState,
+    applied_differs: bool,
+    text: Option<&str>,
+) -> bool {
+    change.noted.as_ref().map_or(applied_differs, |noted| {
+        noted
+            .system
+            .as_ref()
+            .is_none_or(|digest| *digest != system_digest(text))
+    })
+}
+
+pub(super) fn pending_system_differs(change: &ChangeState, pending: &PendingPlan) -> bool {
+    system_differs(
+        change,
+        pending.system_changed,
+        pending.system.as_deref().map(String::as_str),
+    )
+}
+
+/// Older records have the note texts but no remembered surface. The pending plan still
+/// identifies its own note's target; superseded notes may no longer have a target to read.
+pub(super) fn recover_noted_surface(session: &mut SessionRecord) {
+    if session.change.noted.is_some() || session.change.notes.is_empty() {
+        return;
+    }
+    let mut noted = NotedSurface {
+        system: Some(system_digest(session.launch.bootstrap.system.as_deref())),
+        removed: Vec::new(),
+    };
+    let pending = session.change.pending.as_ref();
+    for note in &session.change.notes {
+        if let Some(pending) = pending.filter(|pending| pending.generation == note.generation) {
+            if pending
+                .system_note
+                .as_ref()
+                .is_some_and(|text| note.texts.first() == Some(text))
+            {
+                noted.system = Some(system_digest(pending.system.as_deref().map(String::as_str)));
+            }
+            for name in &pending.removed {
+                if !noted.removed.contains(name) {
+                    noted.removed.push(name.clone());
+                }
+            }
+        } else {
+            let mut texts = note.texts.as_slice();
+            if session
+                .change
+                .refreshes
+                .iter()
+                .find(|refresh| refresh.generation == note.generation)
+                .and_then(|refresh| refresh.system_note.as_ref())
+                .is_some_and(|system_note| texts.first() == Some(system_note))
+            {
+                noted.system = None;
+                texts = &texts[1..];
+            }
+            for text in texts {
+                if let Some(name) = session
+                    .baseline
+                    .tool_names
+                    .iter()
+                    .find(|name| tool_removal(name) == *text)
+                {
+                    if !noted.removed.contains(name) {
+                        noted.removed.push(name.clone());
+                    }
+                } else {
+                    noted.system = None;
+                }
+            }
+        }
+    }
+    session.change.noted = Some(noted);
+}
+
 /// A note as the host receives it: the message it follows and its texts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ListedNote {
@@ -442,7 +535,7 @@ pub(crate) fn aged(change: &ChangeState, now: u64) -> bool {
     change
         .pending
         .as_ref()
-        .is_some_and(|pending| !pending.surfaces().is_empty())
+        .is_some_and(|pending| !change.applies_without_reconcile(pending))
         && change
             .pending_since_ms
             .is_some_and(|since| now.saturating_sub(since) >= PENDING_CEILING_MS)
@@ -450,7 +543,7 @@ pub(crate) fn aged(change: &ChangeState, now: u64) -> bool {
 
 /// Why `pending` applies now on a session whose change state is `change`.
 pub(crate) fn apply_reason(change: &ChangeState, pending: &PendingPlan, now: u64) -> String {
-    if pending.surfaces().is_empty() {
+    if change.applies_without_reconcile(pending) {
         "no_surface".into()
     } else if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY {
         reasons::IMMEDIATELY.into()
@@ -477,21 +570,47 @@ pub(crate) fn check_refresh_policy(
     if !groups.contains(&cortexkit_role_llm_runner::capabilities::PLAN_NOTES) {
         return request.check_policy();
     }
-    if request.system_note.is_some() && request.policy != NOTES_UNTIL_REBUILD {
-        return Err("system_note");
-    }
-    cortexkit_role_llm_runner::plan_notes::check_policy(&request.policy, groups)
+    cortexkit_role_llm_runner::plan_notes::check_refresh(
+        &request.policy,
+        request.system_note.as_deref(),
+        false,
+        groups,
+    )
 }
 
 /// The texts a note for `pending` holds: the owner's note when the system text changed,
 /// then the removal sentence for each tool the new plan drops.
-fn note_texts(pending: &PendingPlan) -> Vec<String> {
+fn note_texts(change: &ChangeState, pending: &PendingPlan) -> Vec<String> {
     let mut texts = Vec::new();
-    if pending.system_changed {
+    if pending_system_differs(change, pending) {
         texts.extend(pending.system_note.clone());
     }
-    texts.extend(pending.removed.iter().map(|name| tool_removal(name)));
+    let removed = change
+        .noted
+        .as_ref()
+        .map_or(&[][..], |noted| noted.removed.as_slice());
+    texts.extend(
+        pending
+            .removed
+            .iter()
+            .filter(|name| !removed.contains(name))
+            .map(|name| tool_removal(name)),
+    );
+    texts.extend(
+        removed
+            .iter()
+            .filter(|name| !pending.removed.contains(name))
+            .map(|name| tool_addition(name)),
+    );
     texts
+}
+
+/// A cut that cannot reconcile may leave later corrections visible without the note
+/// they correct. Repeat the suffix in order so the last instruction still wins.
+fn unreplayed_loss(change: &ChangeState) -> Option<usize> {
+    change.notes.iter().enumerate().position(|(index, note)| {
+        note.lost_at_ms.is_some() && !change.replayed_notes.contains(&index)
+    })
 }
 
 /// The notes a request lists, oldest first: those whose anchor no request lost.
@@ -623,7 +742,7 @@ impl Runner {
             || aged(&session.change, now)
             || session.change.pending.as_ref().is_some_and(|pending| {
                 pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
-                    && !pending.surfaces().is_empty()
+                    && !session.change.applies_without_reconcile(pending)
             });
         if !requested
             && session
@@ -668,7 +787,8 @@ impl Runner {
                 } else if effort_rebuild {
                     Some(reasons::EFFORT_CHANGED)
                 } else if pending.policy == NOTES_UNTIL_REBUILD
-                    && pending.system_changed
+                    && pending_system_differs(&session.change, pending)
+                    && session.change.notes.is_empty()
                     && form.is_none()
                 {
                     Some(reasons::NO_NOTE_FORM)
@@ -906,8 +1026,8 @@ impl Runner {
     /// At a run's first model request that doesn't apply the pending change: under
     /// `notes_until_rebuild`, a note telling of it follows the run's starting user message,
     /// unless a note for this change is still placed from an earlier run. `form` is the
-    /// route's note form: without one no note goes out (a system-text change then already
-    /// applied at this run's start, so only tool removals wait, refused at the gate).
+    /// route's note form: without one no note goes out. A change needing a system note
+    /// can apply at this run's start if it does not drop notes that already went out.
     /// A note owed while the request's run or its starting message isn't recorded yet is
     /// refused with [`NOTE_PLACE_UNKNOWN`]: the request must not go out without it.
     pub(crate) async fn deliver_plan_note(
@@ -920,6 +1040,7 @@ impl Runner {
         let Some(mut session) = self.session(session_ref)? else {
             return Ok(());
         };
+        recover_noted_surface(&mut session);
         let note = self.plan_note_candidate(session_ref, &session.change, route, form);
         if let Some(compaction) = self.compaction() {
             compaction
@@ -945,6 +1066,29 @@ impl Runner {
         let after = note.after.clone();
         let form = note.form.clone();
         let now = note.at_ms;
+        let change = &mut session.change;
+        let pending = change.pending.as_ref().expect("note requires pending plan");
+        let updates_system =
+            pending.system_note.is_some() && pending_system_differs(change, pending);
+        let noted = change.noted.get_or_insert_with(|| NotedSurface {
+            system: Some(system_digest(session.launch.bootstrap.system.as_deref())),
+            removed: Vec::new(),
+        });
+        if updates_system {
+            noted.system = Some(system_digest(pending.system.as_deref().map(String::as_str)));
+        }
+        noted.removed.clone_from(&pending.removed);
+        if let Some(index) = unreplayed_loss(change) {
+            change.replayed_notes.extend(
+                change
+                    .notes
+                    .iter()
+                    .enumerate()
+                    .skip(index)
+                    .filter(|(_, note)| note.lost_at_ms.is_some())
+                    .map(|(index, _)| index),
+            );
+        }
         session.change.notes.push(note);
         self.store.write(session_ref, |tx| {
             tx.put_session(&session, now)?;
@@ -1004,19 +1148,32 @@ impl Runner {
             return Vec::new();
         };
         if pending.policy != NOTES_UNTIL_REBUILD
-            || pending.surfaces().is_empty()
             || change.flush_requested
             || change.reconcile.is_some()
             || aged(change, self.now())
             || self.run_requested(session_ref, change)
-            || change
-                .notes
-                .iter()
-                .any(|note| note.generation == pending.generation && note.lost_at_ms.is_none())
         {
             return Vec::new();
         }
-        note_texts(pending)
+        let mut texts = Vec::new();
+        if let Some(start) = unreplayed_loss(change) {
+            texts.extend(
+                change.notes[start..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(offset, _)| !change.replayed_notes.contains(&(start + offset)))
+                    .flat_map(|(_, note)| note.texts.iter().cloned()),
+            );
+        }
+        if change.noted.is_some()
+            || !change
+                .notes
+                .iter()
+                .any(|note| note.generation == pending.generation)
+        {
+            texts.extend(note_texts(change, pending));
+        }
+        texts
     }
 
     /// Puts the notes a model request lists in its answer, `plan_notes`: none on a

@@ -99,10 +99,13 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw_body = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw_body)
         # Headers too, by lowercase name: a session's prompt-cache identity travels in them.
         headers = {name.lower(): value for name, value in self.headers.items()}
         capture = {"path": self.path, "body": body, "headers": headers}
+        if getattr(self, "record_raw_body", False):
+            capture["raw_body"] = raw_body.decode()
         self.requests.append(capture)
         answer = {"id": "chatcmpl-probe", "object": "chat.completion", "created": 1,
                   "model": "probe", "choices": [{"index": 0, "message": {"role": "assistant", "content": "PROBE_DONE"},

@@ -31,6 +31,7 @@ mod not_delivered;
 mod number_fill;
 mod oversized_event;
 mod parked_at_stop;
+mod plan_note_undo;
 pub(super) mod plan_view_record;
 mod plugin_loader;
 mod plugin_loader_versions;
@@ -107,11 +108,15 @@ fn record_steps(root: &std::path::Path, label: &str) {
 
 /// The stand-in model: an OpenAI-compatible server on loopback that answers each turn
 /// (`TOOL_TURN` asks for one `bash` call first) and records every request it receives.
-fn stand_in_model(repo: &std::path::Path) -> (Kill, u16) {
+fn stand_in_model(repo: &std::path::Path, capture_raw: bool) -> (Kill, u16) {
     use std::io::BufRead;
     let mut model = std::process::Command::new("python3")
         .arg(repo.join("probes/opencode/mock_provider.py"))
         .current_dir(repo.join("probes/opencode"))
+        .env(
+            "THALAMUS_PROBE_RAW_MODEL_REQUESTS",
+            if capture_raw { "1" } else { "0" },
+        )
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -329,7 +334,7 @@ impl Rig {
                 .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.3.0"),
         );
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let (model, port) = stand_in_model(&repo);
+        let (model, port) = stand_in_model(&repo, label == plan_note_undo::LABEL);
         let root = crate::tests::scratch::scratch(label);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
         let mut providers = json!({
@@ -3150,7 +3155,7 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
     // The refusal says the note is missing, not that a bad one was sent.
     assert_eq!(
         refused.message,
-        "system_note is required: the system text changed since the applied plan"
+        "system_note is required: the system text changed since the last accepted plan"
     );
     assert_eq!(refused.detail.unwrap()["field"], "system_note");
     let reply = rig

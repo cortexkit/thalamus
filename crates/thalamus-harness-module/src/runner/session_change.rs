@@ -117,11 +117,22 @@ pub(crate) struct ChangeState {
     /// lists the ones still placed, byte for byte, until the change applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<super::plan_notes::PlanNote>,
+    /// The deltas represented by the delivered note chain, independently of which
+    /// generation is pending now. Absent before any note is delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noted: Option<super::plan_notes::NotedSurface>,
+    /// Indices of lost notes already covered by a later delivery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replayed_notes: Vec<usize>,
 }
 
 impl ChangeState {
     pub(crate) fn is_empty(&self) -> bool {
         self == &Self::default()
+    }
+
+    pub(super) fn applies_without_reconcile(&self, pending: &PendingPlan) -> bool {
+        self.notes.is_empty() && pending.surfaces().is_empty()
     }
 }
 
@@ -416,16 +427,10 @@ pub(super) fn required_relaunch_failure(session: &SessionRecord, now: u64) -> Op
     (pending.required && ready(session, pending, now)).then(|| failure.reason.clone())
 }
 
-/// Whether the pending change applies at the next run boundary. An empty surface set
-/// always does, without a rebuild; `immediately` does too. Other changes wait for their
-/// reconcile point: a flush, a change pending for
-/// six hours, or a run's start that found the point reached and recorded it
-/// ([`ChangeState::reconcile`]: its first request already rewrites from the history's
-/// first message, it goes to another model or route, or its route has no form for a
-/// system-text note). A history rewrite (an undo, a restore) is not one by itself: only
-/// what the next request renders decides.
+/// Whether the full plan can apply at the next run boundary. An unchanged surface can
+/// apply without a reconcile point only if it leaves the rendered notes alone.
 pub(super) fn ready(session: &SessionRecord, pending: &PendingPlan, now: u64) -> bool {
-    pending.surfaces().is_empty()
+    session.change.applies_without_reconcile(pending)
         || session.change.flush_requested
         || pending.policy == rungs::IMMEDIATELY
         || session.change.reconcile.is_some()
@@ -693,18 +698,24 @@ impl Runner {
             }
         }
         let (tools_changed, system_changed) = changes(&session, &admitted);
-        // The note's presence and size follow the fetched system text: required exactly
-        // when it changed (`plan_notes`).
+        let last_sent_system = match &session.change.pending {
+            Some(pending) => pending.system.as_deref().map(String::as_str),
+            None => session.launch.bootstrap.system.as_deref(),
+        };
+        let differs_from_last_sent = admitted.system.as_deref() != last_sent_system;
         if groups.contains(&cortexkit_role_llm_runner::capabilities::PLAN_NOTES) {
             request
-                .check_plan_notes(groups, system_changed)
+                .check_plan_notes(groups, differs_from_last_sent)
                 .map_err(|field| {
                     // A missing note is named as missing: the generic wording reads as if
                     // the owner had sent a bad one. Code and field stay the contract's.
-                    if field == "system_note" && system_changed && request.system_note.is_none() {
+                    if field == "system_note"
+                        && differs_from_last_sent
+                        && request.system_note.is_none()
+                    {
                         Refusal::new(
                             errors::INVALID_PARAMS,
-                            "system_note is required: the system text changed since the applied plan",
+                            "system_note is required: the system text changed since the last accepted plan",
                             Some(json!({"field": field})),
                         )
                     } else {
@@ -712,6 +723,24 @@ impl Runner {
                     }
                 })?;
         }
+        super::plan_notes::recover_noted_surface(&mut session);
+        let system_note = super::plan_notes::system_differs(
+            &session.change,
+            system_changed,
+            admitted.system.as_deref(),
+        )
+        .then(|| {
+            request.system_note.clone().or_else(|| {
+                // A tool-only replacement doesn't need the owner to send the same
+                // still-undelivered system note again.
+                session.change.pending.as_ref().and_then(|pending| {
+                    (!differs_from_last_sent)
+                        .then(|| pending.system_note.clone())
+                        .flatten()
+                })
+            })
+        })
+        .flatten();
         let offered: std::collections::BTreeSet<&String> = admitted
             .tools
             .iter()
@@ -755,10 +784,7 @@ impl Runner {
                 .host_for(&session)
                 .is_ok_and(|host| host.reinstalls_in_place())
                 .then(|| Shared::new(json!(admitted.tool_definitions))),
-            // A note on unchanged system text is accepted and ignored: the joined text is
-            // ours, so the owner can't always tell whether its change altered it. The
-            // accepted refresh still keeps the note as sent, so an identical repeat matches.
-            system_note: request.system_note.clone().filter(|_| system_changed),
+            system_note,
             system_changed,
             removed,
         };
@@ -999,7 +1025,8 @@ impl Runner {
                 )),
             };
         }
-        let Some(pending) = session.change.pending.as_mut() else {
+        super::plan_notes::recover_noted_surface(&mut session);
+        let Some(pending) = session.change.pending.as_ref() else {
             return Err(self.not_pending(&session, request.generation));
         };
         if request.generation != pending.generation {
@@ -1019,14 +1046,19 @@ impl Runner {
         // words: a change accepted without a `system_note` needs a new refresh carrying
         // one before it can wait under notes.
         if request.policy == cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD
-            && pending.system_changed
+            && super::plan_notes::pending_system_differs(&session.change, pending)
             && pending.system_note.is_none()
         {
             return Err(Refusal::invalid("system_note"));
         }
-        pending.policy = request.policy.clone();
+        session
+            .change
+            .pending
+            .as_mut()
+            .expect("pending plan")
+            .policy = request.policy.clone();
         let changed = PendingChange {
-            generation: pending.generation,
+            generation: request.generation,
             policy: request.policy.clone(),
         };
         session.baseline.pending = Some(changed.clone());
@@ -1548,6 +1580,8 @@ impl Runner {
         session.change.flush_requested = false;
         // The notes stood in for the change until now; the new surface carries it.
         session.change.notes.clear();
+        session.change.noted = None;
+        session.change.replayed_notes.clear();
         session.change.reconcile = None;
         session.change.pending_since_ms = None;
         session.change.ride_due |= surface_changed;
@@ -1623,7 +1657,11 @@ impl Runner {
             .change
             .pending
             .as_ref()
-            .filter(|pending| pending.generation == generation && pending.surfaces().is_empty())
+            .filter(|pending| {
+                pending.generation == generation
+                    && pending.surfaces().is_empty()
+                    && ready(&session, pending, self.now())
+            })
             .cloned()
         else {
             return Ok(());
@@ -1633,7 +1671,9 @@ impl Runner {
             return Ok(());
         };
         if !session.change.pending.as_ref().is_some_and(|current| {
-            current.generation == pending.generation && current.surfaces().is_empty()
+            current.generation == pending.generation
+                && current.surfaces().is_empty()
+                && ready(&session, current, self.now())
         }) {
             return Ok(());
         }
@@ -1660,9 +1700,7 @@ impl Runner {
     /// run's first model request, so `immediately` reaches exactly the next run.
     pub(crate) async fn run_start_surface(&self, session_ref: &str) -> Result<Value, Refusal> {
         let _guard = self.lock(session_ref).await;
-        let session = self
-            .session(session_ref)?
-            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let session = self.finish_reconciled_notes(session_ref).await?;
         let due = due_in_place(&session, self.now());
         let value = match due {
             Some(pending) => {
@@ -1682,9 +1720,7 @@ impl Runner {
         session_ref: &str,
     ) -> Result<Option<Value>, Refusal> {
         let _guard = self.lock(session_ref).await;
-        let session = self
-            .session(session_ref)?
-            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        let session = self.finish_reconciled_notes(session_ref).await?;
         let due = due_in_place(&session, self.now());
         let Some(catalog) = self.take_ready_catalogs(session_ref, &session, due)? else {
             return Ok(None);
@@ -1694,6 +1730,30 @@ impl Runner {
         value["install"] = json!(true);
         self.run_surface_for_start(session_ref, &session, value, true)
             .map(Some)
+    }
+
+    /// The request's planned view can reach reconciliation after run-start bookkeeping.
+    /// Retire the note chain before answering either kind of surface request.
+    async fn finish_reconciled_notes(&self, session_ref: &str) -> Result<SessionRecord, Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::invalid("session_id"))?;
+        if let Some(pending) = session.change.pending.as_ref().filter(|pending| {
+            !session.change.notes.is_empty()
+                && pending.surfaces().is_empty()
+                && ready(&session, pending, self.now())
+        }) {
+            self.apply_no_surface_at_start(
+                session_ref,
+                Some(pending.generation),
+                self.active_run_id(session_ref),
+            )
+            .await?;
+            return self
+                .session(session_ref)?
+                .ok_or_else(|| Refusal::invalid("session_id"));
+        }
+        Ok(session)
     }
 
     // Pi may start a queued prompt before the previous turn's end arrives. Its

@@ -1695,7 +1695,8 @@ impl LlmRunnerSubject for Subject {
     fn plan_notes_fixture(
         &self,
     ) -> Option<cortexkit_role_llm_runner_conformance::PlanNotesFixture> {
-        let mut plan = self.plan();
+        let initial_surface_plan = self.plan();
+        let mut plan = initial_surface_plan.clone();
         plan["tool_items"][0]["params"]["tool_names"] = json!([PLAN_NOTES_KEPT_TOOL]);
         plan["composition"]["providers"][0]["tools"] =
             json!([{"name": PLAN_NOTES_KEPT_TOOL, "capabilities": []}]);
@@ -1710,6 +1711,10 @@ impl LlmRunnerSubject for Subject {
                 PLAN_NOTES_NOTE,
                 PLAN_NOTES_SYSTEM_TEXT,
                 "conformance_echo",
+            )
+            .with_restoration(
+                initial_surface_plan.as_object()?.clone(),
+                "Restore the original system instructions; the temporary instructions no longer apply.",
             ),
         )
     }

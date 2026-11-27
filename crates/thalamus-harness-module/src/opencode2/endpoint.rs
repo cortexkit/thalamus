@@ -1061,7 +1061,7 @@ impl Endpoint {
                                 .await
                                 .map_err(|_| "shim_unavailable")?,
                         };
-                        if next["install"] == true {
+                        if next["install"] == true || next["generation"] != surface["generation"] {
                             surface = next;
                             surface["managed"] = json!(true);
                             let again = self

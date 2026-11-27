@@ -239,6 +239,254 @@ async fn a_note_on_unchanged_system_text_is_accepted_and_ignored() {
     assert_eq!(repeat, reply, "an identical repeat was not answered as one");
 }
 
+const ORIGINAL: &str = "You are a mason.";
+const REMOVAL: &str = "Display tags no longer applies.";
+const RESTORATION: &str = "Display tags applies again.";
+const ROUTE: &str = "anthropic/claude-opus-5-5";
+
+async fn refresh_note(f: &Fixture, plan: Value, generation: u64, note: Option<&str>) -> Value {
+    let mut body = json!({"plan": plan, "generation": generation, "policy": "notes_until_rebuild"});
+    if let Some(note) = note {
+        body["system_note"] = json!(note);
+    }
+    f.call(&owner(), "session.refresh", body).await.unwrap()
+}
+
+fn restore_system(f: &Fixture) {
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), ORIGINAL.into());
+}
+
+async fn note_run(f: &Fixture, reference: &str, marker: &str) -> String {
+    f.call(&owner(), "session.send", send(marker, marker))
+        .await
+        .unwrap();
+    f.handover_finished(reference).await;
+    f.observe(reference).await;
+    let start = f.runner.active_run_start(reference).unwrap();
+    f.runner
+        .run_start_reconcile(reference, Some(ROUTE), Some("system"), RunStart::Runner)
+        .await
+        .unwrap();
+    f.runner
+        .deliver_plan_note(reference, Some(ROUTE), Some("system"))
+        .await
+        .unwrap();
+    start
+}
+
+async fn finish_note_run(f: &Fixture, reference: &str) {
+    let first = f.runner.transcript_first(reference).unwrap();
+    f.runner
+        .record_request_first(reference, first)
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(reference).await;
+}
+
+#[tokio::test]
+async fn plan_note_undo_restores_after_delivery_and_waits_for_reconcile() {
+    let (f, reference) = idle_session().await;
+    refresh_note(&f, persona_plan(), 310, Some(REMOVAL)).await;
+    let drop_start = note_run(&f, &reference, "drop").await;
+    let before = f.runner.listed_plan_notes(&reference).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].after, drop_start);
+    assert_eq!(before[0].texts, [REMOVAL]);
+    restore_system(&f);
+    assert_eq!(
+        refresh_note(&f, worker_plan(), 311, Some(RESTORATION)).await["applies_from_next_run"],
+        false
+    );
+
+    // Acceptance during the removal run cannot insert the correction into that run.
+    let first = f.runner.transcript_first(&reference).unwrap();
+    f.runner
+        .record_request_first(&reference, first.clone())
+        .await
+        .unwrap();
+    f.runner
+        .deliver_plan_note(&reference, Some(ROUTE), Some("system"))
+        .await
+        .unwrap();
+    assert_eq!(f.runner.listed_plan_notes(&reference).unwrap(), before);
+    finish_note_run(&f, &reference).await;
+    assert_eq!(applied_generation(&f).await, 0);
+
+    let correction_start = note_run(&f, &reference, "restore").await;
+    assert_eq!(applied_generation(&f).await, 0);
+    let after = f.runner.listed_plan_notes(&reference).unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[1].after, correction_start);
+    assert_eq!(after[1].texts, [RESTORATION]);
+    finish_note_run(&f, &reference).await;
+
+    // A first-message view cut can apply even though the effective surface is unchanged.
+    let cut = First::Transcript {
+        mid: Some("a-new-first-message".into()),
+    };
+    assert!(!f
+        .runner
+        .reconcile_on_first_change(&reference, &first, RunStart::Host)
+        .await
+        .unwrap());
+    assert!(f
+        .runner
+        .reconcile_on_first_change(&reference, &cut, RunStart::Host)
+        .await
+        .unwrap());
+    assert_eq!(
+        f.runner.run_start_surface(&reference).await.unwrap()["generation"],
+        311
+    );
+    assert!(f.runner.listed_plan_notes(&reference).unwrap().is_empty());
+    assert_eq!(applied_generation(&f).await, 311);
+}
+
+#[tokio::test]
+async fn plan_note_undo_requires_note_against_last_sent_even_before_delivery() {
+    for delivered in [false, true] {
+        let (f, reference) = idle_session().await;
+        refresh_note(&f, persona_plan(), 310, Some(REMOVAL)).await;
+        if delivered {
+            note_run(&f, &reference, "drop").await;
+            finish_note_run(&f, &reference).await;
+        }
+        restore_system(&f);
+        let refusal = f
+            .call(
+                &owner(),
+                "session.refresh",
+                json!({"plan": worker_plan(),
+            "generation": 311, "policy": "notes_until_rebuild"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "invalid_params");
+        assert_eq!(refusal.detail.unwrap()["field"], "system_note");
+        assert_eq!(
+            f.runner
+                .session(&reference)
+                .unwrap()
+                .unwrap()
+                .baseline
+                .accepted_generation,
+            310
+        );
+        if !delivered {
+            assert_eq!(
+                refresh_note(&f, worker_plan(), 311, Some(RESTORATION)).await
+                    ["applies_from_next_run"],
+                true
+            );
+            note_run(&f, &reference, "restore").await;
+            assert!(f.runner.listed_plan_notes(&reference).unwrap().is_empty());
+            assert_eq!(applied_generation(&f).await, 311);
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_note_undo_refresh_matching_noted_system_adds_no_note() {
+    let (f, reference) = idle_session().await;
+    refresh_note(&f, persona_plan(), 310, Some(REMOVAL)).await;
+    // Repeating the last sent system text before delivery needs no new note, but the
+    // note originally accepted for those bytes must still reach the model.
+    refresh_note(&f, persona_plan(), 311, None).await;
+    note_run(&f, &reference, "drop").await;
+    let before = f.runner.listed_plan_notes(&reference).unwrap();
+    assert_eq!(before[0].texts, [REMOVAL]);
+    finish_note_run(&f, &reference).await;
+
+    refresh_note(&f, persona_plan(), 312, Some("An unneeded second note.")).await;
+    note_run(&f, &reference, "unchanged").await;
+    assert_eq!(f.runner.listed_plan_notes(&reference).unwrap(), before);
+    assert_eq!(applied_generation(&f).await, 0);
+}
+
+#[tokio::test]
+async fn plan_note_undo_a_missing_form_does_not_reconcile_delivered_notes() {
+    let (f, reference) = idle_session().await;
+    refresh_note(&f, persona_plan(), 310, Some(REMOVAL)).await;
+    note_run(&f, &reference, "drop").await;
+    finish_note_run(&f, &reference).await;
+    restore_system(&f);
+    refresh_note(&f, worker_plan(), 311, Some(RESTORATION)).await;
+
+    f.runner
+        .run_start_reconcile(&reference, Some(ROUTE), None, RunStart::Host)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.runner.run_start_surface(&reference).await.unwrap()["generation"],
+        0
+    );
+    assert_eq!(
+        f.runner.listed_plan_notes(&reference).unwrap()[0].texts,
+        [REMOVAL]
+    );
+
+    // The route actually changes: there is now an independent reason to reconcile.
+    f.runner
+        .run_start_reconcile(&reference, Some("other/model"), None, RunStart::Host)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.runner.run_start_surface(&reference).await.unwrap()["generation"],
+        311
+    );
+    assert!(f.runner.listed_plan_notes(&reference).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn plan_note_undo_replays_suffix_next_run_if_a_view_cannot_reconcile() {
+    let (f, reference) = idle_session().await;
+    refresh_note(&f, persona_plan(), 310, Some(REMOVAL)).await;
+    let removed = note_run(&f, &reference, "drop").await;
+    finish_note_run(&f, &reference).await;
+    restore_system(&f);
+    refresh_note(&f, worker_plan(), 311, Some(RESTORATION)).await;
+    note_run(&f, &reference, "restore").await;
+    let first = f.runner.transcript_first(&reference).unwrap();
+    f.runner
+        .record_request_first(&reference, first.clone())
+        .await
+        .unwrap();
+    let original_correction = f.runner.listed_plan_notes(&reference).unwrap()[1].clone();
+    // A mid-run view can lose a note even while it keeps the first history message.
+    f.runner.plan_notes_lost(&reference, &[removed]).await;
+    f.runner
+        .deliver_plan_note(&reference, Some(ROUTE), Some("system"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.runner.listed_plan_notes(&reference).unwrap().as_slice(),
+        std::slice::from_ref(&original_correction)
+    );
+    finish_note_run(&f, &reference).await;
+
+    assert!(!f
+        .runner
+        .reconcile_on_first_change(&reference, &first, RunStart::Host)
+        .await
+        .unwrap());
+    let replay_start = note_run(&f, &reference, "replay").await;
+    let replayed = f.runner.listed_plan_notes(&reference).unwrap();
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed[0], original_correction);
+    assert_eq!(replayed[1].after, replay_start);
+    assert_eq!(replayed[1].texts, [REMOVAL, RESTORATION]);
+    assert_eq!(applied_generation(&f).await, 0);
+    finish_note_run(&f, &reference).await;
+    note_run(&f, &reference, "already-replayed").await;
+    assert_eq!(f.runner.listed_plan_notes(&reference).unwrap(), replayed);
+}
+
 /// A run's first model request can be asked for after the host's intake has stored the
 /// run's prompt but before it has recorded the run. The intake stores the message, then
 /// releases the session's lock to read the host's state, and records the run as started
