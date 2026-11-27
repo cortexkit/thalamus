@@ -1,2 +1,3 @@
 # Case name # reason
 step_events_after_durability # the adapter drives a real module process and sees publication only after it leaves the module, so it cannot observe whether the step record was durable at that moment
+retention_no_content_served # kit 0.18.3 sends a `title` member on session.send that llm-runner 0.10.2 does not define, and the runner refuses it as invalid_params; the kit owner confirmed the defect and kit 0.18.4 drops the member. Remove this line when the probe pins 0.18.4
