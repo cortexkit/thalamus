@@ -90,7 +90,8 @@ scripts/gate-parallel.sh <full commit sha> [path to a subconscious checkout]
 
 The default is a checkout of subconscious beside this one. It must contain the daemon
 commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`. Five Linux jobs
-reuse detached worktrees under `target/gate-worktrees/` (override with `GATE_PART_ROOT`)
+reuse detached worktrees beside this checkout, `thalamus-gatepart-<part>` (override the
+folder with `GATE_PART_ROOT`),
 so build outputs stay warm. The launcher checks every destination and the daemon checkout
 before changing any checkout.
 

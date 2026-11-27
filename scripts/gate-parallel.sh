@@ -8,4 +8,4 @@ fi
 here="$(cd "$(dirname "$0")" && pwd -P)"
 exec python3 "$here/gate_parallel.py" "$1" \
     "${2:-$here/../../subconscious}" \
-    "${GATE_PART_ROOT:-$here/../target/gate-worktrees}"
+    "${GATE_PART_ROOT:-$here/../..}"

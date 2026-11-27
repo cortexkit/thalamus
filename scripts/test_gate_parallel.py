@@ -24,7 +24,8 @@ class LauncherPaths(unittest.TestCase):
         launcher = Path(__file__).with_name("gate-parallel.sh").resolve()
         repo = launcher.parent.parent
         with tempfile.TemporaryDirectory() as directory:
-            cwd = Path(directory)
+            # Resolved, because a temporary folder can sit behind a symlink (macOS /var).
+            cwd = Path(directory).resolve()
             # Capture the launcher arguments without invoking any build-server jobs.
             python = cwd / "python3"
             python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
@@ -41,7 +42,7 @@ class LauncherPaths(unittest.TestCase):
                 return (cwd / sibling).resolve(), (cwd / root).resolve()
 
             self.assertEqual(launch([], env),
-                             (repo.parent / "subconscious", repo / "target/gate-worktrees"))
+                             ((repo.parent / "subconscious").resolve(), repo.parent.resolve()))
             self.assertEqual(launch(["source checkout"], {**env, "GATE_PART_ROOT": "scratch checkout"}),
                              (cwd / "source checkout", cwd / "scratch checkout"))
 
