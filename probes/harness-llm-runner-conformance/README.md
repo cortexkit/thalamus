@@ -3,7 +3,7 @@
 `real_runner_conformance` (`tests/live.rs`) runs the
 `cortexkit-role-llm-runner-conformance = 0.18.2` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
-on a stock OpenCode **2.3.2** server, or, with `KIT_HOST=claude-code`, on real Claude
+on a stock OpenCode **2.4.2** server, or, with `KIT_HOST=claude-code`, on real Claude
 Code **2.1.332** (see [Claude Code](#claude-code)), or, with `KIT_HOST=pi`, on real
 Pi **1.6.1** for [send-created sessions](#pi). It is an opt-in, Linux-only test
 (`#[ignore]`d, and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
@@ -33,8 +33,8 @@ sessions), `conformance-stranger` (a caller the runner must refuse) and
 the tool providers `conformance-tools` (`conformance_echo`) and `conformance-compaction`. Every supervised executable passes
 through `cortexkit_test_support::ckdev_binary`.
 
-The module's configuration names the OpenCode 2.3.2 binary (`THALAMUS_OPENCODE2_BIN`,
-whose `--version` must be exactly `opencode v2.3.2`) and the repository's
+The module's configuration names the OpenCode binary (`THALAMUS_OPENCODE2_BIN`,
+whose `--version` must be `opencode v2.4.2`, `opencode v2.4.1`, or `opencode v2.3.2`) and the repository's
 `opencode2-plugin/thalamus`. The server's providers point at a loopback model in the
 test process that answers the kit's scripts over both the OpenAI-compatible and the
 Anthropic Messages protocols, so no provider account or network is used. Routes are
@@ -294,10 +294,10 @@ From the Thalamus checkout, on a 16-vCPU Linux job with network access:
 ```sh
 set -euo pipefail
 export CARGO_TARGET_DIR="$PWD/target/linux-kit"
-probes/opencode-linux/fetch.sh "$CARGO_TARGET_DIR/opencode-linux-2.3.2"
+probes/opencode-linux/fetch.sh "$CARGO_TARGET_DIR/opencode-linux-2.4.2"
 probes/harness-llm-runner-conformance/linux-kit.sh \
   <subconscious repository> \
-  "$CARGO_TARGET_DIR/opencode-linux-2.3.2/opencode"
+  "$CARGO_TARGET_DIR/opencode-linux-2.4.2/opencode"
 ```
 
 To test Claude Code instead of OpenCode, stage Claude Code 2.1.332 and pass its `claude` binary:
@@ -309,7 +309,7 @@ KIT_HOST=claude-code probes/harness-llm-runner-conformance/linux-kit.sh \
   "$CARGO_TARGET_DIR/claude-code-linux-2.1.332/claude"
 ```
 
-`probes/opencode-linux/fetch.sh` downloads OpenCode 2.3.2's Linux x64 package and
+`probes/opencode-linux/fetch.sh` downloads OpenCode 2.4.2's Linux x64 package by default and
 checks the archive's and the binary's SHA-256 before staging it. `linux-kit.sh` takes
 the subconscious repository, the OpenCode binary and, optionally, the daemon commit it
 expects. It extracts the pinned daemon commit into job storage without touching the
@@ -330,7 +330,7 @@ KIT_CASES=attachments_restart_gone,crash_at_Terminal \
 
 The kit has no case-selection API, so the script extracts the kit crate the lockfile
 pins, checks its checksum and filters only the loop over its cases; case bodies and
-assertions are unchanged. It fetches OpenCode 2.3.2 itself, or Claude Code 2.1.332 with
+assertions are unchanged. It fetches OpenCode 2.4.2 itself, or Claude Code 2.1.332 with
 `KIT_HOST=claude-code`; set `KIT_SUBCONSCIOUS_SOURCE` to the subconscious repository it
 extracts the daemon from. `KIT_KEEP_LOGS=1` keeps the cases' logs, and each Claude Code
 session folder's launch prompt and session files, under the evidence folder.

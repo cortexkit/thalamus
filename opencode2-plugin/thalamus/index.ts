@@ -146,14 +146,15 @@ export const DELIVERY_KEY = "cortexkit_delivery";
 // OpenCode 2 wraps plugin tools into its code-mode `execute` tool unless they opt out;
 // plan tools are offered top level, as the plan names them.
 const TOOL_OPTIONS = Object.freeze({ codemode: false });
-// OpenCode 2.4 hides tools registered under certain names before any hook runs
-// (`edit` and `write` for GPT models, `patch` for the others: core
-// `tool/model-policy.ts`), matching the registry key alone. Plan tools are registered
+// OpenCode hides tools registered under certain names before any hook runs, matching
+// the registry key alone. For model ids containing `gpt-`, unless either id contains
+// `oss` or `gpt-4`, it hides `edit` and `write`; otherwise it hides `patch`
+// (`packages/core/src/tool/model-policy.ts` in 2.4.1 and 2.4.2). Plan tools are registered
 // under `registryKey(name)`, which no policy names, and every request offers them under
 // the plan's names: OpenCode hands the `context` hook a fresh copy of each registered
 // definition keyed by its registry key, matches the hook's tools to registrations by
 // object identity before key, offers each under the hook's key and dispatches it to its
-// registration (`session/model-request.ts`, the same in 2.3.2 and 2.4.1). The plan name
+// registration (`session/model-request.ts`, the same in 2.3.2, 2.4.1 and 2.4.2). The plan name
 // is what the model, `execute.before` and the stored call see; only `execute.after`
 // sees the registry key.
 const REGISTRY_PREFIX = "thalamus_";

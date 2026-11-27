@@ -7,7 +7,7 @@ if [[ $# -gt 2 ]]; then
     exit 2
 fi
 # Accept only the checksummed glibc x64 Linux releases.
-version=${2:-2.3.2}
+version=${2:-2.4.2}
 case "$version" in
     2.3.2)
         archive_sha256=845468e35aa5a2b574945a0b96675e64c604f5279ced9aa7245068d8c0b6f6bb

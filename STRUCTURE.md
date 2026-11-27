@@ -122,14 +122,15 @@ the network is reachable.
 ### The conformance kit
 
 A build is placed on a computer only after
-`KIT_LOADER=1 KIT_OPENCODE_VERSION=2.4.1 probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha>`
-printed `KIT_SHARDS_OK <sha> loader=on opencode=2.4.1` for its commit. It runs every case
+`KIT_LOADER=1 KIT_OPENCODE_VERSION=2.4.2 probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha>`
+printed `KIT_SHARDS_OK <sha> loader=on opencode=2.4.2` for its commit. It runs every case
 of the pinned llm-runner conformance kit against a real OpenCode 2 under a real daemon,
 with the OpenCode plugin behind its loader as production runs it, split over parallel
 build-server jobs, and passes only when every case ran once, each failure is listed in
 `known-adapter-gaps.txt` and the module never exited abnormally. Without
-`KIT_OPENCODE_VERSION` the shards fetch OpenCode 2.3.2, not the version the live server
-runs. Run it on the development machine; it submits its jobs itself, about half an hour.
+`KIT_OPENCODE_VERSION` the shards fetch OpenCode 2.4.2, the version the live server
+runs. OpenCode 2.4.1 remains accepted for rollback. Run it on the development machine;
+it submits its jobs itself, about half an hour.
 
 ### CI
 
@@ -152,9 +153,9 @@ Tests marked `#[ignore]` that name `THALAMUS_OPENCODE2_BIN`, `PI_BIN` or
 `THALAMUS_CLAUDE_CODE_BIN` drive a real OpenCode 2, Pi or Claude Code with a loopback
 stand-in model. Each needs its pinned version:
 
-- **OpenCode 2.4.1:** `probes/opencode-linux/fetch.sh <folder> 2.4.1` fetches the Linux
+- **OpenCode 2.4.2:** `probes/opencode-linux/fetch.sh <folder> 2.4.2` fetches the Linux
   build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`. The
-  script's default is 2.3.2, the older version the module still accepts.
+  script's default is 2.4.2; 2.4.1 is still accepted for rollback.
 - **Pi 1.6.1:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. Hosted heads still
   accept Pi 1.6.0 for rollback.

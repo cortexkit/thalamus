@@ -2,7 +2,7 @@ use super::*;
 use crate::tests::read_tool;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_read_tool_session_read() {
     let rig = Rig::start("real-opencode2-read-tool").await;
     let binding = rig.binding("ses_readtool000001");

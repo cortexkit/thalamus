@@ -11637,7 +11637,7 @@ async fn real_opencode2_a_hung_server_is_kept_and_named_degraded() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_replacing_a_hung_server_clears_its_liveness_complaint() {
     use std::time::Duration;
     use thalamus_harness::process_identity::signal_process;
@@ -12458,7 +12458,7 @@ struct Astrocyte {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_retention_adopts_native_fixture_name() {
     let rig = Rig::start("real-opencode2-retention-adopt").await;
     let plan = plan(&["prefrontal-core"]);
@@ -12515,7 +12515,7 @@ async fn real_opencode2_session_retention_adopts_native_fixture_name() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_retention_released_head_rows_wait_for_strict_watermark() {
     let rig = Rig::start("real-opencode2-session-release").await;
     let astrocyte = Arc::new(Astrocyte {
