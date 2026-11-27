@@ -129,5 +129,3 @@ export function createAsks() {
     },
   };
 }
-
-export type Asks = ReturnType<typeof createAsks>;

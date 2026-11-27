@@ -1,13 +1,10 @@
 import type { AgentTool, QueueMode, StreamFn } from "@earendil-works/pi-agent-core";
-import type { AgentSessionConfig } from "@earendil-works/pi-coding-agent";
 import type {
   AgentMessage,
   AssistantMessage,
   EntryOf,
   ExtensionAPI,
   ExtensionContext,
-  InputEvent,
-  InputEventResult,
   PiModel,
   SessionEntry,
 } from "../host.ts";
@@ -186,62 +183,4 @@ export async function agentPi({ manager = new FakeSessionManager(), responses, t
       let previous: Promise<void> | undefined;
       do { previous = run; await previous; } while (run !== previous);
     } };
-}
-
-// Exercise AgentSession's real input handling, extension dispatch, journal and
-// settlement. Only resources, credentials and the provider are in-memory fakes.
-export async function sessionPi({ responses, input }: {
-  responses: () => Response | Promise<Response>;
-  input: (event: InputEvent, ctx: ExtensionContext) => InputEventResult | void | Promise<InputEventResult | void>;
-}) {
-  const { Agent } = await import("@earendil-works/pi-agent-core");
-  const { AgentSession, SessionManager, SettingsManager, createExtensionRuntime } =
-    await import("@earendil-works/pi-coding-agent");
-  const handlers = new Map<string, Handler[]>();
-  const runtime = createExtensionRuntime();
-  const manager = SessionManager.inMemory(process.cwd());
-  const errors: unknown[] = [];
-  const sends: Send[] = [];
-  const requests: unknown[] = [];
-  const ref: NonNullable<AgentSessionConfig["extensionRunnerRef"]> = {};
-  const model: PiModel = { id: "fake", name: "fake", api: "anthropic-messages", provider: "anthropic",
-    baseUrl: "https://provider.invalid", reasoning: false, input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 };
-  const pi = fake<FakePi>({
-    on(name: string, handler: Handler) {
-      const list = handlers.get(name) ?? [];
-      list.push(handler);
-      handlers.set(name, list);
-    },
-    sendUserMessage(text: string, options: Send["options"]) {
-      sends.push({ text, options });
-      runtime.sendUserMessage(text, options as Parameters<typeof runtime.sendUserMessage>[1]);
-    },
-  });
-  pi.on("input", input);
-  // A loaded extension as Pi's resource loader reports it, with only the fields the
-  // session reads.
-  const extension = { path: "<delivery-test>", resolvedPath: "<delivery-test>", handlers,
-    tools: new Map(), commands: new Map(), flags: new Map(), shortcuts: new Map(), messageRenderers: new Map() };
-  const agent = new Agent({ initialState: { model },
-    transformContext: async (messages) => ref.current!.emitContext(messages),
-    streamFn: async (_model, context) => {
-      requests.push(context.messages);
-      return responseStream(await responses());
-    } });
-  const session = new AgentSession({ agent, sessionManager: manager, cwd: process.cwd(),
-    settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" }),
-    extensionRunnerRef: ref, baseToolsOverride: {},
-    modelRuntime: fake<AgentSessionConfig["modelRuntime"]>({ hasConfiguredAuth: () => true, getModel: () => model, getPhysicalModel: () => model }),
-    resourceLoader: fake<AgentSessionConfig["resourceLoader"]>({
-      getExtensions: () => ({ extensions: [extension], errors: [], runtime }),
-      getSystemPrompt: () => "test", getAppendSystemPrompt: () => [],
-      getSkills: () => ({ skills: [] }), getAgentsFiles: () => ({ agentsFiles: [] }), getPrompts: () => ({ prompts: [] }),
-    }) });
-  let run: Promise<unknown> | undefined;
-  return { pi, manager, session, agent, sends, errors, requests,
-    async initialize() { await session.bindExtensions({ onError: (error) => errors.push(error) }); },
-    start(text: string) { run = session.prompt(text, { expandPromptTemplates: false }).catch((error) => errors.push(error)); },
-    async idle() { await run; await session.waitForIdle(); },
-  };
 }

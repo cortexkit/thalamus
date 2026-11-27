@@ -14,11 +14,11 @@ THALAMUS_STEP_RECORDS_DIR=<empty-folder> THALAMUS_OPENCODE2_BIN=<opencode-2.3.0>
   -E 'test(real_opencode2_a_tool_change_strips_earlier_signed_reasoning) | test(real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error) | test(real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route)'
 ```
 
-`THALAMUS_UNASKED_STEPS` was unset, so a model step could not bypass asking the module
-for its request surface. The selection ran four tests: three passed; the Anthropic fork
-test failed because a new automatic head request followed completion of the child.
-Record mode forces full rendering; it does not exercise the live optimization that
-appends to a kept request without asking the module again.
+The command above ran four tests: three passed; the Anthropic fork test failed because
+the main session sent an automatic model request after the forked turn finished. When
+recording, the plugin always asks the module for a full answer. The recording does not
+exercise the live optimization that appends new messages to the last rendered request
+without asking the module again.
 
 Packed with `../step-records/pack.py`. Recorder home paths were replaced by the packer;
 the Linux checkout root was additionally replaced by `/repo`, and the builder scratch

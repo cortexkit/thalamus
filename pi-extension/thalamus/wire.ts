@@ -11,14 +11,6 @@
 // The envelope of a module answer: accepted, or refused with a reason.
 export type Reply = { [field: string]: unknown; accepted?: boolean; reason?: string };
 
-// Every head request and answer carries the head protocol's version and the request's
-// id, which the answer echoes (head/connect.ts `post`). A request sent again after an
-// outage keeps its id.
-export type Envelope = { protocol_version: number; request_id: string };
-// A route the module refuses answers `{accepted: false, reason}`; an open's refusal may
-// name the plan field it couldn't accept in `detail.field`.
-export type Refused = { accepted: false; reason?: string; detail?: { field?: string } };
-
 // One plan tool as the provider catalog defines it (runner/plan.rs, `tool_definitions`):
 // the catalog's tool definition, serialized as it is, and the provider that serves it.
 export type PlanTool = {

@@ -51,7 +51,6 @@ export function createWindow({ step, wrote, onError = () => {} }: WindowOptions)
 
 // head.session(id) admits only attached sessions. Unattached sessions remain entirely
 // unmanaged.
-export type HeadWindow = ReturnType<typeof createWindow>;
 // The attached sessions a registrar acts for (head/bootstrap.ts `registerHead`).
 export type Head = { session(id: string | undefined): HeadSession | undefined };
 // What the registrar calls on a session's window.

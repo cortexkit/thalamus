@@ -11,10 +11,3 @@ export function fake<T>(value: unknown): T {
 // by field and assert on what they find, and the assertions are the check, so it carries
 // no static shape.
 export type Observed = any;
-
-// `T` with every method taking anything for each of its parameters, for a test that
-// hands the code under test hand-written stand-ins (a context with two fields, a window
-// row with one push) and checks what it does with them.
-export type Loose<T> = {
-  [Name in keyof T]: T[Name] extends (...args: infer Args) => infer Result ? (...args: { [Index in keyof Args]: unknown }) => Result : T[Name];
-};

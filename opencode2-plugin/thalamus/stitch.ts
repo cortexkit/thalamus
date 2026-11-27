@@ -298,5 +298,3 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
     },
   };
 }
-
-export type Stitcher = ReturnType<typeof createStitcher>;

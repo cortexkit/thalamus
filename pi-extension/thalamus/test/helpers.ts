@@ -271,4 +271,3 @@ export function fakePi({ sessionId = SESSION, leafId = "a1b2c3d4", throwIn = nul
     },
   };
 }
-export type FakePi = ReturnType<typeof fakePi>;
