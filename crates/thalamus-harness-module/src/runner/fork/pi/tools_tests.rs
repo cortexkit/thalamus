@@ -309,6 +309,37 @@ fn assert_fork_bills(
     }
 }
 
+fn first_json_difference<'a>(
+    path: &str,
+    before: Option<&'a Value>,
+    after: Option<&'a Value>,
+) -> Option<(String, Option<&'a Value>, Option<&'a Value>)> {
+    match (before, after) {
+        (Some(Value::Object(before)), Some(Value::Object(after))) => before
+            .keys()
+            .chain(after.keys().filter(|key| !before.contains_key(*key)))
+            .find_map(|key| {
+                let key_segment = key.replace('~', "~0").replace('/', "~1");
+                first_json_difference(
+                    &format!("{path}/{key_segment}"),
+                    before.get(key),
+                    after.get(key),
+                )
+            }),
+        (Some(Value::Array(before)), Some(Value::Array(after))) => {
+            (0..before.len().max(after.len())).find_map(|index| {
+                first_json_difference(
+                    &format!("{path}/{index}"),
+                    before.get(index),
+                    after.get(index),
+                )
+            })
+        }
+        _ if before == after => None,
+        _ => Some((path.to_string(), before, after)),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_fork_tools_siblings_keep_the_head_bytes_and_bill_each_request() {
@@ -328,12 +359,32 @@ async fn real_pi_fork_tools_siblings_keep_the_head_bytes_and_bill_each_request()
     let fork_id = prepare(&f, &core).await.unwrap();
     core_turn(runner, &core, &mut pi, "after", "HEAD_AFTER_FORK").await;
     let after = request_ending_with(pi.port, "HEAD_AFTER_FORK").unwrap();
+    // Pi can report that the turn has settled before the runner records it as completed.
+    // Until then, the reply can be readable without being marked final in history.
+    let sent = call_as(runner, &core, "send.status", json!({"send_id":"after"}))
+        .await
+        .unwrap();
+    let run_id = &sent["run_id"];
+    assert!(
+        run_id.is_string(),
+        "the head send did not name its run: {sent}"
+    );
+    let ended = run_end(runner, &core, run_id).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
     let (payer, fork) = bill_like_head(&f, &core, &pi, &fork_id, "probe", "probe-think").await;
     let journal = session_file(pi.root.path());
     let original = std::fs::read(&journal).unwrap();
     let history_before = call_as(runner, &core, "session.history", json!({"limit":50}))
         .await
         .unwrap();
+    assert!(
+        history_before["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| &entry["run"]["run_id"] == run_id && entry["run"]["final"] == true),
+        "head history did not mark the final reply for run {run_id} before the fork ask"
+    );
     let mut live = runner
         .subscribe(&core, &json!({"from":"start"}))
         .await
@@ -379,12 +430,16 @@ async fn real_pi_fork_tools_siblings_keep_the_head_bytes_and_bill_each_request()
     assert_fork_bills(&until_rows(&payer, 3).await, &fork, &[21, 22]);
     assert_eq!(tool_ask(&f, &core, question).await, reply);
     assert_fork_bills(&payer_rows(&payer), &fork, &[21, 22]);
-    assert_eq!(
-        call_as(runner, &core, "session.history", json!({"limit":50}))
-            .await
-            .unwrap(),
-        history_before
-    );
+    let history_after = call_as(runner, &core, "session.history", json!({"limit":50}))
+        .await
+        .unwrap();
+    if let Some((path, before, after)) =
+        first_json_difference("", Some(&history_before), Some(&history_after))
+    {
+        let before = before.map_or_else(|| "<missing>".to_owned(), Value::to_string);
+        let after = after.map_or_else(|| "<missing>".to_owned(), Value::to_string);
+        panic!("head history differs at JSON pointer {path:?}: before={before}, after={after}");
+    }
     assert_eq!(std::fs::read(&journal).unwrap(), original);
     assert!(
         runner.poll(&mut live).unwrap().is_empty(),
