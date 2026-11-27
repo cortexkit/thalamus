@@ -6,9 +6,9 @@ rendered for it, one record per line. A record is what the extension's own recor
 module's answer, the leaf and every entry of Pi's session the render read, and the
 messages the render answered.
 
-They were recorded on a real Pi 1.5.0 by the module's real-host tests
-(`pi_head::open::tests`), whose model is a stand-in. They hold no conversation of a
-person.
+These are synthetic test conversations with normalized paths, recorded on real Pi 1.5.0
+by the module's real-host tests (`pi_head::open::tests`), which use synthetic model
+replies instead of a live model provider.
 
 `../same-bytes.test.ts` renders every recorded request again, from the record alone, and
 requires the recorded bytes.
@@ -29,6 +29,10 @@ THALAMUS_STEP_RECORDS_DIR=<folder> PI_BIN=<pi> \
   -E 'test(/pi_head::open::tests/) & !test(/pi_step_cost/) & !test(/real_pi_head_moved_from_thalamus_pi/)'
 python3 ../../../../opencode2-plugin/thalamus/test/step-records/pack.py <folder> .
 ```
+
+The packer rewrites the recording's checkout and test scratch paths to `/repo` and
+`/scratch`. If it cannot infer the original paths, pass `--repo-root` and
+`--scratch-root` with the original absolute roots.
 
 A build-server job can't write into the checkout: pack into a folder of the job's own
 and bring that back.

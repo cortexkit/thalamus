@@ -5,9 +5,9 @@ rendered for it, one record per line, in order. A record is what the plugin's ow
 recorder wrote (`../../record.ts`): the request as the `context` hook received it, the
 module's answer, the stored rows the render read, and the request as the hook left it.
 
-They were recorded on a real OpenCode 2.2.3 server by the module's real-host tests
-(`runner::tests_opencode2_real`), whose model is a stand-in. They hold no conversation
-of a person.
+These are synthetic test conversations with normalized paths, recorded on a real
+OpenCode 2.2.3 server by the module's real-host tests (`runner::tests_opencode2_real`),
+which use synthetic model replies instead of a live model provider.
 
 - `../same-bytes.test.ts` renders every recorded request again and requires the
   recorded bytes.
@@ -29,6 +29,10 @@ THALAMUS_STEP_RECORDS_DIR=<folder> THALAMUS_OPENCODE2_BIN=<opencode> \
   --run-ignored only -E 'test(/tests_opencode2_real/) and not test(/long_session_cost/) and not test(/goes_out_joined|without_asking|on_a_joined_request/)'
 python3 pack.py <folder> .
 ```
+
+The packer rewrites the recording's checkout and test scratch paths to `/repo` and
+`/scratch`. If it cannot infer the original paths, pass `--repo-root` and
+`--scratch-root` with the original absolute roots.
 
 A recorded session renders every request in full (`../../record.ts`), so the run leaves
 out the tests that require requests to go out joined or without asking the module.
