@@ -213,7 +213,15 @@ async function post(credentials: Credentials, request: Prepared,
       }
       if (reply?.protocol_version !== 4 || reply.request_id !== request.requestId) throw undecodableReply(failure("invalid_head_reply"));
       if (reply.accepted === false) {
-        const error: CodedError & { field?: string } = failure(/^[a-z][a-z0-9_]{0,63}$/.test(reply.reason ?? "") ? reply.reason : "invalid_head_reply");
+        const coded = /^[a-z][a-z0-9_]{0,63}$/.test(reply.reason ?? "");
+        // A tool call can be refused with a sentence instead of a code: a call to a tool
+        // a pending plan change removes is refused with the runner contract's removal
+        // sentence. Pi writes the error's message as the call's result, so the model
+        // reads that sentence, as it does on OpenCode 2.
+        const sentence = !coded && path === "/pi/tools/execute" && typeof reply.reason === "string"
+          && reply.reason.length > 0 && reply.reason.length <= 1024 ? reply.reason : undefined;
+        const error: CodedError & { field?: string } = failure(coded ? reply.reason : sentence !== undefined ? "tool_refused" : "invalid_head_reply");
+        if (sentence !== undefined) error.message = sentence;
         if (reply.detail?.field === "plan.compaction_item") error.field = "plan.compaction_item";
         // Pi writes this message as the submit's tool result. Keep the refusal code
         // for the connector, but tell the model what to fix on its next attempt.

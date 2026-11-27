@@ -307,6 +307,29 @@ for (const fault of ["outage", "undecodable reply", "module refusal"] as const) 
   });
 }
 
+// A call to a tool a pending plan change removes is refused with the contract's removal
+// sentence, not a code. Pi writes a refused call's error message as its result, so the
+// message must be that sentence, not a protocol failure the model can't act on.
+test("a_call_refused_with_a_sentence_reaches_the_model_as_that_sentence", async (t) => {
+  const sentence = 'Tool "read" is no longer available. Do not call it.';
+  const connection = createHeadConnector({
+    link: { origin: "http://module.test", token: "a".repeat(64) },
+    fetchImpl: async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      const envelope = { protocol_version: 4, request_id: JSON.parse(String(init?.body)).request_id };
+      if (path === "/pi/open") return Response.json({ ...envelope, lineage: "test", first_ordinal: 0, session_token: "b".repeat(64) });
+      return Response.json({ ...envelope, accepted: false, reason: sentence });
+    },
+  });
+  t.after(() => connection.close());
+  await connection.open(fake<OpenBody>({ session_id: "s" }));
+  const r = rig({ toolConnection: connection });
+  r.ctx.sessionManager = { ...r.ctx.sessionManager, ...journal([reply("r1", null, ["c1"])]) };
+  await r.start();
+  await assert.rejects(r.definitions.get("read").execute("c1", {}, undefined, undefined, r.ctx),
+    { code: "tool_refused", message: sentence });
+});
+
 // A call's own reply limit counts only time the module could answer: a call the module
 // still runs (`pending`) across an outage is not ended by its limit while the outage
 // lasts, and is still ended by it once the module answers again and the limit passes.
