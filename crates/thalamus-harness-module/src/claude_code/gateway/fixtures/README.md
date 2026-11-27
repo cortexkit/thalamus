@@ -18,7 +18,5 @@ Prompts: one turn calling both tools in parallel (with a thinking block), one tu
 calling `echo`, a plain turn, `/compact` (request 6 is Claude Code's own summary
 request, which lacks the `claude-code-20250219` beta), and one turn after it.
 
-Nothing in it is personal: the paths are the build machine's temporary folders and the
-ids were generated for the run. The capture script is kept outside Git, under
-`.cortexkit/scripts/claude-code-gateway-capture.py`; it imports the spike's `probe.py`
-and `standin.py`.
+The prompts are synthetic and the API key is a placeholder. Builder paths have been
+replaced with a fixture root; session and request IDs were generated for this run.

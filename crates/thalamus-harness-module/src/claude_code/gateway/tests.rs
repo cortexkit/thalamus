@@ -49,6 +49,27 @@ fn captured() -> Vec<Captured> {
         .collect()
 }
 
+#[test]
+fn captured_requests_use_the_same_synthetic_scratch_root() {
+    let requests = captured();
+    assert_eq!(requests.len(), 7);
+    for request in &requests {
+        assert!(request
+            .body
+            .contains("Primary working directory: /scratch/claude-gateway-fixture/quiet/cwd"));
+        assert_eq!(
+            header(request, "content-length").parse::<usize>().unwrap(),
+            request.body.len()
+        );
+    }
+    let transcript = format!(
+        "/scratch/claude-gateway-fixture/quiet/home/cfg/projects/\
+         -scratch-claude-gateway-fixture-quiet-cwd/{SESSION}.jsonl"
+    );
+    assert!(requests[6].body.contains(&transcript));
+    assert!(!FIXTURE.contains("/motor-home/"));
+}
+
 fn main_requests() -> Vec<Captured> {
     let main: Vec<_> = captured()
         .into_iter()
