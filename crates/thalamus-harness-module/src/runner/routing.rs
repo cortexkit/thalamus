@@ -316,7 +316,7 @@ impl Runner {
                     selection.admission_id = Some(id.clone());
                     selection
                 }
-                (None, Some(request_id)) if crate::routing::DERIVED_ADMISSION_IDS => {
+                (None, Some(request_id)) => {
                     self.select_derived(
                         relay,
                         session,
@@ -332,7 +332,7 @@ impl Runner {
                     )
                     .await
                 }
-                (None, _) => {
+                (None, None) => {
                     let hint = relay
                         .warm_hint_until(
                             crate::routing::warm_credential(session, warm_credential),

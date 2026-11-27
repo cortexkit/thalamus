@@ -38,12 +38,6 @@ pub(crate) enum EntryError {
         position: usize,
         reason: &'static str,
     },
-    /// The row at `position` of a history written whole, message `mid`, has no number
-    /// in the session's message index after it was stored.
-    Unnumbered {
-        position: usize,
-        mid: String,
-    },
 }
 impl std::fmt::Display for EntryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,10 +56,6 @@ impl std::fmt::Display for EntryError {
             Self::IdUnreadable { position, reason } => {
                 write!(f, "entry_id_unreadable: row {position}: {reason}")
             }
-            Self::Unnumbered { position, mid } => write!(
-                f,
-                "entry_unnumbered: row {position}, message {mid}, has no number after it was stored"
-            ),
         }
     }
 }
@@ -262,13 +252,6 @@ pub(super) fn visit(f: impl FnOnce(&mut Visits)) {
             totals.store_media_rows += moved(value.media_rows, before.media_rows);
         });
     });
-}
-
-pub(crate) fn rebuild_from_input(rows: usize) {
-    #[cfg(test)]
-    visit(|visits| visits.rebuild_rows += rows);
-    #[cfg(not(test))]
-    let _ = rows;
 }
 
 /// Count one descriptor record of `bytes` stored bytes read, for the cost tests.
@@ -753,48 +736,6 @@ impl Tx<'_> {
             cached: false,
             full_pages: false,
         }))
-    }
-
-    /// The numbered messages that hold a run's calls, rebuilt from the harness's store
-    /// and digest-checked like any read, keyed by id. A message the harness no longer
-    /// holds, or whose rebuild no longer matches, maps to `None`; the caller refuses it.
-    pub(crate) fn call_messages(
-        &self,
-        lineage: &str,
-        mids: &[&str],
-    ) -> rusqlite::Result<std::collections::HashMap<String, Option<serde_json::Value>>> {
-        let mut messages = std::collections::HashMap::new();
-        for &mid in mids {
-            if messages.contains_key(mid) {
-                continue;
-            }
-            // Looking the entry up may already read it from the harness, so a gone or
-            // changed message can surface from either step.
-            let rebuilt = match self
-                .entry_by_mid(lineage, mid)
-                .and_then(|entry| self.hydrate_one(entry))
-            {
-                Ok(Some(entry)) => Some(
-                    serde_json::from_str(&entry.raw)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
-                ),
-                Ok(None) => None,
-                Err(rusqlite::Error::ToSqlConversionFailure(error))
-                    if matches!(
-                        error.downcast_ref::<EntryError>(),
-                        Some(
-                            EntryError::ContentMissing { .. }
-                                | EntryError::ServedBytesChanged { .. }
-                        )
-                    ) =>
-                {
-                    None
-                }
-                Err(error) => return Err(error),
-            };
-            messages.insert(mid.to_owned(), rebuilt);
-        }
-        Ok(messages)
     }
 
     /// [`Self::hydrate`] for one entry.

@@ -1914,9 +1914,6 @@ impl RunRecord {
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// A model's context window and output limit, in tokens, each as its host reported it.
-type ModelLimits = (Option<u64>, Option<u64>);
-
 pub struct Runner {
     self_ref: std::sync::Weak<Runner>,
     store: Store,
@@ -1970,10 +1967,6 @@ pub struct Runner {
     /// Unsupported operations already logged for each session, so a retrying caller
     /// leaves one useful warning rather than filling the log with the same refusal.
     unserved_ops: Mutex<std::collections::HashSet<(String, String)>>,
-    /// The context window and output limit each session's host last reported for its
-    /// model, from the host's system hook.
-    #[allow(dead_code)] // Read through OpenCode 1's bridge only; see `crate::bridge`.
-    model_limits: Mutex<BTreeMap<String, ModelLimits>>,
     /// Each moved head whose first history intake is running, by session ([`Intake`]).
     intakes: Mutex<BTreeMap<String, Intake>>,
     host_drains: host_drain::Drains,
@@ -2409,7 +2402,6 @@ impl Runner {
             restore_pending: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             unserved_ops: Default::default(),
-            model_limits: Mutex::new(BTreeMap::new()),
             intakes: Mutex::new(BTreeMap::new()),
             host_drains: host_drain::Drains::default(),
             wake,

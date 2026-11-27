@@ -1515,7 +1515,6 @@ async fn head_turn_expired_admission_retry_keeps_the_mark() {
 /// request, so routing answers a retry after a stop with the admission it committed.
 #[tokio::test]
 async fn an_account_request_asks_under_an_admission_id_its_retry_repeats() {
-    const { assert!(crate::routing::DERIVED_ADMISSION_IDS) };
     let (f, session, routing) = scripted(vec![chosen("a"), chosen("a"), chosen("b")]).await;
     for request_id in ["req-1", "req-1", "req-2"] {
         let choice = f

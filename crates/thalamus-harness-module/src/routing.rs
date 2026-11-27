@@ -557,16 +557,6 @@ impl CapacityPause {
     }
 }
 
-/// Whether an account request that carries a plugin's request id asks routing under an
-/// admission id made from that request id ([`admission_id`]). Routing looks a repeated
-/// admission id up first and answers a matching request with the reply it committed, with
-/// no second hold or decision. So a plugin's retry after the module stopped between
-/// routing's answer and the module keeping it gets the same admission. A fresh id would
-/// be admitted a second time; or, since routing pins a conversation to the account it
-/// admitted and the first admission already moved that pin, the retry still expecting the
-/// old pin would be refused `pin_generation_conflict`.
-pub(crate) const DERIVED_ADMISSION_IDS: bool = true;
-
 /// A malformed optional hint must not prevent an account question. Credential ids
 /// name accounts, so the warning deliberately records no value.
 pub(crate) fn warm_credential<'a>(session: &str, value: Option<&'a Value>) -> Option<&'a str> {
@@ -585,6 +575,9 @@ pub(crate) fn warm_credential<'a>(session: &str, value: Option<&'a Value>) -> Op
 /// The admission id for attempt `attempt` (from 0) of plugin request `request_id` of
 /// `session`: a UUID made from a SHA-256 of the three, the same on every retry of the
 /// request. A later attempt is asked only after routing answered the earlier one expired.
+/// Reusing the id lets routing return its committed answer even if the module stopped
+/// before saving it, without reserving capacity again or retrying against an outdated
+/// conversation-to-account binding.
 pub(crate) fn admission_id(session: &str, request_id: &str, attempt: u32) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
