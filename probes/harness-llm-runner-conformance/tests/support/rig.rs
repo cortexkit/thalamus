@@ -2925,12 +2925,20 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<bool, HarnessError> {
         native::retention_deletion_finished(&handle.root, session)
     }
+    /// Thalamus's one op outside the role is `session.export`, which serves the
+    /// session's whole history as a file for a move; it names the session by its
+    /// reference and nothing else.
     fn retention_probe_params(
         &self,
-        _session: &str,
+        session: &str,
         method: &str,
     ) -> Result<Option<Vec<Value>>, HarnessError> {
-        Err(error(format!("unclassified content op {method}")))
+        match method {
+            "session.export" => Ok(Some(vec![
+                json!({"session_ref": native::session_ref(session)?}),
+            ])),
+            _ => Err(error(format!("unclassified content op {method}"))),
+        }
     }
     async fn hold_retention_queue(&self, session: &str) -> Result<bool, HarnessError> {
         let root = self.captures.lock().unwrap().root_for(session)?;
