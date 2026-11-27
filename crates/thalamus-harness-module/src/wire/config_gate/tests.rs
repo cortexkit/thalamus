@@ -217,13 +217,9 @@ impl Daemon {
         assert_eq!(hello.header.ty, FrameType::Hello);
         let body: ModuleHelloBody = serde_json::from_slice(&hello.body).unwrap();
         assert_eq!(
-            body.module_capabilities.as_ref().is_some_and(|caps| caps
-                .iter()
-                .any(|cap| cap == subc_protocol::session::LIVE_UPGRADE_CAPABILITY)),
-            cfg!(all(
-                feature = "test-support",
-                any(target_os = "linux", target_os = "macos")
-            ))
+            body.module_capabilities,
+            cfg!(any(target_os = "linux", target_os = "macos"))
+                .then(|| vec!["live-upgrade/v1".to_owned()])
         );
         send_body(
             &mut control,

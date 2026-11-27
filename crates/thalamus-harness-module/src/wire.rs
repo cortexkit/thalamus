@@ -295,14 +295,7 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     nonce: Option<&subc_os::LaunchNonce>,
 ) -> Result<ModuleHelloAckBody, Error> {
-    handshake_manifest(
-        stream,
-        nonce,
-        manifest(nonce.map(|n| n.source())),
-        false,
-        None,
-    )
-    .await
+    handshake_manifest(stream, nonce, manifest(nonce.map(|n| n.source())), None).await
 }
 
 #[derive(Debug)]
@@ -320,7 +313,6 @@ async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     nonce: Option<&subc_os::LaunchNonce>,
     manifest: ModuleManifest,
-    live_upgrade: bool,
     resume_token: Option<String>,
 ) -> Result<ModuleHelloAckBody, Error> {
     let control_ops = vec![
@@ -333,7 +325,7 @@ async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(control_ops),
         launch_nonce: nonce.map(|n| n.value().to_owned()),
-        module_capabilities: live_upgrade
+        module_capabilities: upgrade::LIVE_UPGRADE
             .then(|| vec![subc_protocol::session::LIVE_UPGRADE_CAPABILITY.into()]),
         resume_token,
     })?;
@@ -1047,7 +1039,7 @@ async fn run_inner(
     authenticate_client(&mut stream, &connection, Duration::from_secs(2)).await?;
     let hello_nonce = nonce.as_ref().filter(|_| !registered_channel);
     let manifest = manifest(hello_nonce.map(|nonce| nonce.source()));
-    let ack = handshake_manifest(&mut stream, hello_nonce, manifest.clone(), upgrade::LIVE_UPGRADE, None).await.inspect_err(|_| {
+    let ack = handshake_manifest(&mut stream, hello_nonce, manifest.clone(), None).await.inspect_err(|_| {
         tracing::error!(target: "control", reason = "module_handshake_failed", "daemon handshake failed");
     })?;
     if upgrade::LIVE_UPGRADE && ack.resume_token.is_none() {

@@ -180,7 +180,11 @@ async fn announced_daemon_upgrade_resumes_the_same_runner_and_takes_up_a_held_to
         let waiter = rig.start(true).await;
         let runner = &rig.fixture.runner;
         let (serving, _) = watch::channel(Serving::Ready {
-            runner: runner.clone(), events: None, restorer: None, opencode2: None,
+            runner: runner.clone(),
+            events: None,
+            restorer: None,
+            #[cfg(feature = "test-support")]
+            opencode2: None,
         });
         let daemon = Daemon::new();
         let (mut control, mut old) = daemon.running(runner.daemon_upgrade.clone(), serving.clone());

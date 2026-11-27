@@ -5,17 +5,10 @@ use std::{future::Future, path::Path};
 use subc_client_rs::ModuleStream;
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
-pub(super) const LIVE_UPGRADE: bool = cfg!(all(
-    feature = "test-support",
-    any(target_os = "linux", target_os = "macos")
-));
+pub(super) const LIVE_UPGRADE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
-#[cfg(all(
-    test,
-    feature = "test-support",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
 pub(super) struct Notice {
@@ -173,7 +166,7 @@ async fn resume_attempt(
     token: &str,
 ) -> Result<(Box<dyn ModuleStream>, ModuleHelloAckBody), Error> {
     let mut stream = connect_local(path).await?;
-    let ack = handshake_manifest(&mut stream, None, manifest, true, Some(token.to_owned())).await?;
+    let ack = handshake_manifest(&mut stream, None, manifest, Some(token.to_owned())).await?;
     Ok((stream, ack))
 }
 

@@ -40,6 +40,11 @@ settings and installed by the deployment file (§2.1).
 
 ## 2. `thalamus-harness`
 
+On Linux and macOS, the module's HELLO advertises `live-upgrade/v1` in every build.
+When a daemon issues a resume token and announces an in-place upgrade, the module
+can reconnect to the replacement daemon without restarting. Other platforms do not
+advertise this capability.
+
 ### 2.1 Configuration
 
 The module reads two files at start: user settings choose how it runs, and the
