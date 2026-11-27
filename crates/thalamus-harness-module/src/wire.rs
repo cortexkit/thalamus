@@ -2598,7 +2598,7 @@ fn log_refused_send(
         .and_then(|detail| detail["field"].as_str())
         .unwrap_or("-");
     // Some refusals of one field have several causes (a scope with no folder, or a
-    // folder that isn't there); the detail names which, and the caller may not log it.
+    // folder that isn't there); only the detail names which one.
     let problem = refusal
         .detail
         .as_ref()

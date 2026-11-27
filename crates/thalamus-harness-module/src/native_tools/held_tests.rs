@@ -1116,7 +1116,7 @@ async fn an_unavailable_scope_probes_at_most_twice_an_hour_after_backoff_caps() 
     let mut probes = 1;
     for delay in [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1800, 1800] {
         // Keep offering the same hosted session while the clock moves through its
-        // retry window, as the live-session scan does.
+        // retry window; offers that lapse would remove it from the feed.
         let mut left = delay - 1;
         while left > 0 {
             let step = left.min(120);
