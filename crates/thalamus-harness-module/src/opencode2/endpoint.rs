@@ -1102,10 +1102,7 @@ impl Endpoint {
                         .record_request_first(reference, rendered)
                         .await
                         .map_err(|_| "shim_unavailable")?;
-                    if let Some(refused) = self
-                        .step_limits(reference, &mut surface)
-                        .await?
-                    {
+                    if let Some(refused) = self.step_limits(reference, &mut surface).await? {
                         return Ok(json!({"managed": true, "refused": refused}));
                     }
                     phases.mark("limits");

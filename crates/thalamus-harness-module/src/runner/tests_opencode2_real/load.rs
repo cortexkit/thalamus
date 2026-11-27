@@ -76,7 +76,10 @@ async fn opencode2_server_cost_by_concurrent_capped_sessions() {
         };
         let step_passes: u64 = {
             let steps = crate::opencode2::endpoint::STEP_PASSES.lock().unwrap();
-            natives.iter().map(|native| steps.get(native).copied().unwrap_or(0)).sum()
+            natives
+                .iter()
+                .map(|native| steps.get(native).copied().unwrap_or(0))
+                .sum()
         };
         let windows: usize = natives.iter().map(|native| window_requests(native)).sum();
         let steps = n * 7;
