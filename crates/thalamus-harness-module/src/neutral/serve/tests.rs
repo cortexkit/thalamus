@@ -26,7 +26,7 @@ fn opus_rules() -> cortexkit_role_compaction::rules::ProviderRules {
 }
 
 /// The module the daemon attested for the route these calls come on.
-const MC: &str = "magic-context";
+const COMPACTION_PROVIDER: &str = "magic-context";
 
 fn drop_question(version: u64) -> View {
     View::seal(
@@ -59,7 +59,7 @@ fn a_read_after_an_ordinal_is_served_a_page_at_a_time() {
     let rules = opus_rules();
     let read = |select: serde_json::Value| {
         serve(
-            MC,
+            COMPACTION_PROVIDER,
             "session.entries",
             json!({"select": select, "detail": "compact"}),
             &many,
@@ -103,7 +103,7 @@ fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() 
     let rules = opus_rules();
     let call = |stored: &mut Stored, view: &View| {
         serve(
-            MC,
+            COMPACTION_PROVIDER,
             "session.apply_view",
             json!({"view": view}),
             &entries(),
@@ -186,7 +186,7 @@ fn the_applied_view_and_entries_are_read_back() {
     std::sync::Arc::make_mut(&mut stored.views).applied = Some(drop_question(1));
     let rules = opus_rules();
     let applied = serve(
-        MC,
+        COMPACTION_PROVIDER,
         "session.applied_view",
         json!({}),
         &[],
@@ -202,7 +202,7 @@ fn the_applied_view_and_entries_are_read_back() {
     assert_eq!(applied.answer, json!({"view": drop_question(1)}));
 
     let page = serve(
-        MC,
+        COMPACTION_PROVIDER,
         "session.entries",
         json!({"select": {"by": "after"}, "detail": "full"}),
         &entries(),
@@ -230,7 +230,7 @@ fn the_applied_view_is_read_back_with_the_module_that_handed_it_over() {
     let rules = opus_rules();
     let call = |stored: &mut Stored, method: &str, params: serde_json::Value| {
         serve(
-            MC,
+            COMPACTION_PROVIDER,
             method,
             params,
             &entries(),
@@ -271,12 +271,12 @@ fn the_applied_view_is_read_back_with_the_module_that_handed_it_over() {
     );
     assert_eq!(
         call(&mut stored, "session.applied_view", json!({})),
-        json!({"view": drop_question(2), "applied_by": MC})
+        json!({"view": drop_question(2), "applied_by": COMPACTION_PROVIDER})
     );
 
     // The module is kept with the session's views, which an older build reads without it.
     let saved = serde_json::to_value(&stored.views).unwrap();
-    assert_eq!(saved["applied_by"], MC);
+    assert_eq!(saved["applied_by"], COMPACTION_PROVIDER);
     let read: crate::neutral::views::Views = serde_json::from_value(saved).unwrap();
     assert_eq!(read, *stored.views);
     let mut older = stored.clone();
@@ -304,7 +304,7 @@ fn a_window_answers_only_what_lies_inside_it() {
     };
     let read = |select: serde_json::Value, stored: &mut Stored| {
         serve(
-            MC,
+            COMPACTION_PROVIDER,
             "session.entries",
             json!({"select": select, "detail": "full"}),
             window,
@@ -328,7 +328,7 @@ fn a_window_answers_only_what_lies_inside_it() {
 
     let before = stored.clone();
     let outside = serve(
-        MC,
+        COMPACTION_PROVIDER,
         "session.apply_view",
         json!({"view": drop_question(2)}),
         window,
@@ -349,7 +349,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
     let mut stored = Stored::default();
     let rules = opus_rules();
     let bad = serve(
-        MC,
+        COMPACTION_PROVIDER,
         "session.entries",
         json!({"detail": "full"}),
         &entries(),
@@ -363,7 +363,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
     .unwrap_err();
     assert_eq!(bad.code, codes::INVALID_PARAMS);
     let unknown = serve(
-        MC,
+        COMPACTION_PROVIDER,
         "session.read",
         json!({}),
         &entries(),

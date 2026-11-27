@@ -27,7 +27,7 @@
   "pi": {
     "enabled": true,
     "env": {
-      "OPENCODE_ANTHROPIC_AUTH_DUMP_DIR": "/home/user/.local/share/cortexkit/thalamus-harness/anthropic-auth-dumps"
+      "OPENCODE_ANTHROPIC_AUTH_DUMP_DIR": "/example/state/anthropic-auth-dumps"
     }
   }
 }

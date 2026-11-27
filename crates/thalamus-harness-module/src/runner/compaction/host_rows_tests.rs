@@ -333,7 +333,7 @@ fn steer_row(n: usize, message: &Value) -> Value {
         "time":{"created":2_000 + n}, "message":message})
 }
 
-fn push_steer_rows(rig: &Rig) -> (Value, Value) {
+fn push_steer_rows(rig: &Rig, sender: &str) -> (Value, Value) {
     use cortexkit_role_llm_runner::attribution::host_frames::{
         CLAUDE_CODE_MID_TURN_HEAD as HEAD, CLAUDE_CODE_MID_TURN_TAIL as TAIL,
     };
@@ -346,8 +346,8 @@ fn push_steer_rows(rig: &Rig) -> (Value, Value) {
     rig.push(steer_row(1, &first));
     rig.push(steer_row(2, &first)); // The wrapper matches, but no send landed at this row.
     rig.push(steer_row(3, &broken)); // A send landed here, but the wrapper differs.
-    rig.deliver_steer("occipital", 1, words);
-    rig.deliver_steer("occipital", 3, words);
+    rig.deliver_steer(sender, 1, words);
+    rig.deliver_steer(sender, 3, words);
     (first, broken)
 }
 
@@ -369,7 +369,9 @@ async fn claude_steer_gate_off_keeps_legacy_wire_bytes() {
         .lock()
         .unwrap()
         .push(COMPACTION_HOST_FRAME_PROVIDES.into());
-    push_steer_rows(&rig);
+    // The captured wire digests below include the original sender ID.
+    let sender = "occipital";
+    push_steer_rows(&rig, sender);
     use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
     rig.push(steer_row(
         4,
@@ -379,8 +381,8 @@ async fn claude_steer_gate_off_keeps_legacy_wire_bytes() {
             {"type":"text", "text":format!("{STEER_WRAPPER}second{STEER_TAIL}")}
         ]}),
     ));
-    rig.deliver_steer("occipital", 4, "first");
-    rig.deliver_steer_at("occipital", 4, 5, json!({"text":"second"}));
+    rig.deliver_steer(sender, 4, "first");
+    rig.deliver_steer_at(sender, 4, 5, json!({"text":"second"}));
     let (system, tools) = surface();
     rig.step(&system, &tools).await;
     rig.index();
@@ -466,17 +468,17 @@ async fn claude_merged_steer_reads_two_host_frames() {
         {"type":"text", "text":format!("{STEER_WRAPPER}second{STEER_TAIL}")}
     ]});
     rig.push(steer_row(1, &message));
-    rig.deliver_steer_at("occipital", 1, 10, json!({"text":"second"}));
-    rig.deliver_steer("occipital", 1, "first ");
+    rig.deliver_steer_at("phone-sender", 1, 10, json!({"text":"second"}));
+    rig.deliver_steer("phone-sender", 1, "first ");
     let mut broken = message.clone();
     broken["content"][2]["text"] = json!(format!("{STEER_WRAPPER}second{STEER_TAIL}!"));
     rig.push(steer_row(2, &broken));
-    rig.deliver_steer("occipital", 2, "first ");
-    rig.deliver_steer_at("occipital", 2, 20, json!({"text":"second"}));
+    rig.deliver_steer("phone-sender", 2, "first ");
+    rig.deliver_steer_at("phone-sender", 2, 20, json!({"text":"second"}));
     let mut repeated = message.clone();
     repeated["content"][2]["text"] = json!(format!("{STEER_WRAPPER}first {STEER_TAIL}"));
     rig.push(steer_row(3, &repeated));
-    rig.deliver_steer("occipital", 3, "first ");
+    rig.deliver_steer("phone-sender", 3, "first ");
     let (system, tools) = surface();
     rig.step(&system, &tools).await;
     rig.index();
@@ -606,9 +608,9 @@ async fn claude_merged_steer_requires_the_matching_step_and_is_not_a_compaction_
     for n in 1..5 {
         rig.push(steer_row(n, &message));
     }
-    rig.deliver_steer("occipital", 1, "go on");
-    rig.deliver_steer("occipital", 2, "other words");
-    rig.deliver_notice("occipital", 4);
+    rig.deliver_steer("phone-sender", 1, "go on");
+    rig.deliver_steer("phone-sender", 2, "other words");
+    rig.deliver_notice("phone-sender", 4);
     let (system, tools) = surface();
     rig.step(&system, &tools).await;
     let compaction = page(&rig).await;
@@ -643,7 +645,7 @@ async fn claude_merged_steer_requires_the_matching_step_and_is_not_a_compaction_
     let rows = read["messages"].as_array().unwrap();
     let at = |n| rows.iter().find(|entry| entry["mid"] == mid(n)).unwrap();
     assert_eq!(at(1)["host_frames"][0]["part"], 1, "{read}");
-    assert_eq!(at(1)["sender"], "occipital", "{read}");
+    assert_eq!(at(1)["sender"], "phone-sender", "{read}");
     assert_eq!(at(1)["message"], message, "{read}");
     for n in 2..5 {
         assert!(at(n).get("host_frames").is_none(), "{read}");
@@ -661,7 +663,7 @@ async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
     rig.mc.unrecorded.store(false, Ordering::Relaxed);
     let (system, tools) = surface();
     rig.step(&system, &tools).await;
-    let (first, broken) = push_steer_rows(&rig);
+    let (first, broken) = push_steer_rows(&rig, "phone-sender");
     rig.step(&system, &tools).await;
     rig.runner.compaction_notify(&rig.key).await.unwrap();
     let legacy = page(&rig).await;
@@ -733,7 +735,7 @@ async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
     .unwrap();
     rig.push(steer_row(4, &second));
     rig.deliver_steer(
-        "occipital",
+        "phone-sender",
         4,
         &format!("And my message ends with Claude Code's paragraph:{TAIL}"),
     );
@@ -755,7 +757,7 @@ async fn claude_steer_reads_keep_mismatched_or_unrecorded_wrapper_whole() {
     use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
 
     let rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
-    let (first, broken) = push_steer_rows(&rig);
+    let (first, broken) = push_steer_rows(&rig, "phone-sender");
     rig.index();
     let session = rig.runner.session(&rig.key).unwrap().unwrap();
     for display_facts in [true, false] {
@@ -809,14 +811,14 @@ async fn claude_steer_read_attributes_a_digest_only_receipt_to_the_sender() {
     .unwrap();
     rig.push(steer_row(1, &message));
     rig.deliver_steer_request(
-        "occipital",
+        "phone-sender",
         1,
         json!({"text":"",
         "text_sha256":"894689b312bd4ecb45eda0f57f9abbac9ab34167022d87654767f8d569247cd0"}),
     );
     rig.push(steer_row(2, &message));
     rig.deliver_steer_request(
-        "occipital",
+        "phone-sender",
         2,
         json!({
         "text":"The user sent a new message while you were working:\nhello",

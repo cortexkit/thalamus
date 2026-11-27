@@ -3140,7 +3140,7 @@ mod runner_wire_tests {
             (
                 json!({"kind":"unverified"}),
                 "desktop",
-                json!({"app":"alfonso-desktop","pid":42}),
+                json!({"app":"example-desktop","pid":42}),
             ),
             (json!({"kind":"direct"}), "desktop", json!(null)),
             (

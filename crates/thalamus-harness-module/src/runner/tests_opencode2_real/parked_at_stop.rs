@@ -131,7 +131,7 @@ async fn park_prompt(
         rig,
         "POST",
         &format!("/api/session/{native}/agent"),
-        Some(&json!({"agent": "Alfonso"})),
+        Some(&json!({"agent": "unconfigured-test-agent"})),
     );
     assert!(switched.is_null(), "{switched}");
     let pause = Arc::new(AdmissionPause::default());

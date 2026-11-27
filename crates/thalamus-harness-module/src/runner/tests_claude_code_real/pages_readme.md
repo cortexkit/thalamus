@@ -1,6 +1,6 @@
 # runner-pages-claude-code-v1
 
-What an app reader (Occipital) is served of real Claude Code 2.1.318 sessions by
+What an app reader is served of real Claude Code 2.1.318 sessions by
 Thalamus's runner (module `thalamus-harness`, harness `claude-code`, llm-runner 0.8.31).
 Recorded in one run of
 `runner::tests_claude_code_real::pages::real_claude_code_records_the_pages_apps_read`
@@ -97,7 +97,7 @@ opened again starts with a `display_reset`.
 
 ### 03-photo-and-file
 
-A PNG photo and a PDF file, each uploaded as Occipital uploads (`session.upload_begin`,
+A PNG photo and a PDF file, each uploaded by an app reader (`session.upload_begin`,
 `_append`, `_commit`) and sent with a prompt (`content: [{type: "upload"}]`).
 `session-media-read-photo.json` is `session.media_read {sha256, offset: 0, length}` of the
 photo: its bytes, base64, read back from Claude Code's session file. The inline reads and
@@ -158,10 +158,11 @@ the module started again, is sent nothing.
 
 ### 07-describe-and-head
 
-`role-describe.json` is `role.describe`. The plan names `occipital` as a sender
-(`idle_start`) and `occipital` and `hippocampus` as readers: `session-head.json` is the
-owner's head, `session-head-as-occipital.json` the sender's (with `sender`: the delivery
-modes it may use), and `session-head-as-hippocampus.json` a reader's.
+`role-describe.json` is `role.describe`. The plan lets the phone sender start an idle
+session (`idle_start`) and lets both the phone sender and the history reader read it.
+`session-head.json` is the owner's head, `session-head-as-occipital.json` the phone
+sender's (with `sender`: the delivery modes it may use), and
+`session-head-as-hippocampus.json` the history reader's.
 
 ### 08-notices-and-marks
 
@@ -175,14 +176,14 @@ are two.
 
 ### 09-client-and-send-ids
 
-The plan names `occipital` as a sender. A module's send (the owner's, `send_id:
-"core-send-1"`) and an Occipital-style send (as `occipital`, `send_id: "phone-send-1"`,
-`client_message_id: "phone-message-1"`, `delivery: ["steer", "idle_start"]`). The read's
+The plan lets the phone sender send to the session. The owner sends `core-send-1`;
+the phone sender sends `phone-send-1` with `client_message_id: "phone-message-1"`
+and `delivery: ["steer", "idle_start"]`. The read's
 display facts show each user message's `sender` and `send_id`, and the phone's
 `client_message_id`; the display rows show `sender` and `client_message_id` (a display
 row has no `send_id`). `session-send-status-core.json` and
 `session-send-status-occipital.json` are each sender's `session.send_status`, and
-`session-read-inline-as-occipital.json` the read as Occipital.
+`session-read-inline-as-occipital.json` is the phone sender's read.
 
 ### 10-long-call
 

@@ -1,6 +1,6 @@
 # session-plan-view-v1
 
-What Occipital reads through `session.plan_view` (llm-runner 0.8.40), recorded on
+What an app reader reads through `session.plan_view` (llm-runner 0.8.40), recorded on
 Thalamus `__COMMIT__`. The real hosts are OpenCode 2.2.3 and Claude Code 2.1.318,
 with loopback stand-in models and fixture tool providers; no account is used.
 

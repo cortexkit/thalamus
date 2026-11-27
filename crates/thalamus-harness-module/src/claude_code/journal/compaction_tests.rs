@@ -1,6 +1,5 @@
-//! The journal across the compaction markers the runner has Claude Code write, on session
-//! files laid out as Claude Code 2.1.318 writes them (`marker`'s module doc, and the
-//! measurements in `investigations/claude-code-2.1.318-compaction.md`).
+//! These tests exercise the runner's compaction markers in session files in Claude Code
+//! 2.1.318's format.
 use super::*;
 
 pub(crate) const MARKER: &str = "<thalamus-marker id=\"m1\" checkpoint=\"7\"/>";

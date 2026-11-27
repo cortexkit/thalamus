@@ -44,7 +44,7 @@ fn record(name: &str, body: &Value) {
 async fn real_pi_shared_groups_head_sender_reports_each_callers_own_grant() {
     let rig = test_rig().await;
     let mut plan = open_tests::head_plan(false, false, true);
-    plan["readers"] = json!(["stopper", "notifier", "occipital"]);
+    plan["readers"] = json!(["stopper", "notifier", "history-reader"]);
     open_tests::set_attach_plan(&rig.f, plan.clone());
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
@@ -84,7 +84,7 @@ async fn real_pi_shared_groups_head_sender_reports_each_callers_own_grant() {
             "notifier",
             json!({"modes": owner_modes, "interrupt": false}),
         ),
-        ("occipital", Value::Null),
+        ("history-reader", Value::Null),
     ] {
         let binding = open_tests::head_binding(&rig.session, caller);
         let head = call(&runner, &binding, "session.head", json!({})).await;
