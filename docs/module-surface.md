@@ -220,8 +220,8 @@ attests `thalamus-harness`.
 
 Every head attaches to the module through the holder process that runs Pi; there is no
 discovery file or direct attach listener. A Pi without a connection to its holder stays
-unattached. Hosted heads use Pi 1.6.1 and also accept 1.6.0 for rollback. In both
-versions, Pi's compaction and cache warming must be switched off.
+unattached. Hosted heads use Pi 1.7.0 and also accept 1.6.1 and 1.6.0 for rollback.
+In all three versions, Pi's compaction and cache warming must be switched off.
 
 A Pi tool call the module keys is keyed `<Pi session id>/<assistant entry id>/<call id>`,
 by the module and the extension alike. A call a session moved in from another runner

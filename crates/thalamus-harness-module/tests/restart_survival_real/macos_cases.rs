@@ -131,7 +131,7 @@ fn same_containment_and_private_outputs(module: &ProcessIdentity, record: &Holde
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "macOS: pinned daemon, OpenCode 2.3.2, 2.4.1 or 2.4.2, Pi 1.6.1, Claude Code 2.1.331"]
+#[ignore = "macOS: pinned daemon and Pi, OpenCode 2.3.2, 2.4.1 or 2.4.2, Claude Code 2.1.331"]
 async fn macos_module_kill_keeps_opencode_and_pi_turns_and_process_topology() {
     for harness in ["opencode2", "pi"] {
         let mock = Mock::start();

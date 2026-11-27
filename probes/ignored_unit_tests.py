@@ -115,9 +115,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
     "thalamus-harness-module pi_head::open::tests::attachments::real_pi_uploads_a_photo_to_the_model_and_reads_it_back",
-    # PI_BIN (Pi 1.6.0) and python3 (loopback model): records a reply to the app message that sent a photo.
+    # PI_BIN (the pinned Pi) and python3 (loopback model): records a reply to the app message that sent a photo.
     "thalamus-harness-module pi_head::open::tests::attest_photo::real_pi_tag_read_answers_an_app_photo_message",
-    # PI_BIN (Pi 1.6.0) and python3 (loopback model): a fork of a real Pi head goes out as
+    # PI_BIN (the pinned Pi) and python3 (loopback model): a fork of a real Pi head goes out as
     # the head's request as of its preparation, a tool call ends it, a restarted Pi has no
     # base for it, and a routing hold refuses it before any request.
     "thalamus-harness-module pi_head::open::tests::forks::real_pi_fork_extends_the_heads_request_as_of_its_preparation",
@@ -136,7 +136,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::forks::tools_tests::real_claude_code_fork_tools_places_eighth_instruction_with_results",
     "thalamus-harness-module runner::tests_claude_code_real::forks::tools_tests::real_claude_code_fork_tools_timeout_withdraws_and_keeps_billing",
     "thalamus-harness-module runner::tests_claude_code_real::forks::tools_tests::real_claude_code_fork_tools_refuses_calls_when_base_has_no_generation",
-    # PI_BIN (Pi 1.6.0) and python3 (loopback model): a real Pi head takes
+    # PI_BIN (the pinned Pi) and python3 (loopback model): a real Pi head takes
     # ordered and template sends and interrupts from a sender authorized by the plan,
     # applies a plan change at its next run, and invokes the pre_user hook before
     # sending typed or module-sent prompts to the model.
@@ -213,7 +213,7 @@ LOCAL_HOST_BINARY = {
     # before the move keeps its key and names `thalamus-pi` as its carrier, and a call
     # after it has this module's key.
     "thalamus-harness-module pi_head::open::tests::moved::real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls",
-    # PI_BIN (Pi 1.6.0), Node on PATH, python3 (loopback model) and a clean
+    # PI_BIN (the pinned Pi), Node on PATH, python3 (loopback model) and a clean
     # build (the extension folder is named by its commit): the module starts a listed head's
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
     # attached again, and `pi-head remove` stops it with no Pi left.
@@ -452,7 +452,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_pages_larger_than_one_reply",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_completes_with_its_late_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_outlives_five_minutes",
-    # THALAMUS_OPENCODE2_BIN (OpenCode 2.3.0) or PI_BIN (Pi 1.6.0), and python3: the
+    # THALAMUS_OPENCODE2_BIN (OpenCode 2.3.0) or PI_BIN (the pinned Pi), and python3: the
     # person's steer hands back a waiting call, whose late result then comes as a notice,
     # and `session.stop_all` ends the turn and asks every provider to stop.
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
@@ -464,7 +464,7 @@ LOCAL_HOST_BINARY = {
     # call with reason `urgent_notice`, whose late result then comes as a notice.
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call",
     "thalamus-harness-module runner::tests_call_yield::real_pi_the_owners_urgent_message_hands_back_a_waiting_call",
-    # PI_BIN (Pi 1.6.0) and python3: a Stop while a plan tool call is out answers within
+    # PI_BIN (the pinned Pi) and python3: a Stop while a plan tool call is out answers within
     # seconds, rather than waiting on Pi's next model step until its deadline.
     "thalamus-harness-module runner::tests_call_yield::real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_on_an_idle_session_cost_a_few_messages",

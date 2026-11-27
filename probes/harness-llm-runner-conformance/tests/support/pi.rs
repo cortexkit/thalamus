@@ -10,13 +10,20 @@ use serde_json::{json, Value};
 use super::rig::{error, json_file, private_dir};
 
 pub fn executable() -> PathBuf {
-    let path = PathBuf::from(std::env::var_os("PI_BIN").expect("PI_BIN names Pi 1.6.1"));
+    let path = PathBuf::from(std::env::var_os("PI_BIN").expect("PI_BIN names the pinned Pi binary"));
     let path = path
         .canonicalize()
         .expect("PI_BIN resolves to the Pi binary");
     let version = Command::new(&path).arg("--version").output().unwrap();
     assert!(version.status.success());
-    assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), "1.6.1");
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../pi-extension/thalamus/package.json"
+    ))
+    .unwrap();
+    let pinned_pi = manifest["devDependencies"]["@earendil-works/pi-coding-agent"]
+        .as_str()
+        .unwrap();
+    assert_eq!(String::from_utf8(version.stdout).unwrap().trim(), pinned_pi);
     path
 }
 

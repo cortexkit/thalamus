@@ -2,7 +2,7 @@ use super::*;
 use crate::tests::read_tool;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.6.1 in PI_BIN, Node and python3; loopback stand-in model"]
+#[ignore = "needs the pinned Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_read_tool_session_read() {
     let rig = rig_with_commit("012345678".into()).await;
     let plan = read_tool::plan(&open_tests::provider(&rig.f));

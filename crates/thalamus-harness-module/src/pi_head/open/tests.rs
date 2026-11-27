@@ -646,7 +646,7 @@ pub(crate) fn attached_to(endpoint: &Endpoint, session: &str) -> bool {
 }
 fn payload(session: &str) -> Value {
     json!({"protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
-        "session_file":TEST_SESSION_FILE,"cwd":"/project","pi_version":"1.6.0",
+        "session_file":TEST_SESSION_FILE,"cwd":"/project","pi_version":super::SUPPORTED_PI_VERSIONS[0],
         "launch":TEST_LAUNCH,
         "model":{"provider":"test","id":"pi-model","context_window":1000,"max_output_tokens":200}})
 }
@@ -1370,7 +1370,7 @@ use std::time::{Duration, Instant};
 /// endpoint and talking to a loopback stand-in for the model service
 /// (probes/pi/mock_provider.py). The test holds Pi's RPC pipe as the hosted-heads
 /// supervisor does for a Pi it starts, and gives Pi a launch token the same way.
-/// `PI_BIN` names the `pi` binary (Pi 1.6.0, the only release a head attaches from).
+/// `PI_BIN` names the pinned `pi` binary.
 pub(crate) struct RealPi {
     child: std::process::Child,
     mock: std::process::Child,
@@ -1747,7 +1747,7 @@ async fn start_real_pi_on(
 /// endpoint and a loopback stand-in for the model service (probes/pi/mock_provider.py).
 /// A person-started Pi attaches, gets the plan's system text and tools in place of its
 /// own, runs a plan tool through the module, and takes a message the module delivers.
-/// Set `PI_BIN` to the `pi` binary (Pi 1.6.0).
+/// Set `PI_BIN` to the pinned `pi` binary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
@@ -2363,7 +2363,7 @@ fn last_tool_result(port: u16) -> String {
 /// failure as the call's result, and the next turn runs as usual: its valid call reaches
 /// the provider with exactly the arguments the model wrote, the optional `timeout` it
 /// left out still absent.
-/// Set `PI_BIN` to the `pi` binary (Pi 1.6.0).
+/// Set `PI_BIN` to the pinned `pi` binary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_runs_plan_tools_only_on_the_arguments_the_model_wrote() {
@@ -7045,7 +7045,7 @@ async fn real_pi_head_lists_a_runs_tool_calls() {
 /// the runner stores the reply, and the reply's start waits for that, so the step's
 /// first control is the call's start. The call's finish and the reply's start follow
 /// live, nothing starts twice, and with the run over a live attach replays nothing. Set
-/// `PI_BIN` to the `pi` binary (Pi 1.6.0).
+/// `PI_BIN` to the pinned `pi` binary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {

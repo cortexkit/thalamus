@@ -21,7 +21,7 @@
 //! - `THALAMUS_OPENCODE2_BIN`: OpenCode 2.3.2, 2.4.1 or 2.4.2;
 //! - `THALAMUS_CLAUDE_CODE_BIN`: Claude Code 2.1.331, as `probes/claude-code-linux/fetch.sh`
 //!   stages it;
-//! - `PI_BIN`: Pi 1.5.2.
+//! - `PI_BIN`: the Pi pinned by `pi-extension/thalamus/package.json`.
 //!
 //! The file builds only with the `restart-survival-real` feature (see this crate's
 //! `Cargo.toml`), so no other test run starts these cases. macOS stages the same accepted
@@ -117,11 +117,17 @@ impl Hosts {
         )
         .await
         .unwrap_or_else(|error| panic!("{error}"));
-        let pi = staged("PI_BIN", "Pi 1.6.1");
-        // Exercise the pinned host; the runtime also admits the rollback release.
+        let pi = staged("PI_BIN", "the pinned Pi binary from pi-extension/thalamus");
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../../pi-extension/thalamus/package.json"))
+                .unwrap();
+        let pinned_pi = manifest["devDependencies"]["@earendil-works/pi-coding-agent"]
+            .as_str()
+            .unwrap();
+        // Exercise the pinned host, not one of the releases accepted for rollback.
         assert_eq!(
             version(&pi, &scratch.join("pi")),
-            "1.6.1",
+            pinned_pi,
             "{}",
             pi.display()
         );
@@ -763,11 +769,11 @@ fn node_dir() -> PathBuf {
         .expect("node on PATH")
 }
 
-/// The module configuration for hosted Pi heads: Pi 1.5.2 from `PI_BIN` on the Node found
+/// The module configuration for hosted Pi heads: the pinned Pi from `PI_BIN` on the Node found
 /// on `PATH`, kept offline.
 fn pi_config() -> Value {
     json!({"pi": {"hosted_heads": {
-        "pi": staged("PI_BIN", "Pi 1.5.2"),
+        "pi": staged("PI_BIN", "the pinned Pi binary from pi-extension/thalamus"),
         "node": node_dir(),
         "env": {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1", "PI_TELEMETRY": "0"},
     }}})

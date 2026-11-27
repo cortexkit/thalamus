@@ -875,7 +875,7 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_session() {
     }
 }
 
-/// A real Pi head (Pi 1.5.0, `PI_BIN`) on `probe-think`, a model that thinks, adopted by
+/// A real Pi head (the pinned Pi, `PI_BIN`) on `probe-think`, a model that thinks, adopted by
 /// core, with `CALLER` among its fork callers. Plan tool `bash` prints `PROBE_TOOL`.
 async fn real_head(f: &Fixture) -> (RealPi, crate::runner::Binding) {
     f.provider.tool_replies.lock().unwrap().insert(

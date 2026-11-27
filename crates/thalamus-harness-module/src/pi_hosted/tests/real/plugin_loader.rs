@@ -89,7 +89,7 @@ impl RealLoader {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.6.0 in PI_BIN, Node and python3; real loader"]
+#[ignore = "needs the pinned Pi in PI_BIN, Node and python3; real loader"]
 async fn real_hosted_pi_real_loader_switch_at_run_start_preserves_requests() {
     let (mut switched, hosted) = RealLoader::new(false).await;
     switched.turn("one").await;
@@ -120,7 +120,7 @@ async fn real_hosted_pi_real_loader_switch_at_run_start_preserves_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.6.0 in PI_BIN, Node and python3; real loader"]
+#[ignore = "needs the pinned Pi in PI_BIN, Node and python3; real loader"]
 async fn real_hosted_pi_real_loader_broken_version_keeps_a() {
     let (mut loader, hosted) = RealLoader::new(false).await;
     loader.turn("before").await;
@@ -176,7 +176,7 @@ async fn real_hosted_pi_plugin_loader_launches_the_fixed_entry_and_runs_a_turn()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.6.0 in PI_BIN, Node and python3; real loader"]
+#[ignore = "needs the pinned Pi in PI_BIN, Node and python3; real loader"]
 async fn real_hosted_pi_real_loader_fork_after_switch() {
     let (mut loader, hosted) = RealLoader::new(true).await;
     loader.turn("before-fork-switch").await;

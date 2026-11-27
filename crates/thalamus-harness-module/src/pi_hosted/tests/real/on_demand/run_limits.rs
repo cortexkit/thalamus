@@ -63,7 +63,7 @@ fn assert_no_tool_dispatch(rig: &Rig) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_run_limits_stop_before_dispatch() {
     let recording = retry_observation::start().await;
     let (rig, hosted, owner) = limits_rig().await;
@@ -122,7 +122,7 @@ async fn real_pi_run_limits_stop_before_dispatch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_run_limits_cap_every_anthropic_request() {
     let recording = retry_observation::start().await;
     let (rig, hosted, owner) = limits_rig().await;
@@ -188,7 +188,7 @@ async fn real_pi_run_limits_cap_every_anthropic_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_run_limits_allow_a_final_submit_and_skip_both_siblings() {
     let rig = structured_rig().await;
     let (hosted, owner) = start_sessions(&rig);
@@ -233,7 +233,7 @@ async fn real_pi_run_limits_allow_a_final_submit_and_skip_both_siblings() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_run_limits_end_a_cut_answer_without_continuing() {
     let (rig, hosted, owner) = limits_rig().await;
     let baseline = open_tests::captures(rig.mock.1).len();

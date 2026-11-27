@@ -1,14 +1,14 @@
 # Thalamus Pi extension
 
 TypeScript with no build step: Pi loads the `.ts` sources as they are, and
-`npm run typecheck` checks them against Pi 1.6.1's own declarations. Every Pi head that the `thalamus-harness` module runs loads it: the module
+`npm run typecheck` checks them against Pi 1.7.0's own declarations. Every Pi head that the `thalamus-harness` module runs loads it: the module
 starts each head headless as
 `pi --mode rpc --session <session file> --no-extensions -e <dir>/index.ts -e <anthropic-auth>`,
 with this folder staged for the module's build as
 `<module data folder>/pi-extension-<first nine hex digits of the commit>/`. The
 extension attaches the head's session to the module and, from then on, makes every model
-request carry only what the module plans for it. Pi 1.6.1 is pinned for hosted
-heads; the extension still accepts Pi 1.6.0 for binary rollback.
+request carry only what the module plans for it. Pi 1.7.0 is pinned for hosted
+heads; the extension still accepts Pi 1.6.1 and 1.6.0 for binary rollback.
 
 On Pi, as measured on Pi 1.3.0 (`test/live.py`), a handler that throws in `context` or
 `before_provider_request` does **not** stop the provider request; only `ctx.abort()`
@@ -166,7 +166,7 @@ admits the session, and answers `run_control` and its initial state:
 | `transport.ts` | The loopback HTTP envelope and limits both paths use. |
 | `host.ts` | The parts of Pi's extension interface the extension uses, from Pi's published declarations. |
 | `wire.ts` | The JSON the module sends the extension and expects back, with the Rust type each shape mirrors. |
-| `test/` | `node:test` suites against fake modules and fake Pi runners (head mode's run on Pi 1.6.1, the exact-pinned development dependency), and `live.py`, a local-only test of the module-launched path with a real Pi 1.3.0, the release that path was measured on, and a fake module. |
+| `test/` | `node:test` suites against fake modules and fake Pi runners (head mode's run on Pi 1.7.0, the exact-pinned development dependency), and `live.py`, a local-only test of the module-launched path with a real Pi 1.3.0, the release that path was measured on, and a fake module. |
 
 ## Verification
 

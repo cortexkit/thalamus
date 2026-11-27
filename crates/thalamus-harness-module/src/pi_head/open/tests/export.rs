@@ -1,4 +1,4 @@
-//! `session.export` on a real Pi 1.6.0 head: a head with two turns, a notice delivered
+//! `session.export` on a real Pi head: a head with two turns, a notice delivered
 //! alongside a tool result, a plan-template send and a steer is refused while a send waits and while a turn
 //! runs, then exported held and idle. The file is a copy of Pi's journal up to its last
 //! complete line, the live journal only read, and the side file lists each send. With

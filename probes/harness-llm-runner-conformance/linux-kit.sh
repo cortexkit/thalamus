@@ -62,13 +62,19 @@ fi
 # missing one stops the script before the kit's long run instead of after it. Claude Code
 # 2.1.332 is staged by its fetch script, which checks the download against its pinned
 # checksums and needs the network only when the binary isn't staged yet.
+pi_version="$(python3 - "$root/pi-extension/thalamus/package.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as manifest:
+    print(json.load(manifest)['devDependencies']['@earendil-works/pi-coding-agent'])
+PY
+)"
 if [[ -z ${PI_BIN:-} ]]; then
-    echo "Set PI_BIN to Pi 1.6.1 (pi-extension/thalamus/node_modules/.bin/pi after npm ci)" >&2
+    echo "Set PI_BIN to Pi $pi_version (pi-extension/thalamus/node_modules/.bin/pi after npm ci)" >&2
     exit 2
 fi
 PI_BIN="$(realpath "$PI_BIN")"
 export PI_BIN
-[[ $("$PI_BIN" --version) == "1.6.1" ]]
+[[ $("$PI_BIN" --version) == "$pi_version" ]]
 claude_code_dir="$root/target/claude-code-linux-2.1.332"
 bash "$root/probes/claude-code-linux/fetch.sh" "$claude_code_dir"
 THALAMUS_CLAUDE_CODE_BIN="$claude_code_dir/claude"

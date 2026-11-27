@@ -16,7 +16,7 @@ import type { Response } from "./fake-pi.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
 
-// The Pi these tests run against, Pi 1.5.0 (the extension's exact-pinned development
+// The Pi these tests run against (the extension's exact-pinned development
 // dependency), found from its CLI as a head finds the Pi that runs it.
 const PI_CLI = join(dirname(fileURLToPath(import.meta.url)), "..", "node_modules", "@earendil-works",
   "pi-coding-agent", "dist", "cli.js");

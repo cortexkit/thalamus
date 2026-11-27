@@ -2,7 +2,7 @@ use super::*;
 use crate::tests::say_live;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.6.1 in PI_BIN, Node and python3; loopback stand-in model"]
+#[ignore = "needs the pinned Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_say_live_and_read() {
     let rig = rig().await;
     let plan = say_live::plan(&open_tests::provider(&rig.f));

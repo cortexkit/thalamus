@@ -50,7 +50,7 @@ async fn delivery_rig() -> Rig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_retract_withdraws_only_the_pending_submission() {
     let rig = delivery_rig().await;
     let hosted = rig.start().await;
@@ -121,7 +121,7 @@ async fn real_pi_retract_withdraws_only_the_pending_submission() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_user_command_replies_are_private_to_the_owner_relay() {
     let rig = delivery_rig().await;
     let provider = open_tests::provider(&rig.f);
@@ -249,7 +249,7 @@ async fn real_pi_user_command_replies_are_private_to_the_owner_relay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_stream_resumes_strictly_after_a_read_head() {
     let rig = delivery_rig().await;
     let hosted = rig.start().await;
@@ -369,7 +369,7 @@ async fn real_pi_stream_resumes_strictly_after_a_read_head() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_retention_expires_a_worker_and_does_not_expire_a_listed_head() {
     let rig = delivery_rig().await;
     let hosted = rig.start().await;
@@ -443,7 +443,7 @@ async fn real_pi_retention_expires_a_worker_and_does_not_expire_a_listed_head() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_interrupt_waits_for_a_running_tool_and_starts_its_own_turn() {
     let rig = delivery_rig().await;
     open_tests::name_senders(&rig.f);
@@ -623,7 +623,7 @@ export default function () {
 /// Pin the order of an already handed steer and an interrupting message when a model
 /// stream ends before its next request can take the steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.6.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_interrupt_reconciles_a_waiting_steer() {
     let rig = delivery_rig().await;
     let hosted = rig.start().await;

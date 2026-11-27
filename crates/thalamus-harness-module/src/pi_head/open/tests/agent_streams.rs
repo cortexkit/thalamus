@@ -1,4 +1,4 @@
-//! Agent streams on a real Pi 1.6.0 head: its session file streamed to a stand-in receiver
+//! Agent streams on a real Pi head: its session file streamed to a stand-in receiver
 //! while it runs turns with a shell call and an edit, then, with Pi stopped, deleted
 //! and rebuilt from the stream for Pi to resume.
 use super::*;

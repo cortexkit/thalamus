@@ -5,7 +5,8 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import thalamus from "../index.ts";
-import { readPiVersion, registerHead, takeLaunchToken } from "../head/bootstrap.ts";
+import manifest from "../package.json" with { type: "json" };
+import { readPiVersion, registerHead, SUPPORTED_VERSIONS, takeLaunchToken } from "../head/bootstrap.ts";
 import type { HeadOptions } from "../head/bootstrap.ts";
 import type { HeadConnection } from "../head/connect.ts";
 import type { ExtensionAPI } from "../host.ts";
@@ -20,6 +21,7 @@ type Notice = { message: string; level: unknown };
 type Hook = (event: unknown, ctx: unknown) => unknown;
 
 const safe = () => ({ compaction: { enabled: false }, cacheWarming: "off" });
+const pinnedPiVersion = manifest.devDependencies["@earendil-works/pi-coding-agent"];
 // A launch token as the Pi heads module makes one.
 const LAUNCH = "ab".repeat(32);
 const HOLDER = { link: { origin: "http://127.0.0.1:4555", token: randomBytes(32).toString("hex") } };
@@ -48,7 +50,7 @@ test("version_is_read_from_the_executing_pi_package_not_an_extension_dependency"
   await assert.rejects(readPiVersion({ entry: bin }), /unknown_pi_install/);
   await assert.rejects(readPiVersion({ entry: join(root, "missing") }));
 });
-function fixture({ version = "1.6.0", settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead,
+function fixture({ version = pinnedPiVersion, settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead,
   launch = LAUNCH, runControl = "rpc", holder = HOLDER }: {
   version?: string;
   // Pi's settings as a test writes them, including ones that aren't settings at all.
@@ -119,7 +121,8 @@ async function refused(f: ReturnType<typeof fixture>, reason: RegExp) {
 }
 
 test("supported_versions_attach_with_project_metadata_and_the_launch_token_without_persona", async () => {
-  for (const version of ["1.6.0", "1.6.1"]) {
+  assert.deepEqual(SUPPORTED_VERSIONS, new Set(["1.6.0", "1.6.1", pinnedPiVersion]));
+  for (const version of SUPPORTED_VERSIONS) {
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
     assert.deepEqual(f.opens, [{ session_id: "head-session", session_file: "/project/head-session.jsonl", cwd: "/project",
@@ -183,7 +186,7 @@ test("unsupported_versions_do_not_attach", async () => {
     const head = registerHead(f.pi, { launch: LAUNCH, holder: HOLDER, readVersion: async () => version, connect: () => assert.fail("unsupported version connected") });
     f.head = head;
     await refused(f, /Unsupported Pi version/);
-    assert.equal(f.notices[0].message, `Thalamus did not attach this Pi. Unsupported Pi version ${version ?? "unknown"}; use Pi 1.6.1.`);
+    assert.equal(f.notices[0].message, `Thalamus did not attach this Pi. Unsupported Pi version ${version ?? "unknown"}; use Pi ${pinnedPiVersion}.`);
   }
 });
 
