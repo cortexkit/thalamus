@@ -763,7 +763,6 @@ impl Runner {
 
     /// Grant a send only to the run that is still flying on this fork. Base and
     /// routing admission belong to the first send, not to the continuations.
-    #[allow(dead_code)] // Host adapters adopt the run-bound entry as they add fork tools.
     pub(crate) async fn fork_step_for(&self, harness: &str, fork_id: &str, run_id: &str) -> Value {
         let not_asking = || json!({"managed": true, "refused": NOT_ASKING});
         let Some(flight) = self.fork_run_flight(harness, fork_id, run_id) else {

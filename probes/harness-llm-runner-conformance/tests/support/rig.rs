@@ -938,12 +938,6 @@ impl Subject {
         if let Ok(filter) = std::env::var("KIT_MODULE_CK_LOG") {
             harness_env["CK_LOG"] = json!(filter);
         }
-        // The module ships with its host-parts switch off (`runner::HOST_PARTS`). A run
-        // whose environment sets `KIT_HOST_PARTS=1` turns it on in this test build, so the
-        // kit checks the host facts the module would serve with it on.
-        if std::env::var("KIT_HOST_PARTS").is_ok_and(|value| value == "1") {
-            harness_env["THALAMUS_TEST_HOST_PARTS"] = json!("1");
-        }
         let bus = if events {
             Some(step_events::Bus::start(root).await?)
         } else {

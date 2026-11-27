@@ -40,7 +40,6 @@ pub struct FakeProvider {
     pub extra: Mutex<BTreeMap<String, Tools>>,
     /// System text per module; a module without one answers an empty text.
     pub texts: Mutex<BTreeMap<String, String>>,
-    pub require_mc_text_tools: Mutex<bool>,
     /// The last composition seen, used for fetches that carry none (the host's own).
     pub composition: Mutex<Option<Value>>,
     pub requests: Mutex<Vec<(String, Value)>>,
@@ -488,20 +487,6 @@ impl Route for FakeRoute {
             answer["composition_digest"] = json!(digest(composition));
         }
         if let Some(item) = system_text_request(arguments) {
-            if self.module == "magic-context"
-                && *self.provider.require_mc_text_tools.lock().unwrap()
-            {
-                if let Some(missing) = ["ctx_expand", "ctx_search", "ctx_note"]
-                    .iter()
-                    .find(|name| !tools.iter().any(|(tool, _)| tool == **name))
-                {
-                    return Err(Outcome::ProviderError {
-                        code: "invalid_request".into(),
-                        message: format!("no shipped text describes a session without {missing}"),
-                        detail: json!({"field":"system_text"}),
-                    });
-                }
-            }
             let text = self
                 .provider
                 .texts

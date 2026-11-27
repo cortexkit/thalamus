@@ -530,9 +530,9 @@ fn with_restart_survival(mut description: Value) -> Value {
 /// (`delivery_unsupported`). A note that landed as `turn_system` on a build with it off
 /// keeps that name and its listing. Off, these sessions list and land `turn_system`.
 ///
-/// It is on because every reader of this description (core, Occipital, Magic Context)
-/// decodes it with llm-runner 0.8.30 or later, which skips a delivery mode it doesn't know
-/// and keeps the rest, so naming `turn_system_cleared` takes no feature away from them.
+/// The core module, app readers and compaction provider all decode this description
+/// with llm-runner 0.8.30 or later. Those versions skip an unknown delivery mode and
+/// keep the rest, so declaring `turn_system_cleared` takes no feature away from them.
 ///
 /// Rollback: with it on, send records store the name `turn_system_cleared`, which a build
 /// before llm-runner 0.8.29 can't decode. A build that ships with it on may roll back only
@@ -546,29 +546,13 @@ pub(crate) const TURN_SYSTEM_CLEARED: bool = true;
 /// the parts the runner knows the host wrote: Claude Code's interrupt markers and image
 /// notes, and on OpenCode 2 a tag that resolves into a native `synthetic` message.
 ///
-/// On, because every reader that quotes or draws a user's words applies the facts, as the
-/// contract's readers-first rule requires: the phone and desktop apps, Occipital, core's
-/// verified words and Magic Context. Off, no read, display row, `tag_read` answer or live
-/// frame carries a host fact, and every reply is byte for byte what it was before the facts
-/// existed. The facts are computed at each read and never stored, so turning it on or off
-/// needs no migration and leaves nothing a rollback build can't read.
+/// Host facts are on because the core module, app readers and compaction provider all
+/// apply them before quoting or displaying a user's words. With host facts off, no read,
+/// display row, `tag_read` answer or live frame carries a host fact, and every reply
+/// matches the bytes from before host facts existed. The facts are computed at each
+/// read and never stored, so switching them off needs no migration and leaves nothing
+/// a rollback build can't read.
 pub(crate) const HOST_PARTS: bool = true;
-
-/// The environment variable that turns [`HOST_PARTS`] on in a test build (one compiled
-/// with the `test-support` feature), for tests that run the module as its own process,
-/// where no test code can set the switch. Set to `1` to turn it on. A shipped build never reads it.
-#[cfg(feature = "test-support")]
-pub(crate) const HOST_PARTS_TEST_ENV: &str = "THALAMUS_TEST_HOST_PARTS";
-
-/// [`HOST_PARTS`] as a new runner applies it: the constant, or on in a test build whose
-/// environment sets [`HOST_PARTS_TEST_ENV`] to `1`.
-fn host_parts_switch() -> bool {
-    #[cfg(feature = "test-support")]
-    if std::env::var_os(HOST_PARTS_TEST_ENV).is_some_and(|value| value == "1") {
-        return true;
-    }
-    HOST_PARTS
-}
 
 /// The delivery list mode OpenCode 2 and Pi turn notes land as: `turn_system_cleared`
 /// when `cleared` (the switch [`TURN_SYSTEM_CLEARED`]), `turn_system` otherwise.
@@ -1089,25 +1073,12 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
         return fork::effort::declared(harness);
     }
     groups_for_harness(harness).contains(&group)
-        && (SEND_PROMOTE_DECLARED || group != groups::SEND_PROMOTE)
 }
 
-/// Whether this build declares `send_promote` and serves `session.promote` (llm-runner
-/// §9.24): every build does, now that the conformance kit's promotion cases pass.
-const SEND_PROMOTE_DECLARED: bool = true;
-
-/// `list`, a host's ops or capability groups, as this build declares them: without
-/// `send_promote` and `session.promote` unless [`SEND_PROMOTE_DECLARED`]. Anything that
-/// tells a caller what the runner supports (its `role.describe`, a conformance adapter)
-/// reads the lists through this.
+/// Copy a host's declared operations or capability groups for `role.describe` or a
+/// conformance adapter.
 pub fn declared(list: &[&'static str]) -> Vec<&'static str> {
-    list.iter()
-        .copied()
-        .filter(|item| {
-            SEND_PROMOTE_DECLARED
-                || (*item != groups::SEND_PROMOTE && *item != ops::SESSION_PROMOTE)
-        })
-        .collect()
+    list.to_vec()
 }
 
 /// [`declared`] as the owned strings `role.describe` takes.
@@ -1993,8 +1964,7 @@ pub struct Runner {
     /// [`TURN_SYSTEM_CLEARED`] as this runner applies it: the constant, unless a unit test
     /// set it otherwise (`Runner::set_turn_system_cleared`).
     turn_system_cleared: std::sync::atomic::AtomicBool,
-    /// [`HOST_PARTS`] as this runner applies it ([`host_parts_switch`]), unless a unit
-    /// test set it otherwise (`Runner::set_host_parts`).
+    /// Defaults to [`HOST_PARTS`]; unit tests can override it with `Runner::set_host_parts`.
     host_parts: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     tool_versions_for_test: std::sync::atomic::AtomicBool,
@@ -2431,7 +2401,7 @@ impl Runner {
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
-            host_parts: std::sync::atomic::AtomicBool::new(host_parts_switch()),
+            host_parts: std::sync::atomic::AtomicBool::new(HOST_PARTS),
             #[cfg(test)]
             tool_versions_for_test: Default::default(),
             submitted: Mutex::default(),

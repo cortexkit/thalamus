@@ -462,7 +462,6 @@ pub(crate) fn rows_reply(rows: &[Value]) -> ForkReply {
 /// Interpret a tool-enabled OpenCode turn using the runner's granted request count.
 /// Its loop can store an error for the refused continuation; that row made no request
 /// and cannot replace reply eight as the answer, or contribute spend to the ask.
-#[allow(dead_code)] // The OpenCode adapter calls this when it adopts fork tools.
 pub(crate) fn rows_reply_for_steps(rows: &[Value], steps: u64) -> ForkReply {
     rows_reply_inner(rows, Some(steps))
 }

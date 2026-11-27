@@ -26,8 +26,8 @@
 //! Pass the tool result back to the model even when the gate refuses the call. This
 //! operation never writes messages or events to the head that supplied the base.
 //!
-//! `Runner::fork_tool_cancel` closes a run stopped by its host. It never waits for
-//! provider withdrawal; an outstanding execute wait wakes and drops any late result.
+//! Closing a run stopped by its host never waits for provider withdrawal. An outstanding
+//! tool wait wakes and drops any late result.
 //! While the ask is in flight, its store record lets a restarted module withdraw the
 //! original calls without redispatching them. Once the answer commits, withdrawal can
 //! still be pending in memory. A second crash can lose that wait, but the gate only
@@ -625,8 +625,6 @@ fn refused_tool() -> Outcome {
 }
 
 impl Runner {
-    // Host adapters configure and use these entry points as they add fork tools.
-    #[allow(dead_code)]
     pub(crate) fn set_fork_tools_on(&self, harness: &str, on: bool) {
         if let Some(host) = self.fork_host(harness) {
             host.forks()
@@ -643,7 +641,6 @@ impl Runner {
         })
     }
 
-    #[allow(dead_code)] // Host adapters supply their own supported provider ids.
     pub(crate) fn fork_tools_description(
         &self,
         harness: &str,
@@ -661,7 +658,7 @@ impl Runner {
 
     /// Remember the first report for a granted step while its run is live. Queue any
     /// host-billed row in the same write, so replay or restart never bills it again.
-    #[allow(dead_code, clippy::too_many_arguments)] // Host adapters adopt the report entry as they add fork tools.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fork_step_report(
         &self,
         harness: &str,
@@ -777,7 +774,6 @@ impl Runner {
         (flight.run_id == run_id).then_some(flight)
     }
 
-    #[allow(dead_code)] // Host adapters pass the generation when they select their base.
     pub(crate) fn fork_tool_base(
         &self,
         harness: &str,
@@ -802,7 +798,7 @@ impl Runner {
         });
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn fork_tool_execute(
         &self,
         harness: &str,
@@ -858,7 +854,8 @@ impl Runner {
         run.wait(fork_id, run_id, &key).await
     }
 
-    #[allow(dead_code)]
+    /// Exercise run-bound close without a host in unit tests.
+    #[cfg(test)]
     pub(crate) fn fork_tool_cancel(&self, harness: &str, fork_id: &str, run_id: &str) -> bool {
         self.fork_run_flight(harness, fork_id, run_id)
             .and_then(|flight| flight.tool_run.get().cloned())

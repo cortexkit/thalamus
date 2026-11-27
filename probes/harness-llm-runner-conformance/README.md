@@ -1,7 +1,6 @@
 # Harness llm-runner private-daemon conformance
 
-`real_runner_conformance` (`tests/live.rs`) runs the
-`cortexkit-role-llm-runner-conformance = 0.18.2` kit against the real
+`real_runner_conformance` (`tests/live.rs`) runs the pinned conformance kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.4.2** server, or, with `KIT_HOST=claude-code`, on real Claude
 Code **2.1.332** (see [Claude Code](#claude-code)), or, with `KIT_HOST=pi`, on real
@@ -174,16 +173,11 @@ KIT_CLEARED_RIDES=1 KIT_CASES=cleared_ride_confirmed_route,cleared_ride_route_sw
 
 ## Host-part cases
 
-The module ships with its host-parts switch off (`runner::HOST_PARTS`), so it serves no
-host facts and the kit's `host_parts_agree_with_display_rows` case reports N/A. A run
-whose environment sets `KIT_HOST_PARTS=1` turns the switch on in this test build: the rig
-passes `THALAMUS_TEST_HOST_PARTS=1` to the module, which only a build with the
-`test-support` feature reads. On OpenCode 2 the switch adds no part facts (its user
-messages carry no per-part host flag, and a native `synthetic` message's role already
-says it is host text), so the case stays N/A there too.
+The module serves host facts by default; run these cases on a host that emits the
+relevant facts.
 
 ```sh
-KIT_HOST_PARTS=1 KIT_CASES=host_parts_agree_with_display_rows,read_display_facts_opt_in_envelope \
+KIT_CASES=host_parts_agree_with_display_rows,read_display_facts_opt_in_envelope \
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 
@@ -358,8 +352,8 @@ OpenCode or daemon:
 
 ## Status
 
-No full-suite result against OpenCode 2.2.3 and kit 0.17.55 is recorded here; run the
-kit before quoting a verdict.
+This probe uses the kit version pinned in `Cargo.toml` (0.18.4). Run the pinned suite
+against the named host before quoting a result.
 
 The workspace's own checks:
 
