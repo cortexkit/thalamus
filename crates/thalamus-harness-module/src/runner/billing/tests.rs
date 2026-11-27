@@ -224,8 +224,11 @@ async fn a_send_relaunching_without_a_handle_publishes_the_appearing_native_id()
     let mut session = f.runner.session(&reference).unwrap().unwrap();
     // The state a session is left in when its host was stopped to apply a changed plan
     // and could not be started again: parked, with no host handle. The next send starts
-    // the host, and the handle it gets is what the declaration must then name.
+    // the host, and the handle it gets is what the declaration must then name. The
+    // launch names no native id either: a known one keeps the declaration naming it
+    // while the session has no handle, so nothing would appear to publish.
     session.host = None;
+    session.launch.native_id = None;
     session.parked = true;
     f.host.forget();
     f.runner
@@ -252,6 +255,7 @@ async fn a_non_send_read_relaunching_without_a_handle_publishes() {
     f.observe(&reference).await;
     let mut session = f.runner.session(&reference).unwrap().unwrap();
     session.host = None;
+    session.launch.native_id = None;
     session.parked = true;
     f.host.forget();
     f.runner
