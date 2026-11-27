@@ -1,0 +1,48 @@
+// Stands in for anthropic-auth's plan-note placement on Pi's scripted loopback route.
+const routing = Symbol.for("cortexkit.routing");
+
+function textOf(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  return content.filter((part) => part?.type === "text").map((part) => part.text).join("");
+}
+
+export default function planNotesAuthStandIn(pi) {
+  const reported = new Set();
+  pi.on("before_provider_request", ({ payload }, { model, sessionManager }) => {
+    if (model?.provider !== "conformance" || !/^script-\d+$/.test(model.id)) return;
+    const session = sessionManager.getSessionId();
+    const handle = globalThis[routing]?.(session);
+    if (!handle) return;
+    const key = `${session}\n${model.id}`;
+    if (!reported.has(key)) {
+      reported.add(key);
+      handle.report({ kind: "plan_notes_supported", model: model.id, supported: true });
+    }
+
+    if (!Array.isArray(payload?.messages)) return;
+    const notes = handle.plan_notes();
+    if (notes.length === 0) return;
+    const entries = sessionManager.getEntries();
+    const after = new Map();
+    for (const { after_user_timestamp, texts } of notes) {
+      const anchor = entries.find(({ type, message }) =>
+        type === "message" && message.role === "user" && message.timestamp === after_user_timestamp);
+      const text = textOf(anchor?.message.content);
+      // Chat Completions has no timestamps. The rig's prompts identify their wire
+      // messages by text; don't place a note after an ambiguous or missing match.
+      const matches = payload.messages.flatMap(({ role, content }, i) =>
+        role === "user" && text && textOf(content)?.includes(text) ? [i] : []);
+      if (matches.length !== 1) {
+        handle.report({ kind: "plan_note_unanchored", after_user_timestamp });
+        continue;
+      }
+      const [index] = matches;
+      const additions = texts.map((content) => ({ role: "system", content }));
+      after.set(index, [...(after.get(index) ?? []), ...additions]);
+    }
+    if (after.size > 0) {
+      return { ...payload, messages: payload.messages.flatMap((message, i) => [message, ...(after.get(i) ?? [])]) };
+    }
+  });
+}

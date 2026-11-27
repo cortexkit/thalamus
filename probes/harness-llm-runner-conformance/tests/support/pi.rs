@@ -60,8 +60,8 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
         .map_err(error)?;
     }
 
-    // All model calls go to the kit's loopback service. The noop package satisfies
-    // the hosted lookup without reading or using anyone's real credentials.
+    // The stand-in places plan notes on the kit's loopback requests without using
+    // real credentials. The hosted lookup expects the anthropic-auth package name.
     let auth = root.join("home/auth/@cortexkit/pi-anthropic-auth");
     let user_agent = root.join("home/.pi/agent");
     private_dir(&auth)?;
@@ -78,7 +78,7 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
     )?;
     std::fs::write(
         auth.join("index.js"),
-        "export default function anthropicAuthStandIn() {}\n",
+        include_str!("pi-plan-notes-auth.mjs"),
     )
     .map_err(error)?;
     // The module refuses a shared agent folder whose auth.json holds anything but
