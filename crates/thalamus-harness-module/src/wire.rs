@@ -2597,8 +2597,15 @@ fn log_refused_send(
         .as_ref()
         .and_then(|detail| detail["field"].as_str())
         .unwrap_or("-");
+    // Some refusals of one field have several causes (a scope with no folder, or a
+    // folder that isn't there); the detail names which, and the caller may not log it.
+    let problem = refusal
+        .detail
+        .as_ref()
+        .and_then(|detail| detail["problem"].as_str())
+        .unwrap_or("-");
     tracing::info!(target: "runner", method, caller = %caller, harness = %binding.identity.harness,
-        session = %binding.identity.session, code = %refusal.code, field,
+        session = %binding.identity.session, code = %refusal.code, field, problem,
         "a send or session start was refused");
 }
 
