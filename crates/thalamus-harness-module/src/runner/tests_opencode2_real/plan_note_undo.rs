@@ -9,15 +9,29 @@ const CORRECTION_PROMPT: &str = "First request after generation 311.";
 pub(super) const LABEL: &str = "plan-note-undo";
 
 async fn refresh(rig: &Rig, binding: &Binding, case: &str, params: Value) -> Value {
+    recorded(
+        rig,
+        binding,
+        "session.refresh",
+        &format!("{case}.refresh"),
+        params,
+    )
+    .await
+}
+
+/// Calls `method` and, when `THALAMUS_STEP_RECORDS_DIR` is set, writes its params and
+/// reply body as `{file}.params.json` and `{file}.reply.json`, so readers of these
+/// replies can be checked against real bytes.
+async fn recorded(rig: &Rig, binding: &Binding, method: &str, file: &str, params: Value) -> Value {
     let params = params.to_string();
-    let body = format!(r#"{{"method":"session.refresh","params":{params}}}"#);
+    let body = format!(r#"{{"method":"{method}","params":{params}}}"#);
     let reply = rig.runner.dispatch(binding, body.as_bytes()).await.unwrap();
     if let Some(out) = std::env::var_os("THALAMUS_STEP_RECORDS_DIR") {
         let out = std::path::Path::new(&out).join(LABEL);
         std::fs::create_dir_all(&out).unwrap();
-        std::fs::write(out.join(format!("{case}.refresh.params.json")), &params).unwrap();
+        std::fs::write(out.join(format!("{file}.params.json")), &params).unwrap();
         std::fs::write(
-            out.join(format!("{case}.refresh.reply.json")),
+            out.join(format!("{file}.reply.json")),
             crate::wire::runner_reply_body(&reply).unwrap(),
         )
         .unwrap();
@@ -164,7 +178,26 @@ async fn real_opencode2_plan_note_undo_preserves_the_request_prefix() {
         panic!("the correction changed the previous request's raw prefix at byte {index}: before {:?}, after {:?}", excerpt(prefix), excerpt(&raw[2]));
     }
 
-    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    // Notes are runner records, never stored messages: the history holds the prompts
+    // and replies only, with no note between them.
+    let history = recorded(
+        &rig,
+        &binding,
+        "session.read",
+        "superseded.read",
+        json!({"from_ordinal": 0}),
+    )
+    .await;
+    assert!(!history.to_string().contains(DROP), "{history}");
+    assert!(!history.to_string().contains(RESTORE), "{history}");
+    let baseline = recorded(
+        &rig,
+        &binding,
+        "session.baseline",
+        "superseded.baseline",
+        json!({}),
+    )
+    .await;
     assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
     assert_eq!(
         baseline["baseline"]["pending"]["generation"], 311,
@@ -187,7 +220,14 @@ async fn real_opencode2_plan_note_undo_preserves_the_request_prefix() {
     let last = requests.last().unwrap();
     assert!(holding(last, DROP).is_empty());
     assert!(holding(last, RESTORE).is_empty());
-    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    let baseline = recorded(
+        &rig,
+        &binding,
+        "session.baseline",
+        "reconciled.baseline",
+        json!({}),
+    )
+    .await;
     assert_eq!(
         baseline["baseline"]["applied_generation"], 311,
         "{baseline}"
