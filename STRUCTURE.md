@@ -30,7 +30,6 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `thalamus-host-supervisor` | The supervisor the module re-executes itself as to launch and own a host process, and the executable pin that keeps host launches working after a deploy replaces the binary. |
 | `thalamus-harness-codex` | Codex app-server protocol and host transport. No module depends on it. |
 | `thalamus-harness-omp` | Oh My Pi launch and RPC transport. No module depends on it. |
-| `thalamus-test-procinfo` | Test helper that reads process owners on macOS. Nothing in the workspace depends on it now. |
 
 Inside `crates/thalamus-harness-module/src/`:
 

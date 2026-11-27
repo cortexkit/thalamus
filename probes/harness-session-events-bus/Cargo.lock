@@ -232,17 +232,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
-name = "cortexkit-agent-identity"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b8e264072301bd39c01c066b7c2b8c1cffd11981ef20aeb1861b3fb3549417e"
-dependencies = [
- "cortexkit-project-identity",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "cortexkit-anthropic-policy"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -394,16 +383,6 @@ name = "cortexkit-paths"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57e7ea934b88f1cd195c79fdeb56bda1a4595252a444eba543689fda561ea7a4"
-
-[[package]]
-name = "cortexkit-project-identity"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d621991ba599532775822fc6a9f8d30c6a042b42027550801578d28c592b6c99"
-dependencies = [
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "cortexkit-rich-ui-syntax"
@@ -2394,7 +2373,6 @@ dependencies = [
  "base64",
  "broca-owner-only",
  "bytes",
- "cortexkit-agent-identity",
  "cortexkit-anthropic-policy",
  "cortexkit-bus-client",
  "cortexkit-bus-naming",
@@ -2404,7 +2382,6 @@ dependencies = [
  "cortexkit-length-refusal",
  "cortexkit-log",
  "cortexkit-paths",
- "cortexkit-project-identity",
  "cortexkit-role-agent-data",
  "cortexkit-role-compaction",
  "cortexkit-role-llm-runner",
