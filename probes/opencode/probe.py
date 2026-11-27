@@ -290,6 +290,15 @@ class Mock(BaseHTTPRequestHandler):
                 {"id": "call_after", "type": "function", "function": {
                     "name": "bash", "arguments": '{"command":"printf AFTER_SUBMIT","description":"Must never run"}'}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "LOAD_TURN" in text and sum(m.get("role") == "tool" for m in messages) < 6:
+            # Six steps with one `bash` call each, then the answer: a worker-shaped turn for
+            # measuring what many such sessions at once cost the server.
+            step = sum(m.get("role") == "tool" for m in messages)
+            answer["choices"][0]["message"] = {"role": "assistant", "content": f"Step {step}.",
+                "tool_calls": [{"id": f"call_load_{step}", "type": "function", "function": {
+                    "name": "bash", "arguments": json.dumps({"command": f"printf LOAD_{step}",
+                        "description": "Print a probe marker"})}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif "TOOL_TURN" in text and not any(m.get("role") == "tool" for m in body.get("messages", [])):
             answer["choices"][0]["message"] = {"role": "assistant", "content": None,
                 "tool_calls": [{"id": "call_probe", "type": "function", "function": {

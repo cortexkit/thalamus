@@ -1098,6 +1098,10 @@ LOCAL_BENCHMARKS = {
     # on an OpenCode 2 head, by window size (100, 500 and 1,000 messages), with OpenCode
     # 2.3.0 in THALAMUS_OPENCODE2_BIN. Release, alone.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_unasked_step_cost_by_window_size",
+    # What many worker-shaped sessions at once cost the shared OpenCode 2 server: its CPU
+    # per model step and the turns' times, at the session counts THALAMUS_LOAD_SESSIONS
+    # lists. Linux (reads /proc), --nocapture, alone.
+    "thalamus-harness-module runner::tests_opencode2_real::load::opencode2_server_cost_by_concurrent_capped_sessions",
     # What each model request's step answer and its compaction part cost on a Pi head
     # through Pi's step route, by the same window sizes. Release mode, --nocapture, alone.
     "thalamus-harness-module pi_head::open::tests::pi_step_compaction_cost_by_window_size",
