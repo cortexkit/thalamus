@@ -17,9 +17,9 @@ shards="${2-6}"
 # smaller statement lets more shards run at once. A shard has peaked at 8.8 GiB at most,
 # and the server lets a job use half as much again as it states.
 memory="${KIT_SHARD_MEMORY_GIB:-10}"
-shard_root="${KIT_SHARD_ROOT:-$HOME/Work/Projects/CortexKit-scratch}"
-subconscious="${KIT_SUBCONSCIOUS_CHECKOUT:-$HOME/Work/Projects/CortexKit/subconscious}"
 here="$(cd "$(dirname "$0")" && pwd -P)"
+shard_root="${KIT_SHARD_ROOT:-$here/../../target/kit-worktrees}"
+subconscious="${KIT_SUBCONSCIOUS_CHECKOUT:-$here/../../../subconscious}"
 helper="$here/kit_shards.py"
 gaps="$here/known-adapter-gaps.txt"
 for executable in git python3 ck; do

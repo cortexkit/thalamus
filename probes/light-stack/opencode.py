@@ -44,11 +44,12 @@ final = 'final' in sys.argv[2:]
 tool_only = 'tool' in sys.argv[2:]
 commands_only = 'commands' in sys.argv[2:]
 followup = final or 'followup' in sys.argv[2:]
-evidence = REPO / ('.cortexkit/internal-docs/investigations/light-stack-opencode-commands.json' if commands_only else
-                  '.cortexkit/internal-docs/investigations/light-stack-opencode-tool.json' if tool_only else
-                  '.cortexkit/internal-docs/investigations/light-stack-opencode-final.json' if final else
-                  '.cortexkit/internal-docs/investigations/light-stack-opencode-followup.json' if followup else
-                   '.cortexkit/internal-docs/investigations/light-stack-opencode-surfaces.json')
+evidence = REPO / 'target/evidence/light-stack' / (
+    'light-stack-opencode-commands.json' if commands_only else
+    'light-stack-opencode-tool.json' if tool_only else
+    'light-stack-opencode-final.json' if final else
+    'light-stack-opencode-followup.json' if followup else 'light-stack-opencode-surfaces.json')
+evidence.parent.mkdir(parents=True, exist_ok=True)
 result: dict[str, Any] = {'help': subprocess.run([binary, '--help'], env=env, cwd=root / 'work', capture_output=True, text=True, timeout=15).stdout,
     'service_help': subprocess.run([binary, 'service', '--help'], env=env, cwd=root / 'work', capture_output=True, text=True, timeout=15).stdout}
 term = Terminal([binary], env, root / 'work', root / 'raw.bin', columns=160 if followup else 120)

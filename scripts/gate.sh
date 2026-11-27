@@ -1,16 +1,16 @@
 #!/bin/bash
-# The serial landing gate: everything CI checks, at one commit. The measured run
-# at 2f934db5c took 27 minutes on a 16-vCPU Linux build server. For parallel jobs
-# with reusable build folders, run scripts/gate-parallel.sh on the development
-# machine instead. Run this script from a clean checkout of exactly the commit:
+# The serial landing gate: everything CI checks, at one commit. For parallel jobs
+# with reusable build folders, run scripts/gate-parallel.sh instead. Run this
+# script from a clean checkout of exactly the commit:
 #   scripts/gate.sh <full sha> <path to a subconscious checkout> [part]
 # Parts: lint, tests (including Cargo-list probes), start-gap, daemon, plugins.
 # Without a part it retains the serial order and LINUX_GATE_OK marker. A selected
 # part prints only GATE_PART_OK <part> <sha>, never the whole-gate marker.
 # The subconscious checkout supplies the test daemon pinned in Cargo.toml's
-# [workspace.metadata.subc-test-daemon]. With ck motor, send it as a sibling:
+# [workspace.metadata.subc-test-daemon]. If you submit the gate with the
+# `ck motor` build-server CLI, pass a checkout of subconscious beside this one:
 #   ck motor run --vcpus 16 --memory 12 --net \
-#     --sibling ~/Work/Projects/CortexKit/subconscious \
+#     --sibling <path to subconscious checkout> \
 #     --cwd <checkout> -- "bash scripts/gate.sh <full sha> ../subconscious"
 # Fast checks run first (formatting, every lockfile, lint), then the Windows check,
 # every workspace unit and integration test, the real-daemon suite, the OpenCode
@@ -47,7 +47,7 @@ cargo clippy --locked -p thalamus-harness-module --tests --features restart-surv
 step "fmt and clippy passed"
 # Thalamus must also build for Windows. These crates check clean for the GNU target,
 # which the build server has installed; the OpenCode, Pi, Claude Code and Codex host
-# crates don't yet (.cortexkit/internal-docs/investigations/windows-portability.md).
+# crates are not covered by this check.
 cargo check --locked --all-targets --target x86_64-pc-windows-gnu \
   -p thalamus-high-water \
   >$T/windows 2>&1 || fail "windows check" $T/windows

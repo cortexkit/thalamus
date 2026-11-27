@@ -16,9 +16,10 @@ from probes.pi.mock_provider import Mock
 root = Path(sys.argv[1]) / 'pi'
 root.mkdir()
 selected = sys.argv[2:]
-evidence = REPO / ('.cortexkit/internal-docs/investigations/light-stack-pi-termination.json' if selected and all('terminate' in x for x in selected) else
-                   '.cortexkit/internal-docs/investigations/light-stack-pi-supplement.json' if selected else
-                   '.cortexkit/internal-docs/investigations/light-stack-pi.json')
+evidence = REPO / 'target/evidence/light-stack' / (
+    'light-stack-pi-termination.json' if selected and all('terminate' in x for x in selected) else
+    'light-stack-pi-supplement.json' if selected else 'light-stack-pi.json')
+evidence.parent.mkdir(parents=True, exist_ok=True)
 server = ThreadingHTTPServer(('127.0.0.1', 0), Mock)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 results = {}

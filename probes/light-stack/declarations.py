@@ -1,7 +1,7 @@
 """Copy installed declarations as numbered, reviewable measurement evidence."""
 from pathlib import Path
 
-out = Path('.cortexkit/internal-docs/investigations/light-stack-declarations.txt')
+out = Path('target/evidence/light-stack/light-stack-declarations.txt')
 out.parent.mkdir(parents=True, exist_ok=True)
 packages = [
     Path('pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent'),

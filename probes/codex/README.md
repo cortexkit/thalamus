@@ -1,6 +1,6 @@
 # Codex CLI 0.144.0 — isolated protocol probes
 
-These are **synthetic protocol measurements, not a real-model evaluation**. No Rust crates change. The design is `.cortexkit/internal-docs/investigations/harness-step3-codex.md` (internal reports are carried separately from Git).
+These are **synthetic protocol measurements, not a real-model evaluation**.
 
 ## Safety and prerequisites
 
@@ -76,7 +76,7 @@ App-server RPC records have `direction: in|out`. Some `in` records (approval rep
 
 ## Measurement boundary
 
-- The gateway fixture really forwards a replacement input array to a second handler, changes the upstream Authorization header and returns its SSE to Codex. Acceptance proves no client-side history checksum blocks the rewrite; it does not establish real provider semantics or MC quality.
+- The gateway fixture really forwards a replacement input array to a second handler, changes the upstream Authorization header and returns its SSE to Codex. Acceptance proves no client-side history checksum blocks the rewrite; it does not establish real provider semantics or compaction quality.
 - No real ChatGPT/API-key authentication, real encrypted-reasoning validation, real model quota, human TUI, T3 Code installation, remote OS migration, managed enterprise policy injection, hooks or third-party plugins were exercised.
 - On the measured worker, native sandbox policy **refused `/bin/ps`**; host escalation was unavailable. `cleanup` truthfully records that limitation. All launched process groups were nevertheless killed/reaped and `killpg(pgid, 0)` returned ESRCH for every owned group. Thus no owned group remains pointing into scratch; a machine-wide command-line census was not obtainable here. On a less restricted host the probe additionally reports processes whose arguments name the private directory.
 - Exported evidence is a frozen observation, not proof of today's installed binary. Rerun the live probe after a Codex upgrade. This is an experimental external protocol and needs a version gate.
@@ -154,7 +154,7 @@ an active daemon log, checks every owned Codex identity is gone after stop,
 checks the operator's Codex config/auth file digests are unchanged, and refuses
 port 9999. No connection to that port is made. The test prints private evidence
 paths; the script retains build/test logs under
-`.cortexkit/internal-docs/investigations/codex-gateway-conformance/` (not `target/`).
+`target/evidence/codex-gateway-conformance/`. Keep those captures private.
 
 The `codex-conformance-*` checks are Mac-only. To prove one of them guards what it
 claims, break the source it covers in a clean worktree with a green baseline:

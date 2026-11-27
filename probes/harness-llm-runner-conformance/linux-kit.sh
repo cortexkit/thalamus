@@ -94,7 +94,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/linux-kit}"
 mkdir -p "$CARGO_TARGET_DIR"
 CARGO_TARGET_DIR="$(cd "$CARGO_TARGET_DIR" && pwd)"
 jobs=${LINUX_KIT_JOBS:-16}
-evidence="${LINUX_KIT_EVIDENCE:-$root/.cortexkit/internal-docs/investigations/linux-kit-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+evidence="${LINUX_KIT_EVIDENCE:-$root/target/evidence/linux-kit-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 mkdir -p "$evidence"
 evidence="$(cd "$evidence" && pwd)"
 export LINUX_KIT_EVIDENCE="$evidence"

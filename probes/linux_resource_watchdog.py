@@ -285,7 +285,7 @@ def guard_entrypoint(entrypoint: str, case: str) -> None:
         return
     if os.environ.get("KIT_RESOURCE_WATCHDOG_PID") == str(os.getppid()):
         return
-    evidence = Path(__file__).resolve().parent.parent / ".cortexkit/internal-docs/investigations"
+    evidence = Path(__file__).resolve().parent.parent / "target/evidence"
     log = evidence / f"linux-resource-{case}-{time.time_ns()}.log"
     os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()),
                              "--log", str(log), "--case", case, "--",

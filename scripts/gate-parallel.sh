@@ -7,5 +7,5 @@ if [[ $# -lt 1 || $# -gt 2 ]]; then
 fi
 here="$(cd "$(dirname "$0")" && pwd -P)"
 exec python3 "$here/gate_parallel.py" "$1" \
-    "${2:-$HOME/Work/Projects/CortexKit/subconscious}" \
-    "${GATE_PART_ROOT:-$HOME/Work/Projects/CortexKit-scratch}"
+    "${2:-$here/../../subconscious}" \
+    "${GATE_PART_ROOT:-$here/../target/gate-worktrees}"

@@ -10,10 +10,10 @@ Run from the repository root on a network-enabled Linux builder with four CPUs:
 npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
 python3 probes/pi-sessions/measure.py \
   --pi "$PWD/pi-extension/thalamus/node_modules/.bin/pi" \
-  --output .cortexkit/internal-docs/investigations/pi-sessions-raw.json
+  --output target/evidence/pi-sessions-raw.json
 python3 probes/pi-sessions/summarize.py \
-  .cortexkit/internal-docs/investigations/pi-sessions-raw.json \
-  .cortexkit/internal-docs/investigations/pi-sessions-evidence.json
+  target/evidence/pi-sessions-raw.json \
+  target/evidence/pi-sessions-evidence.json
 ```
 
 For a narrower chosen-ID persistence measurement, add `--only chosen-ids` to the
@@ -28,6 +28,7 @@ The runner checks that Pi reports version 1.5.0, uses a temporary private HOME,
 agent folders and working directories, and removes its temporary tree on exit. It
 signals only the child PIDs it started. The raw JSON output preserves commands,
 RPC responses, extension observations, model requests and session contents.
+Keep captures from live conversations private.
 
 Measurements cover explicit session paths (including missing parent directories),
 chosen session IDs, startup times, four processes sharing one agent directory,

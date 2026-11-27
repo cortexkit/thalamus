@@ -219,7 +219,7 @@ function report(a, b) {
     + rows.map((r) => `| ${r.join(" | ")} |`).join("\n") + `\n\nChecks: ${JSON.stringify(checks)}\n` };
 }
 
-const out = resolve(option("--out", ".cortexkit/internal-docs/investigations/pi-step-cost"));
+const out = resolve(option("--out", "target/evidence/pi-step-cost"));
 mkdirSync(out, { recursive: true });
 const binary = option("--module-bin") ?? buildModule();
 if (process.argv.includes("--case")) {

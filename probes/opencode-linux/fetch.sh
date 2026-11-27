@@ -26,12 +26,7 @@ case "$version" in
     *) echo "Unsupported OpenCode version: $version" >&2; exit 2 ;;
 esac
 url="https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-$version.tgz"
-if [[ $(uname -s) == Darwin ]]; then
-    default="$HOME/Work/Projects/CortexKit-scratch/opencode-linux-$version"
-else
-    default="$root/target/opencode-linux-$version"
-fi
-destination=${1:-$default}
+destination=${1:-$root/target/opencode-linux-$version}
 mkdir -p "$destination"
 destination="$(cd "$destination" && pwd)"
 stage="$(mktemp -d "$destination/.fetch.XXXXXX")"

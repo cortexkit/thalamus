@@ -2,7 +2,10 @@
 """Pure gate launcher checks: no worktrees, compilers or build-server jobs."""
 
 from contextlib import ExitStack
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +17,33 @@ SHA = "1234567890abcdef1234567890abcdef12345678"
 
 def passing():
     return {part: (f"steps passed\nGATE_PART_OK {part} {SHA}\n", 0) for part in gate.NAMES}
+
+
+class LauncherPaths(unittest.TestCase):
+    def test_defaults_are_relative_to_the_checkout_and_overrides_still_work(self):
+        launcher = Path(__file__).with_name("gate-parallel.sh").resolve()
+        repo = launcher.parent.parent
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            # Capture the launcher arguments without invoking any build-server jobs.
+            python = cwd / "python3"
+            python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            python.chmod(0o700)
+            env = {**os.environ, "PATH": f"{cwd}:{os.defpath}", "HOME": str(cwd)}
+            env.pop("GATE_PART_ROOT", None)
+
+            def launch(args, env):
+                result = subprocess.run(["bash", str(launcher), SHA, *args],
+                                        cwd=cwd, env=env, capture_output=True, text=True, check=True)
+                helper, sha, sibling, root = result.stdout.splitlines()
+                self.assertEqual(Path(helper), launcher.with_name("gate_parallel.py"))
+                self.assertEqual(sha, SHA)
+                return (cwd / sibling).resolve(), (cwd / root).resolve()
+
+            self.assertEqual(launch([], env),
+                             (repo.parent / "subconscious", repo / "target/gate-worktrees"))
+            self.assertEqual(launch(["source checkout"], {**env, "GATE_PART_ROOT": "scratch checkout"}),
+                             (cwd / "source checkout", cwd / "scratch checkout"))
 
 
 class PassLines(unittest.TestCase):

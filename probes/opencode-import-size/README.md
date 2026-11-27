@@ -72,6 +72,3 @@ TMPDIR="$job" python3 -B -m unittest discover \
   -s probes/opencode-import-size -p test_probe.py -v
 cargo fmt --all -- --check
 ```
-
-The full commands, output excerpts, limitations and results are in
-`.cortexkit/internal-docs/investigations/2026-11-13-opencode2-import-size.md`.

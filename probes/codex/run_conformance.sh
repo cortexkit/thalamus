@@ -8,7 +8,7 @@ version="$("$THALAMUS_CODEX_BIN" --version)"
 printf '%s\n' "$version"
 [[ "$version" == 'codex-cli 0.144.0' ]] || { echo 'Refusing a different Codex version' >&2; exit 2; }
 : "${THALAMUS_SUBCONSCIOUS_ROOT:?Set this to a clean checkout at workspace.metadata.subc-test-daemon.rev}"
-out=".cortexkit/internal-docs/investigations/codex-gateway-conformance/$(date +%Y%m%d-%H%M%S)-$$"
+out="target/evidence/codex-gateway-conformance/$(date +%Y%m%d-%H%M%S)-$$"
 mkdir -p "$out"
 cargo --version | tee "$out/toolchain.txt"
 python3 --version | tee -a "$out/toolchain.txt"

@@ -1,7 +1,7 @@
 # Harness session-events private-bus smoke
 
-`session_events::live::tests::private_daemon_publication_smoke` is an opt-in Mac
-test, not a CI job. It uses published `cortexkit-bus-testkit = 0.1.1` to supervise
+`session_events::live::tests::private_daemon_publication_smoke` is an opt-in
+integration test, not a CI job. It uses the published `cortexkit-bus-testkit` to supervise
 ck-bus, a test build of thalamus-harness, and a private scope owner on a private
 NATS server. Every executable is staged by the kit as a `ckdev-*` copy. No
 installed ck-* executable, operator daemon, vault, harness host or provider quota
@@ -23,30 +23,21 @@ can receive duplicate publish attempts. It retrieves the same bytes and digest
 using `events_get` through a daemon-attested owner scope, then checks that an
 unscoped caller receives `event_not_visible`.
 
-## Status
+The daemon supplies its own SQLite storage descriptor to the supervised module,
+as it does in production. The fixture does not supply a descriptor or a storage fallback.
 
-Passes on macOS with cortexkit-bus-testkit 0.1.1, which gives each supervised
-module the daemon's own SQLite storage descriptor, as production does. Verified on
-2026-10-18 with ck-subc and ck-bus built from subconscious
-`668dfbde461d30aa63580dd032c91cf3f1b75f5f` and nats-server 2.15.0 (about 25 s).
-When the workspace's test daemon pin (`[workspace.metadata.subc-test-daemon]` in the
-root `Cargo.toml`) moved to the commit the production 0.36 daemon line and ck-bus
-0.4.7 are built from, it passed on Linux on
-2026-10-19 with ck-subc and ck-bus (0.4.7) built from subconscious
-`481b9d4a8189ae42f4c691fb29bd9d3b464955eb` and nats-server 2.15.0 (about 54 s);
-the Mac command below has not yet been rerun at that commit.
-There is deliberately no fixture-synthesized descriptor or storage fallback.
+## Run the smoke test
 
-## Exact Mac command
-
-From the Thalamus repository root, with NATS >=2.10 on PATH (verified with 2.15.0):
+From the Thalamus repository root, with `nats-server` >= 2.10 on `PATH`, point
+`daemon_checkout` at a checkout of subconscious beside this one or supply your own
+path. Use the revision in the root `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`
+table for both `ck-subc` and `ck-bus`.
 
 ```sh
-SUBC="$HOME/.local/share/cortexkit/thalamus/verification/subc-81f6f4a2"
-test "$(git -C "$SUBC" rev-parse HEAD)" = 81f6f4a22bf0b8c11fde1d0c79d03747442523b5"
-(cd "$SUBC" && cargo build --locked -p subc-core -p ck-bus --bin ck-subc --bin ck-bus -j 4)
-CK_SUBC_BIN="$SUBC/target/debug/ck-subc" \
-CK_BUS_BIN="$SUBC/target/debug/ck-bus" \
+daemon_checkout="$(cd ../subconscious && pwd -P)"
+(cd "$daemon_checkout" && cargo build --locked -p subc-core -p ck-bus --bin ck-subc --bin ck-bus -j 4)
+CK_SUBC_BIN="$daemon_checkout/target/debug/ck-subc" \
+CK_BUS_BIN="$daemon_checkout/target/debug/ck-bus" \
 CK_NATS_SERVER_BIN="$(command -v nats-server)" \
 cargo test --locked --manifest-path probes/harness-session-events-bus/Cargo.toml \
   --test bus session_events::live::tests::private_daemon_publication_smoke \
@@ -62,18 +53,11 @@ from the supervised private generation, never from operator environment input.
 
 ## Dependency isolation and checks
 
-The first attempt added the kit as a module dev-dependency. That introduced older
-wire crates alongside the workspace's wire group; `probes/pin_reachability.py`
-refused the lock/daemon version mismatch. The ignored-test catalogue (which refuses
-unregistered ignored tests) passed. The test was therefore moved here with its own
-workspace and lockfile.
-This workspace links the same wire group as the root workspace, kept level with it
-so the two never disagree: subc-protocol 0.33, subc-client-rs 0.31, subc-control
-0.33, subc-transport 0.14 and subc-os 0.1.16, with the bus testkit at 0.2.0 because
-that is the release built on that group. The kit remains a versioned
-**dev-dependency**, only in this separate package; the harness module is consumed
-by path with the opt-in `test-support` feature. The old transport-only unit smoke
-was removed, not left as a second unregistered ignored test.
+This probe has a separate workspace and lockfile to keep the bus testkit's dependency
+graph out of the production workspace. It uses the same daemon wire crate versions
+as the root workspace; see this probe's `Cargo.toml` and `Cargo.lock` for the current
+pins. The kit is a **dev-dependency**, and the probe consumes the harness module by
+path with the opt-in `test-support` feature.
 
 ```sh
 cargo test --locked --manifest-path probes/harness-session-events-bus/Cargo.toml --no-run

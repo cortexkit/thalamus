@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sys
 
-root = Path('.cortexkit/internal-docs/investigations')
+root = Path('target/evidence/light-stack')
 checks = 0
 
 

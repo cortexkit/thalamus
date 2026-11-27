@@ -281,9 +281,9 @@ after one short job builds the `inventory` example to list all cases. The kit's 
 a run must kill a real process at least once is applied to the jobs together: a job whose
 crash cases are all skipped passes on its other cases, and the launcher requires a crash
 case to have passed in some job.
-It keeps detached checkouts under `${KIT_SHARD_ROOT:-$HOME/Work/Projects/CortexKit-scratch}`
-and uses `${KIT_SUBCONSCIOUS_CHECKOUT:-$HOME/Work/Projects/CortexKit/subconscious}` as
-the daemon source. It prints a fresh local log directory and per-shard results;
+It keeps detached checkouts under `target/kit-worktrees/` (override with `KIT_SHARD_ROOT`).
+The daemon source defaults to a checkout of subconscious beside this one (override
+with `KIT_SUBCONSCIOUS_CHECKOUT`). It prints a fresh local log directory and per-shard results;
 only a passing run ends with `KIT_SHARDS_OK <sha>`. `known-adapter-gaps.txt` records
 the only allowed failures, with reasons; a passing gap must be removed before the
 gate can pass. The pure checks need no build server:
@@ -318,8 +318,9 @@ SKIP and N/A counts, and then runs the module's real tests for the same host
 (`runner::tests_opencode2_real`, or `runner::tests_claude_code_real` with
 `KIT_HOST=claude-code`) serially. Any failed case, missing report or failed
 Cargo command makes it exit nonzero. Reports and logs go under
-`.cortexkit/internal-docs/investigations/linux-kit-<timestamp>-<pid>/`, or
-`LINUX_KIT_EVIDENCE`; copy them out before an ephemeral job is removed.
+`target/evidence/linux-kit-<timestamp>-<pid>/`, or
+`LINUX_KIT_EVIDENCE`; copy them out before an ephemeral job is removed. Do not
+commit captures or logs containing conversation data.
 
 To run a named subset of cases, use `filtered-kit.sh`:
 
@@ -331,9 +332,9 @@ KIT_CASES=attachments_restart_gone,crash_at_Terminal \
 The kit has no case-selection API, so the script extracts the kit crate the lockfile
 pins, checks its checksum and filters only the loop over its cases; case bodies and
 assertions are unchanged. It fetches OpenCode 2.4.2 itself, or Claude Code 2.1.332 with
-`KIT_HOST=claude-code`; set `KIT_SUBCONSCIOUS_SOURCE` to the subconscious repository it
-extracts the daemon from. `KIT_KEEP_LOGS=1` keeps the cases' logs, and each Claude Code
-session folder's launch prompt and session files, under the evidence folder.
+`KIT_HOST=claude-code`. The daemon source defaults to a checkout of subconscious beside
+this one (override with `KIT_SUBCONSCIOUS_SOURCE`). `KIT_KEEP_LOGS=1` keeps the cases'
+logs and each Claude Code session's launch prompt and session files under the evidence folder.
 
 ## Resource watchdog
 

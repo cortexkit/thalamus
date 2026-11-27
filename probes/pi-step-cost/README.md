@@ -4,7 +4,7 @@ Run on **Linux with 4 vCPUs**, from the repository root:
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
-node probes/pi-step-cost/drive.mjs --out .cortexkit/internal-docs/investigations/pi-step-cost
+node probes/pi-step-cost/drive.mjs --out target/evidence/pi-step-cost
 ```
 
 The driver builds the real harness module's test executable in **release** mode

@@ -41,7 +41,7 @@ global Ctrl+G command closes it. Built-in slash completion needs a second Enter
 to execute a selected command. A single Enter after a plugin command with
 arguments executes that command directly.
 
-Evidence is written to `.cortexkit/internal-docs/investigations/light-stack-*`,
+Evidence is written to `target/evidence/light-stack/`,
 a folder git ignores. A build-server job starts from the tracked tree, so it
 neither returns those files nor receives them by itself:
 
@@ -51,7 +51,7 @@ neither returns those files nor receives them by itself:
 - `verify.py` needs every capture present in the job it runs in. To verify
   captures from earlier jobs, copy them into a folder inside
   `probes/light-stack/` that git does not ignore, have the job copy them into
-  its investigations folder before it calls `verify.py`, and delete the local
+   `target/evidence/light-stack/` before it calls `verify.py`, and delete the local
   copies afterwards. Never commit them.
 
 `verify.py` checks the recorded observations; it is not an exhaustive claim
@@ -60,8 +60,7 @@ worktree: each capture holds the password OpenCode generated for the fixture's
 own local service. It is no person's credential, but it has no place in a
 shared file.
 
-The dated report in that directory distinguishes measured results from APIs shown
-only in type declarations, and marks surfaces that were not exercised as unmeasured. A green driver exit means recording completed; it is
-**not** a claim that every interaction was supported. In particular, retain the
-reported TUI slash-completion failure and the manual-compaction refusal: the mock's
-fixed summary did not match OpenCode's required compaction template.
+A green driver exit means recording completed, not that every interaction was
+supported. Type declarations alone do not show whether an interaction works.
+The probe records the terminal UI's slash-completion failure and the manual-compaction
+refusal: the mock's fixed summary did not match OpenCode's required compaction template.

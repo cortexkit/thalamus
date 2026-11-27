@@ -155,12 +155,8 @@ python3 -m unittest discover -s probes/plugin-swap -p 'test_loader_probe.py' -v
 python3 -m py_compile probes/plugin-swap/probe.py probes/plugin-swap/loader_probe.py
 ```
 
-The loader report is
-`.cortexkit/internal-docs/investigations/plugin-loader-rehearsal.md`; raw evidence
-is beside it under `plugin-loader-evidence/`, uncommitted. When returning a remote
-run, archive its output and name that archive in the Agent Foundational Toolkit
-`bash` tool's `return_paths` array. Do not
-commit the private host-state trees or archives.
+For remote runs, copy the evidence you need before the job's scratch directory
+is removed. Do not commit the private host-state trees or archives.
 
 ## Cases
 
@@ -231,13 +227,8 @@ runner, compaction service, billing, outage recovery or provider authentication.
 - `pi/journal.jsonl`: final journal. Before/after byte length and SHA-256 are
   recorded around each reload, while a mid-turn model response is still held.
 
-When running remotely through AFT's `bash` tool, list the evidence filenames in
-that call's `return_paths` array; the remote job does not copy its runtime
-directories back automatically. Keep
-reports and evidence under `.cortexkit/internal-docs/investigations/`, uncommitted,
-and never commit generated `probe-results/` trees (they include runtime state).
-The investigation report is
-`.cortexkit/internal-docs/investigations/plugin-swap-in-place.md`.
+Keep reports and evidence in an ignored directory, for example `target/evidence/`.
+Never commit generated `probe-results/` trees; they include runtime state.
 
 `PROBE_COMPLETED` means the script observed all cases and cleaned up. It does
 **not** mean the hosts successfully hot-swapped, that a turn succeeded, or that a

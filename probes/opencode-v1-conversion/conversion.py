@@ -164,7 +164,7 @@ class Session:
 
     def user(self, kind="plain"):
         ms = self.tick()
-        data = {"role": "user", "time": {"created": ms}, "agent": "Alfonso",
+        data = {"role": "user", "time": {"created": ms}, "agent": "example-agent",
                 "model": {"providerID": "anthropic", "modelID": "claude-opus-5-5", "variant": "max"}}
         if kind == "plain" and self.rng.random() < 0.66:
             data["system"] = self.body(800, 2200)
@@ -240,8 +240,8 @@ class Session:
         done = ms + r.randint(500, 60_000)
         tokens = self.tokens()
         data = {"role": "assistant", "time": {"created": ms}, "parentID": parent,
-                "modelID": "claude-opus-5-5", "providerID": "anthropic", "mode": "Alfonso",
-                "agent": "Alfonso", "path": {"cwd": PROJECT_DIR, "root": PROJECT_DIR}, "cost": 0,
+                "modelID": "claude-opus-5-5", "providerID": "anthropic", "mode": "example-agent",
+                "agent": "example-agent", "path": {"cwd": PROJECT_DIR, "root": PROJECT_DIR}, "cost": 0,
                 "tokens": tokens, "variant": "max"}
         if kind in ("summary", "summary-unfinished"):
             data.update(mode="compaction", agent="compaction", summary=True)

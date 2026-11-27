@@ -109,7 +109,7 @@ with open(sys.argv[1], 'rb') as source:
     print(tomllib.load(source)['workspace']['metadata']['subc-test-daemon']['rev'])
 PY
 )"
-source_repository="${KIT_SUBCONSCIOUS_SOURCE:-$HOME/Work/Projects/CortexKit/subconscious}"
+source_repository="${KIT_SUBCONSCIOUS_SOURCE:-$root/../subconscious}"
 git -C "$source_repository" archive "$pin" | gzip > "$work/sub.tar.gz"
 git -C "$source_repository" cat-file commit "$pin" > "$work/sub.commit"
 bash "$root/scripts/extract-pinned-tree.sh" "$work/sub.tar.gz" "$work/sub.commit" "$work/sub" "$pin"

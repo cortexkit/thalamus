@@ -76,24 +76,22 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
   for a host: that host's crate.
 - **A public contract change**: its document in `docs/` and its pinned test together,
   for example `tests/llm_runner_vectors.rs`.
-- **Internal design notes**: `.cortexkit/internal-docs/`, which git ignores. Public
-  docs never link there.
+- Public documentation must be understandable without access to internal notes.
 
 ## Gates
 
-### The landing gate
+### Maintainer landing checks
 
-From the development machine (the launcher compiles nothing locally):
+The parallel launcher prepares and submits build-server jobs; it compiles nothing locally:
 
 ```sh
 scripts/gate-parallel.sh <full commit sha> [path to a subconscious checkout]
 ```
 
-The sibling defaults to `~/Work/Projects/CortexKit/subconscious`, holding the daemon
+The default is a checkout of subconscious beside this one. It must contain the daemon
 commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`. Five Linux jobs
-reuse detached worktrees at
-`${GATE_PART_ROOT:-$HOME/Work/Projects/CortexKit-scratch}/thalamus-gatepart-<part>` so
-build outputs stay warm; the launcher preflights every destination and the sibling root
+reuse detached worktrees under `target/gate-worktrees/` (override with `GATE_PART_ROOT`)
+so build outputs stay warm. The launcher checks every destination and the daemon checkout
 before changing any checkout.
 
 | Part | Checks | vCPUs | Memory (GiB) | Network |
@@ -119,18 +117,17 @@ npm typechecks and `node --test` suites, repository probes (`ckdev_test_names.py
 suites in `ci.yml`. `probes/pin_reachability.py` fetches from GitHub, so run it where
 the network is reachable.
 
-### The conformance kit
+### Maintainer conformance checks
 
-A build is placed on a computer only after
-`KIT_LOADER=1 KIT_OPENCODE_VERSION=2.4.2 probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha>`
-printed `KIT_SHARDS_OK <sha> loader=on opencode=2.4.2` for its commit. It runs every case
+To run the pinned OpenCode 2 conformance checks for a release candidate, use
+`KIT_LOADER=1 KIT_OPENCODE_VERSION=2.4.2 probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha>`.
+On success it prints `KIT_SHARDS_OK <sha> loader=on opencode=2.4.2`. It runs every case
 of the pinned llm-runner conformance kit against a real OpenCode 2 under a real daemon,
 with the OpenCode plugin behind its loader as production runs it, split over parallel
 build-server jobs, and passes only when every case ran once, each failure is listed in
 `known-adapter-gaps.txt` and the module never exited abnormally. Without
 `KIT_OPENCODE_VERSION` the shards fetch OpenCode 2.4.2, the version the live server
-runs. OpenCode 2.4.1 remains accepted for rollback. Run it on the development machine;
-it submits its jobs itself, about half an hour.
+runs. OpenCode 2.4.1 remains accepted for rollback. The launcher submits its own jobs.
 
 ### CI
 
