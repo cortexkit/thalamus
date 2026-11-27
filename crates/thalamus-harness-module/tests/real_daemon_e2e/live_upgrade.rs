@@ -186,9 +186,13 @@ async fn registered_pid(path: &Path) -> u32 {
 }
 
 /// The last lines of every log the daemon and the module wrote under `data`, for a
-/// failure that needs to show what the module was doing.
-fn log_tails(data: &Path) -> String {
-    [
+/// failure that needs to show what the module was doing, and on Linux the state of every
+/// process started from an executable under `root` (the daemon and the module): whether
+/// each thread runs, sleeps, or waits on the disk (`State`), and the kernel function it
+/// waits in (`wchan`). A thread waiting on the disk under memory pressure and one waiting
+/// on a socket for an answer look the same in the logs; this tells them apart.
+fn log_tails(root: &Path, data: &Path) -> String {
+    let mut text = [
         data.join("cortexkit/run/logs"),
         data.join("cortexkit").join(MODULE_ID).join("logs"),
     ]
@@ -203,10 +207,64 @@ fn log_tails(data: &Path) -> String {
         Some(format!("== {}\n{tail}", entry.path().display()))
     })
     .collect::<Vec<_>>()
-    .join("\n")
+    .join("\n");
+    if cfg!(target_os = "linux") {
+        text.push_str(&process_states(root));
+    }
+    text
 }
 
-async fn baseline(path: &Path, evidence: &Path, data: &Path) -> Value {
+/// Linux only: see [`log_tails`].
+fn process_states(root: &Path) -> String {
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let mut out = format!(
+        "\n== machine\nloadavg {}{}",
+        read("/proc/loadavg".into()),
+        read("/proc/meminfo".into())
+            .lines()
+            .filter(|line| line.starts_with("MemAvailable") || line.starts_with("SwapFree"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for proc in procs.filter_map(Result::ok) {
+        let dir = proc.path();
+        let Ok(exe) = std::fs::read_link(dir.join("exe")) else {
+            continue;
+        };
+        if !exe.starts_with(root) {
+            continue;
+        }
+        out.push_str(&format!(
+            "\n== process {} {}\n",
+            proc.file_name().to_string_lossy(),
+            exe.display()
+        ));
+        let Ok(tasks) = std::fs::read_dir(dir.join("task")) else {
+            continue;
+        };
+        for task in tasks.filter_map(Result::ok) {
+            let task = task.path();
+            let state = read(task.join("status"))
+                .lines()
+                .find(|line| line.starts_with("State:"))
+                .unwrap_or_default()
+                .to_owned();
+            out.push_str(&format!(
+                "{} {} {} wchan={}\n",
+                task.file_name().unwrap_or_default().to_string_lossy(),
+                read(task.join("comm")).trim(),
+                state,
+                read(task.join("wchan")).trim()
+            ));
+        }
+    }
+    out
+}
+
+async fn baseline(path: &Path, evidence: &Path, root: &Path, data: &Path) -> Value {
     let core = wait_json(evidence, |body| {
         body["consumer_identity"]["launch_nonce"].is_string()
     })
@@ -216,7 +274,7 @@ async fn baseline(path: &Path, evidence: &Path, data: &Path) -> Value {
     let route = route_open(&mut client, &mut corr, json!({
         "op":"route.open", "target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },
         "identity":BindIdentity::new("opencode2", SESSION), "consumer_identity":core["consumer_identity"],
-    }), Instant::now()+Duration::from_secs(60)).await.unwrap_or_else(|error| panic!("{error}\n{}", log_tails(data)));
+    }), Instant::now()+Duration::from_secs(60)).await.unwrap_or_else(|error| panic!("{error}\n{}", log_tails(root, data)));
     let channel = route["route_channel"].as_u64().unwrap() as u16;
     let epoch = route["route_epoch"].as_u64().unwrap() as u32;
     let (ty, described) = rpc_frame(
@@ -352,7 +410,7 @@ async fn in_place_upgrade(carry_containment: bool) {
         ),
         "the pinned daemon did not publish a local Unix endpoint"
     );
-    let initial = baseline(&connection_path, &core_evidence, &data).await;
+    let initial = baseline(&connection_path, &core_evidence, root, &data).await;
     let pid = registered_pid(&connection_path).await;
     let before = read_identity(pid).unwrap().unwrap();
 
@@ -424,7 +482,7 @@ async fn in_place_upgrade(carry_containment: bool) {
     assert_eq!(registered_pid(&connection_path).await, pid);
     assert_eq!(read_identity(pid).unwrap(), Some(before));
     assert_eq!(
-        baseline(&connection_path, &core_evidence, &data).await,
+        baseline(&connection_path, &core_evidence, root, &data).await,
         initial
     );
 
