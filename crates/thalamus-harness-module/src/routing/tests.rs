@@ -3830,6 +3830,33 @@ fn a_rate_limit_ending_a_run_is_timed_like_any_transient_failure() {
     assert_eq!(RunEnd::default().rate_limit_until(), None);
 }
 
+/// A run ended by routing's own refusal, relayed by the sign-in plugin as the run's error
+/// (its capacity wait gave up on `concurrency_full`, or every account was fenced), fences
+/// no account: neither as a backoff nor as an unreported rate limit. On 27 Nov 2026 such
+/// endings were relayed as `transient_backoff` and fenced the one OpenCode Go key for
+/// every runner, which ended the other capped runs the same way.
+#[test]
+fn a_run_ended_by_a_routing_refusal_fences_no_account() {
+    let ended = |error: Value| RunEnd {
+        state: "error".into(),
+        error: Some(error),
+        ended_at_ms: Some(10_000),
+    };
+    for error in [
+        json!({"class": "transient", "message": "m", "provider_code": "concurrency_full",
+            "routing_code": "no_route", "resets_at_ms": 20_000}),
+        json!({"class": "transient", "message": "m", "provider_code": "account_limit_exhausted",
+            "routing_code": "account_pool_exhausted", "retry_after_secs": 4.0}),
+    ] {
+        assert_eq!(ended(error.clone()).backoff_until(), None, "{error}");
+        assert_eq!(ended(error.clone()).rate_limit_until(), None, "{error}");
+    }
+    // The same provider failure without a routing code still backs the account off.
+    let provider = json!({"class": "transient", "message": "m", "provider_code": "server_error",
+        "status": 503, "routing_code": null});
+    assert_eq!(ended(provider).backoff_until(), Some(15_000));
+}
+
 /// Which run endings count as the provider refusing the run's credential, for the run
 /// errors both hosts write: Claude Code's `auth_required` from a 401 or 403 on its
 /// `result`, and OpenCode 2's from its `provider.auth` type, with or without a status.

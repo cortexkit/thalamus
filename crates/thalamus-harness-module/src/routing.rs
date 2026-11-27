@@ -375,13 +375,21 @@ impl RunEnd {
         self.wait_over(&error)
     }
 
-    /// The run's error, when the run ended on a transient provider failure.
+    /// The run's error, when the run ended on a transient provider failure. An error that
+    /// names a `routing_code` is routing's own refusal relayed to the run (no capacity,
+    /// every account fenced): the provider never answered, and routing already knows, so
+    /// it isn't reported back as the account's failure. Reporting it would fence the
+    /// account for every runner on routing's own refusal, and each run that refusal ended
+    /// would fence it again.
     fn transient(&self) -> Option<cortexkit_role_llm_runner::run::RunError> {
         if self.state != "error" {
             return None;
         }
-        let error: cortexkit_role_llm_runner::run::RunError =
-            serde_json::from_value(self.error.clone()?).ok()?;
+        let raw = self.error.clone()?;
+        if raw.get("routing_code").is_some_and(|code| !code.is_null()) {
+            return None;
+        }
+        let error: cortexkit_role_llm_runner::run::RunError = serde_json::from_value(raw).ok()?;
         (error.class == "transient").then_some(error)
     }
 
