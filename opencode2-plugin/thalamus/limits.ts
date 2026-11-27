@@ -5,8 +5,9 @@ import type { SessionContext } from "./host.ts";
 // The runner's documented default, for a request OpenCode sends with no cap of its own.
 // OpenCode fills `maxTokens` from the model's catalog output limit for most drivers; its
 // OpenAI Responses drivers leave the member out, and the model would then write until the
-// provider's own limit. Every Responses model in OpenCode 2.4.1's catalog allows at least
-// this many output tokens.
+// provider's own limit. Every Responses model the shared server lists for the providers it
+// enables (OpenAI, OpenCode and OpenCode Go: 112 models on OpenCode 2.4.2, the smallest
+// limit 128,000) allows at least this many output tokens.
 export const DEFAULT_MAX_OUTPUT_TOKENS = 32_000;
 
 type Options = SessionContext["options"];
