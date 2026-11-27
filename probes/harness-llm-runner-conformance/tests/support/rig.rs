@@ -2925,9 +2925,9 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<bool, HarnessError> {
         native::retention_deletion_finished(&handle.root, session)
     }
-    /// Thalamus's one op outside the role is `session.export`, which serves the
-    /// session's whole history as a file for a move; it names the session by its
-    /// reference and nothing else.
+    /// Thalamus's `session.export` is not an llm-runner contract op, so the kit can't
+    /// build its request: it serves the session's whole history as a file for a move
+    /// and names the session by its reference and nothing else.
     fn retention_probe_params(
         &self,
         session: &str,
