@@ -218,18 +218,10 @@ thread_local! {
         body_rows: 0, body_bytes: 0, written_rows: 0, written_bytes: 0,
         rebuild_rows: 0, vm_steps: 0, projection_writes: 0, media_rows: 0, media_bytes: 0,
     }) };
-    /// Ordinals of the entry bodies read, in read order, so a test can name the entries
-    /// an operation visited outside the range it served.
-    static VISITED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 #[cfg(test)]
 pub(crate) fn take_visits() -> Visits {
-    VISITED.with(|visited| visited.borrow_mut().clear());
     VISITS.replace(Visits::default())
-}
-#[cfg(test)]
-pub(crate) fn take_visited() -> Vec<u64> {
-    VISITED.with(|visited| std::mem::take(&mut *visited.borrow_mut()))
 }
 #[cfg(test)]
 pub(super) fn visit(f: impl FnOnce(&mut Visits)) {
@@ -271,14 +263,10 @@ pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
     let raw: Option<String> = row.get(2)?;
     let raw = raw.unwrap_or_default();
     #[cfg(test)]
-    {
-        visit(|v| {
-            v.body_rows += 1;
-            v.body_bytes += raw.len();
-        });
-        let ordinal: u64 = row.get(0)?;
-        VISITED.with(|visited| visited.borrow_mut().push(ordinal));
-    }
+    visit(|v| {
+        v.body_rows += 1;
+        v.body_bytes += raw.len();
+    });
     // Corrupt rows must not become fabricated empty messages.
     if !raw.is_empty() {
         serde_json::from_str::<Box<RawValue>>(&raw)
