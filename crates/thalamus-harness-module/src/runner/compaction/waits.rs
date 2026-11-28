@@ -91,6 +91,10 @@ impl Route for OrderedRide {
         self.inner.provides(capability).await
     }
 
+    async fn provides_omitted_parts(&self) -> Result<bool, String> {
+        self.inner.provides_omitted_parts().await
+    }
+
     async fn notices_before_ride(&self) -> bool {
         match self.runner.upgrade() {
             Some(runner) => runner.notices_before_ride(&self.session_ref).await,
@@ -147,5 +151,9 @@ impl Route for Timed {
 
     async fn provides(&self, capability: &str) -> Result<bool, String> {
         self.inner.provides(capability).await
+    }
+
+    async fn provides_omitted_parts(&self) -> Result<bool, String> {
+        self.inner.provides_omitted_parts().await
     }
 }

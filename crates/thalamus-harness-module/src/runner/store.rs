@@ -1524,6 +1524,8 @@ impl Store {
         payer_queue::enable(&store)?;
         signed_floor::enable(&store)?;
         message_numbers::enable(&store)?;
+        crate::neutral::store::open_views(&store)?;
+        crate::neutral::store::open_omissions(&store)?;
         number_fill::enable(&store)?;
         number_unknown::enable(&store)?;
         // A late chain may have created a table the earlier fence pass skipped.

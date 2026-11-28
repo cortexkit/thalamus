@@ -197,9 +197,7 @@ impl EntryCodec for OpenCode2 {
     /// The stored row is the message as OpenCode 2's HTTP API serves it, the row its
     /// compaction mapping reads.
     fn numbered_parts(&self, value: &Value, _mid: &str, _written_at: u64) -> Option<u64> {
-        let known = crate::neutral::Known::default();
-        let entry = crate::neutral::opencode2::entry(0, value, 1, &known).ok()?;
-        Some(entry.as_ref().map_or(0, crate::neutral::numbered_parts))
+        count_numbered_parts(value, &crate::neutral::Known::default())
     }
 
     /// An OpenCode 2 tool item, by its `state.status`. OpenCode 2 finishes a reply only
@@ -296,6 +294,11 @@ impl EntryCodec for OpenCode2 {
             .collect();
         Ok((described, stored, media))
     }
+}
+
+pub(crate) fn count_numbered_parts(value: &Value, known: &crate::neutral::Known) -> Option<u64> {
+    let entry = crate::neutral::opencode2::entry(0, value, 1, known).ok()?;
+    Some(entry.as_ref().map_or(0, crate::neutral::numbered_parts))
 }
 
 fn incomplete_input(item: &Value) -> bool {

@@ -425,13 +425,17 @@ fn at<'a>(entries: &'a [Entry], sent: &Cursor) -> Option<&'a Entry> {
 /// Whether `entry` holds a tool call that could still change: one not yet completed,
 /// failed or denied, which a view may not cut either.
 fn may_change(entry: &Entry) -> bool {
-    entry.parts.iter().any(|part| match &part.body {
-        PartBody::Tool(tool) => !matches!(
-            tool.status,
-            ToolStatus::Completed | ToolStatus::Error | ToolStatus::Denied
-        ),
-        _ => false,
-    })
+    entry
+        .parts
+        .iter()
+        .filter(|part| !part.omitted)
+        .any(|part| match &part.body {
+            PartBody::Tool(tool) => !matches!(
+                tool.status,
+                ToolStatus::Completed | ToolStatus::Error | ToolStatus::Denied
+            ),
+            _ => false,
+        })
 }
 
 /// When even the bare suffix can't fit, the provider reads it itself. Don't map or

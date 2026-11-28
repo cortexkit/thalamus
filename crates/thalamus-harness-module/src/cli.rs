@@ -357,6 +357,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             last(crate::neutral::store::NUMBERS_MIGRATIONS),
         ),
         (
+            crate::neutral::store::OMISSIONS_NAMESPACE,
+            last(crate::neutral::store::OMISSIONS_MIGRATIONS),
+        ),
+        (
             crate::neutral::store::REPLY_VIEW_NAMESPACE,
             last(crate::neutral::store::REPLY_VIEW_MIGRATIONS),
         ),
@@ -536,6 +540,7 @@ mod tests {
                     ("runner_output_ref_index", 1_u32),
                     ("runner_output_refs", 1_u32),
                     ("runner_part_numbers", 1_u32),
+                    ("runner_part_omissions", 1_u32),
                     ("runner_payer_queue", 1_u32),
                     ("runner_provider_notice_keys", 1_u32),
                     ("runner_reply_view", 1_u32),

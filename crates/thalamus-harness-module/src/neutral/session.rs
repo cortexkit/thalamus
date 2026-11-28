@@ -79,6 +79,7 @@ use super::views::{
 
 pub mod fill;
 pub mod mapped;
+mod omitted;
 pub mod prompt_view;
 pub mod timing;
 use fill::StepFills;
@@ -451,6 +452,7 @@ pub struct Compaction {
     /// the declaration at every Setup, and a session set up by an earlier process is set
     /// up again before its provider reads.
     numbers_unknown: Mutex<HashMap<String, bool>>,
+    omitted: omitted::Declarations,
     /// Told a session's ref just before a Setup or a ride goes to its provider, which then
     /// reads the session's history: the background fill that writes the part numbers of
     /// a session's old messages ([`crate::runner::compaction::number_fill`]) takes that
@@ -489,6 +491,7 @@ impl Compaction {
             host_parts: Mutex::new(HashMap::new()),
             host_frames: Mutex::new(HashMap::new()),
             numbers_unknown: Mutex::new(HashMap::new()),
+            omitted: Default::default(),
             provider_reads: std::sync::RwLock::new(None),
             wakes: Mutex::new(HashSet::new()),
             dropped_applied_views: std::sync::atomic::AtomicU64::new(0),
@@ -732,6 +735,7 @@ impl Compaction {
             .expect("statement stamps")
             .remove(session_ref);
         self.setups.lock().expect("setups").remove(session_ref);
+        self.omitted.forget(session_ref);
         self.store.erase(session_ref).map_err(|e| e.to_string())?;
         self.store
             .raise_history_floor(session_ref, served.saturating_add(1))
@@ -841,7 +845,9 @@ impl Compaction {
             )
             .await
             .unwrap_or(false);
-        let named = Named::of(entries);
+        let omission_setup = self.omitted.token(session_ref);
+        let omitted_parts = self.omitted.project(session_ref, entries);
+        let named = Named::of(&omitted_parts);
         let newest = named.newest().cloned();
         let (applied, statement_seq) = {
             let _guard = self.lock(session_ref).lock_owned().await;
@@ -943,6 +949,10 @@ impl Compaction {
             }
         }
         self.save(session_ref, &mut stored)?;
+        if let Some(token) = omission_setup {
+            self.omitted
+                .complete(session_ref, token, outcome == SetupOutcome::Ready);
+        }
         Ok(outcome)
     }
 
@@ -1726,6 +1736,7 @@ impl Compaction {
                 super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
             let entries =
                 super::host_frames_as_declared(entries, self.host_frames_declared(session_ref));
+            let entries = self.omitted.project(session_ref, &entries);
             // A provider refused a read to ask again later is owed one notice once the
             // runner can answer it, even when nothing changed ([`Self::wake`]).
             let wake = self.wakes.lock().expect("wakes").contains(session_ref);
@@ -1742,7 +1753,22 @@ impl Compaction {
                 self.wakes.lock().expect("wakes").remove(session_ref);
             }
             // Suppressing a redundant write also settles its stored obligation.
-            if notice.is_some() || was_dirty != stored.outbox.dirty {
+            if let Some(notice) = notice
+                .as_ref()
+                .filter(|_| facts.harness == crate::opencode2::HARNESS)
+            {
+                let observations = self.omission_observations(session_ref, &notice.entries);
+                self.store
+                    .save_omissions(
+                        session_ref,
+                        &mut stored,
+                        super::store::OmissionWrite {
+                            parts: &observations,
+                            reseed: None,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+            } else if notice.is_some() || was_dirty != stored.outbox.dirty {
                 self.save(session_ref, &mut stored)?;
             }
             let Some(mut notice) = notice else {
@@ -2655,6 +2681,7 @@ impl Compaction {
         let entries = super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
         let entries =
             super::host_frames_as_declared(entries, self.host_frames_declared(session_ref));
+        let entries = self.omitted.project(session_ref, &entries);
         let Some(served) = super::serve::serve(
             caller,
             method,
@@ -2680,6 +2707,17 @@ impl Compaction {
             // An accepted view is saved before the answer goes out, so a restart can't
             // lose a view the provider was told was accepted.
             self.save(session_ref, &mut stored)
+                .map_err(|e| Refusal::new("internal", e, None))?;
+        }
+        if facts.harness == crate::opencode2::HARNESS
+            && method == cortexkit_role_compaction::ops::SESSION_ENTRIES
+            && self.omitted.declared(session_ref).is_some()
+        {
+            let page = serde_json::from_value::<cortexkit_role_compaction::read::ReadPage>(
+                served.answer.clone(),
+            )
+            .map_err(|e| Refusal::new("internal", e.to_string(), None))?;
+            self.observe_omission_parts(session_ref, &page.entries)
                 .map_err(|e| Refusal::new("internal", e, None))?;
         }
         Ok(Some(served.answer))

@@ -1,6 +1,8 @@
 //! A killed server's partial reply must not block a session's later messages.
 use super::*;
 
+mod omitted_parts;
+
 fn rows(rig: &Rig, native: &str) -> Vec<Value> {
     server_api(
         rig,

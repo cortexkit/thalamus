@@ -17,6 +17,8 @@ use crate::neutral::rides::Before;
 use crate::neutral::store::CompactionStore;
 use crate::neutral::{number, opencode2, Known};
 
+mod omitted_parts;
+
 /// A route that answers each method from its own queue, repeating the last answer, and
 /// records every call in order.
 #[derive(Default)]

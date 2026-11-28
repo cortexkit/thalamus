@@ -599,15 +599,36 @@ impl Runner {
             .unwrap()
             .extend(entries.iter().map(|entry| entry.ordinal));
         let mut counts = Vec::with_capacity(entries.len());
+        let known = if let Some(compaction) = self
+            .compaction()
+            .filter(|_| session.harness == crate::opencode2::HARNESS)
+        {
+            let mids: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.role == "assistant")
+                .map(|entry| entry.mid.as_str())
+                .collect();
+            crate::neutral::Known {
+                omitted: compaction.sessions.recorded_omissions(session_ref, &mids)?,
+                ..Default::default()
+            }
+        } else {
+            crate::neutral::Known::default()
+        };
         for entry in entries {
             let count = if entry.origin == "host" {
                 let value: serde_json::Value = serde_json::from_str(&entry.raw)
                     .map_err(|_| "a message the fill counts isn't JSON".to_owned())?;
-                codec
-                    .numbered_parts(&value, &entry.mid, entry.written_at)
-                    .ok_or_else(|| {
-                        format!("message {} can't be mapped to count its parts", entry.mid)
-                    })?
+                let count = if known.omitted.contains_key(&entry.mid) {
+                    crate::runner::store::entry_codec::opencode2::count_numbered_parts(
+                        &value, &known,
+                    )
+                } else {
+                    codec.numbered_parts(&value, &entry.mid, entry.written_at)
+                };
+                count.ok_or_else(|| {
+                    format!("message {} can't be mapped to count its parts", entry.mid)
+                })?
             } else {
                 0
             };

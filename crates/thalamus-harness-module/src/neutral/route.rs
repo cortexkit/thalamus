@@ -26,7 +26,7 @@ use super::provider::{CallError, Route};
 /// use; a failed connection is tried again on the next call.
 pub struct Routes {
     connection_file: PathBuf,
-    catalog: Arc<dyn crate::native_tools::Provider>,
+    catalog: Arc<crate::native_tools::SubcProvider>,
     consumer: tokio::sync::OnceCell<Arc<SubcConsumer>>,
     upgrade: Arc<Upgrade>,
 }
@@ -239,12 +239,34 @@ impl Route for ProviderRoute {
 
     /// Reads the watch-maintained daemon catalog, shared by this connection's sessions.
     async fn provides(&self, capability: &str) -> Result<bool, String> {
+        use crate::native_tools::Provider as _;
         self.routes
             .catalog
             .modules_providing(capability)
             .await
             .map(|modules| modules.contains(&self.provider))
             .map_err(|outcome| format!("the daemon's catalog is unreadable: {outcome:?}"))
+    }
+
+    async fn provides_omitted_parts(&self) -> Result<bool, String> {
+        let catalog = self
+            .routes
+            .catalog
+            .catalog()
+            .await
+            .map_err(|outcome| format!("the daemon's catalog is unreadable: {outcome:?}"))?;
+        let module = catalog["modules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|module| module["module_id"].as_str() == Some(self.provider.as_str()));
+        let provided = module.and_then(|module| module["capabilities"]["provides"].as_array());
+        let provided: Vec<_> = provided
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect();
+        Ok(cortexkit_role_compaction::provides_omitted_parts(&provided))
     }
 }
 

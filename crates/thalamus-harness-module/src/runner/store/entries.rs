@@ -1311,7 +1311,7 @@ impl Tx<'_> {
         let mut last = catalog.last_mid.as_deref();
         // The highest part number given through the message before each one stored here,
         // which its own numbers follow (`message_numbers`).
-        let mut through = self.numbers_through(start.saturating_sub(1), last)?;
+        let mut through = self.numbers_before_append(start.saturating_sub(1), last)?;
         for (offset, input) in inputs.iter().enumerate() {
             if input.raw.len() > MAX_ENTRY_BYTES {
                 return Err(refusal(EntryError::StorageTooLarge {
@@ -1389,7 +1389,12 @@ impl Tx<'_> {
             // An entry the runner wrote itself is no message of the host's transcript, so
             // none of its parts is numbered.
             let counted = if input.origin == "host" {
-                codec.numbered_parts(decoded[offset].value, input.mid, input.written_at)
+                self.count_numbered_parts(
+                    codec,
+                    decoded[offset].value,
+                    input.mid,
+                    input.written_at,
+                )?
             } else {
                 Some(0)
             };

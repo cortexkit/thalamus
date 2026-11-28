@@ -68,6 +68,11 @@ pub trait Route: Send + Sync {
     async fn provides(&self, _capability: &str) -> Result<bool, String> {
         Ok(false)
     }
+
+    async fn provides_omitted_parts(&self) -> Result<bool, String> {
+        self.provides(cortexkit_role_compaction::COMPACTION_OMITTED_PARTS_PROVIDES)
+            .await
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

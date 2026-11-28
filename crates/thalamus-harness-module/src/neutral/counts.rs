@@ -128,10 +128,14 @@ impl Counting<'_> {
     pub fn add(&self, full: &Entry, formed: &mut Entry) {
         let counted = self.cache.counted(&self.family, full);
         for (part, counts) in formed.parts.iter_mut().zip(&counted.parts) {
-            part.tokens = counts.tokens;
+            part.tokens = (!part.omitted).then_some(counts.tokens).flatten();
             if let PartBody::Tool(tool) = &mut part.body {
                 for (delivered, count) in tool.delivered_mut().iter_mut().zip(&counts.delivered) {
-                    delivered.tokens = count.map(TokenCount::new);
+                    delivered.tokens = if part.omitted {
+                        None
+                    } else {
+                        count.map(TokenCount::new)
+                    };
                 }
             }
         }

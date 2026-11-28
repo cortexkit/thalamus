@@ -58,6 +58,74 @@ fn raw_text(mid: &str, text: &str) -> String {
         "finish":"stop","content":[{"type":"text","text":text}]})
     .to_string()
 }
+
+#[test]
+fn intake_uses_the_moved_checkpoint_after_the_fill_restored_positional_numbers() {
+    use crate::neutral::store::{CompactionStore, Stored as CompactionState};
+    use crate::neutral::views::{Moved, Views};
+    use crate::runner::store::message_numbers::Stored;
+    use crate::runner::store::number_fill::Next;
+
+    for moved in [false, true] {
+        let (db, store) = fixture();
+        let compaction = CompactionStore::open(db).unwrap();
+        if moved {
+            compaction
+                .put(
+                    "session",
+                    &CompactionState {
+                        views: Arc::new(Views {
+                            moved: Some(Moved {
+                                through: "cut".into(),
+                                checkpoint: 10_000,
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let append = |tx: &Tx<'_>, mid: &str| {
+            tx.append_entries(
+                "lineage",
+                &[input(mid, &raw_text(mid, mid))],
+                SourceCheckpoint::default(),
+            )
+        };
+        store
+            .write("session", |tx| {
+                tx.put_session(&serde_json::json!({"lineage":"lineage"}), 1)?;
+                append(tx, "first")?;
+                append(tx, "cut")?;
+                if moved {
+                    assert_eq!(tx.forget_message_numbers("cut")?, 1);
+                    let next = tx.number_fill_next("lineage", Some(("cut", 10_000)))?;
+                    assert!(matches!(
+                        next,
+                        Next::Up {
+                            from: 2,
+                            through: 2,
+                            after: 1
+                        }
+                    ));
+                    assert!(tx.put_numbers_up("lineage", 1, &[(2, "cut".into(), Some((2, 2)))])?);
+                }
+                append(tx, "later")?;
+                let next = if moved { 10_001 } else { 3 };
+                assert_eq!(
+                    tx.message_numbers(&["first", "cut", "later"])?,
+                    vec![
+                        Stored::Row(Some((1, 1))),
+                        Stored::Row(Some((2, 2))),
+                        Stored::Row(Some((next, next))),
+                    ]
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+}
 fn seed(store: &Store, count: usize) -> Vec<String> {
     let rows: Vec<_> = (0..count)
         .map(|n| {

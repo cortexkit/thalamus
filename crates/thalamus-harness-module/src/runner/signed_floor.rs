@@ -435,7 +435,7 @@ pub fn drop_edits(entries: &[Entry], mid: &str, edits: &[Edit]) -> Vec<Edit> {
             entry
                 .parts
                 .iter()
-                .filter(|part| part.seal == Seal::Signed)
+                .filter(|part| !part.omitted && part.seal == Seal::Signed)
                 .filter(|part| !named.contains(&(entry.mid.as_str(), part.id.as_str())))
                 .map(|part| {
                     Edit::new(

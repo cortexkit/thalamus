@@ -372,7 +372,7 @@ impl SubcProvider {
     pub(crate) fn with_upgrade(
         connection_file: PathBuf,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
-    ) -> Arc<dyn Provider> {
+    ) -> Arc<Self> {
         Arc::new(Self {
             connection_file,
             catalog: Default::default(),
@@ -400,7 +400,7 @@ impl SubcProvider {
         result
     }
 
-    async fn catalog(&self) -> Result<Value, Outcome> {
+    pub(crate) async fn catalog(&self) -> Result<Value, Outcome> {
         if !self.upgrade.ready().await {
             return Err(Outcome::unavailable());
         }

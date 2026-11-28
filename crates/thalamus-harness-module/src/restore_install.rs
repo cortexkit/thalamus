@@ -114,6 +114,10 @@ pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
             crate::neutral::store::NUMBERS_MIGRATIONS,
         ),
         (
+            crate::neutral::store::OMISSIONS_NAMESPACE,
+            crate::neutral::store::OMISSIONS_MIGRATIONS,
+        ),
+        (
             crate::neutral::store::REPLY_VIEW_NAMESPACE,
             crate::neutral::store::REPLY_VIEW_MIGRATIONS,
         ),

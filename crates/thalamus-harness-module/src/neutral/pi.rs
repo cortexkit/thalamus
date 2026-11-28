@@ -231,6 +231,7 @@ pub fn inputs<'a>(
     results: &Results<'a>,
 ) -> InputsRef<'a> {
     InputsRef {
+        omitted: None,
         host_parts: None,
         host_frames: None,
         sent: false,

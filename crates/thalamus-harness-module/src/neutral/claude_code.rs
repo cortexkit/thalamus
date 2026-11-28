@@ -255,6 +255,7 @@ pub fn inputs<'a>(
     results: &HashMap<String, &'a Value>,
 ) -> InputsRef<'a> {
     InputsRef {
+        omitted: None,
         host_parts: known.host_parts.get(mid),
         host_frames: known.host_frames.get(mid),
         sent: false,

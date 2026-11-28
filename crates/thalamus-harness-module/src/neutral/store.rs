@@ -39,6 +39,10 @@ use super::notices::Outbox;
 use super::session::timing::span;
 use super::views::{Rendered, Views};
 
+mod omissions;
+pub(crate) use omissions::recorded_for_message;
+pub(super) use omissions::{Decision, OmissionWrite, PartDecision, Reseed};
+
 /// The chains `--migration-chains` reports, so the deploy check sees these tables.
 pub(crate) const NAMESPACE: &str = "runner_compaction_session";
 pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
@@ -79,6 +83,18 @@ CREATE TABLE runner_part_number (
     PRIMARY KEY(session_ref, number, since_ms)
 ) WITHOUT ROWID;
 CREATE INDEX runner_part_number_mid ON runner_part_number(session_ref, mid);",
+}];
+pub(crate) const OMISSIONS_NAMESPACE: &str = "runner_part_omissions";
+pub(crate) const OMISSIONS_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "
+CREATE TABLE runner_part_omission (
+    session_ref TEXT NOT NULL,
+    mid TEXT NOT NULL,
+    part TEXT NOT NULL,
+    decision INTEGER NOT NULL CHECK(decision IN (0,1,2)),
+    PRIMARY KEY(session_ref,mid,part)
+) WITHOUT ROWID;",
 }];
 /// The view each reply was produced under (`Views::generated_under`), one row per
 /// reply. A step reads and writes only the replies it maps, so a session's attributions
@@ -336,9 +352,7 @@ impl CompactionStore {
     }
 
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, crate::Error> {
-        if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-            return Err("runner_compaction_session_schema_ahead".into());
-        }
+        open_views(&store)?;
         if store
             .migrate(FLOOR_NAMESPACE, FLOOR_MIGRATIONS)?
             .store_ahead()
@@ -351,6 +365,7 @@ impl CompactionStore {
         {
             return Err("runner_part_numbers_schema_ahead".into());
         }
+        open_omissions(&store)?;
         if store
             .migrate(REPLY_VIEW_NAMESPACE, REPLY_VIEW_MIGRATIONS)?
             .store_ahead()
@@ -520,12 +535,29 @@ impl CompactionStore {
         at_ms: u64,
         numbers: &[(u64, String, String)],
     ) -> Result<(), crate::Error> {
+        self.save_with_parts(
+            session_ref,
+            loaded,
+            at_ms,
+            numbers,
+            OmissionWrite::default(),
+        )
+    }
+
+    fn save_with_parts(
+        &self,
+        session_ref: &str,
+        loaded: &mut Loaded,
+        at_ms: u64,
+        numbers: &[(u64, String, String)],
+        omissions: OmissionWrite<'_>,
+    ) -> Result<(), crate::Error> {
         let views_changed = !Arc::ptr_eq(&loaded.stored.views, &loaded.saved_views);
         let state_changed = loaded
             .saved_state
             .as_ref()
             .is_none_or(|saved| !saved.holds(&loaded.stored));
-        if !views_changed && !state_changed && numbers.is_empty() {
+        if !views_changed && !state_changed && numbers.is_empty() && omissions.parts.is_empty() {
             return Ok(());
         }
         self.write(
@@ -534,6 +566,7 @@ impl CompactionStore {
             state_changed.then_some(&loaded.stored),
             at_ms,
             numbers,
+            omissions,
         )?;
         if views_changed {
             loaded.saved_views = loaded.stored.views.clone();
@@ -548,7 +581,14 @@ impl CompactionStore {
     /// state.
     #[cfg(test)]
     pub fn put(&self, session_ref: &str, stored: &Stored) -> Result<(), crate::Error> {
-        self.write(session_ref, Some(&stored.views), Some(stored), 0, &[])
+        self.write(
+            session_ref,
+            Some(&stored.views),
+            Some(stored),
+            0,
+            &[],
+            OmissionWrite::default(),
+        )
     }
 
     /// Write `views` to the views' row, the outbox, Setup status and requests of `state`
@@ -561,6 +601,7 @@ impl CompactionStore {
         state: Option<&Stored>,
         at_ms: u64,
         numbers: &[(u64, String, String)],
+        omissions: OmissionWrite<'_>,
     ) -> Result<(), crate::Error> {
         let encoded_views = views
             .map(|views| serde_json::to_string(views.as_ref()))
@@ -597,6 +638,10 @@ impl CompactionStore {
         self.store.with_conn_fenced(|tx| {
             drop(waiting);
             insert_numbers(tx, session_ref, at_ms, numbers)?;
+            omissions::insert(tx, session_ref, omissions.parts)?;
+            if let Some(reseed) = omissions.reseed {
+                reseed.write(tx, session_ref)?;
+            }
             if let Some(views) = &encoded_views {
                 tx.execute(
                     "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,?3,?4) \
@@ -645,6 +690,7 @@ impl CompactionStore {
                     "runner_compaction_session",
                     "runner_compaction_progress",
                     "runner_part_number",
+                    "runner_part_omission",
                     "runner_reply_view",
                     "runner_statement_seq",
                 ] {
@@ -787,7 +833,14 @@ impl CompactionStore {
         at_ms: u64,
         numbers: &[(u64, String, String)],
     ) -> Result<(), crate::Error> {
-        self.write(session_ref, None, None, at_ms, numbers)
+        self.write(
+            session_ref,
+            None,
+            None,
+            at_ms,
+            numbers,
+            OmissionWrite::default(),
+        )
     }
 
     /// When a request first showed any part of message `mid` under a number, or `None`
@@ -911,6 +964,23 @@ impl CompactionStore {
         })?;
         Ok(())
     }
+}
+
+pub(crate) fn open_omissions(store: &SqliteStore) -> Result<(), crate::Error> {
+    if store
+        .migrate(OMISSIONS_NAMESPACE, OMISSIONS_MIGRATIONS)?
+        .store_ahead()
+    {
+        return Err("runner_part_omissions_schema_ahead".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn open_views(store: &SqliteStore) -> Result<(), crate::Error> {
+    if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("runner_compaction_session_schema_ahead".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

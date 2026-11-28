@@ -39,6 +39,8 @@ use super::session::fill::{answering_prompt, Fill, StepFills};
 use super::session::mapped::{tool_parts, InputsRef};
 use super::{Known, Unreadable};
 
+pub(crate) mod omitted;
+
 /// The text OpenCode sends for a `location-switched` row, after the new directory.
 const LOCATION_PREFIX: &str = "The working directory has been changed to ";
 
@@ -150,6 +152,7 @@ pub fn entry(
 /// each tool call's result, by the key [`tool`] reads them under.
 pub fn inputs<'a>(mid: &str, entry: Option<&Entry>, known: &'a Known) -> InputsRef<'a> {
     InputsRef {
+        omitted: known.omitted.get(mid),
         host_parts: None,
         host_frames: None,
         sent: known.sent.contains(mid),
@@ -294,7 +297,14 @@ fn assistant_parts(row: &Value, known: &Known) -> Vec<Part> {
             }
             _ => continue,
         };
-        out.push(Part::new(index.to_string(), body).with_seal(seal(&item["native"])));
+        let id = index.to_string();
+        let omitted = known
+            .omitted
+            .get(row["id"].as_str().unwrap_or_default())
+            .is_some_and(|parts| parts.contains(&id));
+        let mut part = Part::new(id, body).with_seal(seal(&item["native"]));
+        part.omitted = omitted;
+        out.push(part);
     }
     out
 }

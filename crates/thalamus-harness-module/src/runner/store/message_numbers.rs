@@ -70,6 +70,60 @@ pub(crate) enum NumberLookup {
 }
 
 impl Tx<'_> {
+    /// After a move's cut, the first part takes the provider's checkpoint plus one.
+    /// The cut message itself keeps its positional numbers for readers. The
+    /// background job that fills missing numbers may restore its row before
+    /// intake writes anything after the cut.
+    pub(super) fn numbers_before_append(
+        &self,
+        ordinal: u64,
+        last: Option<&str>,
+    ) -> rusqlite::Result<Option<u64>> {
+        if let Some(last) = last {
+            let checkpoint = self
+                .tx
+                .prepare_cached(
+                    "SELECT CASE WHEN json_extract(views,'$.moved.through')=?2 \
+                 THEN json_extract(views,'$.moved.checkpoint') END \
+                 FROM runner_compaction_session WHERE session_ref=?1 AND json_valid(views)",
+                )?
+                .query_row(params![self.session_ref, last], |row| {
+                    row.get::<_, Option<u64>>(0)
+                })
+                .optional()?
+                .flatten();
+            if checkpoint.is_some() {
+                return Ok(checkpoint);
+            }
+        }
+        self.numbers_through(ordinal, last)
+    }
+
+    pub(crate) fn count_numbered_parts(
+        &self,
+        codec: &dyn super::entry_codec::EntryCodec,
+        value: &serde_json::Value,
+        mid: &str,
+        written_at: u64,
+    ) -> rusqlite::Result<Option<u64>> {
+        if codec.profile() == crate::compaction::OPENCODE2_SERIALIZER_PROFILE
+            && value["type"] == "assistant"
+        {
+            let omitted =
+                crate::neutral::store::recorded_for_message(self.tx, self.session_ref, mid)?;
+            if !omitted.is_empty() {
+                let known = crate::neutral::Known {
+                    omitted: [(mid.to_owned(), omitted)].into(),
+                    ..Default::default()
+                };
+                return Ok(super::entry_codec::opencode2::count_numbered_parts(
+                    value, &known,
+                ));
+            }
+        }
+        Ok(codec.numbered_parts(value, mid, written_at))
+    }
+
     /// Find the message carrying `tag` between index ordinals `first` and `last`.
     /// The caller holds one read transaction for the entire lookup, so a rewrite cannot
     /// move its rows between probes. Binary search costs logarithmically many probes in
@@ -301,61 +355,83 @@ impl Tx<'_> {
         mapped: &[(String, Numbers)],
         overwrite: bool,
     ) -> rusqlite::Result<usize> {
-        let mut at = Vec::with_capacity(mapped.len());
-        for (mid, numbers) in mapped {
-            if let Some(ordinal) = self.entry_ordinal(lineage, mid)? {
-                at.push((ordinal, mid.as_str(), *numbers));
-            }
+        seed_message_numbers(self.tx, self.session_ref, lineage, mapped, overwrite)
+    }
+}
+
+/// Seed from an existing store transaction, including one that records
+/// the omission decisions and outbox update that changed these numbers.
+pub(crate) fn seed_message_numbers(
+    conn: &rusqlite::Connection,
+    session_ref: &str,
+    lineage: &str,
+    mapped: &[(String, Numbers)],
+    overwrite: bool,
+) -> rusqlite::Result<usize> {
+    let mut at = Vec::with_capacity(mapped.len());
+    let mut index = conn.prepare_cached(
+        "SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+    )?;
+    for (mid, numbers) in mapped {
+        if let Some(ordinal) = index
+            .query_row(params![session_ref, lineage, mid], |row| {
+                row.get::<_, u64>(0)
+            })
+            .optional()?
+        {
+            at.push((ordinal, mid.as_str(), *numbers));
         }
-        at.sort_by_key(|(ordinal, ..)| *ordinal);
-        let (Some(oldest), Some(newest)) = (at.first().map(|a| a.0), at.last().map(|a| a.0)) else {
-            return Ok(0);
-        };
-        let mapped_at: std::collections::BTreeSet<u64> = at.iter().map(|a| a.0).collect();
-        let others: Vec<(u64, String)> = {
-            let mut query = self.tx.prepare(
+    }
+    at.sort_by_key(|(ordinal, ..)| *ordinal);
+    let (Some(oldest), Some(newest)) = (at.first().map(|a| a.0), at.last().map(|a| a.0)) else {
+        return Ok(0);
+    };
+    let mapped_at: std::collections::BTreeSet<u64> = at.iter().map(|a| a.0).collect();
+    let others: Vec<(u64, String)> = {
+        let mut query = conn.prepare(
                 "SELECT ordinal, mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>?3 AND ordinal<?4 ORDER BY ordinal",
             )?;
-            let rows = query
-                .query_map(params![self.session_ref, lineage, oldest, newest], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter()
-                .filter(|(ordinal, _)| !mapped_at.contains(ordinal))
-                .collect()
-        };
-        let write = if overwrite {
-            "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)"
-        } else {
-            "INSERT INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)
+        let rows = query
+            .query_map(params![session_ref, lineage, oldest, newest], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .filter(|(ordinal, _)| !mapped_at.contains(ordinal))
+            .collect()
+    };
+    let write = if overwrite {
+        "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)"
+    } else {
+        "INSERT INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(session_ref,ordinal) DO UPDATE SET mid=excluded.mid, low=excluded.low, high=excluded.high
              WHERE mid<>excluded.mid"
-        };
-        let mut written = 0;
-        let rows = at
-            .iter()
-            .map(|(ordinal, mid, numbers)| (*ordinal, *mid, *numbers))
-            .chain(
-                others
-                    .iter()
-                    .map(|(ordinal, mid)| (*ordinal, mid.as_str(), None)),
-            );
-        for (ordinal, mid, numbers) in rows {
-            written += self.tx.execute(
-                write,
-                params![
-                    self.session_ref,
-                    ordinal,
-                    mid,
-                    numbers.map(|(low, _)| low),
-                    numbers.map(|(_, high)| high)
-                ],
-            )?;
-        }
-        Ok(written)
+    };
+    let mut written = 0;
+    let rows = at
+        .iter()
+        .map(|(ordinal, mid, numbers)| (*ordinal, *mid, *numbers))
+        .chain(
+            others
+                .iter()
+                .map(|(ordinal, mid)| (*ordinal, mid.as_str(), None)),
+        );
+    for (ordinal, mid, numbers) in rows {
+        written += conn.execute(
+            write,
+            params![
+                session_ref,
+                ordinal,
+                mid,
+                numbers.map(|(low, _)| low),
+                numbers.map(|(_, high)| high)
+            ],
+        )?;
     }
+    Ok(written)
+}
 
+impl Tx<'_> {
     /// Delete the row of message `mid`, found by the ordinal the lifetime index gives it.
     /// Answers how many rows went.
     pub(crate) fn forget_message_numbers(&self, mid: &str) -> rusqlite::Result<usize> {

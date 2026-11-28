@@ -266,6 +266,7 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("runner_compaction_progress", SessionRef),
         ("runner_history_floor", SessionRef),
         ("runner_part_number", SessionRef),
+        ("runner_part_omission", SessionRef),
         ("runner_reply_view", SessionRef),
         // The highest statement stamp the session reserved, so the moved session's stamps
         // keep rising above the ones its provider already holds.

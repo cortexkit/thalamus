@@ -314,6 +314,22 @@ class Mock(BaseHTTPRequestHandler):
         self.send_response(200)
         if body.get("stream"):
             self.send_header("Content-Type", "text/event-stream")
+            if "CUT_DURING_TOOL_STREAM" in asked:
+                self.end_headers()
+                # The host stores the tool-input start but cannot execute it until the
+                # model finishes the call. The test kills the host in that interval.
+                chunks = [
+                    {"role": "assistant", "content": "Checking the example."},
+                    {"tool_calls": [{"index": 0, "id": "call_unrun", "type": "function",
+                                      "function": {"name": "bash", "arguments": '{"command":"true"}'}}]},
+                ]
+                for delta in chunks:
+                    piece = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1,
+                             "model": "probe", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                    self.wfile.write(("data: " + json.dumps(piece) + "\n\n").encode())
+                    self.wfile.flush()
+                time.sleep(30)
+                return
             if "TRUNCATED_STREAM" in asked:
                 self.send_header("Content-Length", "999999")
             self.end_headers()

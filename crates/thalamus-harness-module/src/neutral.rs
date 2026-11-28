@@ -13,7 +13,7 @@
 //! message, which view an assistant step was generated under, and the sends delivered
 //! with a tool result. They come in through [`Known`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cortexkit_role_compaction::part::{Delivered, Part};
 use cortexkit_role_compaction::read::{Entry, NoticeOrigin, SpeaksFor};
@@ -66,6 +66,8 @@ pub struct Known {
     /// is sent leaves it out unless the provider declared it at Setup
     /// ([`speaks_for_as_declared`]).
     pub speaks_for: HashMap<String, SpeaksFor>,
+    /// OpenCode 2 parts the host omits, by stable message and part id.
+    pub omitted: HashMap<String, HashSet<String>>,
 }
 
 /// A host message that can't be mapped: the session's transcript can't be read as
@@ -117,6 +119,31 @@ pub fn compact(entry: &Entry) -> Entry {
     let mut compact = entry.clone();
     compact.parts = entry.parts.iter().map(Part::compact).collect();
     compact
+}
+
+/// Older providers see only the parts the model can see. Preserve the numbers
+/// of those parts and hash the entry with the same parts the provider receives.
+fn omissions_as_declared(entries: &[Entry], declared: bool) -> std::borrow::Cow<'_, [Entry]> {
+    if declared
+        || !entries
+            .iter()
+            .any(|entry| entry.parts.iter().any(|part| part.omitted))
+    {
+        return std::borrow::Cow::Borrowed(entries);
+    }
+    let mut projected = entries.to_vec();
+    for entry in &mut projected {
+        let before = entry.parts.len();
+        entry.parts.retain(|part| !part.omitted);
+        if before != entry.parts.len() {
+            entry.digest = cortexkit_role_compaction::read::entry_digest(
+                entry.role.clone(),
+                entry.notice.as_ref(),
+                &entry.parts,
+            );
+        }
+    }
+    std::borrow::Cow::Owned(projected)
 }
 
 /// `entry` as a provider that didn't declare `compaction-entry-speaks-for/v1` at its

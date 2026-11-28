@@ -20,7 +20,7 @@ const SECOND: &str = "SECOND_MOVED_PROMPT answer normally.";
 /// A global layer sees the plugin's asynchronously delivered reports on runtime worker
 /// threads too. Counting successful comparisons prevents a silent logger from passing.
 #[derive(Clone, Default)]
-struct Reports(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+pub(super) struct Reports(pub(super) Arc<Mutex<Vec<BTreeMap<String, String>>>>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Reports {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {

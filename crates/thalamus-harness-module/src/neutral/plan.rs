@@ -221,6 +221,16 @@ fn history_bytes(
         })
         // A JSON array of the parts: its brackets, each part, and a comma between two.
         .map(|(index, entry)| match sizes {
+            _ if entry.parts.iter().any(|part| part.omitted) => {
+                let mut kept = entry
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, part)| !part.omitted);
+                kept.next().map_or(0, |(at, _)| {
+                    2 + part(index, at) + kept.map(|(at, _)| 1 + part(index, at)).sum::<usize>()
+                })
+            }
             Some(_) => {
                 let count = entry.parts.len();
                 2 + count.saturating_sub(1) + (0..count).map(|at| part(index, at)).sum::<usize>()
@@ -334,6 +344,7 @@ pub fn host_plan(
         let dropped: Vec<String> = entry
             .parts
             .iter()
+            .filter(|part| !part.omitted)
             .filter(|part| !parts.iter().any(|kept| kept.id == part.id))
             .map(|part| part.id.clone())
             .collect();

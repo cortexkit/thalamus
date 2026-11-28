@@ -706,21 +706,28 @@ impl Runner {
                 Found::Rows(rows, None)
             });
         }
-        let (rows, entries, window, sizes) = match found.expect("every branch finds a window") {
-            Found::Rows(rows, base) => {
-                let (entries, sizes) = self
-                    .map_window(
-                        session_ref,
-                        session,
-                        &rows,
-                        base.as_ref(),
-                        views.applied_name(),
-                    )
-                    .await?;
-                (rows, entries, base, sizes)
-            }
-            Found::Mapped(rows, entries, base) => (rows, entries, Some(base), None),
-        };
+        let (rows, mut entries, window, mut sizes) =
+            match found.expect("every branch finds a window") {
+                Found::Rows(rows, base) => {
+                    let (entries, sizes) = self
+                        .map_window(
+                            session_ref,
+                            session,
+                            &rows,
+                            base.as_ref(),
+                            views.applied_name(),
+                        )
+                        .await?;
+                    (rows, entries, base, sizes)
+                }
+                Found::Mapped(rows, entries, base) => (rows, entries, Some(base), None),
+            };
+        if self
+            .settle_opencode_omissions(session_ref, session, &rows, &mut entries, window.as_ref())
+            .await?
+        {
+            sizes = None;
+        }
         if let Some(base) = &window {
             let checking = span("outside");
             let outside = views.reaches_outside(&entries, Some(base));
@@ -1310,6 +1317,13 @@ impl Runner {
                 .generated_under(session_ref, &replies)
                 .await
                 .map_err(unavailable)?;
+            if session.harness == crate::opencode2::HARNESS {
+                let mids: Vec<_> = replies.iter().map(|(mid, _)| mid.as_str()).collect();
+                known.omitted = compaction
+                    .sessions
+                    .recorded_omissions(session_ref, &mids)
+                    .map_err(unavailable)?;
+            }
         }
         Ok(known)
     }
@@ -1505,6 +1519,18 @@ impl Runner {
             return Ok(After::Idle);
         };
         let route = self.compaction_route(&session, &facts)?;
+        let compaction = self
+            .compaction()
+            .expect("checked by implements_compaction_for");
+        let _omission_setup = if setup && session.harness == crate::opencode2::HARNESS {
+            compaction
+                .sessions
+                .stage_omitted_setup(session_ref, route.as_ref(), self.now(), true)
+                .await
+                .map_err(unavailable)?
+        } else {
+            None
+        };
         let (rows, entries, window) = self.compaction_transcript(session_ref, &session).await?;
         facts.fills = step_fills(&session.harness, &rows);
         // The notice reports what the session's newest request was handed besides its
@@ -1519,9 +1545,6 @@ impl Runner {
                 .and_then(|requests| requests.last.as_ref())
                 .and_then(|last| last.counts)
         });
-        let compaction = self
-            .compaction()
-            .expect("checked by implements_compaction_for");
         let plan = compaction
             .sessions
             .next_plan(session_ref, &facts, &entries, window.as_ref())
@@ -2061,6 +2084,16 @@ impl Runner {
         // A write from here on is one Setup can't name: the step reads the transcript
         // just after this.
         compaction.sessions.step_begins(session_ref);
+        let omission_setup_at = (session.harness == crate::opencode2::HARNESS).then(|| self.now());
+        let _omission_setup = if let Some(now) = omission_setup_at {
+            compaction
+                .sessions
+                .stage_omitted_setup(session_ref, route.as_ref(), now, false)
+                .await
+                .map_err(unavailable)?
+        } else {
+            None
+        };
         // The entries' part sizes, kept with them, let the estimate count only the parts of
         // messages mapped since the last request.
         let (mut entries, window, sizes, fills) =
@@ -2078,7 +2111,7 @@ impl Runner {
             &facts.model.model,
             offered.is_some(),
         )?;
-        let now = self.now();
+        let now = omission_setup_at.unwrap_or_else(|| self.now());
         let selection = super::plan_notes::RequestSelection::new(
             &session.harness,
             facts.model.clone(),
@@ -3140,6 +3173,7 @@ mod number_wake_tests;
 pub(crate) mod numbers;
 #[cfg(test)]
 mod numbers_tests;
+mod omissions;
 pub(crate) mod read_retry;
 #[cfg(test)]
 mod render_failed_tests;
