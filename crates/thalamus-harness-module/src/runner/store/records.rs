@@ -654,14 +654,15 @@ impl Tx<'_> {
     }
 
     /// Earlier Pi event intake could recreate live rows after indexing their replies.
-    /// Repair completed sessions without discarding calls whose replies never arrived.
+    /// Remove only redundant rows on ended runs; an active run or an unstored reply
+    /// may still need its live row.
     pub(in crate::runner) fn prune_stored_pi_live_calls(&self) -> rusqlite::Result<()> {
         self.tx.execute(
             "DELETE FROM harness_runner_live_call WHERE session_ref=?1
-             AND NOT EXISTS (SELECT 1 FROM harness_runner_run r WHERE r.session_ref=?1
-                             AND json_extract(r.summary,'$.state') IS NOT 'completed')
              AND EXISTS (SELECT 1 FROM harness_runner_run r WHERE r.session_ref=?1
-                         AND r.run_id=harness_runner_live_call.run_id)
+                         AND r.run_id=harness_runner_live_call.run_id
+                         AND json_extract(r.summary,'$.state') IN ('completed','interrupted',
+                             'cancelled','error','max_steps','context_ceiling','retracted'))
              AND EXISTS (SELECT 1 FROM harness_runner_message_index m WHERE m.session_ref=?1
                          AND m.mid=harness_runner_live_call.native_mid)",
             [self.session_ref],

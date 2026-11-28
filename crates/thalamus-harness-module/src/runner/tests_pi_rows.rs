@@ -173,6 +173,105 @@ fn row(id: &str, role: &str, second: u32, stop: Option<&str>) -> Value {
 }
 
 #[tokio::test]
+async fn a_listed_pi_head_is_quiescent_after_late_tool_controls() {
+    use crate::bridge::shim_v4::{EventBatch, PI_OPEN};
+    use crate::pi_head::open::tests as open_tests;
+    use std::io::Write;
+
+    let fixture = open_tests::fixture();
+    let session = "pi-head-late-controls";
+    let owner = open_tests::head_binding(session, "prefrontal-core");
+    let reference = owner.session_ref().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("session.jsonl");
+    let header = json!({"type":"session","version":3,"id":session,"cwd":"/project"});
+    std::fs::write(&file, format!("{header}\n")).unwrap();
+    let pi = crate::pi_hosted::rpc::tests::FakePi::start();
+    let launch = "late-controls-head";
+    let _attach = open_tests::host(&fixture).host_pi(launch, file.clone(), pi.rpc.clone());
+    let (status, opened) = fixture.endpoint.exchange(open_tests::boot(&fixture), PI_OPEN, json!({
+        "protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
+        "session_file":file,"cwd":"/project","launch":launch,"pi_version":crate::pi_head::open::SUPPORTED_PI_VERSIONS[0],
+        "model":{"provider":"test","id":"pi-model","context_window":1000,"max_output_tokens":200},
+    })).await;
+    assert_eq!(status.as_u16(), 200, "{opened}");
+    let runner = open_tests::runner(&fixture);
+    assert!(runner.session(&reference).unwrap().unwrap().head);
+    let plan = open_tests::head_plan(false, false, false);
+    let identity = plan::identity(plan.as_object().unwrap()).unwrap();
+    open_tests::call_as(
+        &runner,
+        &owner,
+        "session.adopt",
+        json!({"send_id":format!("adopt:{identity}"),"plan":plan}),
+    )
+    .await
+    .unwrap();
+
+    let now = crate::now().0;
+    let at = |offset| store::entry_codec::pi::timestamp(now + offset);
+    let mut prompt = row("u1", "user", 1, None);
+    prompt["timestamp"] = json!(at(1));
+    let mut reply = row("a1", "assistant", 2, Some("toolUse"));
+    reply["timestamp"] = json!(at(2));
+    reply["parentId"] = json!("u1");
+    reply["message"]["content"] =
+        json!([{"type":"toolCall","id":"call_1","name":"read","arguments":{}}]);
+    let result = json!({"type":"message","id":"r1","parentId":"a1","timestamp":at(3),
+        "message":{"role":"toolResult","toolCallId":"call_1","toolName":"read","content":[],"isError":false}});
+    let mut journal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap();
+    writeln!(journal, "{prompt}\n{reply}\n{result}").unwrap();
+    fixture.endpoint.take_in(&reference, false).await.unwrap();
+    let active = runner
+        .active_run_id(&reference)
+        .expect("Pi is still answering the turn");
+    runner
+        .ingest_events(
+            &reference,
+            EventBatch {
+                batch: vec![
+                    json!({"kind":"control","event":{"type":"tool_started","mid":"a1",
+                "tool_call_id":"call_1","name":"read","arguments":{}}}),
+                    json!({"kind":"control","event":{"type":"tool_finished","mid":"a1",
+                "tool_call_id":"call_1","outcome":"ok"}}),
+                ],
+                gap: false,
+            },
+        )
+        .await
+        .unwrap();
+    let mut answer = row("final", "assistant", 4, Some("stop"));
+    answer["timestamp"] = json!(at(4));
+    answer["parentId"] = json!("r1");
+    writeln!(journal, "{answer}").unwrap();
+    fixture.endpoint.take_in(&reference, false).await.unwrap();
+    runner.host_reported(&reference).await;
+    let end = open_tests::run_end(&runner, &owner, &json!(active)).await;
+    assert_eq!(end["state"], "completed", "{end}");
+
+    let mut updated_plan = open_tests::head_plan(false, false, false);
+    updated_plan["system_text_items"][0]["params"]["role"] = json!("reviewer");
+    let refresh = open_tests::call_as(
+        &runner,
+        &owner,
+        "session.refresh",
+        json!({
+            "plan":updated_plan,"policy":"immediately","generation":1,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        refresh["run_in_progress"], false,
+        "late tool controls left the Pi head busy: {refresh}"
+    );
+    assert!(runner.quiescent(&reference));
+}
+
+#[tokio::test]
 async fn a_completed_pi_run_never_falls_back_to_its_prompt() {
     let rig = Rig::named("pi-final-without-host-row").await;
     let lineage = rig.runner.session(&rig.reference).unwrap().unwrap().lineage;

@@ -1447,24 +1447,22 @@ fn record_canonical(
             // against, and, only on a call a moved session imported, `call_carrier`, naming
             // the runner whose key the call keeps.
             let opencode2 = harness == crate::opencode2::HARNESS;
-            let (call_key, on_demand_pi) = if call.is_empty() {
-                (None, false)
-            } else if harness == crate::pi_head::HARNESS {
+            let pi = harness == crate::pi_head::HARNESS;
+            let call_key = if call.is_empty() {
+                None
+            } else if pi {
                 let session = tx
                     .session::<SessionRecord>()?
                     .ok_or(rusqlite::Error::InvalidQuery)?;
                 let keys = super::call_identity::CallKeys::of(&session);
-                (
-                    Some(
-                        keys.pi_named(&super::call_identity::index_of(tx), mid, call)?
-                            .key,
-                    ),
-                    !session.head && session.launch.private_host_paths.is_some(),
+                Some(
+                    keys.pi_named(&super::call_identity::index_of(tx), mid, call)?
+                        .key,
                 )
             } else if opencode2 {
-                (Some(format!("{mid}/{call}")), false)
+                Some(format!("{mid}/{call}"))
             } else {
-                (None, false)
+                None
             };
             let position = recorded["tools"].as_object().map_or(0, |tools| tools.len()) as u32;
             let mut pi_start = None;
@@ -1504,10 +1502,10 @@ fn record_canonical(
                     if opencode2 {
                         source.call_key = call_key.clone();
                     }
-                    // Pi's journal may arrive before its tool controls. The indexed
-                    // reply already holds the call, and no later ingest is guaranteed
-                    // to clear a new live row for it.
-                    if !on_demand_pi || tx.message_assignment(mid)?.is_none() {
+                    // A Pi tool control can reach the runner after it indexes the
+                    // reply. That reply already holds the call; another journal
+                    // read might never revisit it to clear a new live row.
+                    if !pi || tx.message_assignment(mid)?.is_none() {
                         tx.put_live_call(&owner.run_id, mid, &source)?;
                         kept = true;
                     }

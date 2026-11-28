@@ -1005,6 +1005,10 @@ impl Runner {
         session = self
             .repair_restored(session_ref, session, &mut _guard)
             .await?;
+        if session.harness == crate::pi_head::HARNESS {
+            self.store
+                .write(session_ref, |tx| tx.prune_stored_pi_live_calls())?;
+        }
         if session.expired_at.is_some() || self.expiry(session_ref, &session).is_some() {
             // Send, sweep and recovery share the send gate so only one of them
             // withdraws calls while expiry releases the session lock.
@@ -1025,13 +1029,6 @@ impl Runner {
         }
         if session.ended_reason.is_some() {
             return Ok(());
-        }
-        if session.harness == crate::pi_head::HARNESS
-            && !session.head
-            && session.launch.private_host_paths.is_some()
-        {
-            self.store
-                .write(session_ref, |tx| tx.prune_stored_pi_live_calls())?;
         }
         // A recorded permanent failure already settled recovery. Leave queued sends
         // for the next host instead of retrying the launch after every restart.
