@@ -40,8 +40,8 @@ Anthropic Messages protocols, so no provider account or network is used. Routes 
 opened on the `thalamus-harness` management surface, bound to harness `opencode2`, and
 the daemon stamps their principal and scope. Where a case needs what a person or
 OpenCode itself would do to a session (type a turn, undo history, list the command
-menu), the adapter calls the shared server directly, with the address and password
-from the module's owner-only `opencode2-attach.json` (`tests/support/native.rs`).
+menu), the adapter makes native calls through the shared server's holder, with a
+read-only grant for reads and a private test grant for writes (`tests/support/native.rs`).
 
 ### Pi
 

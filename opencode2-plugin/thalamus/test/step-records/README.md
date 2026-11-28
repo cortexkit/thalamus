@@ -24,15 +24,19 @@ holds. Build the holder, the module's own executable that keeps the OpenCode 2 s
 the tests, with the same test seams (`--features test-support`) as the library, then run
 the real-host tests with `THALAMUS_STEP_RECORDS_DIR` naming an empty folder and
 `THALAMUS_OPENCODE2_BIN` naming the executable `probes/opencode-linux/fetch.sh` stages,
-and pack the folder:
+and pack the folder. Run the block from the workspace root, with `CARGO_TARGET_DIR` an
+absolute path (the default is the workspace's `target`):
 
 ```sh
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
 cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
-export THALAMUS_TEST_HOLDER_IMAGE=$PWD/target/debug/ck-thalamus-harness
-THALAMUS_STEP_RECORDS_DIR=<folder> THALAMUS_OPENCODE2_BIN=<opencode> \
+export THALAMUS_TEST_HOLDER_IMAGE=$CARGO_TARGET_DIR/debug/ck-thalamus-harness
+export THALAMUS_STEP_RECORDS_DIR=<folder>
+THALAMUS_OPENCODE2_BIN=<opencode> \
   cargo nextest run --locked -p thalamus-harness-module --features test-support --lib \
   --run-ignored only -E 'test(/tests_opencode2_real/) and not test(/::(long_session_cost::|opencode2_turn_cost_at_1k_and_150k_messages$|opencode2_turn_cost_by_turns_taken$|opencode2_unasked_step_cost_by_window_size$|opencode2_server_cost_by_concurrent_capped_sessions$)/) and not test(/goes_out_joined|without_asking|on_a_joined_request/)'
-python3 pack.py <folder> .
+python3 opencode2-plugin/thalamus/test/step-records/pack.py "$THALAMUS_STEP_RECORDS_DIR" \
+  opencode2-plugin/thalamus/test/step-records
 ```
 
 The committed records above were made on OpenCode 2.2.3; a new recording is made on

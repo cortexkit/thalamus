@@ -24,10 +24,14 @@ whole conversation.
 ## The gate
 
 Run the checks in [STRUCTURE.md](STRUCTURE.md#gates) before asking for review.
-`scripts/gate.sh <full sha> <subconscious checkout>` runs all of them at one commit and
-ends with `LINUX_GATE_OK <sha>` only when every step passed. CI runs
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml), where each check from the lint
-step on runs even when an earlier one failed, so one red run reports each failure.
+`scripts/gate.sh <full sha> <subconscious checkout>` runs the serial gate's own steps at
+one commit and ends with `LINUX_GATE_OK <sha>` only when every one of them passed. That
+signal does not cover pin reachability: run `python3 probes/pin_reachability.py` on a
+networked machine as [STRUCTURE.md](STRUCTURE.md#gates) describes, or leave it to CI,
+which also runs its rule tests, `python3 -m unittest probes/test_pin_reachability.py`.
+CI runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml), where each check from
+the lint step on runs even when an earlier one failed, so one red run reports each
+failure.
 
 ### A bug fix comes with a test that fails without it
 

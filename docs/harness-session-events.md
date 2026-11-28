@@ -1,11 +1,11 @@
 # Harness session events (v1)
 
-The harness module (`ck-thalamus-harness`) publishes four kinds of event about each agent
-session it runs, OpenCode 2 sessions and Pi heads alike, as module `thalamus-harness`.
-Each event is a past-tense fact about one session:
-a turn started, a turn ended, the session went idle, the host process went away. The intent is
-that CortexKit modules and flows follow sessions through these events instead of watching
-harness hosts themselves.
+The v1 schema defines four kinds of event about an agent session, each a past-tense fact
+about one session: a turn started, a turn ended, the session went idle, the host process
+went away. The harness module (`ck-thalamus-harness`) publishes two of them, `turn_started`
+and `turn_ended`, as module `thalamus-harness`, for the OpenCode 2, Pi and Claude Code
+sessions it hosts. The intent is that CortexKit modules and flows follow sessions through
+these events instead of watching harness hosts themselves.
 
 The Rust types, the subject function and the mapping from the harness adapters' internal
 events live in `crates/thalamus-harness/src/session_events.rs`. Example payloads, with the
@@ -16,8 +16,8 @@ Turn events come from the runner's own run records: a run starting is a turn sta
 a run ending is the turn ending with the run's outcome (`completed`, `stopped` when the run
 was cancelled or interrupted, `failed` otherwise). The runner's record is definite, so these
 events are `strong` and come from `protocol`. The runners publish `turn_started` and
-`turn_ended` only; `idle` and `host_exited` keep their schema for other publishers. Codex and
-Claude Code are not publication sources in this implementation.
+`turn_ended` only; `idle` and `host_exited` keep their schema for other publishers. Codex is
+not a publication source in this implementation.
 
 ## Subjects
 
