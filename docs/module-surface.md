@@ -88,12 +88,16 @@ settings are approved.
 | `opencode2.env`, `pi.env` | Additional launch variables; keys match `^[A-Z][A-Z0-9_]*$` and values are strings. | `{}` |
 
 Set `carry_containment` together with the daemon's setting for the module in
-`subc.jsonc`: both must allow carrying the hosts. Before every stop the daemon sends
-a drain notice naming its reason. With carrying enabled, a `restart` leaves the
-OpenCode 2 server, the hosted Pi heads and their sessions' runs as they are: the module
-neither seals those runs nor stops those hosts. Only Claude Code's active runs end
-`interrupted`/`runner_shutdown`, and each `claude` is stopped. Every other reason, an
-unknown one, and a control connection that closes with no notice, end every active run
+`subc.jsonc`: both must allow carrying the hosts. Never put it in the deployment file,
+which refuses it. Before every stop the daemon sends a drain notice naming its reason.
+With carrying enabled, a `restart` keeps the held hosts only if it passes the restart
+safety check: the instance the daemon starts next must be able to adopt every held host
+(see [placing a build](deploy-and-rollback.md#32-when-22-answers-restart)). A restart
+that passes leaves the OpenCode 2 server, the hosted Pi heads and their sessions' runs
+as they are: the module neither seals those runs nor stops those hosts. Only Claude
+Code's active runs end `interrupted`/`runner_shutdown`, and each `claude` is stopped. A
+restart that fails the check, every other reason, an unknown one, and a control
+connection that closes with no notice, end every active run
 `interrupted`/`runner_shutdown` and then stop every host, within 20 seconds of the end
 of the control connection. After sealing the runs, the hosted Pi heads and the shared
 OpenCode 2 server are asked to stop at the same time, so one that does not answer cannot

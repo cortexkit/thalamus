@@ -75,7 +75,7 @@ First place the host code the staged build expects (§3.1), then ask the staged 
 what it would do with each host the running module keeps:
 
 ```sh
-THALAMUS_HARNESS_CONFIG=<configuration the staged build will start with> \
+THALAMUS_HARNESS_CONFIG=<deployment file the staged build will start with> \
   target/release/ck-thalamus-harness stage-compatibility \
   --holders <module data folder>/holders --data <module data folder>
 ```
@@ -141,18 +141,36 @@ terminal (§3.3).
 
 ### 3.1 Host code and configuration
 
-1. Enable restart survival in both configurations. First set `carry_containment: true`
-   for the module in the daemon's `subc.jsonc`. The daemon has to read the changed file
-   (a rescan is enough; it needs no restart), and the setting then applies from the
-   module's next start. Then set top-level `carry_containment: true` in the module's configuration
-   file. Never enable the module's setting alone: it would leave hosts for the daemon
-   to stop while their turns are still recorded as running.
+1. Enable restart survival in both layers. They are separate settings in separate
+   files:
+
+   - The daemon's: set `carry_containment: true` in the module's entry for
+     `thalamus-harness` in the daemon's `subc.jsonc`. The daemon has to read the changed
+     file (a rescan is enough; it needs no restart), and the setting then applies from
+     the module's next start.
+   - The module's own: `carry_containment` in the module's user settings file,
+     `<config home>/cortexkit/thalamus-harness.jsonc` ([module
+     surface](module-surface.md#user-settings)). It defaults to `true`, so it is on
+     unless that file sets it to `false`; a settings file the module wrote when it
+     converted a legacy combined configuration says `false` unless that configuration
+     set it. Where the daemon's config gate applies, the module runs on the settings the
+     daemon delivers, so on a computer with an approval stamp a change to the file
+     applies only once it is approved. The module reads the setting at start: the
+     restart that places a build keeps the hosts only if the running module started
+     with it on, which its `health.check` shows as `metrics.carry_containment: true`
+     (§4).
+
+   Never put `carry_containment` in the deployment file (`config.json` in the module
+   data folder, or the file `THALAMUS_HARNESS_CONFIG` names): a format-2 deployment file
+   holds only what is installed, and the module refuses a file with any other key and
+   doesn't start. Never enable the module's setting alone: it would leave hosts for the
+   daemon to stop while their turns are still recorded as running.
 2. Place the host code the build expects beside what the running module uses, never
    over it: a running OpenCode 2 server reloads its plugin when the plugin's files
    change.
 
-   - The OpenCode 2 plugin: a new folder, named in `opencode2.plugin` of the configuration
-     the staged build will start with.
+   - The OpenCode 2 plugin: a new folder, named in `opencode2.plugin` of the deployment
+     file the staged build will start with.
    - The extension for hosted Pi processes: `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
      nine hex digits of the commit>/`, a folder of its own for each commit.
 
@@ -171,20 +189,39 @@ start.
 
 ### 3.2 When §2.2 answers `restart`
 
-1. Put the configuration §2.2 judged in place, and copy the staged binary to
+1. Put the deployment file §2.2 judged in place, and copy the staged binary to
    `<placed binary>`.
 2. Have the daemon restart the module. The hosts stay up, and the new instance adopts
    them, only while both settings say the daemon carries the module's containment
-   across a restart: `carry_containment: true` for the module in the daemon's
-   `subc.jsonc`, and the same top-level `carry_containment: true` in the module's
-   configuration file. With either off, a restart stops the hosts as any other stop
+   across a restart (§3.1): `carry_containment: true` in the daemon's module entry in
+   `subc.jsonc`, and the module's own `carry_containment` setting, as the running module
+   read it at its start. With either off, a restart stops the hosts as any other stop
    does.
 
-As the restart begins, the outgoing module asks the build now at `<placed binary>` the
-same question as §2.2, within the drain deadline, and keeps the hosts only if it answers
-`restart`. A different answer, an error or no answer in time stops the hosts instead, so
-a build placed by mistake never starts beside hosts it can't serve. That is a safety
-net, not a substitute for §2.2.
+When the control connection ends on that restart, the outgoing module checks that the
+instance the daemon starts next can take over every kept host. The check comes out of
+the stop budget, the 20 seconds the module has from the end of the control connection
+to seal its runs and stop or leave its hosts, not out of the drain notice's deadline: it
+gets at most 10 seconds, and never more than half of what is left of that budget. It
+takes one of two paths:
+
+- If `<placed binary>` is the image the outgoing module runs (the same file, or a file
+  with the same content), the next instance is this build, and the module checks
+  locally, without running any command: it keeps the hosts unless one of them speaks a
+  holder, keeper or plugin protocol this build doesn't serve. A host whose loaded folder
+  or launch settings changed is kept for the next start to replace or drain, as §2.2
+  describes.
+- Otherwise it runs `<placed binary> stage-compatibility --holders <module data
+  folder>/holders --data <module data folder>`, the same question as §2.2, with its own
+  environment (so the same `THALAMUS_HARNESS_CONFIG`, if one is set) and the user
+  settings file as it is on disk. It keeps the hosts only if that build answers
+  `restart`.
+
+A different answer, an error, a build without the command, or no answer within the
+bound stops every host instead, ending its runs `interrupted`/`runner_shutdown`, so a
+build placed by mistake never starts beside hosts it can't serve. The module logs what
+becomes of each kept host at the restart, one line per host. That is a safety net, not a
+substitute for §2.2.
 
 A module that keeps running across the copy still launches hosts from its own build:
 on Linux it re-executes its running image, and elsewhere it pinned its executable in
@@ -242,8 +279,10 @@ A rollback is a placement of the rollback copy, with the same two checks:
 
 Copying the rollback copy over `<placed binary>` and restarting, without these checks,
 is not a planned rollback: the store may be past what the copy can open, and what
-happens to the hosts is left to the outgoing module's check as the restart begins
-(§3.2), which stops them all when the copy can't answer `restart`.
+happens to the hosts is left to the outgoing module's check when its control connection
+ends (§3.2): the copy is another image, so the check runs the copy's
+`stage-compatibility` within its bound, and stops every host when the copy can't answer
+`restart` in time, has no such command, or answers anything else.
 
 Placing an older `store.db` is a separate operation from rolling back a build; use
 [`restore-install`](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store).
