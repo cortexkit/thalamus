@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::ExitStatus;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
 use windows_sys::Win32::Globalization::{
     CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN,
 };
@@ -21,8 +21,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
     CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES,
@@ -76,79 +76,16 @@ impl WindowsOwnedChild {
         launch: WindowsLaunch<'_>,
         record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
     ) -> Result<Self, IdentityError> {
-        if !launch.executable.is_absolute() {
-            return Err(invalid("host executable path must be absolute").into());
-        }
-        let executable = wide_z(launch.executable.as_os_str())?;
-        let mut command = command_line(launch.executable, launch.args)?;
-        let environment = launch.environment.map(environment_block).transpose()?;
-        let working_dir = launch
-            .working_dir
-            .map(|dir| wide_z(dir.as_os_str()))
-            .transpose()?;
         let job = create_job()?;
-        let jobs = [job.as_raw_handle()];
-        let stdin = launch.stdio.stdin.as_raw_handle();
-        let stdout = launch.stdio.stdout.as_raw_handle();
-        let stderr = launch.stdio.stderr.as_raw_handle();
-        let mut handles = Vec::new();
-        for raw in [stdin, stdout, stderr].into_iter().chain(
-            launch
-                .inherited_handles
-                .iter()
-                .map(AsRawHandle::as_raw_handle),
-        ) {
-            if !handles.contains(&raw) {
-                handles.push(raw);
-            }
+        let (process, thread, pid) = spawn_process(
+            launch,
+            Some(&job),
+            CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
+        )?;
+        if pid <= 4 {
+            return Err(IdentityError::Mismatch(pid));
         }
-        let mut attributes = AttributeList::new()?;
-        attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
-        attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-        let mut startup = STARTUPINFOEXW::default();
-        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = stdin;
-        startup.StartupInfo.hStdOutput = stdout;
-        startup.StartupInfo.hStdError = stderr;
-        startup.lpAttributeList = attributes.raw;
-        let mut info = PROCESS_INFORMATION::default();
-        // SAFETY: strings and environment are terminated, the command line is writable, and
-        // the attributes and their handle arrays stay live throughout the call. Win32 validates
-        // that the borrowed handles are inheritable. `info` is writable and owned by this call.
-        let created = unsafe {
-            CreateProcessW(
-                executable.as_ptr(),
-                command.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                CREATE_NEW_PROCESS_GROUP
-                    | CREATE_SUSPENDED
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | EXTENDED_STARTUPINFO_PRESENT,
-                environment
-                    .as_ref()
-                    .map_or(null(), |env| env.as_ptr().cast()),
-                working_dir.as_ref().map_or(null(), |dir| dir.as_ptr()),
-                (&startup as *const STARTUPINFOEXW).cast(),
-                &mut info,
-            )
-        };
-        if created == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        // SAFETY: successful creation returned two distinct handles owned by this call.
-        let (process, thread) = unsafe {
-            (
-                OwnedHandle::from_raw_handle(info.hProcess),
-                OwnedHandle::from_raw_handle(info.hThread),
-            )
-        };
-        if info.dwProcessId <= 4 {
-            return Err(IdentityError::Mismatch(info.dwProcessId));
-        }
-        let identity = windows::identity_for_handle(info.dwProcessId, &process)?;
+        let identity = windows::identity_for_handle(pid, &process)?;
         record(&identity)?;
         // SAFETY: `thread` owns the initial thread of the suspended child.
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
@@ -167,25 +104,187 @@ impl WindowsOwnedChild {
 
     /// Observes the leader's exit, not the disappearance of all processes in the job.
     pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
-        if windows::wait_for_process(&self.process, 0)? {
-            Ok(Some(self.exit_status()?))
-        } else {
-            Ok(None)
-        }
+        try_wait(&self.process)
     }
 
     /// Waits for the leader to exit. Use [`Self::stop`] to end its entire job.
     pub fn wait(&self) -> io::Result<ExitStatus> {
-        windows::wait_for_process(&self.process, INFINITE)?;
-        self.exit_status()
+        wait(&self.process)
+    }
+}
+
+/// A holder or keeper re-exec. No private job is created, and the child never breaks away
+/// from the daemon's job. Closing this handle leaves the helper running in that job.
+#[derive(Debug)]
+pub struct WindowsHelperChild {
+    process: OwnedHandle,
+    pid: u32,
+}
+
+impl WindowsHelperChild {
+    /// Start a helper with only its standard streams and the explicit inherited handles.
+    pub fn spawn(launch: WindowsLaunch<'_>) -> io::Result<Self> {
+        let (process, _, pid) = spawn_process(launch, None, 0)?;
+        Ok(Self { process, pid })
     }
 
-    fn exit_status(&self) -> io::Result<ExitStatus> {
-        let mut code = 0;
-        // SAFETY: the retained process handle is valid and code is a writable DWORD.
-        check(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })?;
-        Ok(ExitStatus::from_raw(code))
+    pub fn id(&self) -> u32 {
+        self.pid
     }
+
+    pub fn identity(&self) -> Result<ProcessIdentity, IdentityError> {
+        Ok(windows::identity_for_handle(self.pid, &self.process)?)
+    }
+
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        try_wait(&self.process)
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        wait(&self.process)
+    }
+
+    /// End just this helper (for example, one that was never released to launch its host).
+    pub fn kill(&self) -> io::Result<()> {
+        if self.pid <= 4 {
+            return Err(invalid("refusing to terminate a system process"));
+        }
+        // SAFETY: this is the live kernel handle returned by this helper's creation.
+        check(unsafe { TerminateProcess(self.process.as_raw_handle(), 1) })
+    }
+}
+
+/// Make only the duplicate inheritable. The original stays private to this process.
+pub fn windows_inheritable(handle: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
+    duplicate_inheritable(handle.as_raw_handle())
+}
+
+/// Duplicate a launch pipe from a raw handle value supplied to a fresh helper. Duplicating
+/// rather than adopting it means a bad argument cannot close some unrelated live handle.
+pub fn windows_forward_pipe(value: usize) -> io::Result<OwnedHandle> {
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+    let handle = value as HANDLE;
+    let mut flags = 0;
+    // SAFETY: these Win32 queries accept raw untrusted values and fail for invalid handles.
+    check(unsafe { GetHandleInformation(handle, &mut flags) })?;
+    if flags & HANDLE_FLAG_INHERIT == 0 || unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return Err(invalid("expected an inherited launch pipe"));
+    }
+    duplicate_inheritable(handle)
+}
+
+fn duplicate_inheritable(handle: HANDLE) -> io::Result<OwnedHandle> {
+    let mut duplicate = null_mut();
+    // SAFETY: DuplicateHandle validates the input and initializes the output on success.
+    unsafe {
+        let process = GetCurrentProcess();
+        check(DuplicateHandle(
+            process,
+            handle,
+            process,
+            &mut duplicate,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        ))?;
+        Ok(OwnedHandle::from_raw_handle(duplicate))
+    }
+}
+
+fn spawn_process(
+    launch: WindowsLaunch<'_>,
+    job: Option<&OwnedHandle>,
+    flags: u32,
+) -> io::Result<(OwnedHandle, OwnedHandle, u32)> {
+    if !launch.executable.is_absolute() {
+        return Err(invalid("host executable path must be absolute"));
+    }
+    let executable = wide_z(launch.executable.as_os_str())?;
+    let mut command = command_line(launch.executable, launch.args)?;
+    let environment = launch.environment.map(environment_block).transpose()?;
+    let working_dir = launch
+        .working_dir
+        .map(|dir| wide_z(dir.as_os_str()))
+        .transpose()?;
+    let jobs = job.map(|job| [job.as_raw_handle()]);
+    let stdin = launch.stdio.stdin.as_raw_handle();
+    let stdout = launch.stdio.stdout.as_raw_handle();
+    let stderr = launch.stdio.stderr.as_raw_handle();
+    let mut handles = Vec::new();
+    for raw in [stdin, stdout, stderr].into_iter().chain(
+        launch
+            .inherited_handles
+            .iter()
+            .map(AsRawHandle::as_raw_handle),
+    ) {
+        if !handles.contains(&raw) {
+            handles.push(raw);
+        }
+    }
+    let mut attributes = AttributeList::new()?;
+    if let Some(jobs) = &jobs {
+        attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)?;
+    }
+    attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdin;
+    startup.StartupInfo.hStdOutput = stdout;
+    startup.StartupInfo.hStdError = stderr;
+    startup.lpAttributeList = attributes.raw;
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: strings and environment are terminated, the command line is writable, and
+    // the attributes and their handle arrays stay live throughout the call. Win32 validates
+    // that the borrowed handles are inheritable. `info` is writable and owned by this call.
+    let created = unsafe {
+        CreateProcessW(
+            executable.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            environment
+                .as_ref()
+                .map_or(null(), |env| env.as_ptr().cast()),
+            working_dir.as_ref().map_or(null(), |dir| dir.as_ptr()),
+            (&startup as *const STARTUPINFOEXW).cast(),
+            &mut info,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful creation returned two distinct handles owned by this call.
+    let (process, thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(info.hProcess),
+            OwnedHandle::from_raw_handle(info.hThread),
+        )
+    };
+    Ok((process, thread, info.dwProcessId))
+}
+
+fn try_wait(process: &OwnedHandle) -> io::Result<Option<ExitStatus>> {
+    if windows::wait_for_process(process, 0)? {
+        Ok(Some(exit_status(process)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn wait(process: &OwnedHandle) -> io::Result<ExitStatus> {
+    windows::wait_for_process(process, INFINITE)?;
+    exit_status(process)
+}
+
+fn exit_status(process: &OwnedHandle) -> io::Result<ExitStatus> {
+    let mut code = 0;
+    // SAFETY: the retained process handle is valid and code is a writable DWORD.
+    check(unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) })?;
+    Ok(ExitStatus::from_raw(code))
 }
 
 /// How far the stop ladder had to go. These names are also used in stop logs.
@@ -431,7 +530,6 @@ fn command_line(executable: &Path, args: &[OsString]) -> io::Result<Vec<u16>> {
 }
 
 fn environment_block(entries: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
-    use std::cmp::Ordering;
     let mut entries = entries
         .iter()
         .map(|(name, value)| {
@@ -442,20 +540,10 @@ fn environment_block(entries: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
             Ok((name, wide_z(value)?))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let compare = |left: &[u16], right: &[u16]| {
-        // SAFETY: both names are NUL-terminated. Compare exactly as Windows orders
-        // environment names: case-insensitive ordinal order, not the current locale.
-        match unsafe { CompareStringOrdinal(left.as_ptr(), -1, right.as_ptr(), -1, 1) } {
-            CSTR_LESS_THAN => Ordering::Less,
-            CSTR_GREATER_THAN => Ordering::Greater,
-            CSTR_EQUAL => Ordering::Equal,
-            _ => unreachable!("CompareStringOrdinal failed on valid input"),
-        }
-    };
-    entries.sort_by(|(left, _), (right, _)| compare(left, right));
+    entries.sort_by(|(left, _), (right, _)| compare_names(left, right));
     if entries
         .windows(2)
-        .any(|pair| compare(&pair[0].0, &pair[1].0).is_eq())
+        .any(|pair| compare_names(&pair[0].0, &pair[1].0).is_eq())
     {
         return Err(invalid("duplicate Windows environment variable name"));
     }
@@ -470,6 +558,43 @@ fn environment_block(entries: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
     }
     block.push(0);
     Ok(block)
+}
+
+fn compare_names(left: &[u16], right: &[u16]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // SAFETY: both names are NUL-terminated. Windows compares environment names in
+    // case-insensitive ordinal order, independently of the current locale.
+    match unsafe { CompareStringOrdinal(left.as_ptr(), -1, right.as_ptr(), -1, 1) } {
+        CSTR_LESS_THAN => Ordering::Less,
+        CSTR_GREATER_THAN => Ordering::Greater,
+        CSTR_EQUAL => Ordering::Equal,
+        _ => unreachable!("CompareStringOrdinal failed on valid input"),
+    }
+}
+
+/// Resolve a configured command's environment for [`WindowsLaunch`]. Command does not
+/// expose whether `env_clear` was called, so the launcher states that policy explicitly.
+pub fn windows_launch_environment(
+    command: &std::process::Command,
+    clear: bool,
+) -> io::Result<Vec<(OsString, OsString)>> {
+    let mut entries = Vec::new();
+    if !clear {
+        for (name, value) in std::env::vars_os() {
+            entries.push((wide_z(&name)?, name, value));
+        }
+    }
+    for (name, value) in command.get_envs() {
+        let wide = wide_z(name)?;
+        entries.retain(|(key, _, _)| !compare_names(key, &wide).is_eq());
+        if let Some(value) = value {
+            entries.push((wide, name.to_owned(), value.to_owned()));
+        }
+    }
+    Ok(entries
+        .into_iter()
+        .map(|(_, name, value)| (name, value))
+        .collect())
 }
 
 #[cfg(test)]

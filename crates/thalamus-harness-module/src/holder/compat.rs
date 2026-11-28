@@ -409,7 +409,7 @@ mod tests {
             pid: 4242,
             start: "boot:1".into(),
             group: 4242,
-            uid: 0,
+            uid: Default::default(),
         };
         HolderRecord {
             version: RECORD_VERSION,

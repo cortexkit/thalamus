@@ -174,10 +174,13 @@ fn pin_executable(
     identity: &str,
     keep: &dyn Fn(&std::path::Path) -> bool,
 ) -> std::io::Result<std::path::PathBuf> {
-    let name: String = identity
+    let mut name: String = identity
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
+    if cfg!(windows) {
+        name.push_str(".exe");
+    }
     std::fs::create_dir_all(dir)?;
     let target = dir.join(&name);
     let partial = dir.join(format!(".{name}.{}", std::process::id()));
@@ -185,7 +188,18 @@ fn pin_executable(
     if std::fs::hard_link(source, &partial).is_err() {
         std::fs::copy(source, &partial)?;
     }
+    #[cfg(not(windows))]
     std::fs::rename(&partial, &target)?;
+    #[cfg(windows)]
+    if let Err(error) = std::fs::rename(&partial, &target) {
+        // A holder from an earlier module process may still be running this build's pin.
+        // Windows won't replace a mapped executable; reuse it only if the bytes match.
+        let same = pin_windows::same_contents(&partial, &target);
+        let _ = std::fs::remove_file(&partial);
+        if !same.unwrap_or(false) {
+            return Err(error);
+        }
+    }
     for entry in std::fs::read_dir(dir)?.flatten() {
         if entry.file_name() != name.as_str() && !keep(&entry.path()) {
             let _ = std::fs::remove_file(entry.path());
@@ -193,6 +207,9 @@ fn pin_executable(
     }
     Ok(target)
 }
+
+#[cfg(windows)]
+mod pin_windows;
 
 /// Command does not expose whether env_clear was used, so callers state the
 /// policy explicitly when its configured environment is copied into execve.
@@ -257,6 +274,21 @@ pub fn supervisor_entry(own_identity: &str) -> Option<i32> {
     }
 }
 
+/// The Windows keeper lives in the module, which owns the job-launch API. This keeps the
+/// identity check here without making the supervisor depend back on the harness crate.
+#[cfg(windows)]
+pub fn windows_supervisor_entry(
+    own_identity: &str,
+    run_keeper: impl FnOnce(std::env::ArgsOs) -> i32,
+) -> Option<i32> {
+    // The ordinary entry initializes the identity and rejects a version mismatch before the
+    // Windows caller can dispatch into its keeper.
+    match supervisor_entry(own_identity)? {
+        2 => Some(run_keeper(std::env::args_os())),
+        refused => Some(refused),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const START: i32 = -4;
 /// A keeper's launcher asks it to fork the host with this word, once it has recorded the
@@ -305,7 +337,7 @@ mod bound_tests {
 mod pin_tests {
     use std::path::PathBuf;
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "pin-{name}-{}-{}",
             std::process::id(),
@@ -334,7 +366,14 @@ mod pin_tests {
             &|_| false,
         )
         .unwrap();
-        assert_eq!(pinned, pins.join("thalamus-host-supervisor-2-aaa-clean"));
+        assert_eq!(
+            pinned,
+            pins.join(if cfg!(windows) {
+                "thalamus-host-supervisor-2-aaa-clean.exe"
+            } else {
+                "thalamus-host-supervisor-2-aaa-clean"
+            })
+        );
 
         let staged = root.join("staged");
         std::fs::write(&staged, b"build two").unwrap();
@@ -355,9 +394,11 @@ mod pin_tests {
             .collect();
         assert_eq!(
             left,
-            vec![std::ffi::OsString::from(
+            vec![std::ffi::OsString::from(if cfg!(windows) {
+                "thalamus-host-supervisor-2-bbb-clean.exe"
+            } else {
                 "thalamus-host-supervisor-2-bbb-clean"
-            )]
+            })]
         );
         let _ = std::fs::remove_dir_all(&root);
     }

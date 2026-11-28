@@ -22,6 +22,26 @@ fn windows_child_fixture() {
     // SAFETY: the handler has static lifetime and does not access shared state.
     assert_ne!(unsafe { SetConsoleCtrlHandler(Some(ignore_break), 1) }, 0);
     match role.as_str() {
+        "helper_handles" => {
+            use std::io::Read as _;
+            let mut args = std::env::var("THALAMUS_TEST_PIPE_VALUES")
+                .unwrap()
+                .split_whitespace()
+                .map(|value| value.parse::<usize>().unwrap())
+                .collect::<Vec<_>>()
+                .into_iter();
+            let sent = windows_forward_pipe(args.next().unwrap()).unwrap();
+            let mut token = String::new();
+            std::fs::File::from(sent)
+                .read_to_string(&mut token)
+                .unwrap();
+            assert_eq!(token, "only the selected pipe");
+            assert!(
+                windows_forward_pipe(args.next().unwrap()).is_err(),
+                "unlisted pipe leaked"
+            );
+            return;
+        }
         "leaf" => {
             println!("leaf ready");
         }
@@ -56,6 +76,55 @@ fn windows_child_fixture() {
     loop {
         std::thread::park();
     }
+}
+
+#[test]
+fn helper_reexec_inherits_only_the_listed_pipes() {
+    let (listed, mut writer) = io::pipe().unwrap();
+    writer.write_all(b"only the selected pipe").unwrap();
+    drop(writer);
+    let (unlisted, mut writer) = io::pipe().unwrap();
+    writer.write_all(b"not for this child").unwrap();
+    drop(writer);
+    let listed = windows_inheritable(listed.as_handle()).unwrap();
+    let unlisted = windows_inheritable(unlisted.as_handle()).unwrap();
+    let (input, writer) = io::pipe().unwrap();
+    drop(writer);
+    let input = windows_inheritable(input.as_handle()).unwrap();
+    let (mut output, writer) = io::pipe().unwrap();
+    let child_output = windows_inheritable(writer.as_handle()).unwrap();
+    drop(writer);
+    let values = format!(
+        "{} {}",
+        listed.as_raw_handle() as usize,
+        unlisted.as_raw_handle() as usize
+    );
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", FIXTURE, "--nocapture"])
+        .env(ROLE, "helper_handles")
+        .env("THALAMUS_TEST_PIPE_VALUES", values);
+    let executable = Path::new(command.get_program());
+    let args: Vec<_> = command.get_args().map(ToOwned::to_owned).collect();
+    let env = windows_launch_environment(&command, false).unwrap();
+    let mut child = WindowsHelperChild::spawn(WindowsLaunch {
+        executable,
+        args: &args,
+        environment: Some(&env),
+        working_dir: None,
+        stdio: WindowsStdio {
+            stdin: input.as_handle(),
+            stdout: child_output.as_handle(),
+            stderr: child_output.as_handle(),
+        },
+        inherited_handles: &[listed.as_handle()],
+    })
+    .unwrap();
+    drop(child_output);
+    let status = child.wait().unwrap();
+    let mut diagnostics = String::new();
+    std::io::Read::read_to_string(&mut output, &mut diagnostics).unwrap();
+    assert!(status.success(), "{diagnostics}");
 }
 
 fn inheritable(handle: BorrowedHandle<'_>) {

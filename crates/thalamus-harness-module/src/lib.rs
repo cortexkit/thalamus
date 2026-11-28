@@ -22,8 +22,17 @@ pub fn supervisor_build_identity() -> String {
     )
 }
 
+#[cfg(not(windows))]
 pub fn supervisor_entry() -> Option<i32> {
     thalamus_host_supervisor::supervisor_entry(&supervisor_build_identity())
+}
+
+#[cfg(windows)]
+pub fn supervisor_entry() -> Option<i32> {
+    thalamus_host_supervisor::windows_supervisor_entry(
+        &supervisor_build_identity(),
+        holder::windows_keeper_entry,
+    )
 }
 
 mod absent;

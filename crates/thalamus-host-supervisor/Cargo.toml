@@ -8,7 +8,7 @@ description = "Fresh-process owner-socket supervisor shared by the harness modul
 [features]
 test-support = []
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [[bin]]

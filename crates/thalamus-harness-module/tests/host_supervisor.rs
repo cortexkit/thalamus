@@ -1,23 +1,35 @@
-#![cfg(target_os = "linux")]
+#[cfg(windows)]
+#[path = "host_supervisor/windows.rs"]
+mod windows;
+
+#[cfg(target_os = "linux")]
 use cortexkit_test_support::ckdev_binary;
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
+#[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt;
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use thalamus_host_supervisor::{Environment, PreparedWatch};
 
 /// The holder and keeper cases run the module image that `ckdev_binary` staged, in its
 /// hidden holder mode.
 #[path = "support/holders.rs"]
+#[cfg(target_os = "linux")]
 mod holders;
 #[path = "support/scratch.rs"]
+#[cfg(target_os = "linux")]
 mod scratch;
 
 /// The module image as `ckdev_binary` staged it (a `ckdev-` copy on the machine's own disk).
+#[cfg(target_os = "linux")]
 fn module_image() -> std::path::PathBuf {
     ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"))
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn version_skew_refuses_launch_by_name_without_starting_a_host() {
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
     let scratch = tempfile::tempdir().unwrap();
@@ -100,6 +112,7 @@ fn version_skew_refuses_launch_by_name_without_starting_a_host() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn real_module_reexecs_its_hidden_supervisor_before_runtime_setup() {
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
     let mut command = Command::new("/bin/sh");

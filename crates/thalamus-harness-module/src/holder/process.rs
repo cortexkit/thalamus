@@ -20,13 +20,22 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use thalamus_harness::process_identity::signal_process;
 use thalamus_harness::process_identity::{
-    current_uid, proven_gone, read_identity, ProcessIdentity, KILL, TERM,
+    current_uid, proven_gone, read_identity, ProcessIdentity,
 };
+#[cfg(unix)]
+use thalamus_harness::process_identity::{signal_process, KILL, TERM};
+#[cfg(unix)]
 use thalamus_host_supervisor::{Environment, OwnerWatch, PreparedWatch, WatchOptions};
 use tokio::io::BufReader;
 use tokio::sync::mpsc;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::keeper_entry as windows_keeper_entry;
+#[cfg(windows)]
+use windows::{launch_host, OwnerWatch};
 
 /// How often the holder looks at its keeper and host. A host's exit, and a keeper's, is
 /// acted on within this long of the moment it happened, well inside
@@ -339,9 +348,9 @@ fn run_inner() -> io::Result<i32> {
         return Err(io::Error::other("the record names another holder"));
     }
     let writer = RecordWriter::new(path, first);
-    #[cfg(all(feature = "test-support", debug_assertions))]
+    #[cfg(all(unix, feature = "test-support", debug_assertions))]
     super::request_recorder::arm(spec.dir.parent().unwrap_or(&spec.dir));
-    #[cfg(all(feature = "test-support", debug_assertions))]
+    #[cfg(all(unix, feature = "test-support", debug_assertions))]
     super::grant_witness::arm(spec.dir.parent().unwrap_or(&spec.dir));
     // The plugin's listener and token, stable for the host's life: the host's plugin reads
     // them from its environment once, and every later module instance is reached through
@@ -387,6 +396,7 @@ fn run_inner() -> io::Result<i32> {
 /// left open across exec, so the keeper and then the host inherit it. The write end is
 /// closed once the token is in, so the plugin reads the token to the pipe's end. The holder
 /// starts no other child, so no other process can inherit it.
+#[cfg(unix)]
 fn token_pipe(token: &str) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsFd, OwnedFd};
     // A pipe buffers at least 512 bytes (PIPE_BUF), so a token this short is written in
@@ -405,6 +415,7 @@ fn token_pipe(token: &str) -> io::Result<std::os::fd::OwnedFd> {
 
 /// A child's identity, read while it can't be reaped by anyone but its parent, so its pid
 /// names it; it must belong to this user.
+#[cfg(unix)]
 fn capture(pid: u32) -> io::Result<ProcessIdentity> {
     let identity = read_identity(pid)
         .map_err(io::Error::other)?
@@ -491,6 +502,7 @@ impl HostPin {
 /// Launch the keeper, then the host under it, recording each before the next step: the
 /// keeper before it forks the host, the host before it runs. Runs on the main thread.
 /// `plugin` is the plugin listener's address and token for the host's environment.
+#[cfg(unix)]
 fn launch_host(
     spec: &HolderSpec,
     writer: &RecordWriter,
@@ -709,6 +721,7 @@ impl LaunchedHost {
     /// module could start no other host for the id while it runs. So when the keeper is
     /// gone, or its state can't be read, the holder stops the host itself, the way
     /// [`Holder::keeper_lost`] does, and records the end as `keeper_lost` before it exits.
+    #[cfg(unix)]
     fn stop_if_keeper_lost(&mut self, writer: &RecordWriter, failure: &io::Error) {
         let Some(host) = writer.snapshot().host.map(|host| host.identity) else {
             return;
@@ -747,6 +760,14 @@ impl LaunchedHost {
         }
     }
 
+    #[cfg(windows)]
+    fn stop_if_keeper_lost(&mut self, _writer: &RecordWriter, _failure: &io::Error) {
+        // Releasing the pipes asks the keeper to stop its job. If the keeper already
+        // exited, its last job handle closed and Windows is tearing down the host.
+        drop(self.rpc.take());
+        self.watch.close_owner();
+    }
+
     /// Signal the host after its keeper died: whether it could be signalled.
     #[cfg(target_os = "linux")]
     fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
@@ -755,7 +776,7 @@ impl LaunchedHost {
 
     /// Signal the host after its keeper died: by its pid, after re-checking its identity, on
     /// a system with no process handles ([`Holder::signal_lost_host`]).
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
         let _ = signal_process(host, signal);
         true
@@ -919,6 +940,7 @@ pub(super) struct Holder {
     /// How long a stop waits, after its own SIGTERM to the host, before it asks the keeper
     /// for the forced ladder ([`HolderSpec::term_grace`]). None for a host that gets no
     /// such phase.
+    #[cfg(unix)]
     term_grace: Option<Duration>,
     /// Woken when the host has ended, so a stop's wait for it ends at once.
     host_end: tokio::sync::Notify,
@@ -1031,7 +1053,7 @@ impl Holder {
     /// doesn't read holds the stdin, and at the grace's end the ladder runs anyway and the
     /// write is cut off.
     fn stop_host(self: &Arc<Self>, reason: ExitReason) {
-        #[cfg(all(feature = "test-support", debug_assertions))]
+        #[cfg(all(unix, feature = "test-support", debug_assertions))]
         super::grant_witness::revoke();
         {
             let mut state = self.state();
@@ -1053,6 +1075,8 @@ impl Holder {
                 }
                 if !holder.state().ended {
                     holder.state().stop_phase = Some("forced_ladder");
+                    #[cfg(windows)]
+                    rpc.cut_off();
                     holder.close_owner();
                 }
                 if !closed {
@@ -1061,6 +1085,7 @@ impl Holder {
             });
             return;
         }
+        #[cfg(unix)]
         if let Some(grace) = self.term_grace {
             let deadline = tokio::time::Instant::now() + grace;
             let host = self.writer.snapshot().host.map(|host| host.identity);
@@ -1418,6 +1443,7 @@ impl Holder {
     /// no pidfds, as on macOS, it signals the pid after re-checking its identity. With a
     /// handle that didn't verify it sends nothing, and the host is left to the holder's
     /// exit and the daemon's containment (the process group it ends with its terminal kill).
+    #[cfg(unix)]
     async fn keeper_lost(&self) {
         log_line!("holder_keeper_lost: the keeper exited before its host");
         {
@@ -1449,6 +1475,30 @@ impl Holder {
         self.host_ended(ExitReason::KeeperLost, None);
     }
 
+    #[cfg(windows)]
+    async fn keeper_lost(&self) {
+        log_line!("holder_keeper_lost: the keeper exited before reporting its host");
+        if let Some(rpc) = &self.rpc {
+            rpc.cut_off();
+        }
+        let host = self.writer.snapshot().host.map(|host| host.identity);
+        if let Some(host) = host {
+            // The keeper's job closes with it. Wait for the host's process handle to
+            // signal; a stale PID or a record left across a restart is not stop authority.
+            let deadline = Instant::now() + thalamus_host_supervisor::REAP_MARGIN;
+            while !proven_gone(&host) {
+                if Instant::now() >= deadline {
+                    log_line!("holder_keeper_lost: host {} is not proven gone", host.pid);
+                    self.state().stopping = Some(ExitReason::KeeperLost);
+                    self.done.notify_one();
+                    return;
+                }
+                tokio::time::sleep(WATCH_POLL).await;
+            }
+        }
+        self.host_ended(ExitReason::KeeperLost, None);
+    }
+
     /// Signal the host for a polite stop or after keeper loss: whether it can be signalled.
     #[cfg(target_os = "linux")]
     fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
@@ -1461,7 +1511,7 @@ impl Holder {
     /// signals by pid after re-checking the host's identity. The gap is one identity read to
     /// one `kill`. A polite stop checks the holder's end state first; after keeper loss,
     /// asking the daemon to kill the whole containment instead would end every other host.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn signal_lost_host(&self, host: &ProcessIdentity, signal: i32) -> bool {
         let _ = signal_process(host, signal);
         true
@@ -1470,7 +1520,7 @@ impl Holder {
     /// The host has ended for `reason`: record it, then deliver the notice to the attached
     /// instance, or keep it for the next one.
     fn host_ended(&self, reason: ExitReason, status: Option<i32>) {
-        #[cfg(all(feature = "test-support", debug_assertions))]
+        #[cfg(all(unix, feature = "test-support", debug_assertions))]
         super::grant_witness::revoke();
         let notice = ExitNotice { reason, status };
         if let Err(error) = self.writer.update(|record| {
@@ -1594,6 +1644,7 @@ async fn serve(
         ..
     } = launched;
     let holder = Arc::new(Holder {
+        #[cfg(unix)]
         term_grace: spec.term_grace,
         host_end: tokio::sync::Notify::new(),
         proxy: proxy.as_ref().map(|(_, proxy)| proxy.clone()),
@@ -1731,9 +1782,14 @@ async fn watch_host(holder: Arc<Holder>) {
                 }
             };
             if let Some(status) = exit {
+                #[cfg(unix)]
                 use std::os::unix::process::ExitStatusExt;
                 let reason = holder.state().stopping.unwrap_or(ExitReason::HostExited);
-                holder.host_ended(reason, Some(status.into_raw()));
+                #[cfg(unix)]
+                let raw = Some(status.into_raw());
+                #[cfg(windows)]
+                let raw = status.code();
+                holder.host_ended(reason, raw);
                 host_done = true;
                 if reason == ExitReason::OrphanStop {
                     // Stopped at the orphan bound: leave now, the reason in the record.
@@ -2277,7 +2333,7 @@ fn stop(holder: &Arc<Holder>, id: Option<u64>, reason: &str, generation: u64) ->
         return refused(code, message);
     }
     log_line!("holder_stop: reason={reason} generation={generation}");
-    #[cfg(all(feature = "test-support", debug_assertions))]
+    #[cfg(all(unix, feature = "test-support", debug_assertions))]
     super::request_recorder::lifecycle(
         "CONTROL_STOP",
         generation,

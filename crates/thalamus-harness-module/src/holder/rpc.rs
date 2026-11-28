@@ -314,7 +314,11 @@ mod tests {
             writeln!(writer, "{long}").unwrap();
             write!(writer, "last").unwrap();
         });
+        #[cfg(unix)]
         let stdout: std::process::ChildStdout = std::os::fd::OwnedFd::from(reader).into();
+        #[cfg(windows)]
+        let stdout: std::process::ChildStdout =
+            std::os::windows::io::OwnedHandle::from(reader).into();
         let mut lines = Vec::new();
         follow(stdout, |line| lines.push(line)).await;
         feeder.join().unwrap();

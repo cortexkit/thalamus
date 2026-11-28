@@ -576,6 +576,7 @@ async fn read(
 }
 
 /// The elapsed time ends at the notice, not at the keeper's later reap or holder exit.
+#[cfg(unix)]
 fn log_exit(notice: &ExitNotice, requested: Option<std::time::Instant>) {
     use std::os::unix::process::ExitStatusExt;
     let stop_ms = requested.map(|started| started.elapsed().as_millis());
@@ -601,13 +602,26 @@ fn log_exit(notice: &ExitNotice, requested: Option<std::time::Instant>) {
     }
 }
 
+#[cfg(unix)]
 fn requested_normal_exit(notice: &ExitNotice, requested: bool) -> bool {
     requested
         && notice.reason == super::record::ExitReason::Stopped
         && notice.status.is_some_and(|raw| raw & 255 == 0)
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+fn log_exit(notice: &ExitNotice, requested: Option<std::time::Instant>) {
+    let stop_ms = requested.map(|started| started.elapsed().as_millis());
+    if requested.is_some() && notice.reason == super::record::ExitReason::Stopped {
+        tracing::info!(target: "holder", reason = notice.reason.as_str(), status = ?notice.status,
+            ?stop_ms, "a held host ended after a requested stop");
+    } else {
+        tracing::warn!(target: "holder", reason = notice.reason.as_str(), status = ?notice.status,
+            ?stop_ms, "a held host ended");
+    }
+}
+
+#[cfg(all(test, unix))]
 mod exit_log_tests {
     use super::*;
     use crate::holder::record::ExitReason;

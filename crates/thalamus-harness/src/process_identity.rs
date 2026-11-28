@@ -76,7 +76,10 @@ mod pinned;
 mod recovery;
 pub use owned::{OwnedAsyncChild, OwnedChild, OwnedProcess, ProcessEvent};
 #[cfg(windows)]
-pub use owned_windows::{WindowsLaunch, WindowsOwnedChild, WindowsStdio, WindowsStopStep};
+pub use owned_windows::{
+    windows_forward_pipe, windows_inheritable, windows_launch_environment, WindowsHelperChild,
+    WindowsLaunch, WindowsOwnedChild, WindowsStdio, WindowsStopStep,
+};
 #[cfg(target_os = "linux")]
 pub use pinned::{PinError, PinnedProcess};
 pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};

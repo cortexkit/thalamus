@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use thalamus_harness::process_identity::{current_uid, read_identity};
+use thalamus_harness::process_identity::current_uid;
+#[cfg(unix)]
+use thalamus_harness::process_identity::read_identity;
 use tokio::io::BufReader;
 
 /// How long a new holder may take to announce its control listener.
@@ -96,9 +98,14 @@ pub struct HolderLaunch {
     /// The first record, as the module wrote it.
     pub record: HolderRecord,
     /// The holder: this module's child, so the caller reaps it.
-    pub child: std::process::Child,
+    pub child: HolderChild,
     pub credentials: Credentials,
 }
+
+#[cfg(unix)]
+pub type HolderChild = std::process::Child;
+#[cfg(windows)]
+pub type HolderChild = thalamus_harness::process_identity::WindowsHelperChild;
 
 /// `sha256:<hex>` of the file at `path`, computed once per path.
 fn file_digest(path: &Path) -> io::Result<String> {
@@ -172,7 +179,9 @@ pub fn launch(
     super::isolate_environment(&mut command);
     command
         .arg(super::HOLDER_ARGUMENT)
-        .arg(crate::supervisor_build_identity())
+        .arg(crate::supervisor_build_identity());
+    #[cfg(unix)]
+    command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(log);
@@ -182,7 +191,10 @@ pub fn launch(
     if std::env::var_os(super::overrides::VARIABLE).is_none() {
         command.env(super::overrides::VARIABLE, r#"{"orphan_ms":60000}"#);
     }
+    #[cfg(unix)]
     let mut child = command.spawn()?;
+    #[cfg(windows)]
+    let (mut child, (stdin, stdout)) = super::windows::spawn_helper(&command, &log, &[])?;
     let launched = (|| -> Result<HolderRecord, LaunchError> {
         let holder_spec = HolderSpec {
             control_secret: secret.to_owned(),
@@ -202,12 +214,16 @@ pub fn launch(
             managed_head: spec.pi.as_ref().map(|pi| pi.head.clone()),
             stderr: spec.stderr.clone(),
         };
+        #[cfg(unix)]
         let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("the holder's stdin isn't piped"))?;
+        #[cfg(windows)]
+        let mut stdin = stdin;
         writeln!(stdin, "{}", serde_json::to_string(&holder_spec)?)?;
         stdin.flush()?;
+        #[cfg(unix)]
         let stdout = child
             .stdout
             .take()
@@ -224,9 +240,12 @@ pub fn launch(
         let ready: Ready = serde_json::from_str(&line)
             .map_err(|error| io::Error::other(format!("the holder's announcement: {error}")))?;
         // The holder is this module's unreaped child, so its pid names it.
+        #[cfg(unix)]
         let identity = read_identity(child.id())
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("the holder exited before its record"))?;
+        #[cfg(windows)]
+        let identity = child.identity().map_err(io::Error::other)?;
         if identity.uid != current_uid().map_err(io::Error::other)? {
             return Err(io::Error::other("the holder belongs to another user").into());
         }

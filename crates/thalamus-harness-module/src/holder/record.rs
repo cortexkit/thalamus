@@ -207,7 +207,10 @@ pub fn open_launch_log(path: &Path) -> io::Result<(std::fs::File, Option<io::Err
             format!("moving it to {}: {error}", previous.display()),
         )),
     };
+    #[cfg(unix)]
     let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    let mut options = broca_owner_only::OpenOptions::new();
     options.create(true);
     if kept.is_none() {
         options.write(true).truncate(true);
@@ -224,13 +227,28 @@ pub fn open_launch_log(path: &Path) -> io::Result<(std::fs::File, Option<io::Err
 
 /// Create `dir` (and its parents) readable by this user alone.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    #[cfg(windows)]
+    {
+        broca_owner_only::create_dir_all(dir)?;
+        broca_owner_only::repair(dir)?;
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn open_private_log(path: &Path) -> io::Result<std::fs::File> {
+    broca_owner_only::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
 }
 
 /// Replace `path` with `bytes`, readable by this user alone: written under a temporary name
@@ -248,7 +266,10 @@ pub fn write_private_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::process::id()
     ));
     {
+        #[cfg(unix)]
         let mut options = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        let mut options = broca_owner_only::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
         {
@@ -260,7 +281,10 @@ pub fn write_private_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()?;
     }
     std::fs::rename(&partial, path)?;
-    std::fs::File::open(dir)?.sync_all()
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    // Windows can flush the file contents, but std cannot open a directory for syncing.
+    Ok(())
 }
 
 pub fn write_record(path: &Path, record: &HolderRecord) -> io::Result<()> {
@@ -456,7 +480,10 @@ mod tests {
             pid,
             start: format!("boot:{pid}"),
             group: 4000,
+            #[cfg(unix)]
             uid: 501,
+            #[cfg(windows)]
+            uid: "S-1-5-21-501".into(),
         }
     }
 

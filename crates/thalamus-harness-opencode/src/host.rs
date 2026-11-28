@@ -7,7 +7,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(all(test, target_os = "linux"))]
 use std::process::Child;
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -252,7 +254,7 @@ impl From<identity::IdentityError> for HostError {
 }
 
 // The shared process-identity functions, with errors in this host's own terms.
-fn current_uid() -> Result<u32, HostError> {
+fn current_uid() -> Result<identity::ProcessOwner, HostError> {
     Ok(identity::current_uid()?)
 }
 fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
@@ -2067,7 +2069,16 @@ fn is_our_record(path: &Path, record: &HostRecord) -> bool {
         && record.launch.bytes().all(|b| b.is_ascii_hexdigit())
         && path.file_name().and_then(|s| s.to_str())
             == Some(format!("{RECORD_PREFIX}{}.json", record.launch).as_str())
-        && record.process.uid == current_uid().unwrap_or(u32::MAX)
+        && {
+            #[cfg(unix)]
+            {
+                record.process.uid == current_uid().unwrap_or(u32::MAX)
+            }
+            #[cfg(windows)]
+            {
+                current_uid().is_ok_and(|owner| record.process.uid == owner)
+            }
+        }
         && record.owner.uid == record.process.uid
         && record.process.pid > 1
         && record.port != 0

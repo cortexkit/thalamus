@@ -59,7 +59,7 @@ pub mod client;
 pub mod compat;
 pub mod digest;
 pub(crate) mod events;
-#[cfg(all(feature = "test-support", debug_assertions))]
+#[cfg(all(unix, feature = "test-support", debug_assertions))]
 mod grant_witness;
 pub mod host_calls;
 pub mod host_log;
@@ -70,12 +70,17 @@ pub mod process;
 pub mod protocol;
 pub mod proxy;
 pub mod record;
-#[cfg(all(feature = "test-support", debug_assertions))]
+#[cfg(all(unix, feature = "test-support", debug_assertions))]
 mod request_recorder;
 pub mod rpc;
 pub mod secret;
 
 pub use client::{launch, HolderLaunch, LaunchError, LaunchSpec};
+#[cfg(windows)]
+mod windows;
+pub use client::HolderChild;
+#[cfg(windows)]
+pub(crate) use process::windows_keeper_entry;
 
 /// The hidden first argument that runs this image as a holder.
 pub const HOLDER_ARGUMENT: &str = "--internal-thalamus-holder";
@@ -239,7 +244,10 @@ fn test_image() -> std::io::Result<std::path::PathBuf> {
                     }
                 })
                 .unwrap_or_else(|| root.join("target"));
-            Ok(target.join("debug").join("ck-thalamus-harness"))
+            Ok(target.join("debug").join(format!(
+                "ck-thalamus-harness{}",
+                std::env::consts::EXE_SUFFIX
+            )))
         })
         .clone()
         .map_err(std::io::Error::other)

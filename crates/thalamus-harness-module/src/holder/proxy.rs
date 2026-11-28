@@ -263,7 +263,7 @@ impl Proxy {
     /// Issue the token for the instance now attached at `generation`. The displaced
     /// generation's token is retired, and its reads still in flight are cancelled.
     pub(super) fn grant(&self, generation: u64) -> ProxyGrant {
-        #[cfg(all(feature = "test-support", debug_assertions))]
+        #[cfg(all(unix, feature = "test-support", debug_assertions))]
         super::grant_witness::revoke();
         let token = super::secret::random_hex(32);
         let mut grants = self.grants();
@@ -285,7 +285,7 @@ impl Proxy {
             endpoint: self.endpoint.clone(),
             token,
         };
-        #[cfg(all(feature = "test-support", debug_assertions))]
+        #[cfg(all(unix, feature = "test-support", debug_assertions))]
         super::grant_witness::publish(generation, &grant);
         grant
     }
@@ -397,7 +397,7 @@ impl Proxy {
     }
 }
 
-#[cfg(all(feature = "test-support", debug_assertions))]
+#[cfg(all(unix, feature = "test-support", debug_assertions))]
 impl Drop for Proxy {
     fn drop(&mut self) {
         super::grant_witness::revoke();
@@ -608,7 +608,7 @@ pub(super) async fn handle(
     let method = parts.method.as_str().to_owned();
     let headers = passed_on(&parts.headers);
     if parts.method == hyper::Method::GET || parts.method == hyper::Method::HEAD {
-        #[cfg(all(feature = "test-support", debug_assertions))]
+        #[cfg(all(unix, feature = "test-support", debug_assertions))]
         if let Caller::Instance(generation) = caller {
             super::request_recorder::record(generation, &method, &path);
         }
@@ -807,7 +807,7 @@ async fn mutate(
     let budget = thalamus_harness_opencode::http::Mutation::for_request(&method, &path).budget();
     tokio::spawn(async move {
         holder.set_op(&op_id, OpState::Pending, None);
-        #[cfg(all(feature = "test-support", debug_assertions))]
+        #[cfg(all(unix, feature = "test-support", debug_assertions))]
         super::request_recorder::record(_generation, &method, &path);
         let sent = tokio::time::timeout(budget, control.open(&method, &path, &headers, body))
             .await
