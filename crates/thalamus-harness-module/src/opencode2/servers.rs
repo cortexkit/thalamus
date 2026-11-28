@@ -70,8 +70,11 @@ impl Opencode2Host {
     }
 }
 
-/// The authority the module uses to reach both holders. The servers keep their own
-/// attachments and readiness; sharing the authority fences both at the same generation.
+/// The authority the module uses to reach both holders: its instance generation, holder
+/// secrets, compatibility rules, vault relay and health. Each server keeps its own
+/// attachment and readiness. A holder takes commands only from the module instance
+/// with the newest generation, and sharing this one record gives both holders the same
+/// generation, so neither still obeys an older module instance after the other moved on.
 pub(super) struct Module {
     pub(super) generation: AtomicU64,
     pub(super) compat: Mutex<Arc<Compat>>,
