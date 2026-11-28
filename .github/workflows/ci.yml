@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, 'train/**']
+    branches: [main, 'train/**']
   pull_request:
   workflow_call:
   # A run can end without executing a single step when no runner is ever assigned,

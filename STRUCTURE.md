@@ -95,7 +95,7 @@ networked machine or leave it to CI.
 
 ### CI
 
-`.github/workflows/ci.yml` runs on pushes to `master` and `train/**`, pull requests,
+`.github/workflows/ci.yml` runs on pushes to `main` and `train/**`, pull requests,
 `workflow_dispatch` and `workflow_call`: formatting, watchdog unit tests, layout check,
 Clippy, workspace tests, the `keeper-test-seams` start-gap test, `npm ci` / typecheck /
 Node 24 suites for `pi-extension/thalamus`, `opencode2-plugin/thalamus` and

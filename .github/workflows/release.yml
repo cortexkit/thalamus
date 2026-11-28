@@ -57,13 +57,14 @@ jobs:
         shell: bash
         env:
           REVISION: ${{ steps.source.outputs.revision }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! git merge-base --is-ancestor "$REVISION" origin/master; then
-            echo "::error::$REVISION has not landed on origin/master"
+          if ! git merge-base --is-ancestor "$REVISION" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::$REVISION has not landed on origin/$DEFAULT_BRANCH"
             exit 1
           fi
-          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$REVISION" --branch master \
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$REVISION" --branch "$DEFAULT_BRANCH" \
             --event push --status success --limit 100 --json databaseId --jq '.[].databaseId')
           for run in $runs; do
             # A green workflow can include skipped steps. Require the named
@@ -75,7 +76,7 @@ jobs:
               exit 0
             fi
           done
-          echo "::error::no successful ci.yml push run on master for $REVISION ran the required test steps"
+          echo "::error::no successful ci.yml push run on $DEFAULT_BRANCH for $REVISION ran the required test steps"
           exit 1
 
   build:

@@ -29,7 +29,7 @@ if configuring a loader, copy it from the plugin's nested `loader/` folder
 configured loader path. No `node_modules` or test data ships in the ZIP.
 
 To rehearse without publishing, manually dispatch the workflow. To publish,
-use a `v<crate version>` tag on a commit that landed on `master` and passed push
+use a `v<crate version>` tag on a commit that landed on the default branch (`main`) and passed push
 CI. The workflow uploads a draft, checks the uploaded bytes against its assets,
 then publishes. Both Windows targets are withheld from builds and releases;
 `ck setup` reports `release-incomplete` there. Set `THALAMUS_PUBLISH_WINDOWS` to
