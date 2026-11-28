@@ -716,7 +716,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_eighth_request_is_final",
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_timeout_keeps_the_completed_request",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_gone_or_undeletable_fork_child_is_settled",
-    # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.326, staged by probes/claude-code-linux/
+    # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.332, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and
     # a placeholder key, runs a plan tool, takes a steer into a running turn, stops a turn,
@@ -1025,14 +1025,8 @@ LOCAL_HOST_BINARY = {
     # (actual proxy), and THALAMUS_CODEX_EVIDENCE (private evidence directory).
     # python3 must be on PATH. Upstreams are loopback fakes; no account is used.
     "thalamus-harness-codex gateway::conformance::real_codex_gateway_conformance_driver",
-    # Claude Code at /opt/homebrew/bin/claude (2.1.291) and Node: record dummy-key
-    # requests with new empty HOME/config directories and a private Thalamus plugin
-    # copy against fake_provider.mjs. THALAMUS_NODE_BIN optionally names Node.
-    # No operator ~/.claude, production gateway, or provider quota.
-    # Needs CK_SUBC_BIN (a ck-subc built at the subconscious commit pinned in Cargo.toml)
-    # and a privately installed stock OpenCode 2.2.3. Drives the llm-runner
-    # conformance kit over real daemon management routes, with a scripted loopback
-    # model and the kit's conformance_echo tool module running under the test daemon.
+    # See probes/harness-llm-runner-conformance/README.md for CK_SUBC_BIN and the
+    # selected KIT_HOST prerequisites.
     "harness-llm-runner-conformance::live real_runner_conformance",
     "harness-llm-runner-conformance::live real_runner_preflight_spawn",
     # CK_SUBC_BIN and CK_BUS_BIN select test builds; CK_NATS_SERVER_BIN (or PATH)
@@ -1060,7 +1054,7 @@ LOCAL_HOST_BINARY = {
     # probes/claude-code/fake_provider.mjs; a real subagent calls the session's MCP server
     # without spending API quota.
     "thalamus-harness-claude mcp::tests::live::real_claude_subagent_tool_attribution",
-    # THALAMUS_CLAUDE_CODE_BIN: Claude Code 2.1.326 with private HOME and data, cache, state and config folders, a
+    # THALAMUS_CLAUDE_CODE_BIN: Claude Code 2.1.332 with private HOME and data, cache, state and config folders, a
     # dummy key, and the spike's stand-in model (probes/claude-code-spike/standin.py, python3):
     # a plan tool runs through the module's MCP server and tool lane, and every request carries
     # only the plan's system text and tools; a call held past Claude Code's idle limit is kept

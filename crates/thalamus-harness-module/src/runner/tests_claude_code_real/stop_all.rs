@@ -90,7 +90,7 @@ fn finished_events(watch: &Watch, tool_use: &str) -> Vec<Value> {
 /// asked to stop the session's work, once, its answer passed through. A subscriber sees the
 /// call's end, `cancelled`, once, and the run's end once and last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_stop_all_stops_a_long_mutating_call_and_ends_the_turn_once() {
     let rig = Rig::start("real-claude-code-stop-all").await;
     answering_stop(&rig);
@@ -166,7 +166,7 @@ async fn real_claude_code_stop_all_stops_a_long_mutating_call_and_ends_the_turn_
 /// the call was stopped, which the next run's first request carries to the model. Storing
 /// that result doesn't put the record away, though it disagrees with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_result_after_stop_alls_run_end_settles_the_record_and_publishes_nothing(
 ) {
     const LATE: &str = "echo: approved and ran after the stop";

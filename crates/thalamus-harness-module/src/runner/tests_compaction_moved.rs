@@ -189,7 +189,7 @@ async fn moved_head(
 /// `compaction_unavailable`, the stand-in model receives no request, and the provider is
 /// told its view was dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_moved_head_whose_view_was_dropped_sends_the_model_nothing() {
     let mc = Arc::new(super::super::test_providers::Mc::default());
     let rig = Rig::start_with("real-opencode2-moved-dropped", Some(mc.clone())).await;
@@ -310,7 +310,7 @@ async fn real_opencode2_a_moved_head_whose_view_was_dropped_sends_the_model_noth
 /// estimate refuses the turn or rides to the provider. The stand-in model takes the
 /// request, and the provider is never asked for a view on the estimate's account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_request_estimated_over_the_window_goes_out() {
     // The provider answers every ride `nothing`.
     let mc = Arc::new(super::super::test_providers::Mc::default());
@@ -354,7 +354,7 @@ async fn real_opencode2_a_request_estimated_over_the_window_goes_out() {
 /// force: the next turn renders from it, and no moved message before its cut reaches the
 /// model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_moved_head_refuses_views_that_cut_before_its_move() {
     let mc = Arc::new(super::super::test_providers::Mc::default());
     let rig = Rig::start_with("real-opencode2-moved-mv7", Some(mc.clone())).await;
@@ -452,7 +452,7 @@ fn compaction_rows(rig: &Rig, native: &str) -> Vec<Value> {
 /// keeps; the runner forgets the marker, and when the provider's next view cuts, asks
 /// for one there under a new id, which OpenCode writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_marker_whose_view_was_dropped_before_opencode_wrote_it_is_not_written() {
     crate::head_tools::set_wait_slice_for_test(std::time::Duration::from_millis(500));
     let mc = Arc::new(super::super::test_providers::Mc::default());

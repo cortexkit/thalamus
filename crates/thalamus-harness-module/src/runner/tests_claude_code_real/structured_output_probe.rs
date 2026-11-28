@@ -370,7 +370,7 @@ async fn real_claude_code_module_interrupt_does_not_report_host_exit() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "measurement probe: needs Claude Code 2.1.328 in THALAMUS_CLAUDE_CODE_BIN and python3; private loopback model and MCP"]
+#[ignore = "measurement probe: needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; private loopback model and MCP"]
 async fn real_claude_code_structured_output_dispatch_and_turn_endings() {
     let only = std::env::var("THALAMUS_CC_STRUCTURED_OUTPUT_ONLY").unwrap_or_default();
     assert!(

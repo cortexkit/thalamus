@@ -37,7 +37,7 @@ fn record(name: &str, value: &Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_attest_resolves_view_tags_and_keeps_send_marks() {
     let plans = json!({"attest-call": [
         {"text": "I will cite the person's words.", "tools": [{"name": "mcp__thalamus__echo", "input": {"text": "citation"}}]},

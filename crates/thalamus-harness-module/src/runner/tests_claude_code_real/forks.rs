@@ -147,7 +147,7 @@ fn assistant(text: &str) -> Value {
 /// question carries the first and its answer, and a tool call in its answer ends the fork
 /// with the text before the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_fork_extends_the_heads_request_as_of_its_preparation() {
     let rig = Rig::start("real-claude-code-fork").await;
     let routed = rig.forks_through_gateway().await;
@@ -258,7 +258,7 @@ async fn real_claude_code_fork_extends_the_heads_request_as_of_its_preparation()
 /// A head whose newest request as of the preparation ended in a tool call (its tool still
 /// runs): the fork's request is that request alone, then the question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_fork_on_a_tool_call_leaves_the_answer_out() {
     let rig = Rig::start("real-claude-code-fork-tool").await;
     let routed = rig.forks_through_gateway().await;
@@ -301,7 +301,7 @@ async fn real_claude_code_fork_on_a_tool_call_leaves_the_answer_out() {
 /// Routing holding the head's account refuses the ask, and the stand-in model sees no
 /// request for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_fork_held_account_refuses_the_ask() {
     let rig = Rig::start("real-claude-code-fork-held").await;
     let routed = rig.forks_through_gateway().await;
@@ -345,7 +345,7 @@ async fn real_claude_code_fork_held_account_refuses_the_ask() {
 /// After a module restart, before the head runs again, the gateway keeps none of the
 /// head's requests: the ask is refused `fork_base_unavailable` and nothing is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_fork_after_a_module_restart_has_no_base() {
     let mut rig = Rig::start("real-claude-code-fork-restart").await;
     let routed = rig.forks_through_gateway().await;

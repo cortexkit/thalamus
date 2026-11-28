@@ -62,7 +62,7 @@ async fn rig_with_vault(
 /// the version's folder: the loader folder holds none, and naming it there kept the server
 /// from starting at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plugin_loader_starts_with_the_vault_relay_on() {
     // A short label: the vault relay's socket path lives under it.
     let (rig, loader, _report) = rig_with_vault("plv", Some(true)).await;
@@ -81,7 +81,7 @@ async fn real_opencode2_plugin_loader_starts_with_the_vault_relay_on() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version() {
     let (mut rig, _loader, report) = rig("real-plugin-loader-keep").await;
     let binding = rig.binding("ses_loader");
@@ -128,7 +128,7 @@ async fn real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_as_host_unavailable() {
     let (rig, loader, _report) = rig("real-plugin-loader-refuse").await;
     let binding = rig.binding("ses_loader_refuse");
@@ -222,7 +222,7 @@ async fn real_opencode2_plugin_loader_failed_location_is_not_delivered_as_host_u
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plugin_loader_refuses_a_fork_question_without_an_active_loader() {
     use crate::runner::fork::{Flight, ForkHost, ForkRecord};
     let (rig, loader, _) = rig("real-plugin-loader-fork-refuse").await;

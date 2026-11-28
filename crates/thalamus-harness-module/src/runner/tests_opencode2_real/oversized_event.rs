@@ -13,7 +13,7 @@ fn passes(native: &str) -> u64 {
 /// A person can send more text than the holder can forward on its control line.
 /// Recover that session without scheduling the idle sessions sharing the same server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_oversized_person_message_only_wakes_its_session() {
     let rig = Rig::start("real-opencode2-oversized-person").await;
     let mut managed = plan(&["aft", "prefrontal-core"]);

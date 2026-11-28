@@ -21,7 +21,7 @@ impl std::io::Write for Logs {
 /// following tool block must belong to the same indexed reply without invalidating reads
 /// or either of the two subscriptions following the session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_thinking_updates_indexes_the_whole_reply_once() {
     let logs = Logs::default();
     let writer = logs.clone();

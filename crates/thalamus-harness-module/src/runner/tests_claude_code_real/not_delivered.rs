@@ -17,7 +17,7 @@ fn pause(reference: &str) -> Arc<DeliverPause> {
 }
 
 #[tokio::test]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3"]
 async fn real_claude_code_no_stdin_twice_reads_not_delivered_and_never_writes_the_prompt() {
     let mut rig = Rig::start("real-claude-no-stdin").await;
     let binding = rig.binding("no-stdin");

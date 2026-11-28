@@ -18,8 +18,7 @@
 //! - `THALAMUS_SUBCONSCIOUS_ROOT`: a subconscious checkout at the daemon pin in
 //!   `Cargo.toml`, and optionally `THALAMUS_SUBCONSCIOUS_BIN`, its `ck-subc` build;
 //! - `THALAMUS_OPENCODE2_BIN`: OpenCode 2.3.2, 2.4.1 or 2.4.2;
-//! - `THALAMUS_CLAUDE_CODE_BIN`: Claude Code 2.1.331, as `probes/claude-code-linux/fetch.sh`
-//!   stages it;
+//! - `THALAMUS_CLAUDE_CODE_BIN`: use Claude Code 2.1.332 as staged by `linux-kit.sh`;
 //! - `PI_BIN`: the Pi pinned by `pi-extension/thalamus/package.json`.
 //!
 //! The file builds only with the `restart-survival-real` feature (see this crate's
@@ -106,7 +105,7 @@ impl Hosts {
         );
         let claude_code = staged(
             "THALAMUS_CLAUDE_CODE_BIN",
-            "Claude Code 2.1.331, as probes/claude-code-linux/fetch.sh stages it",
+            "Claude Code 2.1.332, as linux-kit.sh stages it",
         );
         // The check the module's Claude Code host makes before its first session, under
         // the same private environment.

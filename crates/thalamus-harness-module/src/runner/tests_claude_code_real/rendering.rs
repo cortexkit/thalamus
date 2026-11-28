@@ -102,7 +102,7 @@ pub(super) const DEFAULT_TEXT: &str = "A provider's default plan text.\n\nIt has
 /// ([`real_claude_code_resumes_with_its_first_launchs_system_text`]). The gateway finds
 /// the plan text by that equality, so this is what it rests on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_sends_its_launch_system_text_as_exactly_one_system_block() {
     let mut rig = Rig::start("real-claude-code-system-block").await;
     rig.provider
@@ -215,7 +215,7 @@ fn control_messages(request: &Value) -> (Vec<(usize, Value)>, Value) {
 /// a run's starting user message, so the note's position is checked against what this
 /// records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_where_its_control_message_stands() {
     // The second run is at effort `high`; the third names none.
     let rig = Rig::start("real-claude-code-control-message").await;
@@ -336,7 +336,7 @@ pub(super) fn carrying(rig: &Rig, text: &str) -> Vec<Value> {
 /// rules and reaches the model, and the run's tool-result step keeps that message as it
 /// was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_joins_a_plan_note_to_its_control_message() {
     let rig = Rig::start("real-claude-code-note-joins-control").await;
     let _gateway = rig.through_gateway().await;
@@ -408,7 +408,7 @@ async fn real_claude_code_joins_a_plan_note_to_its_control_message() {
 /// told once. A flush is the reconcile point: the next run's first request carries the
 /// new system text and the new tools together, and no note.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_applies_system_text_and_tools_together_at_the_reconcile_point() {
     let mut rig = Rig::start("real-claude-code-reconcile-point").await;
     let mut gateway = rig.through_gateway().await;
@@ -546,7 +546,7 @@ async fn real_claude_code_applies_system_text_and_tools_together_at_the_reconcil
 /// missing plan text. Its send is not delivered again, and a subscriber sees the run's
 /// end once, last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_holds_a_request_without_its_plan_text() {
     let rig = Rig::start("real-claude-code-held").await;
     let _gateway = rig.through_gateway().await;
@@ -603,7 +603,7 @@ async fn real_claude_code_holds_a_request_without_its_plan_text() {
 /// sends every request byte for byte as that build would have (`system`, `tools` and
 /// `messages` alike).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_renders_the_first_run_after_the_deploy_as_before() {
     let mut rig = Rig::start("real-claude-code-deploy-rendering").await;
     let mut gateway = rig.through_gateway().await;
@@ -674,7 +674,7 @@ async fn real_claude_code_renders_the_first_run_after_the_deploy_as_before() {
 /// applied, each followed by two module restarts), and the session file records that text
 /// in its prompt snapshot, where the gateway reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_resumes_with_its_first_launchs_system_text() {
     let mut rig = Rig::start("real-claude-code-resume-system").await;
     let binding = rig.binding("cc-resume-system");

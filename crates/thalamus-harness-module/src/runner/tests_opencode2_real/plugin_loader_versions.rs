@@ -58,7 +58,7 @@ async fn turn(rig: &Rig, binding: &super::super::Binding, id: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_real_loader_switch_between_turns_preserves_requests() {
     let versions = Versions::new("opencode2-plugin");
     let mut switched = rig("real-loader-between", &versions, &versions.a).await;
@@ -96,7 +96,7 @@ async fn real_opencode2_real_loader_switch_between_turns_preserves_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_real_loader_switch_with_a_held_tool_delivers_once() {
     use crate::runner::store::tool_call_records::CallState;
     let versions = Versions::new("opencode2-plugin");
@@ -197,7 +197,7 @@ async fn real_opencode2_real_loader_switch_with_a_held_tool_delivers_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_real_loader_broken_version_keeps_a_and_imports_once() {
     let versions = Versions::new("opencode2-plugin");
     let mut rig = rig("real-loader-broken", &versions, &versions.a).await;
@@ -220,7 +220,7 @@ async fn real_opencode2_real_loader_broken_version_keeps_a_and_imports_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_real_loader_three_versions_complete() {
     let versions = Versions::new("opencode2-plugin");
     let mut rig = rig("real-loader-three", &versions, &versions.a).await;
@@ -240,7 +240,7 @@ async fn real_opencode2_real_loader_three_versions_complete() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_real_loader_without_a_version_cannot_run_tools() {
     let versions = Versions::new("opencode2-plugin");
     let rig = rig("real-loader-empty", &versions, &versions.broken).await;

@@ -226,7 +226,7 @@ pub(super) fn session_file(rig: &Rig, reference: &str) -> PathBuf {
 /// uploads and commits, and a send attaching it is refused `media_unsupported` before
 /// anything is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their_bytes() {
     let rig = Rig::start("real-claude-code-media").await;
     let routed = routed(&rig).await;
@@ -386,7 +386,7 @@ async fn real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their
 /// image, which a session this build creates never shows
 /// ([`real_claude_code_image_notes_leave_only_new_sessions`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_lands_a_send_of_files_alone() {
     let rig = Rig::start("real-claude-code-media-only").await;
     let routed = routed(&rig).await;
@@ -457,7 +457,7 @@ async fn real_claude_code_lands_a_send_of_files_alone() {
 /// after a module restart. Once the session file is deleted, the photo is refused with the
 /// same reading error as the session's text; the runner keeps no copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_reads_media_from_the_session_file_and_refuses_it_once_the_file_is_gone() {
     let mut rig = Rig::start("real-claude-code-media-kept").await;
     let _routed = routed(&rig).await;
@@ -532,7 +532,7 @@ async fn real_claude_code_reads_media_from_the_session_file_and_refuses_it_once_
 /// A photo steered into a running turn reaches the model with its bytes, the steer lands
 /// as a step in the entry carrying its text, and the photo is stored with the turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_takes_a_steered_photo_into_the_running_turn() {
     let rig = Rig::start("real-claude-code-media-steer").await;
     let binding = rig.binding("cc-media-steer");
@@ -695,7 +695,7 @@ fn stored_rules(rig: &Rig, reference: &str) -> Option<i64> {
 /// build created (its stored launch names no rules) keeps sending and reading the note
 /// exactly as Claude Code wrote it, in the request and in every read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_image_notes_leave_only_new_sessions() {
     let mut rig = Rig::start("real-claude-code-image-notes").await;
     let routed_before = routed(&rig).await;

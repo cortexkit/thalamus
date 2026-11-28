@@ -124,7 +124,7 @@ impl Rig {
 /// Claude Code keeps its saved schema after a relist, but does not validate calls
 /// against it: the gateway can offer the new required field and the call reaches MCP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_passes_inputs_its_restored_tool_schema_does_not_allow() {
     let rig = rig("real-claude-code-stale-schema-input", None).await;
     let _gateway = rig.through_gateway().await;
@@ -324,7 +324,7 @@ async fn changed_definition_at_next_run(add_compaction: bool, add_tool: bool) {
 /// The gateway replaces a kept tool's saved definition with the applied plan's at the
 /// next run boundary. The original run completes without a restart or redelivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_applies_changed_tool_definitions_at_the_next_run() {
     changed_definition_at_next_run(false, false).await;
 }
@@ -332,7 +332,7 @@ async fn real_claude_code_applies_changed_tool_definitions_at_the_next_run() {
 /// A compaction item added with changed tool definitions applies with the same plan,
 /// and its provider gets Setup on that next run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_applies_changed_tool_definitions_and_added_compaction_at_the_next_run() {
     changed_definition_at_next_run(true, false).await;
 }
@@ -340,7 +340,7 @@ async fn real_claude_code_applies_changed_tool_definitions_and_added_compaction_
 /// A retained definition change and an added tool apply together without a relaunch;
 /// neither the old definition nor a partial tool set reaches the next run's model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_applies_changed_tool_definitions_and_added_tool_without_a_relaunch() {
     changed_definition_at_next_run(false, true).await;
 }
@@ -350,7 +350,7 @@ async fn real_claude_code_applies_changed_tool_definitions_and_added_tool_withou
 /// tool, and the model's call of it runs in the module's tool lane and returns its result,
 /// all with the process Claude Code ran before the change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_takes_an_added_tool_without_a_relaunch() {
     let rig = rig("real-claude-code-tool-added", None).await;
     let _gateway = rig.through_gateway().await;
@@ -418,7 +418,7 @@ async fn real_claude_code_takes_an_added_tool_without_a_relaunch() {
 /// a process that isn't told its tools changed is started again with `--resume` on the
 /// new tools before the next prompt reaches it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_refuses_a_removed_tool_and_relaunches_when_not_told() {
     let rig = rig("real-claude-code-tool-removed", None).await;
     let _gateway = rig.through_gateway().await;
@@ -503,7 +503,7 @@ async fn real_claude_code_refuses_a_removed_tool_and_relaunches_when_not_told() 
 /// be started again on them) ends the next send's run `host_relaunch_failed`: its prompt
 /// never reaches Claude Code, so no request on the tools the change replaces goes out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_installed() {
     let rig = rig("real-claude-code-tool-relaunch-fails", None).await;
     let _gateway = rig.through_gateway().await;
@@ -569,7 +569,7 @@ async fn real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_instal
 /// delivered again as a new run, which runs on them. On an optional change the run goes
 /// ahead on the plan in effect, its system text and tools, and the change stays pending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_checks_a_runs_first_request_against_the_tools_change() {
     for required in [true, false] {
         let label = if required { "required" } else { "optional" };
@@ -657,7 +657,7 @@ async fn real_claude_code_checks_a_runs_first_request_against_the_tools_change()
 /// system text: the change applies in that request, without a restart or a redelivery,
 /// and the run's call runs on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_applies_a_change_keeping_tool_names_at_its_reconcile_point() {
     let rig = rig("real-claude-code-kept-names-route-change", None).await;
     let _gateway = rig.through_gateway().await;
@@ -724,7 +724,7 @@ async fn real_claude_code_applies_a_change_keeping_tool_names_at_its_reconcile_p
 /// pending, goes ahead on the plan in effect: the process offers the tools it had, and
 /// nothing ends `host_relaunch_failed`. The change applies at the next run's start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_goes_ahead_on_a_route_change_with_a_tools_change_pending() {
     // The second run alone selects another model, so its first request reaches the
     // reconcile point by its route.

@@ -50,7 +50,7 @@ fn sent_with(rig: &Rig, text: &str) -> String {
 /// fifth turn, and the rebuilt session's request for the same fifth prompt is byte for byte
 /// the one sent before the deletion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_session_file_is_rebuilt_exactly_from_its_stream() {
     let plans = json!({"cc-edit": [
         {"text": "Editing.", "tools": [{"name": EDIT,

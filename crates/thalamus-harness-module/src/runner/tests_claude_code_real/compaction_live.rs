@@ -33,7 +33,7 @@ mod proof;
 
 /// The live proof (this module's doc). Built without `test-support` it can only say so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs THALAMUS_CC_LIVE=1 (a real Claude model on Claude Code's own sign-in) or THALAMUS_TEST_CLAUDE_CODE_UPSTREAM=standin, Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN, python3 and --features test-support"]
+#[ignore = "needs THALAMUS_CC_LIVE=1 (a real Claude model on Claude Code's own sign-in) or THALAMUS_TEST_CLAUDE_CODE_UPSTREAM=standin, Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN, python3 and --features test-support"]
 async fn real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model() {
     #[cfg(feature = "test-support")]
     proof::run().await;

@@ -954,7 +954,7 @@ pub(super) fn plan(providers: &[&str]) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_runs_a_turn_and_stores_it() {
     let rig = Rig::start("real-opencode2").await;
     let binding = rig.binding("ses_turn");
@@ -1030,7 +1030,7 @@ async fn real_opencode2_session_runs_a_turn_and_stores_it() {
 /// only that session's plan system text and tools (OpenCode's own built-ins never), and
 /// a plan tool the model calls runs in the module through the provider that serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_sessions_each_get_their_own_plan_tools() {
     let rig = Rig::start("real-opencode2-plans").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -1125,7 +1125,7 @@ async fn real_opencode2_sessions_each_get_their_own_plan_tools() {
 /// OpenCode asks no permission for the call: the Thalamus plugin answers any permission
 /// prompt no, and the call would then fail with that answer instead of the tool's result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_plan_without_edit_runs_its_apply_patch() {
     let rig = Rig::start_claude("real-opencode2-apply-patch").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -1223,7 +1223,7 @@ async fn real_opencode2_a_plan_without_edit_runs_its_apply_patch() {
 /// that view (a summary inserted at the start), and each turn's writes reach the
 /// provider in notices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_renders_its_compaction_view() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
@@ -1554,7 +1554,7 @@ async fn real_opencode2_session_renders_its_compaction_view() {
 /// that took the reading as measured under the newer view would build another one for
 /// nothing, and the next request would rewrite the prompt cache a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_reading_names_the_view_its_request_rendered_with() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
@@ -1760,7 +1760,7 @@ async fn notice_where(
 /// it costs, not by its short visible text. Every notice carrying a count names the
 /// family too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_pages_carry_a_steps_reasoning_estimate() {
     let mc = Arc::new(super::test_providers::Mc::default());
     let rig = Rig::start_with("real-opencode2-reasoning-counts", Some(mc.clone())).await;
@@ -1865,7 +1865,7 @@ async fn real_opencode2_pages_carry_a_steps_reasoning_estimate() {
 /// session moved in from another host, the move's cut keeps the positional numbers its
 /// first request here recorded, below its provider's checkpoint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_reads_before_the_window_answer_as_the_whole_transcript() {
     use cortexkit_role_compaction::view::{Edit, EditOp, View};
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -2163,7 +2163,7 @@ fn highest_tag(entry: &Value) -> u64 {
 /// Native scenario forks preserve frozen numbering and exclude copied usage before
 /// the operator receives their ids; adopting and sending to one leaves its siblings alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_scenario_copies_keep_numbering_and_isolate_turns() {
     let mc = Arc::new(super::test_providers::Mc::default());
     let rig = Rig::start_with("real-opencode2-scenario-copies", Some(mc)).await;
@@ -2421,7 +2421,7 @@ mod view_window;
 /// id core chose, creating that session on the shared server with no message and no run;
 /// `session.adopt` confirms the plan; the first turn is a later plain send.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_head_starts_without_a_turn_and_takes_its_first_send() {
     let rig = Rig::start("real-opencode2-host-start").await;
     let binding = rig.binding("ses_corechosenhead0001");
@@ -2494,7 +2494,7 @@ async fn real_opencode2_head_starts_without_a_turn_and_takes_its_first_send() {
 /// it, and the next start of the same session creates it afresh. A session the server
 /// already held when the start came (a head moved in with its history) is left as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_start_refused_after_launch_leaves_no_session_it_created() {
     let rig = Rig::start("real-opencode2-refused-start").await;
     let start = json!({"send_id": "start-1", "plan": plan(&["prefrontal-core"]), "model": model()});
@@ -2619,7 +2619,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
 /// request once the plugin confirms it, and that request offers only the new plan's
 /// tools, with no server restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plan_change_applies_at_the_next_run() {
     let rig = Rig::start("real-opencode2-plan-change").await;
     let binding = rig.binding("ses_planchange");
@@ -2677,7 +2677,7 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_no_surface_refresh_changes_no_request_bytes() {
     let mut requests = Vec::new();
     for refresh in [false, true] {
@@ -2748,7 +2748,7 @@ async fn real_opencode2_no_surface_refresh_changes_no_request_bytes() {
 /// Published hints distinguish a tools-only refresh from a system-only refresh.
 /// A new generation carrying identical content must not invent either rewrite cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_step_cause_digests_follow_plan_content() {
     use cortexkit_role_llm_runner::step_events::decode_step_finished;
     let rig = Rig::start("real-opencode2-step-causes").await;
@@ -2860,7 +2860,7 @@ async fn real_opencode2_step_cause_digests_follow_plan_content() {
 /// Setup to the provider for the history already there and goes out with that history
 /// unreduced; a view the provider then hands over renders on a later step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_refresh_adds_a_compaction_provider() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
@@ -3110,7 +3110,7 @@ fn bash_refused(request: &Value) -> bool {
 /// bytes. A flush is the reconcile point: the run after it carries the new plan and no
 /// note, and the session reports the change applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point() {
     let mut rig = Rig::start_claude("real-opencode2-plan-notes").await;
     let binding = rig.binding("ses_plannotes");
@@ -3325,7 +3325,7 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
 /// tools alone keeps waiting without a note, its removal refused at the gate; a change to
 /// the system text applies in full at the next run's start (`no_note_form`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools() {
     let rig = Rig::start_claude("real-opencode2-plan-notes-no-form").await;
     let binding = rig.binding("ses_noform");
@@ -3433,7 +3433,7 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
 /// A run that starts on another model is a reconcile point: the provider's cache for the
 /// old model is no use to it, so a change waiting under notes applies with that run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
     use cortexkit_role_tool_provider::catalog::ToolVersion;
 
@@ -3517,7 +3517,7 @@ async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
 /// the same bytes as a full render is `test/same-bytes.test.ts`, over the step records
 /// these real-host tests write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_later_turns_request_goes_out_joined() {
     let recording = crate::opencode2::retry_observation::start().await;
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -3628,7 +3628,7 @@ async fn real_opencode2_a_later_turns_request_goes_out_joined() {
 /// request only. The session's compaction provider still hears each reply's prompt size,
 /// under the view its request went out with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() {
     let recording = crate::opencode2::retry_observation::start().await;
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -3747,7 +3747,7 @@ async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() 
 /// number from `session.entries`, the next reply names it, and the recorded set holds
 /// the call's key and the output's bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_reply_references_resolve_to_shown_outputs() {
     use base64::Engine;
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -3924,7 +3924,7 @@ async fn upload_typed(rig: &Rig, binding: &super::Binding, mime: &str, bytes: &[
 /// the file alone (`media_only_send`). A session whose model takes no images refuses the
 /// same send as `media_unsupported`, and the session head says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
     use base64::Engine;
     let rig = Rig::start("real-opencode2-uploads").await;
@@ -4052,7 +4052,7 @@ async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
 /// alike; the message's text is served as stored. Its bytes then come back through
 /// `session.media_read` under the digest the ref names.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_read_serves() {
     use base64::Engine;
     let rig = Rig::start("real-opencode2-media-refs").await;
@@ -4168,7 +4168,7 @@ async fn real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_re
 /// `media_ref` on a media-refs read, the same one a descriptors read serves, whose bytes
 /// `session.media_read` serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text() {
     use base64::Engine;
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -4359,7 +4359,7 @@ async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text()
 /// `message_senders`): the owner's own prompt names the owner, and a plan-named sender's
 /// names that sender, with the client id it sent. An assistant row names no sender.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_display_rows_name_each_messages_sender() {
     let rig = Rig::start("real-opencode2-senders").await;
     let binding = rig.binding("ses_sendersnamed001");
@@ -4448,7 +4448,7 @@ async fn real_opencode2_display_rows_name_each_messages_sender() {
 /// unkeyed send, so no `submission_id` ever stands in for a key: the plan-named sender's
 /// unkeyed send is refused `scope_owner_mismatch` and leaves no message behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_module_messages_name_their_send_ids() {
     let rig = Rig::start("real-opencode2-send-ids").await;
     let binding = rig.binding("ses_sendidsnamed001");
@@ -4563,7 +4563,7 @@ async fn real_opencode2_module_messages_name_their_send_ids() {
 /// carries it as a message of its own. The session holds no message of its own for the
 /// send either: it reads back delivered with that call, and no entry carries its text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
     let recording = crate::opencode2::retry_observation::start().await;
     let rig = Rig::start("real-opencode2-tool-result").await;
@@ -4694,7 +4694,7 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
 /// goes out without asking the module, with the text right after the result, and the
 /// send reads back delivered with the call it rode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_send_rides_the_result_of_a_request_that_goes_out_without_asking() {
     let recording = crate::opencode2::retry_observation::start().await;
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -4826,7 +4826,7 @@ async fn real_opencode2_a_send_rides_the_result_of_a_request_that_goes_out_witho
 /// for the call while it runs, yet the send is never steered in as a message of its
 /// own: no transcript entry holds its text, and its receipt names the carrying call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result() {
     let rig = Rig::start("real-opencode2-first-possible").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -4939,7 +4939,7 @@ async fn wait_until(what: &str, done: impl Fn() -> bool) {
 /// the nonzero token counts OpenCode stored for it, all ahead of the turn's end. Their
 /// counts add up to the run's own usage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step() {
     use crate::session_events::STEP_FINISHED;
     let rig = Rig::start("real-opencode2-step-hints").await;
@@ -5066,7 +5066,7 @@ async fn real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step() {
 /// went to and the key the plugin ran it by, the same key `session.read` serves for it.
 /// The list reads the same after a module restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_runs_tool_calls_are_listed() {
     let mut rig = Rig::start("real-opencode2-run-tool-calls").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -5139,7 +5139,7 @@ async fn real_opencode2_a_runs_tool_calls_are_listed() {
 /// `notice_delivered` event says so when each lands, and neither the landing nor the
 /// facts move the history version. The ride receipt names the same call key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_ride_is_a_notice_on_its_carrying_message() {
     let rig = Rig::start("real-opencode2-notices").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -5291,7 +5291,7 @@ async fn real_opencode2_a_ride_is_a_notice_on_its_carrying_message() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_sends_a_datetime_notice() {
     use super::test_datetime as datetime;
 
@@ -5337,7 +5337,7 @@ async fn real_opencode2_sends_a_datetime_notice() {
 /// the member, before anything is written. (Both marks at once are accepted here, since
 /// OpenCode 2 declares `notice_with_speaks_for`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_marks_are_served_and_refused_before_any_write() {
     let rig = Rig::start("real-opencode2-marks").await;
     let binding = rig.binding("ses_marksservedone1");
@@ -5481,7 +5481,7 @@ async fn written(rig: &Rig, binding: &super::Binding) -> (Value, Value, Value) {
 /// `delivered` list, the next request carries the tool result alone, with no reminder
 /// text anywhere, where the requests before it carried the reminder right after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it() {
     use cortexkit_role_compaction::view::{Edit, EditOp, View};
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -5631,7 +5631,7 @@ async fn real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it() {
 /// owner, with no entry of its own. The owner's unmarked prompt stays a turn, with no
 /// origin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_the_owners_notices_reach_compaction_as_notices() {
     let mc = Arc::new(super::test_providers::Mc::default());
     let rig = Rig::start_with("real-opencode2-owner-notices", Some(mc.clone())).await;
@@ -5757,7 +5757,7 @@ async fn real_opencode2_the_owners_notices_reach_compaction_as_notices() {
 /// notice origin, in full and compact `session.entries` pages and in the notices the
 /// provider is sent. The owner's own prompt carries no agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_relayed_agent_notice_reaches_compaction_as_the_agents_words() {
     let mc = Arc::new(super::test_providers::Mc::default());
     mc.provides
@@ -5879,7 +5879,7 @@ async fn real_opencode2_a_relayed_agent_notice_reaches_compaction_as_the_agents_
 /// call open, collects the provider's late result, and the model's next request carries
 /// that result as the call's output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_held_tool_call_completes_with_its_late_result() {
     // A short slice, so the plugin asks again several times while the call is held.
     crate::head_tools::set_wait_slice_for_test(std::time::Duration::from_millis(500));
@@ -5892,7 +5892,7 @@ async fn real_opencode2_held_tool_call_completes_with_its_late_result() {
 /// give up on it (Bun cuts a fetch at 360 s). Runs only when asked by name; it takes
 /// seven minutes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model; seven minutes"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model; seven minutes"]
 async fn real_opencode2_held_tool_call_outlives_five_minutes() {
     crate::head_tools::set_wait_slice_for_test(std::time::Duration::from_secs(50));
     held_call_completes("real-opencode2-held-long", "ses_heldcall2", 400).await;
@@ -6032,7 +6032,7 @@ async fn held_call_completes(rig_name: &str, session: &str, hold_secs: u64) {
 /// `head_tools::tests::a_held_call_survives_a_module_restart`, whose first run's runtime
 /// is dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_held_tool_call_survives_a_module_restart() {
     use crate::runner::store::tool_call_records::CallState;
     crate::head_tools::set_wait_slice_for_test(std::time::Duration::from_millis(500));
@@ -6229,7 +6229,7 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
 /// step asks for a tool call ends `max_steps`: the call is not run, and no second
 /// request is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_honours_run_limits() {
     let rig = Rig::start("real-opencode2-run-limits").await;
     let summarizer = rig.binding("ses_summarizer00001");
@@ -6320,7 +6320,7 @@ async fn real_opencode2_honours_run_limits() {
 /// with the same tools. The OpenCode 2 host installs a plan's tools per request rather
 /// than at launch, so its relaunch reports none; the session must not be ended for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_survives_a_module_restart() {
     let mut rig = Rig::start("real-opencode2-restart").await;
     let binding = rig.binding("ses_restartedhead001");
@@ -6356,7 +6356,7 @@ async fn real_opencode2_session_survives_a_module_restart() {
 /// already stored, that read is a few messages and nothing more: no report to the
 /// runner, and no page of a hundred messages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_reads_on_an_idle_session_cost_a_few_messages() {
     let rig = Rig::start("real-opencode2-idle-reads").await;
     let binding = rig.binding("ses_idlereads000001");
@@ -6428,7 +6428,7 @@ async fn real_opencode2_reads_on_an_idle_session_cost_a_few_messages() {
 /// newest message the runner doesn't store yet brings the session's messages in first, as
 /// before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_step_with_nothing_new_asks_the_server_nothing() {
     use crate::opencode2::endpoint::{Endpoint, STEP_PASSES, SURFACE};
     let rig = Rig::start("real-opencode2-step-reads").await;
@@ -6536,7 +6536,7 @@ async fn real_opencode2_a_step_with_nothing_new_asks_the_server_nothing() {
 /// tool definitions and system text, hundreds of kilobytes for a head): replaying a session
 /// imported with a long history can involve tens of thousands of calls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_replay_reads_tool_calls_by_page() {
     let rig = Rig::start("real-opencode2-replay-reads").await;
     let binding = rig.binding("ses_replayreads00001");
@@ -6657,7 +6657,7 @@ async fn real_opencode2_replay_reads_tool_calls_by_page() {
 /// running it and when it ended, as OpenCode stored them on the call. A session with two
 /// calls, one in each turn, shows both, each with both times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_display_rows_and_reads_agree_on_each_calls_times() {
     let rig = Rig::start("real-opencode2-call-times").await;
     let binding = rig.binding("ses_calltimes0000001");
@@ -6744,7 +6744,7 @@ async fn real_opencode2_display_rows_and_reads_agree_on_each_calls_times() {
 /// with its tool calls' start and finish between them. A subscription from the start
 /// replays the first turn's events; the second turn's arrive live.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_subscription_carries_typed_run_message_and_tool_events() {
     let rig = Rig::start("real-opencode2-live-events").await;
     let binding = rig.binding("ses_liveevents00001");
@@ -7010,7 +7010,7 @@ fn typed_events(
 /// while the call runs gets it too. Each call starts once, and its finish and its reply's
 /// finish follow once it returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs() {
     let rig = Rig::start("real-opencode2-live-tool-start").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -7287,7 +7287,7 @@ async fn real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs(
 /// result is an error. Its provider never answered it, so its tool time on a display-facts
 /// read and its display row say `unanswered: cancelled`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_call_a_caller_stopped_finishes_cancelled() {
     let rig = Rig::start("real-opencode2-stopped-call").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -7422,7 +7422,7 @@ fn control_frames(frames: &[Value]) -> Vec<(Value, Value)> {
 /// running until the call returned. The live events follow, the call's finish among
 /// them, and nothing starts twice. With the run over, a live attach replays nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_live_attach_mid_call_replays_the_steps_controls() {
     let rig = Rig::start("real-opencode2-live-attach-mid-call").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -7597,7 +7597,7 @@ async fn real_opencode2_a_live_attach_mid_call_replays_the_steps_controls() {
 /// `THALAMUS_RECORD_DIR` set (a folder relative to the repository root), each reply is
 /// written there as one file, with the test's scratch folder replaced by `/scratch`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_records_the_pages_apps_read() {
     let rig = Rig::start("real-opencode2-pages").await;
     let binding = rig.binding("ses_pagesrecorded01");
@@ -7723,7 +7723,7 @@ async fn real_opencode2_records_the_pages_apps_read() {
 /// `THALAMUS_RECORD_DIR` set (a folder relative to the repository root), each reply is
 /// written there, with the test's scratch folder replaced by `/scratch`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_records_run_endings() {
     use cortexkit_role_llm_runner::read::HeadMeta;
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -8201,7 +8201,7 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
 /// marker had, byte for byte, tool calls and results included, a failed call's too. The
 /// request after that asks the server nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_messages() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
@@ -8601,7 +8601,7 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
 /// of them is larger than one reply may be: the client asks for that page again with
 /// fewer messages, and the paging carries on from where the shorter page ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_reads_pages_larger_than_one_reply() {
     let rig = Rig::start("real-opencode2-big-pages").await;
     let binding = rig.binding("ses_bigseed");
@@ -8712,7 +8712,7 @@ async fn real_opencode2_reads_pages_larger_than_one_reply() {
 /// `error` with `compaction_unavailable` as soon as OpenCode reports the session idle,
 /// not at the idle backstop minutes later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_refused_step_ends_its_run_without_a_model_call() {
     let mc = Arc::new(super::test_providers::Mc::default());
     mc.down.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -8754,7 +8754,7 @@ async fn real_opencode2_refused_step_ends_its_run_without_a_model_call() {
 /// `interrupted` as if its host had exited, nor at the idle backstop minutes later; the
 /// queued run then completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error() {
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let hosts = crate::opencode2::Hosts {
@@ -8878,7 +8878,7 @@ async fn real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error() {
 /// provider's error within seconds, not left open behind the steer, and the steer is
 /// delivered once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_steered_turn_whose_extra_request_fails_ends_with_the_error() {
     let rig = Rig::start("real-opencode2-steer-fails").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -9011,7 +9011,7 @@ async fn real_opencode2_a_steered_turn_whose_extra_request_fails_ends_with_the_e
 /// terminal: the run the head gives that turn has no send behind it, and it still ends
 /// `error` with OpenCode's message within seconds, not at the idle backstop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error() {
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let hosts = crate::opencode2::Hosts {
@@ -9539,7 +9539,7 @@ fn median_p95(values: &[u64]) -> (u64, u64) {
 /// turn and each view handover are reported apart. Prints the median, the 95th
 /// percentile and every turn's CPU.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "a measurement: OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
+#[ignore = "a measurement: OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
 async fn opencode2_turn_cost_at_1k_and_150k_messages() {
     const WARM_UP: usize = 3;
     let turns: usize = std::env::var("THALAMUS_COST_TURNS")
@@ -9669,7 +9669,7 @@ async fn sampling<T>(
 /// `THALAMUS_ADOPT_SIZES` (comma-separated) picks the sizes, 1,000 and 60,000 messages by
 /// default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
     // Core waits 120 s for a head call; a few seconds leaves it a wide margin.
     const ADOPT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
@@ -9945,7 +9945,7 @@ async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
 /// each head's median and 95th percentile, their ratio, and every turn's CPU in round
 /// order (each round's aged and fresh turn at the same index).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "a measurement: OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
+#[ignore = "a measurement: OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
 async fn opencode2_turn_cost_by_turns_taken() {
     const SIZE: usize = 1_000;
     const ROUNDS: usize = 200;
@@ -10112,7 +10112,7 @@ async fn kept_window_is_listed(rig: &Rig, reference: &str, native: &str, label: 
 /// stream connects again or the transcript is dropped, one read reads the window from the
 /// server, and the reads after it ask nothing again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_kept_windows_are_the_windows_the_server_lists() {
     const SIZE: usize = 400;
     const KEPT: usize = 300;
@@ -10237,7 +10237,7 @@ async fn real_opencode2_kept_windows_are_the_windows_the_server_lists() {
 /// through the whole session to find it isn't in it. A read after one it holds deeper than
 /// a page still answers what the server lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_read_after_a_message_gone_from_a_long_session_stops_at_once() {
     const SIZE: usize = 1000;
     let rig = Rig::start("real-opencode2-gone-anchor").await;
@@ -10417,7 +10417,7 @@ async fn while_the_stream_is_down(rig: &Rig, change: impl FnOnce()) {
 /// (OpenCode 2.2.3 keeps a session's sequence, not its events) or a log that can't be
 /// read through drops the kept transcript, and the window is read from the server again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_kept_transcript_outlives_a_reconnect_its_log_accounts_for() {
     let rig = Rig::start("real-opencode2-reconnect-log").await;
     let binding = rig.binding("ses_reconnect_log");
@@ -10619,7 +10619,7 @@ impl tracing::Subscriber for StepAnswers {
 /// budget at this size. The messages are short, so the records stay small enough to
 /// commit; the cost measurements below use long ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_thousand_message_head_takes_tool_turns() {
     const SIZE: usize = 1_020;
     const WINDOW: usize = 1_000;
@@ -10976,7 +10976,7 @@ async fn opencode2_unasked_step_cost_by_window_size() {
 /// switch as its own `model-switched` row, which the model sees in the user role; it
 /// starts no run on this runner, and the next turn runs under the model switched to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_model_switch_starts_no_run() {
     let rig = Rig::start("real-opencode2-model-switch").await;
     // Started as a head, which keeps the session id its owner chose, so OpenCode's API
@@ -11076,7 +11076,7 @@ async fn real_opencode2_model_switch_starts_no_run() {
 /// and the prompt is withdrawn so nothing runs it later. A relaunch puts the session back
 /// on the server's own agent, and the next turn runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
     let mut rig = Rig::start("real-opencode2-foreign-agent").await;
     let id = "ses_foreign_agent";
@@ -11227,7 +11227,7 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
 /// between the old module's stop and the next start, where a restart's in-flight work can
 /// land.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation() {
     let rig = Rig::start("real-opencode2-late-operation").await;
     assert!(rig.running.server_pid().await.is_some());
@@ -11264,7 +11264,7 @@ async fn real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation()
 /// model the server doesn't list is refused with nothing changed; and a model a person
 /// picks in an attached terminal becomes the selection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_head_selection() {
     let rig = Rig::start("real-opencode2-head-selection").await;
     let id = "ses_head_selection";
@@ -11398,7 +11398,7 @@ async fn real_opencode2_head_selection() {
 /// not read such a move as a model a person picked in the host: the next run without a
 /// model of its own still runs under the plan's, and the head still reports it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_restart_keeps_the_sessions_selected_model() {
     let mut rig = Rig::start("real-opencode2-selection-restart").await;
     let id = "ses_selection_restart";
@@ -11451,7 +11451,7 @@ async fn real_opencode2_a_restart_keeps_the_sessions_selected_model() {
 /// head's turn in flight. Here the server is paused while the module asks for it, as every
 /// host operation does first; once it runs again, the same process answers a turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_slow_server_is_kept() {
     let rig = Rig::start("real-opencode2-slow-server").await;
     let binding = rig.binding("ses_slow_server");
@@ -11512,7 +11512,7 @@ async fn replaced_server(rig: &Rig, old: u32, seconds: u64) -> u32 {
 /// asking for it: every head depends on it, and a head's terminal and the driver's
 /// passes reach it only through it. The new server then carries the head's next turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_exited_server_is_started_again_unasked() {
     let mut rig = Rig::start("real-opencode2-exited-server").await;
     let binding = rig.binding("ses_exited_server");
@@ -11552,7 +11552,7 @@ async fn real_opencode2_an_exited_server_is_started_again_unasked() {
 /// answers again, the next turn runs on the same process and health clears. The budget is
 /// shortened here; the module's own is minutes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_hung_server_is_kept_and_named_degraded() {
     use std::time::Duration;
     let rig = Rig::start("real-opencode2-hung-server").await;
@@ -11700,7 +11700,7 @@ async fn real_opencode2_replacing_a_hung_server_clears_its_liveness_complaint() 
 /// A holder that answers for a server that doesn't is Unknown the same way: a server
 /// counts as adopted only once it serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_is_unknown() {
     use std::time::Duration;
     let mut rig = Rig::start("real-opencode2-adopt").await;
@@ -11889,7 +11889,7 @@ fn captures_at(port: u16) -> Vec<Value> {
 /// the session doesn't offer, so OpenCode asks the model again at once; the plugin's step
 /// for that request waits through the holder's `503 recovering`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_model_request_waits_for_its_module_across_its_absence() {
     let rig = Rig::start("real-opencode2-waits-for-module").await;
     let binding = rig.binding("ses_waits");
@@ -11978,7 +11978,7 @@ async fn new_server(rig: &Rig, old: u32) -> u32 {
 /// again from its file and with nothing of the old instance's memory, adopts the server its
 /// holder kept and takes the turn's end from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_restart() {
     let rig = Rig::start("real-opencode2-turn-across-restart").await;
     rig.assert_private_secrets().await;
@@ -12022,7 +12022,7 @@ async fn real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_rest
 /// holder recorded gone with no reason recorded, as the daemon's containment kill leaves it
 /// (`host_gone_at_start`). A new server takes the next turn after each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
     use crate::holder::record::{absence, Absence};
     use std::time::Duration;
@@ -12149,7 +12149,7 @@ async fn gone(record: &crate::holder::record::HolderRecord) {
 /// finds every process the holder recorded gone with no reason recorded, and the run ends
 /// `interrupted`/`host_gone_at_start`, never `runner_shutdown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_host_gone_at_start() {
     use std::time::Duration;
     use thalamus_harness::process_identity::signal_process;
@@ -12213,7 +12213,7 @@ async fn real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_hos
 /// that record with every process gone and ends the run `interrupted`/`runner_shutdown`,
 /// as the seal would have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_next_start() {
     use std::time::Duration;
     let rig = Rig::start("real-opencode2-seal-overrun").await;
@@ -12280,7 +12280,7 @@ async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_
 /// server's inventory record names the holder as its owner while it runs, so a start that
 /// finds this module gone never reports a held server as an orphan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
     let rig = Rig::start("real-opencode2-held-stop").await;
     let binding = rig.binding("ses_held_stop");
@@ -12396,7 +12396,7 @@ async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
 /// start finds no holder to adopt, and only the inventory record the holder wrote stops
 /// it from starting a second server on the same database.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_launch_on_a_held_state_tree_is_refused() {
     let mut rig = Rig::start("real-opencode2-held-tree").await;
     let pid = rig.running.server_pid().await.expect("a running server");
@@ -12615,7 +12615,7 @@ impl crate::compaction::client::Transport for Astrocyte {
 /// rows stay in the shared store until Astrocyte's read watermark is past that time
 /// plus the grace period; then the session is deleted and its item removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_worker_rows_wait_for_astrocyte_then_go() {
     let rig = Rig::start("real-opencode2-retention").await;
     let astrocyte = Arc::new(Astrocyte {
@@ -12768,7 +12768,7 @@ fn listed(rig: &Rig, session: &str) -> Vec<String> {
 /// of the session's history line (raising its history version), without any operation
 /// asking, once the server's revert events reach the driver.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten() {
     let rig = Rig::start("real-opencode2-undo").await;
     let binding = rig.binding("ses_undo");
@@ -12891,7 +12891,7 @@ async fn real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten()
 /// did under their numbers, and the next turn goes on from there, its prompt taking the
 /// first number the undo freed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_undo_on_a_long_session_is_cut_in_place_and_the_next_turn_follows() {
     const SIZE: usize = 300;
     let rig = Rig::start("real-opencode2-undo-long").await;
@@ -13027,7 +13027,7 @@ async fn real_opencode2_an_undo_on_a_long_session_is_cut_in_place_and_the_next_t
 /// idle), not for each word. Every event type the server published for the turn is one
 /// the driver lists, which pins its list to OpenCode 2.2.3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_streamed_text_starts_no_pass() {
     let rig = Rig::start("real-opencode2-event-types").await;
     let binding = rig.binding("ses_events");
@@ -13289,7 +13289,7 @@ async fn a_step_needs_a_pass_unless_its_newest_message_is_stored_and_no_rewrite_
 /// appended to the result. A plain-prompt reminder with the same list still rides, and the
 /// note shows to readers as a notice on its call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request() {
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let folder = crate::tests::scratch::scratch("real-opencode2-turn-notes-auth");
@@ -13536,7 +13536,7 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
 /// while the first turn's tool call is held, so it lands on that call's result, in the
 /// request that follows it, and that request must have gone out joined.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_turn_note_on_a_joined_request_is_not_appended_to_its_tool_result() {
     let recording = crate::opencode2::retry_observation::start().await;
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -13750,7 +13750,7 @@ export default {
 /// The plugin's touches move the module's cache clock: a `response` touch at each request,
 /// and a `warm` one during the tool wait, which counts as no step and no spend.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_cache_policy_reaches_the_auth_plugin_and_its_touches_move_the_clock() {
     let folder = crate::tests::scratch::scratch("real-opencode2-cache-policy-auth");
     let plugin = folder.join("plugin");
@@ -13905,7 +13905,7 @@ async fn real_opencode2_cache_policy_reaches_the_auth_plugin_and_its_touches_mov
 /// serves its `media_ref` and its bytes. The session's history version rises exactly once;
 /// a session whose tool answered with text alone keeps its version.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_image_stored_without_a_media_record_gets_one() {
     use base64::Engine;
     let mut rig = Rig::start("real-opencode2-media-backfill").await;
@@ -14112,7 +14112,7 @@ fn descriptor_rows_checked(page: &Value) -> Vec<CheckedEntry> {
 /// replaces them, raising the session's history version exactly once, while a session
 /// with nothing to replace keeps its version, and the read passes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_records_are_replaced() {
     let mut rig = Rig::start("real-opencode2-part-digests").await;
     let start_ms = 1_790_000_000_000u64;
@@ -14733,7 +14733,7 @@ fn request_messages(body: &str) -> Vec<Value> {
 /// head's own next request carries it: that request starts with the fork's base. A fork
 /// keeps its base when the head runs on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_is_based_on_the_request_the_plugin_kept() {
     let recording = crate::opencode2::retry_observation::start().await;
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -14894,7 +14894,7 @@ async fn real_opencode2_fork_is_based_on_the_request_the_plugin_kept() {
 /// the head's answer to it and nothing of the later turn. A fork prepared afterwards is
 /// based on the later request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_fork_keeps_the_base_it_was_prepared_on_when_the_head_runs_on() {
     let rig = Rig::start("real-opencode2-fork-ran-on").await;
     let binding = rig.binding("ses_fork_ran_on");
@@ -14988,7 +14988,7 @@ fn lines_under(root: &std::path::Path, needle: &str) -> Vec<String> {
 /// starts with the same messages as its first and carries the fork's earlier question
 /// and answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_fork_keeps_its_base_when_the_server_is_replaced() {
     let mut rig = Rig::start("real-opencode2-fork-server-replaced").await;
     let binding = rig.binding("ses_fork_server_replaced");
@@ -15074,7 +15074,7 @@ async fn real_opencode2_a_fork_keeps_its_base_when_the_server_is_replaced() {
 /// that keeps the server keeps it: an idle head is forked by the new module instance
 /// without sending a request of its own first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_idle_head_is_forked_after_a_module_restart() {
     let rig = Rig::start("real-opencode2-fork-after-restart").await;
     let binding = rig.binding("ses_fork_after_restart");
@@ -15125,7 +15125,7 @@ async fn real_opencode2_an_idle_head_is_forked_after_a_module_restart() {
 /// the head sends nothing of its own, and the head's next request starts with the same
 /// messages. Shown for a head under a compaction provider and for one without.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_idle_head_is_forked_after_the_server_is_replaced() {
     let mc = Arc::new(super::test_providers::Mc::default());
     let mut rig = Rig::start_with("real-opencode2-fork-rebuilt-base", Some(mc)).await;
@@ -15250,7 +15250,7 @@ async fn real_opencode2_an_idle_head_is_forked_after_the_server_is_replaced() {
 /// its `prompt_cache_key` included when OpenCode sends one, with the fork's messages after
 /// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_extends_the_heads_last_request_on_the_openai_route() {
     let rig = Rig::start("real-opencode2-fork-openai").await;
     let binding = rig.binding("ses_fork_openai");
@@ -15353,7 +15353,7 @@ async fn real_opencode2_fork_extends_the_heads_last_request_on_the_responses_rou
 /// prompt-cache breakpoints on the newest messages: a fork request differs from the head's
 /// last request only by the breakpoint moved onto its own newest message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route() {
     let rig = Rig::start_claude("real-opencode2-fork-anthropic").await;
     let binding = rig.binding("ses_fork_anthropic");
@@ -15372,7 +15372,7 @@ async fn real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_rou
 /// `tool_call_refused`, and ends the fork, with no call reaching the tool's provider. A
 /// model failure answers `model_error`, and its question never joins the fork's branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_refuses_tool_calls_and_answers_model_failures() {
     let rig = Rig::start("real-opencode2-fork-tools").await;
     rig.provider.tool_replies.lock().unwrap().insert(
@@ -15445,7 +15445,7 @@ async fn real_opencode2_fork_refuses_tool_calls_and_answers_model_failures() {
 /// again of the new instance, answers what that turn came to. The turn is never stopped
 /// and stored as `model_error`, and the fork's model is asked the question once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart() {
     let rig = Rig::start("real-opencode2-fork-across-restart").await;
     let binding = rig.binding("ses_fork_restart");
@@ -15511,7 +15511,7 @@ async fn real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart()
 /// of them. A fork starts with the head's request as the plugin kept it, so its request
 /// is still the head's last request byte for byte, with the fork's messages after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
     fork_marker_proof(false, false).await;
 }
@@ -15522,7 +15522,7 @@ async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
 /// tool result below the marker and a new tool result above it, just as the head's
 /// request carried each one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker() {
     fork_marker_proof(true, false).await;
 }
@@ -15532,7 +15532,7 @@ async fn real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker() {
 /// the view keeps below the marker, a tool result among them, and the rows above it. The
 /// fork's request is the head's last request with its answer and the question after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_head_past_a_marker_is_forked_after_the_server_is_replaced() {
     fork_marker_proof(true, true).await;
 }
@@ -15761,7 +15761,7 @@ async fn fork_marker_proof(with_tools: bool, server_replaced: bool) {
 /// Astrocyte's read watermark is at least that time plus the grace period; then it is
 /// deleted, its item leaves the file, and the fork's records go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_children_are_billed_before_they_go() {
     let rig = Rig::start("real-opencode2-fork-billing").await;
     let astrocyte = Arc::new(Astrocyte {
@@ -15875,7 +15875,7 @@ async fn real_opencode2_fork_children_are_billed_before_they_go() {
 /// A fork's billing reports join the assistant messages in the child's shared-server
 /// transcript, using the fork parent's owner but never the parent's session or message ids.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_payer_rows_join_the_childs_stored_answers() {
     let folder = crate::tests::scratch::scratch("real-opencode2-fork-payer-auth");
     let plugin = folder.join("plugin");
@@ -15963,7 +15963,7 @@ async fn real_opencode2_fork_payer_rows_join_the_childs_stored_answers() {
 /// records go, with no attempt repeated. A child whose delete keeps failing is tried
 /// again only after a growing wait, never on every pass of the watcher.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_gone_or_undeletable_fork_child_is_settled() {
     let rig = Rig::start("real-opencode2-fork-delete").await;
     let astrocyte = Arc::new(Astrocyte {
@@ -16108,7 +16108,7 @@ async fn real_opencode2_a_gone_or_undeletable_fork_child_is_settled() {
 /// and a call made after the cut, whose request no longer showed the number, is refused
 /// `unknown_tag`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
@@ -16505,7 +16505,7 @@ async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_th
 /// (`x-opencode-project`), which OpenCode derives from the server's own session folder, a
 /// new folder for each server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_the_vault_accessor_plugin_changes_no_model_request() {
     let mut sent = Vec::new();
     for accessor in [false, true] {
@@ -16590,7 +16590,7 @@ mod retry_observations;
 /// server nothing more. A step's answer carries the serve id this instance numbers it with,
 /// which a retry is given afresh, as a restart would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twice() {
     use crate::opencode2::endpoint::{Endpoint, MARKER, STEP_PASSES, SURFACE};
     let rig = Rig::start("real-opencode2-retry-after-stop").await;
@@ -16687,7 +16687,7 @@ async fn real_opencode2_a_routes_retry_after_a_stop_answers_the_same_and_commits
 /// it) names the run it was made in. It reaches the new instance before the next run's
 /// first request, is applied once, and that run doesn't count it as its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_report_queued_while_the_module_was_away_is_applied_once() {
     let rig = Rig::start("real-opencode2-queued-report").await;
     let binding = rig.binding("ses_queuedreport0001");
@@ -16813,7 +16813,7 @@ export default {
 /// assistant message OpenCode stored for it, one per turn, in order. A report of any other
 /// kind is recorded with its own usage and no `step_ref`, since it has no transcript row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_store() {
     let folder = crate::tests::scratch::scratch("real-opencode2-payer-auth");
     let plugin = folder.join("plugin");
@@ -17037,7 +17037,7 @@ export default {
 /// succeeds. The plugin's watches open before the restart keep delivering after it:
 /// neither ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_the_vault_accessor_reads_and_watches_across_a_module_restart() {
     use crate::vault_relay::{real_tests, stand_in::NOTICES, vault::Service};
     let files = tempfile::tempdir().unwrap();
@@ -17306,13 +17306,13 @@ fn reordered_items(plan: &Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning() {
     signed_floor_on_opencode2(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view() {
     signed_floor_on_opencode2(true).await;
 }
@@ -17333,7 +17333,7 @@ impl Drop for Resume {
 /// holder answers again, a re-ask adopts the server, and a vault read through that server
 /// succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_server_adopted_late_reaches_the_vault_with_the_kept_token() {
     use crate::vault_relay::real_tests;
     use std::time::Duration;
@@ -17450,7 +17450,7 @@ fn claude_system_texts(request: &Value) -> Vec<String> {
 /// its notes are the texts the model got, each as its own message, in order. After the change
 /// applies, the view is the new plan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
     // A module start always attaches the compaction state, which keeps what the view's
     // `newest_step` names.
@@ -17666,7 +17666,7 @@ async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
 /// message the runner took in holds, in its index, the part numbers mapping the whole
 /// session gives it (`runner::store::message_numbers`), written as each was taken in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_the_index_numbers_each_message_as_the_whole_read() {
     let rig = Rig::start("real-opencode2-message-numbers").await;
     let binding = rig.binding("ses_messagenumbers01");
@@ -17699,7 +17699,7 @@ async fn real_opencode2_the_index_numbers_each_message_as_the_whole_read() {
 /// below the cut, read as a provider's read before that window is, equals the whole
 /// read's entries ([`Runner::pages_below_a_cut_are_the_whole_reads`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_pages_below_a_cut_are_the_whole_reads_after_the_fill() {
     let rig = Rig::start("real-opencode2-number-fill").await;
     let binding = rig.binding("ses_numberfill0001");

@@ -197,7 +197,7 @@ async fn ran_once_in_order(
 /// A prompt parked in the inbox as the module stop ended the server runs once, after the
 /// relaunch, before the next send's, as its own send's run; it is never run twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_prompt_parked_at_a_server_stop_runs_once_in_order() {
     let mut rig = Rig::start("real-opencode2-parked-prompt").await;
     let binding = rig.binding("ses_parked_prompt");
@@ -216,7 +216,7 @@ async fn real_opencode2_a_prompt_parked_at_a_server_stop_runs_once_in_order() {
 /// ends those runs through it before anything else reaches it: the parked prompt is
 /// withdrawn and runs once, in order, as without the crash, and no second server starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to_the_next() {
     let mut rig = Rig::start("real-opencode2-parked-crash").await;
     let binding = rig.binding("ses_parked_crash");
@@ -305,7 +305,7 @@ async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to
 /// The turn's own prompt, which the server had stored, is left alone: it isn't withdrawn or
 /// handed over again, and its run ends with the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run() {
     let mut rig = Rig::start("real-opencode2-parked-steer").await;
     let binding = rig.binding("ses_parked_steer");
@@ -398,7 +398,7 @@ async fn real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run() {
 /// takes it into the running turn at its next step: the steer is not withdrawn, and no ending
 /// is recorded for the server's runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_restart_keeping_the_server_leaves_a_parked_steer_to_it() {
     let mut rig = Rig::start("real-opencode2-parked-kept").await;
     let binding = rig.binding("ses_parked_kept");
@@ -463,7 +463,7 @@ async fn real_opencode2_a_restart_keeping_the_server_leaves_a_parked_steer_to_it
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_the_watcher_retries_an_ending_on_the_attached_replacement() {
     let mut rig = Rig::start("real-opencode2-parked-retry").await;
     let binding = rig.binding("ses_parked_retry");

@@ -156,7 +156,7 @@ async fn steer_at_the_last_request(label: &str, mut steer: Value) {
 /// The apps' delivery list `["steer", "idle_start"]`, sent while the run's only request
 /// is in flight, chooses `steer`, and the pass Claude Code runs for it belongs to the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_list_steer_at_the_last_request_runs_its_pass_in_the_run() {
     steer_at_the_last_request(
         "cc-list-steer-last-request",
@@ -167,7 +167,7 @@ async fn real_claude_code_list_steer_at_the_last_request_runs_its_pass_in_the_ru
 
 /// The same with a plain `delivery: "steer"`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_plain_steer_at_the_last_request_runs_its_pass_in_the_run() {
     steer_at_the_last_request("cc-plain-steer-last-request", json!({"delivery": "steer"})).await;
 }
@@ -176,7 +176,7 @@ async fn real_claude_code_plain_steer_at_the_last_request_runs_its_pass_in_the_r
 /// result: the next request carries the result and then the steer's wrapped words, never
 /// inside the `tool_result` block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_steer_during_a_tool_call_joins_after_its_result() {
     const TOOL_STEER: &str = "STEERED_WHILE_THE_TOOL_RAN";
     let rig = Rig::start("cc-steer-during-tool").await;
@@ -284,7 +284,7 @@ async fn next_run(
 /// runs for the steer after the stop is a second run, which answers the steer and which
 /// the steer's receipt lands on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_stop_before_a_steer_is_taken_in_starts_a_run_for_it() {
     const UNTAKEN: &str = "STEER_THE_STOP_LEFT_UNTAKEN";
     let rig = Rig::start_with("cc-stop-before-steer-intake", None, &plans()).await;
@@ -359,7 +359,7 @@ async fn real_claude_code_stop_before_a_steer_is_taken_in_starts_a_run_for_it() 
 /// result, which is then stopped) keeps it: one run, ended `cancelled`, the steer's receipt
 /// on it, and no turn after the stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_stop_after_a_steer_is_taken_in_keeps_it_in_the_run() {
     const TAKEN: &str = "STEER_TAKEN_BEFORE_THE_STOP";
     let rig = Rig::start_with("cc-stop-after-steer-intake", None, &plans()).await;
@@ -483,7 +483,7 @@ fn requests_after(rig: &Rig, before: usize) -> Vec<String> {
 /// after the stop, one user row under the newer one's uuid. The cancelled run ends
 /// without them, the first starts a run on that row, and the second joins it there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_two_steers_waiting_at_a_stop_are_one_new_run() {
     let rig = Rig::start_with("cc-two-steers-at-stop", None, &plans()).await;
     let binding = rig.binding("cc-two-steers-at-stop");
@@ -528,7 +528,7 @@ async fn real_claude_code_two_steers_waiting_at_a_stop_are_one_new_run() {
 /// uuid. The stopped run ends without the steer; the steer joins the interrupting send's
 /// run on that row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_an_interrupting_send_takes_the_waiting_steer_into_its_run() {
     const INTERRUPTING: &str = "THE_INTERRUPTING_WORDS";
     let rig = Rig::start_with("cc-interrupting-with-steer", None, &plans()).await;
@@ -600,7 +600,7 @@ async fn real_claude_code_an_interrupting_send_takes_the_waiting_steer_into_its_
 /// takes both into one more turn, one row under the newer one's uuid. That turn is the
 /// run's, and both steers land on that row, in the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_two_steers_waiting_at_a_turns_end_land_on_their_one_row() {
     let rig = Rig::start_with("cc-two-steers-at-end", None, &plans()).await;
     let binding = rig.binding("cc-two-steers-at-end");
@@ -640,19 +640,19 @@ async fn real_claude_code_two_steers_waiting_at_a_turns_end_land_on_their_one_ro
 /// worked: the next request carries the words as a message of their own, never inside the
 /// `tool_result` block, and the send's receipt lands on the run as a step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_promoted_send_joins_after_the_running_tools_result() {
     queued_send_during_tool(json!(["idle_start"]), true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_legacy_queue_promoted_send_joins_the_turn() {
     queued_send_during_tool(json!("queue"), true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_legacy_queue_waits_for_its_own_turn() {
     queued_send_during_tool(Value::Null, false).await;
 }

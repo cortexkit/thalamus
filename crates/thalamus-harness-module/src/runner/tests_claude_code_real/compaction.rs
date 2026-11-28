@@ -130,7 +130,7 @@ async fn claude_codes_limits(root: &Path, port: u16, model: &str) -> (u64, u64) 
 /// gives other numbers, a pinned version moved included, fails here until the table is
 /// read again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_reports_the_model_limits_the_host_lists() {
     let root = crate::tests::scratch::scratch("real-claude-code-model-limits");
     std::fs::create_dir_all(&root).unwrap();
@@ -296,7 +296,7 @@ pub(super) fn written_marker(rows: &[Value]) -> crate::claude_code::gateway::Wri
 /// Code sent those messages in, and each message of the request after the marker, with
 /// those put back, is known as its entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     let mut rig = Rig::start("real-claude-code-compaction").await;
     let mc = Arc::new(Mc::default());
@@ -877,7 +877,7 @@ async fn turn_started_in_time(rig: &Rig, binding: &super::super::Binding, send: 
 ///   never held, or with the marker's records in another shape, is refused with an error
 ///   Claude Code doesn't retry, and the stand-in model receives nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and_a_resume() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
@@ -1433,7 +1433,7 @@ async fn holds_the_file(rig: &Rig, reference: &str, file: &Path) {
 /// the runner's whole index with the file), and not at the resumed turn after it. Nothing
 /// is cut or stored again, and the history version stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_reads_its_unchanged_file_again_without_a_rewrite() {
     let mut rig = Rig::start_with("real-claude-code-cleaned-replies", None, &tagged_plans()).await;
     let mc = Arc::new(Mc::default());
@@ -1662,14 +1662,14 @@ async fn image_result_view(keep_one: bool) {
 
 /// Replacing just the text leaves the stored image inside the real host's tool result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_tool_result_view_replaces_output_only() {
     image_result_view(false).await;
 }
 
 /// Both edits select images from the stored result, not the already replaced text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_tool_result_view_replaces_output_and_keeps_one_attachment() {
     image_result_view(true).await;
 }

@@ -261,7 +261,7 @@ fn head_plan(template: &cortexkit_role_llm_runner::delivery_order::Template) -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_head_exports_for_broca() {
     let rig = Rig::start("real-opencode2-export").await;
     let session = "ses_exportforbroca01";

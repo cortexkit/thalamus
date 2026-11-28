@@ -2,7 +2,7 @@ use super::*;
 use crate::runner::test_providers::Mc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_first_send_runs_pre_user_before_the_provider_request() {
     let mc = Arc::new(Mc::default());
     let subscription = json!({"hook": "pre_user", "ops": ["prepend"],

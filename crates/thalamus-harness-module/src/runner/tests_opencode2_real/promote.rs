@@ -26,13 +26,13 @@ fn blocks(messages: &Value) -> Vec<(usize, usize, String, Value)> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_promoted_send_joins_the_turn_after_its_tools_result() {
     promoted_send_joins_the_turn(json!(["idle_start"])).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_legacy_queue_promoted_send_joins_the_turn() {
     promoted_send_joins_the_turn(json!("queue")).await;
 }

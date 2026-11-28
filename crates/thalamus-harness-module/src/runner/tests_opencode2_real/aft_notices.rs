@@ -169,7 +169,7 @@ async fn waiting_notices(keyed: bool) {
 /// Completion replaces both queued reminders; neither stale text reaches the model
 /// or the transcript, and retrying either reminder preserves its terminal state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_aft_notice_replaces_waiting_reminders() {
     waiting_notices(true).await;
 }
@@ -177,7 +177,7 @@ async fn real_opencode2_aft_notice_replaces_waiting_reminders() {
 /// Without dedupe or expiry, the same idle reminders join the completion's run,
 /// after the completion text. This is the positive control for suppression.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_aft_notice_without_key_delivers_waiting_reminders() {
     waiting_notices(false).await;
 }
@@ -185,7 +185,7 @@ async fn real_opencode2_aft_notice_without_key_delivers_waiting_reminders() {
 /// Expiry, not replacement, suppresses a reminder when an unrelated completion
 /// starts the next run after the reminder's deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_aft_notice_expired_reminder_never_delivered() {
     let rig = Rig::start("real-oc-aft-expiry").await;
     let binding = rig.binding("ses_aftexpiry0001");
@@ -218,7 +218,7 @@ async fn real_opencode2_aft_notice_expired_reminder_never_delivered() {
 /// A reminder already seen on a tool result keeps its delivery receipt and its
 /// transcript notice when the completion later uses the same key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_aft_notice_delivered_reminder_is_not_replaced() {
     let rig = Rig::start("real-oc-aft-delivered").await;
     let binding = rig.binding("ses_aftdelivered01");

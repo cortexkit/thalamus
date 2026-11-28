@@ -97,7 +97,7 @@ async fn assert_row(rig: &Rig, binding: &super::super::Binding, code: &str) -> V
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_continuation_host_rows_and_model_request_bytes() {
     let mut requests = Vec::new();
     for declares in [false, true] {
@@ -245,7 +245,7 @@ pub(super) async fn settled_rows(rig: &Rig, native: &str) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_output_limit_stores_a_coded_host_row_before_the_guard() {
     let mc = Arc::new(super::super::test_providers::Mc::default());
     mc.provides

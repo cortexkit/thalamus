@@ -65,7 +65,7 @@ async fn exchange(
 /// user row it keeps. The first two rows are the runner's own sends, made as the session's
 /// owner (`prefrontal-core`), the last two a person's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_attest_cites_user_rows_by_their_projected_part() {
     use base64::Engine;
     let mc = Arc::new(super::super::test_providers::Mc::default());

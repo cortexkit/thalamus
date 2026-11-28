@@ -1,15 +1,15 @@
 # runner-pages-claude-code-v1
 
-What an app reader is served of real Claude Code 2.1.318 sessions by
-Thalamus's runner (module `thalamus-harness`, harness `claude-code`, llm-runner 0.8.31).
-Recorded in one run of
+What an app reader is served of real Claude Code sessions by Thalamus's runner
+(module `thalamus-harness`, harness `claude-code`).
+
+Recorded with Claude Code `__HOST_VERSION__` on Thalamus `__COMMIT__` using a loopback model.
+
+To record a new set, run
 `runner::tests_claude_code_real::pages::real_claude_code_records_the_pages_apps_read`
-(an ignored test: Claude Code from `probes/claude-code-linux/fetch.sh` in
-`THALAMUS_CLAUDE_CODE_BIN`, `python3`, and `THALAMUS_RECORD_DIR` naming a new folder),
-on Thalamus `ae9ab3d00` plus the recorder and four runner fixes it relies on:
-descriptors reads of Claude Code sessions, `unanswered` marks on Claude Code calls,
-`cancelled` as OpenCode 2's live outcome for a call a caller stopped, and
-`unanswered: cancelled` on a call a caller's stop cut off.
+(an ignored test: stage Claude Code using `probes/claude-code-linux/fetch.sh`, set
+`THALAMUS_CLAUDE_CODE_BIN` to the executable and `THALAMUS_RECORD_DIR` to a new folder,
+and make `python3` available).
 
 The model is a stand-in. Every case but 6 runs through the module's own gateway, as a
 module start wires it, with the gateway tests' stand-in Anthropic provider behind it,

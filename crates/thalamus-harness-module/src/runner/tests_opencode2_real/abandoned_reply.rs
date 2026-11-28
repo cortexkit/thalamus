@@ -31,7 +31,7 @@ fn assert_unsettled(rig: &Rig, reference: &str, mid: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_prompt() {
     let recording = crate::opencode2::retry_observation::start().await;
     let rig = Rig::start("real-opencode2-abandoned-reply").await;
@@ -347,7 +347,7 @@ fn assert_taken_in_again(rig: &Rig, cut: &CutCall, version: u64) {
 /// turn's history this way) serves it instead of refusing it as changed, and the next turn
 /// runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_takes_in_again_a_cut_reply_whose_call_the_next_turn_interrupted() {
     let rig = Rig::start_with("real-opencode2-cut-call", Some(Arc::default())).await;
     let binding = rig.binding("ses_cutcall");
@@ -399,7 +399,7 @@ async fn real_opencode2_takes_in_again_a_cut_reply_whose_call_the_next_turn_inte
 /// turn of a session Magic Context reads). The next module start takes the reply in again,
 /// and the next turn runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body() {
     let mut rig = Rig::start_with("real-opencode2-cut-call-start", Some(Arc::default())).await;
     let binding = rig.binding("ses_cutcallstart");

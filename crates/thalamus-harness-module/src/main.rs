@@ -15,7 +15,7 @@ const HELP: &str = "ck-thalamus-harness --subc <connection-file> | --version | -
     ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>\n\
     ck-thalamus-harness pi-head remove --data <module data folder> --name <head>\n\
     ck-thalamus-harness pi-head list --data <module data folder>\n\
-    ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--dry-run]\n\
+    ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]\n\
     ck-thalamus-harness launch-digests --data <module data folder>\n\
     ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>\n\
     ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]\n\
@@ -88,6 +88,15 @@ fn main() -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn move_sessions_help_lists_the_harness_option() {
+        let form = super::HELP
+            .lines()
+            .find(|line| line.starts_with("ck-thalamus-harness move-sessions "))
+            .expect("move-sessions help");
+        assert!(form.contains("[--harness <name>]"), "{form}");
+    }
+
     #[test]
     fn session_rows_help_lists_only_working_offline_forms() {
         let forms: Vec<_> = super::HELP

@@ -55,19 +55,19 @@ async fn observe(api: &str, refusal: &'static str, logs: &Logs) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
 async fn real_opencode2_length_refusal_anthropic() {
     observe("anthropic", "anthropic", &Logs::start()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
 async fn real_opencode2_length_refusal_openai() {
     observe("openai", "openai", &Logs::start()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
 async fn real_opencode2_length_refusal_control() {
     let logs = Logs::start();
     observe("anthropic", "none", &logs).await;
@@ -129,7 +129,7 @@ async fn refused_then_rendered_from_the_ride_view(api: &str, message: &str, coun
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
 async fn real_opencode2_length_refusal_rides_and_the_next_send_renders_its_view_anthropic() {
     refused_then_rendered_from_the_ride_view(
         "anthropic",
@@ -140,7 +140,7 @@ async fn real_opencode2_length_refusal_rides_and_the_next_send_renders_its_view_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
 async fn real_opencode2_length_refusal_rides_and_the_next_send_renders_its_view_openai() {
     refused_then_rendered_from_the_ride_view(
         "openai",

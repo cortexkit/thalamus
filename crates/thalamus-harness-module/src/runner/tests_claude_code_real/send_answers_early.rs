@@ -4,7 +4,7 @@ use crate::runner::host::{AdmissionPause, ADMISSION_PAUSES};
 use std::time::{Duration, Instant};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_first_send_answers_pending_before_cold_start_then_runs_the_turn() {
     let rig = Rig::start("real-claude-code-send-early").await;
     rig.watcher.abort();

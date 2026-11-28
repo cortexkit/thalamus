@@ -1,7 +1,7 @@
 //! Records the sample set `runner-pages-claude-code-v1` for phone and desktop history readers:
-//! what a reader is served of real
-//! Claude Code 2.1.318 sessions, one folder per case. Every folder holds the case's
-//! `session.read` pages (with display facts) and `session.history` pages (raw and display)
+//! what a reader is served of real Claude Code sessions, one folder per case. Each folder
+//! holds the case's `session.read` pages (with display facts) and `session.history` pages
+//! (raw and display)
 //! in each media mode, the session's head, and the frames of a `session.subscribe` opened
 //! before the case's first send, besides the replies the case is about. The README this
 //! file's recorder writes beside them (`pages_readme.md`) lists them.
@@ -21,8 +21,7 @@ use super::*;
 type Reply = crate::claude_code::gateway::tests::Reply;
 type Binding = super::super::Binding;
 
-/// The README written with the set.
-const README: &str = include_str!("pages_readme.md");
+const README_TEMPLATE: &str = include_str!("pages_readme.md");
 
 /// How long apart a stand-in answer's events stream, as a model writing it streams them.
 const PACE: std::time::Duration = std::time::Duration::from_millis(40);
@@ -1198,6 +1197,11 @@ async fn legacy_upgrade(rig: &mut Rig) -> Case {
     case
 }
 
+fn sample_head_plan() -> Value {
+    // Use the same sender and reader names as the published sample's replies and filenames.
+    head_plan_with_roles("occipital", "hippocampus")
+}
+
 /// Case 7: `role.describe` and `session.head` as the owner, the phone sender and the
 /// history reader named in the plan.
 async fn describe_and_head(rig: &Rig, routed: &Routed) -> Case {
@@ -1209,7 +1213,7 @@ async fn describe_and_head(rig: &Rig, routed: &Routed) -> Case {
             rig,
             &owner,
             json!({"prompt": "Say hello.", "send_id": "head-1", "model": model(),
-                "plan": head_plan()}),
+                 "plan": sample_head_plan()}),
         )
         .await;
     case.expect(status["state"] == "completed", format!("hello: {status}"));
@@ -1336,7 +1340,7 @@ async fn client_and_send_ids(rig: &Rig, routed: &Routed) -> Case {
             rig,
             &owner,
             json!({"prompt": "A module's send.", "send_id": "core-send-1", "model": model(),
-                "plan": head_plan()}),
+                 "plan": sample_head_plan()}),
         )
         .await;
     case.expect(status["state"] == "completed", format!("core: {status}"));
@@ -1785,7 +1789,7 @@ async fn stop_all(rig: &Rig, routed: &Routed) -> Case {
 /// Every case, recorded in one run: the stand-in provider's cases on one module, then the
 /// legacy-id upgrade on a module of its own, which it restarts. See the module's comment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.326 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_the_pages_apps_read() {
     let rig = Rig::start("real-claude-code-pages").await;
     let routed = rig.route_through_gateway().await;
@@ -1812,6 +1816,12 @@ async fn real_claude_code_records_the_pages_apps_read() {
     write_set(cases);
 }
 
+fn recording_readme(host_version: &str, commit: &str) -> String {
+    README_TEMPLATE
+        .replace("__HOST_VERSION__", host_version)
+        .replace("__COMMIT__", commit)
+}
+
 /// Check the set's files, then write them with the README and `SHA256SUMS` to
 /// `THALAMUS_RECORD_DIR` when it is set. A file holding anything private refuses the whole
 /// set; what a case expected and didn't see fails the test after the set is written, so
@@ -1833,7 +1843,20 @@ fn write_set(cases: Vec<Case>) {
                 .map(move |(name, text)| (format!("{folder}/{name}"), text))
         })
         .collect();
-    files.push(("README.md".to_owned(), README.to_owned()));
+    let record_dir = std::env::var_os("THALAMUS_RECORD_DIR");
+    if record_dir.is_some() {
+        let commit = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo())
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "cannot name the recording commit");
+        let commit = String::from_utf8(commit.stdout).unwrap();
+        files.push((
+            "README.md".to_owned(),
+            recording_readme(real_claude_version(), commit.trim()),
+        ));
+    }
     files.sort();
     for (path, text) in &files {
         if let Some(found) = private(text) {
@@ -1849,7 +1872,7 @@ fn write_set(cases: Vec<Case>) {
             )
         })
         .collect();
-    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
+    if let Some(dir) = record_dir {
         let dir = repo().join(dir);
         assert!(
             !dir.exists(),
@@ -1911,6 +1934,15 @@ pub(super) fn email(text: &str) -> Option<String> {
 }
 
 /// The recorder's privacy check finds what it must refuse, and passes what a set holds.
+#[test]
+fn the_sample_set_readme_names_the_recording_host_and_commit() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let readme = recording_readme("2.1.331", commit);
+    assert!(readme.lines().any(|line| {
+        line == "Recorded with Claude Code `2.1.331` on Thalamus `0123456789abcdef0123456789abcdef01234567` using a loopback model."
+    }), "{readme}");
+}
+
 #[test]
 fn the_sample_set_check_refuses_addresses_and_machine_folders() {
     assert_eq!(
