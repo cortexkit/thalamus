@@ -80,26 +80,56 @@ THALAMUS_HARNESS_CONFIG=<configuration the staged build will start with> \
   --holders <module data folder>/holders --data <module data folder>
 ```
 
-It reads only the holders' records and the configuration; it never contacts a holder,
-opens the store or starts a host. It prints one JSON object whose `placement` is:
+It reads only the holders' records and the configuration: the deployment file that
+`THALAMUS_HARNESS_CONFIG` names (`config.json` in the `--data` folder without it), and
+the user settings file `<config home>/cortexkit/thalamus-harness.jsonc` as it is on disk,
+not the settings the daemon's config gate delivers to a running module. It never
+contacts a holder, opens the store or starts a host. It prints one JSON object whose
+`placement` is:
 
 - `restart`: the staged build serves every kept host's protocols, so a restart keeps the
-  hosts (§3.2). Hosts it would adopt with other launch settings than it would start them
-  with (a newer auth package or Node, say) are listed in `flagged`; they keep their
-  settings until their next start, and the module names them in its health detail
-  without being degraded. Hosts whose plugin (the OpenCode 2 plugin folder or a Pi
-  head's extension folder) differs from the staged build's are listed in `replaced`: at
-  the restart the staged build stops each of them alone, through its holder, and starts
-  it fresh with its own plugin. Those hosts' turns end at the restart (their runs end
-  `interrupted` with `plugin_replaced`); every other host's turns go on. So a card that
+  hosts (§3.2). It compares, by content, the folder each host loaded and the settings it
+  was launched with against what the staged build would launch it with:
+  - Hosts whose loaded folder differs from the staged build's, or whose digests were
+    computed another way, are listed in `replaced`: at the restart the staged build
+    stops each of them alone, through its holder, and starts it fresh. Those hosts' turns
+    end at the restart (their runs end `interrupted` with `plugin_replaced`); every
+    other host's turns go on. The loaded folder is the loader folder when one is
+    configured (`opencode2.loader`, `pi.hosted_heads.loader`), and otherwise the plugin
+    itself: the `opencode2.plugin` folder, or a Pi head's `pi-extension-<commit>` folder.
+  - Hosts whose loaded folder matches but whose launch settings differ (a newer auth
+    package, Pi or Node, say) are listed in `flagged`, with the prefix
+    `drains, then replaced: `. The staged build adopts each of them, holds every send
+    that would start a new turn on it, and lets its running turns finish for up to its
+    `drain_max_minutes` (user settings, default 10). Once no turn runs, or at that
+    bound, it stops the host through its holder, interrupting any turn still running,
+    and starts it fresh with the new settings; the held sends then go to the new host.
+    This build drains every OpenCode 2 server and listed Pi head whose launch settings
+    changed. A change limited to the OpenCode 2 server's sign-in plugins is the
+    exception: when the module recorded the server's launch facts, it applies the change
+    to the running server once an isolated launch proves the new configuration loads,
+    and the host is not listed.
+  - A `flagged` entry without that prefix is a host adopted as it runs: it keeps its
+    settings until its next start, and the module names it in its health detail without
+    being degraded.
+
+  When a Pi head loads its extension directly (no `pi.hosted_heads.loader`), a card that
   changes only the Pi extension restarts the module, replaces the Pi processes and keeps
-  the OpenCode 2 server and its turns.
+  the OpenCode 2 server and its turns. With a loader configured, the same card changes
+  neither digest: Pi has loaded the loader, which is unchanged, so the Pi processes are
+  kept, and each switches to the new extension version at the start of its next run.
+  The OpenCode 2 plugin under `opencode2.loader` works the same way: the server is kept,
+  and each project folder switches to the new plugin version at its next hook call. Only
+  a change to a loader folder's own content replaces the hosts that load it.
 - `terminal`: the hosts must be stopped before the staged build starts (§3.3). The
   reasons are listed: in `protocols`, a protocol of a kept host that the staged build
   doesn't serve, or a kept host whose record names no protocols; in `digests`, a host its
   configuration no longer names.
-- `refused` (exit `1`): the staged build can't measure its own plugin folder for a kept
-  host, usually because the host code isn't placed. Fix that and run the check again.
+- `refused` (exit `1`): the staged build can't measure, for a kept host, the folder it
+  would have that host load or, for the OpenCode 2 server and listed Pi heads, the
+  launch it would start it with (listed in `unmeasured`), usually because the host code
+  isn't placed. Fix that and run the check again. A configuration the staged build can't
+  read also exits `1`, with the error printed instead of the JSON object.
 
 Exit `2` means the holders' records couldn't be read; treat it as refused.
 
@@ -126,9 +156,18 @@ terminal (§3.3).
    - The extension for hosted Pi processes: `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
      nine hex digits of the commit>/`, a folder of its own for each commit.
 
-A build compares the content of these folders, not their paths, so a new folder whose
-content is unchanged doesn't count as a plugin change. The configuration file itself
-is put in place with the binary (§3.2, §3.3): the running module read its own at start.
+   These are the folders the hosts load directly when no loader is configured. With a
+   loader configured (`opencode2.loader` for the OpenCode 2 server,
+   `pi.hosted_heads.loader` for the Pi heads), the host loads the loader folder's
+   `index.ts` instead, and the loader loads the version the module names: the
+   `opencode2.plugin` folder, or the Pi extension folder of the module's commit. Stage
+   each version the same way, in a folder of its own; leave the loader folder as it is,
+   since a change to its content replaces the hosts that load it (§2.2).
+
+A build compares the content of the folders the hosts load, not their paths, so a new
+folder whose content is unchanged doesn't count as a plugin change. The deployment file
+itself is put in place with the binary (§3.2, §3.3): the running module read its own at
+start.
 
 ### 3.2 When §2.2 answers `restart`
 

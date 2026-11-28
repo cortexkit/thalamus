@@ -101,7 +101,8 @@ use up the other's opportunity to stop. The deadline a drain notice names is not
 how long the daemon waits for the module's routes to go quiet before it ends the
 connection. At the next start, a carried host that is now disabled is stopped through
 its holder, ending its runs `interrupted`/`runner_shutdown` and accepting no new sends.
-An enabled carried host whose launch settings changed is drained and replaced.
+An enabled carried host whose launch settings changed is drained and replaced, and one
+whose loaded plugin or loader folder changed is replaced at once.
 
 `payer.declare` selects which hosts' sessions the module declares in the
 [payer store](data-model.md#6-the-payer-store). The billing feed still spells Claude
@@ -270,17 +271,24 @@ informational; a signal exit or an unexpected exit is a warning.
 For each listed head, the module runs
 
 ```
-<pi> --mode rpc --session <session file> --no-extensions -e <data>/pi-extension-<commit>/index.ts -e <anthropic-auth>
+<pi> --mode rpc --session <session file> --no-extensions -e <extension>/index.ts -e <anthropic-auth>
 ```
 
-in the working directory the session file's header records, under a holder: the
+where `<extension>` is `<data>/pi-extension-<commit>` when Pi loads the extension
+directly, and the configured `pi.hosted_heads.loader` folder when a loader is set. With a
+loader, Pi loads the loader, and the loader loads the extension version the module names,
+`<data>/pi-extension-<commit>/index.ts`, switching to a newly named version only at the
+start of a run, so a new extension version doesn't replace the Pi process. Pi runs in
+the working directory the session file's header records, under a holder: the
 module's own image in its holder mode, which keeps Pi's stdin and stdout, records Pi
 and its keeper in `holders/pi-<name>.json` (with the SHA-256 of Pi's launch token, never
 the token) and writes Pi's process record. A module start that finds a head's holder
 running adopts it and starts no second Pi; one whose holder doesn't answer leaves the
-head Unknown, named on health and asked again. A build that names no
-commit (a modified tree), or one with no extension folder placed for it, starts no head
-and logs why. `<anthropic-auth>` is the single entry ending in
+head Unknown, named on health and asked again. A build that names no commit (a modified
+tree) starts no head, with or without a loader, and logs why; so does one whose
+`<extension>` folder has no `index.ts`. With a loader but no extension folder placed for
+the build, Pi starts, but its loader finds no version to load, and Pi shuts down when its
+session starts. `<anthropic-auth>` is the single entry ending in
 `@cortexkit/pi-anthropic-auth` in the `packages` of the person's
 `~/.pi/agent/settings.json`, read again at every start; none, or more than one, starts
 no head. The environment is built from nothing: `PATH` (the configured Node folder,
