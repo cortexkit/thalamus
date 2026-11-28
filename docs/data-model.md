@@ -180,9 +180,9 @@ which must be treated as refused. Its cases are tested by
 
 Who paid for each model request the module's sessions send is kept in a second SQLite
 store, `<data>/thalamus-harness/payer/payer.db`, apart from `store.db`. Astrocyte reads
-it, read-only, under the contract in astrocyte's
-`docs/thalamus-payer-records-contract.md` (version 1): its DDL, its field names and its
-deletion rule are the contract's. The module is its only writer (`crate::payer`).
+this store; Thalamus is its only writer. See the
+[version 1 schema](../crates/thalamus-harness-module/src/payer/store.rs#L22) and the
+deletion rule below.
 
 - **Schema.** The `payer` namespace of that store's own `cortexkit_schema_version`
   creates `payer_meta` (`schema_version` `1`, `incarnation`), `payer_session` and

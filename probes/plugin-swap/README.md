@@ -7,9 +7,7 @@ no installed login, live store or paid model is used. Production source is never
 edited. OpenCode's plugin is copied from this checkout and instrumented only in
 those copies. Pi uses a small probe extension rather than the Thalamus extension.
 
-Run on the Linux build server with network access for staging, from the repository
-root. When launching through the Agent Foundational Toolkit (AFT) `bash` tool, supply
-`runon: "linux,4c,net"` in that tool call:
+From the repository root on a networked Linux machine, run:
 
 ```sh
 bash probes/opencode-linux/fetch.sh /tmp/oc2 2.3.2
@@ -52,8 +50,7 @@ dependency. A candidate fetches registrations before becoming active; an old
 implementation finishes its hook before the next implementation serves a hook.
 Only the case-1 write control edits an already published version folder.
 
-On the Linux build server (the Agent Foundational Toolkit `bash` tool's
-`runon: "linux,4c,net"` selects four vCPUs with network access for fetching hosts):
+From the repository root on a networked Linux machine, run:
 
 ```sh
 bash probes/opencode-linux/fetch.sh /tmp/oc2 2.3.2

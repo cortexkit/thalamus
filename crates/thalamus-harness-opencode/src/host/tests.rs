@@ -1191,12 +1191,11 @@ async fn sweep_reads_only_schema_two_opencode2_records() {
     host.shutdown().await.unwrap();
 }
 
-// Live tests against real OpenCode executables, run by hand on a machine that has them:
-// THALAMUS_OPENCODE2_BIN names a private 2.0.26
-// (`sh probes/opencode2/install.sh <dir> 2.0.26`). Each uses the loopback rig in
-// live_rig.py for both the model and the module bridge, so no model quota is spent. The
-// developer's own OpenCode usually listens on port 9999 on such a machine; each test compares
-// that listener before and after, to show it never touched or replaced it.
+// Set `THALAMUS_OPENCODE2_BIN` to an independently obtained and verified OpenCode 2.0.26
+// executable. The current Linux fetcher does not stage it. Install Python 3 and `lsof`;
+// no existing listener is needed. Each test uses the loopback rig in `live_rig.py` for
+// both the model and the module bridge, so no model quota is spent. The before/after
+// snapshots of port 9999 show that the tests leave any existing listener alone.
 
 fn live_binary(variable: &str) -> PathBuf {
     PathBuf::from(

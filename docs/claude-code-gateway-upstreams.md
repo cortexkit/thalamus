@@ -70,8 +70,8 @@ request-id header retains the existing response-message-id fallback for the row.
 
 ## Managed policy
 
-Before admission and every process launch, the host re-reads Claude Code 2.1.318's fixed
-`managed-settings.json` path and the sibling `managed-settings.d/` folder:
+Before admission and every process launch, Thalamus checks the following platform path
+for `managed-settings.json` and its sibling `managed-settings.d/` directory:
 
 - Linux: `/etc/claude-code/managed-settings.json`
 - macOS: `/Library/Application Support/ClaudeCode/managed-settings.json`

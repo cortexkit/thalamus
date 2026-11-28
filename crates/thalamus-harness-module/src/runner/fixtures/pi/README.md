@@ -14,7 +14,7 @@ tarball SHA-256, fixture SHA-256, and the final active leaf (`entry-024`, a labe
 
 ## Regenerate
 
-On the Linux build server, in a network-enabled job (`runon: "linux,net"`):
+From the repository root on a networked Linux machine, run:
 
 ```sh
 python3 probes/pi/make_head_fixtures.py

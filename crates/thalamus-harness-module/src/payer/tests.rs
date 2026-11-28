@@ -1,7 +1,6 @@
-//! The payer store's own rules: the report's reading, the `usage_json` shape (pinned to
-//! astrocyte's `docs/thalamus-payer-records-contract.md` at
-//! 299eda7ed03b125e02cc6794bb8c89a6eb84fada), the matching decisions, the incarnation a
-//! restore rewrites, and deletion against Astrocyte's watermark.
+//! The payer store's own rules: the report's reading, the `usage_json` shape, the
+//! matching decisions, the incarnation a restore rewrites, and deletion against
+//! Astrocyte's watermark. See the payer store section of `docs/data-model.md`.
 use super::matching::{self, Decision, End, Queued, RowCounts};
 use super::report::{self, kinds, Read, Report, Row};
 use super::*;

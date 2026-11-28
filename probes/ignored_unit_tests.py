@@ -311,7 +311,7 @@ LOCAL_HOST_BINARY = {
     # and the run keeps Pi's own error.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_limit_report_without_an_admission_leaves_pis_error",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_a_refusal_told_to_the_plugin_ends_the_run_as_an_account_wait",
-    # THALAMUS_OPENCODE2_BIN (2.3.0) and python3 (loopback model): the module starts the
+    # THALAMUS_OPENCODE2_BIN (2.4.2) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
@@ -394,11 +394,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_interrupted_commit_rewrites_the_earlier_config",
     "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_start_removes_only_proven_gone_sign_in_check_roots",
     "thalamus-harness-module runner::tests_opencode2_real::view_window::real_opencode2_undo_view_reopens_an_earlier_cut_without_a_whole_read",
-    # OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN: an undo behind the applied view's cut
+    # OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN: an undo behind the applied view's cut
     # refuses the view by name, the next view applies, and no read starts at the
     # session's start.
     "thalamus-harness-module runner::tests_opencode2_real::view_window::real_opencode2_an_undo_behind_the_cut_refuses_the_view_and_the_next_view_applies",
-    # OpenCode 2.3.0 in THALAMUS_OPENCODE2_BIN and python3: a view edits real
+    # OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN and python3: a view edits real
     # image-bearing tool results, including kept rows restored below a marker.
     "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_replaces_output_then_removes_attachments",
     "thalamus-harness-module runner::tests_opencode2_real::tool_result_views::real_opencode2_tool_result_view_removes_attachments_only",
@@ -452,7 +452,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_pages_larger_than_one_reply",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_completes_with_its_late_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_outlives_five_minutes",
-    # THALAMUS_OPENCODE2_BIN (OpenCode 2.3.0) or PI_BIN (the pinned Pi), and python3: the
+    # THALAMUS_OPENCODE2_BIN (OpenCode 2.4.2) or PI_BIN (the pinned Pi), and python3: the
     # person's steer hands back a waiting call, whose late result then comes as a notice,
     # and `session.stop_all` ends the turn and asks every provider to stop.
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
@@ -1034,8 +1034,9 @@ LOCAL_HOST_BINARY = {
     # The kit starts isolated processes/state, never installed ck-* defaults or operator data.
     # Separate workspace to keep the testkit out of the production dependency graph.
     "harness-session-events-bus-smoke::bus session_events::live::tests::private_daemon_publication_smoke",
-    # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 from `probes/opencode2/install.sh`, never
-    # the operator's install. Readiness, auth, stop and failed-bridge refusal; the bridge token
+    # Set `THALAMUS_OPENCODE2_BIN` to an independently obtained and verified OpenCode 2.0.26
+    # executable. The current Linux fetcher does not stage it. Install Python 3 and `lsof`;
+    # no existing listener is needed. Readiness, auth, stop and failed-bridge refusal; the bridge token
     # stays out of the model's shell tool and the server's launch environment; and SIGKILL
     # escalation, which reports the process groups that tools started outside the server's
     # own group without signalling them.
@@ -1061,8 +1062,9 @@ LOCAL_HOST_BINARY = {
     # alive by the server's progress, and its long description and result arrive whole.
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan",
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_waits_out_a_held_call_and_reads_its_whole_result",
-    # How 2.1.318 stores a call refused under `--permission-mode dontAsk` (its row's
-    # permission decision) and the calls the module's gate refuses (its fixed texts).
+    # How the pinned Claude Code in `THALAMUS_CLAUDE_CODE_BIN` stores a call refused under
+    # `--permission-mode dontAsk` (its row's permission decision) and the calls the
+    # module's gate refuses (its fixed texts).
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_marks_a_refused_calls_result_row",
 }
 
@@ -1083,14 +1085,14 @@ LOCAL_BENCHMARKS = {
     # How long session.adopt takes on a Pi head while a 117,000-entry journal is handed
     # over in batches, against the longest batch and the whole handover.
     "thalamus-harness-module runner::tests_adopt_speed::pi_adopt_during_a_long_journal_handover",
-    # The same per-turn cost for an OpenCode 2 head, with OpenCode 2.2.3 in
+    # The same per-turn cost for an OpenCode 2 head, with OpenCode 2.4.2 in
     # THALAMUS_OPENCODE2_BIN and the history imported through the server's import route.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_at_1k_and_150k_messages",
     # Whether an OpenCode 2 turn costs more after many turns: an aged and a fresh head, interleaved.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_by_turns_taken",
     # The plugin's whole hook and module wait for asked and unasked tool-result requests
     # on an OpenCode 2 head, by window size (100, 500 and 1,000 messages), with OpenCode
-    # 2.3.0 in THALAMUS_OPENCODE2_BIN. Release, alone.
+    # 2.4.2 in THALAMUS_OPENCODE2_BIN. Release, alone.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_unasked_step_cost_by_window_size",
     # What many worker-shaped sessions at once cost the shared OpenCode 2 server: its CPU
     # per model step and the turns' times, at the session counts THALAMUS_LOAD_SESSIONS
@@ -1145,7 +1147,7 @@ LOCAL_BENCHMARKS = {
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
 # rows exceed SQLite's single-value limit (prints time, peak RSS and database/WAL size).
 LOCAL_CAPACITY = {
-    # Real OpenCode 2.2.3 imported-history measurements, one size per isolated Linux
+    # Real OpenCode 2.4.2 imported-history measurements, one size per isolated Linux
     # release test process, with a loopback model and output capture.
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_runner_cost_at_48000_messages",
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::number_fill_cost::opencode2_number_fill_host_cost",

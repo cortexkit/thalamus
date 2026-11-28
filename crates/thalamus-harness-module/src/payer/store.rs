@@ -1,6 +1,6 @@
 //! The payer store's file: `<data>/thalamus-harness/payer/payer.db`, written by this module
-//! alone and read by Astrocyte (contract `docs/thalamus-payer-records-contract.md` in
-//! astrocyte, version 1).
+//! alone and read by Astrocyte. See the payer store section of `docs/data-model.md`
+//! for the version 1 schema and deletion rule.
 //!
 //! It is a store of its own, beside the runner's `store.db`: Astrocyte opens it read-only
 //! and closes it after every read, so it never meets the runner's long-lived connections,
