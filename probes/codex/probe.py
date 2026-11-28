@@ -73,16 +73,6 @@ class Provider:
                 owner.arrived.set()
                 if plan.get("hold"):
                     owner.release.wait(20)
-                if "status" in plan:
-                    # An error answer instead of a stream, for observing how Codex reports it.
-                    payload = json.dumps(plan.get("error_body", {})).encode()
-                    self.send_response(plan["status"])
-                    self.send_header("Content-Type", "application/json")
-                    for name, value in plan.get("headers", {}).items():
-                        self.send_header(name, value)
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
                 n = len(owner.requests)
                 rid = f"resp_probe_{n}"
                 items = []

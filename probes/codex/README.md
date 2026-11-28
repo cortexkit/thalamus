@@ -1,6 +1,7 @@
 # Codex CLI 0.144.0 — isolated protocol probes
 
-These are **synthetic protocol measurements, not a real-model evaluation**.
+These are **synthetic protocol measurements of the external Codex CLI, not a real-model
+evaluation**. They run the CLI directly and do not use a Thalamus host adapter.
 
 ## Safety and prerequisites
 
@@ -80,25 +81,3 @@ App-server RPC records have `direction: in|out`. Some `in` records (approval rep
 - No real ChatGPT/API-key authentication, real encrypted-reasoning validation, real model quota, human TUI, T3 Code installation, remote OS migration, managed enterprise policy injection, hooks or third-party plugins were exercised.
 - If the host refuses the optional process census, `cleanup` records the limitation and verifies only the probe's owned process groups.
 - Exported evidence is a frozen observation, not proof of today's installed binary. Rerun the live probe after a Codex upgrade. This is an experimental external protocol and needs a version gate.
-
-## Gateway-facing wire facts: `chatgpt_gateway.py`
-
-A second probe answers what a credential gateway in front of Codex needs to know: which headers and body fields Codex sends by itself through the harness's sealed launch, and which compaction path it takes. It reads the sealed `config.toml` template, dummy-token constants and `clientInfo` straight from `crates/thalamus-harness-codex/src/{config,protocol}.rs`, so it measures what the harness really launches rather than a retyped copy. Each variant changes one named thing and the capture records the exact config/env difference. It uses the same fake provider, process-group owner and safety rules as `probe.py` (dummy key, loopback ports, private homes, no login, never port 9999).
-
-```sh
-python3 probes/codex/chatgpt_gateway.py run --output probes/codex/scratch/gw-in-git
-python3 probes/codex/chatgpt_gateway.py run --output probes/codex/scratch/gw-outside-git \
-  --private-base "$TMPDIR/ck-codex-gw"
-python3 probes/codex/chatgpt_gateway.py analyze probes/codex/scratch/gw-in-git \
-  --json OUT.json --markdown OUT.md
-```
-
-Scenarios: `sealed` (exact harness launch: turn, tool follow-up, manual compact, next turn), `client-codex-cli` (only `clientInfo.name=codex_cli_rs`), `env-originator` (only `CODEX_INTERNAL_ORIGINATOR_OVERRIDE`), `instance-header` (provider `env_http_headers` carrying a launch token), `auto-compact-local` (pre-turn, mid-turn and manual compaction with the custom provider name), `remote-v2` (the same with provider name `OpenAI`) and `refusals` (usage-limit 429, gateway 503, 401 and throttle answers). Expect 33 HTTP requests and 7 managed hosts.
-
-Codex puts the git checkout around its working directory (remote URL, commit, dirty flag) into request metadata when a background lookup finishes in time, so the private-root location is an input: the two runs above measure inside and outside a checkout. `analyze` scrubs ports, private and checkout paths, the operator's user, home and host names, the OS version, the timezone, git remote/commit and UUIDs, then evaluates 25 named checks and exits nonzero if any measured fact no longer holds. Its JSON keeps every scrubbed request, including the raw body. The fake provider's `status` plan, added for the refusal scenario, is opt-in; `probe.py` scenarios do not use it.
-
-## Shipping gateway conformance
-
-The integration rig that ran Codex through the shipping credential gateway is no
-longer in this tree. The direct fake-provider probes above are the Codex rigs that
-remain here.
