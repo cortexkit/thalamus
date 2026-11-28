@@ -32,18 +32,6 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CARGO_BINARY_CALLERS = {
-    Path("crates/thalamus-module/src/upstream_credential/real_daemon_tests.rs"),
-    Path("crates/thalamus-module/tests/real_daemon_e2e.rs"),
-    Path("crates/thalamus-module/tests/runner_read_daemon.rs"),
-    Path("crates/thalamus-module/tests/version.rs"),
-    # The process-split measurements start the gateway the same way (built only with
-    # --features split-spike).
-    Path("crates/thalamus-module/tests/harness_split_spike.rs"),
-}
-CARGO_BINARY_STAGING = re.compile(
-    r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus"\)\);?\s*'
-)
 HARNESS_BINARY_CALLERS = {
     Path("crates/thalamus-harness-module/tests/cli.rs"),
     Path("crates/thalamus-harness-module/tests/real_daemon_e2e.rs"),
@@ -294,8 +282,6 @@ def scan_tree(root: Path) -> tuple[int, list[tuple[Path, int, str]]]:
         relative = path.relative_to(root)
         for line_number, line in enumerate(path.read_text().splitlines(), start=1):
             cargo_path_is_staged = (
-                relative in CARGO_BINARY_CALLERS and CARGO_BINARY_STAGING.fullmatch(line)
-            ) or (
                 relative in HARNESS_BINARY_CALLERS and HARNESS_BINARY_STAGING.fullmatch(line)
             )
             if any(pattern.search(line) for pattern in FORBIDDEN_PATTERNS) and not cargo_path_is_staged:
@@ -320,13 +306,6 @@ def planted_controls_are_refused() -> bool:
         written = root / "crates/sample/src/written_path.rs"
         written.parent.mkdir(parents=True)
         written.write_text('const BINARY: &str = "target/debug/ck-subc";\n')
-
-        staged = root / "crates/thalamus-module/tests/version.rs"
-        staged.parent.mkdir(parents=True)
-        staged.write_text(
-            'let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus"));\n'
-            'let unwrapped = env!("CARGO_BIN_EXE_ck-thalamus");\n'
-        )
 
         harness = root / "crates/thalamus-harness-module/tests/cli.rs"
         harness.parent.mkdir(parents=True)
@@ -392,15 +371,14 @@ def planted_controls_are_refused() -> bool:
         expected = {
             "crates/sample/tests/direct.rs",
             "crates/sample/src/written_path.rs",
-            "crates/thalamus-module/tests/version.rs",
             "crates/thalamus-harness-module/tests/cli.rs",
         }
         expected.update("crates/sample/tests/" + name + ".rs" for name in fixtures if name.startswith("daemon_"))
         expected_count = len(expected) + sum(count for _, count in holder_controls.values())
         expected.update(path for path, (_, count) in holder_controls.items() if count)
-        passed = checked == 4 + len(fixtures) + len(holder_controls) and names == expected and len(violations) == expected_count
+        passed = checked == 3 + len(fixtures) + len(holder_controls) and names == expected and len(violations) == expected_count
         if passed:
-            print(f"controls: {len(violations)} planted violations refused; 3 staged/ordinary child controls allowed")
+            print(f"controls: {len(violations)} planted violations refused; 2 staged/ordinary child controls allowed")
             for path, (_, refused) in holder_controls.items():
                 print(f"control: {path}: {'refused' if refused else 'allowed'}")
         return passed
