@@ -9,6 +9,8 @@ use std::{
 };
 use subc_protocol::session::HealthStatus;
 
+pub(crate) mod bus;
+
 /// How long a health report waits for the writer-lease read before it reports the
 /// lease as unknown rather than holding up the reply.
 const LEASE_CHECK_DEADLINE: Duration = Duration::from_secs(1);
@@ -32,6 +34,7 @@ struct Readiness {
     lease: Option<String>,
     settings: Option<String>,
     settings_warnings: Vec<String>,
+    missing_daemon_ops: Vec<&'static str>,
     vault_relay: Option<String>,
     migration: Option<String>,
     host: Option<String>,
@@ -63,6 +66,7 @@ struct Readiness {
 pub struct Health {
     control: AtomicBool,
     observed: AtomicU64,
+    pub(crate) bus: Arc<bus::Reachability>,
     readiness: RwLock<Readiness>,
     /// The store whose writer fence [`Health::check_lease`] reads. Weak, so health never
     /// keeps the store, and with it the writer lease, alive.
@@ -77,6 +81,7 @@ impl Default for Health {
         Self {
             control: AtomicBool::new(false),
             observed: AtomicU64::new(0),
+            bus: Arc::default(),
             readiness: RwLock::new(Readiness {
                 high_water: None,
                 agent_streams: Weak::new(),
@@ -86,6 +91,7 @@ impl Default for Health {
                 lease: Some("writer lease not acquired".into()),
                 settings: None,
                 settings_warnings: Vec::new(),
+                missing_daemon_ops: Vec::new(),
                 vault_relay: None,
                 migration: Some("ledger migrations not ready".into()),
                 host: None,
@@ -114,6 +120,10 @@ impl Default for Health {
 }
 
 impl Health {
+    pub(crate) fn daemon_features(&self, missing_ops: Vec<&'static str>) {
+        self.readiness.write().unwrap().missing_daemon_ops = missing_ops;
+    }
+
     pub(crate) fn loader_reports(&self, reports: &Arc<crate::plugin_swap::Reports>) {
         if reports.enabled() {
             self.loaders.write().unwrap().push(Arc::downgrade(reports));
@@ -380,6 +390,8 @@ impl Health {
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
             .then_some("daemon control disconnected".to_string());
+        let daemon_features = (!r.missing_daemon_ops.is_empty())
+            .then(|| format!("missing daemon ops: {}", r.missing_daemon_ops.join(", ")));
         let billing = self
             .runner
             .read()
@@ -422,6 +434,10 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
             .and_then(|host| host.moved_rows_health_reason());
+        let bus_unreachable_age_ms = self.bus.age_ms();
+        let bus = bus_unreachable_age_ms
+            .filter(|age| *age >= bus::UNREACHABLE_AFTER_MS)
+            .map(|_| "bus_unreachable".to_owned());
         let detail = [
             // The store and lease stay unopened when settings are refused.
             &r.settings,
@@ -431,6 +447,7 @@ impl Health {
             &r.lease,
             &r.migration,
             &control,
+            &daemon_features,
             &r.host,
             &r.bridge,
             &r.observation,
@@ -441,6 +458,7 @@ impl Health {
             &sign_in,
             &loader_failure,
             &r.routing_outbox,
+            &bus,
             &refusing_steps,
         ]
         .into_iter()
@@ -463,6 +481,8 @@ impl Health {
             "scan_cache":component(&r.scan_cache),
             "high_water":r.high_water,
             "control":component(&control),
+            "daemon_features":{"ready":daemon_features.is_none(),"reason":daemon_features,"missing_ops":r.missing_daemon_ops},
+            "bus":component(&bus),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),
             "routing_outbox":component(&r.routing_outbox),
@@ -473,7 +493,8 @@ impl Health {
             "refusing_steps":component(&refusing_steps),
             "opencode_sign_in":component(&sign_in),
             "moved_rows":component(&moved_rows),
-        },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
+        },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed),
+            "bus_unreachable_age_ms":bus_unreachable_age_ms});
         if let Some(stopped) = r.agent_streams.upgrade() {
             let reason = stopped.lock().unwrap_or_else(|p| p.into_inner());
             metrics["components"]["agent_streams"] = component(&reason);
@@ -576,6 +597,96 @@ fn log_error_change(component: &'static str, old: &Option<String>, new: &Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bus_health(started: tokio::time::Instant) -> Health {
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        health.bus.start(started);
+        health
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bus_outage_degrades_at_sixty_seconds_from_module_start() {
+        let started = tokio::time::Instant::now();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let health = bus_health(started);
+        tokio::time::advance(Duration::from_millis(39_999)).await;
+        let (status, detail, metrics) = health.report();
+        assert_eq!((status, detail), (HealthStatus::Ok, None));
+        assert_eq!(metrics["bus_unreachable_age_ms"], 59_999);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let (status, detail, metrics) = health.report();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert_eq!(detail.as_deref(), Some("bus_unreachable"));
+        assert_eq!(metrics["bus_unreachable_age_ms"], 60_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bus_sdk_reconnect_clears_degradation_and_age() {
+        use cortexkit_bus_client::ConnectionState;
+        let health = bus_health(tokio::time::Instant::now());
+        let (tx, rx) = tokio::sync::watch::channel(ConnectionState::Connected);
+        health.bus.connected(rx);
+        assert_eq!(health.report().2["bus_unreachable_age_ms"], Value::Null);
+
+        tx.send_replace(ConnectionState::Reconnecting {
+            since_unix_ms: crate::now().0.saturating_sub(60_000),
+        });
+        let (status, detail, metrics) = health.report();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert_eq!(detail.as_deref(), Some("bus_unreachable"));
+        assert!(metrics["bus_unreachable_age_ms"].as_u64().unwrap() >= 60_000);
+
+        tx.send_replace(ConnectionState::Connected);
+        let (status, detail, metrics) = health.report();
+        assert_eq!((status, detail), (HealthStatus::Ok, None));
+        assert_eq!(metrics["bus_unreachable_age_ms"], Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bus_outage_age_survives_rebuilding_a_client_that_lost_its_connection() {
+        use cortexkit_bus_client::ConnectionState;
+        let health = bus_health(tokio::time::Instant::now());
+        let (tx, rx) = tokio::sync::watch::channel(ConnectionState::Connected);
+        health.bus.connected(rx);
+        tx.send_replace(ConnectionState::Reconnecting {
+            since_unix_ms: crate::now().0,
+        });
+        let initial = health.report().2["bus_unreachable_age_ms"]
+            .as_u64()
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(55)).await;
+        drop(tx);
+        health.bus.detach_client();
+        health.bus.dial_started();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        health.bus.dial_started();
+        let (status, detail, metrics) = health.report();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert_eq!(detail.as_deref(), Some("bus_unreachable"));
+        assert_eq!(metrics["bus_unreachable_age_ms"], 60_000 + initial);
+
+        let (_tx, replacement) = tokio::sync::watch::channel(ConnectionState::Connected);
+        health.bus.connected(replacement);
+        assert_eq!(health.report().0, HealthStatus::Ok);
+        assert_eq!(health.report().2["bus_unreachable_age_ms"], Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bus_idle_disconnect_without_an_sdk_outage_does_not_count() {
+        let health = bus_health(tokio::time::Instant::now());
+        let (tx, rx) =
+            tokio::sync::watch::channel(cortexkit_bus_client::ConnectionState::Connected);
+        health.bus.connected(rx);
+        drop(tx);
+        health.bus.detach_client();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        let (status, detail, metrics) = health.report();
+        assert_eq!((status, detail), (HealthStatus::Ok, None));
+        assert_eq!(metrics["bus_unreachable_age_ms"], Value::Null);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_blocked_health_report_does_not_hold_up_control_frames() {

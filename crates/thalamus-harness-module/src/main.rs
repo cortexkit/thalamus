@@ -22,6 +22,7 @@ const HELP: &str = "ck-thalamus-harness --subc <connection-file> | --version | -
     ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]";
 
 fn main() -> Result<(), Error> {
+    let started = std::time::Instant::now();
     if let Some(code) = thalamus_harness_module::supervisor_entry() {
         std::process::exit(code);
     }
@@ -74,7 +75,11 @@ fn main() -> Result<(), Error> {
             let result = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(wire::run(path, thalamus_harness_module::user_path()));
+                .block_on(wire::run_started(
+                    path,
+                    thalamus_harness_module::user_path(),
+                    started.into(),
+                ));
             if result.is_err() {
                 tracing::error!(target: "lifecycle", reason = "module_run_failed", "harness module stopped");
             } else {

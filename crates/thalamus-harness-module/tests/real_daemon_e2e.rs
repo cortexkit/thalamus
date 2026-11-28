@@ -371,6 +371,33 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         json!(["harness.host_start"]),
         "{result}"
     );
+    // The real daemon's HELLO_ACK must satisfy the module's feature check.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        corr += 1;
+        let health = rpc(
+            &mut consumer,
+            0,
+            0,
+            corr,
+            json!({"op":"supervisor.health_probe","module_id":MODULE_ID}),
+        )
+        .await;
+        let features = &health["metrics"]["components"]["daemon_features"];
+        assert_eq!(features["missing_ops"], json!([]), "{health}");
+        assert_eq!(features["ready"], true, "{health}");
+        if health["status"]
+            .as_str()
+            .is_some_and(|status| status.eq_ignore_ascii_case("ok"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "module never reported healthy: {health}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     daemon.child.kill().unwrap();
     daemon.child.wait().unwrap();
     wait_for_file(&exit_file).await;

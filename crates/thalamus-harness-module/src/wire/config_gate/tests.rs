@@ -206,7 +206,13 @@ impl Daemon {
             },
         )
         .unwrap();
-        let child = tokio::spawn(run_inner(path, user.clone(), |_| {}, None));
+        let child = tokio::spawn(run_inner(
+            path,
+            user.clone(),
+            |_| {},
+            None,
+            tokio::time::Instant::now(),
+        ));
         let (mut control, _) = listener.accept().await.unwrap();
         subc_transport::authenticate_server(
             &mut control,

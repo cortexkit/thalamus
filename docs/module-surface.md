@@ -461,13 +461,39 @@ the routes a session's compaction provider opens. Any other method is refused as
 `health.check` answers `Ok` or `Degraded`, never `Failing`, while the process can
 answer. The fixed entries in `metrics.components`, in component order, are `store`,
 `lease`, `settings`, `migration`, `preflight`, `restore_retention`, `engram_catalog`,
-`scan_cache`, `high_water`, `control`, `host_readiness`, `bridge_handshake`,
+`scan_cache`, `high_water`, `control`, `daemon_features`, `bus`, `host_readiness`, `bridge_handshake`,
 `observation_quality`, `routing_outbox`, `vault_relay`, `held_settings`,
 `opencode_billing`, `held_runs`, `refusing_steps`, `opencode_sign_in`, `moved_rows`.
 Most report `{ready, reason}`.
 The aggregate detail uses a separate priority: a settings error comes first, and
 step refusals come last. An unavailable vault relay is reported with
 `components.vault_relay.ready: false` but does not by itself degrade health.
+
+If the module has not reached the bus for at least 60 seconds, health is
+`Degraded` with reason `bus_unreachable`. The module keeps serving. The first
+outage starts when the process does; after the first connection, the bus client
+reports when a disconnect starts. Rebuilding the client does not reset the
+clock, and a deliberate idle disconnect does not start it. The top-level
+`bus_unreachable_age_ms` metric is the outage age in milliseconds, even during
+the first 60 seconds. It is `null` while connected or idle without an outage.
+Reconnecting clears the age and the bus reason, not any other health reasons.
+
+The module checks the daemon's `HELLO_ACK` declarations, not its version.
+Missing `route.open`, `catalog.list`, `catalog.watch`, `claim.mint`, or
+`claim.present` degrades health and names the missing operations in
+`components.daemon_features`. The module needs them to open routes, find
+providers, and authenticate its supervised connections. A resumed control
+connection is checked again.
+
+The daemon declares `config.declare`, `config.get`, and `config.applied` together
+through the `config.gate` capability, not as individual entries in `subc_ops`.
+Without that capability the module reads its settings files directly. In-place
+upgrade (`live-upgrade/v1`) is advertised by the module; the daemon issues a resume
+token when it supports resuming this connection. Without resumption the process
+can still exit and restart normally. `server.describe` is advisory for route
+close reasons, and the module handles Goodbye and connection close even without
+`route.closed` pushes. Missing optional features are logged once at start and
+do not degrade health.
 
 `components.settings` reports `{ready, reason, warnings}`. An invalid user file,
 an invalid deployment file or a stopped conversion gives `Degraded`. The reason

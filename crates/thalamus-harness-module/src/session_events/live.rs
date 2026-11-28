@@ -52,15 +52,25 @@ pub struct LiveBus {
     // Cache the consumer, not an availability verdict: failed initialization retries.
     consumer: Mutex<Option<Arc<SubcConsumer>>>,
     connected: Mutex<Option<Connected>>,
+    reachability: Arc<crate::health::bus::Reachability>,
     /// The module whose events this bus publishes: their subjects carry its id.
     module_id: &'static str,
 }
 impl LiveBus {
     pub fn new(connection_file: PathBuf, module_id: &'static str) -> Self {
+        Self::with_reachability(connection_file, module_id, Arc::default())
+    }
+
+    pub(crate) fn with_reachability(
+        connection_file: PathBuf,
+        module_id: &'static str,
+        reachability: Arc<crate::health::bus::Reachability>,
+    ) -> Self {
         Self {
             connection_file,
             consumer: Mutex::new(None),
             connected: Mutex::new(None),
+            reachability,
             module_id,
         }
     }
@@ -93,6 +103,24 @@ impl LiveBus {
             .map(|connected| connected.client.clone())
             .ok_or("bus_connect")
     }
+
+    async fn connect(&self) -> Result<Connected, &'static str> {
+        let opts = BusClientOptions::new(self.module_id).map_err(|_| "bus_module")?;
+        let client = Arc::new(
+            BusClient::connect(self.consumer().await?, opts)
+                .await
+                .map_err(|_| "bus_connect")?,
+        );
+        self.reachability.connected(client.connection_state());
+        let mut changes = client.connection_changes();
+        changes.borrow_and_update();
+        let connection = client.connection();
+        Ok(Connected {
+            client,
+            changes,
+            connection,
+        })
+    }
 }
 
 #[async_trait]
@@ -114,32 +142,20 @@ impl Bus for LiveBus {
                 Ok(false) => {}
                 // A closed stream means credential maintenance stopped. Never keep
                 // publishing on that client's stale connection snapshot.
-                Err(_) => *slot = None,
+                Err(_) => {
+                    self.reachability.detach_client();
+                    *slot = None;
+                }
             }
         }
         if slot.is_none() {
-            let opts = BusClientOptions::new(self.module_id).map_err(|_| "bus_module")?;
-            let client = Arc::new(
-                BusClient::connect(self.consumer().await?, opts)
-                    .await
-                    .map_err(|_| "bus_connect")?,
-            );
-            let mut changes = client.connection_changes();
-            changes.borrow_and_update();
-            let connection = client.connection();
-            *slot = Some(Connected {
-                client,
-                changes,
-                connection,
-            });
+            self.reachability.dial_started();
+            *slot = Some(self.connect().await?);
         }
         Ok(())
     }
     async fn publish(&self, notice: &Notice) -> Result<(), &'static str> {
-        if let Err(reason) = self.maintain().await {
-            *self.connected.lock().await = None;
-            return Err(reason);
-        }
+        self.maintain().await?;
         let mut slot = self.connected.lock().await;
         let connected = slot.as_ref().ok_or("bus_connect")?;
         let result = match notice.subject_for(connected.client.acct(), self.module_id) {

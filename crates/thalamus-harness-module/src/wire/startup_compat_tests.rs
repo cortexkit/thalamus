@@ -180,6 +180,7 @@ async fn start_control(
         root.join("user.jsonc"),
         |_| {},
         None,
+        tokio::time::Instant::now(),
     ));
     let (mut control, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await

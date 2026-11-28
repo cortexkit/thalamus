@@ -256,6 +256,7 @@ impl<'a> Control<'a> {
         } else {
             None
         };
+        super::daemon_features::record(&ack, &health);
         health.connected(true);
         let wire = Connection::start(
             stream,
@@ -433,6 +434,7 @@ impl<'a> Control<'a> {
         if let Some(claims) = &self.claims {
             claims.replace(tx.clone());
         }
+        super::daemon_features::record(&ack, &self.health);
         self.health.connected(true);
         self.wire = Connection::start(
             stream,

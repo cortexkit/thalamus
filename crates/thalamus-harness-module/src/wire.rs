@@ -470,9 +470,10 @@ pub(crate) fn open_runner(
     #[cfg(test)]
     startup_compat_tests::received(root, "runner", compat);
     // Session events and step hints share one renewable bus credential.
-    let bus = Arc::new(crate::session_events::live::LiveBus::new(
+    let bus = Arc::new(crate::session_events::live::LiveBus::with_reachability(
         connection_file_path.to_path_buf(),
         crate::MODULE_ID,
+        health.bus.clone(),
     ));
     let events = crate::session_events::Publisher::open(store.clone(), health)?;
     events.start_with_bus(bus.clone());
@@ -942,13 +943,23 @@ pub(crate) async fn open_compatible_within(
 }
 
 pub async fn run(connection_file_path: PathBuf, user_path: PathBuf) -> Result<(), Error> {
+    run_started(connection_file_path, user_path, tokio::time::Instant::now()).await
+}
+
+#[doc(hidden)]
+pub async fn run_started(
+    connection_file_path: PathBuf,
+    user_path: PathBuf,
+    started: tokio::time::Instant,
+) -> Result<(), Error> {
     // Only online entry points adopt. The inherited descriptor must be close-on-exec
     // before startup can launch any holder or host; holder/offline modes never get here.
     let inherited = subc_client_rs::registration::adopt_channel()?;
-    run_inner(connection_file_path, user_path, |_| {}, inherited).await
+    run_inner(connection_file_path, user_path, |_| {}, inherited, started).await
 }
 
 mod config_gate;
+mod daemon_features;
 pub(crate) mod disabled_hosts;
 mod registration;
 mod stream_services;
@@ -1034,8 +1045,9 @@ pub async fn run_with_session_events(
     user_path: PathBuf,
     observe: impl FnOnce(Arc<crate::session_events::Publisher>),
 ) -> Result<(), Error> {
+    let started = tokio::time::Instant::now();
     let inherited = subc_client_rs::registration::adopt_channel()?;
-    run_inner(connection_file_path, user_path, observe, inherited).await
+    run_inner(connection_file_path, user_path, observe, inherited, started).await
 }
 
 async fn run_inner(
@@ -1043,6 +1055,7 @@ async fn run_inner(
     user_path: PathBuf,
     observe: impl FnOnce(Arc<crate::session_events::Publisher>),
     inherited: Option<Box<dyn subc_client_rs::ModuleStream>>,
+    started: tokio::time::Instant,
 ) -> Result<(), Error> {
     debug_assert!(
         inherited.is_some() || !subc_os::registration_channel::supervised(),
@@ -1083,10 +1096,9 @@ async fn run_inner(
     let ack = handshake_manifest(&mut stream, hello_nonce, hello_manifest, None).await.inspect_err(|_| {
         tracing::error!(target: "control", reason = "module_handshake_failed", "daemon handshake failed");
     })?;
-    if upgrade::LIVE_UPGRADE && ack.resume_token.is_none() {
-        tracing::info!(target: "lifecycle", registered_channel, "the daemon did not issue a control resume token");
-    }
+    daemon_features::log_fallbacks(&ack);
     let health = Arc::new(Health::default());
+    health.bus.start(started);
     let drain = Arc::new(crate::drain::Drain::default());
     let signal = Arc::new(crate::runner::daemon_upgrade::Upgrade::default());
     let (serving, _) = tokio::sync::watch::channel(Serving::Starting);
@@ -2917,6 +2929,7 @@ mod runner_wire_tests {
             root.join("user.jsonc"),
             observe,
             None,
+            tokio::time::Instant::now(),
         ));
         let (mut control, _) = listener.accept().await.unwrap();
         subc_transport::authenticate_server(
