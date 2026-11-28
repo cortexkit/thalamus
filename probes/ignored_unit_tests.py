@@ -1016,14 +1016,12 @@ LOCAL_HOST_BINARY = {
     # fake gateway to a loopback fake backend; registration before spawn, the Codex CLI
     # identity pair and x-ck-instance on every request. No operator auth or quota.
     "thalamus-harness-codex gateway::tests::live::real_codex_through_a_fake_gateway",
-    # Run via probes/codex/run_conformance.sh: the module integration test starts
-    # a private daemon, the shipping gateway and fake vault, router and ChatGPT.
-    # THALAMUS_CODEX_BIN names Codex 0.144.0; THALAMUS_CODEX_DRIVER_BIN names this
-    # built test executable; THALAMUS_SUBCONSCIOUS_ROOT is the pinned daemon source.
-    # The driver receives THALAMUS_CODEX_OBSERVER_PORT (wire recorder),
-    # THALAMUS_CODEX_BRIDGE_PORT (attested management), THALAMUS_CODEX_GATEWAY_PORT
-    # (actual proxy), and THALAMUS_CODEX_EVIDENCE (private evidence directory).
-    # python3 must be on PATH. Upstreams are loopback fakes; no account is used.
+    # The child half of the shipping-gateway conformance rig. Its parent integration
+    # test, which started a private daemon, the shipping gateway and fake vault,
+    # router and ChatGPT, is no longer in this tree, so nothing launches it. Run alone
+    # it needs THALAMUS_CODEX_BIN (Codex 0.144.0) and the ports and evidence directory
+    # that parent supplied: THALAMUS_CODEX_OBSERVER_PORT, THALAMUS_CODEX_BRIDGE_PORT,
+    # THALAMUS_CODEX_GATEWAY_PORT and THALAMUS_CODEX_EVIDENCE.
     "thalamus-harness-codex gateway::conformance::real_codex_gateway_conformance_driver",
     # See probes/harness-llm-runner-conformance/README.md for CK_SUBC_BIN and the
     # selected KIT_HOST prerequisites.

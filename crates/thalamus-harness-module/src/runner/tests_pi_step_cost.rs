@@ -1,9 +1,7 @@
 //! Pi's real batch ingest, with the same recorder used by the OpenCode cost gate.
-//! The optional JSONL driver runs only this test in a release-built test process;
-//! the ordinary suite runs the smaller, isolated counter comparison instead.
+//! The counter comparison runs in an isolated child test process.
 use super::*;
 use crate::bridge::shim_v4::{Batch, WindowIngest};
-use std::io::{BufRead, Write};
 
 const TEST: &str = "runner::tests_pi_step_cost::pi_step_counters_do_not_depend_on_session_length";
 
@@ -129,78 +127,14 @@ impl Rig {
             })
             .unwrap()
     }
-
-    async fn seed(&self, path: &str) -> Value {
-        let mut messages = Vec::new();
-        let mut parent = Value::Null;
-        // Pi admission is outside this fixture. Build its initial control state
-        // from the acknowledgements and cuts committed while seeding the fixture.
-        let mut initial = json!({"lineage":self.lineage,"first_ordinal":0,"acked":null,
-            "view":{"view_version":0,"edits":[]},"render_tags":true});
-        for line in std::io::BufReader::new(std::fs::File::open(path).unwrap()).lines() {
-            let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            if row["type"] == "message" {
-                messages.push(envelope(row.clone(), parent.clone()));
-                parent = row["id"].clone();
-            }
-            if messages.len() == 500 || row["type"] == "compaction" {
-                let (ack, _) = self
-                    .batch(json!({"messages":messages,"steps":[],"base":null}))
-                    .await;
-                if let Some(last) = ack["assigned"].as_array().unwrap().last() {
-                    initial["acked"] = last.clone();
-                }
-                messages.clear();
-            }
-            if row["type"] == "compaction" {
-                let first = self.cut(
-                    row["firstKeptEntryId"].as_str().unwrap(),
-                    row["id"].as_str().unwrap(),
-                );
-                initial["first_ordinal"] = json!(first);
-                initial["cut"] = json!({"mid":row["id"],"first_mid":row["firstKeptEntryId"],"first_ordinal":first});
-            }
-        }
-        if !messages.is_empty() {
-            let (ack, _) = self
-                .batch(json!({"messages":messages,"steps":[],"base":null}))
-                .await;
-            initial["acked"] = ack["assigned"].as_array().unwrap().last().unwrap().clone();
-        }
-        initial
-    }
 }
 
 fn envelope(row: Value, parent: Value) -> Value {
     json!({"mid":row["id"],"message":row,"parent_mid":parent,"digest":"0".repeat(64),"tags":[]})
 }
 
-async fn driver() {
-    let rig = Rig::new().await;
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
-        let reply = match request["op"].as_str().unwrap() {
-            "seed" => rig.seed(request["path"].as_str().unwrap()).await,
-            "batch" => {
-                let (ack, counters) = rig.batch(request["batch"].clone()).await;
-                json!({"ack":ack,"counters":counters})
-            }
-            "quit" => break,
-            op => panic!("unknown driver op {op}"),
-        };
-        writeln!(stdout, "PI_COST {reply}").unwrap();
-        stdout.flush().unwrap();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pi_step_counters_do_not_depend_on_session_length() {
-    if std::env::var_os("THALAMUS_PI_COST_DRIVER").is_some() {
-        driver().await;
-        return;
-    }
     const ISOLATED: &str = "THALAMUS_PI_COST_ISOLATED";
     if std::env::var_os(ISOLATED).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
