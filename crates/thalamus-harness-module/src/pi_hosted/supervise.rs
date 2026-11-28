@@ -1226,7 +1226,15 @@ async fn spawn_holder(
     let image = crate::holder::image().map_err(|error| error.to_string())?;
     let launched = settings
         .secrets
-        .launch(&settings.data, &image, spec)
+        .launch_with_relay(
+            &settings.data,
+            &image,
+            spec,
+            settings
+                .vault_relay
+                .as_ref()
+                .map(|relay| (relay, super::RELAY_PLUGINS.to_vec())),
+        )
         .await
         .map_err(|error| error.to_string())?;
     // The holder is this process's child: reap it whenever it exits.
@@ -1265,10 +1273,7 @@ async fn wait_gone(
 ) -> bool {
     loop {
         if record::absence(found) == Absence::Gone {
-            return secrets
-                .delete(&crate::module_secrets::holder_name(&found.host_id))
-                .await
-                .is_ok();
+            return secrets.delete_holder(&found.host_id).await.is_ok();
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
@@ -1926,6 +1931,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 match holder_lost(&attached.record, HOLDER_LOSS_BOUND).await {
                     // The holder and Pi are proven gone: Pi's runs end `holder_lost`.
                     Some(true) => {
+                        settings.secrets.revoke_relay(&attached.record.host_id);
                         drain::stopping(&settings, &name, false);
                         // Its record, Gone once its keeper has exited, carries no reason.
                         lost_holder = true;

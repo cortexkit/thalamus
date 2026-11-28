@@ -34,14 +34,13 @@ the vault, Claustrum, which the module reads under its own principal,
 - OpenCode 2 and Pi make their model requests themselves, through the auth plugins
   they load (for the OpenCode 2 server, those `opencode2.hosts.plugins` names). Those
   plugins read their credentials from the vault only through the module's vault relay
-  (below), which passes the vault's replies through. The relay keeps to the vault's
-  `llm-provider` rows and divides them by the plugin a connection names when it opens:
-  each connection sees only that plugin's share, and a question about a credential
-  outside it gets the vault's own `not_found`. This keeps a plugin from using another
-  provider's accounts by mistake. It is not a boundary between plugins: the relay
-  cannot check which plugin is really asking, and every plugin in one host runs in that
-  host's process, which holds the relay token, so a hostile plugin could name another
-  plugin and read that plugin's share. The credential is then in the host's memory.
+  (below), which passes the vault's replies through. The relay checks that the plugin
+  named on each request is on that launch's allowlist before it calls the vault. For
+  allowed plugins it keeps to the plugin's share of the `llm-provider` rows; a request
+  for a credential outside that share gets the vault's own `not_found`. This is a
+  boundary between host launches, not between plugins inside a host: a hostile plugin
+  can still name another plugin on the same launch's allowlist and read its share.
+  The credential is then in the host's memory.
   When routing chooses an account, the module tells the plugin only the
   account and credential ids, never a secret.
 - The exception is operator configuration: `opencode2.hosts.auth` is copied into the
@@ -76,10 +75,13 @@ below can tell its own caller from any other local process:
   its hash.
 - Each holder has a control secret, 32 random bytes the module makes, keeps in
   Claustrum and hands the holder on its stdin.
-- The vault relay has one token, kept in Claustrum as `vault-relay.token` and passed
-  to the OpenCode 2 server and to Pi in their launch environment; Claude Code does not
-  get it. A module start reuses a valid stored token while any holder may still be
-  running, so held hosts keep their access; otherwise it makes a new one.
+- The module gives each OpenCode 2 server and each hosted Pi a fresh vault relay
+  token in its launch environment. Only the plugin families configured for that
+  server or Pi are allowed (currently only `anthropic-auth` for Pi). A sign-in update
+  check gets its own temporary token, limited to the plugins it checks. Claude Code
+  does not get a relay token. Claustrum keeps the token hash and allowlist for each
+  held host so it can keep using the relay after the module restarts. Once the module
+  proves a host is gone, it revokes that host's token and closes its relay connections.
 
 ### Loopback endpoints
 
@@ -99,10 +101,11 @@ of its own:
 The vault relay is not a loopback endpoint. It is a Unix domain socket,
 `vault-relay/relay.sock` in the module's data folder, whose folder is owner-only (0700)
 and socket 0600; on Windows it is a named pipe that grants access only to the current
-user's security identifier (SID) and refuses remote clients. A connection must name the
-relay token first; one naming another token is closed without an answer. The plugins in
-the OpenCode 2 server and in Pi read the relay's address and token from their launch
-environment and remove both.
+user's security identifier (SID) and refuses remote clients. A connection must present
+a valid launch token first; one presenting an unknown or revoked token is closed without
+an answer. Every request on that connection is limited to the token's allowlist. The
+plugins in the OpenCode 2 server and in Pi read the relay's address and token from their
+launch environment and remove both.
 
 On Windows a plugin cannot verify the relay's owner before it sends its token. A local
 user who learns the pipe name may be able to impersonate the relay while it is down.

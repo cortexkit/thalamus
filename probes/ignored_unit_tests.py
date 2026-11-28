@@ -393,7 +393,9 @@ LOCAL_HOST_BINARY = {
     # the module with no permission prompt and its result reaching the model.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
-    "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_update_and_rollback_keep_the_server",
+     "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_update_and_rollback_keep_the_server",
+     "thalamus-harness-module opencode2::auth_plugins::tests::real_opencode2_relay_grant_matches_the_servers_configured_plugins",
+     "thalamus-harness-module opencode2::auth_plugins::tests::real_opencode2_sign_in_update_gets_a_grant_for_only_the_plugins_it_checks",
     "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_update_in_place_on_a_server_launched_before_the_sidecar",
     "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_failed_load_keeps_config_and_names_health",
     "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_interrupted_commit_rewrites_the_earlier_config",

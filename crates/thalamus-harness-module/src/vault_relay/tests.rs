@@ -25,18 +25,15 @@ async fn two_plugins_can_round_trip_the_existing_vault_protocol_over_the_pipe() 
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     broca_owner_only::create_dir(&data).unwrap();
-    let token = "pretend-relay-token";
-    let relay = Relay::start_wait(&data, StandIn::new(), token.into())
-        .await
-        .unwrap();
-    let launch = relay.launch();
+    let relay = Relay::start_wait(&data, StandIn::new()).await.unwrap();
+    let (launch, _grant) = relay.hosted().temporary(share::Plugin::ALL.to_vec());
     assert!(!format!("{launch:?}").contains(&launch.address));
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut clients = Vec::new();
         for &(plugin, share) in SHARES.iter().take(2) {
             let mut client = BufReader::new(ClientOptions::new().open(&launch.address).unwrap());
-            let hello = json!({"token": token, "plugin": plugin});
+            let hello = json!({"token": launch.token, "plugin": plugin});
             client
                 .write_all(format!("{hello}\n").as_bytes())
                 .await
@@ -140,7 +137,8 @@ fn with_the_relay_hosts_get_it_instead_of_any_vault_connection_setting() {
         address: "/data/vault-relay/relay.sock".into(),
         token: "this-start".into(),
     };
-    let environment = host_environment(&configured, Some(&HostVault::Relay(relay.clone())));
+    let mut environment = host_environment(&configured, Some(&HostVault::Unavailable));
+    relay.install(&mut environment);
     let expected: BTreeMap<String, String> = [
         ("CORTEXKIT_VAULT_HOST", "thalamus"),
         ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
@@ -178,86 +176,40 @@ mod relay {
 
     const WAIT: Duration = Duration::from_secs(10);
 
-    struct TokenStoreFailure(bool);
+    struct TestRelay {
+        relay: Relay,
+        launch: Launch,
+        _grant: Arc<capability::Capability>,
+    }
 
-    #[async_trait::async_trait]
-    impl crate::module_secrets::Vault for TokenStoreFailure {
-        async fn list(
-            &self,
-        ) -> Result<
-            Vec<cortexkit_claustrum_client::ModuleSecretSummary>,
-            cortexkit_claustrum_client::ModuleSecretError,
-        > {
-            unreachable!()
+    impl TestRelay {
+        fn launch(&self) -> Launch {
+            self.launch.clone()
         }
-        async fn get(
-            &self,
-            _: &str,
-        ) -> Result<
-            cortexkit_claustrum_client::ModuleSecret,
-            cortexkit_claustrum_client::ModuleSecretError,
-        > {
-            use cortexkit_claustrum_client::ModuleSecretError;
-            if self.0 {
-                Err(ModuleSecretError::VersionConflict)
-            } else {
-                crate::module_secrets::Vault::get(
-                    &crate::module_secrets::memory::Memory::default(),
-                    crate::module_secrets::RELAY_TOKEN,
-                )
-                .await
-            }
-        }
-        async fn put(
-            &self,
-            _: &str,
-            _: cortexkit_claustrum_client::Secret<Vec<u8>>,
-            _: Option<u64>,
-        ) -> Result<
-            cortexkit_claustrum_client::ModuleSecretWritten,
-            cortexkit_claustrum_client::ModuleSecretError,
-        > {
-            Err(cortexkit_claustrum_client::ModuleSecretError::VersionConflict)
-        }
-        async fn delete(
-            &self,
-            _: &str,
-            _: Option<u64>,
-        ) -> Result<(), cortexkit_claustrum_client::ModuleSecretError> {
-            unreachable!()
+        fn shutdown(self) {
+            self.relay.shutdown();
         }
     }
 
-    #[tokio::test]
-    async fn a_relay_token_failure_keeps_runner_startup_available() {
-        for fail_read in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let secrets =
-                crate::module_secrets::Secrets::new(Arc::new(TokenStoreFailure(fail_read)));
-            let health = crate::health::Health::default();
-            let opened =
-                open_for_hosts(dir.path(), || StandIn::new(), None, &secrets, &health).await;
-            assert!(opened.relay.is_none());
-            assert_eq!(opened.hosts, HostVault::Unavailable);
+    impl std::ops::Deref for TestRelay {
+        type Target = Relay;
+        fn deref(&self) -> &Relay {
+            &self.relay
         }
     }
 
-    fn start(dir: &std::path::Path) -> (Relay, Arc<StandIn>) {
+    fn start(dir: &std::path::Path) -> (TestRelay, Arc<StandIn>) {
         let vault = StandIn::new();
-        let relay =
-            Relay::start(dir, vault.clone(), crate::holder::secret::random_hex(32)).unwrap();
-        (relay, vault)
-    }
-
-    async fn start_kept(
-        dir: &std::path::Path,
-        secrets: &crate::module_secrets::Secrets,
-    ) -> (Relay, Arc<StandIn>) {
-        let vault = StandIn::new();
-        let token = super::super::server::start_token(dir, secrets)
-            .await
-            .unwrap();
-        (Relay::start(dir, vault.clone(), token).unwrap(), vault)
+        let relay = Relay::start(dir, vault.clone()).unwrap();
+        let (launch, grant) = relay.hosted().temporary(share::Plugin::ALL.to_vec());
+        (
+            TestRelay {
+                relay,
+                launch,
+                _grant: grant,
+            },
+            vault,
+        )
     }
 
     /// A plugin's connection to the relay, speaking its line protocol.
@@ -417,22 +369,15 @@ mod relay {
         .await
         .relay
         .expect("the relay started");
-        let launch = relay.launch();
         let expected: BTreeMap<String, String> = [
             ("CORTEXKIT_VAULT_HOST", "thalamus"),
             ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
-            (ADDRESS_ENV, launch.address.as_str()),
-            (TOKEN_ENV, launch.token.as_str()),
         ]
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
         assert_eq!(on.host_env(), expected);
-        let mut client = Client::connect(&launch, "anthropic-auth").await;
-        assert!(client
-            .call("credential.list_scoped", json!({}))
-            .await
-            .is_ok());
+        assert!(relay.hosted().address.ends_with("vault-relay/relay.sock"));
     }
 
     /// A relay that can't start leaves the module's start going: the cause
@@ -481,7 +426,7 @@ mod relay {
         )
         .await;
         assert!(opened.relay.is_none());
-        assert_eq!(opened.hosts, HostVault::Unavailable);
+        assert!(matches!(opened.hosts, HostVault::Unavailable));
         let logged = lines.taken();
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert_eq!(logged[0].target, "vault_relay");
@@ -589,65 +534,47 @@ mod relay {
     }
 
     #[tokio::test]
-    async fn an_unknown_plugins_client_answers_not_found_to_everything() {
+    async fn a_pi_grant_never_asks_the_vault_for_another_plugins_share() {
         let dir = tempfile::tempdir().unwrap();
-        let (relay, vault) = start(dir.path());
-        let mut client = Client::connect(&relay.launch(), "someone-else-auth").await;
-        let get = json!({"credential_id": "oauth:anthropic"});
-        assert_eq!(
-            client
-                .call("credential.list_scoped", json!({}))
-                .await
-                .unwrap(),
-            NOT_FOUND
-        );
-        assert_eq!(
-            client
-                .call("credential.get_scoped", get.clone())
-                .await
-                .unwrap(),
-            NOT_FOUND
-        );
-        assert_eq!(
-            client.call("credential.status", get.clone()).await.unwrap(),
-            STATUS_NOT_FOUND
-        );
-        assert_eq!(
-            client
-                .call("credential.report_auth_failure",
-                    json!({"credential_id": "oauth:anthropic", "provider_status": 401, "record_version": 1}))
-                .await
-                .unwrap(),
-            REPORT_NOT_FOUND
-        );
-        assert_eq!(
-            client
-                .call(
-                    "usage.report_scoped",
-                    json!({"credential_id": "oauth:anthropic", "reading": {}})
-                )
-                .await
-                .unwrap(),
-            NOT_FOUND
-        );
-        assert_eq!(
-            client.call("usage.get", json!({})).await.unwrap_err(),
-            "not_found"
-        );
-        let id = client.watch("auth.watch_scoped").await;
-        assert_eq!(
-            client.event().await,
-            json!({"id": id, "end": {"kind": "refused", "reply": serde_json::from_str::<Value>(NOT_FOUND).unwrap()}})
-        );
-        let id = client.watch("usage.watch").await;
-        assert_eq!(
-            client.event().await,
-            json!({"id": id, "end": {"kind": "refused", "code": "not_found"}})
-        );
+        let vault = StandIn::new();
+        let relay = Relay::start(dir.path(), vault.clone()).unwrap();
+        let (launch, _grant) = relay
+            .hosted()
+            .temporary(crate::pi_hosted::RELAY_PLUGINS.to_vec());
+        for plugin in ["openai-auth", "someone-else-auth"] {
+            let mut client = Client::connect(&launch, plugin).await;
+            for op in [
+                "credential.list_scoped",
+                "credential.get_scoped",
+                "credential.status",
+                "credential.report_auth_failure",
+                "credential.report_condition",
+                "credential.clear_condition",
+                "usage.report_scoped",
+                "usage.get",
+            ] {
+                assert_eq!(
+                    client.call(op, json!({})).await.unwrap_err(),
+                    "plugin_not_allowed"
+                );
+            }
+            for op in ["auth.watch_scoped", "usage.watch"] {
+                let id = client.watch(op).await;
+                assert_eq!(
+                    client.event().await,
+                    json!({"id": id, "end": {"kind": "refused", "code": "plugin_not_allowed"}})
+                );
+            }
+        }
         assert!(
             vault.requests.lock().unwrap().is_empty(),
             "the vault was asked"
         );
+        let mut anthropic = Client::connect(&launch, "anthropic-auth").await;
+        assert!(anthropic
+            .call("credential.list_scoped", json!({}))
+            .await
+            .is_ok());
     }
 
     /// The refusals the relay gives are claustrum's: its own client decodes each as the
@@ -684,7 +611,6 @@ mod relay {
         let dir = tempfile::tempdir().unwrap();
         let (relay, vault) = start(dir.path());
         let mut anthropic = Client::connect(&relay.launch(), "anthropic-auth").await;
-        let mut unknown = Client::connect(&relay.launch(), "nobody").await;
         for outside in [
             "chatgpt:openai",
             "apikey:anthropic-platform",
@@ -695,7 +621,12 @@ mod relay {
             for op in ["credential.get_scoped", "credential.status"] {
                 assert_eq!(
                     anthropic.call(op, id.clone()).await,
-                    unknown.call(op, id.clone()).await,
+                    Ok(if op == "credential.status" {
+                        STATUS_NOT_FOUND
+                    } else {
+                        NOT_FOUND
+                    }
+                    .into()),
                     "{op} {outside}"
                 );
             }
@@ -704,12 +635,12 @@ mod relay {
                 anthropic
                     .call("credential.report_auth_failure", report.clone())
                     .await,
-                unknown.call("credential.report_auth_failure", report).await
+                Ok(REPORT_NOT_FOUND.into())
             );
             let usage = json!({"credential_id": outside, "reading": {"provider": "claude"}});
             assert_eq!(
                 anthropic.call("usage.report_scoped", usage.clone()).await,
-                unknown.call("usage.report_scoped", usage).await
+                Ok(NOT_FOUND.into())
             );
         }
         // Only listings went to the vault: nothing about those credentials.
@@ -1520,40 +1451,33 @@ mod relay {
             .is_ok());
     }
 
-    /// This process's identity: a holder recorded with it is alive.
-    fn alive() -> thalamus_harness::process_identity::ProcessIdentity {
-        thalamus_harness::process_identity::read_identity(std::process::id())
-            .unwrap()
-            .unwrap()
+    async fn refuses_bearer(launch: &Launch) {
+        let mut client = Client::open(&launch.address).await;
+        client
+            .send(json!({"token": launch.token, "plugin": "anthropic-auth"}))
+            .await;
+        assert_eq!(client.line().await, None);
     }
 
-    /// An identity proven gone: this process's pid with another start time, as a process
-    /// that reused the pid of one that ended reads.
-    fn gone() -> thalamus_harness::process_identity::ProcessIdentity {
-        let mut identity = alive();
-        identity.start = format!("{}-earlier", identity.start);
-        identity
-    }
-
-    /// Record a holder for host `host_id` in the data folder `data`, its holder `holder`.
-    fn held(
-        data: &std::path::Path,
-        host_id: &str,
-        holder: thalamus_harness::process_identity::ProcessIdentity,
-    ) {
+    fn holder_record(name: &str) -> crate::holder::record::HolderRecord {
         use crate::holder::record::*;
-        let dir = crate::holder::holders_dir(data);
-        private_dir(&dir).unwrap();
-        let record = HolderRecord {
+        let identity = thalamus_harness::process_identity::read_identity(std::process::id())
+            .unwrap()
+            .unwrap();
+        HolderRecord {
             version: RECORD_VERSION,
-            host_id: host_id.into(),
+            host_id: name.into(),
             holder: HolderEntry {
-                identity: holder,
-                exe_digest: "sha256:aa".into(),
+                identity: identity.clone(),
+                exe_digest: String::new(),
                 protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
             },
             keeper: None,
-            host: None,
+            host: Some(HostEntry {
+                identity,
+                kind: "pi".into(),
+                launched_at_ms: None,
+            }),
             control_endpoint: "127.0.0.1:1".into(),
             launch_digest: String::new(),
             digest_algorithm: None,
@@ -1565,86 +1489,152 @@ mod relay {
             stopped: false,
             exit_reason: None,
             exit_status: None,
-        };
-        write_record(&record_path(&dir, host_id), &record).unwrap();
+        }
     }
 
-    /// A module restart while a holder record isn't proven Gone (alive, or unreadable)
-    /// keeps the relay's token in Claustrum: a plugin of that holder's
-    /// host reaches the next start's relay at the same address with the token its launch
-    /// gave it, and reads. The holder is judged by pid and start time alone and is never
-    /// asked anything, so the token stays valid even when the module instance adopts that
-    /// holder late, or never.
+    fn record_as_gone(root: &std::path::Path, record: &mut crate::holder::record::HolderRecord) {
+        use crate::holder::record::*;
+        record.holder.identity.start.push_str("-former");
+        record
+            .host
+            .as_mut()
+            .unwrap()
+            .identity
+            .start
+            .push_str("-former");
+        let holders = crate::holder::holders_dir(root);
+        private_dir(&holders).unwrap();
+        write_record(&record_path(&holders, &record.host_id), record).unwrap();
+    }
+
+    const TEST_HOLDER_SECRET: &str = "test holder secret";
+
+    async fn save_grant(secrets: &crate::module_secrets::Secrets, host: &str, launch: &Launch) {
+        let saved = capability::Saved {
+            bearer: capability::hash(&launch.token),
+            holder: capability::hash(TEST_HOLDER_SECRET),
+            plugins: vec![share::Plugin::Anthropic],
+        };
+        secrets
+            .put(
+                &crate::module_secrets::relay_name(host),
+                &serde_json::to_vec(&saved).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
-    async fn a_restart_keeps_the_token_while_a_holder_record_is_not_proven_gone() {
+    async fn a_host_proven_gone_revokes_its_connected_and_unconnected_clients() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = crate::module_secrets::Secrets::stand_in();
-        let (relay, _) = start_kept(dir.path(), &secrets).await;
-        let old = relay.launch();
-        assert!(!dir.path().join("vault-relay/token").exists());
-        let kept = secrets
-            .get(crate::module_secrets::RELAY_TOKEN)
+        let vault = StandIn::new();
+        let relay = Relay::start(dir.path(), vault.clone()).unwrap();
+        let hosted = relay.hosted();
+        secrets.set_relay(hosted.clone());
+        let launch = hosted.mint();
+        let mut record = holder_record("pi-retired");
+        save_grant(&secrets, &record.host_id, &launch).await;
+        secrets.restore_relay(&record, TEST_HOLDER_SECRET).await;
+        let mut client = Client::connect(&launch, "anthropic-auth").await;
+        client.watch("auth.watch_scoped").await;
+        eventually("it watches", || vault.open_watches(Service::Claustrum) == 1).await;
+
+        // A different Pi's connection stays live when this one is retired.
+        let (other_launch, _other_grant) =
+            hosted.temporary(crate::pi_hosted::RELAY_PLUGINS.to_vec());
+        let mut other = Client::connect(&other_launch, "anthropic-auth").await;
+        record_as_gone(dir.path(), &mut record);
+        secrets.prune_gone(dir.path()).await.unwrap();
+        assert!(secrets
+            .get(&crate::module_secrets::relay_name(&record.host_id))
             .await
             .unwrap()
-            .unwrap();
-        assert!(kept.value.expose() == old.token.as_bytes());
-        held(dir.path(), "opencode2", alive());
-        held(dir.path(), "pi-gone", gone());
-        relay.shutdown();
-        let (relay, _) = start_kept(dir.path(), &secrets).await;
-        assert_eq!(relay.launch(), old);
-        let mut client = Client::connect(&old, "anthropic-auth").await;
-        assert!(client
+            .is_none());
+        assert!(client.line().await.is_none());
+        refuses_bearer(&launch).await;
+        assert!(other
             .call("credential.list_scoped", json!({}))
             .await
             .is_ok());
-        drop(client);
-        relay.shutdown();
-        // A record that can't be read may name a live holder: the token is kept too.
-        held(dir.path(), "opencode2", gone());
-        std::fs::write(
-            crate::holder::holders_dir(dir.path()).join("pi-torn.json"),
-            "{",
-        )
-        .unwrap();
-        let (relay, _) = start_kept(dir.path(), &secrets).await;
-        assert_eq!(relay.launch(), old);
     }
 
-    /// A start whose holder records are all proven Gone makes a new token and keeps it in
-    /// place of the old one, which the relay no longer takes.
     #[tokio::test]
-    async fn a_start_whose_holder_records_are_all_gone_makes_a_new_token() {
+    async fn a_restart_reinstalls_only_the_adopted_hosts_restricted_grant() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = crate::module_secrets::Secrets::stand_in();
-        let (relay, _) = start_kept(dir.path(), &secrets).await;
-        let old_version = secrets
-            .get(crate::module_secrets::RELAY_TOKEN)
-            .await
-            .unwrap()
-            .unwrap()
-            .version;
-        let old = relay.launch();
-        held(dir.path(), "opencode2", gone());
-        held(dir.path(), "pi-demo", gone());
-        relay.shutdown();
-        let (relay, _) = start_kept(dir.path(), &secrets).await;
-        let new = relay.launch();
-        assert_eq!(new.address, old.address);
-        assert!(new.token != old.token);
-        let kept = secrets
-            .get(crate::module_secrets::RELAY_TOKEN)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(kept.value.expose() == new.token.as_bytes());
-        assert_eq!(kept.version, old_version + 1);
-        assert!(!dir.path().join("vault-relay/token").exists());
-        let mut stale = Client::open(&new.address).await;
-        stale
-            .send(json!({"token": old.token, "plugin": "anthropic-auth"}))
+        let relay = Relay::start(dir.path(), StandIn::new()).unwrap();
+        let hosted = relay.hosted();
+        secrets.set_relay(hosted.clone());
+        let survivor = holder_record("pi-carried");
+        let mut gone = holder_record("pi-gone");
+        let carried_launch = hosted.mint();
+        let gone_launch = hosted.mint();
+        assert_ne!(carried_launch.token, gone_launch.token);
+        for (record, launch) in [(&survivor, &carried_launch), (&gone, &gone_launch)] {
+            save_grant(&secrets, &record.host_id, launch).await;
+            secrets.restore_relay(record, TEST_HOLDER_SECRET).await;
+            Client::connect(launch, "anthropic-auth").await;
+        }
+        record_as_gone(dir.path(), &mut gone);
+        drop(relay);
+        let secrets = secrets.new_instance();
+        secrets.prune_gone(dir.path()).await.unwrap();
+        let relay = Relay::start(dir.path(), StandIn::new()).unwrap();
+        secrets.set_relay(relay.hosted());
+        refuses_bearer(&carried_launch).await;
+        secrets
+            .restore_relay(&survivor, "a different holder's control secret")
             .await;
-        assert_eq!(stale.line().await, None);
+        refuses_bearer(&carried_launch).await;
+        secrets.restore_relay(&survivor, TEST_HOLDER_SECRET).await;
+        let mut carried = Client::connect(&carried_launch, "anthropic-auth").await;
+        assert!(carried
+            .call("credential.list_scoped", json!({}))
+            .await
+            .is_ok());
+        let mut denied = Client::connect(&carried_launch, "openai-auth").await;
+        assert_eq!(
+            denied
+                .call("credential.list_scoped", json!({}))
+                .await
+                .unwrap_err(),
+            "plugin_not_allowed"
+        );
+        secrets.restore_relay(&gone, TEST_HOLDER_SECRET).await;
+        refuses_bearer(&gone_launch).await;
+    }
+
+    #[tokio::test]
+    async fn the_old_shared_relay_token_is_refused() {
+        use crate::holder::record::*;
+        let dir = tempfile::tempdir().unwrap();
+        let record = holder_record("pi-carried");
+        let holders = crate::holder::holders_dir(dir.path());
+        private_dir(&holders).unwrap();
+        write_record(&record_path(&holders, &record.host_id), &record).unwrap();
+        let secrets = crate::module_secrets::Secrets::stand_in();
+        let legacy = crate::holder::secret::random_hex(32);
+        secrets
+            .put("vault-relay.token", legacy.as_bytes(), None)
+            .await
+            .unwrap();
+        let relay = open_for_hosts(
+            dir.path(),
+            || StandIn::new(),
+            None,
+            &secrets,
+            &crate::health::Health::default(),
+        )
+        .await
+        .relay
+        .unwrap();
+        refuses_bearer(&Launch {
+            address: relay.hosted().address,
+            token: legacy,
+        })
+        .await;
     }
 
     /// The canary for turning the relay on: one read through a running module's relay,

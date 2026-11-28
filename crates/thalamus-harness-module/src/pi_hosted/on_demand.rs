@@ -980,9 +980,13 @@ impl Supervisor {
     }
 
     async fn clean_secret(&self, generation: &Generation) {
-        let name = crate::module_secrets::holder_name(&generation.request.paths.host_id);
+        let id = &generation.request.paths.host_id;
         if !matches!(
-            tokio::time::timeout(SECRET_CLEANUP_WITHIN, self.settings.secrets.delete(&name)).await,
+            tokio::time::timeout(
+                SECRET_CLEANUP_WITHIN,
+                self.settings.secrets.delete_holder(id)
+            )
+            .await,
             Ok(Ok(()))
         ) {
             tracing::warn!(target: "pi_hosted", key = %generation.request.key, "a stopped Pi's vault secret could not be removed; leaving it for startup cleanup");
@@ -1112,6 +1116,9 @@ impl Supervisor {
         found: Option<&HolderRecord>,
         stop: &str,
     ) {
+        self.settings
+            .secrets
+            .revoke_relay(&generation.request.paths.host_id);
         let running = *self.halt.borrow() == Halt::Run;
         let reference = &generation.request.launch.session_ref;
         let key = &generation.request.key;

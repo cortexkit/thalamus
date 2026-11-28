@@ -60,8 +60,11 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   compaction), and applies the run's model and effort to its main-thread steps.
 - **Vault relay** (`src/vault_relay.rs`, `src/vault_relay/`): gives the auth plugins
   inside a host the vault accounts they may use, through the module's own vault grant,
-  over a socket only this user can open. It always runs; if it cannot open, hosts
-  start without relay access to the vault, and health reports the relay unavailable.
+  over a socket only this user can open. Each OpenCode server, hosted Pi and sign-in
+  update check gets its own token, limited to the plugin families it loads. Adopted
+  hosts keep their access across module restarts; once a host is proven gone, the relay
+  revokes its token and closes its connections. If the relay cannot open, hosts start
+  without relay access to the vault, and health reports the relay unavailable.
 - **Agent streams** (`src/agent_streams/`): back up every agent head's harness history to
   Engram's `session-door` in the background, and serve the operator-only
   `agent_streams.restore` operation to rebuild missing harness data.

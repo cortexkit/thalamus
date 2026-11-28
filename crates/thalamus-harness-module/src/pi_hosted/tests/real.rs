@@ -2130,14 +2130,11 @@ async fn real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_rela
     )
     .unwrap();
     let vault = StandIn::new();
-    let token = crate::vault_relay::server::start_token(&rig.data, &rig.secrets)
-        .await
-        .unwrap();
-    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone(), token).unwrap();
+    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
     let mut settings = rig.settings(open_tests::host(&rig.f));
     // The rig's settings name a vault connection (CLAUSTRUM_SUBC_CONNECTION); the relay
     // replaces it.
-    settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
+    settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(relay.hosted()));
     let hosted = start_with(settings);
     until("the hosted head to attach", 60, &rig.stderr, || {
         open_tests::attached(&rig.f, &rig.session)
@@ -2220,12 +2217,9 @@ async fn real_hosted_pi_heads_vault_accessor_reads_and_watches_across_a_module_r
     let report = PathBuf::from(format!("{}.vault", rig.probe.display()));
     let ask = PathBuf::from(format!("{}.ask", rig.probe.display()));
     let vault = StandIn::new();
-    let token = crate::vault_relay::server::start_token(&rig.data, &rig.secrets)
-        .await
-        .unwrap();
-    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone(), token).unwrap();
-    let token = relay.launch().token;
-    *rig.relay.lock().unwrap() = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
+    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
+    rig.secrets.set_relay(relay.hosted());
+    *rig.relay.lock().unwrap() = Some(crate::vault_relay::HostVault::Relay(relay.hosted()));
     let hosted = rig.start().await;
     real_tests::watches_open(&vault, 60).await;
     real_tests::ask_read(&ask, 0);
@@ -2245,15 +2239,10 @@ async fn real_hosted_pi_heads_vault_accessor_reads_and_watches_across_a_module_r
     rig.go_away(hosted).await;
     real_tests::ask_read(&ask, 1);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let kept_token = crate::vault_relay::server::start_token(&rig.data, &rig.secrets)
-        .await
-        .unwrap();
-    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone(), kept_token).unwrap();
-    assert!(
-        relay.launch().token == token,
-        "the restart made a new relay token"
-    );
-    *rig.relay.lock().unwrap() = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
+    rig.secrets = rig.secrets.new_instance();
+    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
+    rig.secrets.set_relay(relay.hosted());
+    *rig.relay.lock().unwrap() = Some(crate::vault_relay::HostVault::Relay(relay.hosted()));
     let hosted = rig.come_back().await;
     let seen = real_tests::reported(
         &report,

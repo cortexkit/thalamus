@@ -393,19 +393,10 @@ impl Rig {
             .insert("prefrontal-core".into(), "Frozen OpenCode 2 system".into());
         let generation = store.epoch().max(1);
         let secrets = crate::module_secrets::Secrets::stand_in();
-        let relay_token = if vault.is_some() {
-            Some(
-                crate::vault_relay::server::start_token(&root, &secrets)
-                    .await
-                    .unwrap(),
-            )
-        } else {
-            None
-        };
         let vault = vault.map(|accessor| {
             let vault = crate::vault_relay::stand_in::StandIn::new();
             RigVault {
-                relay: crate::vault_relay::Relay::start(&root, vault.clone(), relay_token.unwrap())
+                relay: crate::vault_relay::Relay::start(&root, vault.clone())
                     .expect("the vault relay started"),
                 vault,
                 accessor,
@@ -522,7 +513,9 @@ impl Rig {
         }
         host.set_health(Arc::new(crate::health::Health::default()));
         if let Some(vault) = vault {
-            host.set_vault_relay(crate::vault_relay::HostVault::Relay(vault.relay.launch()));
+            let relay = vault.relay.hosted();
+            secrets.set_relay(relay.clone());
+            host.set_vault_relay(crate::vault_relay::HostVault::Relay(relay));
             if !vault.accessor {
                 host.leave_out_vault_accessor();
             }
@@ -726,19 +719,11 @@ impl Rig {
         })
         .await
         .unwrap();
-        // The new instance opens its relay over the same folder and stand-in vault: its token
-        // is the old one while the server's holder may still run.
-        let relay_token = if vault.is_some() {
-            Some(
-                crate::vault_relay::server::start_token(&root, &secrets)
-                    .await
-                    .unwrap(),
-            )
-        } else {
-            None
-        };
+        // A new relay starts empty; attaching the held server restores its own grant.
+        let secrets = secrets.new_instance();
+        secrets.prune_gone(&root).await.unwrap();
         let vault = vault.map(|(vault, accessor)| RigVault {
-            relay: crate::vault_relay::Relay::start(&root, vault.clone(), relay_token.unwrap())
+            relay: crate::vault_relay::Relay::start(&root, vault.clone())
                 .expect("the vault relay started again"),
             vault,
             accessor,
@@ -16977,11 +16962,11 @@ async fn vault_probe_rig(
     use crate::vault_relay::{real_tests, stand_in::NOTICES, vault::Service};
     let report = files.join("vault.json");
     let ask = files.join("ask");
-    let plugin = files.join("stand-in-auth");
+    let plugin = files.join("anthropic-auth");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
         plugin.join("package.json"),
-        r#"{"name": "vault-restart-stand-in-auth", "private": true, "type": "module", "main": "./index.mjs"}"#,
+        r#"{"name": "anthropic-auth", "private": true, "type": "module", "main": "./index.mjs"}"#,
     )
     .unwrap();
     std::fs::write(
@@ -17039,10 +17024,9 @@ export default {
 
 /// The vault through the relay across a module restart, in the shared server: the server
 /// keeps running under its holder, and its auth plugin keeps the vault client it took
-/// before the restart. The new instance's relay takes the token kept in
-/// Claustrum, since the server's holder isn't proven gone. A read asked while
-/// the relay is away waits, reconnects to the same socket with the same token, and
-/// succeeds. The plugin's watches open before the restart keep delivering after it:
+/// before the restart. Adopting the server gives the relay its saved capability again.
+/// A read asked while the relay is away waits, reconnects with the same token and succeeds.
+/// The plugin's watches open before the restart keep delivering after it:
 /// neither ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
@@ -17052,16 +17036,13 @@ async fn real_opencode2_the_vault_accessor_reads_and_watches_across_a_module_res
     // A short label: the relay's socket path lives under it.
     let (rig, report, ask) = vault_probe_rig("v15r", files.path()).await;
     let pid = rig.running.server_pid().await.expect("a running server");
-    let token = rig.vault.as_ref().unwrap().relay.launch().token;
-    let kept = rig
-        .secrets
-        .get(crate::module_secrets::RELAY_TOKEN)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        kept.value.expose() == token.as_bytes(),
-        "the relay's token isn't the one kept"
+    let grant_name = crate::module_secrets::relay_name("opencode2");
+    let kept = rig.secrets.get(&grant_name).await.unwrap().unwrap();
+    let saved: crate::vault_relay::capability::Saved =
+        serde_json::from_slice(kept.value.expose()).unwrap();
+    assert_eq!(
+        saved.plugins,
+        [crate::vault_relay::share::Plugin::Anthropic]
     );
     assert!(!rig.root.join("vault-relay/token").exists());
     assert!(!rig.root.join("pi-heads.json").exists());
@@ -17080,9 +17061,9 @@ async fn real_opencode2_the_vault_accessor_reads_and_watches_across_a_module_res
         .await;
     reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
     let vault = rig.vault.as_ref().unwrap();
-    assert!(
-        vault.relay.launch().token == token,
-        "the restart made a new relay token"
+    assert_eq!(
+        rig.secrets.get(&grant_name).await.unwrap().unwrap().version,
+        kept.version
     );
     assert_eq!(
         rig.running.server_pid().await,
@@ -17339,9 +17320,8 @@ impl Drop for Resume {
 
 /// Late adoption: the new instance's start finds the server's holder not answering past its
 /// hello wait (shortened here, as in the rig's other late-adoption test) and adopts no
-/// host. Its relay still keeps the token, since the holder isn't proven gone. Once the
-/// holder answers again, a re-ask adopts the server, and a vault read through that server
-/// succeeds.
+/// host. Its relay does not restore the grant until a later retry adopts the server. Then
+/// the next vault read through that server succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 #[cfg(unix)]
@@ -17352,7 +17332,6 @@ async fn real_opencode2_a_server_adopted_late_reaches_the_vault_with_the_kept_to
     // A short label: the relay's socket path lives under it.
     let (rig, report, ask) = vault_probe_rig("v15l", files.path()).await;
     let pid = rig.running.server_pid().await.expect("a running server");
-    let token = rig.vault.as_ref().unwrap().relay.launch().token;
     let stopped = held_record(&rig).holder.identity.clone();
     let resume = std::sync::Arc::new(std::sync::Mutex::new(None));
     let resumed = resume.clone();
@@ -17377,11 +17356,7 @@ async fn real_opencode2_a_server_adopted_late_reaches_the_vault_with_the_kept_to
         "the start adopted a server whose holder doesn't answer: {reached:?}"
     );
     assert_eq!(rig.running.server_pid().await, None);
-    assert_eq!(
-        rig.vault.as_ref().unwrap().relay.launch().token,
-        token,
-        "a start that adopted no host made a new relay token"
-    );
+    assert!(rig.secrets.relay_grant("opencode2").is_none());
     // The holder answers again: a re-ask adopts the server.
     drop(resume.lock().unwrap().take());
     let deadline = std::time::Instant::now() + Duration::from_secs(20);

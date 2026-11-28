@@ -51,7 +51,7 @@ impl std::fmt::Debug for Classification {
 
 /// Whether `recorded` runs now with the same pid, start time, group and owner.
 /// An identity that can't be read is not running as far as this knows, and not gone.
-fn running(recorded: &ProcessIdentity) -> Result<bool, String> {
+pub(crate) fn running(recorded: &ProcessIdentity) -> Result<bool, String> {
     match read_identity(recorded.pid) {
         Ok(Some(now)) => Ok(now == *recorded),
         Ok(None) => Ok(false),
@@ -93,11 +93,7 @@ pub(crate) async fn classify_found(
 ) -> Classification {
     let present = match record::absence(&found) {
         Absence::Gone => {
-            if secrets
-                .delete(&crate::module_secrets::holder_name(&found.host_id))
-                .await
-                .is_err()
-            {
+            if secrets.delete_holder(&found.host_id).await.is_err() {
                 return Classification::Unknown(
                     "its secret could not be deleted from claustrum".into(),
                 );
@@ -135,6 +131,9 @@ pub(crate) async fn classify_found(
         match running(identity) {
             Ok(true) => {}
             Ok(false) => {
+                if role == "host" {
+                    secrets.revoke_relay(&record.host_id);
+                }
                 // The keeper reaps the host and tells the holder, whose `exit` follows: a
                 // host proven gone with no end reported within the wait is Unknown.
                 return match attached.end(wait).await {

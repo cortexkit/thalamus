@@ -56,8 +56,8 @@ fn write(root: &Path, record: &HolderRecord, facts: &Value) {
 
 #[test]
 fn auth_plugins_only_paths_or_contents_can_change_in_place() {
-    let a = facts("a");
-    let b = facts("b");
+    let a = facts("/plugins/anthropic-auth-1.2.3");
+    let b = facts("/plugins/anthropic-auth-npm-1.2.4/index.mjs");
     assert!(auth_only(&a, &b));
     let mut content = a.clone();
     content["auth_plugins"][0]["content"] = json!("changed");
@@ -78,6 +78,96 @@ fn auth_plugins_only_paths_or_contents_can_change_in_place() {
         changed["auth_plugins"] = plugins;
         assert!(!auth_only(&a, &changed));
     }
+}
+
+#[test]
+fn a_same_count_plugin_family_change_requires_replacement() {
+    let a = facts("/plugins/anthropic-auth-1.2.3");
+    let b = facts("/plugins/openai-auth-npm-1.2.4/index.mjs");
+    assert!(!auth_only(&a, &b));
+}
+
+#[cfg(unix)]
+const RELAY_FAMILIES_PROBE: &str = r#"
+import { writeFileSync } from 'node:fs';
+export default { id: 'check-relay-families', async setup() {
+  const get = globalThis[Symbol.for('cortexkit.vault')];
+  const outcomes = {};
+  for (const family of ['anthropic-auth', 'openai-auth', 'claustrum-auth', 'antigravity-auth']) {
+    const client = get(family);
+    try {
+      outcomes[family] = (await client.listScoped()).rows.map(row => row.id);
+    } catch (error) {
+      outcomes[family] = error.code ?? String(error);
+    } finally {
+      client.close();
+    }
+  }
+  writeFileSync(process.env.RELAY_FAMILY_REPORT, JSON.stringify(outcomes));
+}};
+"#;
+
+#[cfg(unix)]
+async fn check_relay_families(sign_in_update: bool) {
+    use crate::vault_relay::real_tests;
+    let root = crate::tests::scratch::scratch("rfm");
+    let report = root.join("families.json");
+    let mut hosts = crate::opencode2::Hosts {
+        env: [("RELAY_FAMILY_REPORT".into(), report.display().to_string())].into(),
+        ..Default::default()
+    };
+    if !sign_in_update {
+        let openai = root.join("openai-auth-npm-1.2.3");
+        std::fs::create_dir(&openai).unwrap();
+        std::fs::write(
+            openai.join("package.json"),
+            r#"{"name":"openai-auth","type":"module","main":"./index.mjs"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            openai.join("index.mjs"),
+            "export default { id: 'openai-auth' };",
+        )
+        .unwrap();
+        hosts.plugins.push(openai);
+    }
+    let (host, _relay, _vault) = real_tests::relayed_host(&root, RELAY_FAMILIES_PROBE, hosts).await;
+    if sign_in_update {
+        host.check_auth_plugins()
+            .await
+            .expect("the sign-in update check failed");
+    } else {
+        host.start_server()
+            .await
+            .expect("the OpenCode server failed to start");
+    }
+    let seen = real_tests::report(&report, 20).await;
+    host.shutdown().await;
+    assert_eq!(seen["anthropic-auth"], json!(["oauth:anthropic"]));
+    assert_eq!(
+        seen["openai-auth"],
+        if sign_in_update {
+            json!("plugin_not_allowed")
+        } else {
+            json!(["chatgpt:openai"])
+        }
+    );
+    assert_eq!(seen["claustrum-auth"], "plugin_not_allowed");
+    assert_eq!(seen["antigravity-auth"], "plugin_not_allowed");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN"]
+async fn real_opencode2_relay_grant_matches_the_servers_configured_plugins() {
+    check_relay_families(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN"]
+async fn real_opencode2_sign_in_update_gets_a_grant_for_only_the_plugins_it_checks() {
+    check_relay_families(true).await;
 }
 
 #[test]

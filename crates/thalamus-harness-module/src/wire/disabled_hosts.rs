@@ -172,9 +172,7 @@ async fn stop_one(
     if record::read_record(&path)?
         .is_some_and(|current| current.holder.identity == found.holder.identity)
     {
-        secrets
-            .delete(&crate::module_secrets::holder_name(&found.host_id))
-            .await?;
+        secrets.delete_holder(&found.host_id).await?;
         std::fs::remove_file(path)?;
     }
     Ok(())

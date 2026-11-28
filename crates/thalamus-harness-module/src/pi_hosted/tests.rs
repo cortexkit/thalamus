@@ -686,12 +686,11 @@ fn plugin_loader_pi_launch_and_digests_use_the_fixed_folder_not_the_version() {
     );
 }
 
-/// With the vault relay, a head's launch carries the relay's address, its token and the
-/// hosted marker instead of any vault connection setting the configuration names; with
-/// none (above) it carries the configured settings, unchanged.
+/// A hosted head drops vault connection settings before preparation. Its holder launch
+/// installs the relay address and a freshly minted capability later.
 #[test]
 #[cfg(unix)]
-fn a_head_launch_carries_the_vault_relay_instead_of_vault_settings() {
+fn a_head_preparation_drops_vault_settings_and_does_not_yet_carry_a_bearer() {
     let layout = Layout::new("demo");
     let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
     let head = check(&layout.data, "demo", &layout.session_file).unwrap();
@@ -706,12 +705,7 @@ fn a_head_launch_carries_the_vault_relay_instead_of_vault_settings() {
         ),
         ("PI_OFFLINE".to_owned(), "1".to_owned()),
     ]);
-    settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(
-        crate::vault_relay::Launch {
-            address: "/data/vault-relay/relay.sock".into(),
-            token: "relay-token".into(),
-        },
-    ));
+    settings.vault_relay = Some(crate::vault_relay::HostVault::Unavailable);
     let launch = launch_for(&head, &settings, "the-launch-token").unwrap();
     let env: std::collections::BTreeMap<String, OsString> = launch.env.into_iter().collect();
     let names: Vec<&str> = env.keys().map(String::as_str).collect();
@@ -722,13 +716,9 @@ fn a_head_launch_carries_the_vault_relay_instead_of_vault_settings() {
             "PI_ANTHROPIC_AUTH_FILE",
             "PI_OFFLINE",
             "THALAMUS_HEAD_LAUNCH",
-            "THALAMUS_VAULT_RELAY",
-            "THALAMUS_VAULT_RELAY_TOKEN",
         ]
     );
     assert_eq!(env["CORTEXKIT_VAULT_HOST"], "thalamus");
-    assert_eq!(env["THALAMUS_VAULT_RELAY"], "/data/vault-relay/relay.sock");
-    assert_eq!(env["THALAMUS_VAULT_RELAY_TOKEN"], "relay-token");
 }
 
 /// The module process for `vault_relay::identity_tests::a_started_pi_head_holds_no_daemon_identity`:
@@ -763,7 +753,7 @@ pub(crate) mod identity {
         let relay = module::relay(&layout.data);
         let mut settings = settings(&layout, &home, Some("012345678"));
         settings.hosted.env = module::configured_env();
-        settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
+        settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(relay.hosted()));
         assert_eq!(layout.add("demo", &layout.session_file), 0);
         crate::holder::image().unwrap();
         let hosted = start_with(settings);

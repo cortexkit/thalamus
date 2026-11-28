@@ -2494,7 +2494,10 @@ impl Opencode2Host {
                     if crate::holder::record::absence(&record)
                         == crate::holder::record::Absence::Gone =>
                 {
-                    return Ok(())
+                    if let Ok(secrets) = self.secrets() {
+                        secrets.revoke_relay(&record.host_id);
+                    }
+                    return Ok(());
                 }
                 Ok(None) => return Ok(()),
                 Ok(Some(_)) => "isn't proven gone".to_owned(),
@@ -2593,7 +2596,22 @@ impl Opencode2Host {
         // The launcher creates the server's folder itself on a first start, and resumes
         // the database inside it after that.
         let resume = self.state_dir.exists();
-        let host = self.host_config();
+        let mut host = self.host_config();
+        let vault = self.module.vault_relay.get();
+        let families = vault
+            .and_then(crate::vault_relay::HostVault::relay)
+            .map(|relay| (relay, self.relay_plugins()));
+        // The standalone logins run before the holder exists. Their token stops working
+        // when preparation ends, and is never passed on to the held server.
+        let login_grant = if !host.logins.is_empty() {
+            families.as_ref().map(|(relay, plugins)| {
+                let (launch, grant) = relay.temporary(plugins.clone());
+                launch.install(&mut host.env);
+                grant
+            })
+        } else {
+            None
+        };
         let bridge = launcher::BridgeLaunch {
             resume_session: None,
             system: None,
@@ -2610,12 +2628,18 @@ impl Opencode2Host {
             own_compaction: true,
         };
         self.stopping_for_drain();
-        let prepared = launcher::prepare_held(host, bridge, resume, self.database_backup())
-            .await
-            .map_err(|error| match error {
-                launcher::HostError::DatabaseBackup(error) => self.mark_unknown(error.to_string()),
-                other => failed(other),
-            })?;
+        let prepared = launcher::prepare_held(host, bridge, resume, self.database_backup()).await;
+        if let Some(grant) = login_grant {
+            grant.revoke();
+        }
+        let mut prepared = prepared.map_err(|error| match error {
+            launcher::HostError::DatabaseBackup(error) => self.mark_unknown(error.to_string()),
+            other => failed(other),
+        })?;
+        if vault.is_some() {
+            prepared.env.remove(crate::vault_relay::ADDRESS_ENV);
+            prepared.env.remove(crate::vault_relay::TOKEN_ENV);
+        }
         // What a later build compares before it keeps this server across a restart.
         let digests = launch_digests(&self.config, self.module.vault_relay.get().is_some())
             .map_err(|error| unavailable(&format!("the server's digests: {error}")))?;
@@ -2663,7 +2687,15 @@ impl Opencode2Host {
             ));
         }
         let image = crate::holder::image().map_err(|error| unavailable(&error))?;
-        let launched = self.secrets()?.launch(&self.data_root, &image, &spec).await;
+        let launched = self
+            .secrets()?
+            .launch_with_relay(
+                &self.data_root,
+                &image,
+                &spec,
+                vault.zip(families.map(|(_, plugins)| plugins)),
+            )
+            .await;
         let launched = match launched {
             Ok(launched) => launched,
             Err(crate::holder::LaunchError::Held(roles)) => {
@@ -3029,7 +3061,7 @@ impl Opencode2Host {
     async fn delete_holder_secret(&self) {
         if let Ok(secrets) = self.secrets() {
             if secrets
-                .delete(&crate::module_secrets::holder_name(self.role.holder_id()))
+                .delete_holder(self.role.holder_id())
                 .await
                 .is_err()
             {

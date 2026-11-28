@@ -5,12 +5,9 @@
 //! can connect. On Windows it is a named pipe that admits only the current user's SID
 //! and refuses remote clients. Never loopback TCP.
 //!
-//! A connection must name the start's token first, compared in constant time; a
-//! connection naming another is closed without an answer. A start makes a new token,
-//! kept in Claustrum as `vault-relay.token`, unless some holder record is not proven Gone:
-//! that holder's host carries the token in its launch environment, so the start takes
-//! the kept one again. The token and the
-//! socket's address reach a host only through its launch environment.
+//! A connection must present a valid launch token first; otherwise it closes without an
+//! answer. The launch's allowlist decides whether the connection's named plugin may make
+//! requests. Revoking the token also closes all of its existing connections.
 //!
 //! The protocol is one JSON object per line. A connection opens with
 //! `{"token", "plugin"}`, the plugin's id ([`super::share::Plugin`]), and is answered
@@ -33,12 +30,12 @@
 //! anything else the plugin sends. Each request is answered as soon as the vault answers,
 //! on its own task, so no request waits behind another.
 
+use super::capability::{HostedRelay, Registry};
 use super::fanout::{Ending, Event, Fanout, Subscription};
 use super::share::{Plugin, Row};
 use super::vault::{Failure, Service, Vault};
 #[cfg(windows)]
 use super::windows::Endpoint;
-use super::Launch;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -62,7 +59,7 @@ pub(crate) const LIST_REQUEST: &[u8] = br#"{"method":"credential.list_scoped","p
 /// `credential.list_scoped`, `credential.get_scoped`, `usage.report_scoped` and
 /// `auth.watch_scoped` answer it (claustrum `crates/credentials-module/tests/fixtures/
 /// enrollment_wire_contract.json`, and `docs/wire-contract-v1.md` §5a). A plugin asking
-/// about a credential outside its share, or a client of an unknown plugin, gets exactly
+/// about a credential outside its share gets exactly
 /// this, so the relay can't be used to find out what the vault holds.
 pub const NOT_FOUND: &str = r#"{"result":{"error":{"class":"permanent","code":"not_found"}}}"#;
 /// The refusal for `credential.report_auth_failure` and `credential.report_condition`:
@@ -859,18 +856,6 @@ struct Hello {
     plugin: String,
 }
 
-/// Equal in time that doesn't depend on where the two first differ.
-fn same_token(given: &[u8], expected: &[u8]) -> bool {
-    if given.len() != expected.len() {
-        return false;
-    }
-    given
-        .iter()
-        .zip(expected)
-        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-        == 0
-}
-
 /// Read one line of at most [`MAX_LINE`] bytes; `None` at end of stream, on a read
 /// error or on a longer line.
 async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option<String> {
@@ -902,8 +887,8 @@ async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option<String>
     String::from_utf8(bytes).ok()
 }
 
-/// Serve one connection until the plugin closes it or the relay stops.
-pub(crate) async fn serve<S>(stream: S, shared: Arc<Shared>, token: Arc<str>)
+/// Serve one connection until the plugin closes it, the grant ends or the relay stops.
+async fn serve<S>(stream: S, shared: Arc<Shared>, registry: Registry)
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -913,31 +898,43 @@ where
         Ok(Some(line)) => serde_json::from_str::<Hello>(&line).ok(),
         _ => None,
     };
-    let Some(hello) = hello.filter(|hello| same_token(hello.token.as_bytes(), token.as_bytes()))
-    else {
+    let Some(hello) = hello else {
         return;
     };
     let plugin = Plugin::from_id(&hello.plugin);
-    if plugin.is_none() {
-        tracing::warn!(target: "vault_relay", plugin = %hello.plugin.escape_debug(),
-            "a host asked for a vault client for a plugin the relay doesn't know; it answers not_found");
-    }
-    let plugin_id: Arc<str> = hello.plugin.into();
+    let Some(mut connection) = registry.authorize(&hello.token, plugin) else {
+        return;
+    };
+    let plugin = plugin.filter(|_| connection.allowed);
     let (out, mut lines) = mpsc::channel::<String>(256);
-    let writer = tokio::spawn(async move {
+    let writer = async move {
         while let Some(mut line) = lines.recv().await {
             line.push('\n');
             if write.write_all(line.as_bytes()).await.is_err() {
                 return;
             }
         }
-    });
+    };
+    let requests = serve_requests(&mut reader, shared, plugin, out);
+    tokio::select! {
+        biased;
+        _ = connection.revoked() => {},
+        _ = async { tokio::join!(requests, writer); } => {},
+    }
+}
+
+async fn serve_requests(
+    reader: &mut (impl AsyncBufReadExt + Unpin),
+    shared: Arc<Shared>,
+    plugin: Option<Plugin>,
+    out: mpsc::Sender<String>,
+) {
     if out.send(r#"{"ready":true}"#.to_owned()).await.is_err() {
         return;
     }
     let mut tasks = tokio::task::JoinSet::new();
     let mut watches: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
-    while let Some(text) = read_line(&mut reader).await {
+    while let Some(text) = read_line(reader).await {
         let Ok(request) = serde_json::from_str::<Request>(&text) else {
             continue;
         };
@@ -954,15 +951,16 @@ where
             "usage.watch" => Some(Service::Insula),
             _ => None,
         };
-        if let Some(service) = service {
-            let Some(plugin) = plugin else {
-                let ending = match service {
-                    Service::Claustrum => Ending::RefusedReply(NOT_FOUND.as_bytes().to_vec()),
-                    Service::Insula => Ending::Refused("not_found".into()),
-                };
-                let _ = out.send(ending_line(id, &ending)).await;
-                continue;
+        let Some(plugin) = plugin else {
+            let refusal = if service.is_some() {
+                ending_line(id, &Ending::Refused("plugin_not_allowed".into()))
+            } else {
+                line(id, Answer::Error("plugin_not_allowed".into()))
             };
+            let _ = out.send(refusal).await;
+            continue;
+        };
+        if let Some(service) = service {
             let subscription = match service {
                 Service::Claustrum => shared.auth.subscribe(),
                 Service::Insula => shared.usage.subscribe(),
@@ -985,112 +983,44 @@ where
             .as_deref()
             .and_then(|params| serde_json::from_str(params.get()).ok())
             .unwrap_or_default();
-        let (shared, out, plugin_id) = (shared.clone(), out.clone(), plugin_id.clone());
+        let (shared, out) = (shared.clone(), out.clone());
         tasks.spawn(async move {
-            let answer = answer(&shared, &plugin_id, &op, params).await;
+            let answer = answer(&shared, plugin.id(), &op, params).await;
             let _ = out.send(line(id, answer)).await;
         });
         // Finished tasks are collected as the connection goes on.
         while tasks.try_join_next().is_some() {}
     }
     tasks.abort_all();
-    drop(out);
-    let _ = writer.await;
 }
 
 /// A running relay: its listener, and every connection it serves. Dropping it closes
 /// the socket and every connection, and ends every watch: plugins see the relay lost.
 pub struct Relay {
-    launch: Launch,
+    hosted: HostedRelay,
     shared: Arc<Shared>,
     accept: tokio::task::JoinHandle<()>,
     #[cfg(unix)]
     socket: std::path::PathBuf,
 }
 
-/// Whether some holder record in the data folder `data` is not proven Gone, judged by pid
-/// and start time alone ([`crate::holder::record::absence`]), before any holder is asked
-/// anything. Such a holder's host may still run and carries the relay's token in its
-/// environment. A record or folder that can't be read counts as not proven Gone.
-pub(crate) fn a_holder_may_live(data: &Path) -> bool {
-    use crate::holder::record::{absence, read_record, Absence};
-    let dir = crate::holder::holders_dir(data);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return true;
-        };
-        let path = entry.path();
-        let hidden = path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with('.'));
-        if hidden || path.extension().is_none_or(|ext| ext != "json") {
-            continue;
-        }
-        match read_record(&path) {
-            Err(_) => return true,
-            Ok(None) => {}
-            Ok(Some(found)) => {
-                if matches!(absence(&found), Absence::NotProven(_)) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Reuse the vault's token while any holder may live; otherwise replace its version.
-pub(crate) async fn start_token(
-    data: &Path,
-    secrets: &crate::module_secrets::Secrets,
-) -> Result<String, crate::Error> {
-    let kept = secrets.get(crate::module_secrets::RELAY_TOKEN).await?;
-    if a_holder_may_live(data) {
-        if let Some(token) = kept.as_ref().and_then(|secret| {
-            let bytes = secret.value.expose();
-            (bytes.len() == 64
-                && bytes
-                    .iter()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)))
-            .then(|| String::from_utf8(bytes.clone()).ok())
-            .flatten()
-        }) {
-            tracing::info!(target: "vault_relay",
-                    "a held host may still run; the vault relay keeps its token");
-            return Ok(token);
-        }
-    }
-    let token = crate::holder::secret::random_hex(32);
-    secrets
-        .put(
-            crate::module_secrets::RELAY_TOKEN,
-            token.as_bytes(),
-            kept.map(|secret| secret.version),
-        )
-        .await?;
-    Ok(token)
-}
-
 impl Relay {
-    /// Open the relay's channel for this start, in the data folder `data`, answering
-    /// from `vault`. The socket's path is the same on every start, and so is the token
-    /// while some held host may still run ([`start_token`]).
+    /// Open the relay at the same address on each start, with no grants installed yet.
     #[cfg(unix)]
-    pub fn start(data: &Path, vault: Arc<dyn Vault>, token: String) -> Result<Self, crate::Error> {
+    pub fn start(data: &Path, vault: Arc<dyn Vault>) -> Result<Self, crate::Error> {
         let shared = Shared::new(vault);
-        let token: Arc<str> = token.into();
         let (listener, socket) = bind(data)?;
-        let accept = tokio::spawn(accept_unix(listener, shared.clone(), token.clone()));
+        let hosted = HostedRelay {
+            address: socket.to_string_lossy().into_owned(),
+            registry: Registry::default(),
+        };
+        let accept = tokio::spawn(accept_unix(
+            listener,
+            shared.clone(),
+            hosted.registry.clone(),
+        ));
         Ok(Self {
-            launch: Launch {
-                address: socket.to_string_lossy().into_owned(),
-                token: token.to_string(),
-            },
+            hosted,
             shared,
             accept,
             socket,
@@ -1101,18 +1031,17 @@ impl Relay {
     pub(super) async fn start_wait(
         data: &Path,
         vault: Arc<dyn Vault>,
-        token: String,
     ) -> Result<Self, crate::Error> {
         let endpoint = Endpoint::new(data)?;
         let first = endpoint.claim().await?;
-        Ok(Self::start_pipe(endpoint, first, vault, token))
+        Ok(Self::start_pipe(endpoint, first, vault))
     }
 
     #[cfg(all(windows, test))]
-    pub fn start(data: &Path, vault: Arc<dyn Vault>, token: String) -> Result<Self, crate::Error> {
+    pub fn start(data: &Path, vault: Arc<dyn Vault>) -> Result<Self, crate::Error> {
         let endpoint = Endpoint::new(data)?;
         let first = endpoint.create(true)?;
-        Ok(Self::start_pipe(endpoint, first, vault, token))
+        Ok(Self::start_pipe(endpoint, first, vault))
     }
 
     #[cfg(windows)]
@@ -1120,29 +1049,27 @@ impl Relay {
         endpoint: Endpoint,
         first: tokio::net::windows::named_pipe::NamedPipeServer,
         vault: Arc<dyn Vault>,
-        token: String,
     ) -> Self {
         let shared = Shared::new(vault);
-        let launch = Launch {
+        let hosted = HostedRelay {
             address: endpoint.name.clone(),
-            token,
+            registry: Registry::default(),
         };
         let accept = tokio::spawn(accept_pipe(
             first,
             endpoint,
             shared.clone(),
-            Arc::from(launch.token.as_str()),
+            hosted.registry.clone(),
         ));
         Self {
-            launch,
+            hosted,
             shared,
             accept,
         }
     }
 
-    /// What a host's launch environment carries to reach this relay.
-    pub fn launch(&self) -> Launch {
-        self.launch.clone()
+    pub fn hosted(&self) -> HostedRelay {
+        self.hosted.clone()
     }
 
     /// Stop serving: the socket closes, and every plugin sees its connection lost.
@@ -1222,12 +1149,12 @@ fn bind(data: &Path) -> std::io::Result<(tokio::net::UnixListener, std::path::Pa
 }
 
 #[cfg(unix)]
-async fn accept_unix(listener: tokio::net::UnixListener, shared: Arc<Shared>, token: Arc<str>) {
+async fn accept_unix(listener: tokio::net::UnixListener, shared: Arc<Shared>, registry: Registry) {
     let mut connections = tokio::task::JoinSet::new();
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                connections.spawn(serve(stream, shared.clone(), token.clone()));
+                connections.spawn(serve(stream, shared.clone(), registry.clone()));
             }
             Err(error) => {
                 tracing::warn!(target: "vault_relay", %error, "the vault relay could not take a connection");
@@ -1243,7 +1170,7 @@ async fn accept_pipe(
     mut server: tokio::net::windows::named_pipe::NamedPipeServer,
     endpoint: Endpoint,
     shared: Arc<Shared>,
-    token: Arc<str>,
+    registry: Registry,
 ) {
     let mut connections = tokio::task::JoinSet::new();
     loop {
@@ -1259,13 +1186,13 @@ async fn accept_pipe(
             Ok(next) => next,
             Err(error) => {
                 tracing::error!(target: "vault_relay", %error, "the vault relay could not open its next pipe instance; it stops taking connections");
-                connections.spawn(serve(server, shared.clone(), token.clone()));
+                connections.spawn(serve(server, shared.clone(), registry.clone()));
                 while connections.join_next().await.is_some() {}
                 return;
             }
         };
         let connected = std::mem::replace(&mut server, next);
-        connections.spawn(serve(connected, shared.clone(), token.clone()));
+        connections.spawn(serve(connected, shared.clone(), registry.clone()));
         while connections.try_join_next().is_some() {}
     }
 }

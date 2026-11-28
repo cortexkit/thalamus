@@ -1,14 +1,19 @@
 //! Thalamus's private values in Claustrum. No operation falls back to disk.
 
 use crate::runner::daemon_upgrade::Upgrade;
+use crate::vault_relay::{capability, share::Plugin, HostVault, HostedRelay};
 use cortexkit_claustrum_client::{
     ClaustrumCredentialResolver, CredentialErrorClass, CredentialResolver, CredentialResolverError,
     CredentialResolverFuture, ModuleSecret, ModuleSecretError, ModuleSecretSummary,
     ModuleSecretWritten, ResolvedCredential, ScopedCredentialListing, Secret,
 };
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
-pub(crate) const RELAY_TOKEN: &str = "vault-relay.token";
 const BACKOFF: Duration = Duration::from_millis(250);
 
 pub(crate) mod memory;
@@ -178,7 +183,13 @@ impl CredentialResolver for LiveVault {
 }
 
 #[derive(Clone)]
-pub struct Secrets(Arc<dyn Vault>);
+pub struct Secrets(Arc<dyn Vault>, Arc<RelayGrants>);
+
+#[derive(Default)]
+struct RelayGrants {
+    relay: OnceLock<HostedRelay>,
+    active: Mutex<BTreeMap<String, Arc<capability::Capability>>>,
+}
 
 impl std::fmt::Debug for Secrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -199,7 +210,12 @@ impl Secrets {
         Self::new(Arc::new(memory::Memory::from_launches(launches)))
     }
     pub(crate) fn new(vault: Arc<dyn Vault>) -> Self {
-        Self(vault)
+        Self(vault, Arc::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_instance(&self) -> Self {
+        Self::new(self.0.clone())
     }
 
     /// Secrets kept only in this process. A host the module launches to check something
@@ -216,6 +232,16 @@ impl Secrets {
         data: &Path,
         image: &Path,
         spec: &crate::holder::LaunchSpec,
+    ) -> Result<crate::holder::client::HolderLaunch, crate::holder::LaunchError> {
+        self.launch_with_relay(data, image, spec, None).await
+    }
+
+    pub(crate) async fn launch_with_relay(
+        &self,
+        data: &Path,
+        image: &Path,
+        spec: &crate::holder::LaunchSpec,
+        relay: Option<(&HostVault, Vec<Plugin>)>,
     ) -> Result<crate::holder::client::HolderLaunch, crate::holder::LaunchError> {
         use crate::holder::{record, LaunchError};
         let path = record::record_path(&crate::holder::holders_dir(data), &spec.host_id);
@@ -245,10 +271,130 @@ impl Secrets {
         )
         .await
         .map_err(|_| std::io::Error::other("the holder secret could not be stored in claustrum"))?;
-        let (data, image, spec) = (data.to_owned(), image.to_owned(), spec.clone());
-        tokio::task::spawn_blocking(move || crate::holder::launch(&data, &image, &spec, &secret))
-            .await
-            .map_err(|_| std::io::Error::other("the holder launch task failed"))?
+        let (data, image, mut spec) = (data.to_owned(), image.to_owned(), spec.clone());
+        let host_id = spec.host_id.clone();
+        self.revoke_relay(&host_id);
+        if let Some((vault, plugins)) = relay {
+            if let Some(relay) = vault.relay() {
+                let launch = relay.mint();
+                let saved = capability::Saved {
+                    bearer: capability::hash(&launch.token),
+                    holder: capability::hash(&secret),
+                    plugins,
+                };
+                self.store_relay(&host_id, &saved).await.map_err(|_| {
+                    std::io::Error::other("the relay capability could not be stored in claustrum")
+                })?;
+                self.install_relay(&host_id, relay.offer(saved.bearer, saved.plugins));
+                launch.install(&mut spec.env);
+            }
+        }
+        let result = tokio::task::spawn_blocking(move || {
+            crate::holder::launch(&data, &image, &spec, &secret)
+        })
+        .await
+        .map_err(|_| std::io::Error::other("the holder launch task failed"));
+        if matches!(result, Ok(Err(_))) {
+            self.revoke_relay(&host_id);
+        }
+        result?
+    }
+
+    pub(crate) fn set_relay(&self, relay: HostedRelay) {
+        let _ = self.1.relay.set(relay);
+    }
+
+    async fn store_relay(
+        &self,
+        host_id: &str,
+        saved: &capability::Saved,
+    ) -> Result<(), crate::Error> {
+        let name = relay_name(host_id);
+        let previous = self.get(&name).await?;
+        self.put(
+            &name,
+            &serde_json::to_vec(saved)?,
+            previous.map(|value| value.version),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn install_relay(&self, host_id: &str, grant: Arc<capability::Capability>) {
+        if let Some(previous) = self
+            .1
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(host_id.to_owned(), grant)
+        {
+            previous.revoke();
+        }
+    }
+
+    pub(crate) fn relay_grant(&self, host_id: &str) -> Option<Arc<capability::Capability>> {
+        self.1
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(host_id)
+            .cloned()
+    }
+
+    pub(crate) fn revoke_relay(&self, host_id: &str) {
+        if let Some(grant) = self
+            .1
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(host_id)
+        {
+            grant.revoke();
+        }
+    }
+
+    /// Restore only an authenticated holder's still-running host. A saved value from an
+    /// older launch of the same host id does not match this holder's control secret.
+    pub(crate) async fn restore_relay(
+        &self,
+        record: &crate::holder::record::HolderRecord,
+        holder_secret: &str,
+    ) {
+        let Some(relay) = self.1.relay.get() else {
+            return;
+        };
+        if self.relay_grant(&record.host_id).is_some() || record.stopped {
+            return;
+        }
+        let saved = self.get(&relay_name(&record.host_id)).await;
+        let saved = match saved {
+            Ok(None) => return,
+            Ok(Some(saved)) => {
+                serde_json::from_slice::<capability::Saved>(saved.value.expose()).ok()
+            }
+            Err(_) => None,
+        };
+        let Some(saved) = saved else {
+            tracing::warn!(target: "vault_relay", host = %record.host_id, "could not restore the host's vault relay capability");
+            return;
+        };
+        if capability::equal(&saved.holder, &capability::hash(holder_secret))
+            && record
+                .host
+                .as_ref()
+                .is_some_and(|host| crate::holder::classify::running(&host.identity) == Ok(true))
+        {
+            let mut active = self.1.active.lock().unwrap_or_else(|p| p.into_inner());
+            active
+                .entry(record.host_id.clone())
+                .or_insert_with(|| relay.offer(saved.bearer, saved.plugins));
+        }
+    }
+
+    pub(crate) async fn delete_holder(&self, host_id: &str) -> Result<(), crate::Error> {
+        self.revoke_relay(host_id);
+        self.delete(&relay_name(host_id)).await?;
+        self.delete(&holder_name(host_id)).await
     }
 
     pub async fn credentials(
@@ -274,7 +420,7 @@ impl Secrets {
         health.preflight(Some("waiting for claustrum module secrets".into()));
         let started = std::time::Instant::now();
         let mut logged = false;
-        let mut names = vec![RELAY_TOKEN.to_owned()];
+        let mut names = Vec::new();
         let dir = crate::holder::holders_dir(root);
         match std::fs::read_dir(dir) {
             Ok(entries) => {
@@ -391,7 +537,7 @@ impl Secrets {
             }
             if let Ok(Some(found)) = crate::holder::record::read_record(&path) {
                 if crate::holder::record::absence(&found) == crate::holder::record::Absence::Gone {
-                    self.delete(&holder_name(&found.host_id)).await?;
+                    self.delete_holder(&found.host_id).await?;
                 }
             }
         }
@@ -427,6 +573,10 @@ pub(crate) async fn connect(
 
 pub(crate) fn holder_name(host_id: &str) -> String {
     format!("holder.{host_id}")
+}
+
+pub(crate) fn relay_name(host_id: &str) -> String {
+    format!("relay.{host_id}")
 }
 
 #[cfg(any(test, feature = "test-support"))]

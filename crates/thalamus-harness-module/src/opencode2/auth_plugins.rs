@@ -126,7 +126,15 @@ fn same_launch_except_auth(old: &Value, new: &Value) -> bool {
     ) else {
         return false;
     };
+    let families = |paths: &[Value]| {
+        paths
+            .iter()
+            .filter_map(|plugin| plugin["path"].as_str())
+            .filter_map(|path| crate::vault_relay::share::Plugin::from_path(Path::new(path)))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
     a.len() == b.len()
+        && families(a) == families(b)
         && old.len() == new.len()
         && old
             .iter()
@@ -134,6 +142,20 @@ fn same_launch_except_auth(old: &Value, new: &Value) -> bool {
 }
 
 impl Opencode2Host {
+    pub(super) fn relay_plugins(&self) -> Vec<crate::vault_relay::share::Plugin> {
+        use crate::vault_relay::share::Plugin;
+        self.config.hosts.plugins.iter().collect::<std::collections::BTreeSet<_>>().into_iter()
+            .filter_map(|path| {
+                let family = Plugin::from_path(path);
+                if family.is_none() {
+                    tracing::warn!(target: "vault_relay", path = %path.display(), "the configured plugin path names no unambiguous vault plugin family; it gets no vault share");
+                }
+                family
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter().collect()
+    }
+
     pub(super) async fn reap_abandoned_auth_checks(&self) {
         let root = self.data_root.clone();
         match tokio::task::spawn_blocking(move || abandoned::reap(&root)).await {

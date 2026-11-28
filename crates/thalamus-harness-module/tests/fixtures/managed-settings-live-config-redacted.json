@@ -28,10 +28,10 @@
     },
     "hosts": {
       "plugins": [
-        "/example/plugins/anthropic-auth-fixture",
-        "/example/plugins/openai-auth-fixture",
-        "/example/plugins/claustrum-auth-fixture",
-        "/example/plugins/antigravity-auth-fixture"
+        "/example/plugins/anthropic-auth",
+        "/example/plugins/openai-auth",
+        "/example/plugins/claustrum-auth",
+        "/example/plugins/antigravity-auth"
       ],
       "env": {
         "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE": "/example/state/anthropic-enrollment.json",

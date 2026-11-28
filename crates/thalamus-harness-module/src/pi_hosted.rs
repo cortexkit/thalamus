@@ -80,6 +80,10 @@ pub const SUBCOMMAND: &str = "pi-head";
 /// an attach to the RPC pipe of the Pi that was started with it.
 pub const LAUNCH_ENV: &str = "THALAMUS_HEAD_LAUNCH";
 
+#[cfg(unix)]
+pub(crate) const RELAY_PLUGINS: &[crate::vault_relay::share::Plugin] =
+    &[crate::vault_relay::share::Plugin::Anthropic];
+
 /// The folder of hosted-head records, under the module's data folder.
 pub fn folder(data: &Path) -> PathBuf {
     data.join("hosted-heads")

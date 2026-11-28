@@ -13,7 +13,7 @@
 //!   the module's launch identity, and nothing else.
 //! - [`share`] says which listed rows each plugin sees, by fields of the vault's own rows.
 //! - [`server`] answers the plugins over a Unix domain socket (a named pipe on Windows)
-//!   that only this user can open, and only with the token this start made. It passes
+//!   that only this user can open, and only with a launch's token and allowed plugin. It passes
 //!   the vault's replies through untouched, so every credential id, account id, record
 //!   version and expiry a plugin reads is the vault's own.
 //! - [`fanout`] holds one vault watch and one insula watch and hands their notices to
@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+pub(crate) mod capability;
 pub mod fanout;
 pub mod server;
 pub mod share;
@@ -48,12 +49,13 @@ pub(crate) mod stand_in;
 #[cfg(test)]
 mod tests;
 
+pub use capability::HostedRelay;
 pub use server::Relay;
 pub use vault::{Live, Vault};
 
 /// The variable that names the relay's socket (or pipe) to a host.
 pub const ADDRESS_ENV: &str = "THALAMUS_VAULT_RELAY";
-/// The variable that carries this start's relay token to a host.
+/// The variable that carries a launch's relay token to a host.
 pub const TOKEN_ENV: &str = "THALAMUS_VAULT_RELAY_TOKEN";
 /// The marker that tells every auth plugin in a host that Thalamus hosts it, so it reads
 /// the vault only through the relay and fails closed without it. Unlike the relay's
@@ -98,19 +100,18 @@ impl std::fmt::Debug for Launch {
 
 impl Launch {
     /// The variables a host launch sets for the relay: its address and its token.
-    fn environment(&self) -> [(String, String); 2] {
-        [
+    pub(crate) fn install(&self, environment: &mut BTreeMap<String, String>) {
+        environment.extend([
             (ADDRESS_ENV.to_owned(), self.address.clone()),
             (TOKEN_ENV.to_owned(), self.token.clone()),
-        ]
+        ]);
     }
 }
 
-/// What a host launch carries about the vault while the relay is switched on.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Whether a launch can get a relay capability while the relay is switched on.
+#[derive(Clone, Debug)]
 pub enum HostVault {
-    /// The relay of this module start, and the hosted marker.
-    Relay(Launch),
+    Relay(HostedRelay),
     /// The relay is switched on but didn't start: the hosted marker alone. Every auth
     /// plugin that reads the vault through the relay then finds no accessor and refuses
     /// ("vault unavailable"), visibly, and never falls back to a vault connection or
@@ -119,27 +120,26 @@ pub enum HostVault {
 }
 
 impl HostVault {
-    fn environment(&self) -> Vec<(String, String)> {
-        let mut environment = vec![(HOSTED_MARKER.0.to_owned(), HOSTED_MARKER.1.to_owned())];
-        if let Self::Relay(launch) = self {
-            environment.extend(launch.environment());
+    pub(crate) fn relay(&self) -> Option<&HostedRelay> {
+        match self {
+            Self::Relay(relay) => Some(relay),
+            Self::Unavailable => None,
         }
-        environment
     }
 }
 
 /// The variables a host launch gives its plugins, from the ones the configuration names.
 /// Without the relay switched on they are the configured ones, unchanged. With it, every
 /// vault connection setting is dropped ([`is_vault_connection`]) and the hosted marker is
-/// set, with the relay's address and token when it runs ([`HostVault`]), replacing any
-/// configured value of the same name.
+/// set. Any configured relay address and token are dropped; the launcher installs the
+/// real ones only after minting its own capability.
 pub fn host_environment(
     configured: &BTreeMap<String, String>,
     vault: Option<&HostVault>,
 ) -> BTreeMap<String, String> {
-    let Some(vault) = vault else {
+    if vault.is_none() {
         return configured.clone();
-    };
+    }
     let dropped: Vec<&str> = configured
         .keys()
         .map(String::as_str)
@@ -156,7 +156,7 @@ pub fn host_environment(
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    environment.extend(vault.environment());
+    environment.insert(HOSTED_MARKER.0.to_owned(), HOSTED_MARKER.1.to_owned());
     environment
 }
 
@@ -176,22 +176,21 @@ pub async fn open_for_hosts(
     secrets: &crate::module_secrets::Secrets,
     health: &crate::health::Health,
 ) -> Opened {
-    let started = match server::start_token(root, secrets).await {
-        #[cfg(unix)]
-        Ok(token) => Relay::start(root, vault(), token),
-        #[cfg(windows)]
-        Ok(token) => Relay::start_wait(root, vault(), token).await,
-        Err(error) => Err(error),
-    };
+    #[cfg(unix)]
+    let started = Relay::start(root, vault());
+    #[cfg(windows)]
+    let started = Relay::start_wait(root, vault()).await;
     let opened = match started {
         Ok(relay) => {
             #[cfg(unix)]
-            tracing::info!(target: "vault_relay", address = %relay.launch().address,
+            tracing::info!(target: "vault_relay", address = %relay.hosted().address,
                 "the vault relay is serving the hosts' auth plugins");
             #[cfg(windows)]
             tracing::info!(target: "vault_relay", "the vault relay is serving the hosts' auth plugins");
+            let hosted = relay.hosted();
+            secrets.set_relay(hosted.clone());
             Opened {
-                hosts: HostVault::Relay(relay.launch()),
+                hosts: HostVault::Relay(hosted),
                 relay: Some(relay),
             }
         }

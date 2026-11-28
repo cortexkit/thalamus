@@ -396,18 +396,12 @@ fn the_vault_accessor_plugin_loads_only_while_the_relay_is_on() {
     assert_eq!(launch.plugins, off.config.hosts.plugins);
     for (vault, loader) in [
         (
-            crate::vault_relay::HostVault::Relay(crate::vault_relay::Launch {
-                address: "/relay.sock".into(),
-                token: "t".repeat(64),
-            }),
+            crate::vault_relay::HostVault::Relay(crate::vault_relay::HostedRelay::stand_in()),
             false,
         ),
         (crate::vault_relay::HostVault::Unavailable, false),
         (
-            crate::vault_relay::HostVault::Relay(crate::vault_relay::Launch {
-                address: "/relay.sock".into(),
-                token: "t".repeat(64),
-            }),
+            crate::vault_relay::HostVault::Relay(crate::vault_relay::HostedRelay::stand_in()),
             true,
         ),
     ] {

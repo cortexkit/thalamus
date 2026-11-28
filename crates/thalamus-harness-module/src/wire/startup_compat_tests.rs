@@ -128,8 +128,7 @@ async fn one_start(
         vault.lock().unwrap().metadata()["items"]
             .as_array()
             .unwrap()
-            .iter()
-            .all(|item| item["name"] == crate::module_secrets::RELAY_TOKEN),
+            .is_empty(),
         "startup copied a legacy file into the vault"
     );
     drop(control);

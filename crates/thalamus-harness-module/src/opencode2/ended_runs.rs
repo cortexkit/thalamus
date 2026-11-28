@@ -257,6 +257,9 @@ impl Opencode2Host {
         if !gone {
             return Ok(None);
         }
+        if let Ok(secrets) = self.secrets() {
+            secrets.revoke_relay(&record.host_id);
+        }
         self.record_ending(
             &record.holder.identity,
             crate::runner::held_ends::HOLDER_LOST,

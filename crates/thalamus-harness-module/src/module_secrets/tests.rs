@@ -137,9 +137,6 @@ async fn a_holder_launched_with_a_vault_secret_attaches_without_secret_files() {
     )
     .await
     .is_empty());
-    let _relay = crate::vault_relay::server::start_token(root.path(), &secrets)
-        .await
-        .unwrap();
     no_secret_files(root.path());
     drop(attached);
     stop(&mut launched).await;

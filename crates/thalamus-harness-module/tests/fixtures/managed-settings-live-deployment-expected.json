@@ -66,10 +66,10 @@
         }
       ],
       "plugins": [
-        "/example/plugins/anthropic-auth-fixture",
-        "/example/plugins/openai-auth-fixture",
-        "/example/plugins/claustrum-auth-fixture",
-        "/example/plugins/antigravity-auth-fixture"
+        "/example/plugins/anthropic-auth",
+        "/example/plugins/openai-auth",
+        "/example/plugins/claustrum-auth",
+        "/example/plugins/antigravity-auth"
       ]
     },
     "loader": "/example/plugins/opencode2-loader-fixture",

@@ -53,7 +53,7 @@ pub(crate) fn take_nonce() -> Option<Box<dyn subc_client_rs::ModuleStream>> {
 
 /// A vault relay for this module process, in `data`, answering from a stand-in vault.
 pub(crate) fn relay(data: &Path) -> Relay {
-    Relay::start(data, StandIn::new(), crate::holder::secret::random_hex(32)).unwrap()
+    Relay::start(data, StandIn::new()).unwrap()
 }
 
 /// What process `pid` holds: its variables' names and its open descriptors' targets.

@@ -11,7 +11,8 @@
 //! partition keeps a plugin from reaching another provider's accounts by mistake, and is
 //! not a wall between hostile plugins.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// The category every share lies inside: the one `reserved:thalamus-harness` reads.
 pub const CATEGORY: &str = "llm-provider";
@@ -26,11 +27,15 @@ const RESERVED_PROVIDER_IDS: &[&str] = &[
 ];
 
 /// An auth plugin the relay knows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize, PartialOrd, Ord)]
 pub enum Plugin {
+    #[serde(rename = "anthropic-auth")]
     Anthropic,
+    #[serde(rename = "openai-auth")]
     OpenAi,
+    #[serde(rename = "antigravity-auth")]
     Antigravity,
+    #[serde(rename = "claustrum-auth")]
     Claustrum,
 }
 
@@ -46,6 +51,31 @@ impl Plugin {
     /// plugin, and its client answers every call `not_found`.
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|plugin| plugin.id() == id)
+    }
+
+    /// The module grants a share only for a recognizable plugin path. Walk from the
+    /// plugin toward its parents and reject paths that name conflicting families.
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        let mut family = None;
+        for component in path
+            .components()
+            .rev()
+            .filter_map(|part| part.as_os_str().to_str())
+        {
+            for plugin in Self::ALL {
+                let id = plugin.id();
+                let version = component
+                    .strip_prefix(id)
+                    .and_then(|rest| rest.strip_prefix('-'));
+                if component == id || version.is_some_and(is_release_version) {
+                    if family.is_some_and(|previous| previous != plugin) {
+                        return None;
+                    }
+                    family = Some(plugin);
+                }
+            }
+        }
+        family
     }
 
     pub fn id(self) -> &'static str {
@@ -89,6 +119,15 @@ impl Plugin {
             }
         }
     }
+}
+
+fn is_release_version(version: &str) -> bool {
+    let version = version.strip_prefix("npm-").unwrap_or(version);
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    core.split('.').count() == 3
+        && core
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// The share fields of a `credential.list_scoped` row and its optional login condition,

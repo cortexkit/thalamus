@@ -234,11 +234,11 @@ async fn real_opencode2_auth_plugin_reads_its_share_through_the_vault_relay() {
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     // A short label: the relay's socket path lives under it.
     let root = crate::tests::scratch::scratch("vr");
-    let plugin = root.join("stand-in-auth");
+    let plugin = root.join("anthropic-auth");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
         plugin.join("package.json"),
-        r#"{"name": "vault-relay-stand-in-auth", "private": true, "type": "module", "main": "./index.mjs"}"#,
+        r#"{"name": "anthropic-auth", "private": true, "type": "module", "main": "./index.mjs"}"#,
     )
     .unwrap();
     let probe = root.join("probe.json");
@@ -400,7 +400,7 @@ export default {
 
 /// The module's OpenCode 2 host with the vault relay switched on, a stand-in vault behind
 /// it, and the stand-in auth plugin `source` loaded with `hosts`' variables and logins.
-async fn relayed_host(
+pub(crate) async fn relayed_host(
     root: &Path,
     source: &str,
     mut hosts: crate::opencode2::Hosts,
@@ -410,15 +410,15 @@ async fn relayed_host(
             .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh, using the test's named version"),
     );
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let plugin = root.join("stand-in-auth");
+    let plugin = root.join("anthropic-auth");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
         plugin.join("package.json"),
-        r#"{"name": "vault-relay-stand-in-auth", "private": true, "type": "module", "main": "./index.mjs"}"#,
+        r#"{"name": "anthropic-auth", "private": true, "type": "module", "main": "./index.mjs"}"#,
     )
     .unwrap();
     std::fs::write(plugin.join("index.mjs"), source).unwrap();
-    hosts.plugins = vec![plugin];
+    hosts.plugins.insert(0, plugin);
     let (_, ledger) = crate::tests::open(&root.join("store.db"));
     let host = crate::opencode2::Opencode2Host::new(
         ledger,
@@ -512,7 +512,7 @@ async fn real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin() 
     // The previously missing method is now available. The first method is already
     // recorded as done, so this start runs only the failed method again.
     std::fs::write(
-        root.join("stand-in-auth/index.mjs"),
+        root.join("anthropic-auth/index.mjs"),
         LOGIN_STAND_IN.replace(
             "const METHOD = \"vault-probe-vault\";",
             "const METHOD = \"missing-method\";",

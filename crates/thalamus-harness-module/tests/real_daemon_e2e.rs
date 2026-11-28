@@ -292,16 +292,8 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         "startup wrote a secret before the vault answered"
     );
     std::fs::write(&vault_ready, "ready").unwrap();
-    wait_json(&vault_metadata, |metadata| {
-        metadata["items"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["owner"] == MODULE_ID && item["name"] == "vault-relay.token")
-        })
-    })
-    .await;
-    // The vault stays running while a second runner process reads the first one's
-    // item through its own claim. No holder lives, so the relay then rotates it.
+    wait_json(&vault_metadata, |metadata| metadata["items"] == json!([])).await;
+    // No host is enabled, so neither boot should create a relay capability.
     rpc(
         &mut consumer,
         0,
@@ -313,6 +305,7 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
     corr += 1;
     wait_for_file(&exit_file).await;
     std::fs::remove_file(&exit_file).unwrap();
+    std::fs::remove_file(&vault_metadata).unwrap();
     rpc(
         &mut consumer,
         0,
@@ -323,21 +316,7 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
     .await;
     corr += 1;
     wait_json(&vault_metadata, |metadata| {
-        let read = metadata["reads"].as_array().is_some_and(|reads| {
-            reads.iter().any(|read| {
-                read["owner"] == MODULE_ID
-                    && read["name"] == "vault-relay.token"
-                    && read["version"] == 1
-            })
-        });
-        let rotated = metadata["items"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["owner"] == MODULE_ID
-                    && item["name"] == "vault-relay.token"
-                    && item["version"] == 2
-            })
-        });
-        read && rotated
+        metadata["items"] == json!([]) && metadata["reads"] == json!([])
     })
     .await;
     let identity = BindIdentity::new("harness-e2e", "test-session");

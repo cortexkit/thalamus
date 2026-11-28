@@ -275,12 +275,15 @@ impl Attached {
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let replies = Arc::new(Mutex::new(Replies::default()));
         let (ended_sender, ended) = tokio::sync::watch::channel(None);
+        if !to_replace {
+            secrets.restore_relay(&record, &credentials.secret).await;
+        }
         let reader = tokio::spawn(read(
             reader,
             writer.clone(),
             replies.clone(),
             ended_sender,
-            events,
+            (events, secrets.relay_grant(&record.host_id)),
             plugin,
         ));
         Ok(Self {
@@ -486,7 +489,10 @@ async fn read(
     writer: Arc<tokio::sync::Mutex<AttachmentWriter>>,
     replies: Arc<Mutex<Replies>>,
     ended: tokio::sync::watch::Sender<Option<End>>,
-    events: EventSink,
+    (events, grant): (
+        EventSink,
+        Option<Arc<crate::vault_relay::capability::Capability>>,
+    ),
     plugin: Option<PluginAnswerer>,
 ) {
     let lost = |why: String| {
@@ -553,6 +559,9 @@ async fn read(
                 message,
             })) => reply(id, Err(ClientError::Refused { code, message })),
             Ok(Some(FromHolder::Exit(notice))) => {
+                if let Some(grant) = &grant {
+                    grant.revoke();
+                }
                 let requested = replies
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
