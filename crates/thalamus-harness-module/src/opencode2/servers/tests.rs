@@ -351,9 +351,62 @@ async fn real_opencode2_enabling_workers_keeps_the_held_heads_server() {
     assert!(secrets.get(&workers_secret).await.unwrap().is_some());
     assert!(workers.catalog_client.borrow().is_none());
 
-    workers.shutdown_server().await;
+    let idle = std::time::Duration::from_millis(40);
+    host.set_workers_idle_for_test(idle);
+    let call = workers.fork_client().await.unwrap();
+    tokio::time::sleep(2 * idle).await;
+    workers.maybe_stop_idle().await;
+    assert!(workers.running_client().await.is_some());
+    drop(call);
+    workers.maybe_stop_idle().await;
+    assert!(workers.running_client().await.is_some());
+    tokio::time::sleep(2 * idle).await;
+    workers.maybe_stop_idle().await;
+    let stopped = workers.holder_record().unwrap().unwrap();
+    assert_eq!(record::absence(&stopped), record::Absence::Gone);
+    assert_eq!(stopped.exit_reason, Some(record::ExitReason::Stopped));
+    assert_eq!(stopped.holder.identity, workers_record.holder.identity);
     assert!(secrets.get(&workers_secret).await.unwrap().is_none());
     assert!(secrets.get(&heads_secret).await.unwrap().is_some());
+    assert!(!workers.ending_path().exists());
+    workers.start_server().await.unwrap();
+    let restarted = workers.holder_record().unwrap().unwrap();
+    assert_ne!(restarted.holder.identity, stopped.holder.identity);
+    assert!(!workers.ending_path().exists());
+    assert_eq!(workers.seams.waits.load(SeqCst), 0);
+
+    on.release().await;
+    drop(on);
+    let (host, runner) = Rig::open(&rig.db, &rig.ledger, &rig.root, host.config.clone());
+    host.set_secrets(secrets.clone());
+    host.set_generation(3);
+    let on = crate::opencode2::start(&runner, host.clone())
+        .await
+        .unwrap();
+    let workers = &host.workers.as_ref().unwrap().server;
+    assert!(workers.running_client().await.is_some());
+    assert_eq!(
+        workers.holder_record().unwrap().unwrap().holder,
+        restarted.holder
+    );
+
+    runner.begin_host_drain(
+        workers.role.holder_id(),
+        workers.held_host(),
+        "test launch update".into(),
+        std::time::Duration::ZERO,
+    );
+    assert!(workers.maybe_replace_drained().await);
+    assert!(workers.reclassify().await.unwrap().is_none());
+    let drained = workers.holder_record().unwrap().unwrap();
+    assert_eq!(record::absence(&drained), record::Absence::Gone);
+    assert_eq!(drained.holder, restarted.holder);
+    workers.start_server().await.unwrap();
+    assert_ne!(
+        workers.holder_record().unwrap().unwrap().holder,
+        drained.holder
+    );
+
     assert_eq!(
         host.holder_record()
             .unwrap()

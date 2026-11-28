@@ -13,6 +13,8 @@ use subc_protocol::scope::ScopeKind;
 const MODEL: &str = "claude-opus-5";
 const READ_MID: &str = "msg_dispatch_fixture";
 
+mod on_demand;
+
 fn read_row(server: &str) -> Value {
     json!({"id":READ_MID, "type":"user", "content":server, "time":{"created":1}})
 }
@@ -34,6 +36,14 @@ impl Drop for Publication {
 }
 
 async fn serve(host: &Opencode2Host, model: &str) -> Server {
+    serve_with(host, model, |_| {}).await
+}
+
+async fn serve_with(
+    host: &Opencode2Host,
+    model: &str,
+    mut before: impl FnMut(&str) + Send + 'static,
+) -> Server {
     std::fs::create_dir_all(&host.state_dir).unwrap();
     std::fs::write(host.state_dir.join("opencode.json"), br#"{"plugin":[]}"#).unwrap();
     let copy = format!("ses_copy_{}", host.role.handle_id());
@@ -50,6 +60,7 @@ async fn serve(host: &Opencode2Host, model: &str) -> Server {
     let model = model.to_owned();
     let label = host.role.handle_id();
     let server = server_replying(256, false, false, move |request| {
+        before(request);
         let (method, target) = request.split_once(' ').unwrap();
         let path = target.split_ascii_whitespace().next().unwrap();
         match (method, path) {

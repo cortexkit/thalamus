@@ -1038,11 +1038,16 @@ impl HarnessContent for Opencode2 {
         if mids.is_empty() {
             return Ok(HashMap::new());
         }
+        let worker = crate::opencode2::worker_host(&self.server);
+        // The synchronous store API cannot await startup or run-ending recovery.
+        // Retain the published attachment for the actual read if it is available.
+        let activity = worker.as_ref().and_then(|host| host.content_activity());
         let client = self.client()?;
         let mids: Vec<String> = mids.iter().map(|mid| (*mid).to_owned()).collect();
         let session = self.session.clone();
         let (sent, received) = std::sync::mpsc::channel();
         reader_runtime()?.spawn(async move {
+            let _activity = activity;
             let _ = sent.send(read_messages(&client, &session, &mids).await);
         });
         received
@@ -1054,15 +1059,13 @@ impl HarnessContent for Opencode2 {
         &self,
         mids: Vec<String>,
     ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
-        let prepared = (!mids.is_empty())
-            .then(|| Ok::<_, String>((self.client()?, reader_runtime()?)))
-            .transpose();
+        let prepared = self.prepare_read(!mids.is_empty());
         let session = self.session.clone();
         Box::pin(async move {
-            let Some((client, runtime)) = prepared? else {
+            let Some(client) = prepared.await? else {
                 return Ok(HashMap::new());
             };
-            runtime
+            reader_runtime()?
                 .spawn(async move { read_messages(&client, &session, &mids).await })
                 .await
                 .map_err(|_| "harness store unreadable: the read stopped".to_owned())?
@@ -1075,16 +1078,14 @@ impl HarnessContent for Opencode2 {
         previous: Option<String>,
         full_pages: bool,
     ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
-        let prepared = (!mids.is_empty())
-            .then(|| Ok::<_, String>((self.client()?, reader_runtime()?)))
-            .transpose();
+        let prepared = self.prepare_read(!mids.is_empty());
         let session = self.session.clone();
         let pages = self.pages.clone();
         Box::pin(async move {
-            let Some((client, runtime)) = prepared? else {
+            let Some(client) = prepared.await? else {
                 return Ok(HashMap::new());
             };
-            runtime
+            reader_runtime()?
                 .spawn(async move {
                     read_message_run(&client, &session, &mids, previous, &pages, full_pages).await
                 })
@@ -1095,6 +1096,28 @@ impl HarnessContent for Opencode2 {
 }
 
 impl Opencode2 {
+    fn prepare_read(
+        &self,
+        needed: bool,
+    ) -> impl std::future::Future<Output = Result<Option<crate::opencode2::CallClient>, String>>
+           + Send
+           + 'static {
+        let worker = needed
+            .then(|| crate::opencode2::worker_host(&self.server))
+            .flatten();
+        let direct = (needed && worker.is_none())
+            .then(|| self.client())
+            .transpose();
+        async move {
+            match worker {
+                Some(worker) => worker.content_client().await.map(Some),
+                None => direct.map(|client| {
+                    client.map(|client| crate::opencode2::CallClient::new(client, None))
+                }),
+            }
+        }
+    }
+
     /// The client every read of this session's server shares ([`shared_client`]).
     fn client(&self) -> Result<Arc<thalamus_harness_opencode::v2::Client>, String> {
         let endpoint = crate::opencode2::server_endpoint(&self.server)

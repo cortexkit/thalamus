@@ -1144,15 +1144,34 @@ impl Runner {
         check_media_refs(request.media, declared)?;
         let mode = request.mode().map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
-        let mut _guard = Some(self.lock(&session_ref).await);
-        self.observe_locked(&session_ref, &mut _guard).await;
-        let Some(session) = self.readable_snapshot(&session_ref)? else {
-            // Every page names the history version and incarnation it was read from,
-            // including for a session this runner holds no record of.
-            let (version, incarnation) = self.unwritten_identity(&session_ref);
-            if request
-                .history_version
-                .is_some_and(|bound| bound != version)
+        for _ in 0..=3 {
+            let mut _guard = Some(self.lock(&session_ref).await);
+            self.observe_locked(&session_ref, &mut _guard).await;
+            let Some(session) = self.readable_snapshot(&session_ref)? else {
+                // Every page names the history version and incarnation it was read from,
+                // including for a session this runner holds no record of.
+                let (version, incarnation) = self.unwritten_identity(&session_ref);
+                if request
+                    .history_version
+                    .is_some_and(|bound| bound != version)
+                {
+                    return Err(Refusal::new(
+                        errors::HISTORY_CHANGED,
+                        "the session's history changed since the cursor was read",
+                        None,
+                    ));
+                }
+                return Ok(json!({
+                    "messages": [],
+                    "history_version": version,
+                    "incarnation": incarnation,
+                })
+                .to_string());
+            };
+            // A cursor is bound to the history version it was read under: a cursor after a
+            // message always carries one, and any read that names one is held to it.
+            if (request.after_mid.is_some() || request.history_version.is_some())
+                && request.history_version != Some(session.history_version)
             {
                 return Err(Refusal::new(
                     errors::HISTORY_CHANGED,
@@ -1160,45 +1179,41 @@ impl Runner {
                     None,
                 ));
             }
-            return Ok(json!({
-                "messages": [],
-                "history_version": version,
-                "incarnation": incarnation,
-            })
-            .to_string());
-        };
-        // A cursor is bound to the history version it was read under: a cursor after a
-        // message always carries one, and any read that names one is held to it.
-        if (request.after_mid.is_some() || request.history_version.is_some())
-            && request.history_version != Some(session.history_version)
-        {
-            return Err(Refusal::new(
-                errors::HISTORY_CHANGED,
-                "the session's history changed since the cursor was read",
-                None,
-            ));
+            let limit = request.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+            let cap = request
+                .max_bytes
+                .unwrap_or(MAX_BYTES_DEFAULT)
+                .min(MAX_BYTES_MAXIMUM) as usize;
+            // The snapshot identifies the page's history line, but its native bodies
+            // may have to wait for the host. Recheck the identity instead of holding
+            // the lock during that I/O, as session.history does.
+            drop(_guard.take());
+            let page = self
+                .page(
+                    &session_ref,
+                    &session,
+                    mode.clone(),
+                    limit,
+                    cap,
+                    request.media.unwrap_or_default(),
+                    ReadOptions {
+                        rich_ui: request.include_rich_ui,
+                        display_facts: request.include_display_facts,
+                        senders: false,
+                        marks: false,
+                        display_rows: false,
+                    },
+                )
+                .await;
+            let unchanged = self.session(&session_ref)?.is_some_and(|current| {
+                current.lineage == session.lineage
+                    && current.history_version == session.history_version
+            });
+            if unchanged {
+                return page;
+            }
         }
-        let limit = request.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
-        let cap = request
-            .max_bytes
-            .unwrap_or(MAX_BYTES_DEFAULT)
-            .min(MAX_BYTES_MAXIMUM) as usize;
-        self.page(
-            &session_ref,
-            &session,
-            mode,
-            limit,
-            cap,
-            request.media.unwrap_or_default(),
-            ReadOptions {
-                rich_ui: request.include_rich_ui,
-                display_facts: request.include_display_facts,
-                senders: false,
-                marks: false,
-                display_rows: false,
-            },
-        )
-        .await
+        Err(Refusal::transient("session history is changing; retry"))
     }
 
     /// One `session.read` page of the current lineage, after observation. It reads the

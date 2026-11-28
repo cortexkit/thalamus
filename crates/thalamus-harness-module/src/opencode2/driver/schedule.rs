@@ -151,6 +151,8 @@ pub(super) struct Schedule {
     wake: Notify,
     /// A change the server announced that no pass has started to read yet.
     changed: AtomicBool,
+    /// Keep the worker holder through debounce and backoff, not just the read.
+    pending: Mutex<Option<super::super::idle::Activity>>,
     /// Until when the session's execution has just ended (see [`SETTLE`]).
     settling: Mutex<Option<Instant>>,
     pub(super) failures: Mutex<Failures>,
@@ -163,7 +165,10 @@ pub(super) struct Schedule {
 impl Schedule {
     /// A change to read: a pass runs shortly. Answers `true` the first time, when the
     /// caller must start the session's task ([`run`]).
-    pub(super) fn changed(&self) -> bool {
+    pub(super) fn changed(&self, activity: Option<super::super::idle::Activity>) -> bool {
+        if activity.is_some() {
+            *self.pending.lock().unwrap() = activity;
+        }
         self.changed.store(true, Ordering::SeqCst);
         self.wake.notify_one();
         !self.started.swap(true, Ordering::SeqCst)
@@ -208,6 +213,7 @@ where
     F: Future<Output = Option<Result<Activity, Failure>>>,
 {
     let mut recheck: Option<Instant> = None;
+    let mut working = None;
     loop {
         let woken = match recheck {
             Some(at) => tokio::select! {
@@ -239,13 +245,20 @@ where
                 return;
             }
         }
-        schedule.changed.store(false, Ordering::SeqCst);
+        {
+            let mut pending = schedule.pending.lock().unwrap();
+            schedule.changed.store(false, Ordering::SeqCst);
+            if pending.is_some() {
+                working = pending.take();
+            }
+        }
         let Some(outcome) = pass().await else {
             return;
         };
         let now = Instant::now();
         recheck = match outcome {
             Ok(Activity::Idle) => {
+                working.take();
                 *schedule.settling.lock().unwrap() = None;
                 None
             }
@@ -387,7 +400,7 @@ mod tests {
                 passes: AtomicUsize::new(0),
             });
             let runner = script.clone();
-            assert!(script.schedule.changed());
+            assert!(script.schedule.changed(None));
             tokio::spawn(run(script.schedule.clone(), move || {
                 let script = runner.clone();
                 async move {
@@ -425,7 +438,7 @@ mod tests {
         let script = Script::start(vec![Err(Failure::Read("connection reset".into()))]);
         for _ in 0..70 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            script.schedule.changed();
+            script.schedule.changed(None);
         }
         // 3.5 s of events: the first pass (at 0.05 s), then one as each backoff ended
         // (at 1.05 s and 3.05 s).
@@ -461,7 +474,7 @@ mod tests {
             "no event, no end: only the safety pass waits"
         );
         busy.schedule.execution_ended(Instant::now());
-        busy.schedule.changed();
+        busy.schedule.changed(None);
         tokio::time::sleep(Duration::from_secs(2)).await;
         // The end's own pass, then one about every half second.
         let settling = busy.passes();
@@ -482,12 +495,12 @@ mod tests {
     async fn a_burst_of_events_costs_one_pass() {
         let idle = Script::start(vec![Ok(Activity::Idle)]);
         for _ in 0..5 {
-            idle.schedule.changed();
+            idle.schedule.changed(None);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(idle.passes(), 1);
         for _ in 0..5 {
-            idle.schedule.changed();
+            idle.schedule.changed(None);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -495,7 +508,7 @@ mod tests {
         idle.schedule.close();
         tokio::time::sleep(Duration::from_secs(1)).await;
         let closed = idle.passes();
-        idle.schedule.changed();
+        idle.schedule.changed(None);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(idle.passes(), closed, "a closed schedule runs no pass");
     }

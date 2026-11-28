@@ -63,7 +63,9 @@ mod ended_runs;
 mod ended_tests;
 pub(crate) mod ending;
 pub(crate) mod held;
+mod idle;
 mod servers;
+pub(crate) use idle::{worker_host, CallClient};
 pub(crate) use servers::{expects_workers, holder_of_session};
 use servers::{Module, ServerRole, WorkerServer};
 #[cfg(test)]
@@ -479,6 +481,8 @@ struct TestSeams {
     waits: std::sync::atomic::AtomicUsize,
     /// How long a stop waits for the server to be proven gone, in place of [`STOP_WITHIN`].
     stop_within: OnceLock<std::time::Duration>,
+    /// Hold an authenticated plugin exchange until the test releases it.
+    plugin_exchange: OnceLock<(tokio::sync::Notify, tokio::sync::Notify)>,
     /// Run once a server to be replaced has been stopped and its attachment dropped,
     /// before the wait for it to be proven gone.
     #[allow(clippy::type_complexity)]
@@ -491,10 +495,9 @@ struct TestSeams {
     >,
 }
 
-/// How the watcher keeps the shared server up between operations ([`watch`]). Every
-/// session this module hosts on OpenCode 2 runs on the one server, so a server that went
-/// away is started again without waiting for an operation to ask for it, once its holder
-/// has reported its end and exited. A server that stops answering is never stopped or
+/// How the watcher keeps a wanted shared server up between operations ([`watch`]). A
+/// wanted server that went away is started again once its holder has reported its end
+/// and exited. A server that stops answering is never stopped or
 /// replaced: it may be building a large request, and it holds every hosted session's turn
 /// in flight. It is named on health as degraded instead; disable then enable is the
 /// operator's remedy.
@@ -621,7 +624,7 @@ enum Seen {
     Running(Arc<Client>),
 }
 
-/// Keep `host`'s shared server up for as long as the host lives ([`Watch`]): start a new
+/// Keep a wanted shared server up ([`Watch`]): start a new
 /// one, through a new holder, when the one wanted ended or failed to start, retrying at a
 /// growing backoff; ask the holder of an Unknown server again every
 /// [`crate::holder::reask_every`]; and name a server that answers no probe for
@@ -646,6 +649,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         let watch = host.watch();
         let now = tokio::time::Instant::now();
         host.maybe_replace_drained().await;
+        host.maybe_stop_idle().await;
         let client = match host.seen().await {
             Seen::Unwanted => {
                 (liveness, retry, probed) = Default::default();
@@ -803,6 +807,7 @@ pub(crate) fn publish_test_endpoint(server: &str, endpoint: Option<ServerEndpoin
 }
 
 pub struct Opencode2Host {
+    idle: Option<idle::Idle>,
     role: ServerRole,
     // Only the heads instance is registered with the runner.
     workers: Option<WorkerServer>,
@@ -1353,6 +1358,7 @@ impl Opencode2Host {
         let loader =
             crate::plugin_swap::Reports::configured(config.loader.as_deref(), &config.plugin);
         Self {
+            idle: (role == ServerRole::Workers).then(idle::Idle::default),
             role,
             workers: None,
             module,
@@ -2112,9 +2118,11 @@ impl Opencode2Host {
     /// hosted session's turn in flight. A server whose holder is recorded and doesn't answer
     /// is Unknown, and no second server starts while its holder, keeper or server isn't
     /// proven gone.
-    async fn client(&self) -> Result<Arc<Client>, Value> {
+    async fn client(&self) -> Result<idle::CallClient, Value> {
+        let activity = self.activity();
         self.client_for(ReachMode::Call)
             .await?
+            .map(|client| idle::CallClient::new(client, activity))
             .ok_or_else(|| refusal("host_unavailable", "the OpenCode 2 server is stopped"))
     }
 
@@ -2423,7 +2431,9 @@ impl Opencode2Host {
                 } else {
                     reason_of(found.exit_reason)
                 };
-                self.record_ending(holder, reason)?;
+                if !self.clean_stopped_record(&found) {
+                    self.record_ending(holder, reason)?;
+                }
                 if !may_launch {
                     self.mark_dormant();
                     return Ok(Reached::Dormant);
@@ -2514,6 +2524,7 @@ impl Opencode2Host {
             ready: !ending,
         });
         self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reset_idle();
         self.publish_catalog(Some(client.clone()));
         self.note_handed(&handed);
         // The sign-ins of the server's last launch, which its holder kept; a launch that
@@ -2918,7 +2929,7 @@ impl Opencode2Host {
     }
 
     /// The server's client for a fork's work, starting the server if it isn't up.
-    pub(crate) async fn fork_client(&self) -> Result<Arc<Client>, Value> {
+    pub(crate) async fn fork_client(&self) -> Result<idle::CallClient, Value> {
         self.client().await
     }
 
@@ -2999,15 +3010,7 @@ impl Opencode2Host {
                     if crate::holder::record::absence(&record)
                         != crate::holder::record::Absence::Gone => {}
                 Ok(_) => {
-                    if let Ok(secrets) = self.secrets() {
-                        if secrets
-                            .delete(&crate::module_secrets::holder_name(self.role.holder_id()))
-                            .await
-                            .is_err()
-                        {
-                            tracing::warn!(target: "opencode2", "the stopped holder's secret could not be deleted from claustrum");
-                        }
-                    }
+                    self.delete_holder_secret().await;
                     return;
                 }
                 Err(_) => {}
@@ -3022,6 +3025,18 @@ impl Opencode2Host {
     }
 
     /// How long a stop waits for the server to be proven gone ([`STOP_WITHIN`]).
+    async fn delete_holder_secret(&self) {
+        if let Ok(secrets) = self.secrets() {
+            if secrets
+                .delete(&crate::module_secrets::holder_name(self.role.holder_id()))
+                .await
+                .is_err()
+            {
+                tracing::warn!(target: "opencode2", "the stopped holder's secret could not be deleted from claustrum");
+            }
+        }
+    }
+
     fn stop_within(&self) -> std::time::Duration {
         #[cfg(test)]
         if let Some(within) = self.seams.stop_within.get() {
@@ -3349,8 +3364,13 @@ impl Host for Opencode2Host {
         })
     }
 
-    fn held_classification(&self, _key: &str) -> crate::runner::host::HeldClassification {
+    fn held_classification(&self, key: &str) -> crate::runner::host::HeldClassification {
         use crate::runner::host::HeldClassification;
+        if self.worker_standby() && self.session(key).is_some() {
+            // A parked server can take an interrupt on demand. It is not a lost
+            // attachment whose interrupt must be fenced to an older generation.
+            return HeldClassification::Attached;
+        }
         match &*self.adoption.lock().unwrap() {
             Adoption::Attached => HeldClassification::Attached,
             Adoption::Unknown(_) => HeldClassification::Unknown,
@@ -3380,10 +3400,16 @@ impl Host for Opencode2Host {
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
         cursor: Option<String>,
     ) -> Result<crate::runner::restored::HistoryPage, String> {
-        let client = self
-            .running_client()
-            .await
-            .ok_or("the server isn't running")?;
+        let client = if self.idle.is_some() {
+            self.content_client().await?
+        } else {
+            idle::CallClient::new(
+                self.running_client()
+                    .await
+                    .ok_or("the server isn't running")?,
+                None,
+            )
+        };
         let (rows, cursors) = client
             .messages(native, "desc", cursor.as_deref(), HISTORY_PAGE)
             .await
@@ -3703,6 +3729,7 @@ impl Host for Opencode2Host {
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
         let server = self.launch_server(launch, stamp)?;
+        let _activity = server.activity();
         if server.role == ServerRole::Workers && launch.server.is_none() {
             server.check_admission_model(launch).await?;
         }
@@ -3751,6 +3778,7 @@ impl Host for Opencode2Host {
     /// recorded before posting, so a reply lost in transit leaves a receipt whose message
     /// the session's history settles.
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        let _activity = self.activity();
         let session = self
             .session(key)
             .filter(|session| *session == request.session)
@@ -3985,6 +4013,7 @@ impl Host for Opencode2Host {
         op_id: &str,
         expected: &thalamus_harness::process_identity::ProcessIdentity,
     ) -> Result<(), InterruptError> {
+        let _activity = self.activity();
         self.session(key)
             .filter(|attached| attached == session)
             .ok_or(InterruptError::SessionGone)?;
@@ -4078,6 +4107,7 @@ impl Host for Opencode2Host {
     }
 
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
+        let _activity = self.activity();
         self.detach(key, session).await;
         match self.client().await {
             Ok(client) => client.remove(&session.0).await.is_ok(),

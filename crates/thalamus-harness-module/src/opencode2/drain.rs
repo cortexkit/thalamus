@@ -93,8 +93,20 @@ impl Opencode2Host {
         if let Err(error) = self.record_ending(&holder, reason) {
             tracing::warn!(target: "opencode2", %error, "could not record the drained server's end");
         }
+        if self.role == ServerRole::Workers {
+            self.wanted
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Err(why) = self.gone_within(self.stop_within()).await {
             self.mark_unknown(format!("the drained server {why} after its stop"));
+        } else if self.role == ServerRole::Workers {
+            self.delete_holder_secret().await;
+            self.mark_dormant();
+        }
+        if self.role == ServerRole::Workers {
+            // Let the next caller through the drain gate so its own work, not the
+            // drain, asks for the replacement with the new launch.
+            self.finish_drain();
         }
         true
     }

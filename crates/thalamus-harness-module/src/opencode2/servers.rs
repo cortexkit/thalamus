@@ -319,6 +319,7 @@ pub(super) async fn start(
     let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
     let _ = host.driver.set(Arc::downgrade(&driver));
     let _ = host.runner.set(Arc::downgrade(runner));
+    host.register_worker();
 
     let live = runner.holds_live_session(HARNESS).and_then(|live| {
         if live {

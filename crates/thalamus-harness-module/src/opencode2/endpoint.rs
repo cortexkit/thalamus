@@ -499,6 +499,20 @@ impl Endpoint {
         headers: &[(String, String)],
         value: Value,
     ) -> (StatusCode, Value) {
+        let _activity = if self.host.idle.is_some() && secret_eq(&self.token, token) {
+            self.host.activity()
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if let Some((arrived, release)) = self.host.seams.plugin_exchange.get() {
+            assert!(
+                _activity.is_some(),
+                "the test must exchange with its worker endpoint"
+            );
+            arrived.notify_one();
+            release.notified().await;
+        }
         if !self.host.loader.enabled() {
             return self.exchange_inner(token, path, value).await;
         }

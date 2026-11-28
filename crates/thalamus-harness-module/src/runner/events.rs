@@ -523,6 +523,49 @@ impl Runner {
         self.wake.notify_one();
     }
 
+    #[cfg(test)]
+    pub(crate) async fn take_session_lock_for_test(&self, reference: &str) {
+        let _guard = self.lock(reference).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn rewrite_history_for_test(&self, reference: &str) -> u64 {
+        let _guard = self.lock(reference).await;
+        self.store
+            .write(reference, |tx| {
+                let mut session = tx.session::<SessionRecord>()?.unwrap();
+                session.lineage.push_str("-rewritten");
+                tx.put_session(&session, self.now())?;
+                Ok(tx.session::<SessionRecord>()?.unwrap().history_version)
+            })
+            .unwrap()
+    }
+
+    /// Check the indexed, outstanding work on this server, including work not yet
+    /// attached after a module restart. An unhanded send needs a server, but is
+    /// not a run ended by the previous holder's stop.
+    pub(crate) fn opencode2_worker_work(&self, server: &str, queued: bool) -> Result<bool, Error> {
+        for reference in self.store.outstanding_turn_session_refs()? {
+            let busy = self.store.sweep_facts(&reference, |tx, session| {
+                let Some(session) = session.filter(|session| {
+                    session
+                        .content
+                        .as_ref()
+                        .and_then(|content| content.server())
+                        == Some(server)
+                }) else {
+                    return Ok(false);
+                };
+                let (running, held) = tx.drain_counts(&session.lineage)?;
+                Ok(running != 0 || (queued && held != 0))
+            })?;
+            if busy {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
     pub(super) async fn observe_locked(
         &self,
@@ -1031,6 +1074,13 @@ impl Runner {
         if session.ended_reason.is_some() {
             return Ok(());
         }
+        if self
+            .host_for(&session)?
+            .opencode2()
+            .is_some_and(|host| host.bind_standby_worker(session_ref, &session))
+        {
+            return Ok(());
+        }
         // A recorded permanent failure already settled recovery. Leave queued sends
         // for the next host instead of retrying the launch after every restart.
         if session.parked
@@ -1323,8 +1373,23 @@ impl Runner {
                 .snapshot(session_ref, |tx| tx.content_locator())?
         {
             if crate::opencode2::server_endpoint(&server).is_none() {
-                self.host_waiting(session_ref, Some("host_unreachable"))?;
-                return Ok(host::HostState::Unknown);
+                let Some(worker) =
+                    crate::opencode2::worker_host(&server).filter(|host| host.unknown().is_none())
+                else {
+                    self.host_waiting(session_ref, Some("host_unreachable"))?;
+                    return Ok(host::HostState::Unknown);
+                };
+                if !worker.bind_standby_worker(session_ref, &session) {
+                    return Ok(host::HostState::Unknown);
+                }
+                let (_, queued) = self
+                    .store
+                    .snapshot(session_ref, |tx| tx.drain_counts(&session.lineage))?;
+                // An unhanded send is new work for this server. Observing an old
+                // run, for example after a forced drain, must not start its replacement.
+                if queued == 0 {
+                    return Ok(host::HostState::Unknown);
+                }
             }
         }
         // The record as this pass read it, before it releases the session lock for host

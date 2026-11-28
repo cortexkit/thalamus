@@ -178,7 +178,7 @@ impl Driver {
     /// time.
     pub fn wake(self: &Arc<Self>, native: &str) {
         let schedule = self.schedule(native);
-        if !schedule.changed() {
+        if !schedule.changed(self.host.activity()) {
             return;
         }
         let driver = Arc::downgrade(self);
@@ -572,6 +572,7 @@ impl Driver {
     /// there, without reporting to the runner or asking whether the session runs (and
     /// answers [`Activity::Unknown`]).
     async fn pass(&self, native: &str, quiet: bool) -> Result<(Activity, bool), Failure> {
+        let _activity = self.host.activity();
         let lock = self
             .passes
             .lock()
@@ -1420,6 +1421,7 @@ async fn follow(driver: Weak<Driver>) {
         return;
     };
     let mut recovery = tokio::task::JoinSet::new();
+    let mut gap_activity = None;
     // Set while a recovery waits for a server to become ready: catch-ups only queue.
     let mut waiting = false;
     loop {
@@ -1439,6 +1441,9 @@ async fn follow(driver: Weak<Driver>) {
                 } else {
                     current.gaps.lock().unwrap().done();
                     recover_queued(&current, &mut recovery);
+                    if recovery.is_empty() {
+                        gap_activity.take();
+                    }
                 }
                 continue;
             }
@@ -1457,6 +1462,9 @@ async fn follow(driver: Weak<Driver>) {
         };
         match event {
             super::held::HeldEvent::CatchUp { session_id } => {
+                if gap_activity.is_none() {
+                    gap_activity = current.host.activity();
+                }
                 current.gaps.lock().unwrap().note(session_id.as_deref());
                 current.mark_live_gap(session_id.as_deref());
                 if !waiting {
