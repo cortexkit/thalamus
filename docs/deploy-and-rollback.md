@@ -83,7 +83,8 @@ THALAMUS_HARNESS_CONFIG=<deployment file the staged build will start with> \
 It reads only the holders' records and the configuration: the deployment file that
 `THALAMUS_HARNESS_CONFIG` names (`config.json` in the `--data` folder without it), and
 the user settings file `<config home>/cortexkit/thalamus-harness.jsonc` as it is on disk,
-not the settings the daemon's config gate delivers to a running module. It never
+not the settings the daemon's config gate ([module
+surface](module-surface.md#user-settings)) delivers to a running module. It never
 contacts a holder, opens the store or starts a host. It prints one JSON object whose
 `placement` is:
 
@@ -91,7 +92,7 @@ contacts a holder, opens the store or starts a host. It prints one JSON object w
   hosts (§3.2). It compares, by content, the folder each host loaded and the settings it
   was launched with against what the staged build would launch it with:
   - Hosts whose loaded folder differs from the staged build's, or whose digests were
-    computed another way, are listed in `replaced`: at the restart the staged build
+    computed with another digest algorithm, are listed in `replaced`: at the restart the staged build
     stops each of them alone, through its holder, and starts it fresh. Those hosts' turns
     end at the restart (their runs end `interrupted` with `plugin_replaced`); every
     other host's turns go on. The loaded folder is the loader folder when one is
@@ -106,16 +107,16 @@ contacts a holder, opens the store or starts a host. It prints one JSON object w
     and starts it fresh with the new settings; the held sends then go to the new host.
     This build drains every OpenCode 2 server and listed Pi head whose launch settings
     changed. A change limited to the OpenCode 2 server's sign-in plugins is the
-    exception: when the module recorded the server's launch facts, it applies the change
-    to the running server once an isolated launch proves the new configuration loads,
-    and the host is not listed.
+    exception: when the module recorded the server's launch settings beside its holder
+    record, it applies the change to the running server once a trial launch of a
+    separate server proves the new configuration loads, and the host is not listed.
   - A `flagged` entry without that prefix is a host adopted as it runs: it keeps its
     settings until its next start, and the module names it in its health detail without
     being degraded.
 
-  When a Pi head loads its extension directly (no `pi.hosted_heads.loader`), a card that
+  When a Pi head loads its extension directly (no `pi.hosted_heads.loader`), a build that
   changes only the Pi extension restarts the module, replaces the Pi processes and keeps
-  the OpenCode 2 server and its turns. With a loader configured, the same card changes
+  the OpenCode 2 server and its turns. With a loader configured, the same build changes
   neither digest: Pi has loaded the loader, which is unchanged, so the Pi processes are
   kept, and each switches to the new extension version at the start of its next run.
   The OpenCode 2 plugin under `opencode2.loader` works the same way: the server is kept,
@@ -153,9 +154,9 @@ terminal (§3.3).
      surface](module-surface.md#user-settings)). It defaults to `true`, so it is on
      unless that file sets it to `false`; a settings file the module wrote when it
      converted a legacy combined configuration says `false` unless that configuration
-     set it. Where the daemon's config gate applies, the module runs on the settings the
+     set it. Where the daemon offers its config gate, the module runs on the settings the
      daemon delivers, so on a computer with an approval stamp a change to the file
-     applies only once it is approved. The module reads the setting at start: the
+     applies only once it is approved on the approving device (see the same section). The module reads the setting at start: the
      restart that places a build keeps the hosts only if the running module started
      with it on, which its `health.check` shows as `metrics.carry_containment: true`
      (§4).

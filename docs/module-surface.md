@@ -318,7 +318,8 @@ is refused, that times out or that is answered `5xx` is tried again until five m
 its first failure. When the module refuses the extension's open outright, or the open is
 still unanswered when those five minutes pass, the extension asks Pi to shut down, and
 the head is started again as after any exit. It does the same when the open's reply
-doesn't say `run_control: "rpc"`. Pi's output is read
+doesn't say `run_control: "rpc"`, which means the module drives Pi's turns over its RPC
+pipe; a module that doesn't would expect the extension to do that itself. Pi's output is read
 while it runs, and an extension question is answered as cancelled, since no person is
 there to answer it: by the module, or by the holder while no module is attached. Pi is the
 only writer of its session file. Hosted heads run on Unix only.
