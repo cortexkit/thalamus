@@ -2,6 +2,8 @@ use super::*;
 use crate::runner::Runner;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
+mod dispatch;
+
 struct Rig {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -57,7 +59,7 @@ impl Rig {
     }
 
     fn workers(&self) -> &Arc<Opencode2Host> {
-        self.host.workers.as_ref().unwrap()
+        &self.host.workers.as_ref().unwrap().server
     }
 
     fn session(&self, native: &str, server: &Opencode2Host, retired: bool) {
@@ -339,7 +341,7 @@ async fn real_opencode2_enabling_workers_keeps_the_held_heads_server() {
     assert!(host.unknown().is_none());
     assert!(runner.host_drain_deadline("opencode2").is_none());
 
-    let workers = host.workers.as_ref().unwrap();
+    let workers = &host.workers.as_ref().unwrap().server;
     assert!(workers.holder_record().unwrap().is_none());
     assert!(secrets.get(&workers_secret).await.unwrap().is_none());
     workers.start_server().await.unwrap();

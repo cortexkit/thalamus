@@ -57,7 +57,7 @@ macro_rules! listed_members {
         change: [$($c:ident),*],) => {
         fn listed(record: &SessionRecord) {
             let SessionRecord { $($w: _,)* launch, launch_commit: _, head_selection, change, frozen: _ } = record;
-            let Launch { $($l: _,)* open_surface: _ } = launch;
+            let Launch { $($l: _,)* open_surface: _, server: _ } = launch;
             let HeadSelection { $($h: _,)* } = head_selection;
             let ChangeState { $($c: _,)* } = &**change;
         }

@@ -618,6 +618,7 @@ impl Runner {
             .await
             .map_err(|_| super::recovery::Failure::transient("recovery_shutdown"))?;
         let mut launch = session.launch.clone();
+        launch.server = session.recorded_server().map(str::to_owned);
         // The launch record names the model the session started on, and a host that
         // already holds the session puts it on the launch's model. A session selected to
         // run under another model since would be moved back to its first one, and the

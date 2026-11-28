@@ -629,6 +629,8 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
             "this host runs a session only under a model, and neither the request nor its plan names one",
             Some(json!({"field": "model"})),
         ),
+        "unsupported_model" => super::head_selection::send_model_refusal(),
+        "models_unknown" => super::head_selection::models_unknown(host::ModelsUnknown),
         code if OPERATOR_FAULTS.contains(&code) => Refusal::new(
             errors::HOST_UNAVAILABLE,
             &with_host_message("the host can't start sessions until an operator fixes it"),
@@ -1898,6 +1900,7 @@ impl Runner {
                 .into(),
             scope,
             native_id: head.clone(),
+            server: None,
             open_id: launch_id(session_ref, lineage_no, 0),
             no_tools: limits.no_tools,
             submit: None,

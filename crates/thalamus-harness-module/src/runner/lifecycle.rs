@@ -331,6 +331,7 @@ impl Runner {
                         host_text_rules: None,
                         private_host_paths: None,
                         open_surface: None,
+                        server: None,
                         owner_session: None,
                         owner_principal: None,
                     },

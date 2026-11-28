@@ -511,16 +511,9 @@ impl Endpoint {
             let session = value["session_id"].as_str().unwrap_or_default();
             self.host.loader_location(session).or_else(|| {
                 let reference = self
-                    .host
-                    .forks()
-                    .flight(session)
+                    .fork_flight(session)
                     .map(|flight| flight.session_ref.clone())
-                    .or_else(|| {
-                        self.runner
-                            .live_native_session(super::HARNESS, session)
-                            .ok()
-                            .flatten()
-                    })?;
+                    .or_else(|| self.live_reference(session).ok().flatten())?;
                 self.runner
                     .session(&reference)
                     .ok()
@@ -572,7 +565,7 @@ impl Endpoint {
         let session = value["session_id"].as_str().unwrap_or_default().to_owned();
         if path == ROUTING && value["op"] == "unused" {
             // These notices are idempotent and can name a session that has stopped.
-            if let Some(flight) = self.host.forks().flight(&session) {
+            if let Some(flight) = self.fork_flight(&session) {
                 self.runner.fork_routing_unused(&flight, &value);
             } else if let Some((_, reference)) = self.host.hosted(&session) {
                 self.runner.route_account_reply(&reference, &value).await;
@@ -587,14 +580,14 @@ impl Endpoint {
                 crate::payer::report::Report::read(&value["report"]),
                 crate::payer::report::Read::Billing(_)
             )
-            && self.runner.fork_child(&session)
+            && self.fork_child(&session)
         {
             self.runner.take_billing_report(&session, &value["report"]);
             return (StatusCode::OK, json!({}));
         }
         // A fork's child session asking its question now: answered for the fork
         // (`runner::fork`), never as a hosted session.
-        if let Some(flight) = self.host.forks().flight(&session) {
+        if let Some(flight) = self.fork_flight(&session) {
             return (
                 StatusCode::OK,
                 self.fork_request(&flight, path, &value).await,
@@ -603,16 +596,13 @@ impl Endpoint {
         let Some((key, reference)) = self.host.hosted(&session) else {
             // A fork's child session between its questions: whatever asks for a model
             // request there is refused, never sent unmanaged.
-            if self.runner.fork_child(&session) {
+            if self.fork_child(&session) {
                 return (StatusCode::OK, fork_idle(path, &value));
             }
             // The plugin's report queue for a stored session this instance hasn't
             // recovered yet: its recovery waits for it.
             if path == OUTBOX {
-                if let Ok(Some(reference)) = self
-                    .runner
-                    .live_native_session(crate::opencode2::HARNESS, &session)
-                {
+                if let Ok(Some(reference)) = self.live_reference(&session) {
                     if self.runner.pending_native_stop(&reference).unwrap_or(true) {
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -633,14 +623,11 @@ impl Endpoint {
             // resumed the session here. "Not managed" would send its model requests
             // without the module. The plugin's step reports are admitted.
             if !matches!(path, STEP_REFUSED | STEP_RENDERED) {
-                let recovering = self
-                    .runner
-                    .recovering_native(crate::opencode2::HARNESS, &session)
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(target: "opencode2", %session, %error,
+                let recovering = self.recovering(&session).unwrap_or_else(|error| {
+                    tracing::warn!(target: "opencode2", %session, %error,
                             "could not tell whether a session is still recovering; it waits");
-                        true
-                    });
+                    true
+                });
                 if recovering {
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -785,6 +772,46 @@ impl Endpoint {
         )
     }
 
+    fn owns_reference(&self, reference: &str) -> bool {
+        !self.host.uses_split_endpoints()
+            || self
+                .runner
+                .session(reference)
+                .ok()
+                .flatten()
+                .is_some_and(|s| self.host.owns_content(s.content.as_ref()))
+    }
+
+    fn live_reference(&self, native: &str) -> Result<Option<String>, crate::Error> {
+        Ok(self
+            .runner
+            .live_native_session(super::HARNESS, native)?
+            .filter(|reference| self.owns_reference(reference)))
+    }
+
+    fn recovering(&self, native: &str) -> Result<bool, crate::Error> {
+        if self.host.uses_split_endpoints() && self.live_reference(native)?.is_none() {
+            return Ok(false);
+        }
+        self.runner.recovering_native(super::HARNESS, native)
+    }
+
+    fn fork_flight(&self, native: &str) -> Option<Arc<crate::runner::fork::Flight>> {
+        self.host
+            .forks()
+            .flight(native)
+            .filter(|flight| self.owns_reference(&flight.session_ref))
+    }
+
+    fn fork_child(&self, native: &str) -> bool {
+        if !self.host.uses_split_endpoints() {
+            return self.runner.fork_child(native);
+        }
+        self.runner
+            .opencode2_fork_parent(native)
+            .is_some_and(|parent| self.owns_reference(&parent))
+    }
+
     async fn registrations(&self, location: Option<&str>) -> (StatusCode, Value) {
         let Some(location) = location.filter(|s| std::path::Path::new(s).is_absolute()) else {
             return (StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
@@ -797,7 +824,18 @@ impl Endpoint {
                 Ok(sessions) => sessions,
                 Err(reason) => return (StatusCode::SERVICE_UNAVAILABLE, json!({"error":reason})),
             };
+        if self.host.uses_split_endpoints() {
+            sessions.retain(|session| {
+                session["session_id"].as_str().is_some_and(|native| {
+                    self.live_reference(native)
+                        .is_ok_and(|reference| reference.is_some())
+                })
+            });
+        }
         for flight in self.host.forks().flights() {
+            if !self.owns_reference(&flight.session_ref) {
+                continue;
+            }
             if self
                 .runner
                 .session(&flight.session_ref)

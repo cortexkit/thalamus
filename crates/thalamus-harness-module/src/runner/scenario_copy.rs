@@ -1,4 +1,4 @@
-use super::{store::scenario_copies::Copy, Runner};
+use super::{store::harness_content::ContentLocator, store::scenario_copies::Copy, Runner};
 use serde_json::{json, Value};
 
 impl Runner {
@@ -22,7 +22,13 @@ impl Runner {
             .map_err(|error| unavailable(error.message))?
             .opencode2()
             .ok_or_else(|| unavailable("OpenCode 2 is unavailable".into()))?;
-        let (id, messages, through) = host.copy_scenario(native).await?;
+        let source = self
+            .scenario_copy_source(native)
+            .map_err(|error| unavailable(error.to_string()))?;
+        let server = host
+            .server_for_content(source.as_ref())
+            .map_err(|error| unavailable(error.to_string()))?;
+        let (id, messages, through) = server.copy_scenario(native).await?;
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
                 runner: crate::runner_module(crate::opencode2::HARNESS),
@@ -42,6 +48,32 @@ impl Runner {
         self.publish_billing(None)
             .map_err(|error| unavailable(error.to_string()))?;
         Ok(json!({"session_id": id, "messages": messages}))
+    }
+
+    fn scenario_copy_source(&self, native: &str) -> Result<Option<ContentLocator>, crate::Error> {
+        if let Some(reference) = self
+            .store
+            .live_native_session(crate::opencode2::HARNESS, native)
+        {
+            return Ok(self
+                .session(&reference)
+                .map_err(|refusal| refusal.message)?
+                .and_then(|session| session.content));
+        }
+        // Retired sessions are no longer indexed by native id, but their rows may
+        // still be present. With no recorded locator, keep the native heads lookup.
+        for reference in self.store.session_refs()? {
+            let content = self
+                .session(&reference)
+                .ok()
+                .flatten()
+                .and_then(|s| s.content);
+            if matches!(&content, Some(ContentLocator::Opencode2 { session, .. }) if session == native)
+            {
+                return Ok(content);
+            }
+        }
+        Ok(None)
     }
 }
 

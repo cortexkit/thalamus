@@ -6,6 +6,7 @@ use crate::native_tools::{Registration, Selection};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
+use std::sync::Arc;
 use thalamus_harness::{
     contract::*,
     ledger::{DeliveryRequest, Receipt},
@@ -70,6 +71,11 @@ pub struct Launch {
     pub scope: Option<SessionScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_id: Option<NativeSessionId>,
+    /// The server the host previously placed the session on, or `None` for a
+    /// new session or a host with only one server. On relaunch this comes from
+    /// the recorded content locator, so the launch record doesn't store it again.
+    #[serde(skip)]
+    pub server: Option<String>,
     /// The manager's open idempotency key: a retried launch after a crash replays the
     /// recorded open instead of starting a second host.
     pub open_id: uuid::Uuid,
@@ -302,6 +308,15 @@ pub enum ExportError {
 pub struct ModelsUnknown;
 #[async_trait]
 pub trait Host: Send + Sync {
+    /// An alternate instance of this host serving the recorded content. A host
+    /// with one server needs no alternate. Resolving it does not perform host I/O.
+    fn for_content(
+        &self,
+        _content: Option<&super::store::harness_content::ContentLocator>,
+    ) -> Result<Option<&Arc<dyn Host>>, crate::Error> {
+        Ok(None)
+    }
+
     /// A private process supervisor can own idle parking instead of the runner's timer.
     fn supervises_idle_parking(&self) -> bool {
         false
@@ -1126,6 +1141,22 @@ mod tests {
 
     use super::Launch;
     use serde_json::json;
+
+    #[test]
+    fn relaunch_server_is_not_part_of_the_stored_launch() {
+        let mut launch: Launch = serde_json::from_value(json!({
+            "project_root": "/p",
+            "open_id": "00000000-0000-0000-0000-000000000000"
+        }))
+        .unwrap();
+        let bytes = serde_json::to_vec(&launch).unwrap();
+        launch.server = Some("/data/opencode2-worker-server".into());
+        assert_eq!(serde_json::to_vec(&launch).unwrap(), bytes);
+        assert_eq!(
+            serde_json::from_slice::<Launch>(&bytes).unwrap().server,
+            None
+        );
+    }
 
     /// A stored launch from before host-text rules has version 0 (none), and one is stored
     /// only when set, so a launch without it is stored exactly as before. Builds from

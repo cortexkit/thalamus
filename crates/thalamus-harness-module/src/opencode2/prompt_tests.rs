@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub(super) struct Server {
     pub client: Arc<Client>,
     pub asked: Arc<Mutex<Vec<String>>>,
+    pub endpoint: ServerEndpoint,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -34,6 +35,10 @@ pub(super) async fn server_replying(
 ) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = ServerEndpoint {
+        base_url: base_url.clone(),
+        password: "unused".into(),
+    };
     let client = Arc::new(if held {
         Client::through_holder(thalamus_harness_opencode::http::HolderEndpoint {
             base_url,
@@ -42,11 +47,7 @@ pub(super) async fn server_replying(
         })
         .unwrap()
     } else {
-        Client::new(thalamus_harness_opencode::http::ServerEndpoint {
-            base_url,
-            password: "unused".into(),
-        })
-        .unwrap()
+        Client::new(endpoint.clone()).unwrap()
     });
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();
@@ -101,6 +102,7 @@ pub(super) async fn server_replying(
     Server {
         client,
         asked,
+        endpoint,
         task,
     }
 }

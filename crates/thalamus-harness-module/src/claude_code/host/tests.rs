@@ -779,6 +779,7 @@ fn launch(dir: &std::path::Path, native: Option<&str>) -> Launch {
         host_text_rules: None,
         private_host_paths: None,
         open_surface: None,
+        server: None,
         owner_session: None,
         owner_principal: None,
     }

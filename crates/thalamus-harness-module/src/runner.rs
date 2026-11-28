@@ -2143,6 +2143,13 @@ pub(crate) fn cleans_replies(
 }
 
 impl SessionRecord {
+    fn recorded_server(&self) -> Option<&str> {
+        match self.content.as_ref()? {
+            store::harness_content::ContentLocator::Opencode2 { server, .. } => Some(server),
+            _ => None,
+        }
+    }
+
     /// Learn head status only from the daemon's stamp for the session's own scope.
     /// A sender from another scope, or an older epoch, cannot change that status.
     fn observe_head_scope(&mut self, stamp: Option<&subc_protocol::scope::ScopeStamp>) {
@@ -2849,13 +2856,16 @@ impl Runner {
     }
 
     fn host_for(&self, session: &SessionRecord) -> Result<&Arc<dyn host::Host>, Error> {
-        self.hosts.get(&session.harness).ok_or_else(|| {
+        let registered = self.hosts.get(&session.harness).ok_or_else(|| -> Error {
             format!(
                 "no host registered for stored harness {:?}",
                 session.harness
             )
             .into()
-        })
+        })?;
+        Ok(registered
+            .for_content(session.content.as_ref())?
+            .unwrap_or(registered))
     }
 
     /// Waits until nothing holds `reference`'s send gate. A send is answered once it is
@@ -2869,6 +2879,14 @@ impl Runner {
     #[cfg(all(test, unix))]
     pub(crate) async fn observe_for_test(&self, reference: &str) {
         self.observe(reference).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn retire_and_clean_for_test(&self, reference: &str) -> Result<(), Error> {
+        let mut guard = Some(self.lock(reference).await);
+        let mut session = self.session(reference).unwrap().unwrap();
+        self.retire(reference, &mut session, self.now())?;
+        self.finish_cleanup(reference, &session, &mut guard).await
     }
 
     /// Serialize session admission and sends, including duplicate send-id checks,
@@ -3054,7 +3072,11 @@ impl Runner {
                 .as_ref()
                 .map(|session| session.key.as_str())
                 .unwrap_or(&reference);
-            self.hosts.get(binding.harness()).is_some_and(|host| {
+            let host = match session.as_deref() {
+                Some(session) => Some(self.host_for(session)?),
+                None => self.hosts.get(binding.harness()),
+            };
+            host.is_some_and(|host| {
                 host.held_classification(key) != host::HeldClassification::Attached
                     && host.holder_managed(
                         session

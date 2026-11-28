@@ -62,12 +62,180 @@ pub(crate) fn holder_of_session(
 }
 
 impl Opencode2Host {
+    pub(super) fn uses_split_endpoints(&self) -> bool {
+        self.role == ServerRole::Workers || self.workers.is_some()
+    }
+
+    pub(super) fn owns_content(&self, content: Option<&ContentLocator>) -> bool {
+        match content {
+            Some(ContentLocator::Opencode2 { server, .. }) => {
+                self.state_dir.to_string_lossy() == server.as_str()
+            }
+            _ => self.role == ServerRole::Heads,
+        }
+    }
+
+    pub(super) fn alternate_server(
+        &self,
+        key: &str,
+    ) -> Result<Option<&WorkerServer>, crate::Error> {
+        if self.state_dir.to_string_lossy() == key {
+            return Ok(None);
+        }
+        self.workers
+            .as_ref()
+            .filter(|workers| workers.server.state_dir.to_string_lossy() == key)
+            .map(Some)
+            .ok_or_else(|| format!("no OpenCode 2 server registered for {key:?}").into())
+    }
+
+    pub(crate) fn server_for_content(
+        &self,
+        content: Option<&ContentLocator>,
+    ) -> Result<&Self, crate::Error> {
+        Ok(match content {
+            Some(ContentLocator::Opencode2 { server, .. }) => self
+                .alternate_server(server)?
+                .map_or(self, |workers| workers.server.as_ref()),
+            _ => self,
+        })
+    }
+
+    pub(super) fn launch_server(
+        &self,
+        launch: &Launch,
+        stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<&Self, Value> {
+        if let Some(key) = launch.server.as_deref() {
+            return self
+                .alternate_server(key)
+                .map(|alternate| alternate.map_or(self, |workers| workers.server.as_ref()))
+                .map_err(|error| refusal("host_unavailable", error));
+        }
+        // `harness.host_start` supplies a native id. It always opens on heads,
+        // regardless of the stamp. Only first sends use the stamp for placement.
+        if self.config.worker_server
+            && launch.native_id.is_none()
+            && stamp.is_some_and(|stamp| stamp.kind != subc_protocol::scope::ScopeKind::Head)
+        {
+            return self
+                .workers
+                .as_ref()
+                .map(|workers| workers.server.as_ref())
+                .ok_or_else(|| {
+                    refusal("host_unavailable", "the workers server is not registered")
+                });
+        }
+        Ok(self)
+    }
+
+    pub(super) async fn launch_session(
+        &self,
+        key: &str,
+        launch: &Launch,
+    ) -> Result<Launched, Value> {
+        let client = self.client().await?;
+        // A session started for a head (`harness.host_start`) keeps the id its owner
+        // chose; any other gets one derived from its launch, so a retried launch finds it.
+        // Either way a session the server doesn't hold yet is created under that id.
+        let native = launch
+            .native_id
+            .clone()
+            .unwrap_or_else(|| NativeSessionId(session_id(&launch.open_id)));
+        let existing = client
+            .session(&native.0)
+            .await
+            .map_err(|error| refusal("host_unavailable", error))?;
+        let model = model_ref(launch.model.as_ref(), launch.variant.as_deref());
+        let created = existing.is_none();
+        match existing {
+            None => {
+                client
+                    .create_session(&native.0, &launch.project_root, model)
+                    .await
+                    .map_err(|error| refusal("host_unavailable", error))?;
+            }
+            // A session the server already holds (a head moved in from another OpenCode)
+            // keeps the agent and model it ran under there. The sealed server has only its
+            // default agent, and refuses every prompt under any other one, so the session
+            // is put on that agent and on the launch's model, as a new session would be.
+            Some(info) => {
+                if info["agent"] != DEFAULT_AGENT {
+                    client
+                        .switch_agent(&native.0, DEFAULT_AGENT)
+                        .await
+                        .map_err(|error| refusal("host_unavailable", error))?;
+                }
+                if let Some(model) = model.filter(|model| !same_model(&info["model"], model)) {
+                    client
+                        .switch_model(&native.0, model)
+                        .await
+                        .map_err(|error| refusal("host_unavailable", error))?;
+                }
+            }
+        }
+        let needs_catch_up = self.attach_session(
+            key,
+            Attached {
+                session: SessionId(native.0.clone()),
+                reference: launch.session_ref.clone(),
+                directory: launch.project_root.clone(),
+            },
+            created,
+        );
+        // Recovery can reattach the session after the holder's first catch-up. Queue
+        // its normal driver pass without waiting for any host I/O here.
+        if needs_catch_up {
+            if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
+                driver.wake(&native.0);
+            }
+        }
+        Ok(Launched {
+            session: SessionHandle {
+                id: SessionId(native.0.clone()),
+                native_id: native.clone(),
+                host: HostHandle {
+                    id: HostId(self.role.handle_id().into()),
+                    harness: HarnessIdentity::Opencode2,
+                },
+            },
+            registrations: Vec::new(),
+            model: launch.model.clone(),
+            content: Some(ContentLocator::Opencode2 {
+                session: native.0,
+                server: self.server_key(),
+            }),
+            created,
+            private_host_paths: None,
+            commit: Default::default(),
+        })
+    }
+
+    pub(super) async fn check_admission_model(&self, launch: &Launch) -> Result<(), Value> {
+        if let Some(model) = &launch.model {
+            // The heads catalog advertises models for routing, but a provider
+            // can fail to load on just one server. Refuse before creating a session.
+            let _ = self.client().await?;
+            match self.listed_limits(model, &launch.project_root).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(json!({"error": "unsupported_model"})),
+                Err(_) => return Err(json!({"error": "models_unknown"})),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn held_host(&self) -> crate::runner::held_ends::HeldHost {
         crate::runner::held_ends::HeldHost::Opencode2Server {
             holder_id: self.role.holder_id(),
             root: self.data_root.clone(),
         }
     }
+}
+
+pub(super) struct WorkerServer {
+    pub(super) server: Arc<Opencode2Host>,
+    pub(super) adapter: Arc<dyn Host>,
 }
 
 /// The authority the module uses to reach both holders: its instance generation, holder

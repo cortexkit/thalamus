@@ -2110,6 +2110,7 @@ impl Runner {
             .map_err(|error| format!("host_stop_failed: {error}"))?;
         session.host = None;
         let mut launch = session.launch.clone();
+        launch.server = session.recorded_server().map(str::to_owned);
         launch.selections = pending.selections.clone();
         launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         launch.open_id = restart_open_id(session_ref, session);
@@ -2139,6 +2140,27 @@ impl Runner {
             Ok(()) => Err(failure),
             Err(fallback) => Err(format!("{failure}; fallback failed: {}", fallback.reason)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn restart_unchanged_plan_for_test(
+        &self,
+        reference: &str,
+    ) -> Result<SessionRecord, String> {
+        let mut session = self.session(reference).unwrap().unwrap();
+        let pending = serde_json::from_value(json!({
+            "generation":session.baseline.applied_generation,
+            "policy":"idle",
+            "plan_identity":session.plan_identity,
+            "accepted_lineage":session.lineage,
+            "selections":session.launch.selections,
+            "tools":[],
+            "baseline":session.baseline,
+            "tools_changed":false,
+        }))
+        .unwrap();
+        self.restart_with(reference, &mut session, &pending).await?;
+        Ok(session)
     }
 
     async fn record_apply_failure(

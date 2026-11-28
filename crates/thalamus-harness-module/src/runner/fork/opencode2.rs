@@ -1,6 +1,5 @@
-//! Forks on OpenCode 2 heads: each fork has an empty child session of its head on the
-//! shared server, a question is posted there, and its answer is read from the rows the
-//! child stores (`runner::fork`).
+//! OpenCode 2 forks open an empty child on the parent's server. A question is
+//! posted there, and its answer comes from the child's stored rows (`runner::fork`).
 use super::*;
 use crate::opencode2::Opencode2Host;
 
@@ -30,8 +29,9 @@ impl ForkHost for Opencode2Host {
         crate::opencode2::message_id()
     }
 
-    async fn session_model(&self, _session: &SessionRecord, head: &str) -> Option<Value> {
-        Opencode2Host::session_model(self, head).await
+    async fn session_model(&self, session: &SessionRecord, head: &str) -> Option<Value> {
+        let server = self.server_for_content(session.content.as_ref()).ok()?;
+        Opencode2Host::session_model(server, head).await
     }
 
     async fn served_base(
@@ -56,7 +56,8 @@ impl ForkHost for Opencode2Host {
                 tx.fork_request_mid(&session.lineage, &fork.at)
             })
             .ok()??;
-        let client = self.fork_client().await.ok()?;
+        let server = self.server_for_content(session.content.as_ref()).ok()?;
+        let client = server.fork_client().await.ok()?;
         let request = client.message(&fork.head, &mid).await.ok()??;
         let models = client.models(&session.launch.project_root).await.ok()?;
         choose_effort(self.forks(), &fork.model, &request, &models, hint)
@@ -80,7 +81,10 @@ impl ForkHost for Opencode2Host {
                 "the fork's session couldn't be declared for billing",
             ));
         }
-        if let Err(error) = self
+        let server = self
+            .server_for_content(session.content.as_ref())
+            .map_err(Refusal::from)?;
+        if let Err(error) = server
             .create_fork_child(
                 &session.launch.project_root,
                 &record.child,
@@ -116,11 +120,13 @@ impl ForkHost for Opencode2Host {
         question: &str,
     ) -> Result<ForkReply, Refusal> {
         let question_mid = flight.step["question"].as_str().unwrap_or_default();
-        let client = self
+        let server = self.server_for_fork(runner, fork)?;
+        let client = server
             .fork_client()
             .await
             .map_err(|error| server_unavailable(fork, &error))?;
-        self.loader_ready_within(&client, &fork.child, LOADER_LIMIT)
+        server
+            .loader_ready_within(&client, &fork.child, LOADER_LIMIT)
             .await
             .map_err(|error| server_unavailable(fork, &json!({"message":error})))?;
         // OpenCode takes a prompt's model from the session, not its input body. Select
@@ -163,7 +169,10 @@ impl ForkHost for Opencode2Host {
         if flight.tool_run.get().is_none() {
             return;
         }
-        if let Some(client) = self.running_client().await {
+        let Ok(server) = self.server_for_fork(runner, fork) else {
+            return;
+        };
+        if let Some(client) = server.running_client().await {
             let _ = client.interrupt(&fork.child).await;
             if let Ok(rows) =
                 fork_rows_after(&client, &fork.child, question_of(&flight), true).await
@@ -192,7 +201,8 @@ impl ForkHost for Opencode2Host {
         record: &FlightRecord,
         claim: &mut state::Claim,
     ) -> Result<(Arc<Flight>, Result<ForkReply, Refusal>), Refusal> {
-        let client = self
+        let server = self.server_for_fork(runner, fork)?;
+        let client = server
             .fork_client()
             .await
             .map_err(|error| server_unavailable(fork, &error))?;
@@ -221,7 +231,10 @@ impl ForkHost for Opencode2Host {
         ) {
             return false;
         }
-        let Some(client) = self.running_client().await else {
+        let Ok(server) = self.server_for_fork(runner, fork) else {
+            return false;
+        };
+        let Some(client) = server.running_client().await else {
             return false;
         };
         match delete_child(forks, &client, &fork.child).await {
@@ -340,6 +353,14 @@ fn report_steps(
 }
 
 impl Opencode2Host {
+    fn server_for_fork(&self, runner: &Runner, fork: &ForkRecord) -> Result<&Self, Refusal> {
+        let parent = runner
+            .session(&fork.session_ref)?
+            .ok_or_else(|| Refusal::transient("the fork's parent session isn't available"))?;
+        self.server_for_content(parent.content.as_ref())
+            .map_err(Refusal::from)
+    }
+
     /// A late executor callback from an earlier question cannot borrow the current grant.
     pub(crate) async fn fork_tool_reply_matches(
         &self,
@@ -376,6 +397,19 @@ impl Opencode2Host {
             .await
             .map_err(|_| failed())?;
         report_steps(runner, flight, &rows, false)
+    }
+}
+
+impl Runner {
+    pub(crate) fn opencode2_fork_parent(&self, native: &str) -> Option<String> {
+        self.store
+            .read("", |tx| match tx.fork_of_child(native)? {
+                Some(id) => tx.fork::<ForkRecord>(&id),
+                None => Ok(None),
+            })
+            .ok()
+            .flatten()
+            .map(|fork| fork.session_ref)
     }
 }
 
