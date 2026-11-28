@@ -68,7 +68,7 @@ async fn claude_codes_limits(root: &Path, port: u16, model: &str) -> (u64, u64) 
     let spec = crate::claude_code::process::Spec {
         executable: PathBuf::from(
             std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
-                .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.326"),
+                .expect("Set THALAMUS_CLAUDE_CODE_BIN to the executable staged by probes/claude-code-linux/fetch.sh."),
         ),
         folder: folder.clone(),
         project: project.clone(),

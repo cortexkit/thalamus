@@ -14,7 +14,7 @@ async fn idle_session() -> (Fixture, String) {
         .texts
         .lock()
         .unwrap()
-        .insert("prefrontal-core".into(), "You are a mason.".into());
+        .insert("prefrontal-core".into(), "You are a worker.".into());
     let mut params = send("hello", "first");
     params["plan"] = worker_plan();
     f.call(&owner(), "session.send", params).await.unwrap();
@@ -224,7 +224,7 @@ async fn a_note_on_unchanged_system_text_is_accepted_and_ignored() {
         .texts
         .lock()
         .unwrap()
-        .insert("prefrontal-core".into(), "You are a mason.".into());
+        .insert("prefrontal-core".into(), "You are a worker.".into());
     let body = json!({"plan": persona_plan(), "policy": "notes_until_rebuild",
         "generation": 1, "system_note": "You review now."});
     let reply = f
@@ -239,7 +239,7 @@ async fn a_note_on_unchanged_system_text_is_accepted_and_ignored() {
     assert_eq!(repeat, reply, "an identical repeat was not answered as one");
 }
 
-const ORIGINAL: &str = "You are a mason.";
+const ORIGINAL: &str = "You are a worker.";
 const REMOVAL: &str = "Display tags no longer applies.";
 const RESTORATION: &str = "Display tags applies again.";
 const ROUTE: &str = "anthropic/claude-opus-5-5";

@@ -93,7 +93,7 @@ const SYSTEM: &str = "Frozen Claude Code system";
 
 /// Select wire expectations from the executable, not the deployment pin: the
 /// supported releases run under the same configuration.
-fn real_claude_version() -> &'static str {
+pub(super) fn real_claude_version() -> &'static str {
     use crate::claude_code::process::{parse_version, SUPPORTED_VERSIONS};
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
@@ -205,7 +205,7 @@ impl Rig {
     async fn start_at(root: PathBuf, hook: Option<&str>, plans: &Value) -> Self {
         let executable = PathBuf::from(
             std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
-                .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.326"),
+                .expect("Set THALAMUS_CLAUDE_CODE_BIN to the executable staged by probes/claude-code-linux/fetch.sh."),
         );
         Self::start_running(root, hook, plans, executable).await
     }
@@ -3984,7 +3984,7 @@ async fn managed_policy_change_after_idle_admission_refuses_send_without_startin
         .contains("disableAllHooks"));
 }
 
-/// `session.plan_view` on real Claude Code 2.1.318, through the module's gateway: after a
+/// `session.plan_view` on real Claude Code, through the module's gateway: after a
 /// turn, the view's system text is the request's one system block holding the plan's
 /// text (Claude Code writes its own blocks in front of it, which are not the plan's), and
 /// its tools are the plan's tools the request offered, in order: the gateway forwards

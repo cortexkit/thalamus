@@ -19,7 +19,7 @@ fn declared() -> Fixture {
         .texts
         .lock()
         .unwrap()
-        .insert("prefrontal-core".into(), "You are a mason.".into());
+        .insert("prefrontal-core".into(), "You are a worker.".into());
     f
 }
 

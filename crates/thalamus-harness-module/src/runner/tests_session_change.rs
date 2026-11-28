@@ -11,7 +11,7 @@ async fn idle_session() -> (Fixture, String) {
         .texts
         .lock()
         .unwrap()
-        .insert("prefrontal-core".into(), "You are a mason.".into());
+        .insert("prefrontal-core".into(), "You are a worker.".into());
     let mut params = send("hello", "first");
     params["plan"] = worker_plan();
     f.call(&owner(), "session.send", params).await.unwrap();

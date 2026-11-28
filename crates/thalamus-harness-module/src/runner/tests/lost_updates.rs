@@ -307,7 +307,7 @@ async fn idle_on(f: &Fixture, plan: Value) -> String {
         .texts
         .lock()
         .unwrap()
-        .insert("prefrontal-core".into(), "You are a mason.".into());
+        .insert("prefrontal-core".into(), "You are a worker.".into());
     let mut params = send("hello", "first");
     params["plan"] = plan;
     f.call(&owner(), "session.send", params).await.unwrap();
@@ -703,7 +703,7 @@ async fn a_patch_sets_only_the_members_its_operation_changed() {
     read.frozen.make_mut().insert(kept.clone(), json!(2));
     // The operation's own changes to its copy.
     let mut edited = read.clone();
-    edited.launch.agent = Some("mason".into());
+    edited.launch.agent = Some("sample-agent".into());
     edited.head_selection.asked = Some(thalamus_harness::ledger::RunModel {
         provider: "anthropic".into(),
         model: "claude-asked".into(),
@@ -738,7 +738,7 @@ async fn a_patch_sets_only_the_members_its_operation_changed() {
         .insert(kept.clone(), json!("theirs"));
     let theirs = stored.clone();
     patch.apply(&mut stored);
-    assert_eq!(stored.launch.agent.as_deref(), Some("mason"));
+    assert_eq!(stored.launch.agent.as_deref(), Some("sample-agent"));
     assert_eq!(stored.head_selection.asked, edited.head_selection.asked);
     assert_eq!(stored.frozen.get("model"), Some(&json!("asked")));
     assert!(!stored.frozen.contains_key(&removed));

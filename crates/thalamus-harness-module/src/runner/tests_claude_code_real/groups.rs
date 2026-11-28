@@ -851,7 +851,7 @@ fn two_text_plan(rig: &Rig) -> Value {
     two["system_text_items"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"provider": "aft", "preset": "worker", "params": {"role": "mason"}}));
+        .push(json!({"provider": "aft", "preset": "worker", "params": {"role": "worker"}}));
     two["composition"]["providers"]
         .as_array_mut()
         .unwrap()

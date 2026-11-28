@@ -120,8 +120,27 @@ fn private(text: &str, user: Option<&str>) -> Option<String> {
     None
 }
 
+fn llm_runner_version(manifest: &str) -> &str {
+    manifest
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "cortexkit-role-llm-runner")
+        .and_then(|(_, pin)| pin.split('#').next())
+        .and_then(|pin| pin.trim().strip_prefix("\"="))
+        .and_then(|pin| pin.strip_suffix('"'))
+        .expect("the workspace must pin an exact cortexkit-role-llm-runner version")
+}
+
+fn recording_readme(opencode: &str, claude: &str, workspace: &str, commit: &str) -> String {
+    include_str!("plan_view_readme.md")
+        .replace("__OPENCODE_VERSION__", opencode)
+        .replace("__CLAUDE_CODE_VERSION__", claude)
+        .replace("__LLM_RUNNER_VERSION__", llm_runner_version(workspace))
+        .replace("__COMMIT__", commit)
+}
+
 /// Publish only after all six cases passed their assertions. Called last by OpenCode 2.
-pub(super) fn finish() {
+pub(super) fn finish(rig: &super::Rig) {
     let Some(recording) = recording() else { return };
     let mut recording = recording.lock().unwrap();
     assert!(!recording.finished, "the plan-view set was already written");
@@ -141,7 +160,15 @@ pub(super) fn finish() {
         .unwrap();
     assert!(commit.status.success(), "cannot name the recording commit");
     let commit = String::from_utf8(commit.stdout).unwrap();
-    let readme = include_str!("plan_view_readme.md").replace("__COMMIT__", commit.trim());
+    let opencode = super::server_api(rig, "GET", "/api/info", None);
+    let readme = recording_readme(
+        opencode["version"]
+            .as_str()
+            .expect("OpenCode server version"),
+        crate::runner::tests_claude_code_real::real_claude_version(),
+        include_str!("../../../../../Cargo.toml"),
+        commit.trim(),
+    );
     recording
         .files
         .insert("README.md".into(), readme.into_bytes());
@@ -175,6 +202,19 @@ pub(super) fn finish() {
         recording.files.len() + 1,
         recording.dir.display()
     );
+}
+
+#[test]
+fn plan_view_readme_names_recording_versions_and_commit() {
+    let readme = recording_readme(
+        "2.4.1",
+        "2.1.331",
+        "[workspace.dependencies]\ncortexkit-role-llm-runner = \"=0.42.7\" # exact pin",
+        "snapshot-commit",
+    );
+    assert!(readme.contains("`session.plan_view` (llm-runner 0.42.7)"));
+    assert!(readme.contains("Thalamus `snapshot-commit`"));
+    assert!(readme.contains("OpenCode 2.4.1 and Claude Code 2.1.331"));
 }
 
 #[test]

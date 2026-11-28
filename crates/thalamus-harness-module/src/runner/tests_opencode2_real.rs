@@ -17442,7 +17442,7 @@ fn claude_system_texts(request: &Value) -> Vec<String> {
     }
 }
 
-/// `session.plan_view` on real OpenCode 2.2.3, to Claude Opus 5.5 over Anthropic
+/// `session.plan_view` on real OpenCode 2, to Claude Opus 5.5 over Anthropic
 /// Messages: after a turn, the view's system text is the system the model was sent and
 /// its tools are the tools it was offered, in that order, each schema's keys in the order
 /// the model got them; `newest_step` lies between the send and the run's end. A plan
@@ -17658,8 +17658,8 @@ async fn real_opencode2_plan_view_is_what_the_model_was_sent() {
         "not in the middle: {names:?}"
     );
     assert_eq!(names, claude_tools_in_order(&fourth), "{view}");
+    plan_view_record::finish(&rig);
     rig.running.shutdown().await;
-    plan_view_record::finish();
 }
 
 /// Real OpenCode 2.2.3: after a plain turn and two turns that each call a tool, every
