@@ -1,7 +1,10 @@
 //! Files and holder names reserved for Pi sessions started by the runner.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -38,16 +41,21 @@ pub fn choose_paths(data: &Path, key: &str) -> io::Result<SessionPaths> {
     let tree = dir.parent().expect("planned session tree");
     let launch_tree = paths.launch_dir.parent().expect("planned launch tree");
     for parent in [tree, dir, launch_tree] {
-        match DirBuilder::new().mode(0o700).create(parent) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        if !fs::symlink_metadata(parent)?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{} is not a real directory", parent.display()),
-            ));
+        #[cfg(windows)]
+        super::billing::private_dir(parent)?;
+        #[cfg(unix)]
+        {
+            match DirBuilder::new().mode(0o700).create(parent) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            if !fs::symlink_metadata(parent)?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is not a real directory", parent.display()),
+                ));
+            }
         }
     }
     Ok(paths)
@@ -192,11 +200,17 @@ fn ensure_agent(data: &Path, before_publish: impl FnOnce()) -> Result<PathBuf, S
     if let Some(agent) = existing_agent(&path)? {
         return Ok(agent);
     }
-    let stage = tempfile::Builder::new()
-        .prefix(STAGING)
-        .permissions(fs::Permissions::from_mode(0o700))
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(STAGING);
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(0o700));
+    let stage = builder
         .tempdir_in(data)
         .map_err(|error| format!("staging {}: {error}", path.display()))?;
+    // Narrow the empty staging directory before putting anything in it.
+    #[cfg(windows)]
+    broca_owner_only::repair(stage.path())
+        .map_err(|error| format!("making {} private: {error}", stage.path().display()))?;
     for (name, bytes) in [
         (
             "settings.json",
@@ -207,10 +221,14 @@ fn ensure_agent(data: &Path, before_publish: impl FnOnce()) -> Result<PathBuf, S
             r#"{"anthropic":{"type":"api_key","key":"common-auth-placeholder.anthropic"}}"#,
         ),
     ] {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        #[cfg(unix)]
+        let mut options = OpenOptions::new();
+        #[cfg(windows)]
+        let mut options = broca_owner_only::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        options
             .open(stage.path().join(name))
             .and_then(|mut out| {
                 out.write_all(bytes.as_bytes())
@@ -238,7 +256,16 @@ fn publish_agent(stage: &Path, path: &Path) -> io::Result<()> {
     renameat_with(CWD, stage, CWD, path, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn publish_agent(stage: &Path, path: &Path) -> io::Result<()> {
+    if thalamus_harness::files::move_new(stage, path)? {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::AlreadyExists.into())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn publish_agent(_stage: &Path, _path: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

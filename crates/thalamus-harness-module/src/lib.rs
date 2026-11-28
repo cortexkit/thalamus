@@ -72,6 +72,7 @@ pub(crate) mod payer;
 pub mod pi_head;
 pub mod pi_hosted;
 pub mod preflight;
+mod private_fs;
 pub mod reclaim_lines;
 pub mod removals;
 pub mod restore_install;

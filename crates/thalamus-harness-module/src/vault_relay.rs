@@ -36,6 +36,8 @@ pub mod fanout;
 pub mod server;
 pub mod share;
 pub mod vault;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod identity_tests;
@@ -87,10 +89,10 @@ pub struct Launch {
 
 impl std::fmt::Debug for Launch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Launch")
-            .field("address", &self.address)
-            .field("token", &"[redacted]")
-            .finish()
+        let mut launch = f.debug_struct("Launch");
+        #[cfg(unix)]
+        launch.field("address", &self.address);
+        launch.field("token", &"[redacted]").finish()
     }
 }
 
@@ -175,13 +177,19 @@ pub async fn open_for_hosts(
     health: &crate::health::Health,
 ) -> Opened {
     let started = match server::start_token(root, secrets).await {
+        #[cfg(unix)]
         Ok(token) => Relay::start(root, vault(), token),
+        #[cfg(windows)]
+        Ok(token) => Relay::start_wait(root, vault(), token).await,
         Err(error) => Err(error),
     };
     let opened = match started {
         Ok(relay) => {
+            #[cfg(unix)]
             tracing::info!(target: "vault_relay", address = %relay.launch().address,
                 "the vault relay is serving the hosts' auth plugins");
+            #[cfg(windows)]
+            tracing::info!(target: "vault_relay", "the vault relay is serving the hosts' auth plugins");
             Opened {
                 hosts: HostVault::Relay(relay.launch()),
                 relay: Some(relay),

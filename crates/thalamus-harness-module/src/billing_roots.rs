@@ -33,15 +33,18 @@ impl<D: Serialize> Source<D> {
         self.document.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Sync an owner-only temporary file before replacing the manifest, then sync the
-    /// directory so the replacement survives a crash.
+    /// Sync an owner-only temporary file before replacing the manifest. On Unix the
+    /// directory is also synced so the replacement survives a crash.
     pub(crate) fn write(&self, document: &D) -> Result<(), String> {
         let temporary = self
             .folder
             .join(format!(".roots-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| -> io::Result<()> {
             std::fs::create_dir_all(&self.folder)?;
+            #[cfg(unix)]
             let mut options = std::fs::OpenOptions::new();
+            #[cfg(windows)]
+            let mut options = broca_owner_only::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
             {
@@ -89,8 +92,4 @@ pub(crate) fn remove_folder(expected: &Path) -> Result<(), ResolveError> {
     Ok(())
 }
 
-pub(crate) fn sync_directory(_directory: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    std::fs::File::open(_directory)?.sync_all()?;
-    Ok(())
-}
+pub(crate) use thalamus_harness::files::sync_dir as sync_directory;

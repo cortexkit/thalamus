@@ -75,6 +75,7 @@ pub(crate) struct FileStamp {
     modified_nanos: i64,
 }
 impl FileStamp {
+    #[cfg(unix)]
     pub(crate) fn capture(path: &Path) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let metadata = std::fs::metadata(path)?;
@@ -84,6 +85,24 @@ impl FileStamp {
             size: metadata.len(),
             modified_seconds: metadata.mtime(),
             modified_nanos: metadata.mtime_nsec(),
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn capture(path: &Path) -> Result<Self> {
+        use std::os::windows::fs::MetadataExt;
+
+        let file = std::fs::File::open(path)?;
+        let (dev, ino) = thalamus_harness::files::volume_identity(&file)?;
+        let metadata = file.metadata()?;
+        // FILETIME counts 100 ns intervals since 1601, not seconds since Unix epoch.
+        let ticks = metadata.last_write_time();
+        Ok(Self {
+            dev,
+            ino,
+            size: metadata.len(),
+            modified_seconds: (ticks / 10_000_000) as i64 - 11_644_473_600,
+            modified_nanos: (ticks % 10_000_000) as i64 * 100,
         })
     }
 }

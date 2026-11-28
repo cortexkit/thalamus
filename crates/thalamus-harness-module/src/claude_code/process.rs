@@ -100,7 +100,10 @@ pub fn write_run_selection(folder: &Path, selection: &Value) -> std::io::Result<
 /// Write `bytes` to `path`, readable and writable by this user alone.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    #[cfg(unix)]
     let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    let mut options = broca_owner_only::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
@@ -111,7 +114,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         file.write_all(bytes)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     options.open(path)?.write_all(bytes)
 }
 
@@ -298,7 +301,13 @@ pub fn prepare_folder(folder: &Path) -> std::io::Result<()> {
         folder.join("tmp"),
         config_dir(folder),
     ] {
+        #[cfg(unix)]
         std::fs::create_dir_all(&dir)?;
+        #[cfg(windows)]
+        {
+            broca_owner_only::create_dir_all(&dir)?;
+            broca_owner_only::repair(&dir)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -530,7 +539,10 @@ pub(crate) fn record_launch(
     let partial = folder.join(format!(".launch-identity.json.{}", std::process::id()));
     {
         use std::io::Write;
+        #[cfg(unix)]
         let mut options = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        let mut options = broca_owner_only::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
         {
@@ -542,7 +554,7 @@ pub(crate) fn record_launch(
         file.sync_all()?;
     }
     std::fs::rename(&partial, &path)?;
-    std::fs::File::open(folder)?.sync_all()
+    thalamus_harness::files::sync_dir(folder)
 }
 
 /// The session's last launched Claude Code, as [`start`] recorded it: `None` when no

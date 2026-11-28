@@ -119,6 +119,7 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Authorization"] }
 
 [dev-dependencies]
 # The contract's published session_ref vectors, which head-backup stream names

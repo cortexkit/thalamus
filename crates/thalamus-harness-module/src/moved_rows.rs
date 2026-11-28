@@ -220,7 +220,12 @@ fn check_copy(input: impl BufRead, mut out: impl Write) -> Result<Checked, Strin
 /// rows file already waiting for the session, or one already taken in, is never replaced.
 fn install(dir: &Path, session: &str, from: &Path) -> Result<(PathBuf, Checked), String> {
     let path = file(dir, session)?;
+    #[cfg(unix)]
     std::fs::create_dir_all(dir).map_err(|error| format!("creating {}: {error}", dir.display()))?;
+    #[cfg(windows)]
+    broca_owner_only::create_dir_all(dir)
+        .and_then(|()| broca_owner_only::repair(dir))
+        .map_err(|error| format!("creating private directory {}: {error}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -236,7 +241,10 @@ fn install(dir: &Path, session: &str, from: &Path) -> Result<(PathBuf, Checked),
     let input = std::fs::File::open(from)
         .map_err(|error| format!("reading {}: {error}", from.display()))?;
     let staged = dir.join(format!(".{session}.jsonl.{}", std::process::id()));
+    #[cfg(unix)]
     let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    let mut options = broca_owner_only::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {

@@ -12,6 +12,59 @@ use std::time::Duration;
 const CONDITION_LISTING: &str =
     include_str!("../../test-vectors/claustrum-login-conditions-v1/surfaces.json");
 
+#[cfg(windows)]
+#[tokio::test]
+async fn two_plugins_can_round_trip_the_existing_vault_protocol_over_the_pipe() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    broca_owner_only::create_dir(&data).unwrap();
+    let token = "pretend-relay-token";
+    let relay = Relay::start_wait(&data, StandIn::new(), token.into())
+        .await
+        .unwrap();
+    let launch = relay.launch();
+    assert!(!format!("{launch:?}").contains(&launch.address));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut clients = Vec::new();
+        for &(plugin, share) in SHARES.iter().take(2) {
+            let mut client = BufReader::new(ClientOptions::new().open(&launch.address).unwrap());
+            let hello = json!({"token": token, "plugin": plugin});
+            client
+                .write_all(format!("{hello}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"ready": true})
+            );
+            client
+                .write_all(b"{\"id\":1,\"op\":\"credential.list_scoped\",\"params\":{}}\n")
+                .await
+                .unwrap();
+            line.clear();
+            client.read_line(&mut line).await.unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], 1);
+            let actual: Vec<_> = reply["reply"]["result"]["credentials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(actual.as_slice(), share);
+            clients.push(client);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn claustrum_login_condition_vectors_match_the_published_checksums() {
     use sha2::{Digest, Sha256};

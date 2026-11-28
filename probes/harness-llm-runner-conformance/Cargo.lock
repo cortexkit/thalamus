@@ -2476,6 +2476,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2483,6 +2484,7 @@ name = "thalamus-harness-opencode"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "broca-owner-only",
  "bytes",
  "http-body-util",
  "hyper",
@@ -2501,6 +2503,7 @@ name = "thalamus-harness-pi"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "broca-owner-only",
  "libc",
  "rand 0.8.7",
  "serde",

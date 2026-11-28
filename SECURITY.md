@@ -94,10 +94,14 @@ of its own:
 
 The vault relay is not a loopback endpoint. It is a Unix domain socket,
 `vault-relay/relay.sock` in the module's data folder, whose folder is owner-only (0700)
-and socket 0600; on Windows it is a named pipe that refuses remote clients. A
-connection must name the relay token first, and one naming another token is closed
-without an answer. The plugins in the OpenCode 2 server and in Pi read the relay's
-address and token from their launch environment and remove both.
+and socket 0600; on Windows it is a named pipe that grants access only to the current
+user's security identifier (SID) and refuses remote clients. A connection must name the
+relay token first; one naming another token is closed without an answer. The plugins in
+the OpenCode 2 server and in Pi read the relay's address and token from their launch
+environment and remove both.
+
+On Windows a plugin cannot verify the relay's owner before it sends its token. A local
+user who learns the pipe name may be able to impersonate the relay while it is down.
 
 The holders, the gateway, the MCP server and the vault relay compare tokens and keys in
 constant time: one of the wrong length is refused at once, and one of the right length

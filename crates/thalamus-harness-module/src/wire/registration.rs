@@ -52,6 +52,7 @@ impl Claims {
         }
     }
 
+    #[cfg(not(windows))]
     pub(super) fn replace(&self, tx: mpsc::Sender<Frame>) {
         *self.connection.lock().unwrap_or_else(|p| p.into_inner()) = Some(Connection {
             tx,

@@ -105,7 +105,10 @@ fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let temporary = path.with_extension(format!("tmp-{:016x}", rand::random::<u64>()));
     let result = (|| {
+        #[cfg(unix)]
         let mut options = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        let mut options = broca_owner_only::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         {

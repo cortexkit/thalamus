@@ -4,8 +4,11 @@ use crate::billing_roots::{self, ResolveError, Source, DELETE_AFTER_MS, OVERDUE_
 use crate::runner::host::{Launch, PrivateHostPaths};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{DirBuilder, OpenOptions};
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -212,13 +215,19 @@ impl Billing {
         if root.session.as_deref() != Some(session) || !self.check_path(&root.path)? {
             return Err("Pi's prompt does not match an active billing folder".into());
         }
-        match OpenOptions::new()
+        #[cfg(unix)]
+        let mark = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(root.path.join(PROMPT))
-        {
+            .open(root.path.join(PROMPT));
+        #[cfg(windows)]
+        let mark = broca_owner_only::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.path.join(PROMPT));
+        match mark {
             Ok(file) => {
                 file.sync_all()
                     .and_then(|()| billing_roots::sync_directory(&root.path))
@@ -505,6 +514,7 @@ fn missing(path: &Path) -> bool {
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
 pub(super) fn private_dir(path: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => Ok(()),
@@ -513,6 +523,17 @@ pub(super) fn private_dir(path: &Path) -> io::Result<()> {
                 && fs::symlink_metadata(path)?.is_dir() =>
         {
             Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn private_dir(path: &Path) -> io::Result<()> {
+    match broca_owner_only::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            broca_owner_only::validate_inheritable_directory(path)
         }
         Err(error) => Err(error),
     }

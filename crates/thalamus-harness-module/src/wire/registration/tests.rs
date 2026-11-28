@@ -169,7 +169,9 @@ async fn hello_ack_must_match_the_registration_version_and_correlation() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registration_is_ready_before_consumers_and_remains_readable_while_minting() {
-    use subc_os::registration_channel::{registration_socketpair, ChildDescriptorSlots};
+    use subc_os::registration_channel::{
+        registration_socketpair, ChildDescriptorSlots, DAEMON_PID_ENV, REGISTRATION_FD_ENV,
+    };
     use subc_transport::{ConnectionInfo, Endpoint};
     let root = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -200,8 +202,8 @@ async fn registration_is_ready_before_consumers_and_remains_readable_while_minti
         ])
         .env("THALAMUS_TEST_REGISTRATION_CONNECTION", &path)
         .env("SUBC_MODULE_ID", crate::MODULE_ID)
-        .env("SUBC_REGISTRATION_FD", registration_env)
-        .env("SUBC_DAEMON_PID", std::process::id().to_string())
+        .env(REGISTRATION_FD_ENV, registration_env)
+        .env(DAEMON_PID_ENV, std::process::id().to_string())
         .env_remove("SUBC_LAUNCH_NONCE")
         .env_remove("SUBC_LAUNCH_NONCE_FD")
         .stdout(std::process::Stdio::piped())

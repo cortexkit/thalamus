@@ -233,7 +233,7 @@ impl Store {
                     let started = std::time::Instant::now();
                     let directory = temporary.parent().expect("billing temporary directory");
                     std::fs::rename(temporary, directory.join("roots.json"))
-                        .and_then(|()| std::fs::File::open(directory)?.sync_all())
+                        .and_then(|()| thalamus_harness::files::sync_dir(directory))
                         .map_err(|error| {
                             rusqlite::Error::ToSqlConversionFailure(Box::new(error))
                         })?;

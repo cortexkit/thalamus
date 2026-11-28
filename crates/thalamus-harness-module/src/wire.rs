@@ -1039,7 +1039,11 @@ async fn run_inner(
     authenticate_client(&mut stream, &connection, Duration::from_secs(2)).await?;
     let hello_nonce = nonce.as_ref().filter(|_| !registered_channel);
     let manifest = manifest(hello_nonce.map(|nonce| nonce.source()));
-    let ack = handshake_manifest(&mut stream, hello_nonce, manifest.clone(), None).await.inspect_err(|_| {
+    #[cfg(not(windows))]
+    let hello_manifest = manifest.clone();
+    #[cfg(windows)]
+    let hello_manifest = manifest;
+    let ack = handshake_manifest(&mut stream, hello_nonce, hello_manifest, None).await.inspect_err(|_| {
         tracing::error!(target: "control", reason = "module_handshake_failed", "daemon handshake failed");
     })?;
     if upgrade::LIVE_UPGRADE && ack.resume_token.is_none() {
@@ -1054,7 +1058,9 @@ async fn run_inner(
     let root = module_data_root(&storage_descriptor(&ack)?)?;
     let deployment = crate::config::config_path(&root);
     let mut control = upgrade::Control::new(
+        #[cfg(not(windows))]
         &connection_file_path,
+        #[cfg(not(windows))]
         manifest,
         &deployment,
         &user_path,
@@ -1063,6 +1069,7 @@ async fn run_inner(
         health.clone(),
         drain.clone(),
         serving.clone(),
+        #[cfg(not(windows))]
         signal.clone(),
         registered_channel,
     )?;
@@ -1950,6 +1957,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
         drain,
         claims,
         config_replies,
+        #[cfg(not(windows))]
         None,
     )
     .await
@@ -1964,7 +1972,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
     drain: &crate::drain::Drain,
     claims: Option<Arc<registration::Claims>>,
     config_replies: Option<&config_gate::Replies>,
-    upgrade: Option<&upgrade::Notice>,
+    #[cfg(not(windows))] upgrade: Option<&upgrade::Notice>,
 ) -> Result<(), Error> {
     let _close_claims = registration::CloseClaims(claims.clone());
     let mut subscriptions =
@@ -1998,6 +2006,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     end_subscriptions(&mut subscriptions, key);
                 }
                 FrameType::Push if frame.header.channel == 0 => {
+                    #[cfg(not(windows))]
                     if let Some(upgrade) = upgrade {
                         if let Ok(subc_protocol::session::ModuleControlCommand::Upgrading { reconnect_by_ms }) =
                             serde_json::from_slice(&frame.body)

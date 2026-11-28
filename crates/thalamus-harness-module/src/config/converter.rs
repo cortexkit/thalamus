@@ -145,9 +145,9 @@ fn publish(path: &Path, bytes: &[u8], how: Publish<'_>) -> Result<(), FileProble
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir).map_err(|_| failure(path, "cannot create conversion directory"))?;
-    // tempfile uses exclusive creation and owner-only permissions on Unix. Publishing
-    // from the same directory avoids crossing filesystems and exposing partial writes.
-    let mut temp = tempfile::NamedTempFile::new_in(dir)
+    // Publishing from the same directory avoids crossing filesystems and exposing
+    // partial writes.
+    let mut temp = crate::private_fs::temp_file_in(dir)
         .map_err(|_| failure(path, "cannot stage conversion file"))?;
     temp.write_all(bytes)
         .and_then(|()| temp.as_file().sync_all())

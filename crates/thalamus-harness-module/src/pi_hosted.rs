@@ -308,7 +308,10 @@ const LISTING_LOCK: &str = ".listing.lock";
 /// threads of this one alike.
 fn lock_listing(folder: &Path) -> Result<std::fs::File, String> {
     let path = folder.join(LISTING_LOCK);
+    #[cfg(unix)]
     let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    let mut options = broca_owner_only::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
@@ -329,8 +332,13 @@ fn lock_listing(folder: &Path) -> Result<std::fs::File, String> {
 fn put(folder: &Path, record: &HeadRecord) -> Result<PathBuf, String> {
     use std::io::Write;
     let path = record_path(folder, &record.name)?;
+    #[cfg(unix)]
     std::fs::create_dir_all(folder)
         .map_err(|error| format!("creating {}: {error}", folder.display()))?;
+    #[cfg(windows)]
+    broca_owner_only::create_dir_all(folder)
+        .and_then(|()| broca_owner_only::repair(folder))
+        .map_err(|error| format!("creating private directory {}: {error}", folder.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -357,7 +365,10 @@ fn put(folder: &Path, record: &HeadRecord) -> Result<PathBuf, String> {
     }
     let bytes = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
     let staged = folder.join(format!(".{}.json.{}", record.name, std::process::id()));
+    #[cfg(unix)]
     let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    let mut options = broca_owner_only::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {

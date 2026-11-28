@@ -149,7 +149,13 @@ const SHARED_STORE: &str = "opencode2-server/data/opencode";
 /// The folder the published roots file lives in, created owner-only on first use.
 fn sessions_directory(root: &Path) -> std::io::Result<PathBuf> {
     let directory = root.join("opencode-sessions");
+    #[cfg(unix)]
     std::fs::create_dir_all(&directory)?;
+    #[cfg(windows)]
+    {
+        broca_owner_only::create_dir_all(&directory)?;
+        broca_owner_only::repair(&directory)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -524,7 +530,10 @@ impl Billing {
             .directory
             .join(format!(".roots-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| -> Result<(), Error> {
+            #[cfg(unix)]
             let mut options = std::fs::OpenOptions::new();
+            #[cfg(windows)]
+            let mut options = broca_owner_only::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
             {

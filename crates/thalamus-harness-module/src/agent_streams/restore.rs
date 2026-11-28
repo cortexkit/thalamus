@@ -680,7 +680,7 @@ fn write_journal(
     std::fs::create_dir_all(parent)?;
     // Stage beside the destination so readers can't open a partial journal.
     // The temporary file is private, and publication must not replace an existing file.
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    let mut staged = crate::private_fs::temp_file_in(parent)?;
     write(staged.as_file_mut())?;
     staged.as_file().sync_all()?;
     staged.persist_noclobber(path)?;

@@ -78,6 +78,7 @@ fn import_folder_in(home: &str) -> Result<PathBuf, String> {
 
 /// The import folder, created owner-only when missing. A folder that exists is Broca's
 /// and is left as it is.
+#[cfg(unix)]
 fn ensure_folder(folder: &Path) -> Result<(), String> {
     if folder.is_dir() {
         return Ok(());
@@ -91,6 +92,15 @@ fn ensure_folder(folder: &Path) -> Result<(), String> {
     }
     builder
         .create(folder)
+        .map_err(|error| format!("creating {}: {error}", folder.display()))
+}
+
+#[cfg(windows)]
+fn ensure_folder(folder: &Path) -> Result<(), String> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    broca_owner_only::create_dir_all(folder)
         .map_err(|error| format!("creating {}: {error}", folder.display()))
 }
 
@@ -152,7 +162,10 @@ pub struct ExportFile {
 impl ExportFile {
     fn stage(folder: &Path, name: &str) -> std::io::Result<Self> {
         let staged = folder.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        #[cfg(unix)]
         let mut options = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        let mut options = broca_owner_only::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         {

@@ -421,7 +421,8 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
   let closed = false;
 
   function open(): Link {
-    const socket = connect(address);
+    // The relay supplies a Unix socket path or a Windows named pipe, never TCP.
+    const socket = connect({ path: address });
     const pending = new Map<number, Pending>();
     const streams = new Map<number, Streaming>();
     let buffered = "";

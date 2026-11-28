@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use subc_os::registration_channel::{DAEMON_PID_ENV, REGISTRATION_FD_ENV, REGISTRATION_PIPE_ENV};
 
 /// Where a module process started by [`run_module`] writes its report.
 const REPORT_ENV: &str = "THALAMUS_TEST_IDENTITY_REPORT";
@@ -166,8 +167,8 @@ fn run_module(test: &str) -> (Value, Vec<String>) {
         ])
         .env(REPORT_ENV, &report)
         .env("SUBC_MODULE_ID", crate::MODULE_ID)
-        .env("SUBC_REGISTRATION_FD", registration_env)
-        .env("SUBC_DAEMON_PID", std::process::id().to_string())
+        .env(REGISTRATION_FD_ENV, registration_env)
+        .env(DAEMON_PID_ENV, std::process::id().to_string())
         .env("SUBC_LAUNCH_NONCE_FD", &handed)
         .env("SUBC_LAUNCH_NONCE", NONCE)
         .env("SUBC_CONNECTION_FILE", "/run/subc/connection.json")
@@ -219,7 +220,11 @@ fn assert_holds_no_identity(report: &Value, targets: &[String], relay: bool) {
     }
     for ancestor in report["ancestors"].as_array().into_iter().flatten() {
         let environment = ancestor["environment"].as_object().unwrap();
-        for name in ["SUBC_REGISTRATION_FD", "SUBC_LAUNCH_NONCE_FD"] {
+        for name in [
+            REGISTRATION_FD_ENV,
+            REGISTRATION_PIPE_ENV,
+            "SUBC_LAUNCH_NONCE_FD",
+        ] {
             assert!(
                 !environment.contains_key(name),
                 "a holder/keeper inherited {name}"

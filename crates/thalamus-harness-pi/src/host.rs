@@ -1786,7 +1786,7 @@ pub fn delete_session_history(session_dir: &Path, session_id: &str) -> Result<bo
             deleted = true;
         }
     }
-    fs::File::open(session_dir)?.sync_all()?;
+    thalamus_harness::files::sync_dir(session_dir)?;
     Ok(deleted)
 }
 
@@ -1796,6 +1796,7 @@ fn random_hex(bytes: usize) -> String {
     buffer.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(unix)]
 pub(crate) fn private_dir(path: &Path) -> Result<(), HostError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     fs::create_dir_all(path)?;
@@ -1812,12 +1813,28 @@ pub(crate) fn private_dir(path: &Path) -> Result<(), HostError> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn private_dir(path: &Path) -> Result<(), HostError> {
+    broca_owner_only::create_dir_all(path)?;
+    broca_owner_only::repair(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
 fn private_file(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn private_file(path: &Path) -> io::Result<fs::File> {
+    broca_owner_only::OpenOptions::new()
+        .write(true)
+        .create_new(true)
         .open(path)
 }
 
@@ -1836,14 +1853,14 @@ fn persist_record(path: &Path, record: &HostRecord) -> Result<(), HostError> {
     file.write_all(b"\n")?;
     file.sync_all()?;
     fs::rename(&temporary, path)?;
-    fs::File::open(path.parent().unwrap())?.sync_all()?;
+    thalamus_harness::files::sync_dir(path.parent().unwrap())?;
     Ok(())
 }
 
 fn remove_record(path: &Path) -> Result<(), HostError> {
     match fs::remove_file(path) {
         Ok(()) => {
-            fs::File::open(path.parent().unwrap())?.sync_all()?;
+            thalamus_harness::files::sync_dir(path.parent().unwrap())?;
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

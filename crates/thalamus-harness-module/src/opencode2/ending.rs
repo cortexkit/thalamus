@@ -64,7 +64,7 @@ pub(crate) fn clear(path: &Path, holder: &ProcessIdentity) -> io::Result<()> {
     if read(path)?.is_some_and(|ending| ending.holder == *holder) {
         std::fs::remove_file(path)?;
         if let Some(dir) = path.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
+            thalamus_harness::files::sync_dir(dir)?;
         }
     }
     Ok(())

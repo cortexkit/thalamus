@@ -5,7 +5,7 @@
 use std::{fs::File, io, path::Path};
 
 /// Move `from` to `to` only if nothing is at `to` yet; `Ok(false)` when something is.
-/// Both paths must be on the same volume.
+/// Both paths must be on the same volume. Windows also supports directory moves.
 ///
 /// On Unix this links `to` to the file and then removes `from`: link(2) never
 /// replaces an existing name and exists on every Unix, unlike a no-replace rename
@@ -34,15 +34,32 @@ pub fn move_new(from: &Path, to: &Path) -> io::Result<bool> {
 /// Windows. A replacement created while the original still exists has a different
 /// identity; once a file is deleted its number may be reused.
 pub fn identity(file: &File) -> io::Result<u64> {
+    Ok(volume_identity(file)?.1)
+}
+
+/// Identity of the open file: `(device, inode)` on Unix, or `(volume serial,
+/// file index)` on Windows. Include the volume when comparing files from different paths.
+pub fn volume_identity(file: &File) -> io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(file.metadata()?.ino())
+        let metadata = file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
     }
     #[cfg(windows)]
     {
-        windows::file_index(file)
+        windows::volume_identity(file)
     }
+}
+
+/// Flush a directory entry change where the OS supports it. On Windows only the
+/// file contents can be flushed; this does not promise rename durability there.
+pub fn sync_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(windows)]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -108,14 +125,17 @@ mod windows {
         }
     }
 
-    pub(super) fn file_index(file: &File) -> io::Result<u64> {
+    pub(super) fn volume_identity(file: &File) -> io::Result<(u64, u64)> {
         let mut info = ByHandleFileInformation::default();
         // SAFETY: the handle is open for the call and `info` is writable storage with
         // the structure's exact layout.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok((u64::from(info.index_high) << 32) | u64::from(info.index_low))
+        Ok((
+            u64::from(info.volume_serial),
+            (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+        ))
     }
 }
 
@@ -143,14 +163,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (from, to) = (dir.path().join("from"), dir.path().join("to"));
         std::fs::write(&from, b"x").unwrap();
-        let before = identity(&File::open(&from).unwrap()).unwrap();
+        let before = volume_identity(&File::open(&from).unwrap()).unwrap();
         assert!(move_new(&from, &to).unwrap());
-        assert_eq!(identity(&File::open(&to).unwrap()).unwrap(), before);
+        let moved = File::open(&to).unwrap();
+        assert_eq!(volume_identity(&moved).unwrap(), before);
+        assert_eq!(identity(&moved).unwrap(), before.1);
+        drop(moved);
         let replacement = dir.path().join("replacement");
         std::fs::write(&replacement, b"x").unwrap();
         // Created while the moved file still exists, so it can't reuse its identity.
         std::fs::remove_file(&to).unwrap();
         std::fs::rename(&replacement, &to).unwrap();
-        assert_ne!(identity(&File::open(&to).unwrap()).unwrap(), before);
+        let replacement = volume_identity(&File::open(&to).unwrap()).unwrap();
+        assert_eq!(replacement.0, before.0);
+        assert_ne!(replacement.1, before.1);
     }
 }

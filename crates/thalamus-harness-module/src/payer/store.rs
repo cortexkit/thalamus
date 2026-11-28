@@ -75,7 +75,13 @@ pub(crate) fn path(module_root: &Path) -> std::path::PathBuf {
 /// again from the lowest `seq` instead of skipping the rows the copy reuses numbers for.
 pub(crate) fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Error> {
     let directory = path.parent().ok_or("payer store path has no parent")?;
+    #[cfg(unix)]
     std::fs::create_dir_all(directory)?;
+    #[cfg(windows)]
+    {
+        broca_owner_only::create_dir_all(directory)?;
+        broca_owner_only::repair(directory)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

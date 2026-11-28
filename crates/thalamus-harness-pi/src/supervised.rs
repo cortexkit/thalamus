@@ -345,6 +345,7 @@ fn validate_header(path: &Path, binding: &PiSessionBinding) -> Result<(), Error>
 
 fn persist_binding(binding: &PiSessionBinding) -> Result<(), Error> {
     let temporary = binding.private_state_root.join("binding.pending");
+    #[cfg(unix)]
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -352,11 +353,17 @@ fn persist_binding(binding: &PiSessionBinding) -> Result<(), Error> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temporary)?;
+    #[cfg(windows)]
+    let mut file = broca_owner_only::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&temporary)?;
     serde_json::to_writer(&mut file, binding).map_err(|_| Error::Refused("binding_serialize"))?;
     file.write_all(b"\n")?;
     file.sync_all()?;
     fs::rename(temporary, binding.private_state_root.join("binding.json"))?;
-    File::open(&binding.private_state_root)?.sync_all()?;
+    thalamus_harness::files::sync_dir(&binding.private_state_root)?;
     Ok(())
 }
 

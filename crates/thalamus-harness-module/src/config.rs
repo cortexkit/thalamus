@@ -286,6 +286,7 @@ pub(crate) struct LaunchConfig {
 }
 
 impl LaunchConfig {
+    #[cfg(not(windows))]
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
         self.settings == other.settings
             && self.opencode2 == other.opencode2

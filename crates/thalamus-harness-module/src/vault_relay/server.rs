@@ -2,15 +2,14 @@
 //!
 //! The channel is a Unix domain socket, `vault-relay/relay.sock` in the module's data
 //! folder: the folder is made owner-only (0700) and the socket 0600, so only this user
-//! can connect. On Windows it is a named pipe that refuses remote clients; a pipe's
-//! default security grants write access only to its creator, administrators and the
-//! system, and read access alone can't say the token. Never loopback TCP.
+//! can connect. On Windows it is a named pipe that admits only the current user's SID
+//! and refuses remote clients. Never loopback TCP.
 //!
 //! A connection must name the start's token first, compared in constant time; a
 //! connection naming another is closed without an answer. A start makes a new token,
 //! kept in Claustrum as `vault-relay.token`, unless some holder record is not proven Gone:
 //! that holder's host carries the token in its launch environment, so the start takes
-//! the kept one again (on Windows, every start makes a new one). The token and the
+//! the kept one again. The token and the
 //! socket's address reach a host only through its launch environment.
 //!
 //! The protocol is one JSON object per line. A connection opens with
@@ -37,6 +36,8 @@
 use super::fanout::{Ending, Event, Fanout, Subscription};
 use super::share::{Plugin, Row};
 use super::vault::{Failure, Service, Vault};
+#[cfg(windows)]
+use super::windows::Endpoint;
 use super::Launch;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -1079,48 +1080,63 @@ impl Relay {
     /// Open the relay's channel for this start, in the data folder `data`, answering
     /// from `vault`. The socket's path is the same on every start, and so is the token
     /// while some held host may still run ([`start_token`]).
+    #[cfg(unix)]
     pub fn start(data: &Path, vault: Arc<dyn Vault>, token: String) -> Result<Self, crate::Error> {
         let shared = Shared::new(vault);
         let token: Arc<str> = token.into();
-        #[cfg(unix)]
-        {
-            let (listener, socket) = bind(data)?;
-            let accept = tokio::spawn(accept_unix(listener, shared.clone(), token.clone()));
-            Ok(Self {
-                launch: Launch {
-                    address: socket.to_string_lossy().into_owned(),
-                    token: token.to_string(),
-                },
-                shared,
-                accept,
-                socket,
-            })
-        }
-        #[cfg(windows)]
-        {
-            let _ = data;
-            let name = format!(
-                r"\\.\pipe\thalamus-harness-vault-relay-{}",
-                &crate::holder::secret::random_hex(16)
-            );
-            let first = tokio::net::windows::named_pipe::ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&name)?;
-            let accept = tokio::spawn(accept_pipe(
-                first,
-                name.clone(),
-                shared.clone(),
-                token.clone(),
-            ));
-            Ok(Self {
-                launch: Launch {
-                    address: name,
-                    token: token.to_string(),
-                },
-                shared,
-                accept,
-            })
+        let (listener, socket) = bind(data)?;
+        let accept = tokio::spawn(accept_unix(listener, shared.clone(), token.clone()));
+        Ok(Self {
+            launch: Launch {
+                address: socket.to_string_lossy().into_owned(),
+                token: token.to_string(),
+            },
+            shared,
+            accept,
+            socket,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn start_wait(
+        data: &Path,
+        vault: Arc<dyn Vault>,
+        token: String,
+    ) -> Result<Self, crate::Error> {
+        let endpoint = Endpoint::new(data)?;
+        let first = endpoint.claim().await?;
+        Ok(Self::start_pipe(endpoint, first, vault, token))
+    }
+
+    #[cfg(all(windows, test))]
+    pub fn start(data: &Path, vault: Arc<dyn Vault>, token: String) -> Result<Self, crate::Error> {
+        let endpoint = Endpoint::new(data)?;
+        let first = endpoint.create(true)?;
+        Ok(Self::start_pipe(endpoint, first, vault, token))
+    }
+
+    #[cfg(windows)]
+    fn start_pipe(
+        endpoint: Endpoint,
+        first: tokio::net::windows::named_pipe::NamedPipeServer,
+        vault: Arc<dyn Vault>,
+        token: String,
+    ) -> Self {
+        let shared = Shared::new(vault);
+        let launch = Launch {
+            address: endpoint.name.clone(),
+            token,
+        };
+        let accept = tokio::spawn(accept_pipe(
+            first,
+            endpoint,
+            shared.clone(),
+            Arc::from(launch.token.as_str()),
+        ));
+        Self {
+            launch,
+            shared,
+            accept,
         }
     }
 
@@ -1223,22 +1239,21 @@ async fn accept_unix(listener: tokio::net::UnixListener, shared: Arc<Shared>, to
 #[cfg(windows)]
 async fn accept_pipe(
     mut server: tokio::net::windows::named_pipe::NamedPipeServer,
-    name: String,
+    endpoint: Endpoint,
     shared: Arc<Shared>,
     token: Arc<str>,
 ) {
-    use tokio::net::windows::named_pipe::ServerOptions;
     let mut connections = tokio::task::JoinSet::new();
     loop {
         if let Err(error) = server.connect().await {
             tracing::warn!(target: "vault_relay", %error, "the vault relay could not take a connection");
+            // A client that closes before ConnectNamedPipe can leave the instance in a
+            // closing state. Reset it without releasing our claim on the name.
+            let _ = server.disconnect();
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
-        let next = match ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(&name)
-        {
+        let next = match endpoint.create(false) {
             Ok(next) => next,
             Err(error) => {
                 tracing::error!(target: "vault_relay", %error, "the vault relay could not open its next pipe instance; it stops taking connections");

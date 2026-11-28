@@ -1,21 +1,28 @@
 //! One control connection, and the bounded resume of an announced replacement.
 use super::*;
-use crate::{config::LaunchConfig, drain::Drain, runner::daemon_upgrade::Upgrade};
+#[cfg(not(windows))]
+use crate::runner::daemon_upgrade::Upgrade;
+use crate::{config::LaunchConfig, drain::Drain};
 use std::{future::Future, path::Path};
 use subc_client_rs::ModuleStream;
-use tokio::{sync::watch, task::JoinHandle, time::Instant};
+#[cfg(not(windows))]
+use tokio::time::Instant;
+use tokio::{sync::watch, task::JoinHandle};
 
 pub(super) const LIVE_UPGRADE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+#[cfg(not(windows))]
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
+#[cfg(not(windows))]
 pub(super) struct Notice {
     signal: Arc<Upgrade>,
     deadline: std::sync::OnceLock<Instant>,
 }
 
+#[cfg(not(windows))]
 impl Notice {
     fn new(signal: Arc<Upgrade>) -> Self {
         Self {
@@ -45,6 +52,7 @@ pub(super) struct Connection {
     pub tx: mpsc::Sender<Frame>,
     pub replies: Arc<config_gate::Replies>,
     pub task: JoinHandle<Result<(), Error>>,
+    #[cfg(not(windows))]
     notice: Arc<Notice>,
 }
 
@@ -57,7 +65,7 @@ impl Connection {
         serving: watch::Receiver<Serving>,
         drain: Arc<Drain>,
         claims: Option<Arc<registration::Claims>>,
-        signal: Arc<Upgrade>,
+        #[cfg(not(windows))] signal: Arc<Upgrade>,
         tx: mpsc::Sender<Frame>,
         mut rx: mpsc::Receiver<Frame>,
     ) -> Result<Self, Error> {
@@ -68,13 +76,20 @@ impl Connection {
         #[cfg(not(all(feature = "runner-crash-hooks", debug_assertions, unix)))]
         let mut reader = reader;
         let replies = Arc::new(config_gate::Replies::default());
+        #[cfg(not(windows))]
         let notice = Arc::new(Notice::new(signal));
         let task = tokio::spawn({
-            let (tx, replies, notice) = (tx.clone(), replies.clone(), notice.clone());
+            let (tx, replies) = (tx.clone(), replies.clone());
+            #[cfg(not(windows))]
+            let notice = notice.clone();
             async move {
                 let result = tokio::select! {
                     biased;
-                    result = serve_control(&mut reader, &tx, health.clone(), serving, &drain, claims.clone(), Some(&replies), LIVE_UPGRADE.then_some(&*notice)) => result,
+                     result = serve_control(
+                         &mut reader, &tx, health.clone(), serving, &drain, claims.clone(), Some(&replies),
+                         #[cfg(not(windows))]
+                         LIVE_UPGRADE.then_some(&*notice),
+                     ) => result,
                     result = async {
                         while let Some(frame) = rx.recv().await {
                             tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame)).await??;
@@ -95,10 +110,12 @@ impl Connection {
             tx,
             replies,
             task,
+            #[cfg(not(windows))]
             notice,
         })
     }
 
+    #[cfg(not(windows))]
     pub(super) fn reconnect_by(&self) -> Option<Instant> {
         self.notice.deadline()
     }
@@ -128,6 +145,7 @@ async fn load_settings(
     }
 }
 
+#[cfg(not(windows))]
 pub(super) async fn resume(
     path: &Path,
     manifest: &ModuleManifest,
@@ -160,6 +178,7 @@ pub(super) async fn resume(
     }
 }
 
+#[cfg(not(windows))]
 async fn resume_attempt(
     path: &Path,
     manifest: ModuleManifest,
@@ -181,7 +200,7 @@ async fn connect_local(path: &Path) -> Result<Box<dyn ModuleStream>, Error> {
     Ok(Box::new(stream))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 async fn connect_local(_path: &Path) -> Result<Box<dyn ModuleStream>, Error> {
     Err("this platform does not support a local resume connection".into())
 }
@@ -193,14 +212,20 @@ pub(super) struct End {
 }
 
 pub(super) struct Control<'a> {
+    #[cfg(not(windows))]
     path: &'a Path,
+    #[cfg(not(windows))]
     manifest: ModuleManifest,
     deployment: &'a Path,
     user: &'a Path,
     health: Arc<Health>,
+    #[cfg(not(windows))]
     drain: Arc<Drain>,
+    #[cfg(not(windows))]
     serving: watch::Sender<Serving>,
+    #[cfg(not(windows))]
     claims: Option<Arc<registration::Claims>>,
+    #[cfg(not(windows))]
     signal: Arc<Upgrade>,
     ack: ModuleHelloAckBody,
     wire: Connection,
@@ -210,8 +235,8 @@ pub(super) struct Control<'a> {
 impl<'a> Control<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        path: &'a Path,
-        manifest: ModuleManifest,
+        #[cfg(not(windows))] path: &'a Path,
+        #[cfg(not(windows))] manifest: ModuleManifest,
         deployment: &'a Path,
         user: &'a Path,
         stream: Box<dyn ModuleStream>,
@@ -219,7 +244,7 @@ impl<'a> Control<'a> {
         health: Arc<Health>,
         drain: Arc<Drain>,
         serving: watch::Sender<Serving>,
-        signal: Arc<Upgrade>,
+        #[cfg(not(windows))] signal: Arc<Upgrade>,
         adopted: bool,
     ) -> Result<Self, Error> {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
@@ -237,21 +262,28 @@ impl<'a> Control<'a> {
             &ack,
             health.clone(),
             serving.subscribe(),
-            drain.clone(),
+            Arc::clone(&drain),
             claims.clone(),
+            #[cfg(not(windows))]
             signal.clone(),
             tx,
             rx,
         )?;
         Ok(Self {
+            #[cfg(not(windows))]
             path,
+            #[cfg(not(windows))]
             manifest,
             deployment,
             user,
             health,
+            #[cfg(not(windows))]
             drain,
+            #[cfg(not(windows))]
             serving,
+            #[cfg(not(windows))]
             claims,
+            #[cfg(not(windows))]
             signal,
             ack,
             wire,
@@ -327,6 +359,21 @@ impl<'a> Control<'a> {
         }
     }
 
+    #[cfg(windows)]
+    async fn after_end(
+        &mut self,
+        ended: Result<Result<(), Error>, tokio::task::JoinError>,
+        _settings: Option<(&LaunchConfig, Option<bool>)>,
+    ) -> Result<(), End> {
+        // The daemon replaces the module process on Windows, not just its wire.
+        self.health.connected(false);
+        Err(End {
+            result: ended.map_err(Error::from).and_then(|result| result),
+            restart: false,
+        })
+    }
+
+    #[cfg(not(windows))]
     async fn after_end(
         &mut self,
         ended: Result<Result<(), Error>, tokio::task::JoinError>,
@@ -362,6 +409,7 @@ impl<'a> Control<'a> {
         Ok(())
     }
 
+    #[cfg(not(windows))]
     async fn reopen(
         &mut self,
         deadline: Instant,

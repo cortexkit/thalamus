@@ -25,8 +25,8 @@ pub(crate) fn test_scratch_dir(label: &str) -> std::path::PathBuf {
             .mode(0o700)
             .create(&root);
     }
-    #[cfg(not(unix))]
-    let _ = std::fs::create_dir_all(&root);
+    #[cfg(windows)]
+    broca_owner_only::create_dir_all(&root).unwrap();
     root.join(format!(
         "{label}-{}-{}",
         std::process::id(),

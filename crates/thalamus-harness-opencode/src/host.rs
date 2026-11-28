@@ -1939,6 +1939,7 @@ fn serve_arguments(port: u16) -> Vec<String> {
     .collect()
 }
 
+#[cfg(unix)]
 fn private_dir(path: &Path) -> Result<(), HostError> {
     fs::create_dir_all(path)?;
     let metadata = fs::symlink_metadata(path)?;
@@ -1947,7 +1948,6 @@ fn private_dir(path: &Path) -> Result<(), HostError> {
             "directory is not a real directory".into(),
         ));
     }
-    #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if metadata.uid() != current_uid()? {
@@ -1958,8 +1958,18 @@ fn private_dir(path: &Path) -> Result<(), HostError> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn private_dir(path: &Path) -> Result<(), HostError> {
+    broca_owner_only::create_dir_all(path)?;
+    broca_owner_only::repair(path)?;
+    Ok(())
+}
+
 fn private_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
     let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    let mut options = broca_owner_only::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -1977,14 +1987,14 @@ fn persist_record(path: &Path, record: &HostRecord) -> Result<(), HostError> {
     file.write_all(b"\n")?;
     file.sync_all()?;
     fs::rename(&temporary, path)?;
-    fs::File::open(path.parent().unwrap())?.sync_all()?;
+    thalamus_harness::files::sync_dir(path.parent().unwrap())?;
     Ok(())
 }
 
 fn remove_record(path: &Path) -> Result<(), HostError> {
     match fs::remove_file(path) {
         Ok(()) => {
-            fs::File::open(path.parent().unwrap())?.sync_all()?;
+            thalamus_harness::files::sync_dir(path.parent().unwrap())?;
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
