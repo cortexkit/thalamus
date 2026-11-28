@@ -1,0 +1,240 @@
+"""Package and verify Thalamus's installer assets on the release runners."""
+
+import argparse
+import hashlib
+from io import BytesIO
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BINARY = "ck-thalamus-harness"
+RUNNERS = {
+    "darwin-arm64": "macos-latest",
+    "linux-x64": "ubuntu-24.04",
+    "linux-arm64": "ubuntu-24.04-arm",
+    "windows-x64": "windows-latest",
+    "windows-arm64": "windows-11-arm",
+}
+HOST_TREES = ("opencode2-plugin/thalamus", "pi-extension/thalamus", "claude-code-plugin/thalamus")
+OPENCODE, PI, CLAUDE = HOST_TREES
+VENDOR = "vendor/compaction-view"
+HOST_ENTRY_POINTS = (f"{OPENCODE}/index.ts", f"{OPENCODE}/loader/index.ts",
+                     f"{PI}/index.ts", f"{PI}/loader/index.ts", f"{CLAUDE}/hooks/thalamus.mjs")
+WASM_LOADERS = (f"{OPENCODE}/{VENDOR}/index.mjs", f"{PI}/{VENDOR}/index.mjs")
+REQUIRED_HOST_FILES = {
+    *HOST_ENTRY_POINTS, *WASM_LOADERS,
+    f"{OPENCODE}/{VENDOR}/compaction_view.wasm", f"{PI}/{VENDOR}/compaction_view.wasm",
+    f"{CLAUDE}/.claude-plugin/plugin.json", f"{CLAUDE}/hooks/hooks.json",
+}
+TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+
+
+def targets(publish_windows):
+    return [target for target in RUNNERS if publish_windows or not target.startswith("windows-")]
+
+
+def archive_path(directory, target):
+    return directory / f"{BINARY}-{target}.zip"
+
+
+def member_name(target):
+    return f"{BINARY}.exe" if target.startswith("windows-") else BINARY
+
+
+def validate_revision(revision):
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("expected a full 40-character Git commit SHA")
+
+
+def git_bytes(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def host_files(revision):
+    validate_revision(revision)
+    tracked = git_bytes("ls-tree", "-r", "-z", "--name-only", revision, "--", *HOST_TREES)
+    files = sorted(
+        name for name in tracked.decode("utf-8").split("\0")
+        if name and not {"test", "tests", "node_modules"}.intersection(PurePosixPath(name).parts)
+    )
+    missing = REQUIRED_HOST_FILES.difference(files)
+    if missing:
+        raise ValueError(f"missing release host files in {revision}: {sorted(missing)}")
+    return files
+
+
+def pack(args):
+    name = member_name(args.target)
+    files = host_files(args.revision)
+    # Read payload bytes from the release commit, not a runner's working tree
+    # with npm installs, generated files or Windows line-ending conversion.
+    snapshot = git_bytes("archive", "--format=tar", args.revision, "--", *files)
+    args.directory.mkdir(parents=True, exist_ok=True)
+    with ZipFile(archive_path(args.directory, args.target), "x", ZIP_DEFLATED) as archive:
+        archive.write(args.source / name, arcname=name)
+        with tarfile.open(fileobj=BytesIO(snapshot)) as source:
+            for member in source:
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"host file is not a regular file: {member.name}")
+                entry = ZipInfo(member.name)
+                entry.create_system = 3
+                entry.external_attr = (stat.S_IFREG | member.mode) << 16
+                payload = source.extractfile(member)
+                if payload is None:
+                    raise ValueError(f"cannot read host file: {member.name}")
+                with payload:
+                    archive.writestr(entry, payload.read(), compress_type=ZIP_DEFLATED)
+        archive_members(archive, args.target, files)
+
+
+def checksum(archive):
+    digest = hashlib.sha256()
+    with archive.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return f"{digest.hexdigest()}  {archive.name}\n".encode("ascii")
+
+
+def archive_members(archive, target, files):
+    binary = member_name(target)
+    expected = {binary, *files}
+    entries = archive.infolist()
+    actual = {entry.filename for entry in entries}
+    if actual != expected or len(entries) != len(expected):
+        raise ValueError(f"{archive.filename}: wrong ZIP members: missing {sorted(expected - actual)}; "
+                         f"unexpected {sorted(actual - expected)}; duplicates: {len(entries) - len(actual)}")
+    for entry in entries:
+        mode = entry.external_attr >> 16
+        if (entry.filename != binary or not target.startswith("windows-")) and not stat.S_ISREG(mode):
+            raise ValueError(f"{archive.filename}: {entry.filename} must be a regular file")
+        if entry.filename == binary and (not entry.file_size or (
+                not target.startswith("windows-") and not mode & stat.S_IXUSR)):
+            raise ValueError(f"{archive.filename}: {binary} must be a nonempty executable")
+        if entry.filename in REQUIRED_HOST_FILES and not entry.file_size:
+            raise ValueError(f"{archive.filename}: {entry.filename} must be nonempty")
+    return entries
+
+
+def probe_host_files(scratch):
+    # Load from the extracted ZIP without npm or host credentials. The Wasm
+    # loaders also instantiate the vendored binaries using their relative paths.
+    env = {key: value for key, value in os.environ.items() if key not in {"NODE_PATH", "NODE_OPTIONS"}}
+    subprocess.run([
+        "node", "--input-type=module", "-e", """
+        import { pathToFileURL } from 'node:url';
+        const [count, ...paths] = process.argv.slice(1);
+        for (const path of paths.slice(0, Number(count))) await import(pathToFileURL(path));
+        for (const path of paths.slice(Number(count))) await (await import(pathToFileURL(path))).load();
+        """, str(len(HOST_ENTRY_POINTS)), *HOST_ENTRY_POINTS, *WASM_LOADERS,
+    ], cwd=scratch, env=env, check=True, timeout=30)
+
+
+def verify_target(args):
+    files = host_files(args.revision)
+    path = archive_path(args.directory, args.target)
+    with tempfile.TemporaryDirectory() as scratch, ZipFile(path) as archive:
+        binary = member_name(args.target)
+        # Use a development name for probing the archived executable.
+        executable = Path(scratch) / f"ckdev-{binary.removeprefix('ck-')}"
+        for entry in archive_members(archive, args.target, files):
+            destination = executable if entry.filename == binary else Path(scratch) / entry.filename
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(entry) as source, destination.open("xb") as output:
+                shutil.copyfileobj(source, output)
+        executable.chmod(0o755)
+        if args.target.startswith("darwin-"):
+            subprocess.run(["codesign", "--verify", "--strict", str(executable)], check=True, timeout=60)
+        version = subprocess.check_output([str(executable), "--version"], text=True, timeout=15).strip()
+        if version != f"{BINARY} {args.version} (commit {args.revision})":
+            raise ValueError(f"{path}: unexpected --version for {args.revision}: {version!r}")
+        probe_host_files(scratch)
+        print(f"{path.name}: {version}")
+    path.with_suffix(".zip.sha256").write_bytes(checksum(path))
+
+
+def core_floor():
+    floor = os.environ.get("THALAMUS_REQUIRES_CORE", "")
+    if floor and not re.fullmatch(TRIPLET, floor):
+        raise ValueError("THALAMUS_REQUIRES_CORE must be a MAJOR.MINOR.PATCH version")
+    return floor
+
+
+def assemble(args):
+    files = host_files(args.revision)
+    floor = core_floor()
+    archives = {target: archive_path(args.directory, target) for target in args.targets}
+    expected = {name for path in archives.values() for name in (path.name, f"{path.name}.sha256")}
+    actual = {path.name for path in args.directory.iterdir()}
+    if actual != expected:
+        raise ValueError(f"wrong asset inventory: missing {sorted(expected - actual)}; unexpected {sorted(actual - expected)}")
+    for target, path in archives.items():
+        sidecar = path.with_suffix(".zip.sha256")
+        if sidecar.read_bytes() != checksum(path):
+            raise ValueError(f"{sidecar}: checksum does not match the ZIP")
+        with ZipFile(path) as archive:
+            archive_members(archive, target, files)
+            if archive.testzip() is not None:
+                raise ValueError(f"{path}: ZIP integrity check failed")
+
+    args.output.mkdir(parents=True)
+    for path in archives.values():
+        for source in (path, path.with_suffix(".zip.sha256")):
+            shutil.copyfile(source, args.output / source.name)
+    manifest: dict[str, object] = {"binaries": {BINARY: {"reports": args.revision}}}
+    if floor:
+        manifest["requires_core"] = floor
+    (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(list(args.output.iterdir()))} files in {args.output}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    packaging = commands.add_parser("pack")
+    packaging.add_argument("source", type=Path)
+    packaging.add_argument("directory", type=Path)
+    packaging.add_argument("target", choices=RUNNERS)
+    packaging.add_argument("revision")
+    verification = commands.add_parser("verify-target")
+    verification.add_argument("directory", type=Path)
+    verification.add_argument("target", choices=RUNNERS)
+    verification.add_argument("version")
+    verification.add_argument("revision")
+    matrix = commands.add_parser("matrix")
+    matrix.add_argument("publish_windows", choices=("true", "false"))
+    assembly = commands.add_parser("assemble")
+    assembly.add_argument("directory", type=Path)
+    assembly.add_argument("output", type=Path)
+    assembly.add_argument("revision")
+    selection = assembly.add_mutually_exclusive_group()
+    selection.add_argument("--publish-windows", action="store_true")
+    selection.add_argument("--dry-run-target", choices=RUNNERS, help="assemble only one target in local scratch")
+    args = parser.parse_args()
+    try:
+        if args.command == "pack":
+            pack(args)
+        elif args.command == "verify-target":
+            verify_target(args)
+        elif args.command == "matrix":
+            print(json.dumps({"include": [{"target": target, "runner": RUNNERS[target]}
+                                          for target in targets(args.publish_windows == "true")]}))
+        elif args.command == "assemble":
+            args.targets = [args.dry_run_target] if args.dry_run_target else targets(args.publish_windows)
+            assemble(args)
+    except (BadZipFile, OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"release assets: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
