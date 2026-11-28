@@ -297,16 +297,28 @@ session starts. `<anthropic-auth>` is the single entry ending in
 `~/.pi/agent/settings.json`, read again at every start; none, or more than one, starts
 no head. The environment is built from nothing: `PATH` (the configured Node folder,
 then `/usr/bin:/bin`), `HOME` (the module process's own), `PI_CODING_AGENT_DIR` (the head's
-agent folder), `PI_ANTHROPIC_AUTH_FILE` (`~/.pi/agent/anthropic-auth.json`) and the joined
-variables from `pi.hosted_heads.env` and `pi.env`; the holder adds
-`THALAMUS_MANAGED_HEAD` (the head's name) and `THALAMUS_HOLDER_ENDPOINT` (its plugin
-listener, which takes no token yet: the extension doesn't use it).
+agent folder), `PI_ANTHROPIC_AUTH_FILE` (`~/.pi/agent/anthropic-auth.json`),
+`THALAMUS_HEAD_LAUNCH` (Pi's launch token) and the joined variables from
+`pi.hosted_heads.env` and `pi.env`. The holder adds `THALAMUS_MANAGED_HEAD` (the head's
+name), `THALAMUS_HOLDER_ENDPOINT` (its plugin listener, `http://127.0.0.1:<port>`, the
+same for Pi's whole life) and `THALAMUS_HOLDER_TOKEN_FD`, the number of an inherited
+descriptor holding the listener's bearer token. The extension reads the token once at
+load, closes the descriptor and removes the variable, so no process Pi starts can read
+it, and sends every request to the module through that listener with the token as its
+bearer. The holder checks the token and passes each request to the attached module
+instance; with none attached it answers `503 recovering`.
 
 A head whose Pi exits is started again after one second, doubling with each start that
 fails or exits within a minute, to at most a minute, and only once the old holder, keeper
 and Pi are proven gone. A Pi this module instance started whose attach doesn't come
-within 30 s is stopped and started again; a refused attach never stops a Pi. An attach of
-a held Pi the module hasn't adopted yet is answered `503 recovering`. Pi's output is read
+within 30 s is stopped through its holder and started again. An attach of a held Pi the
+module hasn't adopted yet is answered `503 recovering`. The module never stops a Pi
+because it refused its attach; the extension does. A request on the holder's link whose connection
+is refused, that times out or that is answered `5xx` is tried again until five minutes after
+its first failure. When the module refuses the extension's open outright, or the open is
+still unanswered when those five minutes pass, the extension asks Pi to shut down, and
+the head is started again as after any exit. It does the same when the open's reply
+doesn't say `run_control: "rpc"`. Pi's output is read
 while it runs, and an extension question is answered as cancelled, since no person is
 there to answer it: by the module, or by the holder while no module is attached. Pi is the
 only writer of its session file. Hosted heads run on Unix only.
