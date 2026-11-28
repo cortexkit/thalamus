@@ -103,13 +103,14 @@ networked machine or leave it to CI.
 Clippy, workspace tests, the `keeper-test-seams` start-gap test, `npm ci` / typecheck /
 Node 24 suites for `pi-extension/thalamus`, `opencode2-plugin/thalamus` and
 `claude-code-plugin/thalamus`, `cargo nextest` across `kind(test)` with
-`THALAMUS_SUBCONSCIOUS_ROOT` set to the pinned subconscious checkout, and all Python
-probes and unit suites (`pin_reachability.py`, `no_external_path_deps.py`,
-`ignored_unit_tests.py`, `file_sizes.py`, `ckdev_test_names.py`, `test_rollback_floor_check.py`,
-`test_process_signal_refusals.py`, `probes/opencode`, `test_scan_controls.py`,
-`test_kit_shards.py`). Building `ck-subc` first in the subconscious checkout makes the
-real-daemon tests cache hits, and the data home and its parents must not be group- or
-world-writable.
+`THALAMUS_SUBCONSCIOUS_ROOT` set to the pinned subconscious checkout, and the Python
+probes and their unit suites, in the steps that follow the real-daemon tests. The
+[workflow's](.github/workflows/ci.yml) step names are the list of those checks; read
+them there rather than here, since a copy of the list in this file falls behind. For
+example, the steps run `pin_reachability.py` and its rule tests, `file_sizes.py`,
+`ckdev_test_names.py`, and the parallel landing gate launcher tests. Building
+`ck-subc` first in the subconscious checkout makes the real-daemon tests cache hits,
+and the data home and its parents must not be group- or world-writable.
 
 ### Tests that need a real host
 
