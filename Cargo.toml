@@ -90,9 +90,9 @@ cortexkit-length-refusal = "=0.1.0"
 cortexkit-claustrum-client = "=0.17.3"
 
 # The compaction wire contract and the library that renders replacement history views.
-cortexkit-role-compaction = "=0.5.0"
+cortexkit-role-compaction = "=0.5.1"
 cortexkit-tokens = "=0.2.0"
-cortexkit-compaction-view = "=0.5.0"
+cortexkit-compaction-view = "=0.6.0"
 
 # Managed storage crates share a crates.io source so the daemon's HELLO_ACK
 # descriptor and the leased store opener use the same StorageDescriptor type.

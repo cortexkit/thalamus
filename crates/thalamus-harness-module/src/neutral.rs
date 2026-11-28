@@ -91,7 +91,7 @@ pub fn numbered_parts(entry: &Entry) -> u64 {
     entry
         .parts
         .iter()
-        .filter(|part| cortexkit_compaction_view::tags::is_numbered(&entry.role, &part.body))
+        .filter(|part| cortexkit_compaction_view::tags::is_numbered(&entry.role, part))
         .count() as u64
 }
 
