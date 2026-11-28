@@ -79,21 +79,10 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
 
 ## Gates
 
-Run the local Linux checks below or use the CI workflow; a daemon checkout at the
-pinned revision is required for the real-daemon tests.
+For the serial checks, run `scripts/gate.sh` as shown below. For conformance, use the
+standalone instructions in the [probe README](probes/harness-llm-runner-conformance/README.md).
 
-### Maintainer landing checks
-
-The parallel launcher is optional and requires a configured build server:
-
-```sh
-scripts/gate-parallel.sh <full commit sha> [path to a subconscious checkout]
-```
-
-The default is a checkout of subconscious beside this one. It must contain the daemon
-commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`.
-
-`scripts/gate.sh <full commit sha> <path to a subconscious checkout> [part]` runs the same
+`scripts/gate.sh <full commit sha> <path to a subconscious checkout> [part]` runs the following
 checks serially on a 16-core Linux machine (or one named part) from a clean checkout:
 `cargo fmt`, `cargo tree --locked` on `probes/*/Cargo.lock`, Clippy (`--all-targets` and
 `thalamus-harness-module` with `--features restart-survival-real`), Windows check on
@@ -101,18 +90,9 @@ checks serially on a 16-core Linux machine (or one named part) from a clean chec
 start-gap test, `cargo nextest` on `real_daemon_e2e` with `THALAMUS_SUBCONSCIOUS_ROOT`,
 npm typechecks and `node --test` suites, repository probes (`ckdev_test_names.py`,
 `ignored_unit_tests.py`, `file_sizes.py`, `no_duplicate_subc.py`), and the Python unit
-suites in `ci.yml`. `probes/pin_reachability.py` fetches from GitHub, so run it where
-the network is reachable.
-
-### Maintainer conformance checks
-
-For the standalone invocation and prerequisites, see the
-[conformance probe README](probes/harness-llm-runner-conformance/README.md).
-On a configured build server, the same OpenCode 2 checks can be run with
-`KIT_LOADER=1 KIT_OPENCODE_VERSION=2.4.2 probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha>`.
-The probe runs the pinned llm-runner conformance kit against real OpenCode 2 under a
-real daemon, with the OpenCode plugin behind its loader. The default OpenCode version
-is 2.4.2; 2.4.1 remains accepted for rollback.
+suites in `ci.yml` except the pin-reachability suite. The subconscious checkout must contain the
+daemon commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`.
+Use CI for the layout, external-path-dependency and pin-reachability checks.
 
 ### CI
 
@@ -147,16 +127,16 @@ stand-in model. Each needs its pinned version:
   `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.331` and set
   `THALAMUS_CC_MID_TURN_RESUME_BIN=<rollback-folder>/claude`.
 
-Run the ones covering a change to a host, its plugin or its extension, for example:
+Run the ones covering a change to a host, its plugin or its extension. For example,
+set `OPENCODE_BIN` to the staged OpenCode 2.4.2 executable and run:
 
 ```sh
-THALAMUS_OPENCODE2_BIN=<opencode> cargo test --locked -p thalamus-harness-module --lib \
-  runner::tests_opencode2_real -- --ignored
+THALAMUS_OPENCODE2_BIN="$OPENCODE_BIN" cargo test --locked -p thalamus-harness-module \
+  --features test-support --lib real_opencode2_session_runs_a_turn_and_stores_it -- --ignored
 ```
 
-The module's feature-gated tests need `--features test-support`. A unit test that launches a
-held host builds `ck-thalamus-harness` into the same target folder once per test process;
-build it first and name it in `THALAMUS_TEST_HOLDER_IMAGE` to skip that build.
+Tests that inject holder failures also require `THALAMUS_TEST_HOLDER_IMAGE` to name a debug
+`ck-thalamus-harness` built with `--features test-support`.
 
 ### What the probes guard
 

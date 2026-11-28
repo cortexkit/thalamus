@@ -267,30 +267,24 @@ module on the same root and store.
 
 ## Run on Linux
 
-From the development machine, run `probes/harness-llm-runner-conformance/kit-shards.sh <full commit sha> [shards]`
-to check the complete pinned catalogue against OpenCode 2 and a real daemon before
-a build of that commit is placed. The default is six parallel build-server jobs of 8
-processors and 10 GiB each (`KIT_SHARD_MEMORY_GIB` changes the memory), about half an hour,
-after one short job builds the `inventory` example to list all cases. The kit's rule that
-a run must kill a real process at least once is applied to the jobs together: a job whose
-crash cases are all skipped passes on its other cases, and the launcher requires a crash
-case to have passed in some job.
-It keeps detached checkouts under `target/kit-worktrees/` (override with `KIT_SHARD_ROOT`).
-The daemon source defaults to a checkout of subconscious beside this one (override
-with `KIT_SUBCONSCIOUS_CHECKOUT`). It prints a fresh local log directory and per-shard results;
-only a passing run ends with `KIT_SHARDS_OK <sha>`. `known-adapter-gaps.txt` records
-the only allowed failures, with reasons; a passing gap must be removed before the
-gate can pass. The pure checks need no build server:
-`python3 -m unittest discover -s probes/harness-llm-runner-conformance -p test_kit_shards.py -v`.
-
-From the Thalamus checkout, on a 16-vCPU Linux job with network access:
+From the Thalamus checkout on a networked Linux machine, set `SUBC_REPO` to the
+path to a subconscious checkout containing the daemon revision pinned in `Cargo.toml`.
+The full run includes restart-survival tests, which need the pinned Pi executable
+even in OpenCode or Claude Code mode. Prepare it before running either mode:
 
 ```sh
 set -euo pipefail
 export CARGO_TARGET_DIR="$PWD/target/linux-kit"
+npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
+export PI_BIN="$PWD/pi-extension/thalamus/node_modules/.bin/pi"
+```
+
+To run with OpenCode:
+
+```sh
 probes/opencode-linux/fetch.sh "$CARGO_TARGET_DIR/opencode-linux-2.4.2"
 probes/harness-llm-runner-conformance/linux-kit.sh \
-  <subconscious repository> \
+  "$SUBC_REPO" \
   "$CARGO_TARGET_DIR/opencode-linux-2.4.2/opencode"
 ```
 
@@ -299,14 +293,14 @@ To test Claude Code instead of OpenCode, stage Claude Code 2.1.332 and pass its 
 ```sh
 probes/claude-code-linux/fetch.sh "$CARGO_TARGET_DIR/claude-code-linux-2.1.332"
 KIT_HOST=claude-code probes/harness-llm-runner-conformance/linux-kit.sh \
-  <subconscious repository> \
+  "$SUBC_REPO" \
   "$CARGO_TARGET_DIR/claude-code-linux-2.1.332/claude"
 ```
 
 `probes/opencode-linux/fetch.sh` downloads OpenCode 2.4.2's Linux x64 package by default and
 checks the archive's and the binary's SHA-256 before staging it. `linux-kit.sh` takes
-the subconscious repository, the OpenCode binary and, optionally, the daemon commit it
-expects. It extracts the pinned daemon commit into job storage without touching the
+the subconscious repository, the selected host executable and, optionally, the daemon
+commit it expects. It extracts the pinned daemon commit into job storage without touching the
 repository, builds `ck-subc` and `ck-bus`, runs the whole kit, prints its PASS, FAIL,
 SKIP and N/A counts, and then runs the module's real tests for the same host
 (`runner::tests_opencode2_real`, or `runner::tests_claude_code_real` with
@@ -315,6 +309,11 @@ Cargo command makes it exit nonzero. Reports and logs go under
 `target/evidence/linux-kit-<timestamp>-<pid>/`, or
 `LINUX_KIT_EVIDENCE`; copy them out before an ephemeral job is removed. Do not
 commit captures or logs containing conversation data.
+
+`known-adapter-gaps.txt` records the only allowed failures, with reasons; a passing
+gap must be removed before the sharded check can pass. The standalone shard tests
+need no build server:
+`python3 -m unittest discover -s probes/harness-llm-runner-conformance -p test_kit_shards.py -v`.
 
 To run a named subset of cases, use `filtered-kit.sh`:
 

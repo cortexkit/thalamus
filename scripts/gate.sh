@@ -1,24 +1,20 @@
 #!/bin/bash
-# The serial landing gate: everything CI checks, at one commit. For parallel jobs
-# with reusable build folders, run scripts/gate-parallel.sh instead. Run this
-# script from a clean checkout of exactly the commit:
+# The local landing gate runs the checks shown in STRUCTURE.md. Use CI for the
+# layout, external-path-dependency and pin-reachability checks. Run this script
+# from a clean checkout of exactly the commit:
 #   scripts/gate.sh <full sha> <path to a subconscious checkout> [part]
 # Parts: lint, tests (including Cargo-list probes), start-gap, daemon, plugins.
 # Without a part it retains the serial order and LINUX_GATE_OK marker. A selected
 # part prints only GATE_PART_OK <part> <sha>, never the whole-gate marker.
-# The subconscious checkout supplies the test daemon pinned in Cargo.toml's
-# [workspace.metadata.subc-test-daemon]. If you submit the gate with the
-# `ck motor` build-server CLI, pass a checkout of subconscious beside this one:
-#   ck motor run --vcpus 16 --memory 12 --net \
-#     --sibling <path to subconscious checkout> \
-#     --cwd <checkout> -- "bash scripts/gate.sh <full sha> ../subconscious"
+# Pass the path to a subconscious checkout containing the daemon revision pinned in
+# Cargo.toml, under [workspace.metadata.subc-test-daemon].
 # Fast checks run first (formatting, every lockfile, lint), then the Windows check,
 # every workspace unit and integration test, the real-daemon suite, the OpenCode
 # plugin's suites and the repository probes. The last line, LINUX_GATE_OK <sha>, is
 # printed only when every step passed; a landing pushes only after it.
 set -u
 SHA=${1:?usage: scripts/gate.sh <full sha> <subconscious repository>}
-SUBC_REPO=${2:?usage: scripts/gate.sh <full sha> <subconscious repository>, sent with --sibling}
+SUBC_REPO=${2:?usage: scripts/gate.sh <full sha> <subconscious repository>}
 PART=${3:-all}
 case "$PART" in all|lint|tests|start-gap|daemon|plugins) ;; *) echo "unknown gate part: $PART"; exit 2 ;; esac
 [ "$#" -le 3 ] || { echo "too many gate arguments"; exit 2; }
@@ -54,9 +50,8 @@ cargo check --locked --all-targets --target x86_64-pc-windows-gnu \
 step "windows check passed"
 }
 unit_tests() {
-# --tests adds every crate's integration tests (sample-set checksums, the gateway's
-# forwarding and wire-shape tests). Nothing else runs them: land.sh on the Mac runs only
-# the ignored real-daemon suite. Targets that need an extra feature are skipped, not refused.
+# Run the workspace unit and integration tests; feature-gated targets stay off
+# unless their features are selected.
 cargo test --locked --workspace --lib --bins --tests >$T/unit 2>&1 || { grep -E '^---- |panicked at' $T/unit | head; fail "unit and integration tests" $T/unit; }
 grep -E '^test result' $T/unit | awk '{p+=$4; f+=$6} END {print "unit and integration tests: " p " passed, " f " failed"}'
 step "unit and integration tests passed"
@@ -128,15 +123,14 @@ done < $T/nodesuites
 echo "node suites: $(wc -l < $T/nodesuites | tr -d ' ') passed"
 }
 repository_probes() {
-# pin_reachability fetches from GitHub, which offline build-server jobs can't reach;
-# land.sh runs it on the Mac.
+# Run pin reachability separately on a networked machine: python3 probes/pin_reachability.py
 for check in ckdev_test_names ignored_unit_tests file_sizes no_duplicate_subc; do
   python3 probes/$check.py >$T/$check 2>&1 || fail $check $T/$check
 done
 }
 probe_unit_tests() {
-# CI is off, so the gate runs the probe unit tests CI lists, from ci.yml itself so the list
-# stays in one place. pin_reachability fetches from GitHub; land.sh runs it on the Mac.
+# Read the probe unit tests from ci.yml so the list stays in one place.
+# Pin reachability runs separately.
 grep -oE 'python3 -m unittest .*' .github/workflows/ci.yml | grep -v pin_reachability | sort -u > $T/unittests
 while read -r cmd; do
   bash -c "$cmd" >$T/unittest 2>&1 || fail "$cmd" $T/unittest

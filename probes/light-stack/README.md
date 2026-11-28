@@ -1,9 +1,12 @@
 # Own-interface host surface measurements
 
-These fixtures run **unmodified Pi 1.7.0 and OpenCode 2.3.0 terminal UIs**, not
-Pi RPC or an OpenCode `serve` launch. Run only on a networked Linux build server
-(`runon: "linux,4c,net"`: four Linux vCPUs with outbound network access), from
-this repository's root. No Cargo is needed.
+The commands below stage Pi 1.7.0 and OpenCode 2.4.2 and run their terminal UIs,
+not Pi RPC or an OpenCode `serve` launch. Observations from the original OpenCode
+2.3.0 measurement are historical; the 2.4.2 commands do not reproduce that run.
+
+From the repository root on a networked Linux machine with Node, npm and Python,
+run the commands below. The driver uses Python's `pty` and a pinned terminal-emulator
+wheel; tmux is not required. No Cargo is needed.
 
 ```sh
 bash probes/light-stack/prepare.sh pi.py
@@ -17,10 +20,10 @@ bash probes/light-stack/prepare.sh opencode.py commands
 python3 probes/light-stack/verify.py --redact
 ```
 
-Allow five minutes per job. `prepare.sh` installs the repository's locked host
+`prepare.sh` installs the repository's locked host
 dependencies with lifecycle scripts disabled, checksum-verifies the pinned
 OpenCode binary with the existing fetcher, and unpacks pinned pure-Python
-terminal-emulator wheels (the runner has no pip). The local plugin package has
+terminal-emulator wheels. The local plugin package has
 no dependencies; its `.` and `./tui` exports are loaded by OpenCode itself.
 
 Every host gets a disposable HOME and private configuration/data directories
@@ -31,8 +34,7 @@ responses. The `HEAD_FIXTURE` marker selects the fixture's registered tool, and
 model. `probes/opencode/mock_provider.py` is a standalone executable, not an
 importable handler; importing it would start its blocking server.
 
-There is no tmux on the measured runner. `terminal.py` uses Python `pty` and pyte
-to record rendered screens, answering terminal discovery requests but never
+`terminal.py` records rendered screens, answering terminal discovery requests but never
 application dialogs. The drivers send literal keys and save both screen states
 and extension/plugin return logs. Pi cases can be selected by name after
 `pi.py`; OpenCode modes narrow the interactions to commands, panel/registry,
@@ -41,26 +43,15 @@ global Ctrl+G command closes it. Built-in slash completion needs a second Enter
 to execute a selected command. A single Enter after a plugin command with
 arguments executes that command directly.
 
-Evidence is written to `target/evidence/light-stack/`,
-a folder git ignores. A build-server job starts from the tracked tree, so it
-neither returns those files nor receives them by itself:
-
-- To keep a job's captures, name each JSON or text file among the files the
-  job copies back when it ends. Raw terminal bytes stay in the job's scratch
-  folder.
-- `verify.py` needs every capture present in the job it runs in. To verify
-  captures from earlier jobs, copy them into a folder inside
-  `probes/light-stack/` that git does not ignore, have the job copy them into
-   `target/evidence/light-stack/` before it calls `verify.py`, and delete the local
-  copies afterwards. Never commit them.
-
-`verify.py` checks the recorded observations; it is not an exhaustive claim
-about what a host supports. Run it with `--redact` before a capture leaves the
-worktree: each capture holds the password OpenCode generated for the fixture's
-own local service. It is no person's credential, but it has no place in a
-shared file.
+Keep captures in `target/evidence/light-stack/`. Run `verify.py --redact` with all
+required captures present and check that it reports redaction before sharing them.
+Never commit them. OpenCode captures hold the password generated for the fixture's
+own local service. It is no person's credential, but it has no place in a shared
+file. `verify.py` checks the recorded observations; it is not an exhaustive claim
+about what a host supports.
 
 A green driver exit means recording completed, not that every interaction was
 supported. Type declarations alone do not show whether an interaction works.
-The probe records the terminal UI's slash-completion failure and the manual-compaction
-refusal: the mock's fixed summary did not match OpenCode's required compaction template.
+The original OpenCode 2.3.0 measurement recorded the terminal UI's slash-completion
+failure and the manual-compaction refusal: the mock's fixed summary did not match
+OpenCode's required compaction template.

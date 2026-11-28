@@ -675,10 +675,8 @@ anything is stored, as `invalid_params` naming `send_id` from the session's owne
 `scope_owner_mismatch` from anyone else (llm-runner §9 lets a runner refuse unkeyed
 non-owner sends). So no `submission_id` ever stands in for a send's `send_id`.
 
-The parts of a user message the host wrote, not the person (llm-runner 0.8.33's host
-facts), are marked while the module's switch `runner::HOST_PARTS` is on, as it ships.
-With it off, no read, display row, `tag_read` answer or live frame carries one. With it
-on, a Claude Code session marks its interrupt markers (`host_code`
+The runner marks supported parts of a user message that the host wrote rather than the
+person. A Claude Code session marks its interrupt markers (`host_code`
 `interrupted` or `interrupted_for_tool_use`; Claude Code 2.1.318 writes them as
 `[Request interrupted by user]` and `[Request interrupted by user for tool use]`, with a
 line feed only where it merged a later message after one) and the note Claude Code adds

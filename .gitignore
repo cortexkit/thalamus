@@ -10,7 +10,7 @@ bun.lockb
 # Agent tooling
 .alfonso
 .opencode
-# CortexKit layout: see WORKSPACE.md "Where files go"
+# Ignore local CortexKit state; allow the tracked project files listed below.
 /.cortexkit/*
 !/.cortexkit/release-notes/
 !/.cortexkit/skills/

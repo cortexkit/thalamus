@@ -26,7 +26,9 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>` | List a Pi head for the module to run headless (§3). |
 | `ck-thalamus-harness pi-head remove --data <module data folder> --name <head>` | Unlist a head; a running module stops it. |
 | `ck-thalamus-harness pi-head list --data <module data folder>` | Print each listed head as one JSON line. |
-| `ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]` | Copy sessions another runner hosted into this module's store, with both modules stopped (§3.3). |
+| `ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]` | Copy sessions another runner hosted into this module's store, with both modules stopped (§3.3). Defaults to Pi unless `--harness` is set. |
+| `ck-thalamus-harness launch-digests --data <module data folder>` | Print the configured held hosts' launch and plugin digests as JSON without launching or writing anything. |
+| `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` | Report whether this build can keep the hosts during placement, without contacting or starting them. See [live host compatibility](deploy-and-rollback.md#22-the-live-hosts-compatibility). |
 | `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Ask the running module to rebuild missing harness data from agent streams as an unscoped operator (§4). |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
 
