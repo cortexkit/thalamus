@@ -170,10 +170,10 @@ admits the session, and answers `run_control` and its initial state:
 
 ## Verification
 
-From the repository root, with a Node that strips types by default (22.18 or newer;
-the build server runs 24). The tests import Pi itself and the type check reads Pi's
-declarations, exact-pinned development dependencies, so install them from the lockfile
-first:
+From the repository root, with Node 24 as CI uses, or Node 22.19 or newer in the 22.x
+series: Pi 1.7.0 requires 22.19, and both strip types by default. The tests import Pi
+itself and the type check reads Pi's declarations, exact-pinned development
+dependencies, so install them from the lockfile first:
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
