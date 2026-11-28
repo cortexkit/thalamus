@@ -32,6 +32,7 @@ mod not_delivered;
 mod number_fill;
 mod oversized_event;
 mod parked_at_stop;
+mod photo_below_fresh_marker;
 mod plan_note_undo;
 pub(super) mod plan_view_record;
 mod plugin_loader;

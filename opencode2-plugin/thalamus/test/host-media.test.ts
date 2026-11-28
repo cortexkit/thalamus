@@ -4,7 +4,7 @@
 // assistant classes can hold media.
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
-import { hostMediaAsset, rememberHostMedia, resetHostMediaForTests } from "../host-media.ts";
+import { hostMediaAsset, rememberHostMedia, resetHostMediaForTests, untilHostMediaLearned } from "../host-media.ts";
 import type { RequestMessage } from "../host.ts";
 
 class Asset {
@@ -60,4 +60,37 @@ test("no message class with a media member names why", () => {
   const reason = hostMediaAsset("aGk=", "image/png");
   assert.equal(typeof reason, "string");
   assert.match(reason as string, /no host message class seen has a media member/);
+});
+
+// OpenCode hands the hook `{ ...message, metadata }` for a stored message with metadata:
+// a plain object, but its parts are still OpenCode's own.
+test("an image in a copied, classless message still teaches the asset class", () => {
+  const photo = new Asset({ source: { type: "base64", data: "aGk=", mediaType: "image/png" } });
+  const copied = { ...new UserMessage(), content: [{ type: "media", media: photo }], metadata: { delivery: "d1" } };
+  rememberHostMedia([copied] as unknown as RequestMessage[]);
+  const asset = hostMediaAsset("Ynll", "image/jpeg");
+  assert.ok(asset instanceof Asset, `expected an asset, got ${String(asset)}`);
+});
+
+test("what one plugin version learned is known to another version in the same process", async () => {
+  rememberHostMedia([new UserMessage()] as unknown as RequestMessage[]);
+  const other = (await import(`../host-media.ts?version=${Date.now()}`)) as typeof import("../host-media.ts");
+  const asset = other.hostMediaAsset("aGk=", "image/png");
+  assert.ok(asset instanceof Asset, `expected an asset, got ${String(asset)}`);
+});
+
+test("a wait ends as soon as another request teaches a class", async () => {
+  const waited = untilHostMediaLearned(5_000);
+  setTimeout(() => rememberHostMedia([new UserMessage()] as unknown as RequestMessage[]), 50);
+  assert.equal(await waited, true);
+  assert.ok(hostMediaAsset("aGk=", "image/png") instanceof Asset);
+});
+
+test("a wait with nothing new to learn ends at its limit", async () => {
+  rememberHostMedia([new UserMessage()] as unknown as RequestMessage[]);
+  const started = Date.now();
+  // A request whose classes are already known teaches nothing new.
+  setTimeout(() => rememberHostMedia([new UserMessage()] as unknown as RequestMessage[]), 50);
+  assert.equal(await untilHostMediaLearned(400), false);
+  assert.ok(Date.now() - started >= 350);
 });

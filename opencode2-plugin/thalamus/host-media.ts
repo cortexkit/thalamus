@@ -15,6 +15,13 @@
 //    Schema internals, so every step is checked and any mismatch counts as unavailable.
 // The first way works only once some request in this server process carried an image,
 // so after a server restart the second is what rebuilds a restored row's images.
+// Neither works from a message OpenCode copied to add its stored metadata: it hands the
+// hook `{ ...message, metadata }`, a plain object, for every stored message that has
+// metadata (every prompt the runner sent does), keeping only the message's parts. So the
+// first request after a summary marker, which holds only the marker's summary and new
+// prompts, may carry no message class at all; the classes are then learned from any
+// other request this server process makes, any session's, and from the history OpenCode
+// hands the `compaction` hook when it writes that marker.
 // Follows Magic Context's standalone OpenCode 2 plugin (`fold/host-media.ts`).
 import type { MediaAsset, RequestMessage } from "./host.ts";
 
@@ -35,35 +42,72 @@ function isClassInstance(value: unknown): value is Record<string, unknown> {
   return prototype !== Object.prototype && prototype !== null;
 }
 
-let rememberedAssetClass: AssetClass | undefined;
-// The request message classes seen, each once. OpenCode 2.3 puts its system text in a
-// message of its own class, whose content has no media member, ahead of the user and
-// assistant messages; so the class that can decode media is found among them when it
-// is needed, not taken from whichever message came first.
-const rememberedMessageClasses: SchemaInternals[] = [];
+// What this server process has learned of OpenCode's classes. It lives on `globalThis`,
+// not in this module, so it outlives a switch to another plugin version: the loader
+// imports each version as a module of its own, and the classes belong to the OpenCode
+// process, not to a version. Every version reads and extends the same record, so its
+// shape never changes: `asset` is OpenCode's `Media.Asset` class or undefined, and
+// `messages` the request message classes seen, each once.
+type Learned = { asset: AssetClass | undefined; messages: SchemaInternals[] };
+const LEARNED = Symbol.for("cortexkit.thalamus.opencode2.host-media.v1");
+function learned(): Learned {
+  const shared = globalThis as unknown as Record<symbol, Learned | undefined>;
+  return (shared[LEARNED] ??= { asset: undefined, messages: [] });
+}
 
+// OpenCode 2.3 puts its system text in a message of its own class, whose content has no
+// media member, ahead of the user and assistant messages; so the class that can decode
+// media is found among the classes seen when it is needed, not taken from whichever
+// message came first.
 /** Learn OpenCode's message classes and, when present, its `Media.Asset` class from a request's messages. */
 export function rememberHostMedia(messages: readonly RequestMessage[] | undefined) {
+  const known = learned();
+  // Every request of the process is offered here, so once a way to build an asset is
+  // known, a request costs nothing more than this check.
+  if (known.asset || known.messages.some((messageClass) => mediaMember(messageClass))) return;
   for (const message of messages ?? []) {
-    if (!isClassInstance(message)) continue;
-    const messageClass = Object.getPrototypeOf(message).constructor;
-    if (!rememberedMessageClasses.includes(messageClass)) rememberedMessageClasses.push(messageClass);
-    if (rememberedAssetClass) continue;
+    // A copied message lost its class but kept OpenCode's own parts, so its media parts
+    // still hold real `Media.Asset` instances.
+    if (!isRecord(message)) continue;
+    if (isClassInstance(message)) {
+      const messageClass = Object.getPrototypeOf(message).constructor;
+      if (!known.messages.includes(messageClass)) known.messages.push(messageClass);
+    }
+    if (known.asset) continue;
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content as unknown[]) {
       if (!isRecord(part) || part.type !== "media") continue;
       if (isClassInstance(part.media) && isRecord(part.media.source)) {
-        rememberedAssetClass = Object.getPrototypeOf(part.media).constructor;
+        known.asset = Object.getPrototypeOf(part.media).constructor;
         break;
       }
     }
   }
 }
 
+/**
+ * Wait, up to `ms`, until this process has learned something new about OpenCode's
+ * classes; true when it did. Polls the shared record, which any plugin version in the
+ * process extends, every quarter second. A restored image that couldn't be rebuilt waits
+ * here, so the first request after a summary marker on a fresh server goes out as soon as
+ * any other session's request teaches the classes.
+ */
+export async function untilHostMediaLearned(ms: number): Promise<boolean> {
+  const known = learned();
+  const before = { asset: known.asset, classes: known.messages.length };
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
+    if (known.asset !== before.asset || known.messages.length !== before.classes) return true;
+  }
+  return false;
+}
+
 /** Forget what earlier requests taught this process (tests only). */
 export function resetHostMediaForTests() {
-  rememberedAssetClass = undefined;
-  rememberedMessageClasses.length = 0;
+  const known = learned();
+  known.asset = undefined;
+  known.messages.length = 0;
 }
 
 // The media member of a message class's content union, if its content has one.
@@ -74,8 +118,9 @@ function mediaMember(messageClass: SchemaInternals): SchemaInternals {
 }
 
 function decodeThroughHostSchema(encoded: EncodedAsset): MediaAsset | string {
-  if (rememberedMessageClasses.length === 0) return "no host message class seen";
-  const mediaPart: SchemaInternals = rememberedMessageClasses.map(mediaMember).find((member) => member);
+  const { messages } = learned();
+  if (messages.length === 0) return "no host message class seen";
+  const mediaPart: SchemaInternals = messages.map(mediaMember).find((member) => member);
   if (!mediaPart) return "no host message class seen has a media member";
   const encoding: SchemaInternals = mediaPart?.fields?.media?.ast?.encoding;
   const decode: SchemaInternals = Array.isArray(encoding) ? encoding[0]?.transformation?.decode : undefined;
@@ -102,9 +147,10 @@ function decodeThroughHostSchema(encoded: EncodedAsset): MediaAsset | string {
 export function hostMediaAsset(data: string, mediaType: string): MediaAsset | string {
   const encoded: EncodedAsset = { source: { type: "base64", data, mediaType } };
   let first = "no Media.Asset seen in this process";
-  if (rememberedAssetClass) {
+  const { asset } = learned();
+  if (asset) {
     try {
-      return new rememberedAssetClass(encoded);
+      return new asset(encoded);
     } catch (error) {
       first = `remembered asset class threw: ${String(error)}`;
     }

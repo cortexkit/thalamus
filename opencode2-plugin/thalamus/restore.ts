@@ -53,7 +53,7 @@ export type Media = {
 const hostMedia: Media = {
   asset: (data, mediaType) => hostMediaAsset(data, mediaType),
   unavailable: ({ mediaType, reason }) => {
-    throw Object.assign(new Error(`plan_stale: an attachment (${mediaType}) kept below the compaction marker could not be rebuilt: ${reason}`), { code: "plan_stale" });
+    throw Object.assign(new Error(`plan_stale: an attachment (${mediaType}) kept below the compaction marker could not be rebuilt: ${reason}`), { code: "plan_stale", mediaUnavailable: true });
   },
 };
 

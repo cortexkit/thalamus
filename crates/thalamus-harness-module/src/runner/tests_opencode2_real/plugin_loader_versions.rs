@@ -302,3 +302,215 @@ async fn real_opencode2_real_loader_without_a_version_cannot_run_tools() {
     versions.assert_imported_once();
     rig.running.shutdown().await;
 }
+
+/// A photo kept below a compaction marker still reaches the model when a freshly started
+/// server switches plugin versions before its first request, as at a placement right
+/// after a daemon cut. Otherwise as the restart test above.
+/// (Was:) A photo kept below a compaction marker still reaches the model after the server
+/// restarts. OpenCode builds requests only from the marker on, so the plugin rebuilds the
+/// kept rows below it, and a rebuilt image must be an instance of OpenCode's own media
+/// class. A freshly started server hasn't shown the plugin one yet; the photo must still
+/// go out exactly as it did before the restart, never as a stand-in note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback stand-in model"]
+async fn real_opencode2_a_photo_below_a_marker_survives_a_fresh_server_and_a_plugin_switch() {
+    use base64::Engine;
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mc = Arc::new(super::super::test_providers::Mc::default());
+    let versions = crate::tests::loader_versions::Versions::new("opencode2-plugin");
+    let mut rig = Rig::start_full_loader_version(
+        "real-opencode2-marker-photo-switch",
+        Some(mc),
+        Default::default(),
+        true,
+        None,
+        Some(versions.loader.clone()),
+        Some(versions.a.clone()),
+    )
+    .await;
+    let binding = rig.binding("ses_markerphoto");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "photo-0",
+                "model": {"provider": "claude", "model": "claude-opus-5-5", "variant": "high"},
+                "plan": managed}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    let id = upload(&rig, &binding, &png).await;
+    let photo = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Look at this.", "send_id": "photo-1",
+                "content": [{"type": "upload", "upload_id": id}]}),
+        )
+        .await;
+    assert_eq!(photo["state"], "completed", "{photo}");
+
+    // The provider cuts the first turn, so the photo's turn is kept below the marker.
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let provider_call = |method: &'static str, params: Value| {
+        let runner = rig.runner.clone();
+        let provider = provider.clone();
+        async move {
+            let body = json!({"method": method, "params": params}).to_string();
+            let text = runner
+                .dispatch(&provider, body.as_bytes())
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    let page = provider_call(
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await;
+    let through = page["entries"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["ordinal"] == 2))
+        .and_then(|entry| entry["mid"].as_str())
+        .unwrap_or_else(|| panic!("no second entry: {page}"))
+        .to_owned();
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["SUMMARY_MARKER of the first turn.".into()],
+                    ),
+                },
+            ),
+            Edit::new(1, EditOp::Cut { through }),
+        ],
+    );
+    let accepted = provider_call("session.apply_view", json!({"view": view})).await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+
+    // This turn renders from the view, and the marker is written after it.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Third turn.", "send_id": "photo-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let host = rig.runner.host_for(&session).unwrap().clone();
+    let handle = session.host.clone().unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !host
+        .transcript(&session.key, &handle.id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|row| row["type"] == "compaction" && row["status"] == "completed")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no compaction marker was written"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    drop(host);
+
+    // OpenCode hands the plugin the checkpoint as a plain object with metadata. Put an
+    // effort change right after it so the first class instance is a SystemMessage, whose
+    // schema cannot decode media. The later assistant reply supplies a class that can.
+    let switched = server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{}/model", handle.id.0),
+        Some(
+            &json!({"model": {"providerID": "claude", "id": "claude-opus-5-5", "variant": "low"}}),
+        ),
+    );
+    assert!(switched.is_null(), "{switched}");
+
+    // Below the marker now: rebuilt by a plugin that has seen the photo go out live.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Fourth turn.", "send_id": "photo-3"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let messages_with = |rig: &Rig, marker: &str| -> Vec<Value> {
+        claude_requests(rig)
+            .iter()
+            .rfind(|body| body["messages"].to_string().contains(marker))
+            .unwrap_or_else(|| panic!("no request carried {marker}"))["messages"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let assert_image = |messages: &[Value]| {
+        assert!(
+            messages
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .any(|part| part["type"] == "image"
+                    && part["source"]["type"] == "base64"
+                    && part["source"]["media_type"] == "image/png"
+                    && part["source"]["data"] == PNG),
+            "the user's PNG didn't reach the model as an image block: {messages:?}"
+        );
+    };
+    let before = messages_with(&rig, "Fourth turn.");
+    assert_image(&before);
+
+    // A fresh server, whose plugin has seen no request with an image yet.
+    let original_pid = rig.running.server_pid().await.expect("the original server");
+    rig.restart().await;
+    let fresh_pid = rig
+        .running
+        .server_pid()
+        .await
+        .expect("the restarted server");
+    assert_ne!(original_pid, fresh_pid, "OpenCode reused the old process");
+    // As at a placement right after a daemon cut: the fresh server loaded one plugin
+    // version, and the module now switches the loader to another before any request.
+    rig.config.plugin = versions.b.clone();
+    rig.restart_keeping_hosts(None).await.unwrap();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Fifth turn.", "send_id": "photo-4"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let after = messages_with(&rig, "Fifth turn.");
+    assert_image(&after);
+    assert!(after.len() > before.len(), "{after:?}");
+    if let Some(at) = (0..before.len()).find(|&at| after[at] != before[at]) {
+        panic!(
+            "the request after the restart changed message {at} of {}:\n after: {}\nbefore: {}",
+            before.len(),
+            after[at],
+            before[at]
+        );
+    }
+    rig.running.shutdown().await;
+}

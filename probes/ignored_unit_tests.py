@@ -320,6 +320,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_failed_location_is_not_delivered_as_host_unavailable",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_refuses_a_fork_question_without_an_active_loader",
     "thalamus-harness-module pi_hosted::tests::real::plugin_loader::real_hosted_pi_plugin_loader_launches_the_fixed_entry_and_runs_a_turn",
+    "thalamus-harness-module runner::tests_opencode2_real::photo_below_fresh_marker::real_opencode2_first_request_after_a_marker_on_a_fresh_server_keeps_the_photo",
+    "thalamus-harness-module runner::tests_opencode2_real::plugin_loader_versions::real_opencode2_a_photo_below_a_marker_survives_a_fresh_server_and_a_plugin_switch",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader_versions::real_opencode2_real_loader_switch_between_turns_preserves_requests",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader_versions::real_opencode2_real_loader_switch_with_a_held_tool_delivers_once",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader_versions::real_opencode2_real_loader_broken_version_keeps_a_and_imports_once",
