@@ -653,6 +653,22 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Earlier Pi event intake could recreate live rows after indexing their replies.
+    /// Repair completed sessions without discarding calls whose replies never arrived.
+    pub(in crate::runner) fn prune_stored_pi_live_calls(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_live_call WHERE session_ref=?1
+             AND NOT EXISTS (SELECT 1 FROM harness_runner_run r WHERE r.session_ref=?1
+                             AND json_extract(r.summary,'$.state') IS NOT 'completed')
+             AND EXISTS (SELECT 1 FROM harness_runner_run r WHERE r.session_ref=?1
+                         AND r.run_id=harness_runner_live_call.run_id)
+             AND EXISTS (SELECT 1 FROM harness_runner_message_index m WHERE m.session_ref=?1
+                         AND m.mid=harness_runner_live_call.native_mid)",
+            [self.session_ref],
+        )?;
+        Ok(())
+    }
+
     /// Whether any source is still in flight for a run boundary: a live tool call.
     pub(crate) fn sources_in_flight(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(

@@ -47,6 +47,213 @@ impl Restarted {
     }
 }
 
+fn append_reply(generation: &Generation, mid: &str, parent: &str, stop: &str, content: Value) {
+    append_message(
+        generation,
+        mid,
+        parent,
+        json!({"role":"assistant", "content":content,
+        "stopReason":stop, "provider":"mock", "model":"stand-in"}),
+    );
+}
+
+fn append_message(generation: &Generation, mid: &str, parent: &str, mut message: Value) {
+    use std::io::Write;
+
+    let at = crate::now().0;
+    let timestamp = crate::runner::store::entry_codec::pi::timestamp(at);
+    message["timestamp"] = json!(at);
+    let reply = json!({"type":"message", "id":mid, "parentId":parent, "timestamp":timestamp,
+        "message":message});
+    let mut journal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&generation.request.paths.session_file)
+        .unwrap();
+    writeln!(journal, "{reply}").unwrap();
+}
+
+#[tokio::test]
+async fn pi_session_restart_does_not_launch_a_completed_worker_without_its_holder() {
+    use rusqlite::params;
+
+    let mut rig = SessionRig::new();
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    let mids = ["03e8fc50", "5ebcd78c", "61020816", "9745049d"];
+    let mut parent = "user";
+    for mid in mids {
+        append_reply(&first, mid, parent, "toolUse", json!([]));
+        parent = mid;
+    }
+    append_reply(
+        &first,
+        "final",
+        parent,
+        "stop",
+        json!([{"type":"text","text":"done"}]),
+    );
+    rig.fixture
+        .endpoint
+        .take_in(&rig.reference, false)
+        .await
+        .unwrap();
+    rig.runner.host_reported(&rig.reference).await;
+    let run = rig.status("first").await["run_id"].clone();
+    assert_eq!(
+        open_tests::run_end(&rig.runner, &rig.binding, &run).await["state"],
+        "completed"
+    );
+    assert_eq!(rig.status("first").await["delivered"]["as"], "turn");
+
+    let db = open_tests::sqlite(&rig.fixture);
+    db.with_conn(|tx| {
+        // An accepted send with a final tool-result delivery must not block parking.
+        tx.execute(
+            "INSERT INTO harness_runner_send(session_ref,send_id,seq,record)
+             SELECT session_ref,'clock-note',seq+1,json_set(record,'$.send_id','clock-note',
+                '$.sender','magic-context','$.delivery','tool_result','$.delivered',json(?2),
+                '$.delivery_id','clock-note-delivery','$.first',json('false'))
+             FROM harness_runner_send WHERE session_ref=?1 AND send_id='first'",
+            params![rig.reference, json!({"as":"step", "ref":"call-2", "call_key":"61020816/call-2"}).to_string()],
+        )?;
+        for (i, (mid, position, name)) in [
+            (mids[0], 0, "bash"), (mids[1], 0, "write"), (mids[2], 0, "read"),
+            (mids[2], 1, "bash"), (mids[3], 0, "submit_result"),
+        ].into_iter().enumerate() {
+            let call_id = format!("call-{i}");
+            tx.execute(
+                "INSERT INTO harness_runner_live_call(session_ref,run_id,native_mid,position,tool_call_id,record)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![rig.reference, run.as_str().unwrap(), mid, position, call_id,
+                    json!({"tool_call_id":call_id,"name":name,"arguments":{},"outcome":"indeterminate","ordinal":i+2,"position":position}).to_string()],
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+    rig.close().await;
+    assert!(!alive(pid));
+    let holder = record::record_path(
+        &crate::holder::holders_dir(&rig.layout.data),
+        &first.request.paths.host_id,
+    );
+    if holder.exists() {
+        std::fs::remove_file(&holder).unwrap();
+    }
+    assert!(!rig.runner.session(&rig.reference).unwrap().unwrap().parked);
+
+    let next = Restarted::new(&rig).await;
+    next.runner.set_carry_containment(false);
+    let hosted = start_with(next.settings(&rig));
+    rig.supervisor = next.host.session_supervisor().unwrap();
+    rig.supervisor.await_startup().await.unwrap();
+    let recovered_without_launch = tokio::select! {
+        _ = rig.spawned(Some(first.id())) => false,
+        result = next.runner.recover() => { result.unwrap(); true }
+    };
+    hosted.shutdown().await;
+    assert!(
+        recovered_without_launch,
+        "startup launched a replacement Pi for a completed worker"
+    );
+    let session = next.runner.session(&rig.reference).unwrap().unwrap();
+    assert!(session.parked);
+    assert_eq!(session.launches, 1);
+    let count: u64 = db
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM harness_runner_live_call WHERE session_ref=?1",
+                [&rig.reference],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(
+        open_tests::run_end(&next.runner, &rig.binding, &run).await["state"],
+        "completed"
+    );
+}
+
+#[tokio::test]
+async fn pi_session_restart_parks_adopted_worker_after_late_tool_controls() {
+    use crate::bridge::shim_v4::EventBatch;
+
+    let rig = SessionRig::new();
+    let (first, pid, token) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    let run = rig.status("first").await["run_id"].clone();
+    let next = Restarted::new(&rig).await;
+    let hosted = start_with(next.settings(&rig));
+    let supervisor = next.host.session_supervisor().unwrap();
+    supervisor.await_startup().await.unwrap();
+    let (status, opened) = next.open(&first, &token).await;
+    assert_eq!(status, 200, "{opened}");
+    assert_ne!(opened["accepted"], false, "{opened}");
+
+    let mid = "03e8fc50";
+    append_reply(
+        &first,
+        mid,
+        "user",
+        "toolUse",
+        json!([
+            {"type":"toolCall","id":"call-0","name":"read","arguments":{}}
+        ]),
+    );
+    next.endpoint.take_in(&rig.reference, false).await.unwrap();
+    assert_eq!(
+        next.runner
+            .run_origin(&rig.reference, run.as_str().unwrap())
+            .unwrap()
+            .1,
+        "active"
+    );
+    next.runner
+        .ingest_events(
+            &rig.reference,
+            EventBatch {
+                batch: vec![
+                    json!({"kind":"control","event":{"type":"tool_started","mid":mid,
+                "tool_call_id":"call-0","name":"read","arguments":{}}}),
+                    json!({"kind":"control","event":{"type":"tool_finished","mid":mid,
+                "tool_call_id":"call-0","outcome":"ok"}}),
+                ],
+                gap: false,
+            },
+        )
+        .await
+        .unwrap();
+    append_message(
+        &first,
+        "result",
+        mid,
+        json!({"role":"toolResult", "toolCallId":"call-0",
+        "toolName":"read", "isError":false, "content":[{"type":"text","text":"ok"}]}),
+    );
+    append_reply(
+        &first,
+        "final",
+        "result",
+        "stop",
+        json!([{"type":"text","text":"done"}]),
+    );
+    next.endpoint.take_in(&rig.reference, false).await.unwrap();
+    next.runner.host_reported(&rig.reference).await;
+    let end = open_tests::run_end(&next.runner, &rig.binding, &run).await;
+    assert_eq!(end["state"], "completed", "{end}");
+
+    supervisor.park_idle(Duration::from_secs(60)).await;
+    assert!(alive(pid), "the adopted Pi stopped before its idle delay");
+    supervisor.park_idle(Duration::ZERO).await;
+    let parked_by_idle = next.runner.session(&rig.reference).unwrap().unwrap().parked;
+    let stopped_by_idle = !alive(pid);
+    hosted.shutdown().await;
+    assert!(
+        parked_by_idle && stopped_by_idle,
+        "late tool controls kept the adopted worker from parking"
+    );
+}
+
 #[tokio::test]
 async fn pi_session_restart_adopts_a_busy_holder_and_reopens_from_the_record() {
     let rig = SessionRig::new();

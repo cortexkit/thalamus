@@ -1026,6 +1026,13 @@ impl Runner {
         if session.ended_reason.is_some() {
             return Ok(());
         }
+        if session.harness == crate::pi_head::HARNESS
+            && !session.head
+            && session.launch.private_host_paths.is_some()
+        {
+            self.store
+                .write(session_ref, |tx| tx.prune_stored_pi_live_calls())?;
+        }
         // A recorded permanent failure already settled recovery. Leave queued sends
         // for the next host instead of retrying the launch after every restart.
         if session.parked

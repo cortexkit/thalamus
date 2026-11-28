@@ -1447,21 +1447,24 @@ fn record_canonical(
             // against, and, only on a call a moved session imported, `call_carrier`, naming
             // the runner whose key the call keeps.
             let opencode2 = harness == crate::opencode2::HARNESS;
-            let call_key = if call.is_empty() {
-                None
+            let (call_key, on_demand_pi) = if call.is_empty() {
+                (None, false)
             } else if harness == crate::pi_head::HARNESS {
                 let session = tx
                     .session::<SessionRecord>()?
                     .ok_or(rusqlite::Error::InvalidQuery)?;
                 let keys = super::call_identity::CallKeys::of(&session);
-                Some(
-                    keys.pi_named(&super::call_identity::index_of(tx), mid, call)?
-                        .key,
+                (
+                    Some(
+                        keys.pi_named(&super::call_identity::index_of(tx), mid, call)?
+                            .key,
+                    ),
+                    !session.head && session.launch.private_host_paths.is_some(),
                 )
             } else if opencode2 {
-                Some(format!("{mid}/{call}"))
+                (Some(format!("{mid}/{call}")), false)
             } else {
-                None
+                (None, false)
             };
             let position = recorded["tools"].as_object().map_or(0, |tools| tools.len()) as u32;
             let mut pi_start = None;
@@ -1501,9 +1504,14 @@ fn record_canonical(
                     if opencode2 {
                         source.call_key = call_key.clone();
                     }
-                    tx.put_live_call(&owner.run_id, mid, &source)?;
+                    // Pi's journal may arrive before its tool controls. The indexed
+                    // reply already holds the call, and no later ingest is guaranteed
+                    // to clear a new live row for it.
+                    if !on_demand_pi || tx.message_assignment(mid)?.is_none() {
+                        tx.put_live_call(&owner.run_id, mid, &source)?;
+                        kept = true;
+                    }
                     tool["run_id"] = json!(owner.run_id);
-                    kept = true;
                 }
                 if opencode2 {
                     // A subscriber serving a call's start reads its name and arguments
