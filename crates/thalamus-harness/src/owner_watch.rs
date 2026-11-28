@@ -7,3 +7,8 @@
 mod unix;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::{supervisor_target, OwnerWatch, PreparedWatch};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::OwnerWatch;

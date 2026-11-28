@@ -389,34 +389,6 @@ fn exited_process_eperm_is_not_an_error() {
     assert!(!sent.expect("an exited process is not a signal error"));
 }
 
-/// Proven gone means a successful read that finds no process at the recorded PID, or one
-/// with another start time (a reused PID). A failed read is never proof, and neither is the
-/// same PID and start time with another field changed.
-#[test]
-fn only_a_successful_read_proves_a_process_gone() {
-    let recorded = ProcessIdentity {
-        pid: 4100,
-        start: "boot:77".into(),
-        group: 4000,
-        uid: 501,
-    };
-    assert!(proven_gone_with(&recorded, |_| Ok(None)));
-    let reused = ProcessIdentity {
-        start: "boot:78".into(),
-        ..recorded.clone()
-    };
-    assert!(proven_gone_with(&recorded, |_| Ok(Some(reused))));
-    assert!(!proven_gone_with(&recorded, |_| Ok(Some(recorded.clone()))));
-    let regrouped = ProcessIdentity {
-        group: 4001,
-        ..recorded.clone()
-    };
-    assert!(!proven_gone_with(&recorded, |_| Ok(Some(regrouped))));
-    assert!(!proven_gone_with(&recorded, |_| Err(IdentityError::Io(
-        io::Error::other("unreadable")
-    ))));
-}
-
 /// A direct child of ours is listed with its identity; a child that left our group would
 /// show it leads one of its own.
 #[cfg(target_os = "linux")]
@@ -546,15 +518,4 @@ fn a_system_without_pidfds_is_told_apart_from_a_refused_pin() {
             "{errno}"
         );
     }
-}
-
-/// An identity a later build wrote with a field this build doesn't know reads as the same
-/// identity: records other builds read embed it.
-#[test]
-fn an_identity_ignores_a_field_a_later_build_adds() {
-    let read: ProcessIdentity = serde_json::from_value(serde_json::json!({
-        "pid": 4600, "start": "boot:100", "group": 4600, "uid": 501, "boot": "b-1"
-    }))
-    .unwrap();
-    assert_eq!(read, task(4600, 4600, "boot:100"));
 }

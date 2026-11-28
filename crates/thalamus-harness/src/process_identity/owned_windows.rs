@@ -1,0 +1,476 @@
+use super::{windows, IdentityError, ProcessIdentity, KEEPER_GRACE, REAP_MARGIN};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Write};
+use std::mem::{size_of, MaybeUninit};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::ExitStatusExt;
+use std::path::Path;
+use std::process::ExitStatus;
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Globalization::{
+    CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN,
+};
+use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+use windows_sys::Win32::System::JobObjects::{
+    CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, ResumeThread, UpdateProcThreadAttribute,
+    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW,
+};
+
+/// The child ends of the standard streams. Each must be a real, inheritable handle
+/// opened with access appropriate for the stream.
+pub struct WindowsStdio<'a> {
+    pub stdin: BorrowedHandle<'a>,
+    pub stdout: BorrowedHandle<'a>,
+    pub stderr: BorrowedHandle<'a>,
+}
+
+/// Launch inputs for a keeper. Stdout, stderr, stdin and the explicitly listed
+/// handles are the only handles the child can inherit from the keeper.
+pub struct WindowsLaunch<'a> {
+    /// Absolute path to a native executable. Does not resolve a shell command or batch file.
+    pub executable: &'a Path,
+    /// Arguments excluding argv[0], quoted for the Windows C runtime argument parser.
+    pub args: &'a [OsString],
+    /// Complete environment, or `None` to inherit the keeper's environment.
+    pub environment: Option<&'a [(OsString, OsString)]>,
+    pub working_dir: Option<&'a Path>,
+    pub stdio: WindowsStdio<'a>,
+    /// Additional real, inheritable handles. The child sees their original handle values.
+    /// Do not use broad handle inheritance in concurrent launches from the keeper.
+    pub inherited_handles: &'a [BorrowedHandle<'a>],
+}
+
+/// The launch-only authority to stop a Windows host and all its descendants. The job
+/// is private to the keeper; dropping its last handle also ends its processes.
+#[derive(Debug)]
+pub struct WindowsOwnedChild {
+    job: OwnedHandle,
+    process: OwnedHandle,
+    identity: ProcessIdentity,
+}
+
+impl WindowsOwnedChild {
+    /// Starts the host in a private process group and a nested job with no breakaway.
+    /// The kernel assigns the job at process creation, before any child can spawn.
+    /// The job-list attribute requires Windows 10 / Windows Server 2016 or later.
+    pub fn spawn(launch: WindowsLaunch<'_>) -> Result<Self, IdentityError> {
+        Self::spawn_recorded(launch, |_| Ok(()))
+    }
+
+    /// Like [`Self::spawn`], but records the captured identity before the host runs.
+    /// If recording fails, closing the private job ends the still-suspended host.
+    pub fn spawn_recorded(
+        launch: WindowsLaunch<'_>,
+        record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
+    ) -> Result<Self, IdentityError> {
+        if !launch.executable.is_absolute() {
+            return Err(invalid("host executable path must be absolute").into());
+        }
+        let executable = wide_z(launch.executable.as_os_str())?;
+        let mut command = command_line(launch.executable, launch.args)?;
+        let environment = launch.environment.map(environment_block).transpose()?;
+        let working_dir = launch
+            .working_dir
+            .map(|dir| wide_z(dir.as_os_str()))
+            .transpose()?;
+        let job = create_job()?;
+        let jobs = [job.as_raw_handle()];
+        let stdin = launch.stdio.stdin.as_raw_handle();
+        let stdout = launch.stdio.stdout.as_raw_handle();
+        let stderr = launch.stdio.stderr.as_raw_handle();
+        let mut handles = Vec::new();
+        for raw in [stdin, stdout, stderr].into_iter().chain(
+            launch
+                .inherited_handles
+                .iter()
+                .map(AsRawHandle::as_raw_handle),
+        ) {
+            if !handles.contains(&raw) {
+                handles.push(raw);
+            }
+        }
+        let mut attributes = AttributeList::new()?;
+        attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+        attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = stdin;
+        startup.StartupInfo.hStdOutput = stdout;
+        startup.StartupInfo.hStdError = stderr;
+        startup.lpAttributeList = attributes.raw;
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: strings and environment are terminated, the command line is writable, and
+        // the attributes and their handle arrays stay live throughout the call. Win32 validates
+        // that the borrowed handles are inheritable. `info` is writable and owned by this call.
+        let created = unsafe {
+            CreateProcessW(
+                executable.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_NEW_PROCESS_GROUP
+                    | CREATE_SUSPENDED
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT,
+                environment
+                    .as_ref()
+                    .map_or(null(), |env| env.as_ptr().cast()),
+                working_dir.as_ref().map_or(null(), |dir| dir.as_ptr()),
+                (&startup as *const STARTUPINFOEXW).cast(),
+                &mut info,
+            )
+        };
+        if created == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: successful creation returned two distinct handles owned by this call.
+        let (process, thread) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(info.hProcess),
+                OwnedHandle::from_raw_handle(info.hThread),
+            )
+        };
+        if info.dwProcessId <= 4 {
+            return Err(IdentityError::Mismatch(info.dwProcessId));
+        }
+        let identity = windows::identity_for_handle(info.dwProcessId, &process)?;
+        record(&identity)?;
+        // SAFETY: `thread` owns the initial thread of the suspended child.
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self {
+            job,
+            process,
+            identity,
+        })
+    }
+
+    pub fn identity(&self) -> &ProcessIdentity {
+        &self.identity
+    }
+
+    /// Observes the leader's exit, not the disappearance of all processes in the job.
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        if windows::wait_for_process(&self.process, 0)? {
+            Ok(Some(self.exit_status()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Waits for the leader to exit. Use [`Self::stop`] to end its entire job.
+    pub fn wait(&self) -> io::Result<ExitStatus> {
+        windows::wait_for_process(&self.process, INFINITE)?;
+        self.exit_status()
+    }
+
+    fn exit_status(&self) -> io::Result<ExitStatus> {
+        let mut code = 0;
+        // SAFETY: the retained process handle is valid and code is a writable DWORD.
+        check(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) })?;
+        Ok(ExitStatus::from_raw(code))
+    }
+}
+
+/// How far the stop ladder had to go. These names are also used in stop logs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowsStopStep {
+    AlreadyGone,
+    StdinClosed,
+    Terminated,
+    Killed,
+}
+
+impl WindowsOwnedChild {
+    /// Closes the keeper's host stdin, gives the job time to empty, then tries a console
+    /// break and waits again before terminating the whole job. `close_stdin` must drop all
+    /// of the keeper's copies of the input writer; it must not wait for the host to exit.
+    /// A keeper without a shared console cannot deliver the break. A failed attempt is
+    /// logged and does not prevent the final job termination.
+    pub fn stop(&mut self, close_stdin: impl FnOnce()) -> io::Result<WindowsStopStep> {
+        self.stop_with(close_stdin, |step, error| {
+            let mut stderr = io::stderr().lock();
+            if let Some(error) = error {
+                let _ = writeln!(stderr, "host stop {step:?}: {error}");
+            } else {
+                let _ = writeln!(stderr, "host stop {step:?}");
+            }
+        })
+    }
+
+    /// Stops a job only if the request names its exact launch identity. A record is
+    /// not stop authority by itself and is never used to open a termination handle.
+    pub fn stop_recorded(
+        &mut self,
+        recorded: &ProcessIdentity,
+        close_stdin: impl FnOnce(),
+    ) -> Result<WindowsStopStep, IdentityError> {
+        if *recorded != self.identity {
+            return Err(IdentityError::Mismatch(recorded.pid));
+        }
+        Ok(self.stop(close_stdin)?)
+    }
+
+    fn stop_with(
+        &mut self,
+        close_stdin: impl FnOnce(),
+        mut log: impl FnMut(WindowsStopStep, Option<&io::Error>),
+    ) -> io::Result<WindowsStopStep> {
+        if self.is_stopped()? {
+            return Ok(WindowsStopStep::AlreadyGone);
+        }
+        close_stdin();
+        log(WindowsStopStep::StdinClosed, None);
+        if self.wait_stopped(KEEPER_GRACE)? {
+            return Ok(WindowsStopStep::StdinClosed);
+        }
+        let sent = self.send_break();
+        log(WindowsStopStep::Terminated, sent.as_ref().err());
+        if self.wait_stopped(KEEPER_GRACE)? {
+            return Ok(WindowsStopStep::Terminated);
+        }
+        // SAFETY: the private job handle belongs to this launch, not a computed PID list.
+        let killed = check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) });
+        log(WindowsStopStep::Killed, killed.as_ref().err());
+        killed?;
+        if !self.wait_stopped(REAP_MARGIN)? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "host job did not empty",
+            ));
+        }
+        Ok(WindowsStopStep::Killed)
+    }
+
+    fn send_break(&self) -> io::Result<()> {
+        if windows::wait_for_process(&self.process, 0)? {
+            return Err(io::Error::other("host group leader has exited"));
+        }
+        // SAFETY: the launch created this group, and the retained process handle keeps its
+        // PID from being recycled. It is never 0, which would broadcast to the whole console.
+        check(unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.identity.pid) })
+    }
+
+    fn is_stopped(&self) -> io::Result<bool> {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the job is live and the output buffer fits the requested accounting class.
+        check(unsafe {
+            QueryInformationJobObject(
+                self.job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                null_mut(),
+            )
+        })?;
+        // Job accounting can reach zero before a terminated process handle signals.
+        Ok(accounting.ActiveProcesses == 0 && windows::wait_for_process(&self.process, 0)?)
+    }
+
+    fn wait_stopped(&self, grace: Duration) -> io::Result<bool> {
+        let deadline = Instant::now() + grace;
+        loop {
+            if self.is_stopped()? {
+                return Ok(true);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+}
+
+fn create_job() -> io::Result<OwnedHandle> {
+    // SAFETY: null attributes make the unnamed job handle non-inheritable.
+    let raw = unsafe { CreateJobObjectW(null(), null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: creation returned a real handle owned by this call.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: raw names the owned job; the buffer fits its extended limit information.
+    check(unsafe {
+        SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    })?;
+    Ok(job)
+}
+
+struct AttributeList<'a> {
+    raw: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _buffer: Vec<MaybeUninit<usize>>,
+    _values: std::marker::PhantomData<&'a [HANDLE]>,
+}
+
+impl<'a> AttributeList<'a> {
+    fn new() -> io::Result<Self> {
+        let mut bytes = 0;
+        // SAFETY: null list requests the required storage size for two attributes.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut bytes) };
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![MaybeUninit::<usize>::uninit(); bytes.div_ceil(size_of::<usize>())];
+        let raw = buffer.as_mut_ptr().cast();
+        // SAFETY: raw points at aligned storage of at least the requested size.
+        check(unsafe { InitializeProcThreadAttributeList(raw, 2, 0, &mut bytes) })?;
+        Ok(Self {
+            raw,
+            _buffer: buffer,
+            _values: std::marker::PhantomData,
+        })
+    }
+
+    fn add(&mut self, kind: u32, handles: &'a [HANDLE]) -> io::Result<()> {
+        // SAFETY: these attributes accept an array of HANDLEs, which remains borrowed for
+        // the lifetime of the list. The API does not mutate the array.
+        check(unsafe {
+            UpdateProcThreadAttribute(
+                self.raw,
+                0,
+                kind as usize,
+                handles.as_ptr().cast_mut().cast(),
+                std::mem::size_of_val(handles),
+                null_mut(),
+                null(),
+            )
+        })
+    }
+}
+
+impl Drop for AttributeList<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the attribute list was initialized successfully and its storage is still live.
+        unsafe { DeleteProcThreadAttributeList(self.raw) };
+    }
+}
+
+fn check(result: i32) -> io::Result<()> {
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+fn wide_z(value: &OsStr) -> io::Result<Vec<u16>> {
+    let mut units: Vec<_> = value.encode_wide().collect();
+    if units.contains(&0) {
+        return Err(invalid("Windows launch string contains NUL"));
+    }
+    units.push(0);
+    Ok(units)
+}
+
+fn command_line(executable: &Path, args: &[OsString]) -> io::Result<Vec<u16>> {
+    const QUOTE: u16 = b'"' as u16;
+    const SLASH: u16 = b'\\' as u16;
+    let mut line = vec![QUOTE];
+    // argv[0] has its own parsing rule: quotes surround the executable path, and
+    // backslashes are literal. Quotes cannot be part of a Windows executable path.
+    for unit in executable.as_os_str().encode_wide() {
+        if unit == 0 || unit == QUOTE {
+            return Err(invalid("invalid character in Windows executable path"));
+        }
+        line.push(unit);
+    }
+    line.push(QUOTE);
+    for arg in args {
+        line.extend([b' ' as u16, QUOTE]);
+        let mut slashes = 0;
+        for unit in arg.encode_wide() {
+            match unit {
+                0 => return Err(invalid("Windows argument contains NUL")),
+                SLASH => slashes += 1,
+                _ => {
+                    // Only backslashes immediately before a quote are escapes.
+                    let escapes = if unit == QUOTE {
+                        2 * slashes + 1
+                    } else {
+                        slashes
+                    };
+                    line.extend(std::iter::repeat_n(SLASH, escapes));
+                    line.push(unit);
+                    slashes = 0;
+                }
+            }
+        }
+        line.extend(std::iter::repeat_n(SLASH, 2 * slashes));
+        line.push(QUOTE);
+    }
+    line.push(0);
+    Ok(line)
+}
+
+fn environment_block(entries: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
+    use std::cmp::Ordering;
+    let mut entries = entries
+        .iter()
+        .map(|(name, value)| {
+            let name = wide_z(name)?;
+            if name.len() == 1 || name.contains(&(b'=' as u16)) {
+                return Err(invalid("invalid Windows environment variable name"));
+            }
+            Ok((name, wide_z(value)?))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let compare = |left: &[u16], right: &[u16]| {
+        // SAFETY: both names are NUL-terminated. Compare exactly as Windows orders
+        // environment names: case-insensitive ordinal order, not the current locale.
+        match unsafe { CompareStringOrdinal(left.as_ptr(), -1, right.as_ptr(), -1, 1) } {
+            CSTR_LESS_THAN => Ordering::Less,
+            CSTR_GREATER_THAN => Ordering::Greater,
+            CSTR_EQUAL => Ordering::Equal,
+            _ => unreachable!("CompareStringOrdinal failed on valid input"),
+        }
+    };
+    entries.sort_by(|(left, _), (right, _)| compare(left, right));
+    if entries
+        .windows(2)
+        .any(|pair| compare(&pair[0].0, &pair[1].0).is_eq())
+    {
+        return Err(invalid("duplicate Windows environment variable name"));
+    }
+    let mut block = Vec::new();
+    for (mut name, value) in entries {
+        *name.last_mut().expect("name has a terminator") = b'=' as u16;
+        block.extend(name);
+        block.extend(value);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+#[cfg(test)]
+mod tests;

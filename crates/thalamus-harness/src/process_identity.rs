@@ -1,6 +1,6 @@
 //! Kernel process identity and identity-checked signalling, shared by every host adapter.
 //!
-//! Signalling follows one rule: signal only what you can prove you created, and only that one
+//! On Unix, signal only what you can prove you created, and only that one
 //! process, never a process group. A host signals its own child only through [`OwnedProcess`],
 //! which only a launch creates and which stops granting anything once the child is reaped.
 //! Launched children stay in the module's process group and session, the containment the daemon
@@ -14,6 +14,9 @@
 //! never signalled (see `recovery`). Every signal sent by pid passes one sink that accepts only a single
 //! process above init: 0, 1 and every negative target (a group, or at -1 every process this user
 //! may signal) are refused.
+//!
+//! On Windows, [`WindowsOwnedChild`] keeps the job handle from launch, so teardown can end
+//! the host and its descendants without looking for them by PID.
 //!
 //! On Linux the owner is the task's effective uid from `/proc/<pid>/status`, never the owner of
 //! the `/proc/<pid>/stat` file, because Linux reports root as that file's owner while a task is
@@ -38,8 +41,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, not(windows))))]
 mod procfs;
+#[cfg(windows)]
+pub(crate) mod windows;
 
 /// A process's identity. Records that other builds read embed it (a holder's record, an
 /// inventory record), so it ignores fields it doesn't know: a later build may add one, a
@@ -49,17 +54,29 @@ mod procfs;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
-    /// Linux boot UUID plus start ticks, or macOS kernel start seconds and microseconds.
+    /// Linux boot UUID plus start ticks, macOS kernel start seconds and microseconds, or
+    /// Windows creation time (100 ns ticks since 1601, in decimal).
     pub start: String,
+    /// Unix process group; zero on Windows, where a group is known only to the launcher.
     pub group: u32,
-    pub uid: u32,
+    pub uid: ProcessOwner,
 }
 
+/// Unix effective UID or Windows token user SID in string form.
+#[cfg(windows)]
+pub type ProcessOwner = String;
+#[cfg(not(windows))]
+pub type ProcessOwner = u32;
+
 mod owned;
+#[cfg(windows)]
+mod owned_windows;
 #[cfg(target_os = "linux")]
 mod pinned;
 mod recovery;
 pub use owned::{OwnedAsyncChild, OwnedChild, OwnedProcess, ProcessEvent};
+#[cfg(windows)]
+pub use owned_windows::{WindowsLaunch, WindowsOwnedChild, WindowsStdio, WindowsStopStep};
 #[cfg(target_os = "linux")]
 pub use pinned::{PinError, PinnedProcess};
 pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};
@@ -104,24 +121,37 @@ pub const STOP: i32 = libc::SIGSTOP;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const STOP: i32 = 17;
 
-pub fn current_uid() -> Result<u32, IdentityError> {
+pub fn current_uid() -> Result<ProcessOwner, IdentityError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         Ok(unsafe { libc::geteuid() })
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        Ok(windows::current_sid()?)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Err(IdentityError::UnsupportedPlatform)
     }
 }
 
 /// Uses kernel data directly: spawning ps here can stall the lifecycle for tens of seconds.
-/// `None` means the process is gone, including a zombie waiting to be reaped.
+/// `None` means the process is gone, including a Unix zombie or a Windows PID that
+/// `OpenProcess` could not open.
 pub fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, IdentityError> {
-    Ok(read_process(pid)?.map(|(identity, _)| identity))
+    #[cfg(not(windows))]
+    {
+        Ok(read_process(pid)?.map(|(identity, _)| identity))
+    }
+    #[cfg(windows)]
+    {
+        windows::read_identity(pid)
+    }
 }
 
 /// A process identity together with its current parent PID.
+#[cfg(not(windows))]
 fn read_process(pid: u32) -> Result<Option<(ProcessIdentity, u32)>, IdentityError> {
     if pid <= 1 || pid > i32::MAX as u32 {
         return Err(IdentityError::Mismatch(pid));
@@ -202,6 +232,7 @@ pub fn signal_process(recorded: &ProcessIdentity, signal: i32) -> Result<bool, I
 
 /// The single-process decision of [`signal_process`] and [`OwnedProcess::signal`], with the
 /// identity read and the kernel call passed in so tests can drive it with recording fakes.
+#[cfg(not(windows))]
 fn signal_process_with(
     recorded: &ProcessIdentity,
     signal: i32,
@@ -220,6 +251,7 @@ fn signal_process_with(
 /// A PID as a positive `kill` target: 0 means the caller's own process group, 1 is init, and
 /// a value past `i32::MAX` wraps to a negative number, which names a group or, at -1, every
 /// process the caller may signal.
+#[cfg(not(windows))]
 fn positive_target(pid: u32) -> Result<i32, IdentityError> {
     match i32::try_from(pid) {
         Ok(target) if target > 1 => Ok(target),
@@ -294,6 +326,7 @@ fn dispatch_with(target: i32, signal: i32, send: impl FnOnce(i32, i32) -> i32) -
 /// process is no longer where it was launched), the record must name a PID above init that fits
 /// a signed PID, and the process must belong to the user doing the signalling. It does not ask
 /// the process to lead a group: launched children share the module's.
+#[cfg(not(windows))]
 fn verify_recorded(
     recorded: &ProcessIdentity,
     current: &ProcessIdentity,
@@ -309,6 +342,7 @@ fn verify_recorded(
 /// Orders two start stamps from the same machine and boot: both platforms record two integers
 /// (macOS seconds and microseconds; Linux boot id and start ticks, where only equal boot ids
 /// compare). Anything unparsable is "not after", which excludes the process.
+#[cfg(not(windows))]
 fn started_after(child: &str, parent: &str) -> bool {
     let split = |stamp: &str| -> Option<(String, u64)> {
         let (head, tail) = stamp.rsplit_once(':')?;
@@ -332,10 +366,19 @@ fn started_after(child: &str, parent: &str) -> bool {
 /// Whether the process `recorded` names is proven gone: an identity read succeeded and found
 /// no process at its PID (a zombie reads as gone), or one whose start time differs, which is
 /// another process that reused the PID. A failed read is never proof, and neither is a live
-/// process with the same PID and start time whose other fields differ. A process proven gone
-/// this way was never signalled for it: a reused PID grants nothing.
+/// process with the same PID and start time whose other fields differ. On Windows an
+/// `OpenProcess` failure counts as absence; failing to inspect an opened handle does not.
+/// A reused PID grants no authority to stop a process.
 pub fn proven_gone(recorded: &ProcessIdentity) -> bool {
-    proven_gone_with(recorded, read_identity)
+    #[cfg(not(windows))]
+    {
+        proven_gone_with(recorded, read_identity)
+    }
+    #[cfg(windows)]
+    {
+        // Reading the token SID is unnecessary here and could fail while creation time is readable.
+        matches!(windows::open_recorded(recorded), Ok(None))
+    }
 }
 
 /// [`proven_gone`] with the identity read passed in, so tests can make it fail.
@@ -354,6 +397,7 @@ pub fn proven_gone_with(
 /// with its identity (`group == pid` when it leads a group of its own). A stop that signals
 /// the parent's PID alone leaves them running; they were found by scanning the process
 /// table, not created by us, so they are only ever reported, never signalled.
+#[cfg(not(windows))]
 pub fn direct_children(parent: &ProcessIdentity) -> Result<Vec<ProcessIdentity>, IdentityError> {
     let uid = current_uid()?;
     let mut children = Vec::new();
@@ -378,6 +422,7 @@ pub fn direct_children(parent: &ProcessIdentity) -> Result<Vec<ProcessIdentity>,
 /// created by us, so they are only ever reported, never signalled. A candidate qualifies when
 /// its parent PID is the parent's, it started after the parent, it belongs to this user and it
 /// leads a group other than the parent's; the parent's own live identity is not re-read here.
+#[cfg(not(windows))]
 pub fn child_group_leaders(
     parent: &ProcessIdentity,
 ) -> Result<Vec<ProcessIdentity>, IdentityError> {
@@ -400,7 +445,18 @@ pub fn child_group_leaders(
     Ok(leaders)
 }
 
+#[cfg(windows)]
+pub fn direct_children(_: &ProcessIdentity) -> Result<Vec<ProcessIdentity>, IdentityError> {
+    Err(IdentityError::UnsupportedPlatform)
+}
+
+#[cfg(windows)]
+pub fn child_group_leaders(_: &ProcessIdentity) -> Result<Vec<ProcessIdentity>, IdentityError> {
+    Err(IdentityError::UnsupportedPlatform)
+}
+
 /// PIDs that may be children of `parent`; each is re-read and its parent PID re-checked.
+#[cfg(not(windows))]
 fn candidate_children(parent: u32) -> Result<Vec<u32>, IdentityError> {
     #[cfg(target_os = "linux")]
     {
@@ -442,4 +498,6 @@ fn candidate_children(parent: u32) -> Result<Vec<u32>, IdentityError> {
 }
 
 #[cfg(test)]
+mod record_tests;
+#[cfg(all(test, not(windows)))]
 mod tests;

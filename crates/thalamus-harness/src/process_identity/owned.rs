@@ -15,7 +15,9 @@
 //! Each signal also re-reads the child's identity and goes ahead only while it still matches
 //! the one recorded at launch (see [`super::signal_process`]).
 
-use super::{read_identity, verify_recorded, IdentityError, ProcessIdentity};
+#[cfg(not(windows))]
+use super::{read_identity, verify_recorded};
+use super::{IdentityError, ProcessIdentity};
 use std::io;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,6 +39,7 @@ pub enum ProcessEvent {
 }
 
 #[derive(Debug)]
+#[cfg_attr(windows, allow(dead_code, clippy::large_enum_variant))]
 enum Child {
     Sync(std::process::Child),
     Async(tokio::process::Child),
@@ -92,6 +95,7 @@ pub struct OwnedProcess {
 }
 
 impl OwnedProcess {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn new(identity: ProcessIdentity, child: Child) -> Self {
         Self {
             identity,
@@ -131,7 +135,10 @@ impl OwnedProcess {
     /// The process's exit status if it has exited, without reaping it. The process stays a
     /// zombie that reserves its PID until [`Self::try_reap`] or [`Self::reap`].
     pub fn peek_exit(&self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(not(windows))]
         let mut reapable = self.lock()?;
+        #[cfg(windows)]
+        let reapable = self.lock()?;
         if let Some(status) = reapable.status {
             return Ok(Some(status));
         }
@@ -272,6 +279,7 @@ fn wait_exit(_: u32, _: bool) -> io::Result<Option<ExitStatus>> {
 
 /// Reads a just-launched child's identity and requires a PID above init that this user owns. It
 /// does not ask the child to lead a group: a launched child stays in the module's group.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn capture(pid: u32) -> Result<ProcessIdentity, IdentityError> {
     let identity = read_identity(pid)?.ok_or(IdentityError::Mismatch(pid))?;
     verify_recorded(&identity, &identity, super::current_uid()?)?;
