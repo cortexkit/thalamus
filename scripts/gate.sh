@@ -1,7 +1,7 @@
 #!/bin/bash
-# The local landing gate runs the checks shown in STRUCTURE.md. Use CI for the
-# layout, external-path-dependency and pin-reachability checks. Run this script
-# from a clean checkout of exactly the commit:
+# The serial landing gate: every check CI runs except pin reachability, which needs
+# GitHub (run `python3 probes/pin_reachability.py` on a networked machine). Run this
+# script from a clean checkout of exactly the commit:
 #   scripts/gate.sh <full sha> <path to a subconscious checkout> [part]
 # Parts: lint, tests (including Cargo-list probes), start-gap, daemon, plugins.
 # Without a part it retains the serial order and LINUX_GATE_OK marker. A selected
@@ -124,9 +124,10 @@ echo "node suites: $(wc -l < $T/nodesuites | tr -d ' ') passed"
 }
 repository_probes() {
 # Run pin reachability separately on a networked machine: python3 probes/pin_reachability.py
-for check in ckdev_test_names ignored_unit_tests file_sizes no_duplicate_subc; do
+for check in ckdev_test_names ignored_unit_tests file_sizes no_duplicate_subc no_external_path_deps; do
   python3 probes/$check.py >$T/$check 2>&1 || fail $check $T/$check
 done
+scripts/check-cortexkit-layout.sh >$T/layout 2>&1 || fail "cortexkit layout" $T/layout
 }
 probe_unit_tests() {
 # Read the probe unit tests from ci.yml so the list stays in one place.

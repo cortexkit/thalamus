@@ -89,10 +89,12 @@ checks serially on a 16-core Linux machine (or one named part) from a clean chec
 `thalamus-high-water`, workspace tests, the `keeper-test-seams` `host_supervisor`
 start-gap test, `cargo nextest` on `real_daemon_e2e` with `THALAMUS_SUBCONSCIOUS_ROOT`,
 npm typechecks and `node --test` suites, repository probes (`ckdev_test_names.py`,
-`ignored_unit_tests.py`, `file_sizes.py`, `no_duplicate_subc.py`), and the Python unit
+`ignored_unit_tests.py`, `file_sizes.py`, `no_duplicate_subc.py`,
+`no_external_path_deps.py`), the `.cortexkit/` layout check, and the Python unit
 suites in `ci.yml` except the pin-reachability suite. The subconscious checkout must contain the
 daemon commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`.
-Use CI for the layout, external-path-dependency and pin-reachability checks.
+Pin reachability fetches from GitHub, so run `python3 probes/pin_reachability.py` on a
+networked machine or leave it to CI.
 
 ### CI
 
