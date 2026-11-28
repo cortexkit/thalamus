@@ -18,7 +18,8 @@ use crate::{
     runner::{
         export::ExportFile,
         host::{
-            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, SteerHandoff,
+            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, StandbyBind,
+            StandbyCheck, StandbySession, SteerHandoff,
         },
         store::harness_content::ContentLocator,
     },
@@ -3277,6 +3278,15 @@ impl Opencode2Host {
 
 #[async_trait]
 impl Host for Opencode2Host {
+    fn bind_standby(
+        &self,
+        reference: &str,
+        session: StandbySession<'_>,
+        check: StandbyCheck,
+    ) -> Result<StandbyBind, crate::Error> {
+        self.standby_binding(reference, &session, check)
+    }
+
     fn for_content(
         &self,
         content: Option<&ContentLocator>,

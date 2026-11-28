@@ -427,7 +427,7 @@ async fn worker_follow_up_and_cancel_can_wake_a_standby_holder() {
                 for _ in 0..2 {
                     assert!(rig
                         .runner
-                        .opencode2_worker_work(&workers.server_key(), true)
+                        .server_has_outstanding_work(&workers.server_key(), true)
                         .unwrap());
                     assert!(!idle.stop_if_elapsed(true, || panic!("the worker has an active run")));
                     tokio::time::sleep(2 * after).await;
@@ -480,12 +480,12 @@ async fn a_queued_worker_send_keeps_the_server_busy_without_a_host_call() {
     for _ in 0..2 {
         let queued = rig
             .runner
-            .opencode2_worker_work(&workers.server_key(), true)
+            .server_has_outstanding_work(&workers.server_key(), true)
             .unwrap();
         assert!(queued);
         assert!(!rig
             .runner
-            .opencode2_worker_work(&workers.server_key(), false)
+            .server_has_outstanding_work(&workers.server_key(), false)
             .unwrap());
         assert!(!idle.stop_if_elapsed(queued, || panic!("a send is queued")));
         tokio::time::sleep(2 * after).await;

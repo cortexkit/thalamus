@@ -541,10 +541,13 @@ impl Runner {
             .unwrap()
     }
 
-    /// Check the indexed, outstanding work on this server, including work not yet
-    /// attached after a module restart. An unhanded send needs a server, but is
-    /// not a run ended by the previous holder's stop.
-    pub(crate) fn opencode2_worker_work(&self, server: &str, queued: bool) -> Result<bool, Error> {
+    /// Check outstanding work on a recorded server, even before its sessions are attached.
+    /// An unhanded send needs service but did not run on the previous holder.
+    pub(crate) fn server_has_outstanding_work(
+        &self,
+        server: &str,
+        include_queued: bool,
+    ) -> Result<bool, Error> {
         for reference in self.store.outstanding_turn_session_refs()? {
             let busy = self.store.sweep_facts(&reference, |tx, session| {
                 let Some(session) = session.filter(|session| {
@@ -557,13 +560,30 @@ impl Runner {
                     return Ok(false);
                 };
                 let (running, held) = tx.drain_counts(&session.lineage)?;
-                Ok(running != 0 || (queued && held != 0))
+                Ok(running != 0 || (include_queued && held != 0))
             })?;
             if busy {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    pub(crate) fn recorded_content_locator(
+        &self,
+        reference: &str,
+    ) -> Result<Option<store::harness_content::ContentLocator>, Error> {
+        self.store.snapshot(reference, |tx| tx.content_locator())
+    }
+
+    pub(crate) fn session_has_unhanded_send(
+        &self,
+        reference: &str,
+        lineage: &str,
+    ) -> Result<bool, Error> {
+        self.store.snapshot(reference, |tx| {
+            tx.drain_counts(lineage).map(|(_, queued)| queued != 0)
+        })
     }
 
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
@@ -1074,11 +1094,14 @@ impl Runner {
         if session.ended_reason.is_some() {
             return Ok(());
         }
-        if self
-            .host_for(&session)?
-            .opencode2()
-            .is_some_and(|host| host.bind_standby_worker(session_ref, &session))
-        {
+        if matches!(
+            self.host_for(&session)?.bind_standby(
+                session_ref,
+                (&session).into(),
+                host::StandbyCheck::Recovery,
+            )?,
+            host::StandbyBind::Bound
+        ) {
             return Ok(());
         }
         // A recorded permanent failure already settled recovery. Leave queued sends
@@ -1365,31 +1388,18 @@ impl Runner {
         if self.host_drain_phase(&session) == Some(super::host_drain::Phase::Stopping) {
             return Ok(host::HostState::Unknown);
         }
-        // Startup can open the runner before the shared server publishes its endpoint.
-        // That is not an unreadable message: leave delivery choices untouched until
-        // the server is ready, when `host_ready` wakes the watcher without a backoff.
-        if let Some(store::harness_content::ContentLocator::Opencode2 { server, .. }) =
-            self.store
-                .snapshot(session_ref, |tx| tx.content_locator())?
-        {
-            if crate::opencode2::server_endpoint(&server).is_none() {
-                let Some(worker) =
-                    crate::opencode2::worker_host(&server).filter(|host| host.unknown().is_none())
-                else {
-                    self.host_waiting(session_ref, Some("host_unreachable"))?;
-                    return Ok(host::HostState::Unknown);
-                };
-                if !worker.bind_standby_worker(session_ref, &session) {
-                    return Ok(host::HostState::Unknown);
-                }
-                let (_, queued) = self
-                    .store
-                    .snapshot(session_ref, |tx| tx.drain_counts(&session.lineage))?;
-                // An unhanded send is new work for this server. Observing an old
-                // run, for example after a forced drain, must not start its replacement.
-                if queued == 0 {
-                    return Ok(host::HostState::Unknown);
-                }
+        match self.host_for(&session)?.bind_standby(
+            session_ref,
+            (&session).into(),
+            host::StandbyCheck::Observation,
+        )? {
+            host::StandbyBind::NotHeld => {}
+            host::StandbyBind::Bound | host::StandbyBind::Starting => {
+                return Ok(host::HostState::Unknown);
+            }
+            host::StandbyBind::Unreachable => {
+                self.host_waiting(session_ref, Some("host_unreachable"))?;
+                return Ok(host::HostState::Unknown);
             }
         }
         // The record as this pass read it, before it releases the session lock for host

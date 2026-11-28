@@ -100,18 +100,63 @@ impl Opencode2Host {
         }
     }
 
-    pub(crate) fn bind_standby_worker(
+    pub(super) fn standby_binding(
         &self,
         reference: &str,
-        session: &crate::runner::SessionRecord,
-    ) -> bool {
+        session: &StandbySession<'_>,
+        check: StandbyCheck,
+    ) -> Result<StandbyBind, crate::Error> {
+        if matches!(check, StandbyCheck::Recovery) {
+            // The runner already selected the adapter for the recorded session. A
+            // dormant server needs only its in-memory binding, not a relaunch.
+            return Ok(if self.remember_standby_session(reference, session) {
+                StandbyBind::Bound
+            } else {
+                StandbyBind::NotHeld
+            });
+        }
+
+        // Use the locator that identifies the session's stored messages. An observation
+        // may arrive before startup has published that server's endpoint.
+        let runner = self.runner.get().and_then(Weak::upgrade);
+        let recorded;
+        let content = if let Some(runner) = &runner {
+            recorded = runner.recorded_content_locator(reference)?;
+            recorded.as_ref()
+        } else {
+            session.content
+        };
+        let Some(ContentLocator::Opencode2 { server, .. }) = content else {
+            return Ok(StandbyBind::NotHeld);
+        };
+        if server_endpoint(server).is_some() {
+            return Ok(StandbyBind::NotHeld);
+        }
+        let Some(worker) = worker_host(server).filter(|host| host.unknown().is_none()) else {
+            return Ok(StandbyBind::Unreachable);
+        };
+        if !worker.remember_standby_session(reference, session) {
+            return Ok(StandbyBind::Starting);
+        }
+        let runner = runner.or_else(|| worker.runner.get().and_then(Weak::upgrade));
+        // An unhanded send needs service. Observing an old run alone, for example
+        // after a forced drain, must not start the replacement.
+        if let Some(runner) = runner {
+            if runner.session_has_unhanded_send(reference, session.lineage)? {
+                return Ok(StandbyBind::NotHeld);
+            }
+        }
+        Ok(StandbyBind::Bound)
+    }
+
+    fn remember_standby_session(&self, reference: &str, session: &StandbySession<'_>) -> bool {
         if self.this.get().is_none() || !self.worker_standby() {
             return false;
         }
-        if let Some(handle) = &session.host {
+        if let Some(handle) = session.handle {
             // Rebuild the same in-memory binding as a relaunch, without waking the holder.
             self.attach_session(
-                &session.key,
+                session.key,
                 Attached {
                     session: handle.id.clone(),
                     reference: reference.to_owned(),
@@ -166,7 +211,7 @@ impl Opencode2Host {
                 .and_then(std::sync::Weak::upgrade)
                 .is_some_and(|runner| {
                     matches!(
-                        runner.opencode2_worker_work(&self.server_key(), false),
+                        runner.server_has_outstanding_work(&self.server_key(), false),
                         Ok(false)
                     )
                 })
@@ -188,7 +233,7 @@ impl Opencode2Host {
                 .and_then(std::sync::Weak::upgrade)
                 .is_none_or(|runner| {
                     !matches!(
-                        runner.opencode2_worker_work(&self.server_key(), true),
+                        runner.server_has_outstanding_work(&self.server_key(), true),
                         Ok(false)
                     )
                 });

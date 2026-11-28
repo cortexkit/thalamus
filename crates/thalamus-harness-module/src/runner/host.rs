@@ -217,6 +217,43 @@ pub enum HostState {
     Unknown,
 }
 
+/// Information a shared host needs to bind a recorded session without starting its server.
+pub struct StandbySession<'a> {
+    pub key: &'a str,
+    pub handle: Option<&'a SessionHandle>,
+    pub launch: &'a Launch,
+    pub lineage: &'a str,
+    pub content: Option<&'a super::store::harness_content::ContentLocator>,
+}
+
+impl<'a> From<&'a super::SessionRecord> for StandbySession<'a> {
+    fn from(session: &'a super::SessionRecord) -> Self {
+        Self {
+            key: &session.key,
+            handle: session.host.as_ref(),
+            launch: &session.launch,
+            lineage: &session.lineage,
+            content: session.content.as_ref(),
+        }
+    }
+}
+
+pub enum StandbyCheck {
+    Recovery,
+    Observation,
+}
+
+pub enum StandbyBind {
+    /// No standby handling blocks this operation.
+    NotHeld,
+    /// The session is bound in memory, with no need to wake its server.
+    Bound,
+    /// Wait for readiness without marking the host unreachable.
+    Starting,
+    /// The host's server is not reachable.
+    Unreachable,
+}
+
 /// What this module instance has learned about the session's held host.
 /// This is independent of taking that session's stored history in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -315,6 +352,17 @@ pub trait Host: Send + Sync {
         _content: Option<&super::store::harness_content::ContentLocator>,
     ) -> Result<Option<&Arc<dyn Host>>, crate::Error> {
         Ok(None)
+    }
+
+    /// Bind a dormant session or report readiness using local state only. An observation
+    /// may continue if queued work actually needs the server.
+    fn bind_standby(
+        &self,
+        _reference: &str,
+        _session: StandbySession<'_>,
+        _check: StandbyCheck,
+    ) -> Result<StandbyBind, crate::Error> {
+        Ok(StandbyBind::NotHeld)
     }
 
     /// A private process supervisor can own idle parking instead of the runner's timer.
