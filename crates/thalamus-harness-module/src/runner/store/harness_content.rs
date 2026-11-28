@@ -43,6 +43,15 @@ impl ContentLocator {
             Self::ClaudeCode { .. } => crate::claude_code::HARNESS,
         }
     }
+
+    /// Which of its host's servers holds the session, for a host that runs more than
+    /// one. `None` for a host with a single server.
+    pub(crate) fn server(&self) -> Option<&str> {
+        match self {
+            Self::Opencode2 { server, .. } => Some(server),
+            _ => None,
+        }
+    }
 }
 
 /// Reads one session's messages from its harness's store.

@@ -387,7 +387,8 @@ async fn worker_server_record_survives_scope_change_relaunch_and_disabling_place
     let followup = asked(&workers);
     assert!(hit(&followup, "POST", native, "/prompt"), "{followup:?}");
     let run = admitted["run_id"].as_str().unwrap();
-    // The stand-in acknowledged the prompt but doesn't stream the landing row.
+    // The stand-in acknowledges the prompt but never streams OpenCode's stored copy of
+    // it, which is what marks the run active; mark it active by hand.
     rig.runner
         .store_for_test()
         .write(&reference, |tx| {

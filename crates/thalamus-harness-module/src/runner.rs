@@ -2143,11 +2143,9 @@ pub(crate) fn cleans_replies(
 }
 
 impl SessionRecord {
+    /// The host server the session was placed on, which a relaunch keeps it on.
     fn recorded_server(&self) -> Option<&str> {
-        match self.content.as_ref()? {
-            store::harness_content::ContentLocator::Opencode2 { server, .. } => Some(server),
-            _ => None,
-        }
+        self.content.as_ref()?.server()
     }
 
     /// Learn head status only from the daemon's stamp for the session's own scope.
