@@ -550,9 +550,11 @@ module started has an object named after its harness:
 `requests` is how many of the host's newest requests are counted (at most 2,048) and
 `asked` how many of them asked the module what to send. The percentiles are whole
 milliseconds by the host process's clock: of all counted requests, of those that asked,
-and of those that went out without asking (only OpenCode 2 has such requests today). A
-group with no request is left out, a host with no report is absent, and a module restart
-starts the count again. The values are kept in memory only and never degrade health.
+and of those that went out without asking. Both OpenCode 2 and Pi send such requests:
+a request that had nothing to ask the module for goes out without asking when the
+module's last answer allowed that, and its report afterwards says so. A group with no
+request is left out, a host with no report is absent, and a module restart starts the
+count again. The values are kept in memory only and never degrade health.
 Proven by `health::tests::hook_times_are_reported_per_host_without_degrading_health`
 and the tests in `runner::hook_times`.
 

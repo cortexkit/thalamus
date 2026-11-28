@@ -2450,7 +2450,8 @@ impl Runner {
     /// Note a model request's hook time from the report `harness`'s plugin or extension
     /// sent after the request went out ([`hook_times`]). `report` is one
     /// `logging::step_render` accepted. A request went out without asking the module only
-    /// when the report says so (`asked.unasked_at_ms`, which only OpenCode 2 sends).
+    /// when the report says so (`asked.unasked_at_ms`, which the OpenCode 2 plugin and the
+    /// Pi extension both send for a request they joined locally without asking).
     pub(crate) fn note_hook_time(&self, harness: &'static str, report: &Value) {
         let Some(elapsed_ms) = report["elapsed_ms"].as_u64() else {
             return;
