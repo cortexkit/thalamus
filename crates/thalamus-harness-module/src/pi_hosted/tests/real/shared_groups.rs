@@ -258,6 +258,7 @@ async fn real_pi_shared_groups_system_text_default_requires_the_provider_declara
         .as_object_mut()
         .unwrap()
         .remove("preset");
+    plan["system_text_items"][0]["params"]["role"] = json!("worker");
     let marker = "Default system text probe";
     let send = json!({"send_id": "default-text", "prompt": marker, "plan": plan,
         "model": {"provider": MODEL, "model": MODEL}});
@@ -296,7 +297,7 @@ async fn real_pi_shared_groups_system_text_default_requires_the_provider_declara
         .expect("the declared provider did not receive the system-text request");
     assert_eq!(
         request["arguments"]["system_text"],
-        json!({"params": {"role": "mason"}})
+        json!({"params": {"role": "worker"}})
     );
     assert!(
         open_tests::captures(rig.mock.1).iter().any(|capture| {
