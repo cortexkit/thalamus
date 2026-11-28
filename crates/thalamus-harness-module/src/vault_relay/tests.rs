@@ -833,11 +833,12 @@ mod relay {
             ] {
                 let params = json!({"credential_id": "antigravity:google", "record_version": 5,
                     "reason": "provider_verification_required", "provider_status": 403});
-                assert_eq!(
-                    client.call(op, params).await,
-                    Ok(stand_in::condition_reply(sample)),
-                    "{plugin} {op}"
-                );
+                let expected = if plugin == "anthropic-auth" {
+                    Ok(stand_in::condition_reply(sample))
+                } else {
+                    Err("plugin_not_allowed".into())
+                };
+                assert_eq!(client.call(op, params).await, expected, "{plugin} {op}");
             }
         }
         let requests = vault.requests.lock().unwrap();
