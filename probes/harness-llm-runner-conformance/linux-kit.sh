@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+export TMPDIR="${TMPDIR:-/tmp}"
 
 # Workers run named published case bodies; the repository owner runs the full kit
 # after merging their changes. Positional binary paths belong only to that full run.
@@ -30,7 +31,7 @@ opencode2)
         'opencode v2.3.2'|'opencode v2.4.1'|'opencode v2.4.2') ;;
         *) echo "Expected OpenCode 2.3.2, 2.4.1 or 2.4.2: $host_binary" >&2; exit 2 ;;
     esac
-    real_tests=runner::tests_opencode2_real::
+    real_tests='test(/^runner::tests_opencode2_real::/) and not test(/::(long_session_cost::|opencode2_turn_cost_at_1k_and_150k_messages$|opencode2_turn_cost_by_turns_taken$|opencode2_unasked_step_cost_by_window_size$|opencode2_server_cost_by_concurrent_capped_sessions$)/)'
     real_label=OpenCode
     ;;
 claude-code)
@@ -39,7 +40,7 @@ claude-code)
         '2.1.332 (Claude Code)') ;;
         *) echo "Expected Claude Code 2.1.332: $host_binary" >&2; exit 2 ;;
     esac
-    real_tests=runner::tests_claude_code_real::
+    real_tests='test(/^runner::tests_claude_code_real::/) and not test(/::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model$/)'
     real_label=Claude-Code
     ;;
 *)
@@ -236,16 +237,20 @@ for p in pathlib.Path(sys.argv[1]).glob('run-*'):
         shutil.move(str(p), str(pathlib.Path(sys.argv[3]) / p.name))
 PY
 set +e
-# The module's own real-host tests for the same host, serially.
-cargo test --locked -p thalamus-harness-module --lib -j "$jobs" -- \
-    "$real_tests" --ignored --nocapture --test-threads=1 \
-    2>&1 | tee "$evidence/real-${real_label,,}.log"
+# Run the selected host's loopback correctness tests. The holder must have the same
+# test seams as the library, including the hooks used by the not-delivered cases.
+(
+    cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness -j "$jobs" &&
+        THALAMUS_TEST_HOLDER_IMAGE="$CARGO_TARGET_DIR/debug/ck-thalamus-harness" \
+        cargo nextest run --locked -p thalamus-harness-module --features test-support \
+            --lib -j "$jobs" --run-ignored only --no-capture -E "$real_tests"
+) 2>&1 | tee "$evidence/real-${real_label,,}.log"
 real_status=${PIPESTATUS[0]}
 # The restart-survival cases (crates/thalamus-harness-module/tests/restart_survival_real.rs),
 # one at a time: each runs the module under its own daemon, the pin built above, with the
 # real OpenCode 2, Claude Code and Pi checked at the top. This includes daemon_shutdown's
 # checks that servers and helper processes are gone after daemon shutdown.
-# Only this step enables the feature the file needs.
+# Only this step enables restart-survival-real.
 # Its budget covers building the test and every case; past it,
 # timeout stops the run and the step's status is 124.
 restart_budget=${LINUX_KIT_RESTART_SURVIVAL_BUDGET:-60m}

@@ -8,6 +8,7 @@
 # checks its checksum, and filters only the loop over CASES; case bodies are unchanged.
 set -euo pipefail
 umask 077
+export TMPDIR="${TMPDIR:-/tmp}"
 root="${KIT_PROOF_REPOSITORY:-$(cd "$(dirname "$0")/../.." && pwd)}"
 cd "$root"
 evidence="${LINUX_FILTERED_EVIDENCE:-$root/target/filtered-kit-evidence}"

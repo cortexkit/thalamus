@@ -269,8 +269,9 @@ module on the same root and store.
 
 From the Thalamus checkout on a networked Linux machine, set `SUBC_REPO` to the
 path to a subconscious checkout containing the daemon revision pinned in `Cargo.toml`.
-The full run includes restart-survival tests, which need the pinned Pi executable
-even in OpenCode or Claude Code mode. Prepare it before running either mode:
+Install Python 3.11 or later and `cargo-nextest` for the full run. The restart-survival
+tests need the pinned Pi executable even in OpenCode or Claude Code mode. Prepare it
+before running either mode:
 
 ```sh
 set -euo pipefail
@@ -302,10 +303,18 @@ checks the archive's and the binary's SHA-256 before staging it. `linux-kit.sh` 
 the subconscious repository, the selected host executable and, optionally, the daemon
 commit it expects. It extracts the pinned daemon commit into job storage without touching the
 repository, builds `ck-subc` and `ck-bus`, runs the whole kit, prints its PASS, FAIL,
-SKIP and N/A counts, and then runs the module's real tests for the same host
-(`runner::tests_opencode2_real`, or `runner::tests_claude_code_real` with
-`KIT_HOST=claude-code`) serially. Any failed case, missing report or failed
-Cargo command makes it exit nonzero. Reports and logs go under
+SKIP and N/A counts, builds `ck-thalamus-harness` with `test-support` for the
+helper process that keeps the OpenCode server alive across module restarts, and
+runs the module's loopback correctness tests with that build and feature. It runs
+the selected host's tests (`runner::tests_opencode2_real`, or
+`runner::tests_claude_code_real` with `KIT_HOST=claude-code`) serially, followed by
+the restart-survival tests. The OpenCode cost and capacity measurements and the
+separately opt-in Claude Code live-model proof
+(`real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model`)
+are excluded. This step does not use a real model provider or an installed login.
+Any failed case, missing report or failed Cargo command makes it exit nonzero.
+Both scripts default to `/tmp` for scratch if `TMPDIR` is unset or empty.
+Reports and logs for the full run go under
 `target/evidence/linux-kit-<timestamp>-<pid>/`, or
 `LINUX_KIT_EVIDENCE`; copy them out before an ephemeral job is removed. Do not
 commit captures or logs containing conversation data.
