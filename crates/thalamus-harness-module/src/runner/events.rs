@@ -4298,7 +4298,11 @@ impl Runner {
             .insert(session_ref.to_owned());
     }
 
-    /// Run [`Runner::sweep`] whenever a receipt changes, and at least every second.
+    /// Run [`Runner::sweep`] in a loop. Between sweeps the watcher waits until `wake` is
+    /// notified (a receipt changed, among other causes) or one second has passed, then
+    /// runs one sweep to its end before it waits again. A notification never cuts a sweep
+    /// short; one that comes during a sweep is kept by `wake` and starts the next sweep as
+    /// soon as the current one ends. A slow sweep so delays the next one past the second.
     pub fn spawn_watcher(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let runner = Arc::downgrade(self);
         let wake = self.wake.clone();

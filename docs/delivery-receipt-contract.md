@@ -154,10 +154,15 @@ and `ledger::tests::failed_receipt_write_rolls_back_and_reports_no_change`.
 - The listener is not durable: a change committed while nobody listens is not
   replayed. A listener that must not miss one reads the receipts it follows when
   it starts. In `ck-thalamus-harness` the llm-runner is the listener: an outcome of
-  one of its own deliveries wakes its watcher at once (`wake_on_outcome`, registered
-  in `Runner::with_hosts`, `crates/thalamus-harness-module/src/runner.rs`). The
-  watcher also sweeps at least once a second (`Runner::spawn_watcher` and
-  `Runner::sweep`, `crates/thalamus-harness-module/src/runner/events.rs`). After a
+  one of its own deliveries notifies its watcher (`wake_on_outcome`, registered in
+  `Runner::with_hosts`, `crates/thalamus-harness-module/src/runner.rs`). Between
+  sweeps the watcher waits until it is notified or until one second has passed, then
+  runs a sweep and waits for the whole sweep to finish before it waits again
+  (`Runner::spawn_watcher` and `Runner::sweep`,
+  `crates/thalamus-harness-module/src/runner/events.rs`). A sweep in progress is not
+  cut short by a notification: the sweep visits its sessions one after another, and
+  an outcome that arrives meanwhile starts the next sweep as soon as this one ends. So
+  the one-second figure bounds the idle wait, not the time between sweeps. After a
   start, the runner's recovery scans every stored session and the watcher's first
   sweep visits every session, so a session whose delivery got an outcome while no
   runner listened is looked at again then; later sweeps retry any session whose
