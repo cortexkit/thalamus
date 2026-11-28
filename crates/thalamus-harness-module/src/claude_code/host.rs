@@ -265,9 +265,6 @@ const ENDED_PROMPT_KEPT: Duration = Duration::from_secs(15 * 60);
 /// full this long belongs to a process that stopped reading.
 const WRITE_GRACE: Duration = Duration::from_secs(30);
 
-/// How long the end of a process's stderr is waited for once it exited.
-const STDERR_GRACE: Duration = Duration::from_secs(1);
-
 /// How long a session's next launch waits for the Claude Code launched before it to be
 /// proven gone before the send is held with health Degraded naming the wait. It covers every
 /// step of the module's own stop (closing stdin, SIGTERM, SIGKILL, each followed by
@@ -601,7 +598,7 @@ struct Session {
     process: Mutex<Option<Arc<Live>>>,
     /// One start of a process at a time.
     starting: tokio::sync::Mutex<()>,
-    journal: tokio::sync::Mutex<Journal>,
+    journal: Arc<tokio::sync::Mutex<Journal>>,
     /// What this host handed the runner, when it knows.
     handed: Mutex<Option<Handed>>,
     /// One pass over the session file at a time.
@@ -859,6 +856,12 @@ struct LaunchedPlan {
 }
 
 impl Session {
+    async fn refreshed_journal(
+        &self,
+    ) -> Result<tokio::sync::OwnedMutexGuard<Journal>, JournalError> {
+        Journal::refreshed(self.journal.clone().lock_owned().await).await
+    }
+
     fn handle(&self) -> SessionId {
         SessionId(self.id.to_string())
     }
@@ -1304,13 +1307,12 @@ impl ClaudeCodeHost {
     ) -> Result<Option<Vec<Value>>, ReadError> {
         let found = self.matching(key, session).ok_or(ReadError::SessionGone)?;
         let busy = found.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-        let mut journal = found.journal.lock().await;
         let unreadable = |error: JournalError| {
             tracing::warn!(target: "claude_code", session = %found.reference, %error,
                 "the session's history couldn't be read for its compaction");
             ReadError::TransportUnavailable
         };
-        journal.refresh().map_err(unreadable)?;
+        let journal = found.refreshed_journal().await.map_err(unreadable)?;
         let with_reply = journal
             .latest_reply()
             .and_then(|(mid, rows)| {
@@ -1355,10 +1357,12 @@ impl ClaudeCodeHost {
             .by_reference(session_ref)
             .ok_or("the session is no longer hosted")?;
         let busy = session.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-        let Ok(mut journal) = session.journal.try_lock() else {
+        let Ok(journal) = session.journal.clone().try_lock_owned() else {
             return Ok(vec![None; hashes.len()]);
         };
-        journal.refresh().map_err(|error| error.to_string())?;
+        let mut journal = Journal::refreshed(journal)
+            .await
+            .map_err(|error| error.to_string())?;
         let with_reply = journal
             .latest_reply()
             .and_then(|(mid, rows)| {
@@ -1415,8 +1419,10 @@ impl ClaudeCodeHost {
             .compaction_cut(session_ref)
             .map_err(|refusal| refusal.message)?;
         let text = super::journal::marker::text(&marker.id, marker.checkpoint);
-        let mut journal = session.journal.lock().await;
-        journal.refresh().map_err(|error| error.to_string())?;
+        let journal = session
+            .refreshed_journal()
+            .await
+            .map_err(|error| error.to_string())?;
         journal
             .marker_messages(&text, cut.as_deref())
             .map_err(|error| error.to_string())?
@@ -1910,10 +1916,9 @@ impl ClaudeCodeHost {
             return Vec::new();
         };
         let mut answers = vec![None; last + 1];
-        let mut journal = session.journal.lock().await;
-        if journal.refresh().is_err() {
+        let Ok(journal) = session.refreshed_journal().await else {
             return answers;
-        }
+        };
         for at in positions {
             if let [one] = journal.answer_ids_of(&sent["messages"][at]).as_slice() {
                 answers[at] = Some(one.clone());
@@ -1966,23 +1971,27 @@ impl ClaudeCodeHost {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             (state.busy, std::mem::take(&mut state.dirty), state.turns)
         };
-        let mut journal = session.journal.lock().await;
+        let journal = session.journal.clone().lock_owned().await;
         // A reply this pass hands over drops only the calls handed out before its rows were
         // read ([`crate::runner::DispatchMark`]): by this pass, or by another reader of the
         // session's journal first, which noted its mark as it read
         // ([`Journal::unhanded_since`]).
         let before_read = runner.dispatch_mark();
-        let read = journal.refresh();
+        let refreshed = Journal::refreshed(journal).await;
+        // Shutdown can replace the host while the journal is on the blocking pool.
+        // A detached pass must not write to the new host's session.
+        if session.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut journal = match refreshed {
+            Ok(journal) => journal,
+            Err(error) => return self.hold_up(&runner, session, &error.to_string()),
+        };
         let read_at = journal.unhanded_since().unwrap_or(before_read);
         let read_through = journal.read_through();
         // Lines another reader's refresh took in since the last pass are new to this pass.
-        let grew = match read {
-            Ok(_) => {
-                session.forget_journalled_tool_uses(&journal);
-                journal.take_grown()
-            }
-            Err(error) => return self.hold_up(&runner, session, &error.to_string()),
-        };
+        session.forget_journalled_tool_uses(&journal);
+        let grew = journal.take_grown();
         // Checked on every pass, file grown or not: a journal entry that never comes is
         // noticed by time alone.
         let late = journal.unjournalled(JOURNAL_WAIT);
@@ -3450,10 +3459,10 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         // file's prompt snapshot, once it wrote one, and before that what this launch
         // was given.
         let (plan_text, plan_text_from) = {
-            let mut journal = session.journal.lock().await;
-            if let Err(error) = journal.refresh() {
-                return unavailable(&error.to_string());
-            }
+            let journal = match session.refreshed_journal().await {
+                Ok(journal) => journal,
+                Err(error) => return unavailable(&error.to_string()),
+            };
             match journal.prompt_snapshot() {
                 None => (launched.system, "the launch's --system-prompt-file"),
                 Some(Some([text])) => (text.clone(), "the session file's prompt snapshot"),
@@ -3852,9 +3861,11 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(session) = self.by_reference(session_ref) else {
             return true;
         };
-        let mut journal = session.journal.lock().await;
         // A file that can't be read can't show the session has no boundary.
-        journal.refresh().is_err() || journal.wrote_boundary()
+        session
+            .refreshed_journal()
+            .await
+            .map_or(true, |journal| journal.wrote_boundary())
     }
 
     async fn compaction_step(
@@ -4249,13 +4260,12 @@ impl Host for ClaudeCodeHost {
     ) -> Result<HashMap<String, Value>, ReadError> {
         let found = self.matching(key, session).ok_or(ReadError::SessionGone)?;
         let busy = found.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-        let mut journal = found.journal.lock().await;
         let unreadable = |error: JournalError| {
             tracing::warn!(target: "claude_code", session = %found.reference, %error,
                 "the session's messages couldn't be read for its compaction");
             ReadError::TransportUnavailable
         };
-        journal.refresh().map_err(unreadable)?;
+        let journal = found.refreshed_journal().await.map_err(unreadable)?;
         let with_reply = journal
             .latest_reply()
             .and_then(|(mid, rows)| {
@@ -4485,8 +4495,7 @@ impl Host for ClaudeCodeHost {
         };
         // Claude Code writes a request to the file before it sends it, so once the turn's
         // `result` came, a request that carried the prompt is in the file.
-        let mut journal = found.journal.lock().await;
-        journal.refresh().ok()?;
+        let journal = found.refreshed_journal().await.ok()?;
         match journal.landing(&uuid, text, &[]) {
             Ok(None) => Some(ending),
             Ok(Some(_)) | Err(_) => None,
@@ -4551,9 +4560,9 @@ impl Host for ClaudeCodeHost {
             starting: tokio::sync::Mutex::new(()),
             // Every read of the file notes where the runner's hand-outs of plan tool calls
             // stood just before it, whichever reader makes it.
-            journal: tokio::sync::Mutex::new(
+            journal: Arc::new(tokio::sync::Mutex::new(
                 Journal::for_session(&file, rules).noting_reads(self.read_marks()),
-            ),
+            )),
             handed: Mutex::new(None),
             syncing: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
@@ -4782,9 +4791,9 @@ impl Host for ClaudeCodeHost {
         mid: &str,
     ) -> Result<Option<Box<RawValue>>, ReadError> {
         let found = self.matching(key, session).ok_or(ReadError::SessionGone)?;
-        let mut journal = found.journal.lock().await;
-        journal
-            .refresh()
+        let journal = found
+            .refreshed_journal()
+            .await
             .map_err(|_| ReadError::TransportUnavailable)?;
         let mut bodies = journal
             .bodies(&[mid])

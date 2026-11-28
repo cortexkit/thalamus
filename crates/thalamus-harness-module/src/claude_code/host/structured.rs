@@ -64,10 +64,9 @@ impl ClaudeCodeHost {
         let (Some(runner), Some(session)) = (self.runner(), self.by_reference(reference)) else {
             return Default::default();
         };
-        let mut journal = session.journal.lock().await;
-        if journal.refresh().is_err() {
+        let Ok(journal) = session.refreshed_journal().await else {
             return Default::default();
-        }
+        };
         ids.iter()
             .filter_map(|id| {
                 let holders = journal.tool_use_holders(id);

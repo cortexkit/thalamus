@@ -122,7 +122,7 @@ fn session_named(
         }),
         process: Mutex::new(None),
         starting: tokio::sync::Mutex::new(()),
-        journal: tokio::sync::Mutex::new(Journal::new(dir.join("s.jsonl"))),
+        journal: Arc::new(tokio::sync::Mutex::new(Journal::new(dir.join("s.jsonl")))),
         handed: Mutex::new(None),
         syncing: tokio::sync::Mutex::new(()),
         wake: tokio::sync::Notify::new(),
@@ -1449,7 +1449,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         state: Mutex::new(State::default()),
         process: Mutex::new(None),
         starting: tokio::sync::Mutex::new(()),
-        journal: tokio::sync::Mutex::new(Journal::new(&file)),
+        journal: Arc::new(tokio::sync::Mutex::new(Journal::new(&file))),
         handed: Mutex::new(None),
         syncing: tokio::sync::Mutex::new(()),
         wake: tokio::sync::Notify::new(),
@@ -2738,13 +2738,17 @@ async fn managed_policy_output_without_a_gateway_request_stops_the_process() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn managed_policy_exit_before_request_keeps_first_stderr_line() {
+async fn managed_policy_exit_before_request_reports_a_code_not_child_stderr() {
     use crate::claude_code::process::tests::{script, script_spec, start_script};
     let (dir, host) = host();
     let session = session(&host, dir.path());
     let health = Arc::new(crate::health::Health::default());
     host.set_health(health.clone());
-    let executable = script(dir.path(), "claude", "read line\necho 'forceLoginMethod requires sign-in' >&2\nhead -c 40000 /dev/zero | tr '\\0' x >&2\nexit 1");
+    let executable = script(
+        dir.path(),
+        "claude",
+        "read line\necho 'launch credential: fake-secret' >&2\nexit 1",
+    );
     let started = start_script(&script_spec(dir.path(), executable)).await;
     let server = crate::claude_code::mcp::Server::new();
     let registration = registered(&session, &server);
@@ -2766,7 +2770,7 @@ async fn managed_policy_exit_before_request_keeps_first_stderr_line() {
     let metrics = health.report().2;
     assert_eq!(
         metrics["components"]["host_readiness"]["reason"],
-        "host_policy_refused: forceLoginMethod requires sign-in"
+        "host_policy_refused: process_exited_before_gateway: no gateway request"
     );
 }
 

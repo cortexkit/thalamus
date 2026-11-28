@@ -3916,7 +3916,10 @@ async fn managed_policy_runtime_refusals_end_runs_before_a_gateway_request() {
         assert_eq!(status["state"], "error", "{case}: {status}");
         assert_eq!(status["error"]["reason"], "host_policy_refused", "{case}: {status}");
         if case == "exit" {
-            assert_eq!(status["error"]["message"], "organization requires a login");
+            assert_eq!(
+                status["error"]["message"],
+                "process_exited_before_gateway: no gateway request"
+            );
         }
     }
 }

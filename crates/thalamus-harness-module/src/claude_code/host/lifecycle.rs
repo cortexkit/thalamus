@@ -612,7 +612,6 @@ pub(super) fn install(
     tokio::spawn(wait_for_exit(
         (Arc::downgrade(session), host),
         started.child,
-        started.stderr,
         generation,
         exited_tx,
         tools,
@@ -682,13 +681,12 @@ async fn read_events(
     }
 }
 
-/// Wait for a process to exit and reap it, and log how it exited with the last of what it
-/// wrote to stderr. The turn it ran, and every prompt it held, ended without an answer
+/// Wait for a process to exit and reap it, and log its exit status. The turn it ran,
+/// and every prompt it held, ended without an answer
 /// ([`State::exited`]).
 async fn wait_for_exit(
     (session, host): (Weak<Session>, Weak<ClaudeCodeHost>),
     mut child: thalamus_harness::process_identity::OwnedAsyncChild,
-    stderr: process::StderrTail,
     generation: u64,
     exited: tokio::sync::watch::Sender<bool>,
     tools: Arc<super::mcp::Server>,
@@ -696,7 +694,6 @@ async fn wait_for_exit(
 ) {
     let status = child.wait().await;
     let _ = exited.send(true);
-    let (stderr, first_stderr) = stderr.finish_with_first(STDERR_GRACE).await;
     let Some(session) = session.upgrade() else {
         return;
     };
@@ -721,10 +718,16 @@ async fn wait_for_exit(
             *secret = None;
         }
     }
-    if status.as_ref().is_ok_and(|status| status.success()) {
-        tracing::info!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
-    } else {
-        tracing::warn!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
+    match status {
+        Ok(status) if status.success() => {
+            tracing::info!(target: "claude_code", session = %session.reference, %status, generation, reason = "process_exited", "Claude Code exited");
+        }
+        Ok(status) => {
+            tracing::warn!(target: "claude_code", session = %session.reference, %status, generation, reason = "process_exit_failed", "Claude Code exited");
+        }
+        Err(_) => {
+            tracing::warn!(target: "claude_code", session = %session.reference, generation, reason = "process_wait_failed", "Claude Code exit status unavailable");
+        }
     }
     let unseen = {
         let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -734,11 +737,7 @@ async fn wait_for_exit(
         if let Some(host) = host.upgrade().filter(|host| host.observes_gateway()) {
             host.policy_refused(
                 &session,
-                if first_stderr.is_empty() {
-                    "Claude Code exited before its first gateway request"
-                } else {
-                    &first_stderr
-                },
+                "process_exited_before_gateway: no gateway request",
             );
         }
     }

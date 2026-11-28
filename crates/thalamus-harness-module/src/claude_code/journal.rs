@@ -30,6 +30,7 @@
 //! entry's id is its content hash, with `.<n>` added for the n-th repeat of an identical
 //! earlier message in that request, so the id depends only on what the file says, never
 //! on when or how often it was read.
+mod file;
 pub mod held_continuation;
 pub mod host_parts;
 pub mod image_note;
@@ -948,51 +949,6 @@ impl Journal {
     /// longer count as unhanded, and reads past it keep their marks.
     pub fn handed_through(&mut self, offset: u64) {
         self.unhanded.retain(|(through, _)| *through > offset);
-    }
-
-    fn read_appended(&mut self) -> Result<bool, JournalError> {
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(JournalError::Unreadable(error.to_string())),
-        };
-        let size = file
-            .metadata()
-            .map_err(|error| JournalError::Unreadable(error.to_string()))?
-            .len();
-        if size < self.read_to {
-            return Err(JournalError::Changed(format!(
-                "the file is {size} bytes, shorter than the {} already read",
-                self.read_to
-            )));
-        }
-        if size == self.read_to {
-            return Ok(false);
-        }
-        file.seek(SeekFrom::Start(self.read_to))
-            .map_err(|error| JournalError::Unreadable(error.to_string()))?;
-        let mut bytes = Vec::with_capacity((size - self.read_to) as usize);
-        file.take(size - self.read_to)
-            .read_to_end(&mut bytes)
-            .map_err(|error| JournalError::Unreadable(error.to_string()))?;
-        let complete = match bytes.iter().rposition(|byte| *byte == b'\n') {
-            Some(at) => at + 1,
-            None => return Ok(false),
-        };
-        let start = self.read_to;
-        let mut at = 0usize;
-        for line in bytes[..complete].split_inclusive(|byte| *byte == b'\n') {
-            let span = Span {
-                offset: start + at as u64,
-                len: (line.len() - 1) as u32,
-            };
-            at += line.len();
-            self.take_line(&line[..line.len() - 1], span);
-            self.lines += 1;
-        }
-        self.read_to = start + complete as u64;
-        self.grown = true;
-        Ok(true)
     }
 
     /// Whether any refresh read lines since this was last asked. Every reader of the
@@ -2906,7 +2862,7 @@ impl Journal {
     }
 
     fn open(&self) -> Result<File, JournalError> {
-        File::open(&self.path).map_err(|error| JournalError::Unreadable(error.to_string()))
+        file::open_regular(&self.path).map_err(file::unreadable)
     }
 
     fn read_line(file: &mut File, span: Span) -> Result<Value, JournalError> {

@@ -153,6 +153,7 @@ async fn a_failed_accept_leaves_the_server_serving() {
             }
         },
         Server::new(),
+        super::MAX_CONNECTIONS,
     ));
     // No token: the server's own refusal shows it answered.
     let answered = tokio::time::timeout(
@@ -163,6 +164,124 @@ async fn a_failed_accept_leaves_the_server_serving() {
     serving.abort();
     let (status, _, _) = answered.expect("the connection after the failed accept is served");
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn mcp_refuses_invalid_request_heads_without_waiting_for_the_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let served = serve().await;
+    let token = served
+        .server
+        .admit("s1", Fake::new(vec![], Some(0), completed("unused")));
+    for (path, origin, token, status, reason) in [
+        (
+            "/other",
+            "",
+            token.as_str(),
+            "404",
+            "mcp_path_not_found: path",
+        ),
+        (
+            PATH,
+            "Origin: http://example.com\r\n",
+            token.as_str(),
+            "403",
+            "mcp_origin_refused: Origin",
+        ),
+        (
+            PATH,
+            "",
+            "wrong",
+            "403",
+            "mcp_token_refused: x-thalamus-session-token",
+        ),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(&served.listener.url[7..])
+            .await
+            .unwrap();
+        // Keep the write side open but send only the head. A server that reads the body
+        // before admission waits for its upload deadline instead of refusing at once.
+        stream.write_all(format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\n{origin}{TOKEN_HEADER}: {token}\r\nContent-Length: 128\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+            .await
+            .expect("the refusal must not wait for a body")
+            .unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        assert!(response.contains("connection: close\r\n"), "{response}");
+        assert!(response.ends_with(reason), "{response}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_closes_new_connections_when_the_listener_is_at_capacity() {
+    use tokio::io::AsyncReadExt;
+
+    let socket = Arc::new(
+        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap(),
+    );
+    let address = socket.local_addr().unwrap();
+    let server = Server::new();
+    let token = server.admit("s1", Fake::new(vec![], Some(0), completed("unused")));
+    let serving = tokio::spawn(super::serve(
+        move || {
+            let socket = socket.clone();
+            async move { socket.accept().await.map(|(stream, _)| stream) }
+        },
+        server,
+        1,
+    ));
+    let (response, connection) = send(
+        &format!("http://{address}"),
+        request(Method::GET, Some(&token), &json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut extra = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut byte = [0];
+    let result = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut byte)).await;
+    connection.abort();
+    serving.abort();
+    assert_eq!(
+        result
+            .expect("the listener must close the excess socket")
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn mcp_closes_idle_and_partial_request_heads_at_the_header_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let served = serve().await;
+    let address = &served.listener.url[7..];
+    let check = |head: &'static [u8]| async move {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(head).await.unwrap();
+        let mut response = Vec::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), stream.read_to_end(&mut response))
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(
+            super::HEADER_DEADLINE + Duration::from_secs(3),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .expect("the header deadline must close the connection")
+        .unwrap();
+    };
+    tokio::join!(check(b""), check(b"POST /mcp HTTP/1.1\r\nHost:"));
 }
 
 /// A request to the server, with the token header when one is given.

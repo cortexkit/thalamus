@@ -83,6 +83,9 @@ pub const RELIST_WAIT: Duration = Duration::from_secs(3);
 /// The longest upload a request may carry, and how long it may take to arrive.
 const UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(10);
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+// Each active session can keep an event stream open alongside its POST connections.
+const MAX_CONNECTIONS: usize = 256;
 
 /// How often a running call's stream carries a progress notification: well inside Claude
 /// Code's five-minute idle limit. Settable for tests.
@@ -515,6 +518,16 @@ fn status(code: StatusCode) -> Response<Body> {
         .expect("a status-only response")
 }
 
+fn refuse(code: StatusCode, reason: &'static str) -> Response<Body> {
+    // Don't keep the connection alive by draining a body we didn't admit.
+    Response::builder()
+        .status(code)
+        .header(hyper::header::CONNECTION, "close")
+        .header(hyper::header::CONTENT_TYPE, "text/plain")
+        .body(full(reason))
+        .expect("a fixed HTTP refusal")
+}
+
 fn json_response(value: &Value) -> Response<Body> {
     Response::builder()
         .status(StatusCode::OK)
@@ -545,17 +558,13 @@ impl Server {
         request: Request<Incoming>,
     ) -> Result<Response<Body>, Infallible> {
         let (parts, body) = request.into_parts();
-        // The upload is read whatever the answer, so a refusal never resets the connection
-        // with unread data.
-        let body =
-            tokio::time::timeout(UPLOAD_DEADLINE, Limited::new(body, UPLOAD_LIMIT).collect()).await;
         if parts.uri.path() != PATH {
-            return Ok(status(StatusCode::NOT_FOUND));
+            return Ok(refuse(StatusCode::NOT_FOUND, "mcp_path_not_found: path"));
         }
         // A browser page sends an Origin; Claude Code never does. Refused, so no page a
         // person opens can reach the server, whatever address it was made to resolve.
         if parts.headers.contains_key(hyper::header::ORIGIN) {
-            return Ok(status(StatusCode::FORBIDDEN));
+            return Ok(refuse(StatusCode::FORBIDDEN, "mcp_origin_refused: Origin"));
         }
         let mut tokens = parts.headers.get_all(TOKEN_HEADER).iter();
         let token = match (tokens.next(), tokens.next()) {
@@ -564,25 +573,41 @@ impl Server {
         };
         let Some(admitted) = self.admitted(token) else {
             // Not an answer an MCP client would take as a request to sign in.
-            return Ok(status(StatusCode::FORBIDDEN));
+            return Ok(refuse(
+                StatusCode::FORBIDDEN,
+                "mcp_token_refused: x-thalamus-session-token",
+            ));
         };
         if parts.method == Method::GET {
             return Ok(admitted.event_stream());
         }
         if parts.method != Method::POST {
             // No session to end (DELETE): the server keeps none.
-            let mut response = status(StatusCode::METHOD_NOT_ALLOWED);
+            let mut response = refuse(StatusCode::METHOD_NOT_ALLOWED, "mcp_method_refused: method");
             response.headers_mut().insert(
                 hyper::header::ALLOW,
                 hyper::header::HeaderValue::from_static("GET, POST"),
             );
             return Ok(response);
         }
-        let body = match body {
-            Ok(Ok(body)) => body,
-            Ok(Err(_)) => return Ok(status(StatusCode::PAYLOAD_TOO_LARGE)),
-            Err(_) => return Ok(status(StatusCode::REQUEST_TIMEOUT)),
-        };
+        let body =
+            match tokio::time::timeout(UPLOAD_DEADLINE, Limited::new(body, UPLOAD_LIMIT).collect())
+                .await
+            {
+                Ok(Ok(body)) => body,
+                Ok(Err(_)) => {
+                    return Ok(refuse(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "mcp_upload_refused: body",
+                    ))
+                }
+                Err(_) => {
+                    return Ok(refuse(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "mcp_upload_timeout: body",
+                    ))
+                }
+            };
         let message: Value = match serde_json::from_slice(&body.to_bytes()) {
             Ok(message) => message,
             Err(_) => {
@@ -1035,6 +1060,7 @@ pub async fn listen(server: Arc<Server>) -> Result<Listener, crate::Error> {
             async move { socket.accept().await.map(|(stream, _)| stream) }
         },
         server,
+        MAX_CONNECTIONS,
     ));
     Ok(Listener { task, url })
 }
@@ -1043,12 +1069,13 @@ pub async fn listen(server: Arc<Server>) -> Result<Listener, crate::Error> {
 /// module ran short of file descriptors, or a client reset before the accept) is logged
 /// and the loop goes on after a short pause, as the gateway's does: ending it would
 /// leave every Claude Code session without its plan tools until the module restarts.
-async fn serve<A, F>(mut accept: A, server: Arc<Server>)
+async fn serve<A, F>(mut accept: A, server: Arc<Server>, max_connections: usize)
 where
     A: FnMut() -> F,
     F: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
 {
     let mut connections = tokio::task::JoinSet::new();
+    let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
     loop {
         tokio::select! {
             accepted = accept() => {
@@ -1060,10 +1087,17 @@ where
                         continue;
                     }
                 };
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    // At capacity, close the new socket without starting HTTP work.
+                    continue;
+                };
                 let server = server.clone();
                 connections.spawn(async move {
+                    let _slot = slot;
                     let service = hyper::service::service_fn(move |request| server.clone().http(request));
                     let _ = hyper::server::conn::http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(HEADER_DEADLINE)
                         .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                         .await;
                 });

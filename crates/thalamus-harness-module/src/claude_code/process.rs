@@ -362,8 +362,7 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), Strin
     }
 }
 
-/// A started Claude Code: its stdin and stdout, the authority to signal its process, and
-/// what it writes to stderr.
+/// A started Claude Code: its stdin and stdout, and the authority to signal its process.
 pub struct Started {
     pub stdin: tokio::process::ChildStdin,
     pub stdout: tokio::process::ChildStdout,
@@ -371,83 +370,6 @@ pub struct Started {
     pub process: identity::OwnedProcess,
     /// Waits for the process to exit and reaps it.
     pub child: OwnedAsyncChild,
-    pub stderr: StderrTail,
-}
-
-/// How much of what a process wrote to stderr is kept: its last 16 KiB.
-pub const STDERR_TAIL: usize = 16 * 1024;
-
-/// The last [`STDERR_TAIL`] bytes a process wrote to stderr, kept while it runs, so what
-/// it said before a crash or a refused start can be logged when it exits.
-pub struct StderrTail {
-    kept: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
-    first: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    reader: tokio::task::JoinHandle<()>,
-    #[cfg(test)]
-    before_first_snapshot: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl StderrTail {
-    /// Read `stderr` until it closes, keeping only its tail.
-    pub fn follow(mut stderr: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Self {
-        let kept = std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::VecDeque::with_capacity(STDERR_TAIL),
-        ));
-        let into = kept.clone();
-        let first = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let first_into = first.clone();
-        let reader = tokio::spawn(async move {
-            let mut chunk = [0u8; 4096];
-            while let Ok(read @ 1..) = stderr.read(&mut chunk).await {
-                let mut first = first_into.lock().unwrap_or_else(|p| p.into_inner());
-                if first.len() < STDERR_TAIL && !first.contains(&b'\n') {
-                    let end = chunk[..read]
-                        .iter()
-                        .position(|byte| *byte == b'\n')
-                        .map_or(read, |at| at + 1);
-                    let remaining = STDERR_TAIL - first.len();
-                    first.extend_from_slice(&chunk[..end.min(remaining)]);
-                }
-                let mut kept = into.lock().unwrap_or_else(|p| p.into_inner());
-                kept.extend(&chunk[..read]);
-                let excess = kept.len().saturating_sub(STDERR_TAIL);
-                kept.drain(..excess);
-            }
-        });
-        Self {
-            kept,
-            first,
-            reader,
-            #[cfg(test)]
-            before_first_snapshot: None,
-        }
-    }
-
-    /// What the process wrote last: read once its stderr closed, or once `wait` passed
-    /// (a child it left running may hold stderr open after it exited).
-    pub async fn finish(self, wait: Duration) -> String {
-        self.finish_with_first(wait).await.0
-    }
-
-    /// The diagnostic tail and the first stderr line, retained independently so a long
-    /// policy diagnostic cannot displace the refusal's reason.
-    pub async fn finish_with_first(mut self, wait: Duration) -> (String, String) {
-        let _ = tokio::time::timeout(wait, &mut self.reader).await;
-        self.reader.abort();
-        // Aborting does not preempt a reader already updating the buffers. Release the
-        // tail's lock before taking the first-line lock, which the reader takes first.
-        let tail = {
-            let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
-            let (front, back) = kept.as_slices();
-            String::from_utf8_lossy(&[front, back].concat()).into_owned()
-        };
-        #[cfg(test)]
-        if let Some(check) = self.before_first_snapshot.take() {
-            check();
-        }
-        let first = self.first.lock().unwrap_or_else(|p| p.into_inner());
-        (tail, String::from_utf8_lossy(&first).trim_end().to_owned())
-    }
 }
 
 /// Start Claude Code as `spec` says, in the module's process group, watched so it stops when
@@ -471,7 +393,8 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
         .envs(spec.environment())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        // Stderr can contain a launch credential or other private data from the child.
+        .stderr(Stdio::null());
     let options = identity::WatchOptions {
         // When the supervisor stops Claude Code itself (the module died), it lists what
         // Claude Code started here; those processes are never signalled.
@@ -493,9 +416,7 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
         },
     )
     .map_err(|error| format!("starting Claude Code: {error}"))?;
-    let (Some(stdin), Some(stdout), Some(stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.start_kill();
         return Err("Claude Code's stdio wasn't piped".into());
     };
@@ -505,7 +426,6 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
         #[cfg(unix)]
         process: child.process(),
         child,
-        stderr: StderrTail::follow(stderr),
     })
 }
 
@@ -761,25 +681,6 @@ pub(crate) mod tests {
             project: dir.to_path_buf(),
             ..spec(false)
         }
-    }
-
-    /// What a process wrote to stderr is kept, its last [`STDERR_TAIL`] bytes, for its exit
-    /// to report.
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn a_process_that_exits_leaves_the_tail_of_its_stderr() {
-        let dir = tempfile::tempdir().unwrap();
-        let executable = script(
-            dir.path(),
-            "claude",
-            "head -c 40000 /dev/zero | tr '\\0' x >&2\necho 'boom: no credentials' >&2\nexit 3",
-        );
-        let mut started = start_script(&script_spec(dir.path(), executable)).await;
-        let status = started.child.wait().await.unwrap();
-        assert_eq!(status.code(), Some(3));
-        let tail = started.stderr.finish(Duration::from_secs(5)).await;
-        assert!(tail.ends_with("boom: no credentials\n"), "{tail:?}");
-        assert_eq!(tail.len(), STDERR_TAIL);
     }
 
     #[test]
@@ -1089,35 +990,6 @@ pub(crate) mod tests {
         }
         assert_eq!(parse_version("2.1.331 (Claude Code)\n"), Some("2.1.331"));
         assert_eq!(parse_version("2.1.319"), None);
-    }
-
-    #[tokio::test]
-    async fn stderr_drain_timeout_does_not_take_tail_then_first_line_locks() {
-        use tokio::io::AsyncWriteExt;
-        let (mut writer, reader) = tokio::io::duplex(64);
-        let mut tail = StderrTail::follow(reader);
-        writer.write_all(b"reason\nremainder\n").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while tail.kept.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        // Stderr is still open. Abort doesn't preempt a reader that has its first-line
-        // lock and is about to take the tail lock. Teardown must not take the inverse pair.
-        let kept = tail.kept.clone();
-        tail.before_first_snapshot = Some(Box::new(move || {
-            assert!(
-                kept.try_lock().is_ok(),
-                "the tail lock is still held by teardown"
-            );
-        }));
-        assert_eq!(
-            tail.finish_with_first(Duration::from_millis(1)).await,
-            ("reason\nremainder\n".into(), "reason".into())
-        );
-        drop(writer);
     }
 
     #[tokio::test]

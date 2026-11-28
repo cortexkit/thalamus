@@ -38,11 +38,12 @@ impl SessionKeys {
             .get(tool_use)
             .cloned()
             .unwrap_or_default();
-        let mut journal = session.journal.lock().await;
         // An unreadable file doesn't erase the holders already indexed. They identify
         // recorded calls for replay; a new call still needs a successful result check.
-        let _ = journal.refresh();
-        holders.extend(journal.tool_use_holders(tool_use));
+        let journal = session.journal.clone().lock_owned().await;
+        if let Ok((journal, _)) = Journal::refresh_locked(journal).await {
+            holders.extend(journal.tool_use_holders(tool_use));
+        }
         holders
     }
 }
@@ -74,8 +75,7 @@ impl crate::claude_code::mcp::CallKeys for SessionKeys {
     async fn result_stored(&self, key: &str) -> Result<bool, ()> {
         let (message, tool_use) = key.split_once('/').ok_or(())?;
         let session = self.session.upgrade().ok_or(())?;
-        let mut journal = session.journal.lock().await;
-        journal.refresh().map_err(|_| ())?;
+        let journal = session.refreshed_journal().await.map_err(|_| ())?;
         journal
             .stored_result(message, tool_use)
             .map(|stored| stored.is_some())
