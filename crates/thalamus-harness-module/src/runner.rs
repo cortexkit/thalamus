@@ -3070,8 +3070,10 @@ impl Runner {
                 .as_ref()
                 .map(|session| session.key.as_str())
                 .unwrap_or(&reference);
+            // A session whose host isn't registered (switched off in settings) isn't
+            // held by anything; the method itself answers for the missing host.
             let host = match session.as_deref() {
-                Some(session) => Some(self.host_for(session)?),
+                Some(session) => self.host_for(session).ok(),
                 None => self.hosts.get(binding.harness()),
             };
             host.is_some_and(|host| {
