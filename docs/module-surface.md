@@ -435,10 +435,11 @@ the routes a session's compaction provider opens. Any other method is refused as
 
 `health.check` answers `Ok` or `Degraded`, never `Failing`, while the process can
 answer. The fixed entries in `metrics.components`, in component order, are `store`,
-`lease`, `settings`, `migration`, `preflight`, `engram_catalog`, `scan_cache`,
-`high_water`, `control`, `host_readiness`, `bridge_handshake`, `observation_quality`,
-`routing_outbox`, `vault_relay`, `held_settings`, `opencode_billing`, `held_runs`,
-`refusing_steps`, `opencode_sign_in`, `moved_rows`. Most report `{ready, reason}`.
+`lease`, `settings`, `migration`, `preflight`, `restore_retention`, `engram_catalog`,
+`scan_cache`, `high_water`, `control`, `host_readiness`, `bridge_handshake`,
+`observation_quality`, `routing_outbox`, `vault_relay`, `held_settings`,
+`opencode_billing`, `held_runs`, `refusing_steps`, `opencode_sign_in`, `moved_rows`.
+Most report `{ready, reason}`.
 The aggregate detail uses a separate priority: a settings error comes first, and
 step refusals come last. An unavailable vault relay is reported with
 `components.vault_relay.ready: false` but does not by itself degrade health.
@@ -525,8 +526,11 @@ None degrades health. Proven by
 
 With hosted Pi configured, `pi_billing_kept_folders` counts finished on-demand session
 folders still retained for billing. A folder is removed only after the retention delay
-and an Astrocyte acknowledgement for its owner session at or after `done_at_ms`. Health
-is Degraded under `pi_billing` if a finished folder's acknowledgement is overdue.
+and an Astrocyte acknowledgement for its owner session at or after `done_at_ms`. If a
+finished folder's acknowledgement is overdue, health is Degraded: the reason is
+recorded as `metrics.host_errors.pi_billing` and makes
+`metrics.components.host_readiness` not ready. `pi_billing_kept_folders` stays a
+separate metric and never degrades health by itself.
 An invalid shared `pi-sessions-agent` folder also degrades health, under that folder's
 name, with `pi_sessions_agent_invalid`. The module leaves the invalid folder untouched
 and refuses new on-demand launches until the folder is repaired.
