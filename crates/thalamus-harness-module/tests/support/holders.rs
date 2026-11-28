@@ -20,7 +20,7 @@ use thalamus_harness_module::holder::{
     client::{self, Attachment, Credentials, LaunchError, LaunchSpec, Mutation},
     host_calls::ControlSpec,
     plugin::PluginLink,
-    protocol::{FromHolder, OpState},
+    protocol::{FromHolder, OpState, HOLDER_PROTOCOL, LEGACY_HOLDER_PROTOCOL},
     proxy::ProxyGrant,
     record::{self, Absence, ExitReason, HolderRecord},
 };
@@ -210,9 +210,26 @@ impl Rig {
         pause_at: Option<&str>,
         spec: Option<&LaunchSpec>,
     ) -> u32 {
+        self.standin_at(
+            &std::env::current_exe().unwrap(),
+            overrides,
+            args,
+            pause_at,
+            spec,
+        )
+    }
+
+    fn standin_at(
+        &mut self,
+        launcher: &std::path::Path,
+        overrides: Option<Value>,
+        args: &[&str],
+        pause_at: Option<&str>,
+        spec: Option<&LaunchSpec>,
+    ) -> u32 {
         let result = self.root.join("standin-result");
         let log = std::fs::File::create(self.root.join("standin.log")).unwrap();
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new(launcher);
         command
             .args(["--exact", "holders::standin_module", "--nocapture"])
             .env(
@@ -594,10 +611,8 @@ fn a_holder_runs_its_host_recorded_and_answers_describe() {
     assert!(described.host_alive);
     assert_eq!(described.record, record);
     assert_eq!(rig.record().unwrap(), record, "describe changed the record");
-    let wrong = Credentials {
-        secret: "0".repeat(64),
-        ..credentials.clone()
-    };
+    let mut wrong = credentials.clone();
+    wrong.secret = "0".repeat(64);
     match runtime.block_on(client::describe(&wrong)) {
         Err(client::ClientError::Refused { code, .. }) => assert_eq!(code, "bad_proof"),
         other => panic!("a wrong secret was answered: {other:?}"),
@@ -611,10 +626,8 @@ fn a_holder_runs_its_host_recorded_and_answers_describe() {
         let mut lines = tokio::io::BufReader::new(read).lines();
         let challenge: Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(challenge["protocols"], json!(["thalamus-holder/1"]));
-        let nonce = challenge["nonce"].as_str().unwrap();
-        let proof = thalamus_harness_module::holder::secret::proof(&credentials.secret, nonce);
-        let first = json!({"type": "describe", "protocol": "thalamus-holder/0", "proof": proof});
+        assert_eq!(challenge["protocols"], json!([HOLDER_PROTOCOL]));
+        let first = json!({"type": "authenticate", "protocol": LEGACY_HOLDER_PROTOCOL, "nonce": "0".repeat(32), "proof": "0".repeat(64)});
         write
             .write_all(format!("{first}\n").as_bytes())
             .await
@@ -628,6 +641,90 @@ fn a_holder_runs_its_host_recorded_and_answers_describe() {
         Err(LaunchError::Held(_))
     ));
     assert_eq!(rig.hosts().len(), 1);
+}
+
+/// Start a version 1 holder with the binaries named by the two legacy-holder test
+/// variables. This build adopts that holder and its host without restarting either.
+#[test]
+fn a_new_module_adopts_a_live_version_one_holder() {
+    let (launcher, image) = match (
+        std::env::var_os("THALAMUS_TEST_LEGACY_HOLDER_LAUNCHER"),
+        std::env::var_os("THALAMUS_TEST_LEGACY_HOLDER_IMAGE"),
+    ) {
+        (Some(launcher), Some(image)) => (PathBuf::from(launcher), PathBuf::from(image)),
+        (None, None) => {
+            eprintln!("skipped: set THALAMUS_TEST_LEGACY_HOLDER_LAUNCHER and THALAMUS_TEST_LEGACY_HOLDER_IMAGE to the preceding build's host_supervisor test binary and module image");
+            return;
+        }
+        _ => panic!("both legacy holder test binaries are required"),
+    };
+    let mut rig = Rig::new("holder-legacy-adopt");
+    let old_image = rig.bin.join("legacy-module");
+    link_executable(&image, &old_image);
+    rig.image = old_image;
+    rig.standin_at(&launcher, None, &["600"], None, None);
+    let first = wait_for_host(&rig);
+    assert_eq!(first.holder.protocol, LEGACY_HOLDER_PROTOCOL);
+    let credentials = rig.credentials();
+    let runtime = runtime();
+    runtime.block_on(async {
+        let module = client::hello(&credentials, "old-module", 1).await.unwrap();
+        assert_eq!(module.record.host, first.host);
+    });
+    rig.kill_module();
+    runtime.block_on(async {
+        let reopened = client::hello_checked(&credentials, "new-module", 2, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(reopened.protocol, LEGACY_HOLDER_PROTOCOL);
+        assert_eq!(reopened.generation, 2);
+        assert_eq!(reopened.record.holder, first.holder);
+        assert_eq!(reopened.record.keeper, first.keeper);
+        assert_eq!(reopened.record.host, first.host);
+    });
+}
+
+#[test]
+fn a_module_sends_no_request_without_a_valid_holder_proof() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let rig = Rig::new("holder-reject-proof");
+    rig.launch(&rig.spec(600)).unwrap();
+    let mut record = wait_for_host(&rig);
+    runtime().block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        record.control_endpoint = listener.local_addr().unwrap().to_string();
+        let credentials = Credentials::of(Some(rig.secret.as_bytes()), &record).unwrap();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let challenge =
+                json!({"type":"challenge", "nonce":"0".repeat(32), "protocols":[HOLDER_PROTOCOL]});
+            write
+                .write_all(format!("{challenge}\n").as_bytes())
+                .await
+                .unwrap();
+            let first: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(first["type"], "authenticate");
+            let reflection = json!({"type":"authenticated", "proof":first["proof"]});
+            write
+                .write_all(format!("{reflection}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                lines.next_line().await.unwrap(),
+                None,
+                "request sent before holder proof"
+            );
+        });
+        let error = tokio::time::timeout(Duration::from_secs(5), client::describe(&credentials))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error, client::ClientError::Refused { code, .. } if code == "bad_proof"));
+        peer.await.unwrap();
+    });
 }
 
 /// A `hello` must exceed the highest generation attached before, unless the same instance
@@ -2916,6 +3013,50 @@ fn a_hosts_password_never_reaches_its_log() {
     );
 }
 
+#[test]
+fn launch_secrets_are_masked_in_the_host_log_and_separate_pi_stderr() {
+    use thalamus_harness_module::holder::process::StderrLog;
+    let rig = Rig::new("holder-launch-masks");
+    let program = rig.bin.join("mask-writer");
+    copy_executable(std::path::Path::new("/bin/sh"), &program);
+    let stderr = rig.data.join("pi.stderr");
+    let mut spec = rig.spec(600);
+    spec.program = program;
+    spec.env.extend([
+        (
+            "THALAMUS_VAULT_RELAY_TOKEN".into(),
+            "planted-relay-token".into(),
+        ),
+        (
+            "THALAMUS_HEAD_LAUNCH".into(),
+            "planted-pi-launch-token".into(),
+        ),
+    ]);
+    spec.args = vec![
+        "-c".into(),
+        r#"printf 'relay=%s launch=%s\n' "$THALAMUS_VAULT_RELAY_TOKEN" "$THALAMUS_HEAD_LAUNCH"; printf 'relay=%s launch=%s\n' "$THALAMUS_VAULT_RELAY_TOKEN" "$THALAMUS_HEAD_LAUNCH" >&2; exec "$1" 600"#.into(),
+        "mask-writer".into(),
+        rig.host.display().to_string(),
+    ];
+    spec.stderr = Some(StderrLog {
+        path: stderr.clone(),
+        limit: 4096,
+    });
+    rig.launch(&spec).unwrap();
+    wait_for_host(&rig);
+    for file in [record::host_log_path(&rig.dir(), HOST_ID), stderr] {
+        wait_until(Duration::from_secs(5), "host output was copied", || {
+            std::fs::read_to_string(&file).is_ok_and(|text| text.contains("relay="))
+        });
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "relay=[redacted] launch=[redacted]\n",
+            "{}",
+            file.display()
+        );
+    }
+}
+
 /// Launch, under the case's host id, a host that writes `out-<n>` on its stdout and
 /// `err-<n>` on its stderr and exits; then hear its end, so its holder exits and the host
 /// id can launch again.
@@ -3261,7 +3402,9 @@ fn op_records_are_kept_only_while_their_op_id_can_come_back() {
 
 /// A raw connection to the holder's control listener that has read the challenge, with a
 /// read timeout so a test never waits for ever.
-fn control_connection(credentials: &Credentials) -> std::io::BufReader<std::net::TcpStream> {
+fn control_connection(
+    credentials: &Credentials,
+) -> (std::io::BufReader<std::net::TcpStream>, Value) {
     use std::io::BufRead;
     let stream = std::net::TcpStream::connect(&credentials.endpoint).unwrap();
     stream
@@ -3270,8 +3413,7 @@ fn control_connection(credentials: &Credentials) -> std::io::BufReader<std::net:
     let mut reader = std::io::BufReader::new(stream);
     let mut challenge = String::new();
     reader.read_line(&mut challenge).unwrap();
-    assert!(challenge.contains("challenge"), "{challenge}");
-    reader
+    (reader, serde_json::from_str(&challenge).unwrap())
 }
 
 /// What the holder writes next on `connection` until it closes it: its lines, or the read
@@ -3287,7 +3429,8 @@ fn until_closed(
 /// Before a control connection proves it holds the secret, the holder reads no more than
 /// a short first message, waits a short while for it, and keeps only a few such
 /// connections: a long line is refused without being read on, a silent connection is
-/// refused once its wait is up, and a new connection past the limit closes the oldest.
+/// refused once its wait is up, and a new connection past the limit is refused without
+/// displacing an earlier one.
 /// A connection that proves itself is served as before.
 #[test]
 fn a_control_connection_is_bounded_until_it_proves_the_secret() {
@@ -3297,12 +3440,12 @@ fn a_control_connection_is_bounded_until_it_proves_the_secret() {
     wait_for_host(&rig);
     let credentials = rig.credentials();
 
-    let mut long = control_connection(&credentials);
+    let (mut long, _) = control_connection(&credentials);
     long.get_mut().write_all(&[b'x'; 5 << 10]).unwrap();
     let answer = until_closed(&mut long).expect("a long first line was read on");
     assert!(answer.contains("bad_request"), "{answer}");
 
-    let mut silent = control_connection(&credentials);
+    let (mut silent, _) = control_connection(&credentials);
     let asked = Instant::now();
     let answer = until_closed(&mut silent).expect("a silent connection was kept open");
     assert!(answer.contains("bad_request"), "{answer}");
@@ -3312,18 +3455,148 @@ fn a_control_connection_is_bounded_until_it_proves_the_secret() {
         asked.elapsed()
     );
 
-    let mut oldest = control_connection(&credentials);
-    let mut others: Vec<_> = (0..16).map(|_| control_connection(&credentials)).collect();
-    assert_eq!(
-        until_closed(&mut oldest).expect("the oldest unproven connection was kept"),
-        "",
-        "the displaced connection was answered"
+    let (mut oldest, challenge) = control_connection(&credentials);
+    assert_eq!(challenge["type"], "challenge");
+    assert!(
+        challenge.get("host_id").is_none(),
+        "unauthenticated challenge discloses the host id"
     );
+    let others: Vec<_> = (0..15)
+        .map(|_| {
+            let (peer, challenge) = control_connection(&credentials);
+            assert_eq!(challenge["type"], "challenge");
+            peer
+        })
+        .collect();
+    let (_, refusal) = control_connection(&credentials);
+    assert_eq!(
+        refusal["code"], "connection_limit",
+        "newest peer was not refused: {refusal}"
+    );
+
+    use thalamus_harness_module::holder::secret::{holder_proof, module_proof};
+    let holder_nonce = challenge["nonce"].as_str().unwrap();
+    let module_nonce = "1".repeat(32);
+    let proof = module_proof(&credentials.secret, holder_nonce, &module_nonce);
+    let authenticate = json!({"type":"authenticate", "protocol":HOLDER_PROTOCOL,"nonce":module_nonce,"proof":proof});
+    writeln!(oldest.get_mut(), "{authenticate}").unwrap();
+    use std::io::BufRead;
+    let mut answer = String::new();
+    oldest.read_line(&mut answer).unwrap();
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(
+        answer["proof"],
+        holder_proof(&credentials.secret, holder_nonce, &module_nonce)
+    );
+    drop(others);
+    drop(oldest);
     runtime().block_on(async {
         let described = client::describe(&credentials).await.unwrap();
         assert!(described.host_alive);
     });
-    others.clear();
+}
+
+fn http_connection(endpoint: &str) -> std::io::BufReader<std::net::TcpStream> {
+    let stream = std::net::TcpStream::connect(endpoint.trim_start_matches("http://")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    std::io::BufReader::new(stream)
+}
+
+fn response_status(stream: &mut std::io::BufReader<std::net::TcpStream>) -> String {
+    use std::io::BufRead;
+    let mut status = String::new();
+    stream.read_line(&mut status).unwrap();
+    status
+}
+
+#[test]
+fn both_holder_http_listeners_close_an_incomplete_header() {
+    use std::io::Write;
+    let rig = Rig::new("holder-header-deadline");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let runtime = runtime();
+    let (proxy, _held) = runtime
+        .block_on(client::read_grant(&rig.credentials()))
+        .unwrap();
+    let (plugin, _) = rig.plugin_link();
+    let peers: Vec<_> = [&proxy.endpoint, &plugin]
+        .into_iter()
+        .map(|url| {
+            let mut peer = http_connection(url);
+            peer.get_mut()
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+                .unwrap();
+            peer
+        })
+        .collect();
+    for mut peer in peers {
+        let _ = until_closed(&mut peer)
+            .expect("holder HTTP listener kept an incomplete header past the deadline");
+    }
+}
+
+#[test]
+fn the_holder_plugin_listener_caps_connections_before_reading_headers() {
+    let rig = Rig::new("holder-plugin-connections");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let (plugin, _) = rig.plugin_link();
+    let peers: Vec<_> = (0..64).map(|_| http_connection(&plugin)).collect();
+    let mut excess = http_connection(&plugin);
+    let status = response_status(&mut excess);
+    assert!(
+        status.starts_with("HTTP/1.1 503 "),
+        "expected a connection-limit refusal: {status:?}"
+    );
+    let response = until_closed(&mut excess).unwrap();
+    assert!(response.contains("connection_limit"), "{response}");
+    drop(peers);
+}
+
+#[test]
+fn the_holder_plugin_listener_refuses_over_budget_before_reading_the_body() {
+    use std::io::Write;
+    let rig = Rig::new("holder-plugin-budget");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let (plugin, token) = rig.plugin_link();
+    let runtime = runtime();
+    let _module = runtime
+        .block_on(client::hello(&rig.credentials(), "holder-budget", 1))
+        .unwrap();
+    let upload = |bytes| {
+        let mut peer = http_connection(&plugin);
+        write!(peer.get_mut(), "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {bytes}\r\nExpect: 100-continue\r\n\r\n").unwrap();
+        peer
+    };
+    let mut first = upload(11 << 20);
+    assert!(response_status(&mut first).starts_with("HTTP/1.1 100 "));
+    let refused = |mut excess: std::io::BufReader<std::net::TcpStream>| {
+        let status = response_status(&mut excess);
+        assert!(
+            status.starts_with("HTTP/1.1 503 "),
+            "expected request budget refusal: {status:?}"
+        );
+        assert!(until_closed(&mut excess)
+            .unwrap()
+            .contains("request_budget"));
+    };
+    refused(upload(11 << 20));
+    // Small uploads finish but remain pending because the attachment has not answered.
+    let small: Vec<_> = (0..31)
+        .map(|_| {
+            let mut peer = upload(1);
+            assert!(response_status(&mut peer).starts_with("HTTP/1.1 100 "));
+            peer.get_mut().write_all(b"x").unwrap();
+            peer
+        })
+        .collect();
+    refused(upload(1));
+    drop(small);
+    drop(first);
 }
 
 /// A host call that shows no grant is answered once the holder has read at most 4 KiB of
@@ -3432,10 +3705,8 @@ fn a_detached_test_read_grant_survives_modules_and_cannot_mutate_stop_or_grant()
             .unwrap();
             assert_eq!((status, error_code(&body).as_str()), (403, "read_only"));
         }
-        let forged = Credentials {
-            endpoint: credentials.endpoint.clone(),
-            secret: grant.token.clone(),
-        };
+        let mut forged = credentials.clone();
+        forged.secret = grant.token.clone();
         let stopped = client::stop_once(&forged, 1, "forged")
             .await
             .expect_err("a read token stopped the host");

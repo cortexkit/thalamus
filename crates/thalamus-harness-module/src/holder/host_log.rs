@@ -3,7 +3,7 @@
 //!
 //! The holder never hands the host the log file itself. Every line passes through one copy,
 //! so the secrets the holder gave the host (its password, the Basic form of it a client
-//! sends, its plugin's token) never reach the disk, and the launch's output is cut at
+//! sends, its plugin token, and launch and relay tokens) never reach the disk, and the launch's output is cut at
 //! [`HOST_LOG_BYTES`]. The copy keeps reading past the cap, so a host that writes a lot
 //! never blocks on a full pipe. A new launch keeps the previous launch's log beside it
 //! ([`super::record::open_launch_log`]).
@@ -18,6 +18,28 @@ pub const HOST_LOG_BYTES: usize = 1 << 20;
 /// read and dropped, so a host that never ends a line can't make the holder buffer it.
 const LINE_BYTES: usize = 64 << 10;
 
+/// Both platform launchers use the same masks, including for a separate Pi stderr log.
+pub(super) fn launch_masks(
+    env: &std::collections::BTreeMap<String, String>,
+    plugin: Option<&str>,
+    basic: Option<(&str, &str)>,
+) -> Vec<String> {
+    use base64::Engine;
+    let mut masks: Vec<_> = [crate::pi_hosted::LAUNCH_ENV, crate::vault_relay::TOKEN_ENV]
+        .into_iter()
+        .filter_map(|name| env.get(name).cloned())
+        .chain(plugin.map(str::to_owned))
+        .collect();
+    if let Some((username, password)) = basic {
+        masks.push(password.to_owned());
+        masks.push(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
+        ));
+    }
+    masks
+}
+
 /// The host's log, shared by every copy into it.
 #[derive(Clone)]
 pub struct HostLog(Arc<Mutex<Inner>>);
@@ -29,11 +51,26 @@ struct Inner {
     /// Masked wherever they appear in a line.
     secrets: Vec<String>,
     cut: bool,
+    mark_cut: bool,
 }
 
 impl HostLog {
     /// Write into `file` up to `limit` bytes, with each of `secrets` masked.
     pub fn new(file: std::fs::File, limit: usize, secrets: Vec<String>) -> Self {
+        Self::with_cut_marker(file, limit, secrets, true)
+    }
+
+    /// The separate stderr file has a strict byte cap, including any marker.
+    pub(super) fn stderr(file: std::fs::File, limit: usize, secrets: Vec<String>) -> Self {
+        Self::with_cut_marker(file, limit, secrets, false)
+    }
+
+    fn with_cut_marker(
+        file: std::fs::File,
+        limit: usize,
+        secrets: Vec<String>,
+        mark_cut: bool,
+    ) -> Self {
         let secrets = secrets
             .into_iter()
             .filter(|secret| !secret.is_empty())
@@ -44,6 +81,7 @@ impl HostLog {
             limit,
             secrets,
             cut: false,
+            mark_cut,
         })))
     }
 
@@ -79,7 +117,7 @@ impl HostLog {
         if inner.file.write_all(&bytes).is_ok() {
             inner.written += bytes.len();
         }
-        if inner.cut {
+        if inner.cut && inner.mark_cut {
             let _ = inner
                 .file
                 .write_all(b"\n[the rest of this launch's output is not kept]\n");

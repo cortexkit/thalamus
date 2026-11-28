@@ -1,9 +1,10 @@
 //! The holder's control protocol: line-delimited JSON over the holder's loopback listener.
 //!
 //! On every connection the holder speaks first, with a challenge: a one-time nonce and the
-//! protocol versions it serves. The client's first message names the version it chose and
-//! answers the nonce with the secret ([`super::secret::proof`]); a later message on the same
-//! connection needs no proof. A first message may be:
+//! protocol version it serves. The module answers with `authenticate`, which carries its own
+//! nonce and a proof covering both nonces. The holder verifies it and sends `authenticated`
+//! with a separate proof. The module verifies that proof before sending a request. A first
+//! request may be:
 //! - `describe`: the record and whether the host lives. It needs the proof but no
 //!   generation, attaches nothing and changes nothing; the holder answers and closes.
 //! - `hello`: attach this module instance at a generation. The generation must exceed every
@@ -42,7 +43,7 @@
 //! plugin `503` `recovering`. Requests in flight when a newer instance attaches go to the
 //! newer instance.
 //!
-//! `mutate` and `plugin_response` may also open a connection of their own, with the proof,
+//! `mutate` and `plugin_response` may also open an authenticated connection of their own,
 //! and are fenced by generation the same way.
 //!
 //! A host with an HTTP control listener is called through the holder's host-call listener
@@ -51,15 +52,16 @@
 //! for it, for a reader outside any module instance.
 //!
 //! The protocol is versioned and negotiated, because a holder outlives the module build that
-//! launched it: a client picks a version from the challenge's list, and the holder refuses
-//! one it doesn't serve with `protocol_unsupported`.
+//! launched it. The module can also call a holder recorded as version 1 after checking its
+//! process identity. Version 1 puts a one-way proof in the first request instead.
 
 use super::record::{ExitReason, HolderRecord};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 /// The control protocol version this build introduces.
-pub const HOLDER_PROTOCOL: &str = "thalamus-holder/1";
+pub const HOLDER_PROTOCOL: &str = "thalamus-holder/2";
+pub const LEGACY_HOLDER_PROTOCOL: &str = "thalamus-holder/1";
 
 /// The longest line either side accepts, so a confused peer can't make the other buffer
 /// without bound.
@@ -81,7 +83,9 @@ pub enum FromHolder {
     Challenge {
         nonce: String,
         protocols: Vec<String>,
-        host_id: String,
+    },
+    Authenticated {
+        proof: String,
     },
     Refused {
         code: String,
@@ -220,6 +224,11 @@ pub struct OpRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToHolder {
+    Authenticate {
+        protocol: String,
+        nonce: String,
+        proof: String,
+    },
     /// Fault injection for real-host tests, absent from shipping holders.
     #[cfg(feature = "test-support")]
     CloseStdinForTest {
@@ -351,37 +360,11 @@ fn the_detached_read_grant_command_is_absent_from_default_builds() {
     assert!(error.to_string().contains("unknown variant"));
 }
 
-impl ToHolder {
-    /// The protocol and proof a connection's first message must carry.
-    pub fn credentials(&self) -> Option<(&str, &str)> {
-        match self {
-            Self::Describe { protocol, proof }
-            | Self::ReadGrant { protocol, proof }
-            | Self::Hello {
-                protocol, proof, ..
-            } => Some((protocol, proof)),
-            Self::Stop {
-                protocol: Some(protocol),
-                proof: Some(proof),
-                ..
-            }
-            | Self::Mutate {
-                protocol: Some(protocol),
-                proof: Some(proof),
-                ..
-            }
-            | Self::PluginResponse {
-                protocol: Some(protocol),
-                proof: Some(proof),
-                ..
-            } => Some((protocol, proof)),
-            _ => None,
-        }
-    }
-}
-
 /// Refusal codes.
 pub mod code {
+    pub const CONNECTION_LIMIT: &str = "connection_limit";
+    pub const REQUEST_BUDGET: &str = "request_budget";
+    pub const HOLDER_IDENTITY: &str = "holder_identity";
     pub const BAD_PROOF: &str = "bad_proof";
     pub const PROTOCOL_UNSUPPORTED: &str = "protocol_unsupported";
     pub const STALE_GENERATION: &str = "stale_generation";
@@ -589,7 +572,6 @@ mod tests {
                 generation: 4
             }
         );
-        assert_eq!(stop.credentials(), None);
         let exit = serde_json::to_value(FromHolder::Exit(ExitNotice {
             reason: ExitReason::KeeperLost,
             status: Some(9),

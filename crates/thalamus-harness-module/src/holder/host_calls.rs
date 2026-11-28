@@ -575,11 +575,11 @@ impl HostControl {
         let stream = tokio::net::TcpStream::connect(address)
             .await
             .map_err(|error| CallError::NotSent(error.to_string()))?;
-        let (mut sender, connection) = hyper::client::conn::http1::handshake::<_, HostBody>(
-            hyper_util::rt::TokioIo::new(stream),
-        )
-        .await
-        .map_err(|error| CallError::NotSent(error.to_string()))?;
+        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(super::limits::HTTP_BUFFER_BYTES)
+            .handshake::<_, HostBody>(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .map_err(|error| CallError::NotSent(error.to_string()))?;
         let driver = Driver(tokio::spawn(async move {
             let _ = connection.await;
         }));

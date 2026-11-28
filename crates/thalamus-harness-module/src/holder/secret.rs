@@ -1,8 +1,7 @@
 //! Control secrets made by the module, kept in Claustrum and sent to holders on stdin.
 //!
-//! The answer to a challenge is HMAC-SHA256 keyed by the secret over the holder's one-time
-//! nonce, so the secret itself never crosses the connection and an answer can't be replayed
-//! on another connection.
+//! Both peers prove they know the secret with HMAC-SHA256 over fresh nonces. Each uses a
+//! different label so its proof cannot stand in for the other peer's.
 
 use sha2::Sha256;
 use std::io;
@@ -43,7 +42,7 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-/// The answer to the challenge `nonce` under `secret`.
+/// The version 1 module proof, used only to call an existing legacy holder.
 pub fn proof(secret: &str, nonce: &str) -> String {
     hex(&hmac_sha256(
         secret.as_bytes(),
@@ -51,9 +50,23 @@ pub fn proof(secret: &str, nonce: &str) -> String {
     ))
 }
 
-/// Whether `answer` proves `secret` for `nonce`, compared in constant time.
-pub fn verify(secret: &str, nonce: &str, answer: &str) -> bool {
-    same_secret(&proof(secret, nonce), answer)
+pub(super) fn valid_nonce(nonce: &str) -> bool {
+    nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn mutual_proof(secret: &str, label: &str, holder_nonce: &str, module_nonce: &str) -> String {
+    hex(&hmac_sha256(
+        secret.as_bytes(),
+        format!("thalamus-holder/2\n{label}\n{holder_nonce}\n{module_nonce}").as_bytes(),
+    ))
+}
+
+pub fn module_proof(secret: &str, holder_nonce: &str, module_nonce: &str) -> String {
+    mutual_proof(secret, "module", holder_nonce, module_nonce)
+}
+
+pub fn holder_proof(secret: &str, holder_nonce: &str, module_nonce: &str) -> String {
+    mutual_proof(secret, "holder", holder_nonce, module_nonce)
 }
 
 /// Whether `given` equals `expected`, compared in constant time, so the time an answer takes
@@ -81,10 +94,13 @@ mod tests {
     fn a_secret_proves_only_its_own_challenge() {
         let secret = random_hex(32);
         assert!(validate(secret.as_bytes()).unwrap() == secret);
-        let answer = proof(&secret, "nonce-1");
-        assert!(verify(&secret, "nonce-1", &answer));
-        assert!(!verify(&secret, "nonce-2", &answer));
-        assert!(!verify(&random_hex(32), "nonce-1", &answer));
-        assert!(!verify(&secret, "nonce-1", &answer[1..]));
+        let answer = holder_proof(&secret, "holder-1", "module-1");
+        assert_ne!(answer, holder_proof(&secret, "holder-2", "module-1"));
+        assert_ne!(answer, holder_proof(&secret, "holder-1", "module-2"));
+        assert_ne!(answer, module_proof(&secret, "holder-1", "module-1"));
+        assert_ne!(
+            answer,
+            holder_proof(&random_hex(32), "holder-1", "module-1")
+        );
     }
 }

@@ -97,11 +97,9 @@ pub(super) fn launch_host(
     if let Some(head) = &spec.managed_head {
         env.insert(MANAGED_HEAD_VARIABLE.into(), head.clone());
     }
-    let mut secrets = Vec::new();
     let mut token_handle = None;
     if let (Some(link), Some((url, token))) = (&spec.plugin_link, &plugin) {
         env.insert(link.url_variable.clone(), url.clone());
-        secrets.push(token.clone());
         if !link.withhold_token {
             if let Some(variable) = &link.token_fd_variable {
                 token_handle = Some((variable.clone(), pipes::token_pipe(token)?));
@@ -111,17 +109,18 @@ pub(super) fn launch_host(
         }
     }
     let password = spec.control.as_ref().map(|control| {
-        use base64::Engine;
         let password = super::super::secret::random_hex(32);
         env.insert(control.password_variable.clone(), password.clone());
-        secrets.push(password.clone());
-        secrets.push(format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD
-                .encode(format!("{}:{password}", control.username))
-        ));
         password
     });
+    let secrets = super::super::host_log::launch_masks(
+        &spec.env,
+        plugin.as_ref().map(|(_, token)| token.as_str()),
+        spec.control
+            .as_ref()
+            .zip(password.as_deref())
+            .map(|(c, p)| (c.username.as_str(), p)),
+    );
 
     let log = {
         let path = record::host_log_path(&spec.dir, &spec.host_id);
@@ -132,14 +131,11 @@ pub(super) fn launch_host(
                 path.display()
             );
         }
-        HostLog::new(file, HOST_LOG_BYTES, secrets)
+        HostLog::new(file, HOST_LOG_BYTES, secrets.clone())
     };
     let copy = if let Some(own) = &spec.stderr {
         let file = record::open_private_log(&own.path)?;
-        let limit = own.limit;
-        std::thread::Builder::new()
-            .name("holder-host-stderr".into())
-            .spawn(move || copy_capped(errors, file, limit))?
+        HostLog::stderr(file, own.limit, secrets).follow(errors, "stderr", |_| {})?
     } else {
         log.follow(errors, "stderr", |_| {})?
     };

@@ -63,6 +63,7 @@ pub(crate) mod events;
 mod grant_witness;
 pub mod host_calls;
 pub mod host_log;
+mod limits;
 mod ops;
 mod overrides;
 pub mod plugin;
@@ -85,9 +86,9 @@ pub(crate) use process::windows_keeper_entry;
 /// The hidden first argument that runs this image as a holder.
 pub const HOLDER_ARGUMENT: &str = "--internal-thalamus-holder";
 
-/// The control protocol this build speaks, newest first. A holder can outlive many module
-/// builds, so a build keeps serving older versions while any holder may still speak them.
-pub const HOLDER_PROTOCOLS: &[&str] = &[protocol::HOLDER_PROTOCOL];
+/// Control protocols the module can use. New holders serve only the mutual-proof protocol.
+pub const HOLDER_PROTOCOLS: &[&str] =
+    &[protocol::HOLDER_PROTOCOL, protocol::LEGACY_HOLDER_PROTOCOL];
 
 /// The keeper protocol: the host supervisor's, whose launch arguments and startup words
 /// the holder and its keeper share.

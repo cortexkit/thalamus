@@ -2,7 +2,7 @@
 //! step 3; revision 6 rules 1 and 3).
 //!
 //! - **Live:** the holder answers `hello` at this instance's generation, and the keeper and
-//!   host it records run as recorded (same pid, same start time).
+//!   host it records run with their full recorded identities.
 //! - **Gone:** every process the record names is proven gone by pid and start time. A
 //!   record written in stages is judged in launch order ([`record::absence`]): a keeper or
 //!   host it doesn't name was never launched, once every process recorded before it is
@@ -49,11 +49,11 @@ impl std::fmt::Debug for Classification {
     }
 }
 
-/// Whether `recorded` runs now as recorded: a process with its pid and start time exists.
+/// Whether `recorded` runs now with the same pid, start time, group and owner.
 /// An identity that can't be read is not running as far as this knows, and not gone.
 fn running(recorded: &ProcessIdentity) -> Result<bool, String> {
     match read_identity(recorded.pid) {
-        Ok(Some(now)) => Ok(now.start == recorded.start),
+        Ok(Some(now)) => Ok(now == *recorded),
         Ok(None) => Ok(false),
         Err(error) => Err(error.to_string()),
     }
@@ -203,6 +203,18 @@ pub(crate) async fn holder_lost(found: &HolderRecord, within: Duration) -> Optio
 mod tests {
     use super::*;
     use crate::holder::record::{HolderEntry, PluginEntry, RECORD_VERSION};
+
+    #[test]
+    fn adoption_requires_every_process_identity_field() {
+        let identity = read_identity(std::process::id()).unwrap().unwrap();
+        assert!(running(&identity).unwrap());
+        let mut wrong = identity;
+        wrong.group = wrong.group.wrapping_add(1);
+        assert!(
+            !running(&wrong).unwrap(),
+            "start time alone is not a process identity"
+        );
+    }
 
     /// A record of a holder whose process is `holder`, with no host recorded.
     fn record_of(holder: ProcessIdentity) -> HolderRecord {

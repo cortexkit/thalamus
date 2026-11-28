@@ -12,7 +12,6 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thalamus_harness::process_identity::current_uid;
-#[cfg(unix)]
 use thalamus_harness::process_identity::read_identity;
 use tokio::io::BufReader;
 
@@ -340,6 +339,7 @@ impl From<io::Error> for ClientError {
 pub struct Credentials {
     pub endpoint: String,
     pub secret: String,
+    recorded: HolderRecord,
 }
 
 impl Credentials {
@@ -353,7 +353,61 @@ impl Credentials {
                     "the holder secret is absent from claustrum",
                 )
             })?)?,
+            recorded: record.clone(),
         })
+    }
+
+    fn check_holder_identity(&self) -> Result<(), ClientError> {
+        let identity = &self.recorded.holder.identity;
+        match read_identity(identity.pid) {
+            Ok(Some(now)) if now == *identity => Ok(()),
+            Ok(_) => Err(identity_refusal(
+                "holder.identity no longer matches the running process",
+            )),
+            Err(error) => Err(identity_refusal(format!(
+                "holder.identity could not be read: {error}"
+            ))),
+        }
+    }
+
+    fn check_record(&self, found: &HolderRecord) -> Result<(), ClientError> {
+        let recorded = &self.recorded;
+        for (matches, field) in [
+            (found.host_id == recorded.host_id, "host_id"),
+            (
+                found.control_endpoint == recorded.control_endpoint,
+                "control_endpoint",
+            ),
+            (found.holder == recorded.holder, "holder"),
+            (
+                recorded
+                    .keeper
+                    .as_ref()
+                    .is_none_or(|keeper| found.keeper.as_ref() == Some(keeper)),
+                "keeper",
+            ),
+            (
+                recorded
+                    .host
+                    .as_ref()
+                    .is_none_or(|host| found.host.as_ref() == Some(host)),
+                "host",
+            ),
+        ] {
+            if !matches {
+                return Err(identity_refusal(format!(
+                    "holder record field {field} does not match"
+                )));
+            }
+        }
+        self.check_holder_identity()
+    }
+}
+
+fn identity_refusal(message: impl Into<String>) -> ClientError {
+    ClientError::Refused {
+        code: protocol::code::HOLDER_IDENTITY.into(),
+        message: message.into(),
     }
 }
 
@@ -369,31 +423,82 @@ impl std::fmt::Debug for Credentials {
 type Reader = BufReader<tokio::net::tcp::OwnedReadHalf>;
 type Writer = tokio::net::tcp::OwnedWriteHalf;
 
-/// Connect, read the challenge, and answer: the protocol this build chose and the proof.
+/// Connect using the version in the local record, never one chosen by the peer.
 async fn open(credentials: &Credentials) -> Result<(Reader, Writer, String, String), ClientError> {
+    let chosen = &credentials.recorded.holder.protocol;
+    if credentials.endpoint != credentials.recorded.control_endpoint {
+        return Err(identity_refusal(
+            "control_endpoint does not match the holder record",
+        ));
+    }
+    if chosen == protocol::LEGACY_HOLDER_PROTOCOL {
+        credentials.check_holder_identity()?;
+    }
     let stream = tokio::net::TcpStream::connect(&credentials.endpoint).await?;
     protocol::send_lines_at_once(&stream);
-    let (read, write) = stream.into_split();
+    let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
-    let Some(FromHolder::Challenge {
-        nonce, protocols, ..
-    }) = protocol::receive(&mut reader).await?
-    else {
+    let FromHolder::Challenge { nonce, protocols } = expect(&mut reader, credentials).await? else {
         return Err(ClientError::Unexpected("no challenge".into()));
     };
-    let chosen = super::HOLDER_PROTOCOLS
-        .iter()
-        .find(|ours| protocols.iter().any(|theirs| theirs == *ours))
-        .ok_or_else(|| ClientError::Refused {
+    if !super::HOLDER_PROTOCOLS.contains(&chosen.as_str()) || !protocols.contains(chosen) {
+        return Err(ClientError::Refused {
             code: protocol::code::PROTOCOL_UNSUPPORTED.into(),
-            message: format!("the holder serves {protocols:?}"),
-        })?;
-    let proof = super::secret::proof(&credentials.secret, &nonce);
-    Ok((reader, write, (*chosen).to_owned(), proof))
+            message: format!(
+                "protocol {chosen} in the holder record is not supported by both peers"
+            ),
+        });
+    }
+    if chosen == protocol::LEGACY_HOLDER_PROTOCOL {
+        return Ok((
+            reader,
+            write,
+            chosen.clone(),
+            super::secret::proof(&credentials.secret, &nonce),
+        ));
+    }
+    if !super::secret::valid_nonce(&nonce) {
+        return Err(bad_holder_proof("the challenge nonce is not 32 hex digits"));
+    }
+    let module_nonce = super::secret::random_hex(16);
+    let proof = super::secret::module_proof(&credentials.secret, &nonce, &module_nonce);
+    let expected = super::secret::holder_proof(&credentials.secret, &nonce, &module_nonce);
+    protocol::send(
+        &mut write,
+        &ToHolder::Authenticate {
+            protocol: chosen.clone(),
+            nonce: module_nonce,
+            proof,
+        },
+    )
+    .await?;
+    match expect(&mut reader, credentials).await? {
+        FromHolder::Authenticated { proof } if super::secret::same_secret(&expected, &proof) => {}
+        _ => {
+            return Err(bad_holder_proof(
+                "the holder's proof is missing or does not match",
+            ))
+        }
+    }
+    // Version 1 carries its proof in the request. Version 2 already proved this connection.
+    Ok((reader, write, chosen.clone(), String::new()))
 }
 
-async fn expect(reader: &mut Reader) -> Result<FromHolder, ClientError> {
-    match protocol::receive(reader).await? {
+fn bad_holder_proof(message: &str) -> ClientError {
+    ClientError::Refused {
+        code: protocol::code::BAD_PROOF.into(),
+        message: message.into(),
+    }
+}
+
+async fn expect(reader: &mut Reader, credentials: &Credentials) -> Result<FromHolder, ClientError> {
+    let answer = protocol::receive(reader).await?;
+    // Version 1 has no holder proof. A process that took a dead holder's port cannot
+    // make the original process identity live again, even if it echoes the disk record.
+    if credentials.recorded.holder.protocol == protocol::LEGACY_HOLDER_PROTOCOL {
+        credentials.check_holder_identity()?;
+    }
+    match answer {
         Some(FromHolder::Refused { code, message, .. }) => {
             Err(ClientError::Refused { code, message })
         }
@@ -421,7 +526,7 @@ pub struct Description {
 pub async fn describe(credentials: &Credentials) -> Result<Description, ClientError> {
     let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
     protocol::send(&mut writer, &ToHolder::Describe { protocol, proof }).await?;
-    match expect(&mut reader).await? {
+    match expect(&mut reader, credentials).await? {
         FromHolder::Described {
             protocol,
             record,
@@ -429,14 +534,17 @@ pub async fn describe(credentials: &Credentials) -> Result<Description, ClientEr
             exit,
             op_records,
             kept_ops,
-        } => Ok(Description {
-            protocol,
-            record: *record,
-            host_alive,
-            exit,
-            op_records,
-            kept_ops,
-        }),
+        } => {
+            credentials.check_record(&record)?;
+            Ok(Description {
+                protocol,
+                record: *record,
+                host_alive,
+                exit,
+                op_records,
+                kept_ops,
+            })
+        }
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
     }
 }
@@ -449,7 +557,7 @@ pub async fn read_grant(
 ) -> Result<(super::proxy::ProxyGrant, ReadGrantConnection), ClientError> {
     let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
     protocol::send(&mut writer, &ToHolder::ReadGrant { protocol, proof }).await?;
-    match expect(&mut reader).await? {
+    match expect(&mut reader, credentials).await? {
         FromHolder::Granted { grant, .. } => Ok((grant, ReadGrantConnection(reader, writer))),
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
     }
@@ -476,7 +584,7 @@ pub async fn stop_once(
         },
     )
     .await?;
-    match expect(&mut reader).await? {
+    match expect(&mut reader, credentials).await? {
         FromHolder::Reply { result, .. } => Ok(result),
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
     }
@@ -536,7 +644,7 @@ pub async fn mutate_once(
         &mutation.message(0, generation, Some((protocol, proof))),
     )
     .await?;
-    match expect(&mut reader).await? {
+    match expect(&mut reader, credentials).await? {
         FromHolder::Reply { result, .. } => op_record(result),
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
     }
@@ -591,7 +699,7 @@ pub async fn plugin_response_once(
         },
     )
     .await?;
-    match expect(&mut reader).await? {
+    match expect(&mut reader, credentials).await? {
         FromHolder::Reply { result, .. } => Ok(result["taken"].as_bool().unwrap_or(false)),
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
     }
@@ -728,7 +836,10 @@ async fn hello_inner(
         },
     )
     .await?;
-    let mut answer = expect(&mut reader).await?;
+    let mut answer = expect(&mut reader, credentials).await?;
+    if let FromHolder::Offered { record, .. } = &answer {
+        credentials.check_record(record)?;
+    }
     // A host left unadopted because this build's plugin digest couldn't be computed is
     // measured again at each ask; every other host keeps the measurement its start judged.
     let again = match (compat, &answer) {
@@ -742,7 +853,7 @@ async fn hello_inner(
         // Dropping the connection here leaves the holder exactly as it was.
         admits(compat, record, purpose).map_err(ClientError::Skew)?;
         protocol::send(&mut writer, &ToHolder::Confirm).await?;
-        answer = expect(&mut reader).await?;
+        answer = expect(&mut reader, credentials).await?;
     }
     match answer {
         FromHolder::Welcome {
@@ -753,6 +864,7 @@ async fn hello_inner(
             ops,
             proxy,
         } => {
+            credentials.check_record(&record)?;
             // A holder of a build without `offered` attached at once; this instance still
             // won't serve a host it can't, though the holder has recorded its generation.
             if let Some(compat) = compat {

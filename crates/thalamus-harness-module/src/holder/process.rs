@@ -519,10 +519,8 @@ fn launch_host(
         command.env(MANAGED_HEAD_VARIABLE, head);
     }
     let mut inherited = Vec::new();
-    let mut secrets = Vec::new();
     if let (Some(link), Some((url, token))) = (&spec.plugin_link, &plugin) {
         command.env(&link.url_variable, url);
-        secrets.push(token.clone());
         match &link.token_fd_variable {
             _ if link.withhold_token => {}
             Some(variable) => {
@@ -542,16 +540,14 @@ fn launch_host(
         command.env(&control.password_variable, &password);
         password
     });
-    secrets.extend(password.clone());
-    // The form a client sends it in, which a host may print when it logs a request.
-    if let (Some(control), Some(password)) = (&spec.control, &password) {
-        use base64::Engine;
-        secrets.push(format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD
-                .encode(format!("{}:{password}", control.username))
-        ));
-    }
+    let secrets = super::host_log::launch_masks(
+        &spec.env,
+        plugin.as_ref().map(|(_, token)| token.as_str()),
+        spec.control
+            .as_ref()
+            .zip(password.as_deref())
+            .map(|(c, p)| (c.username.as_str(), p)),
+    );
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
@@ -564,7 +560,7 @@ fn launch_host(
                 path.display()
             );
         }
-        HostLog::new(file, HOST_LOG_BYTES, secrets)
+        HostLog::new(file, HOST_LOG_BYTES, secrets.clone())
     };
     // The host's own stdio: the holder's stdout and stderr are the module's pipe and log,
     // which the host must never hold. Both of the host's are pipes the holder reads: a host
@@ -620,10 +616,8 @@ fn launch_host(
                 }
                 options.open(&own.path)?
             };
-            let limit = own.limit;
-            let copy = std::thread::Builder::new()
-                .name("holder-host-stderr".into())
-                .spawn(move || copy_capped(stderr, file, limit))?;
+            let copy =
+                HostLog::stderr(file, own.limit, secrets).follow(stderr, "stderr", |_| {})?;
             followers.push(("stderr", Follower::Thread(copy)));
         }
         (Some(stderr), None) => {
@@ -783,32 +777,11 @@ impl LaunchedHost {
     }
 }
 
-/// Copy the host's stderr to `log`, keeping its first `limit` bytes and reading on past
-/// them, so the host never blocks on a full pipe.
-fn copy_capped(mut stderr: impl io::Read, mut log: std::fs::File, limit: usize) {
-    let mut written = 0;
-    let mut buffer = [0u8; 8192];
-    loop {
-        match stderr.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => {
-                let count = n.min(limit - written);
-                if count > 0 && log.write_all(&buffer[..count]).is_ok() {
-                    written += count;
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    let _ = log.sync_all();
-}
-
 /// The instance attached now.
 struct Attached {
     connection: u64,
     generation: u64,
-    sender: mpsc::UnboundedSender<FromHolder>,
+    sender: mpsc::UnboundedSender<Outgoing>,
     events: Option<super::events::Sender<FromHolder>>,
     /// It asked for the host's events; each new one goes to it.
     subscribed: bool,
@@ -835,8 +808,21 @@ impl Attached {
                 session_id: None,
             });
         } else {
-            let _ = self.sender.send(message);
+            let _ = self.sender.send(message.into());
         }
+    }
+}
+
+enum Outgoing {
+    Message(FromHolder),
+    // The queue holds no body copy. Keep its slot until the queue entry is read or
+    // dropped, even if the HTTP caller has already disconnected.
+    Plugin(u64, Arc<super::limits::Reservation>),
+}
+
+impl From<FromHolder> for Outgoing {
+    fn from(message: FromHolder) -> Self {
+        Self::Message(message)
     }
 }
 
@@ -846,6 +832,25 @@ struct PendingPlugin {
     generation: u64,
     request: FromHolder,
     reply: tokio::sync::oneshot::Sender<PluginAnswer>,
+    reservation: Arc<super::limits::Reservation>,
+}
+
+pub(super) struct PluginWait<'a> {
+    holder: &'a Holder,
+    id: u64,
+    answer: tokio::sync::oneshot::Receiver<PluginAnswer>,
+}
+
+impl PluginWait<'_> {
+    pub(super) async fn receive(mut self) -> Option<PluginAnswer> {
+        (&mut self.answer).await.ok()
+    }
+}
+
+impl Drop for PluginWait<'_> {
+    fn drop(&mut self) {
+        self.holder.state().plugin_pending.remove(&self.id);
+    }
 }
 
 #[derive(Default)]
@@ -964,7 +969,6 @@ pub(super) struct Holder {
     inventory: Option<InventorySpec>,
     ops: Mutex<OpTable>,
     /// Control connections that haven't yet proven they hold the secret.
-    unproven: Mutex<UnprovenConnections>,
     /// Signalled whenever an op record changes.
     ops_changed: tokio::sync::Notify,
 }
@@ -1183,7 +1187,8 @@ impl Holder {
         path: String,
         headers: Vec<(String, String)>,
         body: &[u8],
-    ) -> Option<tokio::sync::oneshot::Receiver<PluginAnswer>> {
+        reservation: Arc<super::limits::Reservation>,
+    ) -> Option<PluginWait<'_>> {
         use base64::Engine;
         let mut state = self.state();
         let attached = state.attached.as_ref()?;
@@ -1200,7 +1205,9 @@ impl Holder {
             body: base64::engine::general_purpose::STANDARD.encode(body),
             resent: false,
         };
-        sender.send(request.clone()).ok()?;
+        sender
+            .send(Outgoing::Plugin(id, reservation.clone()))
+            .ok()?;
         let (reply, answer) = tokio::sync::oneshot::channel();
         state.plugin_pending.insert(
             id,
@@ -1208,9 +1215,14 @@ impl Holder {
                 generation,
                 request,
                 reply,
+                reservation,
             },
         );
-        Some(answer)
+        Some(PluginWait {
+            holder: self,
+            id,
+            answer,
+        })
     }
 
     /// The answer to plugin request `id` from `generation`: taken only when it is the
@@ -1546,7 +1558,7 @@ impl Holder {
         // closes before writing it, or no connection at all, leaves it for the next `hello`.
         state.exit = Some(notice.clone());
         if let Some(attached) = &state.attached {
-            let _ = attached.sender.send(FromHolder::Exit(notice));
+            let _ = attached.sender.send(FromHolder::Exit(notice).into());
         }
     }
 
@@ -1664,7 +1676,6 @@ async fn serve(
         #[cfg(target_os = "linux")]
         host_pin,
         ops: Mutex::new(OpTable::default()),
-        unproven: Mutex::new(UnprovenConnections::default()),
         ops_changed: tokio::sync::Notify::new(),
     });
     if let Some((listener, token)) = plugin {
@@ -1710,8 +1721,32 @@ async fn serve(
     let accepter = {
         let holder = holder.clone();
         tokio::spawn(async move {
+            let connections = Arc::new(tokio::sync::Semaphore::new(CONTROL_CONNECTIONS));
+            let unproven = Arc::new(tokio::sync::Semaphore::new(UNPROVEN_CONNECTIONS));
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(connection(holder.clone(), stream));
+                let permits = connections
+                    .clone()
+                    .try_acquire_owned()
+                    .and_then(|connection| {
+                        unproven
+                            .clone()
+                            .try_acquire_owned()
+                            .map(|proof| (connection, proof))
+                    });
+                match permits {
+                    Ok((connection_permit, proof)) => {
+                        let holder = holder.clone();
+                        tokio::spawn(async move {
+                            let _connection = connection_permit;
+                            connection(holder, stream, proof).await;
+                        });
+                    }
+                    Err(_) => {
+                        // No task or queue entry for an excess connection. One nonblocking
+                        // write is enough to tell a peer why its connection is closing.
+                        super::limits::refuse_connection(stream, CONTROL_BUSY);
+                    }
+                }
             }
         })
     };
@@ -1890,125 +1925,102 @@ fn op_reply(id: u64, answer: Result<OpRecord, (&'static str, String)>) -> FromHo
 /// buffers more for it.
 const FIRST_MESSAGE_WITHIN: Duration = Duration::from_secs(5);
 const FIRST_MESSAGE_BYTES: usize = 4 << 10;
-/// How many control connections may be waiting to prove themselves at once; a new one
-/// closes the oldest, so connections that never prove anything can't pile up.
+/// Include connections holding grants and the active attachment in the total cap.
+const CONTROL_CONNECTIONS: usize = 64;
+/// At most 16 peers may wait to prove themselves. Reject new peers, never displace one
+/// that already has a challenge and may be about to answer it.
 const UNPROVEN_CONNECTIONS: usize = 16;
+const CONTROL_BUSY: &[u8] = b"{\"type\":\"refused\",\"code\":\"connection_limit\",\"message\":\"the holder's control listener has no free connection slot\"}\n";
 
-/// The control connections not yet proven, oldest first, each with the way to close it.
-#[derive(Default)]
-struct UnprovenConnections {
-    next: u64,
-    waiting: VecDeque<(u64, tokio::sync::oneshot::Sender<()>)>,
+async fn first_message(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    write: &mut tokio::net::tcp::OwnedWriteHalf,
+    field: &str,
+) -> Option<ToHolder> {
+    let message = tokio::time::timeout(
+        FIRST_MESSAGE_WITHIN,
+        protocol::receive_limited(reader, FIRST_MESSAGE_BYTES),
+    )
+    .await;
+    let why = match message {
+        Ok(Ok(message)) => return message,
+        Ok(Err(error)) => format!("{field}: {error}"),
+        Err(_) => format!("{field} did not arrive in time"),
+    };
+    answer_and_close(write, refused(code::BAD_REQUEST, why)).await;
+    None
 }
 
-/// One connection's place among the unproven ones, given up when it is dropped: once the
-/// connection has proven itself, or ended.
-struct Unproven<'a> {
-    holder: &'a Holder,
-    id: u64,
-    /// Resolves when a newer connection took this one's place.
-    closed: tokio::sync::oneshot::Receiver<()>,
-}
-
-impl<'a> Unproven<'a> {
-    fn admit(holder: &'a Holder) -> Self {
-        let (close, closed) = tokio::sync::oneshot::channel();
-        let mut unproven = holder.unproven.lock().unwrap_or_else(|p| p.into_inner());
-        unproven.next += 1;
-        let id = unproven.next;
-        while unproven.waiting.len() >= UNPROVEN_CONNECTIONS {
-            if let Some((_, oldest)) = unproven.waiting.pop_front() {
-                let _ = oldest.send(());
+async fn authenticate(
+    secret: &str,
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    write: &mut tokio::net::tcp::OwnedWriteHalf,
+) -> bool {
+    let holder_nonce = super::secret::random_hex(16);
+    let challenge = FromHolder::Challenge {
+        nonce: holder_nonce.clone(),
+        protocols: vec![protocol::HOLDER_PROTOCOL.into()],
+    };
+    if protocol::send(write, &challenge).await.is_err() {
+        return false;
+    }
+    let Some(message) = first_message(reader, write, "authenticate").await else {
+        return false;
+    };
+    let refusal = match message {
+        ToHolder::Authenticate {
+            protocol,
+            nonce,
+            proof,
+        } => {
+            if protocol != super::protocol::HOLDER_PROTOCOL {
+                refused(
+                    code::PROTOCOL_UNSUPPORTED,
+                    format!(
+                        "authenticate.protocol must be {}",
+                        super::protocol::HOLDER_PROTOCOL
+                    ),
+                )
+            } else if !super::secret::valid_nonce(&nonce) {
+                refused(code::BAD_REQUEST, "authenticate.nonce is not 32 hex digits")
+            } else if !super::secret::same_secret(
+                &super::secret::module_proof(secret, &holder_nonce, &nonce),
+                &proof,
+            ) {
+                refused(code::BAD_PROOF, "authenticate.proof does not match")
+            } else {
+                return protocol::send(
+                    write,
+                    &FromHolder::Authenticated {
+                        proof: super::secret::holder_proof(secret, &holder_nonce, &nonce),
+                    },
+                )
+                .await
+                .is_ok();
             }
         }
-        unproven.waiting.push_back((id, close));
-        Self { holder, id, closed }
-    }
+        _ => refused(code::BAD_PROOF, "the first message must be authenticate"),
+    };
+    answer_and_close(write, refusal).await;
+    false
 }
 
-impl Drop for Unproven<'_> {
-    fn drop(&mut self) {
-        self.holder
-            .unproven
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .waiting
-            .retain(|(id, _)| *id != self.id);
-    }
-}
-
-async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
+async fn connection(
+    holder: Arc<Holder>,
+    stream: tokio::net::TcpStream,
+    unproven: tokio::sync::OwnedSemaphorePermit,
+) {
     protocol::send_lines_at_once(&stream);
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
-    // Any local user can connect. Until a connection proves it holds the secret it is held
-    // to a short first message, a short wait, and a place among a few such connections, so
-    // nobody without the secret can make the holder buffer or wait without bound.
-    let mut unproven = Unproven::admit(&holder);
-    let nonce = super::secret::random_hex(16);
-    let challenge = FromHolder::Challenge {
-        nonce: nonce.clone(),
-        protocols: super::HOLDER_PROTOCOLS
-            .iter()
-            .map(|p| (*p).into())
-            .collect(),
-        host_id: holder.host_id.clone(),
-    };
-    if protocol::send(&mut write, &challenge).await.is_err() {
-        return;
-    }
-    let received = tokio::select! {
-        _ = &mut unproven.closed => return,
-        received = tokio::time::timeout(
-            FIRST_MESSAGE_WITHIN,
-            protocol::receive_limited::<_, ToHolder>(&mut reader, FIRST_MESSAGE_BYTES),
-        ) => received,
-    };
-    let first: ToHolder = match received {
-        Ok(Ok(Some(first))) => first,
-        Ok(Ok(None)) => return,
-        Ok(Err(error)) => {
-            answer_and_close(&mut write, refused(code::BAD_REQUEST, error.to_string())).await;
-            return;
-        }
-        Err(_) => {
-            answer_and_close(
-                &mut write,
-                refused(code::BAD_REQUEST, "no first message in time"),
-            )
-            .await;
-            return;
-        }
-    };
-    let Some((chosen, proof)) = first.credentials() else {
-        answer_and_close(
-            &mut write,
-            refused(code::BAD_REQUEST, "the first message carries no proof"),
-        )
-        .await;
-        return;
-    };
-    if !super::HOLDER_PROTOCOLS.contains(&chosen) {
-        answer_and_close(
-            &mut write,
-            refused(
-                code::PROTOCOL_UNSUPPORTED,
-                format!("this holder serves {:?}", super::HOLDER_PROTOCOLS),
-            ),
-        )
-        .await;
-        return;
-    }
-    if !super::secret::verify(&holder.secret, &nonce, proof) {
-        answer_and_close(
-            &mut write,
-            refused(code::BAD_PROOF, "the proof doesn't match"),
-        )
-        .await;
+    if !authenticate(&holder.secret, &mut reader, &mut write).await {
         return;
     }
     drop(unproven);
-    let chosen = chosen.to_owned();
+    let Some(first) = first_message(&mut reader, &mut write, "request").await else {
+        return;
+    };
+    let chosen = protocol::HOLDER_PROTOCOL.to_owned();
     match first {
         ToHolder::Describe { .. } => {
             let (op_records, kept_ops) = {
@@ -2056,11 +2068,10 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
                     );
                     return;
                 }
-                let end = match protocol::receive::<_, ToHolder>(&mut reader).await {
-                    Ok(Some(ToHolder::Confirm)) => None,
-                    Ok(Some(_)) => Some(AttachmentEnd::Reason("expected_confirm")),
-                    Ok(None) => Some(AttachmentEnd::Reason("peer_eof_before_confirm")),
-                    Err(error) => Some(AttachmentEnd::Read("confirm", error)),
+                let end = match first_message(&mut reader, &mut write, "confirm").await {
+                    Some(ToHolder::Confirm) => None,
+                    Some(_) => Some(AttachmentEnd::Reason("expected_confirm")),
+                    None => Some(AttachmentEnd::Reason("no_confirm")),
                 };
                 if let Some(end) = end {
                     log_attachment_close(&holder.host_id, generation, None, end);
@@ -2085,9 +2096,7 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             };
             if protocol::send(&mut write, &granted).await.is_ok() {
                 // The grant lasts while the reader keeps this connection open.
-                while let Ok(Some(_)) = protocol::receive::<_, serde_json::Value>(&mut reader).await
-                {
-                }
+                let _ = tokio::io::AsyncReadExt::read(&mut reader, &mut [0; 1]).await;
             }
             proxy.revoke_reader(id);
         }
@@ -2148,7 +2157,8 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             )
             .await;
         }
-        ToHolder::Subscribe { .. }
+        ToHolder::Authenticate { .. }
+        | ToHolder::Subscribe { .. }
         | ToHolder::Op { .. }
         | ToHolder::Resolve { .. }
         | ToHolder::Confirm => {
@@ -2185,7 +2195,7 @@ fn on_attachment(
     holder: &Arc<Holder>,
     connection: u64,
     request: ToHolder,
-    replies: &mpsc::UnboundedSender<FromHolder>,
+    replies: &mpsc::UnboundedSender<Outgoing>,
 ) -> Option<FromHolder> {
     match request {
         #[cfg(feature = "test-support")]
@@ -2216,10 +2226,13 @@ fn on_attachment(
                 if let Some(rpc) = &holder.rpc {
                     rpc.close_stdin().await;
                 }
-                let _ = replies.send(FromHolder::Reply {
-                    id,
-                    result: serde_json::json!({"closed": true}),
-                });
+                let _ = replies.send(
+                    FromHolder::Reply {
+                        id,
+                        result: serde_json::json!({"closed": true}),
+                    }
+                    .into(),
+                );
             });
             None
         }
@@ -2229,7 +2242,8 @@ fn on_attachment(
             generation,
             ..
         } => Some(stop(holder, id, &reason, generation)),
-        ToHolder::Describe { .. }
+        ToHolder::Authenticate { .. }
+        | ToHolder::Describe { .. }
         | ToHolder::Hello { .. }
         | ToHolder::ReadGrant { .. }
         | ToHolder::Confirm => Some(refused(
@@ -2267,7 +2281,7 @@ fn on_attachment(
                         (method, path, body),
                     )
                     .await;
-                let _ = replies.send(op_reply(id, answer));
+                let _ = replies.send(op_reply(id, answer).into());
             });
             None
         }
@@ -2278,7 +2292,7 @@ fn on_attachment(
             let (holder, replies) = (holder.clone(), replies.clone());
             tokio::spawn(async move {
                 let answer = holder.settled(&op_id).await.ok_or_else(|| gone(&op_id));
-                let _ = replies.send(op_reply(id, answer));
+                let _ = replies.send(op_reply(id, answer).into());
             });
             None
         }
@@ -2482,14 +2496,14 @@ async fn attach(
             }
         };
         if let Some(old) = state.attached.take() {
-            let _ = old.sender.send(FromHolder::Revoked { generation });
+            let _ = old.sender.send(FromHolder::Revoked { generation }.into());
         }
         state.next_connection += 1;
         let connection = state.next_connection;
         // Plugin requests the displaced instance hadn't answered pass to this one, at its
         // generation, marked as sent before: the earlier attachment may have acted on one
         // before it went. The displaced one's late answers are then dropped.
-        for pending in state.plugin_pending.values_mut() {
+        for (&id, pending) in &mut state.plugin_pending {
             pending.generation = generation;
             if let FromHolder::PluginRequest {
                 generation: tagged,
@@ -2500,7 +2514,7 @@ async fn attach(
                 *tagged = generation;
                 *resent = true;
             }
-            let _ = sender.send(pending.request.clone());
+            let _ = sender.send(Outgoing::Plugin(id, pending.reservation.clone()));
         }
         state.attached = Some(Attached {
             connection,
@@ -2555,6 +2569,22 @@ async fn attach(
             }
             message = outbox.recv() => {
                 let Some(message) = message else { break AttachmentEnd::Reason("outbox_closed") };
+                let message = match message {
+                    Outgoing::Message(message) => message,
+                    Outgoing::Plugin(id, _reservation) => {
+                        let request = holder.state().plugin_pending.get(&id)
+                            .filter(|pending| pending.generation == generation)
+                            .map(|pending| pending.request.clone());
+                        if let Some(request) = request {
+                            match tokio::time::timeout(super::limits::BODY_WITHIN, protocol::send(&mut write, &request)).await {
+                                Ok(Ok(())) => {},
+                                Ok(Err(error)) => break AttachmentEnd::Write("plugin_request", error),
+                                Err(_) => break AttachmentEnd::Reason("plugin_request_write_timeout"),
+                            }
+                        }
+                        continue;
+                    }
+                };
                 let replacement = match &message {
                     FromHolder::Revoked { generation } => Some(*generation),
                     _ => None,

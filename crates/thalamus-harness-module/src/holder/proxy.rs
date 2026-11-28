@@ -30,6 +30,7 @@
 //! reads end when the connection that asked for it closes.
 
 use super::host_calls::{CallError, Connection, HostControl};
+use super::limits;
 use super::process::Holder;
 use super::protocol::{code, OpRecord, OpState};
 use bytes::Bytes;
@@ -76,6 +77,14 @@ const REFUSED_BODY_WITHIN: Duration = Duration::from_secs(10);
 /// so the holder reads only a little of it, and closes the connection after answering.
 const UNPROVEN_BODY_BYTES: usize = 4 << 10;
 const UNPROVEN_BODY_WITHIN: Duration = Duration::from_secs(1);
+
+// Reads can arrive in a burst (for example on replay); they already have a separate
+// upstream pool. Mutations can outlive their caller's socket and need their own budget.
+const CONNECTIONS: usize = 256;
+const MUTATION_SLOTS: usize = 32;
+const MUTATION_FRAMES: usize = 2;
+const MUTATION_BYTES: usize = OP_ANSWER_BYTES + (MUTATION_FRAMES + 3) * limits::HTTP_BUFFER_BYTES;
+const MUTATION_BYTE_BUDGET: usize = 32 << 20;
 
 /// How many displaced generations' tokens the holder remembers, so a request carrying one
 /// is told its generation is stale rather than that it was never admitted.
@@ -246,6 +255,7 @@ struct Grants {
 pub(super) struct Proxy {
     pub endpoint: String,
     grants: Mutex<Grants>,
+    mutations: limits::Budget,
 }
 
 impl Proxy {
@@ -253,6 +263,7 @@ impl Proxy {
         Self {
             endpoint,
             grants: Mutex::new(Grants::default()),
+            mutations: limits::Budget::new(MUTATION_SLOTS, MUTATION_BYTE_BUDGET),
         }
     }
 
@@ -457,11 +468,7 @@ async fn refuse(body: Incoming, refusal: Refusal) -> Response<ProxyBody> {
 /// than a reset (as macOS shows it), and the connection is closed after the answer, so the
 /// rest of a large one is never read or kept.
 async fn refuse_unproven(body: Incoming, refusal: Refusal) -> Response<ProxyBody> {
-    let _ = tokio::time::timeout(
-        UNPROVEN_BODY_WITHIN,
-        Limited::new(body, UNPROVEN_BODY_BYTES).collect(),
-    )
-    .await;
+    let _ = tokio::time::timeout(UNPROVEN_BODY_WITHIN, discard(body, UNPROVEN_BODY_BYTES)).await;
     let mut answer = refusal.answer();
     answer.headers_mut().insert(
         header::CONNECTION,
@@ -473,11 +480,12 @@ async fn refuse_unproven(body: Incoming, refusal: Refusal) -> Response<ProxyBody
 /// Read a request's body that won't be sent, bounded, so the caller isn't reset while
 /// it is still writing.
 async fn drain(body: Incoming) {
-    let _ = tokio::time::timeout(
-        REFUSED_BODY_WITHIN,
-        Limited::new(body, REFUSED_BODY_BYTES).collect(),
-    )
-    .await;
+    let _ = tokio::time::timeout(REFUSED_BODY_WITHIN, discard(body, REFUSED_BODY_BYTES)).await;
+}
+
+async fn discard(body: Incoming, bytes: usize) {
+    let mut body = Limited::new(body, bytes);
+    while let Some(Ok(_)) = body.frame().await {}
 }
 
 /// A subject header's text, when it is 1 to [`SUBJECT_BYTES`] visible ASCII characters.
@@ -671,6 +679,17 @@ pub(super) async fn handle(
             }
         },
     };
+    let Some(reservation) = proxy.mutations.reserve(MUTATION_BYTES) else {
+        return Ok(refuse_unproven(
+            body,
+            Refusal {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: code::REQUEST_BUDGET,
+                message: "the host-call listener has no free mutation slots or bytes".into(),
+            },
+        )
+        .await);
+    };
     match holder.admit_op(&op_id, fingerprint, conflict, once, subject) {
         Err(refusal) => {
             drain(body).await;
@@ -697,6 +716,7 @@ pub(super) async fn handle(
             (generation, method, path),
             headers,
             body,
+            reservation,
         )
         .await),
     }
@@ -720,8 +740,13 @@ async fn read(
             path.to_owned(),
             headers.to_vec(),
         );
-        tokio::spawn(async move { control.open(&method, &path, &headers, body).await })
+        tokio::spawn(async move {
+            control
+                .open(&method, &path, &headers, Upload::new(body))
+                .await
+        })
     };
+    let _abort_on_disconnect = AbortSending(sending.abort_handle());
     proxy.track(caller, sending.abort_handle());
     match sending.await {
         Ok(Ok((response, mut connection))) => {
@@ -748,6 +773,56 @@ async fn read(
         Err(_) => {
             Refusal::stale("a newer instance attached; this read was cancelled".into()).answer()
         }
+    }
+}
+
+struct AbortSending(tokio::task::AbortHandle);
+
+impl Drop for AbortSending {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Bound the time a caller can stream its request to the host, not the time it can
+/// read the host's response. The latter can legitimately be a long-running event feed.
+struct Upload {
+    body: Incoming,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl Upload {
+    fn new(body: Incoming) -> Self {
+        Self {
+            body,
+            deadline: Box::pin(tokio::time::sleep(limits::BODY_WITHIN)),
+        }
+    }
+}
+
+impl Body for Upload {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        use std::future::Future;
+        if !self.body.is_end_stream() && self.deadline.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err("request body did not arrive in time".into())));
+        }
+        Pin::new(&mut self.body)
+            .poll_frame(cx)
+            .map_err(|error| Box::new(error) as BoxError)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -799,19 +874,24 @@ async fn mutate(
     mutation: (u64, String, String),
     headers: Vec<(header::HeaderName, header::HeaderValue)>,
     body: Incoming,
+    reservation: limits::Reservation,
 ) -> Response<ProxyBody> {
     let (_generation, method, path) = mutation;
     let prompt = method == "POST" && path.starts_with("/api/session/") && path.ends_with("/prompt");
     let (head_sender, head) = tokio::sync::oneshot::channel();
-    let (frames, received) = tokio::sync::mpsc::channel(16);
+    let (frames, received) = tokio::sync::mpsc::channel(MUTATION_FRAMES);
     let budget = thalamus_harness_opencode::http::Mutation::for_request(&method, &path).budget();
     tokio::spawn(async move {
+        let _reservation = reservation;
         holder.set_op(&op_id, OpState::Pending, None);
         #[cfg(all(unix, feature = "test-support", debug_assertions))]
         super::request_recorder::record(_generation, &method, &path);
-        let sent = tokio::time::timeout(budget, control.open(&method, &path, &headers, body))
-            .await
-            .unwrap_or_else(|_| Err(CallError::Lost("no answer in time".into())));
+        let sent = tokio::time::timeout(
+            budget,
+            control.open(&method, &path, &headers, Upload::new(body)),
+        )
+        .await
+        .unwrap_or_else(|_| Err(CallError::Lost("no answer in time".into())));
         let (response, _connection) = match sent {
             Ok(sent) => sent,
             Err(CallError::NotSent(why)) => {
@@ -899,17 +979,22 @@ pub(super) async fn serve(
     holder: Arc<Holder>,
     proxy: Arc<Proxy>,
 ) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(CONNECTIONS));
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
+        let Some((stream, slot)) = limits::http_slot(&slots, stream) else {
+            continue;
+        };
         let (holder, proxy) = (holder.clone(), proxy.clone());
         tokio::spawn(async move {
+            let _slot = slot;
             let service = hyper::service::service_fn(move |request| {
                 handle(request, holder.clone(), proxy.clone())
             });
-            let _ = hyper::server::conn::http1::Builder::new()
+            let _ = limits::http()
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                 .await;
         });
