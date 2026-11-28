@@ -38,6 +38,7 @@ mod compaction;
 mod credential;
 mod fork;
 mod forward;
+mod ingress;
 mod kept;
 mod outbound;
 #[cfg(feature = "test-support")]
@@ -346,6 +347,9 @@ pub trait GatewaySessions: Send + Sync {
     /// module hosts no such session (its requests are then refused).
     fn session(&self, claude_session_id: &str) -> Option<HostedSession>;
 
+    /// Whether the request can belong to an admitted live run, independently of routing.
+    fn has_admitted_run(&self, session_ref: &str) -> Result<bool, &'static str>;
+
     /// Whether the module still hosts the session it names `session_ref`. What the
     /// gateway keeps for a session that is no longer hosted is dropped. Without an
     /// answer, a session counts as hosted.
@@ -363,7 +367,7 @@ pub trait GatewaySessions: Send + Sync {
     /// Routing's answer for one model request of the session on `provider` and `model`,
     /// for the session's active run: the account routing chose, a hold to wait out before
     /// asking again, a refusal, or why routing couldn't answer. Only `Admission::NoRouter`
-    /// and `Admission::NoRun` leave the account to the gateway.
+    /// leaves the account to the gateway, and the request still needs an admitted run.
     /// `hold_wait_max_s` caps how long routing may hold the session on a blocked account.
     async fn account_for(
         &self,
@@ -645,6 +649,7 @@ struct State {
 
 async fn accept(listener: TcpListener, state: Arc<State>) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let bodies = ingress::Budget::new();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -662,20 +667,29 @@ async fn accept(listener: TcpListener, state: Arc<State>) {
             return;
         };
         let state = state.clone();
+        let bodies = bodies.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let service = hyper::service::service_fn(move |request| {
                 let state = state.clone();
-                async move { Ok::<_, std::convert::Infallible>(handle(state, request).await) }
+                let bodies = bodies.clone();
+                async move { Ok::<_, std::convert::Infallible>(handle(state, bodies, request).await) }
             });
             let _ = hyper::server::conn::http1::Builder::new()
+                .max_buf_size(ingress::READ_BUFFER_BYTES)
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(ingress::HEADER_TIMEOUT)
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                 .await;
         });
     }
 }
 
-async fn handle(state: Arc<State>, request: Request<Incoming>) -> Response<GatewayBody> {
+async fn handle(
+    state: Arc<State>,
+    bodies: ingress::Budget,
+    request: Request<Incoming>,
+) -> Response<GatewayBody> {
     let (parts, body) = request.into_parts();
     #[cfg(feature = "test-support")]
     let authenticated = if state.pass_through {
@@ -687,16 +701,11 @@ async fn handle(state: Arc<State>, request: Request<Incoming>) -> Response<Gatew
     let authenticated = authenticate(&*state.sessions, &parts.headers);
     let hosted = match authenticated {
         Ok(hosted) => hosted,
-        Err(refusal) => {
-            // Read the upload before answering, so the client gets the answer rather
-            // than a connection closed under it.
-            let _ = forward::collect(body).await;
-            return refusal.response();
-        }
+        Err(refusal) => return ingress::close(refusal),
     };
-    let result = match forward::collect(body).await {
-        Ok(body) => serve(&state, &hosted, &parts, body).await,
-        Err(refusal) => Err(refusal),
+    let (result, close) = match bodies.collect(body).await {
+        Ok((body, _reservation)) => (serve(&state, &hosted, &parts, body).await, false),
+        Err(refusal) => (Err(refusal), true),
     };
     result.unwrap_or_else(|refusal| {
         tracing::info!(target: "claude_code", session = %hosted.session_ref,
@@ -707,7 +716,11 @@ async fn handle(state: Arc<State>, request: Request<Incoming>) -> Response<Gatew
             refusal.status.as_u16(),
             refusal.message.clone(),
         ));
-        refusal.response()
+        if close {
+            ingress::close(refusal)
+        } else {
+            refusal.response()
+        }
     })
 }
 
@@ -827,6 +840,16 @@ fn micros(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
+fn require_run(sessions: &dyn GatewaySessions, session_ref: &str) -> Result<(), Refusal> {
+    match sessions.has_admitted_run(session_ref) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Refusal::no_live_run()),
+        Err(reason) => Err(Refusal::plan_unavailable(&format!(
+            "live_run_unavailable: {reason}"
+        ))),
+    }
+}
+
 async fn serve(
     state: &State,
     hosted: &HostedSession,
@@ -844,6 +867,7 @@ async fn serve(
     };
     spent.parse = Spent::lap(&mut mark);
     request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
+    require_run(&*state.sessions, &hosted.session_ref)?;
     if state
         .sessions
         .finish_structured(&hosted.session_ref, &value)
@@ -1116,6 +1140,7 @@ async fn serve(
     // no vault and chosen by no routing; the checks above have run all the same.
     #[cfg(feature = "test-support")]
     if passes_through {
+        require_run(&*state.sessions, &hosted.session_ref)?;
         spent.log(
             hosted,
             messages,
@@ -1158,6 +1183,8 @@ async fn serve(
     let mut sending = None;
     let mut renewed = false;
     let response = loop {
+        // Rendering, admission and leasing may have waited while the run ended.
+        require_run(&*state.sessions, &hosted.session_ref)?;
         let headers =
             forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
         if sending.is_none() {
@@ -1168,10 +1195,11 @@ async fn serve(
                     .sending(&*state.sessions, &hosted.session_ref, sent_at_ms),
             );
         }
-        let response = state
+        let mut response = state
             .sender
             .send(&chosen.lease.upstream, path, headers, outbound.clone())
             .await?;
+        vault_upstream::remove_reflected_headers(response.headers_mut(), &chosen.lease);
         let status = response.status().as_u16();
         // Gateway refusals go to routing's key admission, never the subscription's
         // refresh-and-retry path.
@@ -1231,25 +1259,9 @@ async fn serve(
         let (response, too_long) = refused::length_refusal(response).await?;
         (response, None, too_long)
     } else {
-        match vault_upstream::auth_response(response, &chosen.lease).await {
-            Ok((response, provider_code)) => (response, provider_code, None),
-            Err(error) => {
-                // The HTTP refusal is authoritative even if its body never supplies a
-                // readable provider code. Do not lose that fact when refusing the body.
-                if chosen.by.routed() {
-                    let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                    state
-                        .sessions
-                        .gateway_credential_refused(
-                            &hosted.session_ref,
-                            sequence,
-                            gateway_auth_refusal(&chosen, status, None),
-                        )
-                        .await;
-                }
-                return Err(error);
-            }
-        }
+        let (response, provider_code) =
+            vault_upstream::auth_response(response, &chosen.lease).await;
+        (response, provider_code, None)
     };
     let now = std::time::SystemTime::now();
     let retry_after_secs = if chosen.lease.upstream.gateway() {
@@ -1257,7 +1269,7 @@ async fn serve(
     } else {
         credential::retry_wait_secs(status.as_u16(), response.headers(), now)
     };
-    log_answer(hosted, &chosen, status, response.headers());
+    log_answer(hosted, &chosen, status, retry_after_secs);
     if let Some(message) = &too_long {
         state
             .sessions
@@ -1464,30 +1476,22 @@ async fn hold(state: &State, hosted: &HostedSession, reason: &str, why: &str) ->
     Refusal::not_served(&format!("the request was held: {why}"))
 }
 
-/// The request's one log line, once the provider has answered: the session, the account
-/// it went out on (its id, never a token), who chose that account and, when the gateway
-/// did, why, and the provider's status. A refusal is logged as a warning with the wait
-/// the provider asked for (`retry-after`, else `retry-after-ms` in milliseconds).
+/// Log who chose the account, why, and the provider's status, without identifying the
+/// account. Log the parsed retry delay rather than the provider's header text.
 fn log_answer(
     hosted: &HostedSession,
     chosen: &credential::Chosen,
     status: StatusCode,
-    headers: &HeaderMap,
+    retry_after_secs: Option<f64>,
 ) {
     let (chosen_by, why) = chosen.by.log_fields();
-    let account = chosen.lease.account.account_id.as_str();
     if status.is_success() {
-        tracing::info!(target: "claude_code", session = %hosted.session_ref, account,
+        tracing::info!(target: "claude_code", session = %hosted.session_ref,
             chosen_by, why, status = status.as_u16(), "gateway request");
         return;
     }
-    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-    let retry_after = header("retry-after")
-        .map(str::to_owned)
-        .or_else(|| header("retry-after-ms").map(|ms| format!("{ms}ms")))
-        .unwrap_or_else(|| "-".to_owned());
-    tracing::warn!(target: "claude_code", session = %hosted.session_ref, account,
-        chosen_by, why, status = status.as_u16(), retry_after = %retry_after, "gateway request");
+    tracing::warn!(target: "claude_code", session = %hosted.session_ref,
+        chosen_by, why, status = status.as_u16(), retry_after_secs = ?retry_after_secs, "gateway request");
 }
 
 /// A request the gateway answers itself, with an Anthropic-shaped error Claude Code
@@ -1518,6 +1522,15 @@ impl Refusal {
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             message,
+            false,
+        )
+    }
+
+    fn no_live_run() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "no_live_run: the session has no admitted live run",
             false,
         )
     }
@@ -1563,7 +1576,7 @@ impl Refusal {
             "request_too_large",
             &format!(
                 "the request body is larger than {} bytes",
-                forward::MAX_REQUEST_BODY
+                ingress::MAX_REQUEST_BODY
             ),
             false,
         )

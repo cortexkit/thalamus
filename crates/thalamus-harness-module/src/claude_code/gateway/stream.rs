@@ -571,7 +571,9 @@ where
                             return Poll::Ready(Some(Ok(Frame::data(Bytes::from(out)))));
                         }
                     }
-                    Err(frame) => return Poll::Ready(Some(Ok(frame))),
+                    // No upstream trailer is needed by Claude Code. Don't let trailers
+                    // bypass the allowlist applied to the response headers.
+                    Err(_) => continue,
                 },
                 Poll::Ready(Some(Err(error))) => {
                     this.ended = true;

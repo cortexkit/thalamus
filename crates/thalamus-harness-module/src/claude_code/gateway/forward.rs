@@ -3,9 +3,9 @@
 
 use super::{credential::Token, Refusal};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::{
-    body::{Body, Incoming},
+    body::Incoming,
     header::{HeaderName, HeaderValue},
     HeaderMap, Request, Response, Uri,
 };
@@ -14,14 +14,6 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use std::time::Duration;
-
-/// The largest request body the gateway reads. Claude Code's requests are far smaller;
-/// this only stops a broken or hostile local client from filling memory.
-pub(super) const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024;
-
-/// The longest the gateway spends reading one request body, so an upload that never
-/// ends can't hold a connection forever.
-const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The longest the gateway waits for the provider's response headers (not for the whole
 /// streamed response), so a provider that never answers doesn't hold the session.
@@ -308,31 +300,6 @@ impl Sender {
     }
 }
 
-/// Read a whole request body, within [`MAX_REQUEST_BODY`] and the read timeout.
-pub(super) async fn collect<B>(mut body: B) -> Result<Bytes, Refusal>
-where
-    B: Body<Data = Bytes> + Unpin,
-    B::Error: std::fmt::Display,
-{
-    tokio::time::timeout(REQUEST_BODY_TIMEOUT, async move {
-        let mut collected = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|error| {
-                Refusal::invalid(&format!("the request body could not be read: {error}"))
-            })?;
-            if let Some(data) = frame.data_ref() {
-                if collected.len() + data.len() > MAX_REQUEST_BODY {
-                    return Err(Refusal::too_large());
-                }
-                collected.extend_from_slice(data);
-            }
-        }
-        Ok(Bytes::from(collected))
-    })
-    .await
-    .map_err(|_| Refusal::invalid("the request body was not read in time"))?
-}
-
 /// Headers that belong to one connection (RFC 9110 section 7.6.1), plus the two the
 /// client recomputes for the request it sends.
 const HOP_BY_HOP: &[&str] = &[
@@ -510,14 +477,22 @@ pub(super) fn without_credential(incoming: &HeaderMap) -> Result<HeaderMap, Refu
     Ok(headers)
 }
 
-/// The provider's response headers as Claude Code gets them: without connection headers,
-/// and without a length, since a renamed body can differ in length.
+/// Pass only the headers Claude Code uses to read the body, identify a request or back
+/// off. The downstream connection computes its own framing for the rewritten body.
 pub(super) fn response_headers(upstream: &HeaderMap) -> HeaderMap {
+    const ALLOWED: &[&str] = &[
+        "content-type",
+        "content-encoding",
+        "request-id",
+        "retry-after",
+        "retry-after-ms",
+        "x-should-retry",
+    ];
     let named = connection_named(upstream);
     let mut headers = HeaderMap::new();
     for (name, value) in upstream {
         let name_str = name.as_str();
-        if HOP_BY_HOP.contains(&name_str) || named.iter().any(|n| n == name_str) {
+        if !ALLOWED.contains(&name_str) || named.iter().any(|n| n == name_str) {
             continue;
         }
         headers.append(name.clone(), value.clone());

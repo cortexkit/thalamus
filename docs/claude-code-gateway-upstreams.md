@@ -13,7 +13,8 @@ vault inventory: active, readable, in `llm-gateway`, serving Anthropic, and matc
 the answer's provider and account. An absent vault account id uses the credential id.
 The scoped read supplies both the one secret and its endpoint metadata. Missing,
 malformed or refused gateway metadata fails closed; no subscription is substituted.
-Without routing or an active run, only a subscription can be selected locally.
+The gateway sends model requests only for an admitted live run. If no router is
+configured, the gateway uses a subscription for that run, never a company credential.
 
 The manifest statically declares `anthropic.messages/gateway` runner-wide and for
 Claude Code only. Every harness has its own narrowing entry: OpenCode 2 retains its
@@ -27,8 +28,8 @@ authenticated with the `gateway` method.
 
 `Upstream::Gateway(GatewayUpstream)` holds the endpoint fields:
 
-- `base_url`: HTTPS, or HTTP on a loopback IP or `localhost`; a host and optional port
-  and path prefix, without userinfo, query, fragment or trailing slash;
+- `base_url`: HTTPS (plain HTTP is allowed only on a loopback IP or `localhost`); a host
+  and optional port and path prefix, without userinfo, query, fragment or trailing slash;
 - `hosts`: an allowlist that must contain the endpoint's host (IPv6 brackets accepted);
 - `auth`: a header name and `AuthScheme::Bearer` or `AuthScheme::Raw`;
 - `headers`: fixed, non-secret header names and string values.
@@ -54,12 +55,13 @@ rendering and response stream validation are unchanged.
 A gateway 401/403 makes a typed `GatewayCredentialRefused` report. Routing emits its
 existing `credential_refused` observation only when the still-held admission names that
 exact credential/account and the `gateway` auth method. It does not refresh an OAuth
-token or report an OAuth vault failure. A bounded auth-error response is read before
-reporting; its structured `error.code` or `error.type`, when usable, is passed as
-`provider_code`, never the free-form message. Its bytes reach Claude Code unchanged.
-A gateway 429 uses `account_limit_exhausted`,
-including retry milliseconds, seconds or an HTTP-date when supplied. Other responses
-reach Claude Code unchanged.
+token or report an OAuth vault failure. Thalamus can read a bounded auth-error response
+to report its structured `error.code` or `error.type` as `provider_code`, never the
+free-form message. Claude Code receives the same 401 or 403 status with an error body
+written by Thalamus, not the company's body. Response headers are allowlisted: only
+content metadata, the request ID, and retry hints are eligible to pass through.
+A gateway 429 uses `account_limit_exhausted`, including retry milliseconds, seconds or
+an HTTP-date when supplied. Other response bodies retain the usual stream handling.
 
 The payer row uses the served catalog provider **`anthropic`**, the model id as sent,
 `charge_basis: metered_api`, and the gateway credential id as `auth_selection`. A plan

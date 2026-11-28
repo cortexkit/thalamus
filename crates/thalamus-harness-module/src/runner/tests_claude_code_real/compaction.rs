@@ -881,7 +881,11 @@ async fn turn_started_in_time(rig: &Rig, binding: &super::super::Binding, send: 
 async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and_a_resume() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
-    let mut rig = Rig::start_with("real-claude-code-compaction-view", None, &turn_plans()).await;
+    let mut plans = turn_plans();
+    plans["cc-view-refusals"] = json!([{
+        "text": "Held answer.", "hold": 120, "hold_file": "{out}/release-view-refusals"
+    }]);
+    let mut rig = Rig::start_with("real-claude-code-compaction-view", None, &plans).await;
     let mc = Arc::new(Mc::default());
     attach_to_runner(&rig.runner, &rig.store, &mc);
     let gateway = rig.through_gateway().await;
@@ -1242,8 +1246,17 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
         (1..=resumed_entries.len() as u64).collect::<Vec<_>>()
     );
 
-    // Fail-closed: the request Claude Code last sent, sent again changed, is refused before
-    // any of it reaches the model.
+    // Hold a live run so the malformed requests reach the compaction checks rather than
+    // being rejected for having no admitted run.
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-view-refusals]] hold the compaction refusal run", "send_id": "view-refusals"}),
+        )
+        .await;
+    rig.wait_for_request("hold the compaction refusal run")
+        .await;
+    rig.wait_started(&binding, "view-refusals").await;
     let claude_session = match rig.runner.session(&reference).unwrap().unwrap().content {
         Some(crate::runner::store::harness_content::ContentLocator::ClaudeCode {
             file, ..
@@ -1302,6 +1315,30 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
         raw_bodies(&rig).len(),
         received,
         "a refused step reached the model"
+    );
+    rig.release("release-view-refusals");
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["provider_code"], "compaction_unavailable");
+    let received = raw_bodies(&rig).len();
+    let idle = send_as_claude_code(
+        &rig,
+        &resumed_gateway.base_url(),
+        &claude_session,
+        &malformed,
+    )
+    .await;
+    assert_eq!(idle.status, 403, "{}", idle.body);
+    let error: Value = serde_json::from_str(&idle.body).unwrap();
+    assert_eq!(error["error"]["type"], "permission_error");
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("no_live_run"));
+    assert_eq!(
+        raw_bodies(&rig).len(),
+        received,
+        "the idle replay reached the model"
     );
     drop(gateway);
 }

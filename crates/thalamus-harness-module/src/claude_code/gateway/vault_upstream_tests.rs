@@ -428,16 +428,14 @@ async fn vault_gateway_refusals_are_named_and_never_send_or_fall_back() {
 
 #[tokio::test]
 async fn gateway_method_is_required_and_gateway_is_never_an_own_subscription_fallback() {
-    for admission in [Admission::NoRouter, Admission::NoRun] {
-        let (rig, company, _) = vector_rig().await;
-        rig.sessions.answer([admission]);
-        assert_eq!(
-            rig.send_captured(&main_requests()[0], |_| {}).await.status,
-            StatusCode::OK
-        );
-        assert!(company.received.lock().unwrap().is_empty());
-        assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
-    }
+    let (rig, company, _) = vector_rig().await;
+    rig.sessions.answer([Admission::NoRouter]);
+    assert_eq!(
+        rig.send_captured(&main_requests()[0], |_| {}).await.status,
+        StatusCode::OK
+    );
+    assert!(company.received.lock().unwrap().is_empty());
+    assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
     for method in [None, Some("apikey".into()), Some("oauth".into())] {
         let (rig, company, vault) = vector_rig().await;
         let mut selected = choice();
@@ -458,17 +456,31 @@ async fn gateway_method_is_required_and_gateway_is_never_an_own_subscription_fal
 async fn vault_gateway_auth_refusals_report_provider_codes_without_subscription_retry() {
     for (status, code) in [(401, "authentication_error"), (403, "permission_error")] {
         let (rig, company, vault) = vector_rig().await;
-        let body = json!({"type":"error", "error":{"type":code,"message":"refused"}})
-            .to_string()
-            .into_bytes();
+        let body = json!({"type":"error", "error":{"type":code,"message":format!("refused {SECRET} {FIXED}")}})
+            .to_string().into_bytes();
         company.replies.lock().unwrap().push_back(Reply {
             status,
-            headers: vec![("content-type", "application/json".into())],
-            body: body.clone(),
+            headers: vec![
+                ("content-type", "text/plain".into()),
+                ("request-id", format!("req_{SECRET}")),
+                ("x-company-error", FIXED.into()),
+            ],
+            body,
         });
         let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
         assert_eq!(answer.status.as_u16(), status);
-        assert_eq!(answer.body, body);
+        no_secrets(std::str::from_utf8(&answer.body).unwrap());
+        let local: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(local["error"]["type"], code);
+        assert!(local["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("company_credential_refused"));
+        assert_eq!(answer.headers["content-type"], "application/json");
+        assert!(!answer.headers.contains_key("request-id"));
+        assert!(!answer.headers.contains_key("x-company-error"));
+        let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
+        assert!(billed.get("provider_request_id").is_none(), "{billed:?}");
         let refusal = rig.sessions.credential_refusals.lock().unwrap()[0]
             .2
             .clone();
@@ -479,6 +491,27 @@ async fn vault_gateway_auth_refusals_report_provider_codes_without_subscription_
         assert_eq!(company.received.lock().unwrap().len(), 1);
         assert!(rig.provider.received.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn only_allowlisted_response_headers_reach_claude_code() {
+    let (rig, company, _) = vector_rig().await;
+    let mut reply = default_reply();
+    reply.headers.extend([
+        ("x-company-debug", "not a client header".into()),
+        ("set-cookie", "not a client cookie".into()),
+        ("connection", "x-should-retry".into()),
+        ("x-should-retry", "true".into()),
+        ("retry-after-ms", "1234".into()),
+    ]);
+    company.replies.lock().unwrap().push_back(reply);
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.headers["request-id"], "req_standin_1");
+    assert_eq!(answer.headers["retry-after-ms"], "1234");
+    assert!(!answer.headers.contains_key("x-company-debug"));
+    assert!(!answer.headers.contains_key("set-cookie"));
+    assert!(!answer.headers.contains_key("x-should-retry"));
 }
 
 #[tokio::test]

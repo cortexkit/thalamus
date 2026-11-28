@@ -556,14 +556,14 @@ impl Runner {
         (self.store.epoch(), plan)
     }
 
-    /// The run a model request of `session` belongs to, as account admission sees it: the
-    /// session's active run, or else the one pending run whose starting prompt the host
-    /// has already taken. A host may report a prompt delivered only once a model request
+    /// The run a model request of `session` belongs to, as checked by account admission
+    /// and the Claude Code gateway: the active run, or the one pending run whose prompt
+    /// the host has already taken. A host may report a prompt delivered only once a model request
     /// has carried it (Claude Code does), so that run's first request reaches routing
     /// while the run is still pending, and the request is that run's own. A pending run
     /// whose prompt the host hasn't taken can't have sent anything yet, and when two runs
     /// qualify the request's run is unknown: neither case names a run to admit for.
-    fn admitted_run(&self, session: &str) -> Result<Option<RunRecord>, crate::Error> {
+    pub(crate) fn admitted_run(&self, session: &str) -> Result<Option<RunRecord>, crate::Error> {
         let (active, pending) = self.store.snapshot(session, |tx| {
             let runs = tx.live_runs::<RunRecord>()?;
             if let Some(active) = runs.iter().rev().find(|r| r.state == "active") {

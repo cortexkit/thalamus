@@ -3199,6 +3199,14 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             .has_reference(session_ref)
     }
 
+    fn has_admitted_run(&self, session_ref: &str) -> Result<bool, &'static str> {
+        self.runner()
+            .ok_or("the session's runner is not attached")?
+            .admitted_run(session_ref)
+            .map(|run| run.is_some())
+            .map_err(|_| "the session's admitted run could not be read")
+    }
+
     async fn account_for(
         &self,
         session_ref: &str,

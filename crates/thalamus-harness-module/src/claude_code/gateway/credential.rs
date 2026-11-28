@@ -332,7 +332,7 @@ impl Vault {
             status,
         );
         if !matches!(tokio::time::timeout(VAULT_BUDGET, report).await, Ok(Ok(_))) {
-            tracing::warn!(target: "claude_code", credential = %lease.account.credential_id, status,
+            tracing::warn!(target: "claude_code", status,
                 "the vault did not take the provider's refusal of a token");
         }
     }
@@ -397,8 +397,6 @@ pub(super) enum ChosenBy {
     Routing,
     /// The gateway: no router chooses accounts here.
     NoRouter,
-    /// The gateway: the session had no run for routing to admit the request for.
-    NoRun,
 }
 
 impl ChosenBy {
@@ -411,7 +409,6 @@ impl ChosenBy {
         match self {
             Self::Routing => ("routing", "-"),
             Self::NoRouter => ("gateway", "no_router"),
-            Self::NoRun => ("gateway", "no_run"),
         }
     }
 }
@@ -482,7 +479,7 @@ pub(super) async fn pick(
             Admission::NoRouter => {
                 return own(sessions, vault, session_ref, ChosenBy::NoRouter).await
             }
-            Admission::NoRun => return own(sessions, vault, session_ref, ChosenBy::NoRun).await,
+            Admission::NoRun => return Err(Refusal::no_live_run()),
             Admission::Refused(code) => return Err(refused(&code)),
             Admission::Unavailable(why) => {
                 return Err(unanswered(&format!(

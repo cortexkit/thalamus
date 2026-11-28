@@ -54,6 +54,10 @@ impl GatewaySessions for Host {
         None
     }
 
+    fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
+        Ok(true)
+    }
+
     async fn account_for(
         &self,
         _session_ref: &str,

@@ -193,7 +193,7 @@ mod gateways {
     }
 
     #[tokio::test]
-    async fn gateway_refusals_are_typed_and_other_errors_pass_through_unchanged() {
+    async fn gateway_auth_errors_are_local_other_error_bodies_pass_through() {
         for status in [401, 403, 429, 500] {
             let rig = gateway_rig(
                 "/company",
@@ -222,8 +222,15 @@ mod gateways {
                 .unwrap()
                 .as_millis() as u64;
             assert_eq!(answer.status.as_u16(), status);
-            assert_eq!(answer.body, body);
-            assert_eq!(answer.headers["x-company-error"], "untouched");
+            if matches!(status, 401 | 403) {
+                assert_eq!(answer.headers["content-type"], "application/json");
+                assert_ne!(answer.body, body);
+            } else {
+                assert_eq!(answer.body, body);
+                assert_eq!(answer.headers["content-type"], "text/plain");
+            }
+            assert_eq!(answer.headers["retry-after-ms"], "1234");
+            assert!(!answer.headers.contains_key("x-company-error"));
             assert_eq!(
                 rig.received(),
                 1,

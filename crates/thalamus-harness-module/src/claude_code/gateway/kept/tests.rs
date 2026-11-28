@@ -12,6 +12,10 @@ impl GatewaySessions for Hosting {
         None
     }
 
+    fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
+        Ok(true)
+    }
+
     fn hosts(&self, session_ref: &str) -> bool {
         self.0
             .lock()

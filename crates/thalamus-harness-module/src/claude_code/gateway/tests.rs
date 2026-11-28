@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod ingress;
+
 const FIXTURE: &str = include_str!("fixtures/claude-code-2.1.318-requests.jsonl");
 
 /// The session id Claude Code used in the capture.
@@ -108,6 +110,7 @@ fn model_view(original: &str) -> String {
 
 #[derive(Default)]
 struct Sessions {
+    idle: std::sync::atomic::AtomicBool,
     /// Whether the session's file holds no compaction boundary; by default it holds one,
     /// so a first message shaped like a marker must be the exact marker.
     no_boundary: std::sync::atomic::AtomicBool,
@@ -206,6 +209,10 @@ impl GatewaySessions for Sessions {
     }
     fn session(&self, claude_session_id: &str) -> Option<HostedSession> {
         self.hosted.lock().unwrap().get(claude_session_id).cloned()
+    }
+
+    fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
+        Ok(!self.idle.load(Ordering::SeqCst))
     }
 
     fn offers_tools(&self, _session_ref: &str) -> bool {
@@ -340,6 +347,7 @@ pub(crate) struct FakeVault {
     tokens: Mutex<HashMap<String, VecDeque<(String, u64)>>>,
     reads: Mutex<Vec<String>>,
     failures: Mutex<Vec<(String, u64, u16)>>,
+    fail_auth_report: std::sync::atomic::AtomicBool,
 }
 
 fn row(id: &str, account: &str, subscription: bool) -> ListedCredential {
@@ -386,6 +394,7 @@ impl FakeVault {
             tokens: Mutex::new(tokens),
             reads: Mutex::default(),
             failures: Mutex::default(),
+            fail_auth_report: false.into(),
         }
     }
 }
@@ -447,7 +456,11 @@ impl CredentialResolver for FakeVault {
                 record_version,
                 provider_status,
             ));
-            Ok(true)
+            if self.fail_auth_report.load(Ordering::SeqCst) {
+                Err(CredentialResolverError::unavailable())
+            } else {
+                Ok(true)
+            }
         })
     }
 
@@ -1155,6 +1168,9 @@ async fn the_account_kept_for_a_session_goes_with_the_session() {
         fn session(&self, _claude_session_id: &str) -> Option<HostedSession> {
             None
         }
+        fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
+            Ok(true)
+        }
         fn hosts(&self, session_ref: &str) -> bool {
             self.0.lock().unwrap().contains(session_ref)
         }
@@ -1186,14 +1202,13 @@ async fn the_account_kept_for_a_session_goes_with_the_session() {
     assert_eq!(vault.kept_sessions(), ["ses_b"]);
 }
 
-/// Routing has no say when no router chooses accounts here or the session has no active
-/// run. Only then does the session keep one subscription of its own, never an API key.
+/// Without a router an admitted run can use a subscription of its own, never an API key.
 #[tokio::test]
-async fn without_a_router_or_a_run_the_session_keeps_one_subscription_and_never_an_api_key() {
+async fn an_admitted_run_without_a_router_keeps_one_subscription_and_never_an_api_key() {
     let rig = rig().await;
     let main = &main_requests()[0];
-    for admission in [Admission::NoRouter, Admission::NoRun] {
-        rig.sessions.answer([admission]);
+    rig.sessions.answer([Admission::NoRouter]);
+    for _ in 0..2 {
         assert_eq!(rig.send_captured(main, |_| {}).await.status, StatusCode::OK);
     }
     for got in rig.provider.received.lock().unwrap().iter() {
@@ -1227,6 +1242,31 @@ async fn without_a_router_or_a_run_the_session_keeps_one_subscription_and_never_
         .unwrap()
         .iter()
         .any(|id| id == API_KEY));
+}
+
+#[tokio::test]
+async fn an_idle_session_without_a_router_cannot_spend_a_subscription() {
+    let rig = rig().await;
+    rig.sessions.answer([Admission::NoRouter]);
+    rig.sessions.idle.store(true, Ordering::SeqCst);
+    let refused = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&refused.body).contains("no_live_run"));
+    assert!(rig.vault.reads.lock().unwrap().is_empty());
+    assert!(rig.sessions.calls.lock().unwrap().is_empty());
+    assert_eq!(rig.received(), 0);
+}
+
+#[tokio::test]
+async fn routing_no_run_does_not_fall_back_to_a_subscription() {
+    let rig = rig().await;
+    rig.sessions.answer([Admission::NoRun]);
+    let refused = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&refused.body).contains("no_live_run"));
+    assert_eq!(rig.sessions.calls("account_for").len(), 1);
+    assert!(rig.vault.reads.lock().unwrap().is_empty());
+    assert_eq!(rig.received(), 0);
 }
 
 /// A refusal is answered with routing's code and no retry; routing that couldn't answer
@@ -1312,6 +1352,10 @@ struct Relayed {
 impl GatewaySessions for Relayed {
     fn session(&self, claude_session_id: &str) -> Option<HostedSession> {
         (claude_session_id == SESSION).then(|| self.hosted.clone())
+    }
+
+    fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
+        Ok(true)
     }
 
     async fn account_for(
@@ -1557,65 +1601,60 @@ async fn another_400_is_not_taken_for_a_length_refusal() {
     assert!(rig.sessions.too_long.lock().unwrap().is_empty());
 }
 
-/// The account the gateway chose itself (no router, or no run to admit for) was never
+/// The account the gateway chose itself, in the absence of a router, was never
 /// routing's choice, so nothing about it is reported: not its rate limit, not its quota.
 #[tokio::test]
 async fn an_account_the_gateway_chose_itself_is_never_reported() {
-    for admission in [Admission::NoRun, Admission::NoRouter] {
-        let rig = rig().await;
-        rig.sessions.answer([admission]);
-        rig.provider.replies.lock().unwrap().extend([
-            Reply {
-                status: 429,
-                headers: vec![
-                    ("content-type", "application/json".to_owned()),
-                    ("retry-after", "30".to_owned()),
-                ],
-                body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}"#
-                    .to_vec(),
-            },
-            default_reply(),
-        ]);
-        let refused = rig.send_captured(&main_requests()[0], |_| {}).await;
-        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
-        let served = rig.send_captured(&main_requests()[0], |_| {}).await;
-        assert_eq!(served.status, StatusCode::OK);
-        let _ =
-            eventually(|| (rig.sessions.outcomes.lock().unwrap().len() == 2).then_some(())).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(rig.sessions.limits.lock().unwrap().is_empty());
-        assert!(rig.sessions.routing_reports().is_empty());
-        // Both requests reached the provider, so each has its billing report: the refused
-        // one as failed, the served one as completed.
-        let billed = eventually(|| {
-            let billed = rig.sessions.billing_reports();
-            (billed.len() == 2).then_some(billed)
+    let rig = rig().await;
+    rig.sessions.answer([Admission::NoRouter]);
+    rig.provider.replies.lock().unwrap().extend([
+        Reply {
+            status: 429,
+            headers: vec![
+                ("content-type", "application/json".to_owned()),
+                ("retry-after", "30".to_owned()),
+            ],
+            body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}"#
+                .to_vec(),
+        },
+        default_reply(),
+    ]);
+    let refused = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    let served = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(served.status, StatusCode::OK);
+    let _ = eventually(|| (rig.sessions.outcomes.lock().unwrap().len() == 2).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(rig.sessions.limits.lock().unwrap().is_empty());
+    assert!(rig.sessions.routing_reports().is_empty());
+    // Both requests reached the provider, so each has its billing report: the refused
+    // one as failed, the served one as completed.
+    let billed = eventually(|| {
+        let billed = rig.sessions.billing_reports();
+        (billed.len() == 2).then_some(billed)
+    })
+    .await;
+    let mut ended: Vec<(u64, &str)> = billed
+        .iter()
+        .map(|report| {
+            (
+                report["status"].as_u64().unwrap(),
+                report["outcome"].as_str().unwrap(),
+            )
         })
-        .await;
-        let mut ended: Vec<(u64, &str)> = billed
-            .iter()
-            .map(|report| {
-                (
-                    report["status"].as_u64().unwrap(),
-                    report["outcome"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        ended.sort_unstable();
-        assert_eq!(ended, [(200, "completed"), (429, "failed")], "{billed:?}");
-    }
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(ended, [(200, "completed"), (429, "failed")], "{billed:?}");
 }
 
-/// Each model request logs one line once the provider answered: the session, the
-/// account's id (never its token), who chose the account and why the gateway did, and
-/// the status; a refusal is a warning naming the wait the provider asked for.
+/// Request logs identify the chooser and outcome, not the account itself.
 #[tokio::test]
-async fn each_request_logs_one_line_naming_its_account_and_who_chose_it() {
+async fn each_request_logs_who_chose_the_account_without_its_id() {
     let log = AnswerLines::default();
     let _capture = crate::test_tracing::enter(log.clone());
     let rig = rig().await;
     rig.sessions
-        .answer([chosen("acct-1", ONE), Admission::NoRun]);
+        .answer([chosen("acct-1", ONE), Admission::NoRouter]);
     rig.provider.replies.lock().unwrap().extend([
         default_reply(),
         Reply {
@@ -1647,22 +1686,19 @@ async fn each_request_logs_one_line_naming_its_account_and_who_chose_it() {
                 tracing::Level::INFO,
                 &[
                     ("session", SESSION_REF),
-                    ("account", "acct-1"),
                     ("chosen_by", "routing"),
                     ("why", "-"),
                     ("status", "200"),
                 ]
             ),
-            // The vault's first subscription in credential id order is ONE's account.
             expected(
                 tracing::Level::WARN,
                 &[
                     ("session", SESSION_REF),
-                    ("account", "acct-1"),
                     ("chosen_by", "gateway"),
-                    ("why", "no_run"),
+                    ("why", "no_router"),
                     ("status", "429"),
-                    ("retry_after", "30"),
+                    ("retry_after_secs", "Some(30.0)"),
                 ]
             ),
         ]
@@ -1673,6 +1709,25 @@ async fn each_request_logs_one_line_naming_its_account_and_who_chose_it() {
 
 /// One captured "gateway request" line: its level and its fields by name.
 type AnswerLine = (tracing::Level, std::collections::BTreeMap<String, String>);
+
+#[tokio::test]
+async fn a_failed_vault_auth_report_logs_no_credential_id() {
+    let log = AnswerLines::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let rig = rig().await;
+    rig.vault.fail_auth_report.store(true, Ordering::SeqCst);
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(unauthorized_reply());
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    let lines = log.0.lock().unwrap();
+    let (level, fields) = &lines[0];
+    assert_eq!(*level, tracing::Level::WARN);
+    assert_eq!(fields, &[("status".to_owned(), "401".to_owned())].into());
+}
 
 /// The gateway's "gateway request" lines, each as its level and fields. Captured
 /// through the shared test dispatcher, as the relay's tests capture theirs.
@@ -1692,7 +1747,10 @@ impl crate::test_tracing::Capture for AnswerLines {
         }
         let mut fields = std::collections::BTreeMap::new();
         event.record(&mut Visit(&mut fields));
-        if fields.remove("message").as_deref() == Some("gateway request") {
+        if matches!(
+            fields.remove("message").as_deref(),
+            Some("gateway request" | "the vault did not take the provider's refusal of a token")
+        ) {
             self.0
                 .lock()
                 .unwrap()
