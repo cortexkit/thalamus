@@ -56,6 +56,10 @@ the vault, Claustrum, which the module reads under its own principal,
   seconds and overwrites a token's bytes when it is dropped. It sends that credential
   upstream in place of Claude Code's own key, so Claude Code never holds a provider
   credential.
+- A company gateway reached over plain HTTP gets its credential in clear text. The
+  module allows plain HTTP only at a loopback address, for a gateway proxy running on
+  the same computer; whatever process holds that port receives the credential, so run
+  such a proxy as the same user and keep its port to that proxy.
 
 ### Launch secrets
 
@@ -133,7 +137,9 @@ be signed with hardened runtime and without `get-task-allow`.
 ### Hosted programs
 
 The OpenCode 2 server runs with a private home, configuration, data and temporary
-folder. Inherited `OPENCODE_*`, `SUBC_*` and `THALAMUS_*` variables and common provider
+folder. It hosts every OpenCode 2 session in one process, so each plugin it loads,
+an auth plugin included, can act for every session on that server, not only the one
+whose request it handles. Inherited `OPENCODE_*`, `SUBC_*` and `THALAMUS_*` variables and common provider
 keys are cleared, project configuration and external skills are off, and every
 built-in tool is removed, so the model's tools are the plan's, which the module runs
 through their providers under the session's scope. The plugin token stays out of the
