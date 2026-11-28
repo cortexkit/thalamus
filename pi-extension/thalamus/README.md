@@ -5,10 +5,12 @@ TypeScript with no build step: Pi loads the `.ts` sources as they are, and
 starts each head headless as
 `pi --mode rpc --session <session file> --no-extensions -e <dir>/index.ts -e <anthropic-auth>`,
 with this folder staged for the module's build as
-`<module data folder>/pi-extension-<first nine hex digits of the commit>/`. The
-extension attaches the head's session to the module and, from then on, makes every model
-request carry only what the module plans for it. Pi 1.7.0 is pinned for hosted
-heads; the extension still accepts Pi 1.6.1 and 1.6.0 for binary rollback.
+`<module data folder>/pi-extension-<first nine hex digits of the commit>/`. A module
+configured with a loader folder passes that folder's `index.ts` instead: the loader
+(`loader/index.ts`) loads a version of this extension and switches versions only at a
+run's start. The extension attaches the head's session to the module and, from then on,
+makes every model request carry only what the module plans for it. Pi 1.7.0 is pinned
+for hosted heads; the extension still accepts Pi 1.6.1 and 1.6.0 for binary rollback.
 
 On Pi, as measured on Pi 1.3.0 (`test/live.py`), a handler that throws in `context` or
 `before_provider_request` does **not** stop the provider request; only `ctx.abort()`
@@ -37,9 +39,10 @@ The module starts each head as
 holds Pi's RPC pipe. The module reads from Pi's own RPC events whether a turn runs
 (`agent_start`, `agent_settled`, and `get_state` at attach), stops a turn (`clear_queue`,
 then `abort`), sets each run's model (`set_model`, `set_thinking_level`), and gives Pi the
-messages sent to the head. This extension hands Pi's stored entries to the module, renders
-each request from the compaction plan, installs the plan's tools and system text, and
-attaches the session.
+messages sent to the head. Pi alone writes its journal (the session file); the extension
+tells the module when Pi wrote to it, and the module reads and indexes the new entries
+itself. The extension renders each request from the compaction plan, installs the plan's
+tools and system text, and attaches the session.
 
 The module gives the Pi it starts a launch token in `THALAMUS_HEAD_LAUNCH`. Bootstrap takes it
 once at load, removes it from the environment so Pi's tools don't inherit it, and names it in
@@ -61,6 +64,7 @@ the open is answered, `head/compose.ts` sets the session up, once per attach: it
 Pi's helpers, installs the plan's tools, which Pi offers from its next run on, and starts
 the delivery window and the module's watch. Before it opens, the attach checks:
 
+- that Pi has its launch token and a readable holder link (see Attaching);
 - Pi's version, read from the executing CLI's npm package metadata, resolving launcher
   symlinks first. An unknown layout, such as a bundled executable without that metadata,
   is left unmanaged rather than guessed;
@@ -73,13 +77,6 @@ the delivery window and the module's watch. Before it opens, the attach checks:
   harmless setups on purpose: an unmanaged Pi is safer than two compactors on one session;
 - that the session is persisted and has a working directory.
 
-If any check fails, or the module can't be reached, the extension doesn't attach and logs
-one warning naming the cause. The head's gates act only on sessions that attached, so for
-that session the extension neither aborts Pi's turns nor stops a model request or tool call
-for want of the module's plan. It doesn't stay that way: the module stops a Pi whose attach
-it refused, or that hasn't attached 30 s after it started, so no head runs without the
-module in control.
-
 The check runs at `session_start`, not at extension load, so a standalone plugin loaded
 after Thalamus is still visible to it. Pi 1.5.0's SDK awaits resource loading before
 building the session
@@ -87,6 +84,32 @@ building the session
 and `AgentSession` builds its extension runner from the loaded set before `bindExtensions`
 emits `session_start`
 ([agent-session.js:2678–2698,2981–3004](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.0/dist/core/agent-session.js)).
+
+If any check fails, or the module can't be reached, the extension doesn't attach and logs
+one warning naming the cause. If the open was sent and then refused, or its answer never
+came (past the outage bound under Attaching), the module may already hold the session as
+attached, so the extension also asks Pi to shut down.
+
+What an unattached Pi may still do depends on its holder's marker. Every Pi the module
+starts runs under a holder that sets `$THALAMUS_MANAGED_HEAD`
+(`MANAGED_HEAD_VARIABLE` in `crates/thalamus-harness-module/src/holder/process.rs`), and
+such a Pi runs nothing while unattached: `before_agent_start` waits for the attach to
+settle and, if the session didn't attach, aborts the run before anything goes to the
+model; the `context` hook refuses a model request with no attached session
+(`thalamus_head_unattached`); and `tool_call` blocks every tool. A Pi without the marker
+is left unmanaged: the gates act only on sessions that attached, so the extension neither
+aborts its turns nor stops a model request or tool call for want of the module's plan.
+
+The module separately ends a Pi that doesn't come under its control. It stops a listed
+head it launched that hasn't attached 30 s after it started (`ATTACH_WITHIN` in
+`crates/thalamus-harness-module/src/pi_hosted/supervise.rs`), and retires and stops an
+on-demand head that hasn't opened and reported its installed tools 10 s after its launch
+began (`SESSION_ATTACH_WITHIN` in `pi_hosted/on_demand.rs`, reason `startup_timeout`).
+These timeouts end the process; nothing goes out before they expire, since a marked Pi
+sends no model request and runs no tool while it waits. A listed head whose attach was
+refused isn't stopped by the module: its extension asks Pi to shut down, and the module
+asks Pi for its state now and then so that an idle Pi acts on that request. An on-demand
+head whose open was refused is retired and stopped.
 
 ### Attaching
 
@@ -105,43 +128,74 @@ While the module is away (a refused connection, a timeout, a 5xx, or the holder'
 `503 recovering`), each request is sent again, the same bytes with the same request id,
 until the module answers or five minutes have passed since the first failure; past that
 it fails `thalamus_unavailable`. A tool call is sent again only when it carries its
-durable key, and a cancel is kept and sent once the module answers again. A head marked
-`$THALAMUS_MANAGED_HEAD` (its holder sets it) runs no agent and no tool while it isn't
-attached: a run that starts while the attach is still settling waits for it, and is
-stopped, with nothing sent to the model, if the attach doesn't come.
+durable key, and a cancel is kept and sent once the module answers again. A holder-marked
+head whose attach waits out such an outage meanwhile starts no run and calls no tool
+(see Head mode).
 
 A Pi with no holder link remains unattached. There is no discovery file or fallback
 connection. Step recording is separately opt-in: `THALAMUS_PI_RECORD_SWITCH_DIR` names
 the folder holding `thalamus-step-records.json`; recording stays off when it is unset.
 
-`POST /pi/open` carries the holder's token as a bearer, a protocol-4 envelope (`protocol_version`,
-`request_id`, `session_id`) and `session_file`, `cwd`, `pi_version`, `launch` (the launch
-token above), and `model` (Pi's provider, id and API, with its context window and output
-limit; the module refuses an open without both). The module asks core for the head's plan,
-admits the session, and answers `run_control` and its initial state:
+`POST /pi/open` goes, like every request, to the holder's listener with the holder's
+token as a bearer. It carries a protocol-4 envelope (`protocol_version`, `request_id`,
+`session_id`) and `session_file`, `cwd`, `pi_version`, `launch` (the launch token above),
+`model` (Pi's provider, id and API, with its context window and output limit; the module
+refuses an open without both) and `forks: 1`, with `outbox: 1` when the extension keeps a
+report queue and `tool_order` when it has installed tools to report. The holder checks its
+token and passes the request to the module instance attached to it; the module never sees
+that token. The module takes the open only from the Pi it started with that launch token.
+
+Where the plan comes from depends on how the module started the head. For a head listed
+in the module's configuration, the module asks core for the head's plan at the open and
+admits the session. An on-demand head's plan was admitted when the module launched it:
+its open uses that admitted plan (or, once the session is committed, the surface in
+effect) and never asks core. The answer carries `run_control` and the session's initial
+state:
 
 - the session's window as the runner keeps it (built by `window_state` in
   `crates/thalamus-harness-module/src/runner/window.rs`): among others `lineage`, the
   session's current history line; `first_ordinal`, the number of the first entry the window
-  holds; `acked`, the newest entry the module has stored, which the extension sends after;
-  and `cut`, where an applied compaction view cuts history;
+  holds; `acked`, the newest of Pi's entries the module has read from the journal and
+  indexed (its id, number, last part and digest), or `null`; and `cut`, where an applied
+  compaction view cuts history;
 - `bounds`, the transport limits (`max_message_bytes`, `queue_bytes`, `queue_messages`,
   `chunk_bytes`), set in `crates/thalamus-harness-module/src/bridge/shim_v4.rs`;
 - the frozen plan's `system_text` and `tools`, and the `surface_generation` they belong to;
-- `session_token`, which every later route for this session requires instead of the boot
-  token.
+- `store_epoch`, which the extension keeps with each report it queues;
+- `session_token`, which does not replace the holder's token. Every later request still
+  carries the holder's bearer, and the extension adds the session's `session_id` to each
+  route; the module serves a route only for a session bound to the Pi behind that holder
+  (`exchange_held_inner` in `crates/thalamus-harness-module/src/pi_head/open.rs`). An
+  on-demand open also answers `watch_session_token: true`. The extension then adds
+  `session_token` to the watch requests that report its installed tool order, which is how
+  the module records that order during an on-demand attach, before the session is
+  committed. A listed head's open doesn't advertise it, and the extension sends the token
+  nowhere.
 
 ### After attaching
 
-- **Entries.** The extension sends Pi's new session entries to the module, which stores
-  their ids, numbers and digests; Pi stays the only writer of its journal.
-- **Model requests.** Before a request, the `context` hook asks the module for the
-  request's plan (`POST /pi/step`), which runs the session's compaction and answers the
-  render plan. The request is rendered from Pi's own journal under that plan, and a
-  failure aborts it. An answer with no plan and nothing to add leaves Pi's request as Pi
-  built it. Every request asks, even after the module answered that it need not be asked
-  on every request (`per_request: false`), so a request never goes to the model while
-  the module is away; the answer doesn't change the request's bytes.
+- **Entries.** Pi alone writes its journal. When a turn ends, the extension sends
+  `POST /pi/wrote`, a notice that names no entry; the module reads the entries Pi appended
+  after the last one it indexed from the session file itself, and stores their ids,
+  numbers and digests (`crates/thalamus-harness-module/src/pi_head/open/intake.rs`). The
+  module also reads the journal after an attach, when Pi's run state changes, before it
+  answers a step, and after a request that went out without asking.
+- **Model requests.** Before a request, the `context` hook either asks the module or joins
+  the request locally. Asking is `POST /pi/step`: the module runs the session's
+  compaction and answers the render plan, the request is rendered from Pi's own journal
+  under that plan, and a failure aborts it. An answer with no plan and nothing to add
+  leaves Pi's request as Pi built it. Each answer also says what the extension can check
+  by itself until the next one (`asks`). A request with nothing to ask for (for instance,
+  one that follows a tool result and appends to the request the extension holds, with
+  nothing waiting that only a step's answer delivers) goes out without asking when the
+  last answer said to act on that: the extension joins it
+  from the held request and the entries Pi appended since, sends it without calling the
+  module, even while the module is away, and reports it afterwards (`/pi/step/rendered`
+  with `asked.unasked_at_ms`), after which the module reads the new entries
+  (`head/asks.ts`, `head/step.ts`). `per_request: false` is a different answer and no
+  reason to skip a step: it says the session has no compaction plan, no delivered sends to
+  place and no senders, so asking changes no byte of the request. A request that has to
+  ask still asks, and waits for the module while it is away.
 - **Tools.** The plan's tools are registered with `pi.registerTool` and made the active
   set, so Pi's built-in tools are off. A call runs in the module (`/pi/tools/execute`).
   Pi validates a call against a coerced copy of its arguments and gives the tool that
@@ -159,7 +213,8 @@ admits the session, and answers `run_control` and its initial state:
 | Path | Role |
 |---|---|
 | `index.ts` | Entry: head mode without launch variables, otherwise the module-launched path. |
-| `head/` | Head mode: `bootstrap.ts` (checks and attach), `connect.ts` (discovery and `/pi/open`), `compose.ts` (wiring), `window.ts` (entries), `step.ts`, `tools.ts` with `arguments.ts` (plan tools and their argument check), `marker.ts` and the rest of the head's parts. |
+| `head/` | Head mode: `bootstrap.ts` (checks and attach), `connect.ts` (the holder connection, `/pi/open` and the module's routes), `compose.ts` (wiring and the unattached fence), `window.ts` (the request gate and the turn-end write notice), `step.ts` with `asks.ts` (asked and locally joined requests), `tools.ts` with `arguments.ts` (plan tools and their argument check), `marker.ts` and the rest of the head's parts. |
+| `loader/` | The fixed extension a hosted Pi loads when the module is configured with a loader: it loads a version of this extension and switches versions at a run's start. |
 | `shim/` | The host-neutral transport, queue, event and digest code. |
 | `vendor/compaction-view/` | The compaction view library built to WebAssembly, which stays JavaScript, with a declaration file beside its loader. |
 | `launch.ts`, `lifecycle.ts`, `bridge.ts` | The module-launched path. |
