@@ -87,14 +87,19 @@ git -C "$sub" init -q \
 # Fetch them here; the gate runs with network access for this.
 (cd "$sub" && CARGO_NET_OFFLINE=false cargo fetch --locked >/dev/null) || fail "fetching daemon $pin dependencies"
 rd=(); for f in crates/*/tests/real_daemon_e2e.rs; do p=${f#crates/}; rd+=(-p "${p%%/*}"); done
-THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked "${rd[@]}" -E 'kind(test)' --run-ignored=all --no-fail-fast >$T/daemon 2>&1 \
-  || { grep -E 'FAIL|Summary' $T/daemon | tail; fail "real-daemon suite" $T/daemon; }
+# A failing test's own output is printed at the end of the run (`--failure-output final`)
+# and kept in the part's log: these tests fail mostly under load, and their own
+# diagnostics are the only record of why.
+THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked "${rd[@]}" -E 'kind(test)' --run-ignored=all --no-fail-fast \
+  --failure-output final >$T/daemon 2>&1 \
+  || { grep -E 'FAIL|Summary' $T/daemon | tail; tail -400 $T/daemon; fail "real-daemon suite"; }
 grep -E 'Summary' $T/daemon | tail -1
 # This case opts in through test-support; leave the ordinary integration slice on the shipping surface.
 THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked -p thalamus-harness-module --features test-support \
   --test real_daemon_e2e --run-ignored only \
-  -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session) | test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_with_containment_carry)' >$T/daemon-upgrade 2>&1 \
-  || { grep -E 'FAIL|Summary' $T/daemon-upgrade | tail; fail "real-daemon in-place upgrade" $T/daemon-upgrade; }
+  -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session) | test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_with_containment_carry)' \
+  --failure-output final >$T/daemon-upgrade 2>&1 \
+  || { grep -E 'FAIL|Summary' $T/daemon-upgrade | tail; tail -400 $T/daemon-upgrade; fail "real-daemon in-place upgrade"; }
 grep -E 'Summary' $T/daemon-upgrade | tail -1
 step "real-daemon suite passed"
 }
