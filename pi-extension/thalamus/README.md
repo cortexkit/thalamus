@@ -148,9 +148,9 @@ that token. The module takes the open only from the Pi it started with that laun
 Where the plan comes from depends on how the module started the head. For a head listed
 in the module's configuration, the module asks core for the head's plan at the open and
 admits the session. An on-demand head's plan was admitted when the module launched it:
-its open uses that admitted plan (or, once the session is committed, the surface in
-effect) and never asks core. The answer carries `run_control` and the session's initial
-state:
+its open uses that admitted plan (or, once the session is committed, the tools and system
+text in effect for it) and never asks core. The answer carries `run_control` and the
+session's initial state:
 
 - the session's window as the runner keeps it (built by `window_state` in
   `crates/thalamus-harness-module/src/runner/window.rs`): among others `lineage`, the
@@ -188,14 +188,15 @@ state:
   by itself until the next one (`asks`). A request with nothing to ask for (for instance,
   one that follows a tool result and appends to the request the extension holds, with
   nothing waiting that only a step's answer delivers) goes out without asking when the
-  last answer said to act on that: the extension joins it
-  from the held request and the entries Pi appended since, sends it without calling the
-  module, even while the module is away, and reports it afterwards (`/pi/step/rendered`
-  with `asked.unasked_at_ms`), after which the module reads the new entries
-  (`head/asks.ts`, `head/step.ts`). `per_request: false` is a different answer and no
-  reason to skip a step: it says the session has no compaction plan, no delivered sends to
-  place and no senders, so asking changes no byte of the request. A request that has to
-  ask still asks, and waits for the module while it is away.
+  last answer said to act on that: the extension joins it from the held request and the
+  entries Pi appended since, sends it without calling the module, even while the module
+  is away, and reports it afterwards (`/pi/step/rendered` with `asked.unasked_at_ms`),
+  after which the module reads the new entries (`head/asks.ts`, `head/step.ts`).
+  `per_request: false` is a different answer and no reason to skip a step: it says the
+  session has no compaction plan, no messages the module delivered with a tool result to
+  place on the request, and no senders who could send one, so asking changes no byte of
+  the request. A request that has to ask still asks, and waits for the module while it is
+  away.
 - **Tools.** The plan's tools are registered with `pi.registerTool` and made the active
   set, so Pi's built-in tools are off. A call runs in the module (`/pi/tools/execute`).
   Pi validates a call against a coerced copy of its arguments and gives the tool that
