@@ -154,10 +154,14 @@ and `ledger::tests::failed_receipt_write_rolls_back_and_reports_no_change`.
 - The listener is not durable: a change committed while nobody listens is not
   replayed. A listener that must not miss one reads the receipts it follows when
   it starts. In `ck-thalamus-harness` the llm-runner is the listener: an outcome of
-  one of its deliveries wakes it, and its watcher's sweep reads every outstanding
-  send's receipt, so an outcome recorded just before a restart is still recorded:
-  `runner::tests::only_an_outcome_of_a_runner_delivery_wakes_the_runner` and
-  `runner::tests::an_outcome_recorded_just_before_a_restart_is_picked_up_by_the_next_runner`.
+  one of its own deliveries wakes its watcher at once (`wake_on_outcome`, registered
+  in `Runner::with_hosts`, `crates/thalamus-harness-module/src/runner.rs`). The
+  watcher also sweeps at least once a second (`Runner::spawn_watcher` and
+  `Runner::sweep`, `crates/thalamus-harness-module/src/runner/events.rs`). After a
+  start, the runner's recovery scans every stored session and the watcher's first
+  sweep visits every session, so a session whose delivery got an outcome while no
+  runner listened is looked at again then; later sweeps retry any session whose
+  recovery is still pending.
 - Receipts survive reopening the store:
   `ledger::tests::every_receipt_state_survives_reopening`.
 
