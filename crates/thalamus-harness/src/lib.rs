@@ -14,6 +14,8 @@ pub mod read_surface;
 pub mod session_events;
 #[cfg(any(all(unix, test), all(any(unix, windows), feature = "test-support")))]
 pub mod test_support;
+#[cfg(windows)]
+pub mod windows_pipe;
 
 pub use contract::*;
 pub use ledger::{Ledger, LedgerError, LedgerRefusal};

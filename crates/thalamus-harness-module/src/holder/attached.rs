@@ -156,6 +156,7 @@ impl Attached {
     }
 
     #[cfg(all(test, feature = "test-support"))]
+    #[cfg(unix)]
     pub(crate) async fn close_stdin_for_test(&self) {
         let id = self
             .writer
@@ -313,6 +314,7 @@ impl Attached {
     }
 
     /// Why the attachment ended, once it has, however long that takes.
+    #[cfg(unix)]
     pub(crate) async fn wait_end(&self) -> End {
         let mut ended = self.ended.clone();
         let found = ended

@@ -212,6 +212,13 @@ impl Rig {
         ));
         let _ = host.this.set(Arc::downgrade(&host));
 
+        #[cfg(windows)]
+        let search_path = (
+            "SystemRoot".to_owned(),
+            std::env::var("SystemRoot").unwrap(),
+        );
+        #[cfg(unix)]
+        let search_path = ("PATH".to_owned(), "/usr/bin:/bin".to_owned());
         let spec = crate::holder::LaunchSpec {
             host_id: held::HOST_ID.into(),
             kind: "test".into(),
@@ -224,7 +231,7 @@ impl Rig {
             .map(String::from)
             .to_vec(),
             env: [
-                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                search_path,
                 (STANDIN.to_owned(), markers.display().to_string()),
             ]
             .into(),

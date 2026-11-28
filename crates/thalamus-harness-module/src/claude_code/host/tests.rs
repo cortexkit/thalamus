@@ -84,7 +84,7 @@ fn a_prompt_still_queued_is_not_ended_by_the_turn_before_it() {
 fn host() -> (tempfile::TempDir, Arc<ClaudeCodeHost>) {
     let dir = tempfile::tempdir().unwrap();
     let (_store, ledger) = crate::tests::open(&dir.path().join("store.db"));
-    let host = ClaudeCodeHost::new(
+    let host = ClaudeCodeHost::synthetic(
         ledger,
         crate::claude_code::Config {
             executable: "/nonexistent/claude".into(),
@@ -744,7 +744,7 @@ fn repo_plugin() -> std::path::PathBuf {
 
 fn host_with(dir: &std::path::Path, plugin: Option<std::path::PathBuf>) -> Arc<ClaudeCodeHost> {
     let (_store, ledger) = crate::tests::open(&dir.join("store.db"));
-    ClaudeCodeHost::new(
+    ClaudeCodeHost::synthetic(
         ledger,
         crate::claude_code::Config {
             executable: "/nonexistent/claude".into(),
@@ -877,6 +877,7 @@ async fn a_started_head_keeps_its_id_and_starts_no_process() {
 /// A write blocked on a process that stopped reading its input never holds up the stop
 /// of that process: the stop signals it at once, and the write then fails.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_stop() {
     use crate::claude_code::process::tests::{script, script_spec, start_script};
     let (dir, host) = host();
@@ -909,6 +910,7 @@ async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_st
 }
 
 /// A plan with no tools, for a launch whose tools a test never calls.
+#[cfg(unix)]
 struct NoTools;
 
 #[cfg(unix)]
@@ -955,6 +957,7 @@ async fn shutdown_closes_all_claude_inputs_before_waiting_for_exit() {
 }
 
 #[async_trait::async_trait]
+#[cfg(unix)]
 impl crate::claude_code::mcp::PlanTools for NoTools {
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
         Ok(Vec::new())
@@ -970,6 +973,7 @@ impl crate::claude_code::mcp::PlanTools for NoTools {
 
 /// What a launch of `session` registers on `server` before its process starts, as
 /// [`ClaudeCodeHost::ensure_running`] registers it.
+#[cfg(unix)]
 fn registered(session: &Session, server: &crate::claude_code::mcp::Server) -> Registration {
     register_launch(session, server, Arc::new(NoTools))
 }
@@ -1052,6 +1056,7 @@ impl ClaudeCodeHost {
 /// held after its exit was published (what a relaunch waits for) and let go between the
 /// new launch's registration and its start.
 #[tokio::test]
+#[cfg(unix)]
 async fn an_exited_process_withdraws_only_its_own_launchs_registration() {
     use crate::claude_code::gateway::GatewaySessions;
     use crate::claude_code::process::tests::{script, script_spec, start_script};
@@ -1123,6 +1128,7 @@ async fn an_exited_process_withdraws_only_its_own_launchs_registration() {
 /// as it exited) ends when the process exits, as the turn it ran does: its run ends then,
 /// not at the runner's idle backstop minutes later.
 #[tokio::test]
+#[cfg(unix)]
 async fn a_prompt_the_process_never_took_ends_when_it_exits() {
     use crate::claude_code::process::tests::{script, script_spec, start_script};
     let (dir, host) = host();
@@ -1185,6 +1191,7 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
 /// on this order: a hand-over refused with no receipt provably left nothing outside the
 /// module, so it may hand the prompt over again.
 #[tokio::test]
+#[cfg(unix)]
 async fn the_ledger_records_a_delivery_before_its_prompt_is_written_to_claude_code() {
     use crate::claude_code::process::tests::{script, script_spec, start_script};
     let (dir, host) = host();
@@ -1813,11 +1820,25 @@ async fn a_delivery_is_held_until_the_earlier_claude_code_is_proven_gone() {
     process::prepare_folder(&session.folder).unwrap();
     // The earlier launch, still running: a process this test started, recorded as the
     // session's last Claude Code.
+    #[cfg(unix)]
     let mut earlier = thalamus_harness::process_identity::OwnedChild::spawn(
         std::process::Command::new("/bin/sleep").arg("30"),
     )
     .unwrap();
+    #[cfg(unix)]
     let recorded = earlier.process().identity().clone();
+    #[cfg(windows)]
+    let mut earlier = {
+        let spec = crate::tests::sleeper_spec(30);
+        std::process::Command::new(spec.program)
+            .args(spec.args)
+            .spawn()
+            .unwrap()
+    };
+    #[cfg(windows)]
+    let recorded = thalamus_harness::process_identity::read_identity(earlier.id())
+        .unwrap()
+        .unwrap();
     process::record_launch(&session.folder, &recorded).unwrap();
 
     let receipt = host
@@ -2355,6 +2376,7 @@ async fn a_selection_names_a_full_model_id_and_a_named_effort() {
 /// was never told of it. A folder the launch found (a session that ran before), or one
 /// already declared for billing, stays for the next start of the same session.
 #[tokio::test]
+#[cfg(unix)]
 async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
     use crate::claude_code::process::tests::script;
     let dir = tempfile::tempdir().unwrap();
@@ -2953,4 +2975,32 @@ async fn a_stop_releases_only_the_steers_claude_code_had_not_taken() {
         .untaken_steers("key", &handle, std::slice::from_ref(&waiting))
         .is_empty());
     assert!(session.state.lock().unwrap().steer_open());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_claude_code_launch_is_refused_and_reported_in_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let host = ClaudeCodeHost::new(
+        ledger,
+        crate::claude_code::Config {
+            executable: dir.path().join("claude.exe"),
+            version: process::PINNED_VERSION.into(),
+            plugin: Some(repo_plugin()),
+            fork_tools: false,
+        },
+        dir.path(),
+    );
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    let refusal = host
+        .launch("key", &launch(dir.path(), None), None)
+        .await
+        .unwrap_err();
+    let reason = "Claude Code hosting is not supported on Windows yet";
+    assert_eq!(refusal["error"], "host_platform_unsupported");
+    assert_eq!(refusal["message"], reason);
+    assert_eq!(health.host_error("claude-code").as_deref(), Some(reason));
+    assert!(!dir.path().join("claude-code/sessions").exists());
 }

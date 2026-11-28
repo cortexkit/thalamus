@@ -149,7 +149,10 @@ pub(crate) fn allow_head_forks(f: &Fixture, reference: &str, caller: &str) {
 
 /// The launch token [`payload`] names, and the session file it was given for.
 const TEST_LAUNCH: &str = "test-launch-token";
+#[cfg(unix)]
 const TEST_SESSION_FILE: &str = "/must-not-be-opened/pi.jsonl";
+#[cfg(windows)]
+const TEST_SESSION_FILE: &str = "C:/must-not-be-opened/pi.jsonl";
 
 mod loader;
 mod not_delivered;
@@ -556,16 +559,19 @@ pub(crate) fn host(f: &Fixture) -> Arc<PiHeadHost> {
     f.endpoint.host.clone()
 }
 /// Makes every plan fetch fail, so an attach is refused (`fetch_unavailable`).
+#[cfg(unix)]
 pub(crate) fn refuse_plans(f: &Fixture) {
     f.provider.down.lock().unwrap().insert("aft".into());
 }
 /// Makes the plan `f`'s plan source answers at attach name senders, among them
 /// `stopper`, which may stop a turn.
+#[cfg(unix)]
 pub(crate) fn name_senders(f: &Fixture) {
     f.source.senders.store(true, Ordering::SeqCst);
 }
 
 /// Supplies the same custom plan at attach that the owner will send at adoption.
+#[cfg(unix)]
 pub(crate) fn set_attach_plan(f: &Fixture, plan: Value) {
     f.source.plan_override.set(plan).unwrap();
 }
@@ -606,6 +612,7 @@ pub(crate) async fn reopened(f: Fixture) -> Fixture {
     fixture_in(_dir, |handle| Arc::new(handle))
 }
 /// The lease epoch of `f`'s store.
+#[cfg(unix)]
 pub(crate) fn epoch(f: &Fixture) -> u64 {
     f.store.epoch()
 }
@@ -638,6 +645,7 @@ pub(crate) fn boot(f: &Fixture) -> &str {
     &f.endpoint.boot
 }
 /// Whether a Pi has attached `session` to `f`'s endpoint.
+#[cfg(unix)]
 pub(crate) fn attached(f: &Fixture, session: &str) -> bool {
     attached_to(&f.endpoint, session)
 }
@@ -647,7 +655,7 @@ pub(crate) fn attached_to(endpoint: &Endpoint, session: &str) -> bool {
 }
 fn payload(session: &str) -> Value {
     json!({"protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
-        "session_file":TEST_SESSION_FILE,"cwd":"/project","pi_version":super::SUPPORTED_PI_VERSIONS[0],
+        "session_file":TEST_SESSION_FILE,"cwd":crate::tests::absolute_path("/project"),"pi_version":super::SUPPORTED_PI_VERSIONS[0],
         "launch":TEST_LAUNCH,
         "model":{"provider":"test","id":"pi-model","context_window":1000,"max_output_tokens":200}})
 }
@@ -1373,7 +1381,7 @@ use std::time::{Duration, Instant};
 /// supervisor does for a Pi it starts, and gives Pi a launch token the same way.
 /// `PI_BIN` names the pinned `pi` binary.
 pub(crate) struct RealPi {
-    child: std::process::Child,
+    child: crate::holder::client::HolderChild,
     mock: std::process::Child,
     /// Pi's RPC pipe, through which the module reads Pi's run state and stops turns.
     pub(crate) rpc: Arc<crate::pi_hosted::rpc::PiRpc>,
@@ -1541,6 +1549,10 @@ async fn start_real_pi_on(
     cwd: Option<&Path>,
     model: (&str, &str),
 ) -> RealPi {
+    #[cfg(windows)]
+    if cfg!(windows) {
+        panic!("{}", crate::pi_hosted::UNSUPPORTED);
+    }
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
@@ -2728,7 +2740,7 @@ struct Handed {
 async fn open_on_journal(f: &Fixture, session: &str) -> Value {
     let file = f._dir.path().join(format!("{session}.jsonl"));
     let header = json!({"type": "session", "version": 3, "id": session,
-        "timestamp": "2026-11-07T10:00:00.000Z", "cwd": "/project"});
+        "timestamp": "2026-11-07T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")});
     std::fs::write(&file, format!("{header}\n")).unwrap();
     let mut body = payload(session);
     body["session_file"] = json!(file);
@@ -7279,8 +7291,7 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
 
 /// Process CPU time used so far, every thread, user and system, in microseconds.
 fn process_cpu_us() -> u64 {
-    let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
-    at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
+    crate::tests::process_cpu_us()
 }
 
 /// Wait until no notice is being prepared or sent for `session_ref`.
@@ -7456,7 +7467,7 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         let reference = reference(&session);
         let file = f._dir.path().join(format!("{session}.jsonl"));
         let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")})
         .to_string()];
         let mut leaf = pi_turns(&mut lines, None, 0, size);
         std::fs::write(&file, lines.join("\n") + "\n").unwrap();
@@ -7758,7 +7769,7 @@ async fn pi_step_compaction_cost_by_window_size() {
         let reference = reference(&session);
         let file = f._dir.path().join(format!("{session}.jsonl"));
         let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")})
         .to_string()];
         let mut leaf = pi_turns_sized(&mut lines, None, 0, SIZE, "2026-11-04T10:00:00.000Z", TEXT);
         std::fs::write(&file, lines.join("\n") + "\n").unwrap();
@@ -7933,7 +7944,7 @@ async fn an_entries_page_and_a_render_report_each_log_one_line() {
     let session = "timed-page".to_owned();
     let file = f._dir.path().join(format!("{session}.jsonl"));
     let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")})
     .to_string()];
     pi_turns(&mut lines, None, 0, 4);
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
@@ -8051,7 +8062,7 @@ async fn a_first_view_starts_its_window_where_the_whole_transcript_would() {
     let reference = reference(&session);
     let file = f._dir.path().join(format!("{session}.jsonl"));
     let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")})
     .to_string()];
     let leaf = pi_turns(&mut lines, None, 0, 2_000);
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
@@ -8222,7 +8233,7 @@ async fn pi_history_handover_memory() {
     let reference = reference(&session);
     let file = f._dir.path().join(format!("{session}.jsonl"));
     let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")})
     .to_string()];
     pi_turns(&mut lines, None, 0, size);
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
@@ -8278,7 +8289,7 @@ async fn history_a_head_arrives_with_starts_no_run() {
     let reference = reference(&session);
     let file = f._dir.path().join(format!("{session}.jsonl"));
     let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")})
     .to_string()];
     let leaf = pi_turns(&mut lines, None, 0, 40);
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
@@ -8347,7 +8358,7 @@ async fn turn_ends_that_wrote_nothing_do_not_read_the_transcript_or_owe_compacti
     let reference = reference(session);
     let file = f._dir.path().join(format!("{session}.jsonl"));
     let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")})
     .to_string()];
     let parent = pi_turns(&mut lines, None, 0, 4);
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
@@ -8436,7 +8447,7 @@ async fn batches_before_setup_send_no_notice() {
     let reference = reference(&session);
     let file = f._dir.path().join(format!("{session}.jsonl"));
     let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")})
     .to_string()];
     pi_turns(&mut lines, None, 0, 40);
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
@@ -8811,7 +8822,7 @@ async fn a_pi_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twi
     let reference = reference(&session);
     let file = f._dir.path().join(format!("{session}.jsonl"));
     let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
-        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        "timestamp": "2026-11-04T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")})
     .to_string()];
     pi_turns(&mut lines, None, 0, 6);
     std::fs::write(&file, lines.join("\n") + "\n").unwrap();
@@ -8842,7 +8853,7 @@ async fn a_pi_routes_retry_after_a_stop_answers_the_same_and_commits_nothing_twi
         runner
             .write_sites_for_test()
             .iter()
-            .filter(|(site, _)| !site.contains("runner/answers.rs"))
+            .filter(|(site, _)| !site.replace('\\', "/").contains("runner/answers.rs"))
             .map(|(_, count)| count)
             .sum()
     };
@@ -9094,5 +9105,29 @@ fn the_extension_renders_by_the_modules_render_epochs() {
     assert_eq!(
         declared("RENDER_EPOCH_RESULT_EDITS"),
         RENDER_EPOCH_RESULT_EDITS
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_pi_head_attach_is_refused_before_dispatch() {
+    let f = fixture();
+    let (status, body) = f
+        .endpoint
+        .exchange_held_headers(
+            "a held launch hash",
+            "example head",
+            shim_v4::PI_OPEN,
+            &[],
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        body,
+        json!({
+            "error": "host_platform_unsupported",
+            "message": "Hosted Pi is not supported on Windows yet",
+        })
     );
 }

@@ -34,6 +34,7 @@ mod effort_cache;
 mod forks;
 mod groups;
 mod host_parts;
+#[cfg(unix)]
 mod host_unavailable;
 mod length_refusal;
 mod limits;
@@ -41,6 +42,7 @@ mod live;
 mod media;
 mod mid_turn;
 mod mid_turn_samples;
+#[cfg(unix)]
 mod not_delivered;
 mod notices;
 pub(super) mod pages;

@@ -8,6 +8,7 @@ use cortexkit_store_types::{Isolation, StorageBackend};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+#[cfg(unix)]
 use thalamus_harness::process_identity::signal_process;
 
 fn descriptor(store: &Path) -> StorageDescriptor {
@@ -56,7 +57,25 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
             if path.is_dir() {
                 pending.push(path);
             } else if !path.to_string_lossy().ends_with("-shm") {
-                found.insert(path.clone(), std::fs::read(&path).unwrap());
+                let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+                    #[cfg(windows)]
+                    if path.extension().is_some_and(|ext| ext == "lease")
+                        && error.raw_os_error()
+                            == Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION as i32)
+                    {
+                        // Windows denies byte reads of the held lease. Compare its metadata
+                        // here; the test checks its epoch separately after releasing it.
+                        let meta = path.metadata().unwrap();
+                        return format!(
+                            "locked: {} bytes, modified {:?}",
+                            meta.len(),
+                            meta.modified().unwrap()
+                        )
+                        .into_bytes();
+                    }
+                    panic!("{}: {error}", path.display())
+                });
+                found.insert(path, bytes);
             }
         }
     }
@@ -166,16 +185,12 @@ fn held_with(
         digest_algorithm: Some(digests.algorithm).filter(|algorithm| !algorithm.is_empty()),
         host_id: host_id.into(),
         kind: "test".into(),
-        program: "/bin/sleep".into(),
-        args: vec!["600".into()],
-        env: [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into(),
-        env_clear: true,
         plugin: crate::holder::record::PluginEntry {
             protocols_in_use: protocols.iter().map(|p| (*p).to_owned()).collect(),
             digest: digests.plugin,
             ..Default::default()
         },
-        ..Default::default()
+        ..crate::tests::sleeper_spec(600)
     };
     let launched = crate::holder::launch(
         data,
@@ -245,16 +260,19 @@ async fn a_holder_this_build_cant_serve_refuses_live_or_paused_and_a_gone_one_ne
         live.len() == 1 && live[0].contains("pi-head/99"),
         "the live holder: {live:?}"
     );
-    let holder = launched.record.holder.identity.clone();
-    assert!(matches!(signal_process(&holder, libc::SIGSTOP), Ok(true)));
-    let started = Instant::now();
-    let paused = check_holders(&dir, &this_build, &secrets, Duration::from_millis(800)).await;
-    assert!(matches!(signal_process(&holder, libc::SIGCONT), Ok(true)));
-    assert!(
-        paused.len() == 1 && paused[0].contains("pi-head/99"),
-        "the paused holder: {paused:?}"
-    );
-    assert!(started.elapsed() < Duration::from_secs(3));
+    #[cfg(unix)]
+    {
+        let holder = launched.record.holder.identity.clone();
+        assert!(matches!(signal_process(&holder, libc::SIGSTOP), Ok(true)));
+        let started = Instant::now();
+        let paused = check_holders(&dir, &this_build, &secrets, Duration::from_millis(800)).await;
+        assert!(matches!(signal_process(&holder, libc::SIGCONT), Ok(true)));
+        assert!(
+            paused.len() == 1 && paused[0].contains("pi-head/99"),
+            "the paused holder: {paused:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
     let mut older = Compat::this_build();
     older.plugin_protocols.insert("pi-head/99".into());
     assert_eq!(
@@ -277,6 +295,7 @@ async fn a_holder_this_build_cant_serve_refuses_live_or_paused_and_a_gone_one_ne
 
 /// With two holders paused, the preflight waits one bound in all, not one per holder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
 async fn the_preflight_waits_on_every_holder_at_once() {
     let data = tempfile::tempdir().unwrap();
     let mut first = held(data.path(), "first", &[]);
@@ -313,6 +332,7 @@ async fn the_preflight_waits_on_every_holder_at_once() {
 /// first attach answers at once, so the start names it Unknown within one hello bound, not
 /// two. The next attach, the re-ask, sends a real `hello` again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
 async fn a_holder_silent_at_the_preflight_isnt_waited_on_again_at_adoption() {
     let data = tempfile::tempdir().unwrap();
     let mut first = held(data.path(), "first", &[]);

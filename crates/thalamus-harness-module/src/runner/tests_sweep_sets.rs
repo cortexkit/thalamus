@@ -196,8 +196,7 @@ async fn a_session_with_a_running_run_is_visited_on_every_tick() {
 
 /// Process CPU time used so far, every thread, user and system, in microseconds.
 fn process_cpu_us() -> u64 {
-    let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
-    at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
+    crate::tests::process_cpu_us()
 }
 
 /// What one watcher tick costs with 1,300 settled sessions and five running ones, the

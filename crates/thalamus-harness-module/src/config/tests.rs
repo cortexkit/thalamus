@@ -45,9 +45,9 @@ fn format_two_refuses_non_deployment_keys_at_any_depth_without_values() {
 
 fn installed() -> serde_json::Value {
     json!({"format":2,
-        "opencode2":{"executable":"/o","plugin":"/p"},
+        "opencode2":{"executable":crate::tests::absolute_path("/o"),"plugin":crate::tests::absolute_path("/p")},
         "pi":{},
-        "claude_code":{"executable":"/c","version":crate::claude_code::process::PINNED_VERSION}
+        "claude_code":{"executable":crate::tests::absolute_path("/c"),"version":crate::claude_code::process::PINNED_VERSION}
     })
 }
 
@@ -168,7 +168,7 @@ fn card_wins_collisions_and_neither_host_gets_direct_vault_variables() {
         "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE":"sentinel",
         "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE":"sentinel"});
     card["opencode2"]["hosts"] = json!({"env":env});
-    card["pi"]["hosted_heads"] = json!({"node":"/n", "pi":"/p", "env":env});
+    card["pi"]["hosted_heads"] = json!({"node":crate::tests::absolute_path("/n"), "pi":crate::tests::absolute_path("/p"), "env":env});
     let mut settings = Settings::default();
     settings.pi.env = [
         ("SHARED_DIR".into(), "loser".into()),

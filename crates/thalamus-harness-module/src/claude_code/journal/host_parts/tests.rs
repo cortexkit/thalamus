@@ -342,14 +342,13 @@ fn compaction_interrupts_name_the_same_journal_blocks_as_reads_standalone_and_me
 fn compaction_keeps_image_notes_and_other_host_words_for_the_summarizer() {
     use cortexkit_role_llm_runner::read::HostPart;
     let dir = tempfile::tempdir().unwrap();
-    let saved = dir
-        .path()
-        .join("sessions/s/tmp/claude-999/-work-project/s/images/1.png");
+    let folder = dir.path().join("sessions").join("s");
+    let saved = format!(
+        "{}/tmp/claude-999/-work-project/s/images/1.png",
+        folder.display()
+    );
     let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}});
-    let photo = user(json!([
-        image,
-        text(&format!("[Image: source: {}]", saved.display()))
-    ]));
+    let photo = user(json!([image, text(&format!("[Image: source: {saved}]"))]));
     let row = json!({"type": "user", "uuid": "m1", "promptSource": "sdk", "message": photo, "timestamp": "2026-11-06T00:14:51.000Z"});
     let mut request = request("r1", &[&photo]);
     request["timestamp"] = json!("2026-11-06T00:14:51.000Z");
@@ -836,10 +835,10 @@ fn the_image_notes_a_reader_keeps_are_marked() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("sessions").join("s");
     let saved = |n: u32| {
-        folder
-            .join(format!("tmp/claude-999/-work-project/s/images/{n}.png"))
-            .display()
-            .to_string()
+        format!(
+            "{}/tmp/claude-999/-work-project/s/images/{n}.png",
+            folder.display()
+        )
     };
     let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}});
     let plain = format!("[Image: source: {}]", saved(1));

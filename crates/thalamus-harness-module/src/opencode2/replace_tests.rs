@@ -31,10 +31,6 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
     let spec = crate::holder::LaunchSpec {
         host_id: held::HOST_ID.into(),
         kind: "test".into(),
-        program: "/bin/sleep".into(),
-        args: vec!["600".into()],
-        env: [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into(),
-        env_clear: true,
         launch_digest: "sha256:launch".into(),
         digest_algorithm: Some(crate::holder::digest::ALGORITHM.into()),
         plugin: crate::holder::record::PluginEntry {
@@ -42,7 +38,7 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
             protocols_in_use: [plugin_protocol()].into_iter().collect(),
             ..Default::default()
         },
-        ..Default::default()
+        ..crate::tests::sleeper_spec(600)
     };
     let mut launched = host
         .secrets()
@@ -158,10 +154,6 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
     let spec = crate::holder::LaunchSpec {
         host_id: held::HOST_ID.into(),
         kind: "test".into(),
-        program: "/bin/sleep".into(),
-        args: vec!["600".into()],
-        env: [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into(),
-        env_clear: true,
         launch_digest: "sha256:launch".into(),
         digest_algorithm: Some(crate::holder::digest::ALGORITHM.into()),
         plugin: crate::holder::record::PluginEntry {
@@ -169,7 +161,7 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
             protocols_in_use: [plugin_protocol()].into_iter().collect(),
             ..Default::default()
         },
-        ..Default::default()
+        ..crate::tests::sleeper_spec(600)
     };
     let mut launched = host
         .secrets()

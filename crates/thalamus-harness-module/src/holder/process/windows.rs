@@ -137,7 +137,6 @@ pub(super) fn launch_host(
     let copy = if let Some(own) = &spec.stderr {
         let file = record::open_private_log(&own.path)?;
         let limit = own.limit;
-        let errors: std::process::ChildStderr = OwnedHandle::from(errors).into();
         std::thread::Builder::new()
             .name("holder-host-stderr".into())
             .spawn(move || copy_capped(errors, file, limit))?
@@ -224,7 +223,8 @@ pub(super) fn launch_host(
         ))
     } else {
         let copy = if let (Some(spec), Some(password)) = (&spec.control, password) {
-            let output = OwnedHandle::from(output).into();
+            // Windows ChildStdout requires a handle opened for asynchronous I/O.
+            // Read the synchronous pipe on the host log's blocking thread instead.
             let (host, copy) = HostControl::follow(output, &log, &spec.username, &password)?;
             control = Some(host);
             copy

@@ -233,11 +233,12 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
             .as_deref(),
         Some("cc-step-hints")
     );
-    use std::os::unix::fs::MetadataExt;
-    let inode = std::fs::metadata(&path).unwrap().ino();
+    let identity =
+        || thalamus_harness::files::identity(&std::fs::File::open(&path).unwrap()).unwrap();
+    let before = identity();
     let attached_again = ClaudeCodeHost::new(rig.ledger.clone(), rig.config.clone(), &rig.root);
     attached_again.attach_runner(&rig.runner);
-    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(identity(), before);
     println!("ROOTS_STARTUP_REWRITTEN 1; ROOTS_SECOND_START_REWRITTEN 0");
 }
 
@@ -600,6 +601,7 @@ async fn real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens() {
 /// once, and last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[cfg(unix)]
 async fn real_claude_code_a_process_exit_ends_its_run_once_after_its_rows() {
     let rig = Rig::start("real-claude-code-live-exit").await;
     let binding = rig.binding("cc-live-exit");

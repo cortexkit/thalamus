@@ -312,7 +312,7 @@ impl Running {
 
     /// Pause the shared server until the guard drops, and its process id. Its holder runs
     /// on and answers for it.
-    #[cfg(test)]
+    #[cfg(all(unix, test))]
     pub(crate) async fn pause_server(&self) -> Option<(PausedServer, u32)> {
         let server = self.host.server.lock().await;
         let host = server.as_ref()?.held.record.host.clone()?;
@@ -349,10 +349,10 @@ impl Running {
 }
 
 /// A server paused by [`Running::pause_server`]; it runs again when this drops.
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(crate) struct PausedServer(thalamus_harness::process_identity::ProcessIdentity);
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 impl Drop for PausedServer {
     fn drop(&mut self) {
         assert!(
@@ -2259,6 +2259,7 @@ impl Opencode2Host {
 
     /// Watch the server as `watch` says, for a test that can't wait out the defaults.
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn set_watch(&self, watch: Watch) {
         *self.watch.lock().unwrap() = watch;
     }

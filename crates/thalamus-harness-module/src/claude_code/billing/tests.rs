@@ -62,7 +62,7 @@ fn the_entry_names_the_sessions_config_folder_exactly() {
     let real = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(real.path().join("home")).unwrap();
     let link = real.path().join("link");
-    std::os::unix::fs::symlink(real.path().join("home"), &link).unwrap();
+    crate::tests::symlink_dir(real.path().join("home"), &link).unwrap();
     let billing = Billing::new(&link.join("thalamus-harness/claude-code"));
     billing.set_owner_session(false);
     let id = uuid::Uuid::new_v4();
@@ -101,7 +101,7 @@ fn the_entry_names_the_sessions_config_folder_exactly() {
         .join("thalamus-harness/claude-code/sessions")
         .join(aliased.to_string());
     std::fs::create_dir_all(&aliased_folder).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, aliased_folder.join("config")).unwrap();
+    crate::tests::symlink_dir(&elsewhere, aliased_folder.join("config")).unwrap();
     let refused = billing
         .declare(
             aliased,
@@ -163,12 +163,7 @@ fn an_atomic_rewrite_keeps_the_other_entries() {
         .filter(|name| name.to_string_lossy().ends_with(".tmp"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(home.host_folder().join(ROOTS))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
+    crate::tests::assert_private_file(&home.host_folder().join(ROOTS));
 }
 
 #[test]
@@ -373,7 +368,6 @@ fn owner_session_off_is_byte_identical() {
 
 #[test]
 fn owner_session_on_is_written_and_old_entries_read_and_refresh_atomically() {
-    use std::os::unix::fs::MetadataExt;
     // The shipped default: this stops compiling if the switch is committed off.
     const { assert!(STEP_KEY_AND_OWNER_SESSION) };
     let home = Home::new();
@@ -421,13 +415,14 @@ fn owner_session_on_is_written_and_old_entries_read_and_refresh_atomically() {
     assert_eq!(rows["roots"][0]["owner_session"], "runner-a");
     assert_eq!(rows["roots"][1]["owner_session"], "runner-b");
     println!("ROOTS_AFTER {}", String::from_utf8(after.clone()).unwrap());
-    let inode = std::fs::metadata(on.roots_file()).unwrap().ino();
+    let inode =
+        thalamus_harness::files::identity(&std::fs::File::open(on.roots_file()).unwrap()).unwrap();
     on.refresh_owner_sessions(|_| panic!("already complete"))
         .unwrap();
     on.declare(first, "reference-a", "prefrontal-core", "runner-a")
         .unwrap();
     assert_eq!(
-        std::fs::metadata(on.roots_file()).unwrap().ino(),
+        thalamus_harness::files::identity(&std::fs::File::open(on.roots_file()).unwrap()).unwrap(),
         inode,
         "unchanged entries do not rewrite"
     );

@@ -85,6 +85,7 @@ impl ClaudeCodeHost {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn set_managed_settings_path(&self, path: PathBuf) {
         *self
             .managed_settings_path
@@ -330,6 +331,17 @@ impl ClaudeCodeHost {
         }) else {
             return;
         };
+        #[cfg(not(unix))]
+        {
+            // No Windows launch can create a live owned child.
+            drop(live);
+        }
+        #[cfg(unix)]
+        Self::stop_owned(session, live).await;
+    }
+
+    #[cfg(unix)]
+    async fn stop_owned(session: &Session, live: Arc<Live>) {
         let closed = match live.stdin.try_lock() {
             Ok(mut stdin) => {
                 stdin.take();
@@ -357,7 +369,8 @@ impl ClaudeCodeHost {
                 if !children.is_empty() {
                     tracing::warn!(target: "claude_code", session = %session.reference, pid = live.owned.identity().pid, ?children, "Claude Code started processes its stop leaves running; they are reported, never signalled");
                 }
-                process::signal(&live.owned, signal);
+                let _ =
+                    thalamus_harness::process_identity::signal_owned_process(&live.owned, signal);
             }
             let gone = tokio::time::timeout(process::STOP_GRACE, exited.wait_for(|done| *done));
             if gone.await.is_ok() {
@@ -607,6 +620,7 @@ pub(super) fn install(
     ));
     *session.process.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(Live {
         stdin: tokio::sync::Mutex::new(Some(started.stdin)),
+        #[cfg(unix)]
         owned: started.process,
         exited,
         generation,

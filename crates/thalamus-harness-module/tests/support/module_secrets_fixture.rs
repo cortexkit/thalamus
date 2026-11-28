@@ -9,7 +9,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use subc_protocol::{
     peer::{CallerClaim, RouteBindPeer},
@@ -88,11 +87,19 @@ impl Vault {
         // Write a private temporary file so a crash before rename leaves the
         // last acknowledged set of secrets readable.
         let pending = path.with_extension(format!("{}.pending", std::process::id()));
-        let mut file = std::fs::OpenOptions::new()
+        #[cfg(unix)]
+        let mut options = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.mode(0o600);
+            options
+        };
+        #[cfg(windows)]
+        let mut options = broca_owner_only::OpenOptions::new();
+        let mut file = options
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
             .open(&pending)?;
         file.write_all(&serde_json::to_vec(&items)?)?;
         drop(file);
@@ -330,7 +337,6 @@ mod tests {
 
     #[test]
     fn vault_items_survive_replacement_but_old_routes_do_not() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.json");
         let mut first = Vault::load(&path).unwrap();
@@ -341,10 +347,16 @@ mod tests {
             first.answer_with_state(1, 1, &put, Some(&path)).unwrap()["result"]["version"],
             1
         );
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        #[cfg(windows)]
+        broca_owner_only::validate(&path).unwrap();
         drop(first);
 
         let mut second = Vault::load(&path).unwrap();

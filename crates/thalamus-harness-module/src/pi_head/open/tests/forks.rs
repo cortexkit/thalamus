@@ -19,7 +19,7 @@ const CALLER: &str = "prefrontal-core";
 async fn head(f: &Fixture, forks: bool) -> (String, crate::runner::Binding) {
     let file = f._dir.path().join(format!("{HEAD}.jsonl"));
     let header = json!({"type": "session", "version": 3, "id": HEAD,
-        "timestamp": "2026-11-07T10:00:00.000Z", "cwd": "/project"});
+        "timestamp": "2026-11-07T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")});
     std::fs::write(&file, format!("{header}\n")).unwrap();
     let mut body = payload(HEAD);
     body["session_file"] = json!(file);

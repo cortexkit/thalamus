@@ -335,7 +335,7 @@ impl HostControl {
     /// whose calls wait for the announcement, and the thread that copies the output, which
     /// ends when the output does.
     pub fn follow(
-        output: std::process::ChildStdout,
+        output: impl std::io::Read + Send + 'static,
         log: &super::host_log::HostLog,
         username: &str,
         password: &str,

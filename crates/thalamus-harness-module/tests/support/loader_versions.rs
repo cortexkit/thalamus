@@ -98,6 +98,7 @@ impl Versions {
 
 // Keep object member order and every string byte from the stand-in's recording;
 // decoding into Value first would hide changes in member order.
+#[cfg(unix)]
 pub(crate) fn request_bodies(port: u16) -> Vec<String> {
     #[derive(serde::Deserialize)]
     struct Captures {

@@ -577,12 +577,14 @@ impl PiHeadHost {
         self.session_files.lock().unwrap().insert(key.into(), file);
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn pi_adoption_unknown(&self, hash: &str) {
         if let Some(pi) = self.hosted.lock().unwrap().get_mut(hash) {
             pi.classification = crate::runner::host::HeldClassification::Unknown;
         }
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn pi_file_adoption_unknown(&self, file: &std::path::Path) {
         let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.into());
         for pi in self
@@ -759,6 +761,7 @@ impl PiHeadHost {
     /// The RPC pipe of every Pi this host drives, attached or not: a test reaches a Pi
     /// whose attach was refused through it.
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn hosted_pipes_for_test(&self) -> Vec<Arc<PiRpc>> {
         self.hosted
             .lock()
@@ -805,6 +808,7 @@ impl PiHeadHost {
 
     /// Where each hosted Pi's attach stands, for a test.
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn attach_states(&self) -> Vec<AttachState> {
         self.hosted
             .lock()
@@ -1940,6 +1944,7 @@ impl PiHeadHost {
         rpc.busy() == Some(false) && !self.unstored(key, rpc)
     }
 
+    #[cfg(unix)]
     pub(crate) fn quiet_for_update(&self, rpc: &Arc<PiRpc>) -> bool {
         let key = self
             .attached
@@ -2747,11 +2752,19 @@ impl Host for PiHeadHost {
                 private_host_paths: None,
                 commit: Default::default(),
             }),
+            #[cfg(not(unix))]
+            None => Err(json!({
+                "ok": false,
+                "error": "host_platform_unsupported",
+                "message": crate::pi_hosted::UNSUPPORTED,
+            })),
+            #[cfg(unix)]
             None if launch.native_id.is_none() && !self.starts_sessions() => Err(json!({
                 "ok": false,
                 "error": "pi_sessions_not_configured",
                 "message": "starting a Pi session requires pi.hosted_heads in the deployment configuration"
             })),
+            #[cfg(unix)]
             None => Err(
                 json!({"ok":false,"error":"resume_unsupported","message":"the Pi head is not attached; it resumes when its Pi attaches"}),
             ),

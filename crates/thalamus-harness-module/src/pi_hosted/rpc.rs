@@ -464,6 +464,7 @@ impl PiRpc {
 
     /// Only a new holder's zero-write marker, for the exact pending operation and
     /// delivery, proves non-delivery. Old holders and lost/partial writes prove nothing.
+    #[cfg(any(unix, test))]
     pub(crate) fn not_written(&self, op: &crate::holder::protocol::OpRecord) {
         use crate::holder::protocol::{code, OpState};
         if op.state != OpState::Done
@@ -489,6 +490,7 @@ impl PiRpc {
 
     /// The command whose id is `op_id` was never handed to the holder, so it reached
     /// neither the holder nor Pi: its caller is answered that it wasn't written.
+    #[cfg(any(unix, test))]
     pub(crate) fn never_sent(&self, op_id: &str) {
         let mut calls = self.calls.lock().unwrap();
         calls.subjects.remove(op_id);

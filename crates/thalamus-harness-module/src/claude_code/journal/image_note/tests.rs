@@ -248,7 +248,7 @@ fn the_folders_canonical_form_is_its_own_folder_too() {
     let real = dir.path().join("real");
     std::fs::create_dir_all(&real).unwrap();
     let linked = dir.path().join("linked");
-    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    crate::tests::symlink_dir(&real, &linked).unwrap();
     let notes = Notes::new(&linked);
     let canonical = std::fs::canonicalize(&real).unwrap();
     for folder in [&linked, &canonical] {

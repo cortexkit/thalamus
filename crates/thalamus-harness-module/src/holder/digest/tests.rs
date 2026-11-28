@@ -148,6 +148,7 @@ fn plugin_loader_server_digests_ignore_version_changes_and_loaders_enforce_permi
 /// A change to Pi's executable, the session file it resumes (an argument), a variable or
 /// the auth package changes the launch digest.
 #[test]
+#[cfg(unix)]
 fn a_heads_digests_ignore_the_build_commit_and_change_with_its_launch() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

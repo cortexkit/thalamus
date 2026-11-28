@@ -135,12 +135,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // The test opener impersonates this supervised fake core only on
             // the private daemon. Never print its short-lived launch credential.
             body["consumer_identity"] = json!({"module_id":id,"launch_nonce":nonce.value()});
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
+            #[cfg(unix)]
+            let mut options = {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut options = std::fs::OpenOptions::new();
+                options.mode(0o600);
+                options
+            };
+            #[cfg(windows)]
+            let mut options = broca_owner_only::OpenOptions::new();
+            let mut file = options
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .mode(0o600)
                 .open(&evidence)?;
             file.write_all(body.to_string().as_bytes())?;
             continue;

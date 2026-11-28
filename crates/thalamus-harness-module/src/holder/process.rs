@@ -785,8 +785,7 @@ impl LaunchedHost {
 
 /// Copy the host's stderr to `log`, keeping its first `limit` bytes and reading on past
 /// them, so the host never blocks on a full pipe.
-fn copy_capped(mut stderr: std::process::ChildStderr, mut log: std::fs::File, limit: usize) {
-    use std::io::Read;
+fn copy_capped(mut stderr: impl io::Read, mut log: std::fs::File, limit: usize) {
     let mut written = 0;
     let mut buffer = [0u8; 8192];
     loop {

@@ -5,7 +5,10 @@ fn identity() -> ProcessIdentity {
         pid: std::process::id(),
         start: "old-server".into(),
         group: 0,
+        #[cfg(unix)]
         uid: 0,
+        #[cfg(windows)]
+        uid: "S-1-5-21-1-2-3-1000".into(),
     }
 }
 

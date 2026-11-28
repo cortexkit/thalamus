@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use thalamus_harness::process_identity::{self as identity, OwnedAsyncChild, OwnedProcess};
+use thalamus_harness::process_identity::{self as identity, OwnedAsyncChild};
 use tokio::io::AsyncReadExt;
 
 /// The Claude Code version staged for new installs.
@@ -325,6 +325,9 @@ pub fn parse_version(output: &str) -> Option<&str> {
 /// Refuse `executable` unless it is one of [`SUPPORTED_VERSIONS`], asked under the same
 /// private environment the sessions run under (in `folder`).
 pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), String> {
+    if cfg!(windows) {
+        return Err(super::UNSUPPORTED.into());
+    }
     prepare_folder(folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
     let mut probe = tokio::process::Command::new(executable);
     probe
@@ -364,7 +367,8 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), Strin
 pub struct Started {
     pub stdin: tokio::process::ChildStdin,
     pub stdout: tokio::process::ChildStdout,
-    pub process: OwnedProcess,
+    #[cfg(unix)]
+    pub process: identity::OwnedProcess,
     /// Waits for the process to exit and reaps it.
     pub child: OwnedAsyncChild,
     pub stderr: StderrTail,
@@ -453,6 +457,9 @@ impl StderrTail {
 /// ([`earlier_launch`]). If the module dies before the record is written, the process never
 /// runs Claude Code: its supervisor stops it.
 pub fn start(spec: &Spec) -> Result<Started, String> {
+    if cfg!(windows) {
+        return Err(super::UNSUPPORTED.into());
+    }
     prepare_folder(&spec.folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
     spec.write_launch_files()
         .map_err(|error| format!("Claude Code's launch files: {error}"))?;
@@ -495,6 +502,7 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
     Ok(Started {
         stdin,
         stdout,
+        #[cfg(unix)]
         process: child.process(),
         child,
         stderr: StderrTail::follow(stderr),
@@ -635,12 +643,6 @@ impl StopReport {
     }
 }
 
-/// Signal Claude Code's own process (never its group) with `signal`, reporting only whether
-/// something received it.
-pub fn signal(process: &OwnedProcess, signal: i32) -> bool {
-    process.signal(signal).unwrap_or(false)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -674,8 +676,6 @@ pub(crate) mod tests {
             "--output-format\u{1}stream-json",
             "--verbose",
             "--tools\u{1}\u{1}--strict-mcp-config\u{1}--setting-sources\u{1}\u{1}",
-            "--system-prompt-file\u{1}/data/claude-code/sessions/s/system-prompt.txt",
-            "--mcp-config\u{1}/data/claude-code/sessions/s/mcp-config.json",
             "--permission-mode\u{1}dontAsk",
             "--plugin-dir\u{1}/data/claude-code/mod",
             "--allowedTools\u{1}mcp__thalamus__echo,mcp__thalamus__read",
@@ -683,6 +683,16 @@ pub(crate) mod tests {
             "--session-id\u{1}00000000-0000-0000-0000-000000000000",
         ] {
             assert!(joined.contains(expected), "{expected:?} in {args:?}");
+        }
+        for (flag, file) in [
+            ("--system-prompt-file", "system-prompt.txt"),
+            ("--mcp-config", "mcp-config.json"),
+        ] {
+            let value = args.windows(2).find(|pair| pair[0] == flag).unwrap();
+            assert_eq!(
+                Path::new(&value[1]),
+                Path::new(&format!("/data/claude-code/sessions/s/{file}"))
+            );
         }
         let resumed = spec(true).arguments();
         assert!(resumed
@@ -725,6 +735,7 @@ pub(crate) mod tests {
     }
 
     /// A shell script at `dir/name` running `body`, standing in for Claude Code.
+    #[cfg(unix)]
     pub(crate) fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         thalamus_harness::test_support::write_executable(
@@ -736,11 +747,13 @@ pub(crate) mod tests {
     }
 
     /// Start a spec whose executable was published by [`script`].
+    #[cfg(unix)]
     pub(crate) async fn start_script(spec: &Spec) -> Started {
         start(spec).unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// A spec starting `executable` with `dir` as its folder and project.
+    #[cfg(unix)]
     pub(crate) fn script_spec(dir: &Path, executable: PathBuf) -> Spec {
         Spec {
             executable,
@@ -753,6 +766,7 @@ pub(crate) mod tests {
     /// What a process wrote to stderr is kept, its last [`STDERR_TAIL`] bytes, for its exit
     /// to report.
     #[tokio::test]
+    #[cfg(unix)]
     async fn a_process_that_exits_leaves_the_tail_of_its_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let executable = script(
@@ -771,17 +785,19 @@ pub(crate) mod tests {
     #[test]
     fn the_environment_is_built_from_nothing() {
         let env = spec(false).environment();
-        assert_eq!(env["HOME"], "/data/claude-code/sessions/s/home");
-        assert_eq!(
-            env["CLAUDE_CONFIG_DIR"],
-            "/data/claude-code/sessions/s/config"
-        );
-        assert_eq!(env["TMPDIR"], "/data/claude-code/sessions/s/tmp");
-        assert_eq!(
-            env[RUN_SELECTION_ENV],
-            "/data/claude-code/sessions/s/run-selection.json"
-        );
-        assert!(env["XDG_CONFIG_HOME"].starts_with("/data/claude-code/sessions/s/home"));
+        for (name, file) in [
+            ("HOME", "home"),
+            ("CLAUDE_CONFIG_DIR", "config"),
+            ("TMPDIR", "tmp"),
+            (RUN_SELECTION_ENV, "run-selection.json"),
+        ] {
+            assert_eq!(
+                Path::new(&env[name]),
+                Path::new(&format!("/data/claude-code/sessions/s/{file}")),
+                "{name}"
+            );
+        }
+        assert!(Path::new(&env["XDG_CONFIG_HOME"]).starts_with("/data/claude-code/sessions/s/home"));
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
         // Claude Code never compacts by itself, and `/compact` stays a command for the
         // host's markers: `DISABLE_COMPACT` would turn the marker line into model text.
@@ -888,7 +904,10 @@ pub(crate) mod tests {
             pid: 4100,
             start: "boot:77".into(),
             group: 4000,
+            #[cfg(unix)]
             uid: 501,
+            #[cfg(windows)]
+            uid: "S-1-5-21-1-2-3-1000".into(),
         };
         record_launch(dir.path(), &recorded).unwrap();
         assert_eq!(earlier_launch(dir.path()).unwrap(), Some(recorded));
@@ -1102,6 +1121,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn the_executable_must_report_a_supported_version_and_exit_successfully() {
         let folder = tempfile::tempdir().unwrap();
         for (line, status, accepted) in [

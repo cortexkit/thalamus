@@ -46,10 +46,7 @@ fn spec() -> crate::holder::LaunchSpec {
     crate::holder::LaunchSpec {
         host_id: "vault-proof".into(),
         kind: "test".into(),
-        program: "/bin/sleep".into(),
-        args: vec!["600".into()],
-        env_clear: true,
-        ..Default::default()
+        ..crate::tests::sleeper_spec(600)
     }
 }
 

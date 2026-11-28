@@ -834,6 +834,7 @@ impl AttachmentWriter {
     }
 
     #[cfg(all(test, feature = "test-support"))]
+    #[cfg(unix)]
     pub(crate) async fn close_stdin_for_test(&mut self) -> Result<u64, ClientError> {
         let id = self.next_id;
         self.next_id += 1;

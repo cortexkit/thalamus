@@ -1,8 +1,12 @@
 //! The relay against the stand-in vault: the switch's two states, the channel's guards,
 //! each plugin's share, pass-through, the shared watches and restarts.
 
+#[cfg(unix)]
 use super::server::{NOT_FOUND, REPORT_NOT_FOUND, STATUS_NOT_FOUND};
-use super::stand_in::{self, StandIn, NOTICES, ROWS, SHARES, USAGE};
+use super::stand_in::{self, StandIn, SHARES};
+#[cfg(unix)]
+use super::stand_in::{NOTICES, ROWS, USAGE};
+#[cfg(unix)]
 use super::vault::{End, Service};
 use super::*;
 use serde_json::{json, Value};

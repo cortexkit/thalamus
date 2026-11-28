@@ -34,6 +34,7 @@ pub(crate) struct Upgrade {
 }
 
 impl Upgrade {
+    #[cfg(any(unix, test))]
     pub(crate) fn raise(&self) {
         self.state.send_if_modified(|state| {
             if state.reconnecting {
@@ -45,10 +46,12 @@ impl Upgrade {
         });
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn clear(&self) {
         self.state.send_modify(|state| state.reconnecting = false);
     }
 
+    #[cfg(unix)]
     pub(crate) fn stop(&self) {
         self.state.send_modify(|state| state.stopping = true);
     }

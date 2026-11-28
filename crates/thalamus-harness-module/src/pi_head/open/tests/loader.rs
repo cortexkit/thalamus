@@ -19,7 +19,7 @@ async fn plugin_loader_pi_registrations_can_bootstrap_before_holder_adoption() {
     std::fs::write(version.join("index.ts"), "export default {};").unwrap();
     endpoint.configure_loader(&version, &version, &f.health);
     let (status, reply) = endpoint
-        .exchange_held_headers(
+        .exchange_held_protocol(
             &hash,
             "demo",
             "/pi/registrations",
@@ -56,7 +56,7 @@ async fn plugin_loader_pi_registrations_and_metadata_follow_the_held_head() {
     ];
     let (status, registrations) = f
         .endpoint
-        .exchange_held_headers(&hash, "demo", "/pi/registrations", &headers, json!({}))
+        .exchange_held_protocol(&hash, "demo", "/pi/registrations", &headers, json!({}))
         .await;
     assert_eq!(status, StatusCode::OK, "{registrations}");
     assert_eq!(registrations["sessions"].as_array().unwrap().len(), 1);

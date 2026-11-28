@@ -556,6 +556,7 @@ pub(crate) fn open_runner(
     if let Some(config) = opencode2_config {
         runner.configure_opencode2_fork_tools(config);
     }
+    #[cfg(unix)]
     if let Some((host, config)) = &pi {
         let rows = runner.seed_pi_session_files(host)?;
         runner.set_fork_tools_on(crate::pi_head::HARNESS, config.fork_tools);
@@ -647,6 +648,7 @@ struct Pi {
 /// Start the holder-facing Pi attach endpoint for `host`, and then the heads listed
 /// with `pi-head add`, which attach through their holders. Plans for attaching heads
 /// come from core, reached through the daemon under this module's attested identity.
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn start_pi(
     runner: &Arc<crate::runner::Runner>,
@@ -705,6 +707,41 @@ async fn start_pi(
         config.idle_stop_minutes,
     );
     Ok(Pi { hosted, endpoint })
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+async fn start_pi(
+    runner: &Arc<crate::runner::Runner>,
+    host: Arc<crate::pi_head::PiHeadHost>,
+    config: crate::config::PiConfig,
+    root: &std::path::Path,
+    health: &Arc<Health>,
+    _connection_file_path: &std::path::Path,
+    _nonce: Option<&subc_os::LaunchNonce>,
+    vault: Option<crate::vault_relay::HostVault>,
+    generation: u64,
+    compat: Arc<crate::holder::compat::Compat>,
+    secrets: crate::module_secrets::Secrets,
+) -> Result<Pi, Error> {
+    #[cfg(test)]
+    startup_compat_tests::received(root, "pi", &compat);
+    crate::pi_hosted::start(
+        root.to_path_buf(),
+        secrets,
+        config.hosted_heads,
+        host,
+        vault,
+        generation,
+        compat,
+        std::sync::Weak::new(),
+        health.clone(),
+        Arc::downgrade(runner),
+        config.drain_max_minutes,
+        config.sessions_max,
+        config.idle_stop_minutes,
+    )
+    .map(|never| match never {})
 }
 
 /// What this build serves of the hosts earlier instances left under holders in the module
@@ -1565,7 +1602,10 @@ async fn run_inner(
     if let Some(hosted) = take_pi() {
         match row {
             crate::drain::Row::KeepHosts => hosted.let_go(),
+            #[cfg(unix)]
             crate::drain::Row::StopHosts => drop(hosted),
+            #[cfg(windows)]
+            crate::drain::Row::StopHosts => match hosted {},
         }
     }
     // The observations not yet sent to routing, the run endings sealing stored among
@@ -1631,6 +1671,13 @@ async fn start_claude_code(
     host: Arc<crate::claude_code::host::ClaudeCodeHost>,
     resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
 ) -> Result<ClaudeCode, Error> {
+    if cfg!(windows) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            crate::claude_code::UNSUPPORTED,
+        )
+        .into());
+    }
     use crate::claude_code::{gateway, mcp};
     let server = mcp::Server::new();
     let tools = mcp::listen(server.clone()).await?;

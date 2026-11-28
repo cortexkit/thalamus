@@ -7,20 +7,10 @@ use std::{
     io::{self, Read, Write},
     os::windows::ffi::OsStrExt,
     path::Path,
-    ptr,
     time::Duration,
 };
-use tokio::{
-    net::windows::named_pipe::{NamedPipeServer, ServerOptions},
-    time::Instant,
-};
-use windows_sys::Win32::{
-    Foundation::{LocalFree, ERROR_ACCESS_DENIED},
-    Security::{
-        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    },
-};
+use tokio::{net::windows::named_pipe::NamedPipeServer, time::Instant};
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 
 const SALT_FILE: &str = ".vault-relay-pipe-salt";
 const CLAIM_FOR: Duration = Duration::from_secs(2);
@@ -28,7 +18,6 @@ const CLAIM_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(super) struct Endpoint {
     pub name: String,
-    sid: String,
 }
 
 impl Endpoint {
@@ -54,28 +43,11 @@ impl Endpoint {
                 r"\\.\pipe\thalamus-harness-vault-relay-{:x}",
                 hash.finalize()
             ),
-            sid,
         })
     }
 
     pub fn create(&self, first: bool) -> io::Result<NamedPipeServer> {
-        let descriptor = OwnerDescriptor::new(&self.sid)?;
-        let mut attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: 0,
-        };
-        // SAFETY: the attributes and their LocalAlloc descriptor stay live for the
-        // creation call; the kernel copies them. No handle is inherited.
-        unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(first)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(
-                    &self.name,
-                    (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
-                )
-        }
+        thalamus_harness::windows_pipe::create_owner_pipe(self.name.as_ref(), first)
     }
 
     pub async fn claim(&self) -> io::Result<NamedPipeServer> {
@@ -135,40 +107,6 @@ fn read_salt(path: &Path) -> io::Result<[u8; 32]> {
         ));
     }
     Ok(salt)
-}
-
-struct OwnerDescriptor(PSECURITY_DESCRIPTOR);
-
-impl OwnerDescriptor {
-    fn new(sid: &str) -> io::Result<Self> {
-        // The pipe's access control list grants access only to the token user's security
-        // identifier (SID), not to groups from that token or other accounts.
-        let sddl: Vec<_> = format!("D:P(A;;GA;;;{sid})")
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let mut descriptor = ptr::null_mut();
-        // SAFETY: SDDL is NUL-terminated and the output pointer is writable.
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(descriptor))
-    }
-}
-
-impl Drop for OwnerDescriptor {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor was allocated by the SDDL conversion and is owned here.
-        unsafe { LocalFree(self.0) };
-    }
 }
 
 #[cfg(test)]

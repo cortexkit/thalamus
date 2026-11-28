@@ -158,6 +158,7 @@ fn measured(expectations: BTreeMap<String, Expectation>) -> BTreeMap<String, Dig
 /// [`expected`] for the hosted heads of a person whose home folder is `home`, run by a
 /// build of `commit`.
 #[cfg(test)]
+#[cfg(unix)]
 pub(crate) fn expected_with(
     root: &Path,
     config: &crate::config::LaunchConfig,

@@ -36,8 +36,7 @@ pub(super) fn decoded(name: &'static str, bytes: usize) {
 }
 
 fn cpu_us() -> u64 {
-    let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
-    at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
+    crate::tests::process_cpu_us()
 }
 
 pub(super) struct WorkCost(&'static str, u64);

@@ -16,7 +16,12 @@ fn plugin_loader_version_is_measured_once_and_off_answers_are_unchanged() {
     assert!(version.starts_with("sha256:"));
     assert_eq!(
         reply.1["plugin"]["entry"],
-        dir.path().join("index.ts").to_str().unwrap()
+        dir.path()
+            .join("index.ts")
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
     );
     std::fs::write(dir.path().join("index.ts"), "different").unwrap();
     assert_eq!(

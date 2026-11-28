@@ -307,7 +307,7 @@ async fn module_starts_after_rollback_and_saves_the_new_legacy_deployment() {
 
     fs::copy(&backup, &deployment).unwrap();
     let mut restored: serde_json::Value = serde_json::from_slice(&previous_backup).unwrap();
-    let hosted = serde_json::json!({"pi": "/card/pi", "node": "/card/node"});
+    let hosted = serde_json::json!({"pi": crate::tests::absolute_path("/card/pi"), "node": crate::tests::absolute_path("/card/node")});
     restored["pi"]["hosted_heads"] = hosted.clone();
     restored["carry_containment"] = serde_json::json!(true);
     let restored_bytes = serde_json::to_vec(&restored).unwrap();
@@ -417,4 +417,48 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
         assert!(!root.join(crate::config::converter::BACKUP_NAME).exists());
         assert!(!root.join("host-supervisor").exists());
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_hosted_pi_start_is_refused_and_reported_in_health() {
+    let fixture = crate::runner::stand_in::fixture();
+    let root = fixture._dir.path();
+    let host = Arc::new(crate::pi_head::PiHeadHost::new(fixture.ledger.clone()).unwrap());
+    let config = crate::config::PiConfig {
+        hosted_heads: Some(crate::config::HostedHeadsConfig {
+            pi: root.join("pi.exe"),
+            node: root.join("node.exe"),
+            loader: Some(root.join("loader")),
+            env: Default::default(),
+            cache_policy: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    let health = Arc::new(Health::default());
+    let result = start_pi(
+        &fixture.runner,
+        host,
+        config,
+        root,
+        &health,
+        &root.join("daemon.json"),
+        None,
+        None,
+        1,
+        Arc::new(crate::holder::compat::Compat::this_build()),
+        crate::module_secrets::Secrets::stand_in(),
+    )
+    .await;
+    let error = result
+        .err()
+        .expect("the Windows launcher must refuse to start");
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+    let reason = "Hosted Pi is not supported on Windows yet";
+    assert_eq!(error.to_string(), reason);
+    assert_eq!(health.host_error("pi").as_deref(), Some(reason));
+    assert!(!root.join("holders").exists());
 }

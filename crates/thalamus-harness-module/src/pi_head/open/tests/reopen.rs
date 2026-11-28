@@ -20,7 +20,7 @@ fn given_now(f: &Fixture) -> Vec<String> {
 async fn adopted_on_journal(f: &Fixture) -> (crate::runner::Binding, Value, String) {
     let file = f._dir.path().join("pi-one.jsonl");
     let header = json!({"type": "session", "version": 3, "id": "pi-one",
-        "timestamp": "2026-11-07T10:00:00.000Z", "cwd": "/project"});
+        "timestamp": "2026-11-07T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")});
     std::fs::write(&file, format!("{header}\n")).unwrap();
     let token = launch_for_file(f, &file);
     let mut body = payload("pi-one");

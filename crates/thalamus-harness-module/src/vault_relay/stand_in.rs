@@ -84,6 +84,7 @@ pub(crate) const USAGE: &str = r#"{"completeProviders":["claude","codex"],"resul
 
 enum Pushed {
     Notice(Vec<u8>),
+    #[cfg(unix)]
     End(End),
 }
 
@@ -133,6 +134,7 @@ impl StandIn {
     }
 
     /// Answer every request as a daemon that can't be reached would.
+    #[cfg(unix)]
     pub(crate) fn set_unreachable(&self, unreachable: bool) {
         self.unreachable.store(unreachable, Ordering::SeqCst);
     }
@@ -161,6 +163,7 @@ impl StandIn {
     }
 
     /// End every open watch of `service` with `end`.
+    #[cfg(unix)]
     pub(crate) fn end_watches(&self, service: Service, end: End) {
         let mut watches = self.watches.lock().unwrap();
         for watch in watches.iter().filter(|watch| watch.service == service) {
@@ -256,6 +259,7 @@ impl Stream for StandInStream {
         }
         match self.events.recv().await {
             Some(Pushed::Notice(body)) => Some(body),
+            #[cfg(unix)]
             Some(Pushed::End(end)) => {
                 self.end = Some(end);
                 None

@@ -9,9 +9,13 @@ fn facts(plugin: &str) -> Value {
 }
 
 fn record(facts: &Value) -> HolderRecord {
+    #[cfg(unix)]
+    let owner = 0;
+    #[cfg(windows)]
+    let owner = "S-1-5-21-1-2-3-1000";
     serde_json::from_value(json!({
         "version":1, "host_id":"opencode2", "holder":{
-            "identity":{"pid":4242,"start":"boot:1","group":4242,"uid":0},
+            "identity":{"pid":4242,"start":"boot:1","group":4242,"uid":owner},
             "exe_digest":"holder", "protocol":crate::holder::protocol::HOLDER_PROTOCOL},
         "control_endpoint":"127.0.0.1:1", "pin":"/pin",
         "launch_digest":crate::holder::digest::launch_digest(facts),

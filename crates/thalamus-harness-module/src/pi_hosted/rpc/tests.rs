@@ -283,6 +283,7 @@ impl PiRpc {
         self.ended();
     }
     #[cfg(feature = "test-support")]
+    #[cfg(unix)]
     pub(crate) async fn close_held_stdin_for_test(&self) {
         self.held
             .get()

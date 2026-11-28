@@ -1152,6 +1152,7 @@ impl Relay {
 
     /// The shared state, for tests.
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.shared
     }
@@ -1170,6 +1171,7 @@ impl Drop for Relay {
 
 #[cfg(test)]
 impl Shared {
+    #[cfg(unix)]
     pub(crate) fn watching(&self, service: Service) -> usize {
         match service {
             Service::Claustrum => self.auth.watching(),

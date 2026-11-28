@@ -423,8 +423,7 @@ fn a_session_recorded_with_host_text_rules_reads_without_image_notes() {
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let image = json!({"type": "image", "source": {"type": "base64",
         "media_type": "image/png", "data": "iVBORw0KGgo="}});
-    let saved = folder.join("tmp/claude-999/-work-project/s/images/1.png");
-    let note = json!({"type": "text", "text": format!("[Image: source: {}]", saved.display())});
+    let note = json!({"type": "text", "text": format!("[Image: source: {}/tmp/claude-999/-work-project/s/images/1.png]", folder.display())});
     let said = json!({"type": "text", "text": "What is in this photo?"});
     let first = json!({"role": "user", "content": "first"});
     let answer = json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]});

@@ -1,62 +1,13 @@
 use super::*;
-use std::os::windows::io::AsRawHandle;
+use thalamus_harness::test_support::assert_owner_only_pipe;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::ClientOptions,
 };
-use windows_sys::Win32::Security::{
-    Authorization::{ConvertStringSidToSidW, GetSecurityInfo, SE_KERNEL_OBJECT},
-    EqualSid, GetAce, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION,
-};
-
 fn private_root(parent: &Path, name: &str) -> std::path::PathBuf {
     let root = parent.join(name);
     broca_owner_only::create_dir(&root).unwrap();
     root
-}
-
-fn assert_owner_only(pipe: &NamedPipeServer, sid: &str) {
-    let (mut acl, mut descriptor) = (ptr::null_mut::<ACL>(), ptr::null_mut());
-    // SAFETY: the pipe remains open, and both output pointers address writable storage.
-    let status = unsafe {
-        GetSecurityInfo(
-            pipe.as_raw_handle(),
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut acl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    assert_eq!(status, 0);
-    let _descriptor = OwnerDescriptor(descriptor);
-    assert!(!acl.is_null());
-    // SAFETY: the DACL is part of the descriptor returned by GetSecurityInfo.
-    assert_eq!(unsafe { (*acl).AceCount }, 1);
-    let mut ace = ptr::null_mut();
-    // SAFETY: the DACL contains one entry and `ace` is a writable output pointer.
-    assert_ne!(unsafe { GetAce(acl, 0, &mut ace) }, 0);
-    let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
-    // SAFETY: the ACE's header is present regardless of its kind.
-    assert_eq!(
-        unsafe { (*ace).Header.AceType },
-        0,
-        "expected ACCESS_ALLOWED_ACE_TYPE"
-    );
-    let mut expected = ptr::null_mut();
-    let wide: Vec<_> = sid.encode_utf16().chain([0]).collect();
-    // SAFETY: the SID string is NUL-terminated and the output pointer is writable.
-    assert_ne!(
-        unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut expected) },
-        0
-    );
-    let _expected = OwnerDescriptor(expected);
-    // SAFETY: this is an access-allowed ACE; SidStart is the start of its SID.
-    let actual = unsafe { ptr::addr_of_mut!((*ace).SidStart).cast() };
-    // SAFETY: both SIDs live until the comparison returns.
-    assert_ne!(unsafe { EqualSid(actual, expected) }, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -65,9 +16,9 @@ async fn pipe_instances_grant_only_the_owner_and_the_first_claim_is_exclusive() 
     let data = private_root(dir.path(), "data");
     let endpoint = Endpoint::new(&data).unwrap();
     let first = endpoint.claim().await.unwrap();
-    assert_owner_only(&first, &endpoint.sid);
+    assert_owner_only_pipe(&first);
     let next = endpoint.create(false).unwrap();
-    assert_owner_only(&next, &endpoint.sid);
+    assert_owner_only_pipe(&next);
 
     let contender = Endpoint::new(&data).unwrap();
     assert_eq!(contender.name, endpoint.name);

@@ -137,6 +137,7 @@ fn tool_refused_at_step_limit() -> Value {
 }
 
 impl Endpoint {
+    #[cfg(any(unix, test))]
     pub(crate) fn configure_loader(
         &self,
         loader: &std::path::Path,
@@ -352,11 +353,38 @@ impl Endpoint {
     /// launch as any attach is; any other request must name a session bound to that Pi. A
     /// long poll comes as a `GET` whose question is its query, with a null body.
     pub async fn exchange_held(&self, hash: &str, path: &str, value: Value) -> (StatusCode, Value) {
+        #[cfg(test)]
+        return self
+            .exchange_held_protocol(hash, hash, path, &[], value)
+            .await;
+        #[cfg(not(test))]
         self.exchange_held_headers(hash, hash, path, &[], value)
             .await
     }
 
     pub(crate) async fn exchange_held_headers(
+        &self,
+        hash: &str,
+        head: &str,
+        path: &str,
+        headers: &[(String, String)],
+        value: Value,
+    ) -> (StatusCode, Value) {
+        #[cfg(not(unix))]
+        if cfg!(not(unix)) {
+            return (
+                StatusCode::NOT_IMPLEMENTED,
+                json!({
+                    "error": "host_platform_unsupported",
+                    "message": crate::pi_hosted::UNSUPPORTED,
+                }),
+            );
+        }
+        self.exchange_held_protocol(hash, head, path, headers, value)
+            .await
+    }
+
+    async fn exchange_held_protocol(
         &self,
         hash: &str,
         head: &str,

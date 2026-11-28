@@ -110,7 +110,8 @@ impl Rig {
         }
         let reference = binding.session_ref().unwrap();
         let root = module_root(dir.path());
-        let host = crate::claude_code::host::ClaudeCodeHost::new(f.ledger.clone(), config(), &root);
+        let host =
+            crate::claude_code::host::ClaudeCodeHost::synthetic(f.ledger.clone(), config(), &root);
         let open_id = uuid::Uuid::new_v4();
         // A session the host ran before: its folder exists, so launching it (as after a
         // module restart) asks nothing of the Claude Code executable.
@@ -216,7 +217,7 @@ impl Rig {
     /// up again, knowing nothing of what the ones before read.
     async fn restart(&mut self) {
         self.host.shutdown().await;
-        let host = crate::claude_code::host::ClaudeCodeHost::new(
+        let host = crate::claude_code::host::ClaudeCodeHost::synthetic(
             self._f.ledger.clone(),
             config(),
             &self.root(),
@@ -241,7 +242,7 @@ impl Rig {
     /// session expired.
     async fn restart_without_the_session(&mut self) {
         self.host.shutdown().await;
-        let host = crate::claude_code::host::ClaudeCodeHost::new(
+        let host = crate::claude_code::host::ClaudeCodeHost::synthetic(
             self._f.ledger.clone(),
             config(),
             &self.root(),

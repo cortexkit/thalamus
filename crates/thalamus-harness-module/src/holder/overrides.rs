@@ -49,12 +49,15 @@ pub const VARIABLE: &str = "THALAMUS_TEST_HOLDER_OVERRIDE";
 pub struct Override {
     #[cfg(all(feature = "test-support", debug_assertions))]
     #[serde(default)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub host_request_recorder: Option<PathBuf>,
     #[cfg(all(feature = "test-support", debug_assertions))]
     #[serde(default)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub instance_grant_witness: Option<PathBuf>,
     #[cfg(all(feature = "test-support", debug_assertions))]
     #[serde(default)]
+    #[cfg_attr(windows, allow(dead_code))]
     pub evidence_arming: Option<String>,
     #[serde(default)]
     pub pause_at: Option<String>,

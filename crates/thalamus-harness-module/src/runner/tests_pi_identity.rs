@@ -224,14 +224,17 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
         .launch("key", &launch, None)
         .await
         .unwrap_err();
+    #[cfg(unix)]
     assert_eq!(refused["error"], "resume_unsupported");
+    #[cfg(windows)]
+    assert_eq!(refused["error"], "host_platform_unsupported");
     // Restart recovery treats it as final: it parks the session and ends the runs the
     // restart cut off, rather than retrying while every operation waits for it.
     assert!(crate::runner::recovery::Failure::refusal(&refused).permanent);
     assert!(!runner.hosts.contains_key("opencode"));
 
-    // A new session has no native id yet. It can be retried once a supervisor is configured.
-    // A tool-free request is also valid for a send-started Pi.
+    // A new session has no native id yet. Unix can retry once a supervisor is configured;
+    // Windows cannot run the supervisor. A tool-free request is valid for a send-started Pi.
     #[cfg(unix)]
     let send = br#"{"method":"session.send","params":{"send_id":"first","prompt":"start a session","tools":[]}}"#.as_slice();
     #[cfg(not(unix))]
@@ -239,11 +242,12 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
         br#"{"method":"session.send","params":{"send_id":"first","prompt":"start a session"}}"#
             .as_slice();
     let refused = runner.dispatch(&binding, send).await.unwrap_err();
-    assert_eq!(refused.code, "transient", "{refused:?}");
-    assert_eq!(
-        refused.detail.unwrap()["host_error"],
-        "pi_sessions_not_configured"
-    );
+    #[cfg(unix)]
+    let (code, reason) = ("transient", "pi_sessions_not_configured");
+    #[cfg(windows)]
+    let (code, reason) = ("host_unavailable", "host_platform_unsupported");
+    assert_eq!(refused.code, code, "{refused:?}");
+    assert_eq!(refused.detail.unwrap()["host_error"], reason);
     assert!(runner.session(&launch.session_ref).unwrap().is_none());
 }
 

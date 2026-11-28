@@ -109,6 +109,7 @@ impl Runner {
         })
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) fn seed_pi_session_files(
         &self,
         host: &crate::pi_head::PiHeadHost,
@@ -812,6 +813,7 @@ impl Runner {
 
     /// A scheduling hint only. The claim can lose to a send; the guarded park
     /// checks quiescence again before it stops anything.
+    #[cfg(unix)]
     pub(crate) fn room_idle_since(
         &self,
         reference: &str,
@@ -832,6 +834,7 @@ impl Runner {
         Some(self.quiet_since(reference, session.last_activity))
     }
 
+    #[cfg(unix)]
     fn serves_generation(&self, session: &SessionRecord, generation: &str) -> bool {
         session.host.as_ref().is_some_and(|handle| {
             self.host_for(session)
@@ -841,6 +844,7 @@ impl Runner {
 
     /// Order a room claim against a send on the same session. No caller-supplied
     /// snapshot can authorize stopping a replacement process.
+    #[cfg(unix)]
     pub(crate) async fn park_host_generation(
         &self,
         reference: &str,
@@ -851,6 +855,7 @@ impl Runner {
             .await
     }
 
+    #[cfg(unix)]
     pub(crate) async fn park_idle_host_generation(
         &self,
         reference: &str,

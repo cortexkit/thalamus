@@ -1,7 +1,9 @@
 #[tokio::test]
 async fn plugin_loader_oc2_registrations_restore_only_live_location_tools_and_allowed() {
-    let f = request_fixture(json!({})).await;
-    let reference = owner().session_ref().unwrap();
+    let mut caller = owner();
+    caller.set_folder(crate::tests::absolute_path("/tmp/project").to_str().unwrap());
+    let f = request_fixture_for(&caller, json!({})).await;
+    let reference = caller.session_ref().unwrap();
     let mut record = f.runner.session(&reference).unwrap().unwrap();
     // The stand-in host does not freeze native tool definitions as OpenCode does.
     record.launch.no_tools = false;
@@ -64,7 +66,7 @@ async fn plugin_loader_oc2_registrations_restore_only_live_location_tools_and_al
         .exchange(
             endpoint.token(),
             REGISTRATIONS,
-            json!({"location":"/unrelated"}),
+            json!({"location":crate::tests::absolute_path("/unrelated")}),
         )
         .await;
     assert_eq!(elsewhere["sessions"], json!([]));

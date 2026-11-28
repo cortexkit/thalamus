@@ -2,7 +2,9 @@
 //! Attachments to someone else's endpoint do not grant this module kill authority.
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(all(test, target_os = "linux"))]
@@ -17,6 +19,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +57,7 @@ const RECORD_PREFIX: &str = "opencode-host-";
 const RECORD_SCHEMA: u32 = 2;
 const STARTUP_LOG_FILE: &str = "server.log";
 /// The previous server's log, kept across one relaunch.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PREVIOUS_LOG_FILE: &str = "server.log.previous";
 
 #[derive(Clone)]
@@ -124,6 +128,7 @@ pub struct LoginOutcome {
 }
 
 /// How long one unattended login may take before the launch is refused.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const LOGIN_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -915,6 +920,7 @@ const LOGINS_DONE: &str = "logins-done.json";
 /// gone, its enrollment not approved yet) leaves only that provider unusable, so it
 /// doesn't stop the host, which may serve many sessions; it is tried again at the next
 /// start. Only being unable to run logins at all refuses the launch.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn login(
     executable: &Path,
     state_dir: &Path,
@@ -1092,6 +1098,7 @@ pub fn recorded_login_outcomes(state_dir: &Path) -> Vec<LoginOutcome> {
 
 /// The `plugin` entries for the host's own plugins, in the order OpenCode loads them: the
 /// vault accessor first, when the host has one, then `config.plugins`.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn host_plugin_entries(config: &HostConfig) -> Result<Vec<serde_json::Value>, HostError> {
     config
         .vault_accessor
@@ -1106,6 +1113,7 @@ fn host_plugin_entries(config: &HostConfig) -> Result<Vec<serde_json::Value>, Ho
 /// single spaces. The configured logins run unattended (stdin closed, no browser), so
 /// they connect the plugin to accounts it keeps elsewhere and print no secret: only
 /// which accounts they connect, or why they refused.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn login_output(path: &Path) -> String {
     let text = fs::read(path).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
@@ -1133,6 +1141,7 @@ impl Drop for ConnectionTask {
     }
 }
 
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn random_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -1171,6 +1180,7 @@ pub fn file_uri(path: &Path) -> Result<String, HostError> {
     Ok(format!("file://{encoded}"))
 }
 
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn disable_automations(settings: &mut serde_json::Value, version: &str) {
     settings["experimental"] = serde_json::json!({"automations": false});
     // OpenCode 2.4 defaults automations on and ignores the old switch. Earlier versions
@@ -1183,6 +1193,7 @@ fn disable_automations(settings: &mut serde_json::Value, version: &str) {
 /// The private configuration file for one launch. It takes the legacy keys (`plugin`,
 /// `provider`, `model`, `enabled_providers`), which OpenCode 2 migrates, and `compaction`
 /// and `plugins`, its switches for host compaction and built-ins.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn launch_settings(
     bridge: Option<&BridgeLaunch>,
     version: &str,
@@ -1438,6 +1449,7 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
         .env("SHELL", "/bin/sh");
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn plugin_environment(command: &mut std::process::Command, config: &HostConfig) {
     for (name, value) in &config.env {
         match name.as_str() {
@@ -1520,14 +1532,14 @@ pub async fn prepare_held(
     {
         let _ = (
             config,
-            probed,
+            probed.version,
             bridge,
             resume,
             plugin_dir,
             accessor_dir,
             before_database,
         );
-        return Err(HostError::UnsupportedPlatform);
+        Err(HostError::UnsupportedPlatform)
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tokio::task::spawn_blocking(move || {
@@ -1688,6 +1700,7 @@ where
 
 /// The server's configuration file, without its instructions: [`launch_settings`], with the
 /// host's own plugins ([`host_plugin_entries`]) loaded before the bridge.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn server_settings(
     config: &HostConfig,
     bridge: Option<&BridgeLaunch>,
@@ -1707,6 +1720,7 @@ fn server_settings(
 
 /// The longest bridge token the pipe accepts. POSIX guarantees a pipe buffers at least
 /// PIPE_BUF (512) bytes, so a token this short is written in full before the child exists.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_BRIDGE_TOKEN: usize = 512;
 
 /// Hands the bridge token to OpenCode through an inherited pipe instead of its environment.
@@ -1767,8 +1781,10 @@ fn prepare_spawn_mode(
 ) -> Result<HostHandle, HostError> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (config, probed, bridge, resume);
-        return Err(HostError::UnsupportedPlatform);
+        let _ = (config, probed.version, bridge, resume);
+        #[cfg(test)]
+        let _ = initial_reader;
+        Err(HostError::UnsupportedPlatform)
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

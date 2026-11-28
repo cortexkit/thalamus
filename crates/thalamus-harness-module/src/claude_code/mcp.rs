@@ -446,6 +446,7 @@ impl Server {
 
     /// For tests: whether the server serves a session under `token`.
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn admits(&self, token: &str) -> bool {
         self.admitted(token).is_some()
     }

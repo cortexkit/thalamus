@@ -2073,6 +2073,10 @@ mod tests {
     }
 
     async fn request_fixture(fields: Value) -> Fixture {
+        request_fixture_for(&owner(), fields).await
+    }
+
+    async fn request_fixture_for(caller: &crate::runner::Binding, fields: Value) -> Fixture {
         let f = fixture();
         f.provider
             .texts
@@ -2089,9 +2093,10 @@ mod tests {
         send.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        f.call(&owner(), "session.send", send).await.unwrap();
-        f.handover_finished(&owner().session_ref().unwrap()).await;
-        f.observe(&owner().session_ref().unwrap()).await;
+        f.call(caller, "session.send", send).await.unwrap();
+        let reference = caller.session_ref().unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
         f
     }
 

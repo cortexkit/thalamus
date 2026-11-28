@@ -184,14 +184,14 @@ async fn a_listed_pi_head_is_quiescent_after_late_tool_controls() {
     let reference = owner.session_ref().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("session.jsonl");
-    let header = json!({"type":"session","version":3,"id":session,"cwd":"/project"});
+    let header = json!({"type":"session","version":3,"id":session,"cwd":crate::tests::absolute_path("/project")});
     std::fs::write(&file, format!("{header}\n")).unwrap();
     let pi = crate::pi_hosted::rpc::tests::FakePi::start();
     let launch = "late-controls-head";
     let _attach = open_tests::host(&fixture).host_pi(launch, file.clone(), pi.rpc.clone());
     let (status, opened) = fixture.endpoint.exchange(open_tests::boot(&fixture), PI_OPEN, json!({
         "protocol_version":4,"request_id":uuid::Uuid::new_v4(),"session_id":session,
-        "session_file":file,"cwd":"/project","launch":launch,"pi_version":crate::pi_head::open::SUPPORTED_PI_VERSIONS[0],
+        "session_file":file,"cwd":crate::tests::absolute_path("/project"),"launch":launch,"pi_version":crate::pi_head::open::SUPPORTED_PI_VERSIONS[0],
         "model":{"provider":"test","id":"pi-model","context_window":1000,"max_output_tokens":200},
     })).await;
     assert_eq!(status.as_u16(), 200, "{opened}");

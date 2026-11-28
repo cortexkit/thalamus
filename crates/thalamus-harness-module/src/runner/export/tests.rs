@@ -55,9 +55,10 @@ fn rows(harness: &str, sends: &[SendRecord], gone: &str) -> Vec<Value> {
 
 #[test]
 fn the_import_folder_is_broca_s_under_the_data_home() {
+    let home = crate::tests::absolute_path("/data");
     assert_eq!(
-        import_folder_in("/data").unwrap(),
-        Path::new("/data/cortexkit/broca/import-sources")
+        import_folder_in(home.to_str().unwrap()).unwrap(),
+        crate::tests::absolute_path("/data/cortexkit/broca/import-sources")
     );
     // A relative home would put the file where Broca never looks.
     assert!(import_folder_in("relative/share").is_err());

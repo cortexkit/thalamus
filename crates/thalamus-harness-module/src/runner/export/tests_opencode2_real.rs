@@ -507,11 +507,8 @@ async fn real_opencode2_head_exports_for_broca() {
     );
     // All files are owner-only, and nothing else of the session's is left.
     let calls_path = path.with_file_name(format!("{stem}.calls.json"));
-    #[cfg(unix)]
     for file in [&path, &side, &calls_path] {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{}: {mode:o}", file.display());
+        crate::tests::assert_private_file(file);
     }
     let mut left = written(session);
     left.sort();

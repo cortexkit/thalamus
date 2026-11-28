@@ -20,6 +20,9 @@ pub mod tool_names;
 /// The harness name Claude Code sessions carry on the wire and in the store.
 pub const HARNESS: &str = "claude-code";
 
+/// The owned Claude Code launcher is not yet available on Windows.
+pub(crate) const UNSUPPORTED: &str = "Claude Code hosting is not supported on Windows yet";
+
 /// The `claude_code` section of the module's configuration file.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,7 +92,7 @@ mod tests {
     #[test]
     fn a_configuration_naming_an_unsupported_version_is_refused() {
         let config = |version: &str| Config {
-            executable: "/opt/claude".into(),
+            executable: crate::tests::absolute_path("/opt/claude"),
             version: version.into(),
             plugin: None,
             fork_tools: false,
@@ -116,8 +119,7 @@ mod tests {
         let empty = root.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         let load = |plugin: Option<&str>| {
-            let mut section =
-                serde_json::json!({"executable": "/opt/claude", "version": "2.1.331"});
+            let mut section = serde_json::json!({"executable": crate::tests::absolute_path("/opt/claude"), "version": "2.1.331"});
             if let Some(plugin) = plugin {
                 section["plugin"] = plugin.into();
             }

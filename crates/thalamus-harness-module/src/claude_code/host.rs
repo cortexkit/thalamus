@@ -64,7 +64,7 @@ use bookkeeping::apply;
 use lifecycle::WriteError;
 #[cfg(test)]
 pub(crate) use lifecycle::RELAUNCH_PAUSES;
-#[cfg(test)]
+#[cfg(all(unix, test))]
 use lifecycle::{install, register_launch, Registration, HELD_TEARDOWNS};
 
 /// The encoding recorded with a Claude Code landing: the receipt's message id is the id of
@@ -432,6 +432,7 @@ struct TurnEnd {
 struct Live {
     /// `None` once closed: by a stop, or after a write that didn't finish.
     stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
+    #[cfg(unix)]
     owned: thalamus_harness::process_identity::OwnedProcess,
     exited: tokio::sync::watch::Receiver<bool>,
     /// The process's start count.
@@ -931,6 +932,8 @@ pub struct ClaudeCodeHost {
     tools: RwLock<Option<Tools>>,
     runner: OnceLock<Weak<Runner>>,
     version_checked: tokio::sync::Mutex<bool>,
+    #[cfg(all(windows, test))]
+    synthetic: AtomicBool,
     sessions: Mutex<sessions::Sessions>,
     closing: AtomicBool,
     /// [`CLAUDE_CODE_BARRIER`], which tests shorten.
@@ -962,6 +965,8 @@ impl ClaudeCodeHost {
             tools: RwLock::new(None),
             runner: OnceLock::new(),
             version_checked: tokio::sync::Mutex::new(false),
+            #[cfg(all(windows, test))]
+            synthetic: AtomicBool::new(false),
             sessions: Mutex::default(),
             closing: AtomicBool::new(false),
             barrier_bound: Mutex::new(CLAUDE_CODE_BARRIER),
@@ -996,10 +1001,34 @@ impl ClaudeCodeHost {
         }
     }
 
+    fn launch_platform_supported(&self) -> bool {
+        #[cfg(all(windows, test))]
+        if self.synthetic.load(Ordering::Relaxed) {
+            return true;
+        }
+        !cfg!(windows)
+    }
+
+    /// Build a host for tests that supply journal and process events instead of launching Claude Code.
+    #[cfg(test)]
+    pub(crate) fn synthetic(
+        ledger: SharedLedger,
+        config: super::Config,
+        root: &std::path::Path,
+    ) -> Arc<Self> {
+        let host = Self::new(ledger, config, root);
+        #[cfg(windows)]
+        host.synthetic.store(true, Ordering::Relaxed);
+        host
+    }
+
     /// The module's health, which reports Degraded, naming the session, while a done
     /// session's read acknowledgement is overdue (or the roots file can't be read). It is
     /// looked at now and every [`BILLING_CHECK`] while the host lives.
     pub fn set_health(&self, health: Arc<crate::health::Health>) {
+        if !self.launch_platform_supported() {
+            health.host_for(super::HARNESS, Some(super::UNSUPPORTED.into()));
+        }
         let _ = self.health.set(health);
         self.report_billing();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -2806,12 +2835,14 @@ impl ClaudeCodeHost {
 
     /// Kill the Claude Code process of the session the runner names `session_ref`, as a
     /// crash of Claude Code would end it.
+    #[cfg(unix)]
     pub(crate) fn kill_process(&self, session_ref: &str) {
         let session = self
             .by_reference(session_ref)
             .expect("the session is hosted");
         let live = session.running().expect("Claude Code runs");
-        process::signal(&live.owned, libc::SIGKILL);
+        let _ =
+            thalamus_harness::process_identity::signal_owned_process(&live.owned, libc::SIGKILL);
     }
 
     /// How many times a Claude Code process was started for the session the runner names
@@ -4467,6 +4498,9 @@ impl Host for ClaudeCodeHost {
         launch: &Launch,
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
+        if !self.launch_platform_supported() {
+            return Err(refusal("host_platform_unsupported", super::UNSUPPORTED));
+        }
         self.check_managed_settings()
             .map_err(|why| refusal("host_policy_refused", why))?;
         if let Some(problem) = self.config.plugin_problem() {

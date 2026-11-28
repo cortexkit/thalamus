@@ -1,11 +1,14 @@
+use super::held_rpc::{fits_holder_line, line_mutation};
+#[cfg(unix)]
 use super::supervise::{
-    anthropic_auth_package, commit_of, failures_after, fits_holder_line, launch_for, line_mutation,
-    reconcile, restart_delay, start_with, Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY,
-    STABLE_RUN,
+    anthropic_auth_package, failures_after, launch_for, reconcile, restart_delay, start_with,
+    Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY, STABLE_RUN,
 };
 use super::*;
+#[cfg(unix)]
 use crate::config::HostedHeadsConfig;
 use serde_json::json;
+#[cfg(unix)]
 use std::time::Duration;
 
 const PLACEHOLDER: &str = "common-auth-placeholder.anthropic";
@@ -32,6 +35,7 @@ pub(super) struct Layout {
     pub(super) root: PathBuf,
     pub(super) data: PathBuf,
     session_file: PathBuf,
+    #[cfg(unix)]
     secrets: crate::module_secrets::Secrets,
 }
 
@@ -61,6 +65,7 @@ impl Layout {
             root,
             data,
             session_file,
+            #[cfg(unix)]
             secrets: crate::module_secrets::Secrets::stand_in(),
         }
     }
@@ -362,6 +367,7 @@ fn the_subcommand_parser_is_closed() {
     );
 }
 
+#[cfg(unix)]
 fn record(name: &str, file: &str) -> HeadRecord {
     HeadRecord {
         name: name.into(),
@@ -370,6 +376,7 @@ fn record(name: &str, file: &str) -> HeadRecord {
     }
 }
 
+#[cfg(unix)]
 fn by_name(records: &[HeadRecord]) -> BTreeMap<String, HeadRecord> {
     records
         .iter()
@@ -380,6 +387,7 @@ fn by_name(records: &[HeadRecord]) -> BTreeMap<String, HeadRecord> {
 /// A head added starts, a head removed stops, a head changed stops before it starts
 /// again, and a head listed as it runs is left alone.
 #[test]
+#[cfg(unix)]
 fn reconcile_starts_added_stops_removed_and_restarts_changed_heads() {
     let a = record("a", "/s/a.jsonl");
     let b = record("b", "/s/b.jsonl");
@@ -410,6 +418,7 @@ fn reconcile_starts_added_stops_removed_and_restarts_changed_heads() {
 /// Starts after failures or short runs wait one second, doubling, at most a minute; a
 /// run that lasted starts the count over.
 #[test]
+#[cfg(unix)]
 fn restarts_back_off_in_seconds_up_to_a_minute() {
     let delays: Vec<u64> = (1..=9).map(|n| restart_delay(n).as_secs()).collect();
     assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
@@ -437,6 +446,7 @@ fn the_extension_folder_is_named_by_a_clean_builds_commit() {
 
 /// A person's home whose shared Pi settings list `packages`, with each relative entry's
 /// folder made.
+#[cfg(unix)]
 pub(super) fn home_with(packages: Value) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let home = std::fs::canonicalize(dir.path()).unwrap();
@@ -462,6 +472,7 @@ pub(super) fn home_with(packages: Value) -> (tempfile::TempDir, PathBuf) {
 /// anthropic-auth is the one package entry ending in its name, resolved from the shared
 /// settings folder; none, two, or a folder that isn't there is refused by name.
 #[test]
+#[cfg(unix)]
 fn anthropic_auth_is_the_single_package_the_shared_settings_name() {
     let (_dir, home) = home_with(json!([
         "../../packages/@cortexkit/pi-anthropic-auth/",
@@ -498,6 +509,7 @@ fn anthropic_auth_is_the_single_package_the_shared_settings_name() {
         .contains("settings.json"));
 }
 
+#[cfg(unix)]
 pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
     let store = layout
         .root
@@ -543,6 +555,7 @@ pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Se
 /// A start uses the extension placed for this build's commit and the anthropic-auth the
 /// shared settings name, and refuses by name when either is missing.
 #[test]
+#[cfg(unix)]
 fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     let layout = Layout::new("demo");
     let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
@@ -615,6 +628,7 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
 }
 
 #[test]
+#[cfg(unix)]
 fn plugin_loader_pi_launch_and_digests_use_the_fixed_folder_not_the_version() {
     let layout = Layout::new("demo");
     let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
@@ -676,6 +690,7 @@ fn plugin_loader_pi_launch_and_digests_use_the_fixed_folder_not_the_version() {
 /// hosted marker instead of any vault connection setting the configuration names; with
 /// none (above) it carries the configured settings, unchanged.
 #[test]
+#[cfg(unix)]
 fn a_head_launch_carries_the_vault_relay_instead_of_vault_settings() {
     let layout = Layout::new("demo");
     let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
@@ -791,7 +806,7 @@ async fn a_catch_up_reads_pis_state_again() {
     }
     // Pi's turn ends, and the record saying so is lost in the catch-up.
     pi.state.lock().unwrap().streaming = false;
-    super::supervise::read_state_again(&std::sync::Arc::downgrade(&pi.rpc));
+    super::held_rpc::read_state_again(&std::sync::Arc::downgrade(&pi.rpc));
     while pi.rpc.busy() != Some(false) {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -808,6 +823,7 @@ async fn a_catch_up_reads_pis_state_again() {
         .any(|command| command["type"] == "get_state"));
 }
 
+#[cfg(unix)]
 mod supervised {
     use super::*;
     use std::sync::Arc;
@@ -2142,7 +2158,7 @@ fn a_delivery_admitted_at_the_bound_fits_its_holder_line() {
 /// failure don't. An `unknown` stdin op handed over at an attach breaks it too.
 #[test]
 fn only_a_line_that_may_be_partly_written_breaks_a_held_pis_stdin() {
-    use super::supervise::{stdin_broken, stdin_broken_at_handover};
+    use super::held_rpc::{stdin_broken, stdin_broken_at_handover};
     use crate::holder::attached::MutateError;
     use crate::holder::protocol::{OpRecord, OpState};
     let op = |state, result: serde_json::Value| OpRecord {

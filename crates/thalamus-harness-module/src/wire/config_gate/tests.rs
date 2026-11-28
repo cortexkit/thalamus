@@ -120,7 +120,7 @@ async fn config_gate_schema_and_review_are_served_on_the_control_channel() {
     );
     assert_eq!(
         answer["schema"],
-        declaration(Path::new("/user/settings.jsonc"))
+        declaration(&crate::tests::absolute_path("/user/settings.jsonc"))
             .unwrap()
             .schema
     );
@@ -184,7 +184,11 @@ impl Daemon {
         let path = root.path().join("connection.json");
         let user = root.path().join("user.jsonc");
         std::fs::write(&user, r#"{"carry_containment":true,"pi":{"enabled":true}}"#).unwrap();
-        std::fs::write(root.path().join("config.json"), r#"{"format":2,"pi":{}}"#).unwrap();
+        #[cfg(unix)]
+        let deployment = r#"{"format":2,"pi":{}}"#;
+        #[cfg(windows)]
+        let deployment = r#"{"format":2}"#;
+        std::fs::write(root.path().join("config.json"), deployment).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         connection_file::write_atomic(
             &path,

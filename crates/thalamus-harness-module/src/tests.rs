@@ -89,6 +89,7 @@ pub(crate) fn await_lease(path: &Path, within: Duration) {
 /// What holds each store lease in `dir`, as the OS reports it: the process holding the
 /// lock on each `*.lease` file (`/proc/locks`), whether that process is this one, its
 /// state, and every process with the file open. Linux only; elsewhere it says so.
+#[cfg(target_os = "linux")]
 pub(crate) fn lease_holders(dir: &Path) -> String {
     use std::os::unix::fs::MetadataExt;
     let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
@@ -668,4 +669,69 @@ fn the_manifest_covers_pi_heads_routing() {
     );
     assert_eq!(runner["harnesses"], serde_json::json!(["pi"]));
     assert_eq!(runner["default_harness"], "pi");
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn lease_holders(_dir: &Path) -> String {
+    "no /proc/locks here".to_owned()
+}
+
+pub(crate) fn process_cpu_us() -> u64 {
+    #[cfg(unix)]
+    {
+        let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+        at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
+    }
+    #[cfg(windows)]
+    thalamus_harness::test_support::process_cpu_us()
+}
+
+pub(crate) fn assert_private_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = path.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{}: {mode:o}", path.display());
+    }
+    #[cfg(windows)]
+    broca_owner_only::validate(path).unwrap();
+}
+
+pub(crate) fn absolute_path(path: &str) -> std::path::PathBuf {
+    assert!(path.starts_with('/'), "the fixture path must have a root");
+    #[cfg(unix)]
+    return path.into();
+    #[cfg(windows)]
+    format!("C:{path}").into()
+}
+
+#[cfg(unix)]
+pub(crate) use std::os::unix::fs::symlink as symlink_dir;
+#[cfg(windows)]
+pub(crate) use std::os::windows::fs::symlink_dir;
+
+/// A fixture process that lives without reading its input or contacting a remote host.
+pub(crate) fn sleeper_spec(seconds: u32) -> crate::holder::LaunchSpec {
+    #[cfg(unix)]
+    let (program, args, env) = (
+        "/bin/sleep".into(),
+        vec![seconds.to_string()],
+        [("PATH".into(), "/usr/bin:/bin".into())].into(),
+    );
+    #[cfg(windows)]
+    let (program, args, env) = {
+        let root = std::env::var_os("SystemRoot").unwrap();
+        (
+            std::path::PathBuf::from(&root).join("System32/ping.exe"),
+            vec!["-n".into(), (seconds + 1).to_string(), "127.0.0.1".into()],
+            [("SystemRoot".into(), root.into_string().unwrap())].into(),
+        )
+    };
+    crate::holder::LaunchSpec {
+        program,
+        args,
+        env,
+        env_clear: true,
+        ..Default::default()
+    }
 }

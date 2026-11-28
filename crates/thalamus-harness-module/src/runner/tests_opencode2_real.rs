@@ -19,6 +19,7 @@ mod dispatched_at_restart;
 mod first_send_hooks;
 mod fork_effort;
 mod head_effort;
+#[cfg(unix)]
 mod host_unavailable;
 mod host_update_drain;
 mod length_refusal;
@@ -9109,8 +9110,7 @@ async fn real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_err
 /// The test process's CPU time, in microseconds: the module's work, since OpenCode and
 /// the stand-in model run in their own processes.
 fn process_cpu_us() -> u64 {
-    let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
-    at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
+    crate::tests::process_cpu_us()
 }
 
 /// One call to the rig's OpenCode 2 server API, through the server's holder as the module
@@ -11454,6 +11454,7 @@ async fn real_opencode2_a_restart_keeps_the_sessions_selected_model() {
 /// host operation does first; once it runs again, the same process answers a turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[cfg(unix)]
 async fn real_opencode2_slow_server_is_kept() {
     let rig = Rig::start("real-opencode2-slow-server").await;
     let binding = rig.binding("ses_slow_server");
@@ -11530,11 +11531,16 @@ async fn real_opencode2_an_exited_server_is_started_again_unasked() {
     // The runner's watcher asks after the session's state now and then, which starts a
     // server too; it stops here, so nothing but the host's own watch starts one.
     rig._watcher.abort();
-    let killed = std::process::Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
+    #[cfg(unix)]
+    {
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+    }
+    #[cfg(windows)]
+    assert!(fixture_crash(&held_record(&rig).host.unwrap().identity).unwrap());
     let new = replaced_server(&rig, pid, 60).await;
     rig._watcher = rig.runner.spawn_watcher();
     let status = rig
@@ -11555,6 +11561,7 @@ async fn real_opencode2_an_exited_server_is_started_again_unasked() {
 /// shortened here; the module's own is minutes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[cfg(unix)]
 async fn real_opencode2_a_hung_server_is_kept_and_named_degraded() {
     use std::time::Duration;
     let rig = Rig::start("real-opencode2-hung-server").await;
@@ -11642,6 +11649,7 @@ async fn real_opencode2_a_hung_server_is_kept_and_named_degraded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[cfg(unix)]
 async fn real_opencode2_replacing_a_hung_server_clears_its_liveness_complaint() {
     use std::time::Duration;
     use thalamus_harness::process_identity::signal_process;
@@ -11703,6 +11711,7 @@ async fn real_opencode2_replacing_a_hung_server_clears_its_liveness_complaint() 
 /// counts as adopted only once it serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[cfg(unix)]
 async fn real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_is_unknown() {
     use std::time::Duration;
     let mut rig = Rig::start("real-opencode2-adopt").await;
@@ -12028,7 +12037,7 @@ async fn real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_rest
 async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
     use crate::holder::record::{absence, Absence};
     use std::time::Duration;
-    use thalamus_harness::process_identity::{proven_gone, signal_process};
+    use thalamus_harness::process_identity::proven_gone;
     let rig = Rig::start("real-opencode2-run-endings").await;
     rig.running
         .host()
@@ -12051,10 +12060,7 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
     let run = stalled(&rig, &binding, "holder-killed").await;
     let record = held_record(&rig);
     let server = record.host.clone().unwrap().identity;
-    assert!(matches!(
-        signal_process(&record.holder.identity, libc::SIGKILL),
-        Ok(true)
-    ));
+    assert!(matches!(fixture_crash(&record.holder.identity), Ok(true)));
     let status = settle(&rig.runner, &binding, &run, 60).await;
     ended(&status, "holder_lost");
     assert!(
@@ -12068,7 +12074,7 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
     let record = held_record(&rig);
     assert_eq!(record.host.as_ref().unwrap().identity.pid, pid);
     let keeper = record.keeper.clone().unwrap().identity;
-    assert!(matches!(signal_process(&keeper, libc::SIGKILL), Ok(true)));
+    assert!(matches!(fixture_crash(&keeper), Ok(true)));
     let status = settle(&rig.runner, &binding, &run, 60).await;
     ended(&status, "keeper_lost");
     let pid = new_server(&rig, pid).await;
@@ -12078,7 +12084,7 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
     let record = held_record(&rig);
     let server = record.host.clone().unwrap().identity;
     assert_eq!(server.pid, pid);
-    assert!(matches!(signal_process(&server, libc::SIGKILL), Ok(true)));
+    assert!(matches!(fixture_crash(&server), Ok(true)));
     let status = settle(&rig.runner, &binding, &run, 60).await;
     ended(&status, "host_exited");
     let pid = new_server(&rig, pid).await;
@@ -12093,7 +12099,7 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
         &record.keeper.clone().unwrap().identity,
         &record.host.clone().unwrap().identity,
     ] {
-        let _ = signal_process(identity, libc::SIGKILL);
+        let _ = fixture_crash(identity);
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while absence(&record) != Absence::Gone {
@@ -12154,7 +12160,6 @@ async fn gone(record: &crate::holder::record::HolderRecord) {
 #[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_host_gone_at_start() {
     use std::time::Duration;
-    use thalamus_harness::process_identity::signal_process;
     let rig = Rig::start("real-opencode2-shutdown-intent").await;
     rig.running
         .host()
@@ -12195,7 +12200,7 @@ async fn real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_hos
         &record.keeper.clone().unwrap().identity,
         &record.host.clone().unwrap().identity,
     ] {
-        let _ = signal_process(identity, libc::SIGKILL);
+        let _ = fixture_crash(identity);
     }
     gone(&record).await;
 
@@ -17321,8 +17326,10 @@ async fn real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_vi
 
 /// Sends a stopped process `SIGCONT` when dropped, so a failing test doesn't leave it
 /// stopped.
+#[cfg(unix)]
 struct Resume(thalamus_harness::process_identity::ProcessIdentity);
 
+#[cfg(unix)]
 impl Drop for Resume {
     fn drop(&mut self) {
         let _ = thalamus_harness::process_identity::signal_process(&self.0, libc::SIGCONT);
@@ -17336,6 +17343,7 @@ impl Drop for Resume {
 /// succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[cfg(unix)]
 async fn real_opencode2_a_server_adopted_late_reaches_the_vault_with_the_kept_token() {
     use crate::vault_relay::real_tests;
     use std::time::Duration;
@@ -17731,4 +17739,15 @@ async fn real_opencode2_pages_below_a_cut_are_the_whole_reads_after_the_fill() {
     assert!(compared >= 3, "{compared} entries below the cut");
     println!("{compared} entries below the cut equal the whole read's after the fill");
     rig.running.shutdown().await;
+}
+
+fn fixture_crash(
+    recorded: &thalamus_harness::process_identity::ProcessIdentity,
+) -> Result<bool, thalamus_harness::process_identity::IdentityError> {
+    #[cfg(unix)]
+    {
+        thalamus_harness::process_identity::signal_process(recorded, libc::SIGKILL)
+    }
+    #[cfg(windows)]
+    thalamus_harness::test_support::crash_test_process(recorded)
 }

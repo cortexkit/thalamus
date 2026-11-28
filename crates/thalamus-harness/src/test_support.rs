@@ -47,3 +47,32 @@ pub fn assert_supervisor_signal_ack<E: std::fmt::Debug>(
     reap();
     assert!(!send(signal).unwrap(), "reaped host signal ACK changed");
 }
+
+#[cfg(windows)]
+pub use crate::windows_pipe::test_support::assert_owner_only as assert_owner_only_pipe;
+
+/// CPU time for the test process, across all its threads, in microseconds.
+#[cfg(windows)]
+pub fn process_cpu_us() -> u64 {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: GetCurrentProcess returns a pseudo-handle and the four outputs are writable.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    let ticks = |at: FILETIME| (u64::from(at.dwHighDateTime) << 32) | u64::from(at.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) / 10
+}
+
+#[cfg(windows)]
+pub use crate::process_identity::windows::crash_test_process;

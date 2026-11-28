@@ -1,5 +1,8 @@
 //! Pi heads that the module runs itself, headless.
 //!
+//! Windows does not yet support hosted Pi. The module reports the host as unavailable
+//! and refuses both hosted starts and holder-facing attaches on Windows.
+//!
 //! For each listed head, the module starts `pi --mode rpc --session <file>
 //! --no-extensions -e <extension> -e <anthropic-auth>` under a holder (`crate::holder`),
 //! which keeps Pi running across a module restart, and keeps it running. The module
@@ -38,13 +41,34 @@ pub mod rpc;
 pub mod sessions;
 #[cfg(unix)]
 mod supervise;
-#[cfg(test)]
+#[cfg(all(unix, test))]
 pub(crate) use supervise::head_digests;
+#[cfg(any(unix, test))]
+mod held_rpc;
 #[cfg(test)]
-pub(crate) use supervise::held_rpc;
+pub(crate) use held_rpc::held_rpc;
+#[cfg(unix)]
+pub(crate) use supervise::launch_digests;
 #[cfg(unix)]
 pub(crate) use supervise::sweep_session_launches;
-pub(crate) use supervise::{build_commit, launch_digests};
+
+/// The nine-hex commit prefix used in the extension folder name, for a clean build.
+pub(crate) fn build_commit() -> Option<String> {
+    commit_of(
+        env!("CK_THALAMUS_HARNESS_BUILD_GIT_SHA"),
+        env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE"),
+    )
+}
+
+/// The nine-hex commit prefix used for a clean build with a full revision.
+fn commit_of(revision: &str, state: &str) -> Option<String> {
+    (state == "clean"
+        && revision.len() == 40
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| revision[..9].to_owned())
+}
 #[cfg(unix)]
 pub use supervise::{on_demand, recovering, start, Hosted};
 
@@ -517,38 +541,68 @@ pub fn run(args: Vec<OsString>) -> i32 {
 /// Hosted heads need the Pi launcher's process control, which exists on Linux and macOS
 /// only; elsewhere the listed heads are reported and none is started.
 #[cfg(not(unix))]
-pub struct Hosted;
+pub enum Hosted {}
 
 #[cfg(not(unix))]
 impl Hosted {
-    pub async fn shutdown(self) {}
-    pub async fn release(self) {}
-    pub fn let_go(self) {}
+    pub async fn shutdown(self) {
+        match self {}
+    }
+    pub async fn release(self) {
+        match self {}
+    }
+    pub fn let_go(self) {
+        match self {}
+    }
 }
 
 #[cfg(not(unix))]
-pub fn recovering(_data: &Path, _host: &crate::pi_head::PiHeadHost) {}
+pub(crate) const UNSUPPORTED: &str = "Hosted Pi is not supported on Windows yet";
+
+#[cfg(not(unix))]
+pub(crate) fn launch_digests(
+    root: &Path,
+    hosted: Option<&crate::config::HostedHeadsConfig>,
+    _home: Option<&Path>,
+    _commit: Option<&str>,
+    only: Option<&str>,
+) -> BTreeMap<String, crate::holder::compat::Expectation> {
+    if hosted.is_none() {
+        return BTreeMap::new();
+    }
+    read_records(&folder(root))
+        .0
+        .into_keys()
+        .map(|name| format!("pi-head:{name}"))
+        .filter(|id| only.is_none_or(|only| id == only))
+        .map(|id| {
+            (
+                id,
+                crate::holder::compat::Expectation::unmeasurable(UNSUPPORTED.to_owned()),
+            )
+        })
+        .collect()
+}
 
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments)]
 pub fn start(
-    data: PathBuf,
-    config: Option<crate::config::HostedHeadsConfig>,
+    _data: PathBuf,
+    _secrets: crate::module_secrets::Secrets,
+    _config: Option<crate::config::HostedHeadsConfig>,
     _host: std::sync::Arc<crate::pi_head::PiHeadHost>,
     _vault_relay: Option<crate::vault_relay::HostVault>,
     _generation: u64,
+    _compat: std::sync::Arc<crate::holder::compat::Compat>,
     _endpoint: std::sync::Weak<crate::pi_head::open::Endpoint>,
-    _health: std::sync::Arc<crate::health::Health>,
-) -> Hosted {
-    let (records, _) = read_records(&folder(&data));
-    if config.is_some() || !records.is_empty() {
-        tracing::warn!(
-            target: "pi_hosted",
-            listed = records.len(),
-            "hosted Pi heads need the Pi launcher, which runs on Linux and macOS only; none is started"
-        );
-    }
-    Hosted
+    health: std::sync::Arc<crate::health::Health>,
+    _runner: std::sync::Weak<crate::runner::Runner>,
+    _drain_max_minutes: u32,
+    _sessions_max: u32,
+    _idle_stop_minutes: u32,
+) -> Result<std::convert::Infallible, crate::Error> {
+    health.host_for(crate::pi_head::HARNESS, Some(UNSUPPORTED.into()));
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, UNSUPPORTED).into())
 }
 
 #[cfg(test)]

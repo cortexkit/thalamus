@@ -149,3 +149,50 @@ pub(crate) fn wait_for_process(process: &OwnedHandle, milliseconds: u32) -> io::
         _ => Err(io::Error::other("unexpected result waiting for a process")),
     }
 }
+
+/// Emulate an external crash of a process that the test launched. Only tests with
+/// the launch record may call this; it is not a production stop operation.
+#[cfg(feature = "test-support")]
+pub fn crash_test_process(recorded: &ProcessIdentity) -> Result<bool, IdentityError> {
+    use windows_sys::Win32::System::Threading::{TerminateProcess, PROCESS_TERMINATE};
+
+    if recorded.pid <= 4 || recorded.uid != current_sid()? {
+        return Err(IdentityError::Mismatch(recorded.pid));
+    }
+    // SAFETY: the PID is an input value. A successful call returns an owned handle.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+            0,
+            recorded.pid,
+        )
+    };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error()
+            == Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32)
+        {
+            Ok(false)
+        } else {
+            Err(error.into())
+        };
+    }
+    // SAFETY: OpenProcess returned a real handle; no other owner will close it.
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if wait_for_process(&process, 0)? {
+        return Ok(false);
+    }
+    if identity_for_handle(recorded.pid, &process)? != *recorded {
+        return Err(IdentityError::Mismatch(recorded.pid));
+    }
+    // SAFETY: `process` holds the same handle whose identity was just verified.
+    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
+        let error = io::Error::last_os_error();
+        return if wait_for_process(&process, 0)? {
+            Ok(false)
+        } else {
+            Err(error.into())
+        };
+    }
+    Ok(true)
+}

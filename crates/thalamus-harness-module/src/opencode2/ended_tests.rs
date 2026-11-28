@@ -34,10 +34,7 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
     let spec = crate::holder::LaunchSpec {
         host_id: held::HOST_ID.into(),
         kind: "test".into(),
-        program: "/bin/sleep".into(),
-        args: vec!["1".into()],
-        env: [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into(),
-        env_clear: true,
+
         launch_digest: "sha256:launch".into(),
         digest_algorithm: Some(crate::holder::digest::ALGORITHM.into()),
         plugin: crate::holder::record::PluginEntry {
@@ -45,7 +42,7 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
             protocols_in_use: [plugin_protocol()].into_iter().collect(),
             ..Default::default()
         },
-        ..Default::default()
+        ..crate::tests::sleeper_spec(1)
     };
     let mut launched = host
         .secrets()

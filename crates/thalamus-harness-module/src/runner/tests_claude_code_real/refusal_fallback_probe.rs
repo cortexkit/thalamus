@@ -3,16 +3,20 @@
 
 use super::*;
 use crate::claude_code::gateway::tests::Reply;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 pub(super) const ORIGINAL: &str = "claude-fable-5-2";
+#[cfg(unix)]
 const TARGET: &str = "claude-opus-4-8";
 pub(super) const CREDIT: &str = "standin-refusal-credit";
 // Sample recording needs a Fable model whose context and output limits the host lists.
+#[cfg(unix)]
 const SAMPLE_MODEL: &str = "claude-fable-5";
 
 // The stock cases forward stdin and stdout unchanged. The diagnostic cases additionally
 // declare dialog support at initialization and answer only a dialog Claude Code requests.
+#[cfg(unix)]
 const TAP: &str = r#"
 import json, os, subprocess, sys, threading, time
 
@@ -67,6 +71,7 @@ for line in child.stdout:
 sys.exit(child.wait())
 "#;
 
+#[cfg(unix)]
 fn executable_tap(root: &Path, sdk: bool, aliases: bool, choice: Option<&str>) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(root).unwrap();
@@ -143,6 +148,7 @@ pub(super) fn reply(label: &str, answer: Answer) -> Reply {
     }
 }
 
+#[cfg(unix)]
 fn queue(routed: &Routed, label: &str, answer: Answer, evidence: &mut Vec<Value>) {
     let reply = reply(label, answer);
     evidence.push(json!({"status":reply.status, "headers":reply.headers,
@@ -150,6 +156,7 @@ fn queue(routed: &Routed, label: &str, answer: Answer, evidence: &mut Vec<Value>
     routed.answer([reply]);
 }
 
+#[cfg(unix)]
 fn payer_rows(payer: &crate::payer::Payer) -> Vec<Value> {
     payer.store().with_read(|connection| {
         connection.prepare(
@@ -165,6 +172,7 @@ fn payer_rows(payer: &crate::payer::Payer) -> Vec<Value> {
     }).unwrap()
 }
 
+#[cfg(unix)]
 fn frames(root: &Path, stream: &str) -> Vec<Value> {
     std::fs::read_to_string(root.join(format!("{stream}.jsonl")))
         .unwrap_or_default()
@@ -173,6 +181,7 @@ fn frames(root: &Path, stream: &str) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(unix)]
 fn has_dialog(root: &Path) -> bool {
     frames(root, "stdout").iter().any(|row| {
         let frame: Value = serde_json::from_str(row["line"].as_str().unwrap()).unwrap();
@@ -181,6 +190,7 @@ fn has_dialog(root: &Path) -> bool {
     })
 }
 
+#[cfg(unix)]
 async fn turn(
     rig: &Rig,
     binding: &crate::runner::Binding,
@@ -215,6 +225,7 @@ async fn turn(
         "status":status, "result":result})
 }
 
+#[cfg(unix)]
 async fn safety_note_reads(rig: &Rig, binding: &crate::runner::Binding) -> (Value, Value) {
     let page = rig
         .call(
@@ -265,6 +276,7 @@ async fn safety_note_reads(rig: &Rig, binding: &crate::runner::Binding) -> (Valu
     (note.clone(), row.clone())
 }
 
+#[cfg(unix)]
 async fn record_safety_note_citation(
     rig: &Rig,
     routed: &Routed,
@@ -312,6 +324,7 @@ async fn record_safety_note_citation(
     super::super::host_parts::record_host_text_samples("claude-code", note, row, &tag);
 }
 
+#[cfg(unix)]
 async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) -> Value {
     let root = crate::tests::scratch::scratch(&format!("real-cc-refusal-{label}"));
     let executable = executable_tap(&root, sdk, aliases, choice);
@@ -532,6 +545,7 @@ async fn measure(label: &str, sdk: bool, aliases: bool, choice: Option<&str>) ->
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[cfg(unix)]
 async fn real_claude_code_refusal_fallback_probe() {
     let only = std::env::var("THALAMUS_CC_REFUSAL_ONLY").ok();
     let mut report = Vec::new();

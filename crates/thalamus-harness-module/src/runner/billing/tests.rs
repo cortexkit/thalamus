@@ -92,13 +92,12 @@ async fn an_unchanged_publication_does_not_replace_the_file() {
     seed(&f).await;
     let path = f._dir.path().join("opencode-sessions/roots.json");
     let file = std::fs::File::open(&path).unwrap();
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    #[cfg(unix)]
-    let inode = file.metadata().unwrap().ino();
+    let identity = thalamus_harness::files::identity(&file).unwrap();
     f.runner.publish_billing(None).unwrap();
-    #[cfg(unix)]
-    assert_eq!(std::fs::metadata(path).unwrap().ino(), inode);
+    assert_eq!(
+        thalamus_harness::files::identity(&std::fs::File::open(path).unwrap()).unwrap(),
+        identity
+    );
 }
 
 #[tokio::test]
@@ -330,13 +329,13 @@ async fn roots_bytes_are_pinned_in_both_session_orders() {
                 .unwrap(),
             Some(1234)
         );
-        let normalized = String::from_utf8(bytes(&f)).unwrap().replace(
-            f._dir.path().canonicalize().unwrap().to_str().unwrap(),
-            "$ROOT",
-        );
-        assert_eq!(
-            normalized,
-            r#"{"version":1,"roots":[{"path":"$ROOT/launch-head-a/data/opencode","session_ref":"h","owner_principal":"prefrontal-core","state":"active","done_at_ms":null},{"path":"$ROOT/opencode-sessions/launch-worker/data/opencode","session_ref":"f","owner_principal":"prefrontal-core","state":"active","done_at_ms":null},{"path":"$ROOT/opencode2-server/data/opencode","kind":"shared","sessions":[{"session":"ses_a","session_ref":"a","owner_principal":"prefrontal-core","state":"done","done_at_ms":1234},{"session":"ses_b","session_ref":"b","owner_principal":"prefrontal-core","state":"active","done_at_ms":null},{"session":"ses_c","session_ref":"c","owner_principal":"thalamus-harness","state":"active","done_at_ms":null,"imported_through_seq":9},{"session":"ses_d","session_ref":"d","owner_principal":"fork-owner","state":"done","done_at_ms":1234}]}]}"#
-        );
+        let root = serde_json::to_string(&f._dir.path().canonicalize().unwrap()).unwrap();
+        let normalized = String::from_utf8(bytes(&f))
+            .unwrap()
+            .replace(root.trim_matches('"'), "$ROOT");
+        let expected = r#"{"version":1,"roots":[{"path":"$ROOT/launch-head-a/data/opencode","session_ref":"h","owner_principal":"prefrontal-core","state":"active","done_at_ms":null},{"path":"$ROOT/opencode-sessions/launch-worker/data/opencode","session_ref":"f","owner_principal":"prefrontal-core","state":"active","done_at_ms":null},{"path":"$ROOT/opencode2-server/data/opencode","kind":"shared","sessions":[{"session":"ses_a","session_ref":"a","owner_principal":"prefrontal-core","state":"done","done_at_ms":1234},{"session":"ses_b","session_ref":"b","owner_principal":"prefrontal-core","state":"active","done_at_ms":null},{"session":"ses_c","session_ref":"c","owner_principal":"thalamus-harness","state":"active","done_at_ms":null,"imported_through_seq":9},{"session":"ses_d","session_ref":"d","owner_principal":"fork-owner","state":"done","done_at_ms":1234}]}]}"#;
+        #[cfg(windows)]
+        let expected = expected.replace('/', r"\\");
+        assert_eq!(normalized, expected);
     }
 }

@@ -40,7 +40,7 @@ async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_onc
     );
     let file = dir.path().join("pi.jsonl");
     let header = json!({"type": "session", "version": 3, "id": SESSION,
-        "timestamp": "2026-11-07T10:00:00.000Z", "cwd": "/project"});
+        "timestamp": "2026-11-07T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")});
     // The journal holds the prompt; the reply isn't written yet.
     std::fs::write(&file, format!("{header}\n{prompt}\n")).unwrap();
     let pi = crate::pi_hosted::rpc::tests::FakePi::start();
@@ -52,7 +52,7 @@ async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_onc
             &boot,
             shim_v4::PI_OPEN,
             json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
-                "session_id": SESSION, "session_file": file, "cwd": "/project",
+                "session_id": SESSION, "session_file": file, "cwd": crate::tests::absolute_path("/project"),
                 "pi_version": crate::pi_head::open::SUPPORTED_PI_VERSIONS[0], "launch": launch,
                 "model": {"provider": "test", "id": "pi-model", "context_window": 1000,
                     "max_output_tokens": 200}}),
