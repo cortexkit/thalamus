@@ -243,7 +243,7 @@ set +e
     cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness -j "$jobs" &&
         THALAMUS_TEST_HOLDER_IMAGE="$CARGO_TARGET_DIR/debug/ck-thalamus-harness" \
         cargo nextest run --locked -p thalamus-harness-module --features test-support \
-            --lib -j "$jobs" --run-ignored only --no-capture -E "$real_tests"
+            --lib -j "$jobs" --run-ignored only --no-capture --test-threads 8 -E "$real_tests"
 ) 2>&1 | tee "$evidence/real-${real_label,,}.log"
 real_status=${PIPESTATUS[0]}
 # The restart-survival cases (crates/thalamus-harness-module/tests/restart_survival_real.rs),

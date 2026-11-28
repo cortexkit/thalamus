@@ -266,6 +266,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes/harness-llm-runner-conformance -p 'test_kit_shards.py'
 
+      - name: Standalone conformance runner selection tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest probes/test_linux_kit_selection.py
+
       - name: Parallel landing gate launcher tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s scripts -p 'test_gate_parallel.py'
