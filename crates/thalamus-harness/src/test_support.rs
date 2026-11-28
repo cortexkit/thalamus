@@ -1,10 +1,12 @@
-//! Executable fixtures shared by Unix harness tests.
+//! Harness test counters and Unix executable fixtures.
 
+#[cfg(unix)]
 #[path = "../../../tests/support/executable.rs"]
 mod executable;
+#[cfg(unix)]
 pub use executable::write_executable;
 
-#[cfg(test)]
+#[cfg(all(unix, test))]
 mod executable_tests;
 
 #[cfg(target_os = "linux")]
@@ -12,6 +14,7 @@ mod executable_tests;
 pub mod owner_death;
 
 /// Let a regression test pause an unrelated fork before publishing an executable.
+#[cfg(unix)]
 pub fn write_fixture_executable(path: &std::path::Path, script: &str, before_write: impl FnOnce()) {
     before_write();
     write_executable(path, script.as_bytes()).unwrap();
@@ -21,6 +24,7 @@ thread_local! {
     static LEDGER_RECEIPT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(feature = "test-support")]
 pub(crate) fn count_ledger_receipt_read() {
     LEDGER_RECEIPT_READS.set(LEDGER_RECEIPT_READS.get() + 1);
 }
@@ -32,6 +36,7 @@ pub fn take_ledger_receipt_reads() -> u64 {
 
 /// Assert that sending `signal` through the adapter reports true while the host
 /// is live, and false after the host has been killed and reaped.
+#[cfg(unix)]
 pub fn assert_supervisor_signal_ack<E: std::fmt::Debug>(
     signal: i32,
     mut send: impl FnMut(i32) -> Result<bool, E>,

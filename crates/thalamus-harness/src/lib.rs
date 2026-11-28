@@ -12,7 +12,7 @@ pub mod owner_watch;
 pub mod process_identity;
 pub mod read_surface;
 pub mod session_events;
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(all(unix, test), all(any(unix, windows), feature = "test-support")))]
 pub mod test_support;
 
 pub use contract::*;
