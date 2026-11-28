@@ -3,21 +3,24 @@
 # MCP tools/list_changed (scenarios mcp-*), a model switch from the mod's
 # turn.step hook (stepmodel), and image and document blocks on stdin (media*).
 #
-# Stages the pinned binary the way the host's real Claude Code tests do
-# (probes/claude-code-linux/fetch.sh, checksum-checked), runs probe.py with the
-# scenarios named on the command line (the three families when none), runs
-# analyze_parity.py over the result, and packs the output into a tarball.
+# Supply an independently obtained and verified Claude Code 2.1.318 Linux
+# binary as CLAUDE_BIN; the current Linux fetcher does not stage it. This runs
+# probe.py with the named scenarios (the three families when none are named),
+# runs analyze_parity.py over the result, and packs the output into a tarball.
 #
-#   probes/claude-code-spike/run-parity-linux.sh OUT_TARBALL [scenario-prefix ...]
+#   CLAUDE_BIN=/path/to/claude probes/claude-code-spike/run-parity-linux.sh OUT_TARBALL [scenario-prefix ...]
 #
-# Needs python3 (>= 3.10) and curl; network only to fetch the binary.
+# Needs python3 (>= 3.10).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-ROOT=$(cd "$HERE/../.." && pwd)
-TARBALL=$(realpath -m "$1"); shift
-"$ROOT/probes/claude-code-linux/fetch.sh" >/dev/null
-CLAUDE="$ROOT/target/claude-code-linux-2.1.318/claude"
-echo "claude binary: $("$CLAUDE" --version)"
+TARBALL=$(realpath -m "${1:?give the output tarball path}"); shift
+CLAUDE=$(realpath "${CLAUDE_BIN:?set CLAUDE_BIN to a verified Claude Code 2.1.318 Linux binary}")
+VERSION=$("$CLAUDE" --version)
+if [[ $VERSION != '2.1.318 (Claude Code)' ]]; then
+    printf 'CLAUDE_BIN must report 2.1.318 (Claude Code); got %s\n' "$VERSION" >&2
+    exit 2
+fi
+echo "claude binary: $VERSION"
 sha256sum "$CLAUDE"
 WORK=$(mktemp -d /tmp/ccparity.XXXXXX)
 echo "work dir: $WORK"

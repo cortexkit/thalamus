@@ -187,52 +187,6 @@ class Processes:
                   "group, whose members this probe did not create" % proc.pid, file=sys.stderr)
 
     def close(self):
-        self.release.set()
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join()
-
-
-class Processes:
-    def __init__(self):
-        self.children = []
-        self.stopped = set()
-
-    def spawn(self, args, env, cwd, stderr):
-        proc = subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=stderr, text=True,
-                                bufsize=1, start_new_session=True)
-        self.children.append(proc)
-        return proc
-
-    def stop(self, proc):
-        """Stop one probe child through the handle this object still holds.
-
-        A Popen handle reserves its pid until the child is reaped, so signaling while it is
-        unreaped cannot reach a recycled pid. After a reap there is no reservation left, so
-        a child that outlived its timeout is reported instead of killed again by number.
-        Nothing here signals a process group: its other members were never created here.
-        """
-        if proc.pid in self.stopped:
-            return
-        survived = False
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                # Still the same unreaped child, so escalating is still this child and only it.
-                proc.kill()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    survived = True
-        self.stopped.add(proc.pid)
-        if survived:
-            print("codex probe child %d survived SIGKILL; reporting rather than signalling its "
-                  "group, whose members this probe did not create" % proc.pid, file=sys.stderr)
-
-    def close(self):
         for proc in reversed(self.children):
             self.stop(proc)
 

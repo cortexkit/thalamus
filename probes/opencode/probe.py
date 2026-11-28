@@ -428,14 +428,12 @@ class Mock(BaseHTTPRequestHandler):
 
 def run(discover=False, v2_plugin=False, process_only=False, auth=False):
     global DEFAULT_PASSWORD
-    manager = ProcessGroupManager("opencode1-probe")
     binary = shutil.which("opencode")
     if binary is None:
         raise RuntimeError("opencode executable is not on PATH")
     before = listener_9999()
     print("OPERATOR_BEFORE", before, flush=True)
     print("VERSION", subprocess.check_output([binary, "--version"], text=True).strip(), flush=True)
-    manager = ProcessGroupManager("opencode1-probe")
     manager = ProcessGroupManager("opencode1-probe")
     root = manager.new_runtime_dir(prefix="thalamus-opencode-probe-")
     process = None

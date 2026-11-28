@@ -21,7 +21,7 @@ Nothing here is runner code. Nothing here talks to Anthropic, except
 | `mcp_stub.py` | A one-tool MCP server (`echo`) standing in for a plan's tools. |
 | `mcp_dynamic.py` | An MCP server that changes its tool list on cue and sends `notifications/tools/list_changed` over stdio or streamable HTTP (with or without a GET event stream). |
 | `run-linux.sh` | Installs `@anthropic-ai/claude-code@2.1.318` into a temporary folder, runs `probe.py` and `analyze.py`, and packs the result. |
-| `run-parity-linux.sh`, `analyze_parity.py` | Probes MCP tool-list changes (`mcp-*`), a model and effort switch from the mod's `turn.step` hook (`stepmodel`), and image and document blocks on stdin (`media*`). The script stages Claude Code with `probes/claude-code-linux/fetch.sh`, runs those scenarios and summarises them. |
+| `run-parity-linux.sh`, `analyze_parity.py` | Probes MCP tool-list changes (`mcp-*`), a model and effort switch from the mod's `turn.step` hook (`stepmodel`), and image and document blocks on stdin (`media*`). The script runs and summarises those scenarios with the supplied Claude Code binary. |
 | `real-haiku.sh`, `real_haiku.py`, `recording_proxy.py` | The real-model check, run by hand on a machine where Claude Code is signed in. |
 | `check-real-haiku-plumbing.sh` | Runs `real-haiku.sh` against the stand-in on a build machine, to test its plumbing without a real model. |
 
@@ -47,11 +47,13 @@ Every run uses a dummy API key, a loopback ANTHROPIC_BASE_URL and fresh config
 folders, so the captures hold no personal data. They do hold temporary paths
 and generated ids.
 
-The parity spikes run the same way:
+For the parity spikes, supply an independently obtained and verified Claude Code
+2.1.318 Linux binary as `CLAUDE_BIN`; the current Linux fetcher does not stage it.
+Set `CC318_BIN` to its absolute path, then run:
 
 ```sh
-probes/claude-code-spike/run-parity-linux.sh /tmp/parity.tar.xz           # mcp-, stepmodel, media
-probes/claude-code-spike/run-parity-linux.sh /tmp/out.tar.xz stepmodel     # by name prefix
+CLAUDE_BIN="$CC318_BIN" probes/claude-code-spike/run-parity-linux.sh /tmp/parity.tar.xz        # mcp-, stepmodel, media
+CLAUDE_BIN="$CC318_BIN" probes/claude-code-spike/run-parity-linux.sh /tmp/out.tar.xz stepmodel  # by name prefix
 ```
 
 ## Running the real-model check
