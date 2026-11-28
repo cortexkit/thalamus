@@ -54,8 +54,10 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   module when it needs a fresh plan. If the module has pre-authorized reuse and the held
   request can be joined, the hook renders locally and reports the step afterwards.
   Claude Code has no such hook, so its requests go through a
-  gateway in the module instead, and `claude-code-plugin/thalamus/` only strips the text
-  Claude Code adds to each request.
+  gateway in the module instead, which renders them. `claude-code-plugin/thalamus/`
+  strips the prompt material Claude Code adds to each request, answers a `/compact`
+  carrying the module's marker with that marker alone (and refuses any other
+  compaction), and applies the run's model and effort to its main-thread steps.
 - **Vault relay** (`src/vault_relay.rs`, `src/vault_relay/`): gives the auth plugins
   inside a host the vault accounts they may use, through the module's own vault grant,
   over a socket only this user can open. It always runs; if it cannot open, hosts
@@ -215,7 +217,9 @@ A Pi head runs the same runner with a different host:
 - **Model requests.** Claude Code sends every request to a loopback gateway in the
   module (`ANTHROPIC_BASE_URL`). The gateway renames the plan's tools to their plain
   names, takes the account routing chose for the run from the vault, and forwards the
-  request to Anthropic.
+  request to that account's upstream: Anthropic itself for a subscription, or the
+  company gateway serving Anthropic that the account names (see
+  [Claude Code gateway upstreams](docs/claude-code-gateway-upstreams.md)).
 - **Tools.** The plan's tools are served by an MCP (Model Context Protocol) server in the
   module, through the same tool lane as the other hosts. Claude Code's built-in tools
   are off (`--tools ""`), and a call the plan doesn't allow is refused, never asked
