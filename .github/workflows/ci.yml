@@ -269,13 +269,3 @@ jobs:
       - name: Parallel landing gate launcher tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s scripts -p 'test_gate_parallel.py'
-
-      # Each real-daemon test runs `cargo build --locked --bin ck-subc` in the checkout
-      # above. On a cold cache that compiles the daemon's whole dependency tree inside the
-      # test, and the tests running beside it queue on Cargo's lock, so a test can spend
-      # its time budget waiting rather than testing. Building once here, with the same
-      # command the tests run, turns every in-test build into a cache hit.
-      - name: Pre-build the supervisor the daemon tests spawn
-        if: ${{ !cancelled() }}
-        run: cargo build --locked --bin ck-subc
-        working-directory: subconscious
