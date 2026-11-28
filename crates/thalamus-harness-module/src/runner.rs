@@ -2221,8 +2221,9 @@ impl Runner {
     ///
     /// The runner registers itself as `ledger`'s receipt listener, replacing any listener
     /// before it, so the outcome of each of its deliveries wakes its watcher at once. An
-    /// outcome recorded while no runner listened (before a restart, say) is picked up by
-    /// the watcher's sweep, which reads every outstanding send's receipt from the ledger.
+    /// outcome recorded while no runner listened (before a restart, say) is picked up
+    /// after the next start: recovery scans every stored session and the watcher's first
+    /// sweep visits every session.
     ///
     /// Register hosts by harness name. The registry stays fixed for this runner's lifetime.
     pub fn with_hosts(

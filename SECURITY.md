@@ -41,7 +41,8 @@ the vault, Claustrum, which the module reads under its own principal,
   provider's accounts by mistake. It is not a boundary between plugins: the relay
   cannot check which plugin is really asking, and every plugin in one host runs in that
   host's process, which holds the relay token, so a hostile plugin could name another
-  plugin and read that plugin's share. The credential is then in the host's memory. When routing chooses an account, the module tells the plugin only the
+  plugin and read that plugin's share. The credential is then in the host's memory.
+  When routing chooses an account, the module tells the plugin only the
   account and credential ids, never a secret.
 - The exception is operator configuration: `opencode2.hosts.auth` is copied into the
   OpenCode 2 server's private `auth.json` when that file does not exist yet, so
