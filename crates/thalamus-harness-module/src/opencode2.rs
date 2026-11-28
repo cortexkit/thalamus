@@ -3280,11 +3280,12 @@ impl Opencode2Host {
 impl Host for Opencode2Host {
     fn bind_standby(
         &self,
+        runner: &crate::runner::Runner,
         reference: &str,
         session: StandbySession<'_>,
         check: StandbyCheck,
     ) -> Result<StandbyBind, crate::Error> {
-        self.standby_binding(reference, &session, check)
+        self.standby_binding(runner, reference, &session, check)
     }
 
     fn for_content(

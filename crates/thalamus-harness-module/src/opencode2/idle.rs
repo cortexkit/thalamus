@@ -102,6 +102,7 @@ impl Opencode2Host {
 
     pub(super) fn standby_binding(
         &self,
+        runner: &crate::runner::Runner,
         reference: &str,
         session: &StandbySession<'_>,
         check: StandbyCheck,
@@ -118,33 +119,26 @@ impl Opencode2Host {
 
         // Use the locator that identifies the session's stored messages. An observation
         // may arrive before startup has published that server's endpoint.
-        let runner = self.runner.get().and_then(Weak::upgrade);
-        let recorded;
-        let content = if let Some(runner) = &runner {
-            recorded = runner.recorded_content_locator(reference)?;
-            recorded.as_ref()
-        } else {
-            session.content
-        };
-        let Some(ContentLocator::Opencode2 { server, .. }) = content else {
+        let Some(content) = runner.recorded_content_locator(reference)? else {
             return Ok(StandbyBind::NotHeld);
         };
-        if server_endpoint(server).is_some() {
+        if !content.read_endpoint_unpublished() {
             return Ok(StandbyBind::NotHeld);
         }
-        let Some(worker) = worker_host(server).filter(|host| host.unknown().is_none()) else {
+        let Some(worker) = content
+            .server()
+            .and_then(worker_host)
+            .filter(|host| host.unknown().is_none())
+        else {
             return Ok(StandbyBind::Unreachable);
         };
         if !worker.remember_standby_session(reference, session) {
             return Ok(StandbyBind::Starting);
         }
-        let runner = runner.or_else(|| worker.runner.get().and_then(Weak::upgrade));
         // An unhanded send needs service. Observing an old run alone, for example
         // after a forced drain, must not start the replacement.
-        if let Some(runner) = runner {
-            if runner.session_has_unhanded_send(reference, session.lineage)? {
-                return Ok(StandbyBind::NotHeld);
-            }
+        if runner.session_has_unhanded_send(reference, session.lineage)? {
+            return Ok(StandbyBind::NotHeld);
         }
         Ok(StandbyBind::Bound)
     }

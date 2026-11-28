@@ -52,6 +52,23 @@ impl ContentLocator {
             _ => None,
         }
     }
+
+    /// Whether a read would have to contact a server that has not published an endpoint.
+    pub(crate) fn read_endpoint_unpublished(&self) -> bool {
+        match self {
+            Self::Opencode2 { server, .. } => crate::opencode2::server_endpoint(server).is_none(),
+            _ => false,
+        }
+    }
+}
+
+impl crate::runner::Runner {
+    pub(crate) fn recorded_content_locator(
+        &self,
+        reference: &str,
+    ) -> Result<Option<ContentLocator>, crate::Error> {
+        self.store.snapshot(reference, |tx| tx.content_locator())
+    }
 }
 
 /// Reads one session's messages from its harness's store.

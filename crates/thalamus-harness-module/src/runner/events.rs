@@ -19,6 +19,9 @@ mod recovery_pick;
 #[cfg(test)]
 mod relaunch_open_id_tests;
 mod reseal;
+mod standby;
+#[cfg(test)]
+mod test_support;
 
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const RECOVERY_CONCURRENCY: usize = 4;
@@ -521,69 +524,6 @@ impl Runner {
     /// Queue a wake-up even if the watcher has not started yet, as during startup.
     pub(crate) fn host_ready(&self) {
         self.wake.notify_one();
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn take_session_lock_for_test(&self, reference: &str) {
-        let _guard = self.lock(reference).await;
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn rewrite_history_for_test(&self, reference: &str) -> u64 {
-        let _guard = self.lock(reference).await;
-        self.store
-            .write(reference, |tx| {
-                let mut session = tx.session::<SessionRecord>()?.unwrap();
-                session.lineage.push_str("-rewritten");
-                tx.put_session(&session, self.now())?;
-                Ok(tx.session::<SessionRecord>()?.unwrap().history_version)
-            })
-            .unwrap()
-    }
-
-    /// Check outstanding work on a recorded server, even before its sessions are attached.
-    /// An unhanded send needs service but did not run on the previous holder.
-    pub(crate) fn server_has_outstanding_work(
-        &self,
-        server: &str,
-        include_queued: bool,
-    ) -> Result<bool, Error> {
-        for reference in self.store.outstanding_turn_session_refs()? {
-            let busy = self.store.sweep_facts(&reference, |tx, session| {
-                let Some(session) = session.filter(|session| {
-                    session
-                        .content
-                        .as_ref()
-                        .and_then(|content| content.server())
-                        == Some(server)
-                }) else {
-                    return Ok(false);
-                };
-                let (running, held) = tx.drain_counts(&session.lineage)?;
-                Ok(running != 0 || (include_queued && held != 0))
-            })?;
-            if busy {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    pub(crate) fn recorded_content_locator(
-        &self,
-        reference: &str,
-    ) -> Result<Option<store::harness_content::ContentLocator>, Error> {
-        self.store.snapshot(reference, |tx| tx.content_locator())
-    }
-
-    pub(crate) fn session_has_unhanded_send(
-        &self,
-        reference: &str,
-        lineage: &str,
-    ) -> Result<bool, Error> {
-        self.store.snapshot(reference, |tx| {
-            tx.drain_counts(lineage).map(|(_, queued)| queued != 0)
-        })
     }
 
     /// Bring `session_ref`'s records up to date. Callers hold its lock.
@@ -1094,14 +1034,7 @@ impl Runner {
         if session.ended_reason.is_some() {
             return Ok(());
         }
-        if matches!(
-            self.host_for(&session)?.bind_standby(
-                session_ref,
-                (&session).into(),
-                host::StandbyCheck::Recovery,
-            )?,
-            host::StandbyBind::Bound
-        ) {
+        if self.bind_standby_for_recovery(session_ref, &session)? {
             return Ok(());
         }
         // A recorded permanent failure already settled recovery. Leave queued sends
@@ -1388,19 +1321,8 @@ impl Runner {
         if self.host_drain_phase(&session) == Some(super::host_drain::Phase::Stopping) {
             return Ok(host::HostState::Unknown);
         }
-        match self.host_for(&session)?.bind_standby(
-            session_ref,
-            (&session).into(),
-            host::StandbyCheck::Observation,
-        )? {
-            host::StandbyBind::NotHeld => {}
-            host::StandbyBind::Bound | host::StandbyBind::Starting => {
-                return Ok(host::HostState::Unknown);
-            }
-            host::StandbyBind::Unreachable => {
-                self.host_waiting(session_ref, Some("host_unreachable"))?;
-                return Ok(host::HostState::Unknown);
-            }
+        if self.observation_waits_for_standby(session_ref, &session)? {
+            return Ok(host::HostState::Unknown);
         }
         // The record as this pass read it, before it releases the session lock for host
         // I/O; see `carry_concurrent_writes`. Boxed: the pass's future is held across

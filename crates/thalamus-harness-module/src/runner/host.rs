@@ -223,7 +223,6 @@ pub struct StandbySession<'a> {
     pub handle: Option<&'a SessionHandle>,
     pub launch: &'a Launch,
     pub lineage: &'a str,
-    pub content: Option<&'a super::store::harness_content::ContentLocator>,
 }
 
 impl<'a> From<&'a super::SessionRecord> for StandbySession<'a> {
@@ -233,7 +232,6 @@ impl<'a> From<&'a super::SessionRecord> for StandbySession<'a> {
             handle: session.host.as_ref(),
             launch: &session.launch,
             lineage: &session.lineage,
-            content: session.content.as_ref(),
         }
     }
 }
@@ -354,14 +352,23 @@ pub trait Host: Send + Sync {
         Ok(None)
     }
 
-    /// Bind a dormant session or report readiness using local state only. An observation
-    /// may continue if queued work actually needs the server.
+    /// Bind a dormant session or report readiness using local state only. By default,
+    /// observation waits for the recorded content endpoint instead of reading bodies
+    /// or trying to start a server.
     fn bind_standby(
         &self,
-        _reference: &str,
+        runner: &super::Runner,
+        reference: &str,
         _session: StandbySession<'_>,
-        _check: StandbyCheck,
+        check: StandbyCheck,
     ) -> Result<StandbyBind, crate::Error> {
+        if matches!(check, StandbyCheck::Observation)
+            && runner
+                .recorded_content_locator(reference)?
+                .is_some_and(|locator| locator.read_endpoint_unpublished())
+        {
+            return Ok(StandbyBind::Unreachable);
+        }
         Ok(StandbyBind::NotHeld)
     }
 

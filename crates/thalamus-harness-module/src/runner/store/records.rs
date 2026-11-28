@@ -61,6 +61,47 @@ impl super::Store {
     }
 }
 
+impl crate::runner::Runner {
+    /// Check outstanding work on a recorded server, even before its sessions are attached.
+    /// Include queued sends when checking whether the server is needed. Count only
+    /// running work when checking whether a stopped server left an unfinished run.
+    pub(crate) fn server_has_outstanding_work(
+        &self,
+        server: &str,
+        include_queued: bool,
+    ) -> Result<bool, crate::Error> {
+        for reference in self.store.outstanding_turn_session_refs()? {
+            let busy = self.store.sweep_facts(&reference, |tx, session| {
+                let Some(session) = session.filter(|session| {
+                    session
+                        .content
+                        .as_ref()
+                        .and_then(|content| content.server())
+                        == Some(server)
+                }) else {
+                    return Ok(false);
+                };
+                let (running, held) = tx.drain_counts(&session.lineage)?;
+                Ok(running != 0 || (include_queued && held != 0))
+            })?;
+            if busy {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn session_has_unhanded_send(
+        &self,
+        reference: &str,
+        lineage: &str,
+    ) -> Result<bool, crate::Error> {
+        self.store.snapshot(reference, |tx| {
+            tx.drain_counts(lineage).map(|(_, queued)| queued != 0)
+        })
+    }
+}
+
 impl Tx<'_> {
     pub(in crate::runner) fn drain_counts(
         &self,
