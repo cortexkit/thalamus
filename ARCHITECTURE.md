@@ -38,8 +38,9 @@ session's harness.
 
 Paths are under `crates/thalamus-harness-module/` unless they name another folder.
 
-- **Wire** (`src/wire.rs`): the daemon handshake and manifest, the frame loop,
-  `health.check`, `events_get` and the runner's routes.
+- **Wire** (`src/wire.rs`, `src/wire/`): the daemon handshake and manifest, the frame loop,
+  `health.check`, `events_get`, the runner's routes, and the control connection's
+  reconnect across an in-place daemon upgrade (`live-upgrade/v1`).
 - **Runner** (`src/runner/`): the llm-runner role, shared by every host. It admits
   plans, records sessions, sends and runs, hands prompts to the host, indexes and reads
   history, serves subscriptions and expires sessions.
@@ -397,11 +398,19 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   given up after 120 s) nor the idle backstop (a run ended after its idle host stored
   nothing new for five minutes) ends one: a held host that goes quiet on a run keeps it
   open and is named on health.
-- **Retention.** An idle session expires at its last activity plus its retention. The
-  removal is journaled before its rows are erased. The harness's own copy of a finished
-  session (its rows on the OpenCode 2 server, or its Claude Code folder) is erased only
-  once Astrocyte, which reads it for billing, reports that it has read past the
-  session's end. Heads are never erased.
+- **Retention.** An idle session expires at its last activity plus its retention or its
+  retention policy, or when its owner releases it (`session.release`). The removal is
+  journaled before its rows are erased. `restore-install --from-backup` also marks for
+  removal, at the next start, every restored session whose policy says `backup: false`.
+  The harness's own copy of a finished session (its rows on the OpenCode 2 server, its
+  Claude Code folder, or a send-started Pi session's folder) is erased only once
+  Astrocyte, which reads it for billing, reports that it has read past the session's
+  end. A head is kept until it is released or given a bounded policy.
+- **Daemon upgrade.** On Linux and macOS the module declares `live-upgrade/v1`. When the
+  daemon announces an in-place upgrade, the module reconnects its control connection
+  with its resume token and keeps its hosts and sessions; it restarts instead if its
+  settings changed. Daemon-routed calls cut off by the gap are held and recovered as at
+  a restart (`runner/daemon_upgrade.rs`).
 - **Stop.** Stop the agent streams producer before closing the store. The daemon's drain
   notice says why the module stops. On a `restart`, the user setting `carry_containment`
   tells the module to keep its held hosts for the next instance. The daemon must also be

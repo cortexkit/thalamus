@@ -36,7 +36,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | Path | What it holds |
 |---|---|
 | `main.rs`, `cli.rs`, `config.rs`, `settings.rs`, `settings/` | Command line, offline commands, deployment configuration, and the person's settings, which the daemon's config gate shows for approval before the module uses them. |
-| `wire.rs`, `wire/`, `health.rs`, `logging.rs` | Daemon handshake and manifest, the config gate's settings operations, stream-service wiring, frame loop, health and logs. |
+| `wire.rs`, `wire/`, `health.rs`, `logging.rs` | Daemon handshake and manifest, the control connection's reconnect across an in-place daemon upgrade (`wire/upgrade.rs`), the config gate's settings operations, stream-service wiring, frame loop, health and logs. |
 | `runner.rs`, `runner/` | The llm-runner role: admission, sends, runs, reads, subscriptions, plan changes, retention, forks (`runner/fork*`), session exports (`runner/export.rs`) and stop everything (`runner/stop_all.rs`); `runner/store/` holds its records and the message index. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
 | `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the shared server, the driver that ingests its messages, and the endpoint its plugin calls. |
