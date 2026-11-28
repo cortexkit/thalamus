@@ -43,7 +43,11 @@ fn write(root: &Path, record: &HolderRecord, facts: &Value) {
         digest: crate::holder::digest::launch_digest(facts),
         state: State::Applied,
     };
-    write_private_atomically(&path(root), &serde_json::to_vec(&sidecar).unwrap()).unwrap();
+    write_private_atomically(
+        &path(root, held::HOST_ID),
+        &serde_json::to_vec(&sidecar).unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -93,9 +97,13 @@ fn auth_plugins_missing_stale_or_corrupt_facts_keep_the_old_digest_rule() {
     ));
     write(root.path(), &record, &a);
     let mut corrupt: Value =
-        serde_json::from_slice(&std::fs::read(path(root.path())).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(path(root.path(), held::HOST_ID)).unwrap()).unwrap();
     corrupt["digest"] = json!("bad");
-    std::fs::write(path(root.path()), serde_json::to_vec(&corrupt).unwrap()).unwrap();
+    std::fs::write(
+        path(root.path(), held::HOST_ID),
+        serde_json::to_vec(&corrupt).unwrap(),
+    )
+    .unwrap();
     assert!(read(root.path(), &record).is_none());
 }
 
@@ -167,7 +175,11 @@ fn auth_plugins_pending_facts_force_a_check_even_when_the_target_digest_matches(
     write(root.path(), &record, &b);
     let mut pending = read(root.path(), &record).unwrap();
     pending.state = State::Pending;
-    write_private_atomically(&path(root.path()), &serde_json::to_vec(&pending).unwrap()).unwrap();
+    write_private_atomically(
+        &path(root.path(), held::HOST_ID),
+        &serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
     let pending = read(root.path(), &record).unwrap();
     assert!(pending.needs_update(&a));
     assert!(pending.needs_update(&b));

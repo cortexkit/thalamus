@@ -30,7 +30,7 @@ impl Opencode2Host {
         let root = self.data_root.clone();
         let record_path = self.record_path();
         let config = self.config.clone();
-        let relay = self.vault_relay.get().is_some();
+        let relay = self.module.vault_relay.get().is_some();
         move |version| {
             let apply = || {
                 let Some(old) = record::read_record(&record_path)? else {
@@ -49,7 +49,7 @@ impl Opencode2Host {
                     Ok(_) => {}
                 }
                 let executable = digest::file_digest(&config.executable)?;
-                let facts = crate::opencode2::auth_plugins::read(&root, &old);
+                let facts = crate::opencode2::auth_plugins::read_any_server(&root, &old);
                 let previous = facts
                     .as_ref()
                     .and_then(|facts| facts.facts["executable"].as_str());

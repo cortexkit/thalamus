@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     holder::{compat::Verdict, record::HolderRecord},
-    runner::held_ends::{self, HeldHost},
+    runner::held_ends,
 };
 use std::sync::Weak;
 
@@ -16,8 +16,8 @@ impl Opencode2Host {
             self.compat().verdict(record),
         ) {
             runner.begin_host_drain(
-                held::HOST_ID,
-                HeldHost::Opencode2,
+                self.role.holder_id(),
+                self.held_host(),
                 reason,
                 crate::config::host_drain_max(self.config.drain_max_minutes),
             );
@@ -26,13 +26,13 @@ impl Opencode2Host {
 
     pub(super) fn stopping_for_drain(&self) {
         if let Some(runner) = self.runner.get().and_then(Weak::upgrade) {
-            runner.stopping_for_host_update(held::HOST_ID, false);
+            runner.stopping_for_host_update(self.role.holder_id(), false);
         }
     }
 
     pub(super) fn finish_drain(&self) {
         if let Some(runner) = self.runner.get().and_then(Weak::upgrade) {
-            runner.finish_host_drain(held::HOST_ID);
+            runner.finish_host_drain(self.role.holder_id());
         }
     }
 
@@ -40,7 +40,8 @@ impl Opencode2Host {
         let Some(runner) = self.runner.get().and_then(Weak::upgrade) else {
             return false;
         };
-        let Some(deadline) = runner.host_drain_deadline(held::HOST_ID) else {
+        let holder_id = self.role.holder_id();
+        let Some(deadline) = runner.host_drain_deadline(holder_id) else {
             return false;
         };
         let (holder, attachment) = {
@@ -57,20 +58,18 @@ impl Opencode2Host {
                 current.held.attachment(),
             )
         };
-        let idle = runner.host_drain_idle(held::HOST_ID).unwrap_or(false);
+        let idle = runner.host_drain_idle(holder_id).unwrap_or(false);
         let bound = !idle && tokio::time::Instant::now() >= deadline;
         if !idle && !bound {
             return false;
         }
-        runner.stopping_for_host_update(held::HOST_ID, bound);
+        runner.stopping_for_host_update(holder_id, bound);
         if bound {
             // The ordinary interrupt reaches the attached server and must therefore run
             // outside the server lock, before asking its holder to stop the process.
-            let _ = tokio::time::timeout(
-                self.stop_within(),
-                runner.interrupt_host_drain(held::HOST_ID),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(self.stop_within(), runner.interrupt_host_drain(holder_id))
+                    .await;
         }
         let mut server = self.server.lock().await;
         if !server.as_ref().is_some_and(|current| {

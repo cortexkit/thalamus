@@ -315,6 +315,7 @@ LOCAL_HOST_BINARY = {
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
+    "thalamus-harness-module opencode2::servers::tests::real_opencode2_enabling_workers_keeps_the_held_heads_server",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_starts_with_the_vault_relay_on",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_failed_location_is_not_delivered_as_host_unavailable",

@@ -47,8 +47,13 @@ pub(crate) fn reason_of(exit: Option<ExitReason>) -> &'static str {
 /// Which sessions run on one held host.
 #[derive(Clone, Debug)]
 pub(crate) enum HeldHost {
-    /// The shared OpenCode 2 server: every OpenCode 2 session.
+    /// All OpenCode 2 sessions, when disabling the harness rather than one server.
     Opencode2,
+    /// One OpenCode 2 server, identified by its holder id in this module's data folder.
+    Opencode2Server {
+        holder_id: &'static str,
+        root: std::path::PathBuf,
+    },
     /// A hosted Pi head: the Pi sessions whose entries live in this session file.
     PiHead(std::path::PathBuf),
 }
@@ -65,6 +70,9 @@ impl HeldHost {
     ) -> bool {
         match self {
             Self::Opencode2 => harness == crate::opencode2::HARNESS,
+            Self::Opencode2Server { holder_id, root } => {
+                crate::opencode2::holder_of_session(harness, content, root) == Some(*holder_id)
+            }
             Self::PiHead(file) => {
                 harness == crate::pi_head::HARNESS
                     && matches!(

@@ -121,7 +121,7 @@ impl Opencode2Host {
 
     /// Where the ending of the server's runs is recorded ([`ending`]).
     pub(super) fn ending_path(&self) -> PathBuf {
-        ending::path(&self.holders_dir, held::HOST_ID)
+        ending::path(&self.holders_dir, self.role.holder_id())
     }
 
     /// Record that the runs of the server `holder` kept are to end with `reason` once the
@@ -223,7 +223,7 @@ impl Opencode2Host {
         let next = NextServer(client.clone());
         runner
             .end_held_runs_through(
-                &crate::runner::held_ends::HeldHost::Opencode2,
+                &self.held_host(),
                 reason,
                 Some(&next),
             )
@@ -267,8 +267,8 @@ impl Opencode2Host {
     /// Under the server's lock: a claim for this caller on the ending of `holder`'s server
     /// (`then` makes it what the caller does under it), or, while another caller has
     /// claimed an ending, a wait for it. Two callers each ending the runs could otherwise
-    /// end runs that a new server took in between, since ending a held host's runs ends
-    /// every live OpenCode 2 run ([`crate::runner::held_ends::HeldHost::Opencode2`]).
+    /// end runs that the replacement took in between, since the ending is scoped to
+    /// the server's store, not to an individual holder process.
     pub(super) fn claim_or_wait(
         &self,
         holder: &thalamus_harness::process_identity::ProcessIdentity,

@@ -63,6 +63,9 @@ mod ended_runs;
 mod ended_tests;
 pub(crate) mod ending;
 pub(crate) mod held;
+mod servers;
+pub(crate) use servers::{expects_workers, holder_of_session};
+use servers::{Module, ServerRole};
 #[cfg(test)]
 mod missed_rows;
 #[cfg(test)]
@@ -257,9 +260,8 @@ pub(crate) fn launch_digests(
 /// them; the server itself runs on under its holder until a stop asks the holder to end it.
 pub struct Running {
     host: Arc<Opencode2Host>,
-    _endpoint: Arc<endpoint::Endpoint>,
-    _driver: Arc<driver::Driver>,
-    _watcher: Watcher,
+    _heads: servers::RunningServer,
+    _workers: Option<servers::RunningServer>,
     _serves: crate::runner::serves::RefreshTask,
 }
 
@@ -282,7 +284,8 @@ impl Running {
         path: &str,
         value: Value,
     ) -> Result<Value, &'static str> {
-        self._endpoint
+        self._heads
+            ._endpoint
             .test_request(key, reference, session, path, value)
             .await
     }
@@ -341,7 +344,7 @@ impl Running {
     /// The driver that brings the host's sessions in.
     #[cfg(test)]
     pub(crate) fn driver(&self) -> &Arc<driver::Driver> {
-        &self._driver
+        &self._heads._driver
     }
 }
 
@@ -369,69 +372,21 @@ pub async fn start(
     host: Arc<Opencode2Host>,
 ) -> Result<Running, crate::Error> {
     host.reap_abandoned_auth_checks().await;
-    let endpoint = endpoint::Endpoint::new(runner.clone(), host.clone());
     runner.declare_cache_policy(HARNESS, &host.config.hosts.cache_policy);
-    // The plugin reaches the endpoint through the server's holder.
-    let _ = host.plugin.set(Arc::downgrade(&endpoint));
-    let _ = host.this.set(Arc::downgrade(&host));
-    let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
-    let _ = host.driver.set(Arc::downgrade(&driver));
-    let _ = host.runner.set(Arc::downgrade(runner));
-    // Recover held sessions before serving reads. On a fresh install, routing needs
-    // the catalog to place the first session, but callers can read describe while the
-    // new server starts.
-    let recorded = matches!(
-        crate::holder::record::read_record(&host.record_path()),
-        Ok(Some(_)) | Err(_)
-    );
-    let start_fresh = match runner.holds_live_session(HARNESS) {
-        Ok(live) if live || recorded => {
-            // Adopting the server lets its plugin ask about stored sessions before this
-            // instance's recovery has resumed them on it: they are answered `503
-            // recovering` until then ([`endpoint::Endpoint::exchange`]), never "not
-            // managed", which would send their model requests without the module.
-            if live {
-                runner.expect_recovery();
-            }
-            reach_on_start(&host).await;
-            if host.config.drain_max_minutes == 0 && host.maybe_replace_drained().await {
-                let _ = host.start_server().await;
-            }
-            false
-        }
-        Ok(_) => {
-            let _server = host.server.lock().await;
-            host.mark_known();
-            true
-        }
-        Err(error) => {
-            tracing::warn!(target: "opencode2", %error, "could not tell whether OpenCode 2 sessions are recorded");
-            false
-        }
-    };
-    let watch_host = Arc::downgrade(&host);
-    let watcher = Watcher(tokio::spawn(async move {
-        if let Some(host) = watch_host.upgrade().filter(|_| start_fresh) {
-            reach_on_start(&host).await;
-        }
-        watch(watch_host).await;
-    }));
+    let heads = servers::start(runner, &host).await;
     let serves = runner
         .serves
         .watch_catalog(host.clone(), host.catalog_client.subscribe());
+    let workers = match &host.workers {
+        Some(workers) => Some(servers::start(runner, workers).await),
+        None => None,
+    };
     Ok(Running {
         host,
-        _endpoint: endpoint,
-        _driver: driver,
-        _watcher: watcher,
+        _heads: heads,
+        _workers: workers,
         _serves: serves,
     })
-}
-
-async fn reach_on_start(host: &Opencode2Host) {
-    if let Err(error) = host.start_server().await {
-        tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
-    }
 }
 
 enum Adoption {
@@ -448,6 +403,8 @@ struct Server {
 /// What reaching the server found ([`Opencode2Host::client`]).
 enum Reached {
     Client(Arc<Client>),
+    /// Startup checked for a held server but has no operation requesting a new one.
+    Dormant,
     /// The server `holder` kept ended, as its recorded ending says ([`ending`]), and its
     /// holder hadn't exited when that was learned: wait, at most a stop's wait, for the
     /// holder to be proven gone, and then reach the server again. `then`, when set, is the
@@ -475,6 +432,13 @@ enum Reached {
     /// Another caller is ending the runs of a dead holder: wait until `done` closes, then
     /// reach the server again.
     Wait(tokio::sync::watch::Receiver<()>),
+}
+
+#[derive(Clone, Copy)]
+enum ReachMode {
+    Call,
+    Watch,
+    Adopt,
 }
 
 /// A dead holder's runs being ended by the caller that claimed it ([`Reached::EndRuns`]).
@@ -693,10 +657,11 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
                     continue;
                 }
                 match host.reclassify().await {
-                    Ok(_) => {
+                    Ok(Some(_)) => {
                         tracing::info!(target: "opencode2", "the OpenCode 2 server is reachable again");
                         retry = Retry::default();
                     }
+                    Ok(None) => retry = Retry::default(),
                     Err(error) => {
                         // An Unknown server's holder is asked again at its own interval.
                         let wait = if matches!(seen, Seen::Gone) && host.unknown().is_some() {
@@ -838,6 +803,10 @@ pub(crate) fn publish_test_endpoint(server: &str, endpoint: Option<ServerEndpoin
 }
 
 pub struct Opencode2Host {
+    role: ServerRole,
+    // Only the heads instance is registered with the runner.
+    workers: Option<Arc<Self>>,
+    module: Arc<Module>,
     ledger: SharedLedger,
     loader: Arc<crate::plugin_swap::Reports>,
     config: Config,
@@ -847,13 +816,6 @@ pub struct Opencode2Host {
     /// The module's data folder, where holders keep their records.
     data_root: PathBuf,
     holders_dir: PathBuf,
-    /// The generation this module instance attaches to holders at: its store lease's epoch,
-    /// which every start raises.
-    generation: std::sync::atomic::AtomicU64,
-    /// What this build serves of a server an earlier instance left under its holder; a
-    /// holder whose record fails it at `hello` stays Unknown and unattached.
-    compat: std::sync::Mutex<Arc<crate::holder::compat::Compat>>,
-    secrets: std::sync::Mutex<Option<crate::module_secrets::Secrets>>,
     /// The plugin endpoint, which answers the plugin's requests the holder passes on.
     plugin: OnceLock<std::sync::Weak<endpoint::Endpoint>>,
     /// This host, for the tasks that answer its plugin's requests; set by [`start`].
@@ -889,10 +851,6 @@ pub struct Opencode2Host {
     /// server's holder is asked again ([`crate::holder::hello_wait`],
     /// [`crate::holder::reask_every`]); tests shorten them.
     waits: Mutex<(std::time::Duration, std::time::Duration)>,
-    health: OnceLock<Arc<crate::health::Health>>,
-    /// What the server's auth plugins get instead of a vault connection, while the
-    /// vault relay is switched on.
-    vault_relay: OnceLock<crate::vault_relay::HostVault>,
     /// Set by a test to start servers without the vault accessor plugin while the relay
     /// is on, as servers started before there was one, to compare the two.
     #[cfg(test)]
@@ -1361,33 +1319,41 @@ impl Opencode2Host {
     }
 
     pub fn new(ledger: SharedLedger, config: Config, root: &std::path::Path) -> Self {
+        let module = Arc::new(Module::new(root));
+        let workers = expects_workers(root, &config).then(|| {
+            Arc::new(Self::new_server(
+                ledger.clone(),
+                config.clone(),
+                root,
+                ServerRole::Workers,
+                module.clone(),
+            ))
+        });
+        let mut host = Self::new_server(ledger, config, root, ServerRole::Heads, module);
+        host.workers = workers;
+        host
+    }
+
+    fn new_server(
+        ledger: SharedLedger,
+        config: Config,
+        root: &std::path::Path,
+        role: ServerRole,
+        module: Arc<Module>,
+    ) -> Self {
         let loader =
             crate::plugin_swap::Reports::configured(config.loader.as_deref(), &config.plugin);
         Self {
+            role,
+            workers: None,
+            module,
             loader,
             ledger,
             config,
-            state_dir: root.join("opencode2-server"),
+            state_dir: root.join(role.handle_id()),
             inventory_dir: root.join("hosts"),
             data_root: root.to_path_buf(),
             holders_dir: crate::holder::holders_dir(root),
-            // A module start sets its generation here ([`Self::set_generation`]): its store
-            // lease's epoch, which every start raises. It must exceed 0, the generation a
-            // new holder starts from.
-            generation: std::sync::atomic::AtomicU64::new(1),
-            compat: std::sync::Mutex::new(Arc::new(crate::holder::compat::Compat::this_build())),
-            secrets: std::sync::Mutex::new({
-                // A test host gets a shared in-memory vault, unless its test asked for a
-                // shipped build's start ([`starts_without_a_vault`]): no vault until one is set.
-                #[cfg(test)]
-                {
-                    (!starts_without_a_vault(root)).then(crate::module_secrets::Secrets::stand_in)
-                }
-                #[cfg(not(test))]
-                {
-                    None
-                }
-            }),
             plugin: OnceLock::new(),
             this: OnceLock::new(),
             #[cfg(test)]
@@ -1406,8 +1372,6 @@ impl Opencode2Host {
             #[cfg(test)]
             seams: TestSeams::default(),
             waits: Mutex::new((crate::holder::hello_wait(), crate::holder::reask_every())),
-            health: OnceLock::new(),
-            vault_relay: OnceLock::new(),
             #[cfg(test)]
             without_vault_accessor: std::sync::atomic::AtomicBool::new(false),
             driver: OnceLock::new(),
@@ -1920,22 +1884,24 @@ impl Opencode2Host {
     /// The generation this instance attaches to holders at: its store lease's epoch, which
     /// every start raises above the one before.
     pub fn set_generation(&self, generation: u64) {
-        self.generation
+        self.module
+            .generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// What this build serves and the digests it gives the server, which a held server's
     /// record must pass before this instance attaches to its holder.
     pub fn set_compat(&self, compat: impl Into<Arc<crate::holder::compat::Compat>>) {
-        *self.compat.lock().unwrap_or_else(|p| p.into_inner()) = compat.into();
+        *self.module.compat.lock().unwrap_or_else(|p| p.into_inner()) = compat.into();
     }
 
     pub fn set_secrets(&self, secrets: crate::module_secrets::Secrets) {
-        *self.secrets.lock().unwrap() = Some(secrets);
+        *self.module.secrets.lock().unwrap() = Some(secrets);
     }
 
     fn secrets(&self) -> Result<crate::module_secrets::Secrets, Value> {
-        self.secrets
+        self.module
+            .secrets
             .lock()
             .unwrap()
             .clone()
@@ -1943,7 +1909,8 @@ impl Opencode2Host {
     }
 
     fn compat(&self) -> Arc<crate::holder::compat::Compat> {
-        self.compat
+        self.module
+            .compat
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
@@ -1952,20 +1919,24 @@ impl Opencode2Host {
     /// Where an Unknown or silent server is named.
     pub fn set_health(&self, health: Arc<crate::health::Health>) {
         health.loader_reports(&self.loader);
-        let _ = self.health.set(health);
+        let _ = self.module.health.set(health);
     }
 
     /// What health names wrong with the server now, for a test.
     #[cfg(test)]
     pub(crate) fn health_reason(&self) -> Option<String> {
-        self.health.get()?.host_error(HARNESS)
+        self.module.health.get()?.host_error(HARNESS)
     }
 
     /// Name the server on health as degraded for `reason`, or clear it.
     fn health_for(&self, reason: Option<String>) {
-        if let Some(health) = self.health.get() {
-            health.host_for(HARNESS, reason);
-        }
+        self.module.health_for(
+            self.role,
+            reason.map(|reason| match self.role {
+                ServerRole::Heads => reason,
+                ServerRole::Workers => format!("{}: {reason}", self.role.holder_id()),
+            }),
+        );
     }
 
     /// How long an attach waits for the holder, and how often an Unknown server's holder is
@@ -1985,13 +1956,20 @@ impl Opencode2Host {
     /// keeps the server running for the next instance to adopt. Neither the watcher nor an
     /// operation still in flight starts another server or stops this one.
     pub(crate) async fn release(&self) {
+        self.release_server().await;
+        if let Some(workers) = &self.workers {
+            workers.release_server().await;
+        }
+    }
+
+    async fn release_server(&self) {
         let mut server = self.server.lock().await;
         self.shut_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
         server.take();
-        self.catalog_client.send_replace(None);
+        self.publish_catalog(None);
         *self.adoption.lock().unwrap() = Adoption::NotClassified;
     }
 
@@ -2040,12 +2018,12 @@ impl Opencode2Host {
     /// Have every server this host starts reach the vault as `vault` says: through the
     /// relay, or with the hosted marker alone when the relay didn't start.
     pub fn set_vault_relay(&self, vault: crate::vault_relay::HostVault) {
-        let _ = self.vault_relay.set(vault);
+        let _ = self.module.vault_relay.set(vault);
     }
 
     /// The variables the server's plugins get ([`crate::vault_relay::host_environment`]).
     pub(crate) fn host_env(&self) -> BTreeMap<String, String> {
-        crate::vault_relay::host_environment(&self.config.hosts.env, self.vault_relay.get())
+        crate::vault_relay::host_environment(&self.config.hosts.env, self.module.vault_relay.get())
     }
 
     /// The vault accessor plugin the server and its logins load before the auth plugins,
@@ -2061,7 +2039,8 @@ impl Opencode2Host {
         {
             return None;
         }
-        self.vault_relay
+        self.module
+            .vault_relay
             .get()
             .map(|_| self.config.plugin.join(VAULT_ACCESSOR_PLUGIN))
     }
@@ -2125,19 +2104,22 @@ impl Opencode2Host {
     /// is Unknown, and no second server starts while its holder, keeper or server isn't
     /// proven gone.
     async fn client(&self) -> Result<Arc<Client>, Value> {
-        self.client_for(false).await
+        self.client_for(ReachMode::Call)
+            .await?
+            .ok_or_else(|| refusal("host_unavailable", "the OpenCode 2 server is stopped"))
     }
 
     /// [`Self::client`] for the watcher, which alone asks an Unknown server's holder again,
     /// on its own timer.
-    async fn reclassify(&self) -> Result<Arc<Client>, Value> {
-        self.client_for(true).await
+    async fn reclassify(&self) -> Result<Option<Arc<Client>>, Value> {
+        self.client_for(ReachMode::Watch).await
     }
 
-    async fn client_for(&self, reclassify: bool) -> Result<Arc<Client>, Value> {
+    async fn client_for(&self, mode: ReachMode) -> Result<Option<Arc<Client>>, Value> {
         loop {
-            match self.reach(reclassify).await? {
-                Reached::Client(client) => return Ok(client),
+            match self.reach(mode).await? {
+                Reached::Client(client) => return Ok(Some(client)),
+                Reached::Dormant => return Ok(None),
                 Reached::Again => {}
                 Reached::AwaitGone { then, claim } => {
                     // A holder that has told this instance of its server's end exits by
@@ -2168,7 +2150,7 @@ impl Opencode2Host {
                     self.end_runs(&reason, &client).await?;
                     self.finish_ending(holder, &client).await?;
                     drop(claim);
-                    return Ok(client);
+                    return Ok(Some(client));
                 }
                 Reached::Wait(mut done) => {
                     #[cfg(test)]
@@ -2187,8 +2169,8 @@ impl Opencode2Host {
     /// While the server is Unknown, an operation is refused at once with `host_unknown`:
     /// asking its holder again can take ten seconds or more, and an operation may hold
     /// its session's lock while it waits, so only the watcher asks again (`reclassify`).
-    async fn reach(&self, reclassify: bool) -> Result<Reached, Value> {
-        if !reclassify {
+    async fn reach(&self, mode: ReachMode) -> Result<Reached, Value> {
+        if matches!(mode, ReachMode::Call) {
             if let Some(why) = self.unknown() {
                 return Err(refusal("host_unknown", why));
             }
@@ -2200,7 +2182,11 @@ impl Opencode2Host {
                 "the module has stopped its OpenCode 2 server and starts no other",
             ));
         }
-        self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
+        if matches!(mode, ReachMode::Call) {
+            self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let may_launch = !matches!(mode, ReachMode::Adopt)
+            && self.wanted.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(current) = server.as_ref() {
             match current.held.ended() {
                 None => {
@@ -2242,7 +2228,7 @@ impl Opencode2Host {
                 }
             }
         }
-        match self.acquire(&mut server).await? {
+        match self.acquire(&mut server, may_launch).await? {
             Reached::Client(client) => self.hand_out(client),
             other => Ok(other),
         }
@@ -2252,7 +2238,7 @@ impl Opencode2Host {
     /// detaches this instance and keeps the server.
     fn stop_server(&self, server: &mut Option<Server>) {
         server.take();
-        self.catalog_client.send_replace(None);
+        self.publish_catalog(None);
         *self.adoption.lock().unwrap() = Adoption::NotClassified;
         publish_endpoint(&self.server_key(), None);
     }
@@ -2271,10 +2257,17 @@ impl Opencode2Host {
     /// What the watcher finds of the server now.
     async fn seen(&self) -> Seen {
         let server = self.server.lock().await;
-        if !self.wanted.load(std::sync::atomic::Ordering::SeqCst)
-            || self.shut_down.load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.shut_down.load(std::sync::atomic::Ordering::SeqCst) {
             return Seen::Unwanted;
+        }
+        if !self.wanted.load(std::sync::atomic::Ordering::SeqCst) {
+            // A workers holder that didn't answer at startup can still be adopted,
+            // but retrying that adoption doesn't request a new process.
+            return if self.unknown().is_some() {
+                Seen::Gone
+            } else {
+                Seen::Unwanted
+            };
         }
         match server.as_ref() {
             Some(current) if current.held.ended().is_none() && !current.ready => Seen::Ending,
@@ -2287,11 +2280,21 @@ impl Opencode2Host {
 
     /// The server's holder record path.
     fn record_path(&self) -> PathBuf {
-        crate::holder::record::record_path(&self.holders_dir, held::HOST_ID)
+        crate::holder::record::record_path(&self.holders_dir, self.role.holder_id())
     }
 
-    /// Mark the server Unknown for `why`: degraded by name on health, refused, and no
-    /// second server started.
+    fn holder_record(&self) -> std::io::Result<Option<crate::holder::record::HolderRecord>> {
+        let record = crate::holder::record::read_record(&self.record_path())?;
+        if record
+            .as_ref()
+            .is_some_and(|record| record.host_id != self.role.holder_id())
+        {
+            return Err(std::io::Error::other("the record names a different holder"));
+        }
+        Ok(record)
+    }
+
+    /// Mark the server Unknown: new calls to it are refused and no replacement starts.
     fn mark_unknown(&self, why: String) -> Value {
         tracing::warn!(target: "opencode2", %why, "the OpenCode 2 server's state is unknown; no second server starts");
         self.health_for(Some(format!("OpenCode 2 server unknown: {why}")));
@@ -2309,14 +2312,24 @@ impl Opencode2Host {
         }
     }
 
+    fn mark_dormant(&self) {
+        *self.adoption.lock().unwrap() = Adoption::NotClassified;
+        self.health_for(None);
+    }
+
     /// Reach a server into `server`, which holds none, by what its holder record says
     /// ([`crate::holder::classify`]): adopt a Live server once it serves; record that the
     /// runs of a Gone one end by its recorded reason, or of one whose holder reports its end
     /// by that `exit` ([`ending`]), and start a new server once its holder is gone, through
     /// which those runs then end ([`Self::hand_out`]); leave an Unknown one unreached, named
     /// on health, with no second server and no signal.
-    async fn acquire(&self, server: &mut Option<Server>) -> Result<Reached, Value> {
-        use crate::holder::classify::{classify, Classification};
+    async fn acquire(
+        &self,
+        server: &mut Option<Server>,
+        may_launch: bool,
+    ) -> Result<Reached, Value> {
+        use crate::holder::classify::{classify_found, Classification};
+        use crate::holder::record::{absence, Absence};
         use crate::runner::held_ends::{reason_of, HOLDER_LOST};
         // While a caller ends an ended server's runs and waits for its holder to exit,
         // nobody asks that holder again: on its way out it may not answer, which would
@@ -2324,27 +2337,45 @@ impl Opencode2Host {
         if let Some(wait) = self.ending_open() {
             return Ok(wait);
         }
-        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let generation = self
+            .module
+            .generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let record = self.holder_record().map_err(|error| {
+            self.mark_unknown(format!("its holder record can't be read: {error}"))
+        })?;
+        if !may_launch
+            && record
+                .as_ref()
+                .is_none_or(|found| absence(found) == Absence::Gone)
+        {
+            self.mark_dormant();
+            return Ok(Reached::Dormant);
+        }
         // A server whose plugin isn't this build's is stopped through its holder and
         // launched fresh with this build's plugin. Only it: no other host is touched.
-        if let Ok(Some(found)) = crate::holder::record::read_record(&self.record_path()) {
+        let found = if let Some(found) = record {
             if let (crate::holder::record::Absence::NotProven(_), Some(why)) = (
-                crate::holder::record::absence(&found),
+                absence(&found),
                 crate::holder::client::to_replace(&self.compat(), &found),
             ) {
                 return self.replace(found, why, generation).await;
             }
-        }
-        let found = classify(
-            &self.secrets()?,
-            &self.record_path(),
-            generation,
-            self.waits().0,
-            self.events.0.clone(),
-            Some(self.plugin_answerer()),
-            &self.compat(),
-        )
-        .await;
+            classify_found(
+                &self.secrets()?,
+                found,
+                generation,
+                self.waits().0,
+                self.events.0.clone(),
+                Some(self.plugin_answerer()),
+                &self.compat(),
+            )
+            .await
+        } else {
+            // An unconfigured vault must still refuse even a first start.
+            self.secrets()?;
+            Classification::Absent
+        };
         let attached = match found {
             Classification::Unknown(why) => return Err(self.mark_unknown(why)),
             Classification::Ended(attached, notice) => {
@@ -2383,6 +2414,10 @@ impl Opencode2Host {
                     reason_of(found.exit_reason)
                 };
                 self.record_ending(holder, reason)?;
+                if !may_launch {
+                    self.mark_dormant();
+                    return Ok(Reached::Dormant);
+                }
                 if let Some(wait) = self.ending_open() {
                     return Ok(wait);
                 }
@@ -2419,7 +2454,9 @@ impl Opencode2Host {
         tracing::info!(target: "opencode2", holder,
             "adopted the OpenCode 2 server an earlier module instance left under its holder");
         self.begin_drain(&attached.record);
-        self.update_auth_plugins(&attached).await;
+        if self.role == ServerRole::Heads {
+            self.update_auth_plugins(&attached).await;
+        }
         Ok(Reached::Client(self.attached(server, attached)))
     }
 
@@ -2429,10 +2466,9 @@ impl Opencode2Host {
     /// record is gone: a holder never removes its record, and a launch with no record is
     /// what a start with none does anyway.
     async fn gone_within(&self, within: std::time::Duration) -> Result<(), String> {
-        let path = self.record_path();
         let deadline = tokio::time::Instant::now() + within;
         loop {
-            let unproven = match crate::holder::record::read_record(&path) {
+            let unproven = match self.holder_record() {
                 Ok(Some(record))
                     if crate::holder::record::absence(&record)
                         == crate::holder::record::Absence::Gone =>
@@ -2467,7 +2503,8 @@ impl Opencode2Host {
             held,
             ready: !ending,
         });
-        self.catalog_client.send_replace(Some(client.clone()));
+        self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.publish_catalog(Some(client.clone()));
         self.note_handed(&handed);
         // The sign-ins of the server's last launch, which its holder kept; a launch that
         // follows sets its own. Health reads them without waiting on the server's lock.
@@ -2497,6 +2534,12 @@ impl Opencode2Host {
             driver.server_ready();
         }
         client
+    }
+
+    fn publish_catalog(&self, client: Option<Arc<Client>>) {
+        if self.role == ServerRole::Heads {
+            self.catalog_client.send_replace(client);
+        }
     }
 
     /// Start a new server into `server`, which holds none, through a new holder, and
@@ -2552,10 +2595,10 @@ impl Opencode2Host {
                 other => failed(other),
             })?;
         // What a later build compares before it keeps this server across a restart.
-        let digests = launch_digests(&self.config, self.vault_relay.get().is_some())
+        let digests = launch_digests(&self.config, self.module.vault_relay.get().is_some())
             .map_err(|error| unavailable(&format!("the server's digests: {error}")))?;
         let spec = crate::holder::LaunchSpec {
-            host_id: held::HOST_ID.into(),
+            host_id: self.role.holder_id().into(),
             kind: HARNESS.into(),
             program: prepared.executable.clone(),
             args: prepared.arguments.clone(),
@@ -2623,7 +2666,7 @@ impl Opencode2Host {
         // The holder records its server before letting it run.
         let deadline = tokio::time::Instant::now() + launcher::STARTUP_BUDGET;
         let record = loop {
-            match crate::holder::record::read_record(&self.record_path()) {
+            match self.holder_record() {
                 Ok(Some(record)) if record.host.is_some() => break record,
                 Ok(Some(record)) if record.stopped => {
                     return Err(unavailable(
@@ -2707,12 +2750,15 @@ impl Opencode2Host {
     #[cfg(test)]
     pub(crate) async fn restart_server(&self) -> Result<(), Value> {
         let mut server = self.server.lock().await;
-        self.catalog_client.send_replace(None);
+        self.publish_catalog(None);
         if let Some(current) = server.take() {
             self.stop_held(current).await;
         }
         publish_endpoint(&self.server_key(), None);
-        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let generation = self
+            .module
+            .generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         self.launch(&mut server, generation).await.map(|_| ())
     }
 
@@ -2901,17 +2947,27 @@ impl Opencode2Host {
     /// starts another. A server whose state is Unknown is never signalled: the daemon's end
     /// of the module's containment ends it.
     pub async fn shutdown(&self) {
+        self.shutdown_server().await;
+        if let Some(workers) = &self.workers {
+            workers.shutdown_server().await;
+        }
+    }
+
+    async fn shutdown_server(&self) {
         let mut server = self.server.lock().await;
         *self.adoption.lock().unwrap() = Adoption::NotClassified;
         self.shut_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        self.catalog_client.send_replace(None);
+        self.publish_catalog(None);
         if let Some(current) = server.take() {
             self.stop_held(current).await;
         }
         publish_endpoint(&self.server_key(), None);
+        if self.role == ServerRole::Workers {
+            self.health_for(None);
+        }
     }
 
     /// Stop `current`'s server through its holder and wait, at most [`STOP_WITHIN`], for
@@ -2926,17 +2982,16 @@ impl Opencode2Host {
         // The holder exits once it delivered its notice, and its keeper with it. A record
         // that can't be read proves nothing, so the wait goes on for it as for one not yet
         // Gone; none at all is gone, since a holder never removes its record.
-        let path = self.record_path();
         let deadline = tokio::time::Instant::now() + self.stop_within();
         loop {
-            match crate::holder::record::read_record(&path) {
+            match self.holder_record() {
                 Ok(Some(record))
                     if crate::holder::record::absence(&record)
                         != crate::holder::record::Absence::Gone => {}
                 Ok(_) => {
                     if let Ok(secrets) = self.secrets() {
                         if secrets
-                            .delete(&crate::module_secrets::holder_name(held::HOST_ID))
+                            .delete(&crate::module_secrets::holder_name(self.role.holder_id()))
                             .await
                             .is_err()
                         {
@@ -3686,7 +3741,7 @@ impl Host for Opencode2Host {
                 id: SessionId(native.0.clone()),
                 native_id: native.clone(),
                 host: HostHandle {
-                    id: HostId("opencode2-server".into()),
+                    id: HostId(self.role.handle_id().into()),
                     harness: HarnessIdentity::Opencode2,
                 },
             },

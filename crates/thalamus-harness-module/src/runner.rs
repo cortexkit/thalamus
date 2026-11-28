@@ -2191,6 +2191,15 @@ pub(crate) fn new_incarnation() -> String {
 }
 
 impl Runner {
+    pub(crate) fn holds_live_opencode2_session_on(&self, server: &str) -> Result<bool, Error> {
+        self.store.holds_live_opencode2_session_on(server)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_for_test(&self) -> &store::Store {
+        &self.store
+    }
+
     /// The store's write transactions by the source line that opened each, for a test
     /// outside the runner that finds what a request wrote.
     #[cfg(test)]

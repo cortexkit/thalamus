@@ -17,6 +17,7 @@ use thalamus_harness_opencode::{http::HolderEndpoint, v2::Client};
 
 /// The holder's host id for the shared OpenCode 2 server.
 pub(crate) const HOST_ID: &str = "opencode2";
+pub(crate) const WORKERS_HOST_ID: &str = "opencode2-workers";
 
 /// An attachment to the shared server's holder.
 pub(crate) struct Held {

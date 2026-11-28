@@ -2359,6 +2359,16 @@ impl Store {
             )
         })?)
     }
+    /// Whether the server named by a content locator has an unexpired session.
+    pub(crate) fn holds_live_opencode2_session_on(&self, server: &str) -> Result<bool, Error> {
+        Ok(self.db.with_read(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE CASE WHEN json_valid(record) THEN json_extract(record,'$.harness')=?1 AND json_extract(record,'$.expired_at') IS NULL AND json_extract(record,'$.content.harness')=?1 AND json_extract(record,'$.content.server')=?2 ELSE 0 END)",
+                [crate::opencode2::HARNESS, server],
+                |r| r.get::<_, bool>(0),
+            )
+        })?)
+    }
     /// Startup's Pi adoption index reads each Pi session row once, never its
     /// entries or journal. Malformed records remain for per-session recovery.
     pub(crate) fn pi_session_files(&self) -> Result<Vec<(String, std::path::PathBuf)>, Error> {

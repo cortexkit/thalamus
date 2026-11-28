@@ -178,10 +178,14 @@ fn expectations_with(
 ) -> BTreeMap<String, Expectation> {
     let mut expectations = BTreeMap::new();
     if let Some(opencode2) = &config.opencode2 {
-        expectations.insert(
-            crate::opencode2::held::HOST_ID.to_owned(),
-            opencode2_expectation(opencode2),
-        );
+        let expectation = opencode2_expectation(opencode2);
+        if crate::opencode2::expects_workers(root, opencode2) {
+            expectations.insert(
+                crate::opencode2::held::WORKERS_HOST_ID.to_owned(),
+                expectation.clone(),
+            );
+        }
+        expectations.insert(crate::opencode2::held::HOST_ID.to_owned(), expectation);
     }
     expectations.extend(crate::pi_hosted::launch_digests(
         root,
@@ -198,6 +202,14 @@ fn expectations_with(
 pub fn expectation_of(source: &Source, host: &str) -> Option<Expectation> {
     if host == crate::opencode2::held::HOST_ID {
         return source.config.opencode2.as_ref().map(opencode2_expectation);
+    }
+    if host == crate::opencode2::held::WORKERS_HOST_ID {
+        return source
+            .config
+            .opencode2
+            .as_ref()
+            .filter(|config| crate::opencode2::expects_workers(&source.root, config))
+            .map(opencode2_expectation);
     }
     crate::pi_hosted::launch_digests(
         &source.root,

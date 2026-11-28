@@ -47,10 +47,10 @@ pub(crate) fn interrupt_after_config_for_test(root: &Path) {
         .insert(root.to_owned());
 }
 
-fn path(root: &Path) -> PathBuf {
+fn path(root: &Path, holder_id: &str) -> PathBuf {
     // Holder scans, including those in older modules, treat every .json as a holder
     // record. Keep the JSON sidecar under another extension so they ignore it.
-    crate::holder::holders_dir(root).join("opencode2.launch-facts")
+    crate::holder::holders_dir(root).join(format!("{holder_id}.launch-facts"))
 }
 
 // Preflight, adoption and retries can read the same facts. Log each reason once per data
@@ -71,7 +71,19 @@ pub(crate) fn read(root: &Path, record: &HolderRecord) -> Option<Facts> {
     if record.host_id != held::HOST_ID {
         return unavailable(root, "not_opencode2_holder");
     }
-    let bytes = match std::fs::read(path(root)) {
+    read_any_server(root, record)
+}
+
+// Compatibility uses `read` for heads only: workers pick up auth updates at their
+// next launch. Database backup still needs the old executable's facts for either server.
+pub(super) fn read_any_server(root: &Path, record: &HolderRecord) -> Option<Facts> {
+    if !matches!(
+        record.host_id.as_str(),
+        held::HOST_ID | held::WORKERS_HOST_ID
+    ) {
+        return unavailable(root, "not_opencode2_holder");
+    }
+    let bytes = match std::fs::read(path(root, &record.host_id)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return unavailable(root, "sidecar_not_found");
@@ -136,7 +148,7 @@ impl Opencode2Host {
     }
 
     pub(super) fn record_launch_facts(&self, record: &HolderRecord) -> std::io::Result<()> {
-        let facts = launch_facts(&self.config, self.vault_relay.get().is_some())?;
+        let facts = launch_facts(&self.config, self.module.vault_relay.get().is_some())?;
         self.write_launch_facts(record, facts, State::Applied)
     }
 
@@ -152,11 +164,14 @@ impl Opencode2Host {
             facts,
             state,
         };
-        write_private_atomically(&path(&self.data_root), &serde_json::to_vec(&recorded)?)
+        write_private_atomically(
+            &path(&self.data_root, self.role.holder_id()),
+            &serde_json::to_vec(&recorded)?,
+        )
     }
 
     pub(super) async fn update_auth_plugins(&self, held: &held::Held) {
-        let Ok(facts) = launch_facts(&self.config, self.vault_relay.get().is_some()) else {
+        let Ok(facts) = launch_facts(&self.config, self.module.vault_relay.get().is_some()) else {
             return;
         };
         let Some(old) = read(&self.data_root, &held.record) else {
@@ -222,13 +237,19 @@ impl Opencode2Host {
             .data_root
             .join(format!("{}{}", abandoned::PREFIX, message_id()));
         crate::holder::record::private_dir(&root).map_err(|e| e.to_string())?;
-        let test = Arc::new(Self::new(self.ledger.clone(), self.config.clone(), &root));
+        let test = Arc::new(Self::new_server(
+            self.ledger.clone(),
+            self.config.clone(),
+            &root,
+            ServerRole::Heads,
+            Arc::new(Module::new(&root)),
+        ));
         // Use the normal holder/launcher path so the plugins' registration requests
         // reach this module's endpoint. There are no sessions in the private tree.
         if let Some(this) = self.this.get() {
             let _ = test.this.set(this.clone());
         }
-        if let Some(vault) = self.vault_relay.get() {
+        if let Some(vault) = self.module.vault_relay.get() {
             test.set_vault_relay(vault.clone());
         }
         // The test server's holder is discarded with it, so its secret stays in this
