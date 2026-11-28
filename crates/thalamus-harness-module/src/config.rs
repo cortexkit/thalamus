@@ -355,6 +355,7 @@ impl LaunchConfig {
                         ..Default::default()
                     },
                     fork_tools: settings.opencode2.fork_tools,
+                    worker_server: settings.opencode2.worker_server,
                     drain_max_minutes: settings.opencode2.drain_max_minutes,
                 }
             })
@@ -411,3 +412,37 @@ fn join_env(at: &str, user: &Env, mut card: Env, warnings: &mut Vec<Problem>) ->
 pub(crate) mod tests;
 
 pub(crate) mod converter;
+
+#[test]
+fn worker_server_resolves_from_old_and_new_approved_views() {
+    let mut view = json!({
+        "carry_containment": true,
+        "payer": {"declare": ["claude_code", "opencode", "pi"]},
+        "opencode2": {"enabled": true, "fork_tools": true, "drain_max_minutes": 10, "env": {}},
+        "pi": {"enabled": true, "fork_tools": true, "drain_max_minutes": 10,
+            "sessions_max": 6, "idle_stop_minutes": 2, "env": {}},
+        "claude_code": {"enabled": true, "fork_tools": true}
+    });
+    let resolve = |view: &serde_json::Value| {
+        let deployment = Deployment::parse(
+            br#"{"format":2,"opencode2":{"executable":"/bin/opencode","plugin":"/plugin"}}"#,
+        )
+        .unwrap();
+        let settings = crate::settings::from_effective(view).unwrap();
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap()["opencode2"].get("worker_server"),
+            view["opencode2"]
+                .get("worker_server")
+                .filter(|value| **value == true),
+        );
+        LaunchConfig::resolve(deployment, settings)
+            .opencode2
+            .unwrap()
+            .worker_server
+    };
+    assert!(!resolve(&view));
+    view["opencode2"]["worker_server"] = json!(false);
+    assert!(!resolve(&view));
+    view["opencode2"]["worker_server"] = json!(true);
+    assert!(resolve(&view));
+}

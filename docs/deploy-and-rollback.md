@@ -304,6 +304,12 @@ A rollback is a placement of the rollback copy, with the same two checks:
    old module left, the copy placed while the module is stopped, then a fresh start.
 3. Verify as in §4, with the earlier commit in `--version`.
 
+Once `opencode2.worker_server` has been on, the rollback floor is the first build
+that knows the OpenCode 2 workers server, even if the setting is off again. An
+older build relaunches a workers-server session empty on the original shared
+OpenCode 2 server (the heads server) and lists its billing under that server's
+store. If the setting has never been on, it does not raise the rollback floor.
+
 Copying the rollback copy over `<placed binary>` and restarting, without these checks,
 is not a planned rollback: the store may be past what the copy can open, and what
 happens to the hosts is left to the outgoing module's check when its control connection

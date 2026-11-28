@@ -192,6 +192,10 @@ fn converter_ignores_missing_and_format_two_config() {
 fn refusal_cases() -> Vec<(Value, &'static str)> {
     vec![
         (
+            json!({"opencode2":{"worker_server":true}}),
+            "/opencode2/worker_server",
+        ),
+        (
             json!({"opencode2":{"hosts":{"auth":{"name":"secret-value"}}}}),
             "/opencode2/hosts/auth",
         ),

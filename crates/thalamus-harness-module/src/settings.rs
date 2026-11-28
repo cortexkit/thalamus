@@ -112,6 +112,8 @@ settings_object!(Payer {
 });
 settings_object!(OpenCode {
     enabled: bool = true => |value| boolean(value, "Run OpenCode 2 when installed."),
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    worker_server: bool = false => |value| boolean(value, "Use a separate OpenCode 2 server for new worker sessions."),
     fork_tools: bool = true => fork_tools,
     drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => drain,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -270,17 +272,36 @@ pub(crate) fn parse_layer(text: &str) -> Result<(Value, Settings), Problem> {
     Ok((value, settings))
 }
 
-/// Approved views are already normalized; deserializing one must not invent defaults
-/// for keys that the daemon did not deliver.
+/// Approved views are already normalized; the module must not fill in defaults for
+/// keys the daemon did not deliver, except that older views may omit `worker_server`.
 pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
     validate(value)?;
-    let settings = serde_json::from_value(value.clone())
+    let mut view = value.clone();
+    // The daemon writes this default explicitly, but settings serialization omits it
+    // so a view approved before this field existed still round-trips.
+    if let Some(opencode2) = view.get_mut("opencode2").and_then(Value::as_object_mut) {
+        if opencode2.get("worker_server") == Some(&Value::Bool(false)) {
+            opencode2.remove("worker_server");
+        }
+    }
+    let settings = serde_json::from_value(view.clone())
         .map_err(|_| Problem::new("", "invalid effective settings"))?;
-    if serde_json::to_value(&settings).expect("settings serialize") != *value {
+    if serde_json::to_value(&settings).expect("settings serialize") != view {
         return Err(Problem::new("", "effective settings are not normalized"));
     }
     check(&settings)?;
     Ok(settings)
+}
+
+#[test]
+fn worker_server_accepts_an_enabled_settings_file_and_approved_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thalamus-harness.jsonc");
+    std::fs::write(&path, r#"{ "opencode2": { "worker_server": true } }"#).unwrap();
+    let settings = read(&path).unwrap();
+    let approved = serde_json::to_value(&settings).unwrap();
+    assert_eq!(approved["opencode2"]["worker_server"], true);
+    assert_eq!(from_effective(&approved).unwrap(), settings);
 }
 
 pub(crate) fn validate(value: &Value) -> Result<(), Problem> {

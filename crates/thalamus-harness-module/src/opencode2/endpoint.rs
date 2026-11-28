@@ -1841,6 +1841,7 @@ mod tests {
             f.ledger.clone(),
             crate::opencode2::Config {
                 fork_tools: false,
+                worker_server: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),
@@ -3048,6 +3049,7 @@ mod tests {
             f.ledger.clone(),
             crate::opencode2::Config {
                 fork_tools: false,
+                worker_server: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: "/not-executed/opencode".into(),
                 plugin: "/not-loaded/plugin".into(),

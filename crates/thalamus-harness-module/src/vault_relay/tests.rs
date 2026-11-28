@@ -333,6 +333,7 @@ mod relay {
                 ledger.clone(),
                 crate::opencode2::Config {
                     fork_tools: false,
+                    worker_server: false,
                     drain_max_minutes: crate::config::default_drain_max_minutes(),
                     executable: "/opt/opencode".into(),
                     plugin: "/opt/plugin".into(),
@@ -395,6 +396,7 @@ mod relay {
             ledger,
             crate::opencode2::Config {
                 fork_tools: false,
+                worker_server: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: "/opt/opencode".into(),
                 plugin: "/opt/plugin".into(),

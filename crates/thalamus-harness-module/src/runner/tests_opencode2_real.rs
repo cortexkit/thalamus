@@ -375,6 +375,7 @@ impl Rig {
         configure(&root, &mut providers);
         let config = crate::opencode2::Config {
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable,
             plugin: version.unwrap_or_else(|| repo.join("opencode2-plugin/thalamus")),

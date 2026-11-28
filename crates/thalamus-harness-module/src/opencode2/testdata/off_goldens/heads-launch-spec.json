@@ -1,0 +1,81 @@
+{
+  "host_id": "opencode2",
+  "kind": "opencode2",
+  "program": "<root>/opencode",
+  "args": [
+    "serve",
+    "--hostname",
+    "127.0.0.1",
+    "--port",
+    "0",
+    "--print-logs"
+  ],
+  "env": {
+    "HOME": "<root>/opencode2-server/home",
+    "OPENCODE_CONFIG": "<root>/opencode2-server/opencode.json",
+    "OPENCODE_DISABLE_AUTOUPDATE": "true",
+    "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT": "1",
+    "OPENCODE_DISABLE_EXTERNAL_SKILLS": "true",
+    "OPENCODE_DISABLE_MODELS_FETCH": "true",
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "true",
+    "SHELL": "/bin/sh",
+    "THALAMUS_BRIDGE_STATE_DIRECTORY": "<root>/opencode2-server/state/thalamus/shim",
+    "THALAMUS_OPENCODE_VERSION": "2.4.2",
+    "TMPDIR": "<root>/opencode2-server/tmp",
+    "XDG_CACHE_HOME": "<root>/opencode2-server/cache",
+    "XDG_CONFIG_HOME": "<root>/opencode2-server/config",
+    "XDG_DATA_HOME": "<root>/opencode2-server/data",
+    "XDG_STATE_HOME": "<root>/opencode2-server/state"
+  },
+  "env_clear": true,
+  "cwd": "<root>/opencode2-server/work",
+  "launch_digest": "sha256:28a5b093682b9eebee0ffb99d249c2758f06434523870afe8fc43e0341ae4e9c",
+  "digest_algorithm": "thalamus-launch-digest/1",
+  "plugin": {
+    "path": "<root>/plugin",
+    "digest": "sha256:ad7638d1519818d1e941f530b845015d9849fbae4c0c08e5bc2d21acfc8ce263",
+    "protocols_in_use": [
+      "opencode2-plugin/1"
+    ]
+  },
+  "pi": null,
+  "plugin_link": {
+    "url_variable": "THALAMUS_BRIDGE_URL",
+    "token_variable": "",
+    "token_fd_variable": "THALAMUS_BRIDGE_TOKEN_FD",
+    "withhold_token": false
+  },
+  "control": {
+    "username": "opencode",
+    "password_variable": "OPENCODE_PASSWORD",
+    "events_path": "/api/event"
+  },
+  "inventory": {
+    "path": "<root>/hosts/opencode-host-<launch-nonce>.json",
+    "record": {
+      "arguments": [
+        "serve",
+        "--hostname",
+        "127.0.0.1",
+        "--port",
+        "{port}",
+        "--print-logs"
+      ],
+      "executable": "<root>/opencode",
+      "lane": "v2",
+      "launch": "<launch-nonce>",
+      "module": "thalamus-harness-opencode",
+      "owner": null,
+      "port": 0,
+      "process": null,
+      "schema": 2,
+      "state_dir": "<root>/opencode2-server"
+    }
+  },
+  "rpc": false,
+  "term_grace": {
+    "secs": 5,
+    "nanos": 0
+  },
+  "stderr": null
+}

@@ -32,6 +32,7 @@ async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driv
         }),
         hosts: Default::default(),
         fork_tools: false,
+        worker_server: false,
         drain_max_minutes: crate::config::default_drain_max_minutes(),
     };
     let (runner, running, watcher) = Rig::open(

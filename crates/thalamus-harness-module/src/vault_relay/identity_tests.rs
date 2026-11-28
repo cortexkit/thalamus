@@ -358,6 +358,7 @@ async fn opencode2_module() {
         ledger,
         crate::opencode2::Config {
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: opencode,
             plugin,

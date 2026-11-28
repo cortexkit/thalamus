@@ -16,6 +16,7 @@ async fn an_unknown_server_refuses_operations_at_once_and_only_the_watcher_asks_
         ledger,
         Config {
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),

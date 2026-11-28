@@ -200,6 +200,7 @@ impl Rig {
             ledger.clone(),
             Config {
                 fork_tools: false,
+                worker_server: false,
                 drain_max_minutes: crate::config::default_drain_max_minutes(),
                 executable: root.join("opencode"),
                 plugin: root.join("plugin"),

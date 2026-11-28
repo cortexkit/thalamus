@@ -266,6 +266,7 @@ export default {
         ledger,
         crate::opencode2::Config {
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
@@ -423,6 +424,7 @@ async fn relayed_host(
         ledger,
         crate::opencode2::Config {
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),

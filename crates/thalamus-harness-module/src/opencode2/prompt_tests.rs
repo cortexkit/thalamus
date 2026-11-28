@@ -111,6 +111,7 @@ pub(super) fn host(root: &std::path::Path, loader: bool) -> Opencode2Host {
         ledger,
         Config {
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("not-executed"),
             plugin: root.to_owned(),

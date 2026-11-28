@@ -179,6 +179,7 @@ async fn fresh_install_describes_without_waiting_for_the_server_or_its_catalog()
             providers: json!({}),
             hosts: Hosts::default(),
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
         },
         root.path(),

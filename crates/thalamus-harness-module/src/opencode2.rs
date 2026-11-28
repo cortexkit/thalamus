@@ -142,6 +142,9 @@ pub struct Config {
     /// Enable tool-aware fork asks on this host.
     #[serde(default)]
     pub fork_tools: bool,
+    /// Place newly admitted worker sessions on a separate server.
+    #[serde(default)]
+    pub worker_server: bool,
     /// How long a held server can finish its turns before a planned host update.
     /// Zero replaces immediately.
     #[serde(default = "crate::config::default_drain_max_minutes")]
@@ -199,6 +202,7 @@ fn empty_object() -> Value {
 /// configuration and whether the vault relay is switched on: everything that decides how
 /// the server runs, apart from the plugin folder (its own digest), the server's password,
 /// its port and its plugin's link (the holder's), and the relay's address and token.
+/// `worker_server` controls session placement, not how this server runs.
 pub(crate) fn launch_facts(config: &Config, relay: bool) -> std::io::Result<Value> {
     use crate::holder::digest::{content_digest, file_digest};
     let env = crate::vault_relay::host_environment(
@@ -505,6 +509,8 @@ struct TestSeams {
     >,
     #[allow(clippy::type_complexity)]
     launch: OnceLock<Box<dyn Fn() -> Result<Arc<Client>, Value> + Send + Sync>>,
+    /// Capture the exact spec before a holder is started.
+    launch_spec: OnceLock<Mutex<Option<crate::holder::LaunchSpec>>>,
     /// How many times a caller started waiting for another caller's ending.
     waits: std::sync::atomic::AtomicUsize,
     /// How long a stop waits for the server to be proven gone, in place of [`STOP_WITHIN`].
@@ -2583,6 +2589,14 @@ impl Opencode2Host {
             term_grace: Some(TERM_GRACE),
             stderr: None,
         };
+        #[cfg(test)]
+        if let Some(capture) = self.seams.launch_spec.get() {
+            *capture.lock().unwrap() = Some(spec);
+            return Err(refusal(
+                "test_launch_captured",
+                "the holder was not started",
+            ));
+        }
         let image = crate::holder::image().map_err(|error| unavailable(&error))?;
         let launched = self.secrets()?.launch(&self.data_root, &image, &spec).await;
         let launched = match launched {
@@ -4125,6 +4139,9 @@ impl Host for Opencode2Host {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod off_goldens;
 
 /// Which host code each way the OpenCode 2 server can fail to start answers with: an
 /// operator fault its own code, everything else `host_unavailable`.

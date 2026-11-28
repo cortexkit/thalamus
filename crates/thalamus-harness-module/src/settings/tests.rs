@@ -30,17 +30,16 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     let vocabulary = jsonschema::draft202012::new(&vocabulary).unwrap();
     check_annotations(&generated, &vocabulary);
     let managed = subc_config::Schema::new(generated).unwrap();
-    assert_eq!(
-        managed.defaults(),
-        serde_json::to_value(Settings::default()).unwrap()
-    );
+    let defaults = managed.defaults();
+    assert_eq!(defaults["opencode2"]["worker_server"], false);
+    assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:a370911ceca711ffa95172f5055d415f1ebadebdfdb94d19341d9ca1ec7cdaed"
+        "sha256:c64ee24dd4eefee97ff373a7ff76e6beec89658a692705bc6494e8d02ce016ec"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:ac5505d7514784b128396735f0a96379c1bb091f78880650430d5b52b77bf40f"
+        "sha256:da4f3cb38fbb80824c2c627d7db77bc3f4907542be5a873f1d4759e39422c595"
     );
 }
 

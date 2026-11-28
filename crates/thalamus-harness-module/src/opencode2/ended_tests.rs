@@ -20,6 +20,7 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
         ledger,
         Config {
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),
@@ -147,6 +148,7 @@ async fn an_ending_whose_holder_isnt_proven_gone_ends_nothing() {
         ledger,
         Config {
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
             executable: root.join("opencode"),
             plugin: root.join("plugin"),

@@ -39,6 +39,7 @@ fn routing_harness_starts_sessions_matches_each_host() {
             providers: json!({}),
             hosts: opencode2::Hosts::default(),
             fork_tools: false,
+            worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
         },
         root,

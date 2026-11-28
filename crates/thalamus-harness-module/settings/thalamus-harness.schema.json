@@ -112,6 +112,15 @@
           "x-ck-layers": [
             "user"
           ]
+        },
+        "worker_server": {
+          "default": false,
+          "description": "Use a separate OpenCode 2 server for new worker sessions.",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
         }
       },
       "type": "object",
