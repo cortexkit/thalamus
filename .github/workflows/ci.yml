@@ -68,6 +68,14 @@ jobs:
       - name: Linux live-suite resource watchdog
         run: python3 -m unittest discover -s probes -p test_linux_resource_watchdog.py -v
 
+      - name: Check release scripts
+        if: ${{ !cancelled() }}
+        run: shellcheck -x scripts/release/*.sh
+
+      - name: Check offline release assets
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest scripts.tests.release_assets -v
+
       # Nothing internal may be tracked under .cortexkit/. The script first proves the
       # ignore block works, so it can't pass vacuously when the block is missing.
       - name: CortexKit layout allowlist

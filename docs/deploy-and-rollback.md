@@ -9,6 +9,32 @@ daemon's module entry, and `<store>` is the module's `store.db`, by default
 The checks below read the binary that will actually run and the store it will open. A
 check against a copy proves nothing about the placed file.
 
+## GitHub releases
+
+The [Release workflow](../.github/workflows/release.yml) uses
+[`scripts/release/release-build.sh`](../scripts/release/release-build.sh) to build
+`ck-thalamus-harness` from a clean commit. The build excludes code that lets test
+rigs stop the runner or its host supervisor. Each supported target must pass its
+native tests before packaging. macOS uses Developer ID Application
+signing with the hardened runtime and no entitlements, then submits the ZIP for
+notarization. The workflow verifies the extracted executable and loads the host
+code in a fresh folder, then writes a SHA-256 sidecar for each final ZIP and
+`release-manifest.json` for the installer.
+
+Each ZIP has the executable at its root alongside `opencode2-plugin/thalamus/`,
+`pi-extension/thalamus/` and `claude-code-plugin/thalamus/`. The OpenCode and Pi
+trees include their vendored Wasm. Stage the host folders as described in §3.1;
+if configuring a loader, copy it from the plugin's nested `loader/` folder
+(`opencode2-plugin/thalamus/loader/` or `pi-extension/thalamus/loader/`) to the
+configured loader path. No `node_modules` or test data ships in the ZIP.
+
+To rehearse without publishing, manually dispatch the workflow. To publish,
+use a `v<crate version>` tag on a commit that landed on `master` and passed push
+CI. The workflow uploads a draft, checks the uploaded bytes against its assets,
+then publishes. Both Windows targets are withheld from builds and releases;
+`ck setup` reports `release-incomplete` there. Set `THALAMUS_PUBLISH_WINDOWS` to
+`'true'` in the release workflow once the port is ready for both native suites.
+
 ## 1. Build
 
 ```sh
