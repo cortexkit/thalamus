@@ -223,8 +223,8 @@ use cortexkit_role_llm_runner::run::interrupt_reasons::{
 };
 
 /// The ledger listener that wakes the runner's watcher when the outcome of one of the
-/// runner's own deliveries is recorded, so it records the change at once instead of
-/// at its next periodic sweep.
+/// runner's own deliveries is recorded, so the change is taken up by the next sweep
+/// without waiting out the one-second interval (a sweep already running finishes first).
 fn wake_on_outcome(wake: Arc<tokio::sync::Notify>) -> thalamus_harness::ledger::ReceiptListener {
     Arc::new(move |change: &ReceiptChange| {
         if change.receipt.state.reports_outcome()

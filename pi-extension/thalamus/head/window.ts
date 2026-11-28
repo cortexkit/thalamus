@@ -49,8 +49,9 @@ export function createWindow({ step, wrote, onError = () => {} }: WindowOptions)
   };
 }
 
-// head.session(id) admits only attached sessions. Unattached sessions remain entirely
-// unmanaged.
+// head.session(id) admits only attached sessions. An unattached session isn't served
+// here: an unmarked Pi stays unmanaged, while a Pi its holder marked as managed runs
+// nothing until it attaches (head/compose.ts).
 // The attached sessions a registrar acts for (head/bootstrap.ts `registerHead`).
 export type Head = { session(id: string | undefined): HeadSession | undefined };
 // What the registrar calls on a session's window.
