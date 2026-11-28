@@ -1872,9 +1872,15 @@ impl Store {
         let line_changed = std::cell::Cell::new(false);
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let timing = WriterTiming::new(session_ref);
+        // When the erase starts and ends, to split a long removal into waiting for the
+        // writer plus syncing the removals journal (before), the erase itself, and the
+        // commit (after).
+        let erase_began = std::cell::Cell::new(None::<std::time::Instant>);
+        let erase_ended = std::cell::Cell::new(None::<std::time::Instant>);
         let result = self
             .db
             .remove(kind, ids, |tx, _| {
+                erase_began.set(Some(std::time::Instant::now()));
                 #[cfg(test)]
                 let _holding = Holding::writer();
                 let mut handle = Tx {
@@ -1934,9 +1940,20 @@ impl Store {
                     refusal,
                     session_records,
                 ));
+                erase_ended.set(Some(std::time::Instant::now()));
                 Ok(())
             })
             .map_err(|error| crate::removals::describe(&error));
+        if let (Some(began), Some(ended)) = (erase_began.get(), erase_ended.get()) {
+            if timing.started.elapsed() > LONG_WRITER_CALL {
+                let ms = |d: std::time::Duration| d.as_millis() as u64;
+                tracing::warn!(target: "store", session = session_ref,
+                    before_erase_ms = ms(began - timing.started),
+                    erase_ms = ms(ended - began),
+                    commit_ms = ms(ended.elapsed()),
+                    "long removal phases");
+            }
+        }
         drop(timing);
         result?;
         if line_changed.get() {
