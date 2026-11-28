@@ -20,8 +20,9 @@ which use synthetic model replies instead of a live model provider.
 ## Recording them again
 
 Record when a change to the module or the plugin is meant to change what a request
-holds. Build the holder with the same test seams as the library, then run the real-host
-tests with `THALAMUS_STEP_RECORDS_DIR` naming an empty folder and
+holds. Build the holder, the module's own executable that keeps the OpenCode 2 server for
+the tests, with the same test seams (`--features test-support`) as the library, then run
+the real-host tests with `THALAMUS_STEP_RECORDS_DIR` naming an empty folder and
 `THALAMUS_OPENCODE2_BIN` naming the executable `probes/opencode-linux/fetch.sh` stages,
 and pack the folder:
 
