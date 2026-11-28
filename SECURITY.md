@@ -34,9 +34,14 @@ the vault, Claustrum, which the module reads under its own principal,
 - OpenCode 2 and Pi make their model requests themselves, through the auth plugins
   they load (for the OpenCode 2 server, those `opencode2.hosts.plugins` names). Those
   plugins read their credentials from the vault only through the module's vault relay
-  (below), which passes the vault's replies through and shows each plugin only its own
-  share of the vault's `llm-provider` rows. The credential is then in the host's
-  memory. When routing chooses an account, the module tells the plugin only the
+  (below), which passes the vault's replies through. The relay keeps to the vault's
+  `llm-provider` rows and divides them by the plugin a connection names when it opens:
+  each connection sees only that plugin's share, and a question about a credential
+  outside it gets the vault's own `not_found`. This keeps a plugin from using another
+  provider's accounts by mistake. It is not a boundary between plugins: the relay
+  cannot check which plugin is really asking, and every plugin in one host runs in that
+  host's process, which holds the relay token, so a hostile plugin could name another
+  plugin and read that plugin's share. The credential is then in the host's memory. When routing chooses an account, the module tells the plugin only the
   account and credential ids, never a secret.
 - The exception is operator configuration: `opencode2.hosts.auth` is copied into the
   OpenCode 2 server's private `auth.json` when that file does not exist yet, so
