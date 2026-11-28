@@ -1,5 +1,5 @@
-//! The relay with real hosts: an auth plugin inside a real OpenCode 2.3.0 server (and, in
-//! `pi_hosted/tests/real.rs`, inside a real Pi 1.5.2 head) takes its client from the vault
+//! The relay with real hosts: an auth plugin inside a real OpenCode 2 server (and, in
+//! `pi_hosted/tests/real.rs`, inside a real Pi head) takes its client from the vault
 //! accessor the host's Thalamus plugins install, lists and reads its share through the
 //! relay, gets the vault's receipt field for field, and is refused a credential outside
 //! its share. On OpenCode 2 the accessor is there while the auth plugins load, and in the
@@ -229,7 +229,7 @@ async fn real_opencode2_auth_plugin_reads_its_share_through_the_vault_relay() {
         .try_init();
     let executable = std::path::PathBuf::from(
         std::env::var_os("THALAMUS_OPENCODE2_BIN")
-            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.3.0"),
+            .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh, using the test's named version"),
     );
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     // A short label: the relay's socket path lives under it.
@@ -406,7 +406,7 @@ async fn relayed_host(
 ) -> (crate::opencode2::Opencode2Host, super::Relay, Arc<StandIn>) {
     let executable = std::path::PathBuf::from(
         std::env::var_os("THALAMUS_OPENCODE2_BIN")
-            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.3.0"),
+            .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh, using the test's named version"),
     );
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let plugin = root.join("stand-in-auth");

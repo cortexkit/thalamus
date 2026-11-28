@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.326 tests of the runner groups a Claude Code session serves from
+//! Real Claude Code tests of the runner groups a Claude Code session serves from
 //! the shared runner code: a person's text Claude Code could take for one of its own
 //! commands, and the conformance kit's cases of the send-side groups (marks and client
 //! message ids, wake directives, the rich UI stamp, user commands, sender succession,

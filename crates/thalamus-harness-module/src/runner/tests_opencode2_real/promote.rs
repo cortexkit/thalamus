@@ -1,4 +1,4 @@
-//! "Send now" (`session.promote`, llm-runner `send_promote`) on real OpenCode 2.3.0: a
+//! "Send now" (`session.promote`, llm-runner `send_promote`) on real OpenCode 2: a
 //! person's message queued behind a turn whose tool call is still running joins that turn
 //! at its next step, as OpenCode 2's own `steer` delivery, and never inside the tool's
 //! result.

@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.326 tests of `session.stop_all` on a Claude Code session: the turn
+//! Real Claude Code tests of `session.stop_all` on a Claude Code session: the turn
 //! ends through Claude Code's interrupt, each of its plan tool calls still out is stopped
 //! in the module's tool lane by its key, and only then is every tool provider of the plan
 //! asked to stop what it runs for the session. They use the parent module's rig.

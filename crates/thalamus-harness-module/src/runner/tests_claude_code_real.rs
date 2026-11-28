@@ -2614,9 +2614,9 @@ async fn follow_again(rig: &Rig, reference: &str) {
     }
 }
 
-/// The upgrade of a Claude Code head that ran before deploy (as the first test head,
-/// CCTEST, did), on real Claude Code 2.1.318. Three turns are stored as the build
-/// before provider message ids stored them, each answer under its content hash: one
+/// The upgrade of a Claude Code head whose history was stored before provider message
+/// ids, simulated on real Claude Code. Three turns are stored as the build before
+/// provider message ids stored them, each answer under its content hash: one
 /// whose plan tool answers, one calling a tool the plan doesn't offer, and one Claude
 /// Code interrupts on `run.cancel`. Then the module is deployed (restarted) with the
 /// upgrade's one write interrupted after each of its steps in turn: every read stays as
@@ -3679,7 +3679,7 @@ fn main_requests(routed: &Routed, marker: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The signed floor (llm-runner §11.1.1) on real Claude Code 2.1.318, through the
+/// The signed floor (llm-runner §11.1.1) on real Claude Code, through the
 /// module's gateway, on Claude Haiku 5.5. Claude Code's floor follows the tools its
 /// requests offer, as the gateway reads them. A plan change that adds a tool, which Claude
 /// Code offers at its next run's first request, moves the floor in the write before that

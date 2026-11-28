@@ -1,4 +1,4 @@
-//! Citations of OpenCode 2 user rows on a real OpenCode 2.3.0 server, with the loopback
+//! Citations of OpenCode 2 user rows on a real OpenCode 2 server, with the loopback
 //! stand-in model. An OpenCode 2 user row has neither `parts` nor `content`: the model
 //! sees the text of each skill attached to it, then the row's own text, then its files,
 //! which is the order `opencode_v2_projected_content` lists them in. A `tag_read` answer's

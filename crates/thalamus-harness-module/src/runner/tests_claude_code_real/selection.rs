@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.326 tests of each run's model and effort (`head_selection`): the
+//! Real Claude Code tests of each run's model and effort (`head_selection`): the
 //! module writes a run's selection where the mod's `turn.step` hook reads it after
 //! launch, the hook sets it on every model request of a turn the run's prompt started,
 //! and the gateway holds a request that doesn't carry it. They use the parent module's

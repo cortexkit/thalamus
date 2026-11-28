@@ -1,4 +1,4 @@
-//! The runner's compaction on real Claude Code 2.1.326: the model limits the host sizes a
+//! The runner's compaction on real Claude Code: the model limits the host sizes a
 //! session's compaction by, the compaction marker the host has Claude Code write, and the
 //! module's gateway rendering every model request from the session's compaction view across a
 //! marker, a module restart and a `--resume`, refusing what it can't render, and leaving a

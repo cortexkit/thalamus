@@ -1,4 +1,4 @@
-//! Plan changes to a Claude Code session's tools, on real Claude Code 2.1.326: the MCP
+//! Plan changes to a Claude Code session's tools, on real Claude Code: the MCP
 //! server tells the running process its tools changed and Claude Code asks for them again,
 //! so an added tool runs with no restart; a process that doesn't ask, or whose first
 //! request of the run shows it didn't take the change, is started again with `--resume`

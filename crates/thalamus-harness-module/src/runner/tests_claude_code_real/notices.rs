@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.326 tests of sends delivered with a tool result (llm-runner
+//! Real Claude Code tests of sends delivered with a tool result (llm-runner
 //! `delivery_order` modes `tool_result` and `turn_system`, and `notices`). Claude Code's
 //! session file never holds such a send: the module's gateway lands it on the request
 //! that first sends the result of the call it rides, before forwarding that request, and

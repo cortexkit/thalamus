@@ -103,7 +103,7 @@ attests as `conformance-compaction`, as the session's compaction provider would 
 
 ## Output bounds and cut tool arguments
 
-For llm-runner 0.10.1 §§9.3.1 and 14.7, run the selected host with:
+For llm-runner 0.10.2 §§9.3.1 and 14.7, run the selected host with:
 
 ```sh
 KIT_CASES=cut_call_not_run,three_cut_steps_end_run,runner_enforced_cap,finish_reason_output_cap,finish_reason_provider_limit,max_output_tokens_caps_response \

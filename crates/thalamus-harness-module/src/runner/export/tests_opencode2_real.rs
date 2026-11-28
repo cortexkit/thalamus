@@ -1,4 +1,4 @@
-//! `session.export` on a real OpenCode 2.3.0 server: a head with two turns, a ride on a
+//! `session.export` on a real OpenCode 2 server: a head with two turns, a ride on a
 //! tool result, a steer and a plan-template send is refused while a turn runs and while a
 //! send waits, then exported held and idle. The file is OpenCode's own export byte for
 //! byte, the answer's digest, count, newest message and tag floor match it, and the side
@@ -41,7 +41,7 @@ impl Rig {
             .try_init();
         let executable = PathBuf::from(
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
-                .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.3.0"),
+                .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh, using the test's named version"),
         );
         let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut model = std::process::Command::new("python3")

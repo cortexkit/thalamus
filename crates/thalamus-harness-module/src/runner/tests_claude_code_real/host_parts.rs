@@ -1,4 +1,4 @@
-//! Host facts on a real Claude Code 2.1.326 session (`runner::host_parts`): a stopped turn
+//! Host facts on a real Claude Code session (`runner::host_parts`): a stopped turn
 //! leaves Claude Code's interrupt marker in the stopped prompt's message, which the next
 //! request sends merged with the prompt, and a person's prompt of the same text follows.
 use super::*;

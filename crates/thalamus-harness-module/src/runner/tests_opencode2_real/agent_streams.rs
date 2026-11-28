@@ -1,4 +1,4 @@
-//! Agent streams on a real OpenCode 2.3.0 server: a head streamed to a stand-in session
+//! Agent streams on a real OpenCode 2 server: a head streamed to a stand-in session
 //! door while it runs turns with a shell call and an edit, deleted from the server, and
 //! rebuilt from its stream through OpenCode's import; and a turn that completes while the
 //! door answers nothing.

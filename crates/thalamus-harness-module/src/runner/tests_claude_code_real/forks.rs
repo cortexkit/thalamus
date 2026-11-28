@@ -1,4 +1,4 @@
-//! Forks on a real Claude Code 2.1.326 head (`runner::fork::claude_code`), through the
+//! Forks on a real Claude Code head (`runner::fork::claude_code`), through the
 //! module's gateway to an in-process stand-in model that records each request as it came.
 use super::*;
 use crate::claude_code::gateway::tests::Reply;

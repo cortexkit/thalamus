@@ -1,4 +1,4 @@
-//! Real OpenCode 2.3.0 sessions whose compaction provider has no view for the request a
+//! Real OpenCode 2 sessions whose compaction provider has no view for the request a
 //! step would send: a head moved in from another host whose applied view was dropped, and
 //! a request over the model's window that the provider's ride brought no view for. Neither
 //! request reaches the stand-in model, and each turn ends `compaction_unavailable`.

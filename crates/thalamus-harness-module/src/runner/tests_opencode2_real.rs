@@ -1,4 +1,4 @@
-//! The runner driving a real OpenCode 2.3.0 server: the module starts the shared server,
+//! The runner driving a real OpenCode 2 server: the module starts the shared server,
 //! creates each session, posts its prompts under its own message ids, and stores the
 //! finished messages the server holds, numbered from 1. Each session's model requests
 //! carry only its own plan's system text and tools, and plan tools run in the module.
@@ -332,7 +332,7 @@ impl Rig {
             .try_init();
         let executable = std::path::PathBuf::from(
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
-                .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.3.0"),
+                .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh, using the test's named version"),
         );
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let (model, port) = stand_in_model(&repo, label == plan_note_undo::LABEL);

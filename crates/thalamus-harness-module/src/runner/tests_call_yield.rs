@@ -1122,7 +1122,7 @@ async fn a_handed_back_calls_result_reaches_the_session_after_a_restart() {
     assert!(f.runner.waiting_notices().unwrap().is_empty());
 }
 
-// The same on real hosts: a real OpenCode 2.3.0 server and a real Pi 1.5.2, against a
+// The same on real hosts: a real OpenCode 2 server and a real Pi, against a
 // loopback stand-in model and the stand-in tool provider, which declares `call-yield/v1`
 // and `stop-session/v1` as core does.
 

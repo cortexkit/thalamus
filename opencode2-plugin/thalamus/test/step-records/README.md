@@ -20,22 +20,31 @@ which use synthetic model replies instead of a live model provider.
 ## Recording them again
 
 Record when a change to the module or the plugin is meant to change what a request
-holds. Run the real-host tests with `THALAMUS_STEP_RECORDS_DIR` naming an empty folder,
-then pack it:
+holds. Build the holder with the same test seams as the library, then run the real-host
+tests with `THALAMUS_STEP_RECORDS_DIR` naming an empty folder and
+`THALAMUS_OPENCODE2_BIN` naming the executable `probes/opencode-linux/fetch.sh` stages,
+and pack the folder:
 
 ```sh
+cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+export THALAMUS_TEST_HOLDER_IMAGE=$PWD/target/debug/ck-thalamus-harness
 THALAMUS_STEP_RECORDS_DIR=<folder> THALAMUS_OPENCODE2_BIN=<opencode> \
   cargo nextest run --locked -p thalamus-harness-module --features test-support --lib \
-  --run-ignored only -E 'test(/tests_opencode2_real/) and not test(/long_session_cost/) and not test(/goes_out_joined|without_asking|on_a_joined_request/)'
+  --run-ignored only -E 'test(/tests_opencode2_real/) and not test(/::(long_session_cost::|opencode2_turn_cost_at_1k_and_150k_messages$|opencode2_turn_cost_by_turns_taken$|opencode2_unasked_step_cost_by_window_size$|opencode2_server_cost_by_concurrent_capped_sessions$)/) and not test(/goes_out_joined|without_asking|on_a_joined_request/)'
 python3 pack.py <folder> .
 ```
+
+The committed records above were made on OpenCode 2.2.3; a new recording is made on
+whichever release that executable is.
 
 The packer rewrites the recording's checkout and test scratch paths to `/repo` and
 `/scratch`. If it cannot infer the original paths, pass `--repo-root` and
 `--scratch-root` with the original absolute roots.
 
 A recorded session renders every request in full (`../../record.ts`), so the run leaves
-out the tests that require requests to go out joined or without asking the module.
+out the tests that require requests to go out joined or without asking the module. It
+also leaves out the cost measurements: they need a release-built holder, some must run
+alone, and their records are too large to keep.
 
 `pack.py` leaves out a test whose records are larger than 6 MB together and names it:
 the tests that measure a request's cost on sessions of a thousand messages and more

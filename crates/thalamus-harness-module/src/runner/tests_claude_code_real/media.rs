@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.326 tests of photos and files on a Claude Code session (llm-runner
+//! Real Claude Code tests of photos and files on a Claude Code session (llm-runner
 //! `attachments`, `media_only_send` and `media_refs`): a send's uploads reach the model as
 //! image and document blocks of its stdin prompt with their bytes as uploaded, a send of
 //! files alone lands where Claude Code first sent them, reads serve each file as a marker or

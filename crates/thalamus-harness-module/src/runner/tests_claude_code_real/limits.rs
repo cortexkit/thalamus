@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.326 tests of the run limits a Claude Code session honours, all held
+//! Real Claude Code tests of the run limits a Claude Code session honours, all held
 //! by the module rather than by Claude Code: the step limit (`stop_when.max_steps`) at the
 //! MCP gate and the gateway, the output cap (`generation.max_output_tokens`) as each
 //! request's `max_tokens`, and `tools: []` as a session offered no tool. They use the

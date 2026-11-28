@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.326 tests of how the module's gateway renders each model request
+//! Real Claude Code tests of how the module's gateway renders each model request
 //! from the plan in effect: the plan text Claude Code was launched with, found in the
 //! request's `system` blocks, Claude Code's own per-turn `role: system` control message,
 //! and where both stand from request to request. They use the parent module's rig.

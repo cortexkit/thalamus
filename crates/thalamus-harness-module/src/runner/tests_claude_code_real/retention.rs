@@ -1,4 +1,4 @@
-//! Real Claude Code 2.1.326 tests of a Claude Code session's retention (llm-runner
+//! Real Claude Code tests of a Claude Code session's retention (llm-runner
 //! `retention`): once a session expires, every read answers `expired` and Claude Code's
 //! process stops, while the session's folder, with Claude Code's session file in it, is
 //! kept for Astrocyte, which bills from it. The folder is deleted only once Astrocyte's

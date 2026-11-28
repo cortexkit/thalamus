@@ -1,4 +1,4 @@
-//! Agent streams on real Claude Code 2.1.326: a session's file streamed to a stand-in
+//! Agent streams on real Claude Code: a session's file streamed to a stand-in
 //! session door while it runs turns with a plan tool call and an edit, then, with Claude
 //! Code stopped, deleted and rebuilt from the stream for Claude Code to resume.
 use super::{model, plan, Rig};
