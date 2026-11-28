@@ -18,11 +18,12 @@ binary, `ck-thalamus-harness`, runs as one module, `thalamus-harness`, which hos
 OpenCode 2 sessions on one shared OpenCode 2 server, runs Pi heads headless and hosts
 Claude Code sessions. It handles that user's conversations. The OpenCode 2 server and
 each Pi head run under a holder, the module's own executable started in a hidden mode,
-so they outlive a module restart; each Claude Code session's process is the module's
-own child. Their boundaries are the loopback interface with a token on every endpoint,
-an owner-only socket for the vault relay, the identities the daemon attests, and the
-file permissions of the user's account. Thalamus is not a sandbox against a
-compromised account.
+so they outlive a module restart. Each Claude Code session's process runs under a
+supervisor the module starts, stays in the module's process group, and is stopped by
+that supervisor when the module dies. Their boundaries are the loopback interface with
+a token on every endpoint, an owner-only socket for the vault relay, the identities the
+daemon attests, and the file permissions of the user's account. Thalamus is not a
+sandbox against a compromised account.
 
 ### Provider credentials
 
@@ -65,8 +66,10 @@ below can tell its own caller from any other local process:
   its hash.
 - Each holder has a control secret, 32 random bytes the module makes, keeps in
   Claustrum and hands the holder on its stdin.
-- The vault relay has one token for a module start, kept in Claustrum as
-  `vault-relay.token` and passed to each host in its launch environment.
+- The vault relay has one token, kept in Claustrum as `vault-relay.token` and passed
+  to the OpenCode 2 server and to Pi in their launch environment; Claude Code does not
+  get it. A module start reuses a valid stored token while any holder may still be
+  running, so held hosts keep their access; otherwise it makes a new one.
 
 ### Loopback endpoints
 
@@ -87,21 +90,26 @@ The vault relay is not a loopback endpoint. It is a Unix domain socket,
 `vault-relay/relay.sock` in the module's data folder, whose folder is owner-only (0700)
 and socket 0600; on Windows it is a named pipe that refuses remote clients. A
 connection must name the relay token first, and one naming another token is closed
-without an answer. The plugins in each host read the relay's address and token from
-their launch environment and remove both.
+without an answer. The plugins in the OpenCode 2 server and in Pi read the relay's
+address and token from their launch environment and remove both.
 
 The holders, the gateway, the MCP server and the vault relay compare tokens and keys in
 constant time: one of the wrong length is refused at once, and one of the right length
 is compared without stopping at the first differing byte. A Pi head's launch token is
 checked against the hash its holder's record keeps.
 
-### Daemon identity and the launch nonce
+### Daemon-attested identity
 
-Each module proves its identity to the daemon with a launch nonce. The daemon passes it
-on an inherited pipe rather than in the environment, and the module reads it once at
-startup through `subc_os::launch_nonce`. The command line, never the environment, picks
-which module the process is, and each module's outgoing routes (to core, routing, tool
-providers and the compaction provider) are attested with its own identity.
+The daemon attests each module's identity. Normally the daemon starts the module with
+an inherited registration channel, a connection the daemon opened for that launch,
+which the module adopts at startup and makes close-on-exec before it starts any holder
+or host. The daemon's module entry must enable `registration_channel` so the vault can
+attest the module's own claims. Without that channel the module falls back to a launch
+nonce: the daemon passes it on an inherited pipe rather than in the environment, and
+the module reads it once at startup through `subc_os::launch_nonce` and sends it when
+it connects. The command line, never the environment, picks which module the process
+is, and each module's outgoing routes (to core, routing, tool providers and the
+compaction provider) are attested with its own identity.
 
 Operations that need a specific caller check the principal and scope stamp the daemon
 put on the route, never a field in the request: a session's owner, the senders and
@@ -109,8 +117,8 @@ readers its plan names, its compaction provider, and who may read an event throu
 `events_get`.
 
 On macOS a same-user debugger can attach to a process without hardened runtime and
-read the nonce from memory, so placed binaries should be signed with hardened runtime
-and without `get-task-allow`.
+use its registration channel or read its nonce from memory, so placed binaries should
+be signed with hardened runtime and without `get-task-allow`.
 
 ### Hosted programs
 
@@ -121,8 +129,11 @@ built-in tool is removed, so the model's tools are the plan's, which the module 
 through their providers under the session's scope. The plugin token stays out of the
 shell the model's tools run in (`bridge_token_reaches_bridge_only_through_inherited_fd`
 and `real_opencode2_bridge_token_stays_out_of_tool_shell` in
-`thalamus-harness-opencode`), and the server's startup log redacts credentials
-(`startup_log_is_capped_and_redacts_credentials`).
+`thalamus-harness-opencode`). The holder copies the server's output into its host log
+with three values masked: the server's password, the Basic authorization form of it,
+and the plugin token (`holder::host_log::tests::secrets_never_reach_the_log`). Nothing
+else is masked, so other credentials and conversation content the server prints stay
+in that log; review it before sharing it.
 
 A hosted Pi head's environment is built from nothing
 (`a_hosted_head_resumes_its_session_file_with_a_private_environment` in
@@ -130,15 +141,20 @@ A hosted Pi head's environment is built from nothing
 sets or any module launch variable. Pi's own built-in tools are switched off by the
 extension, and plan tools run in the module.
 
-Claude Code runs as `claude -p` with an environment built from nothing but its
-session's private home, XDG, temporary and configuration folders, the gateway's
-address and its launch key. It is offered only the tools of the session's plan, which
-the module's MCP server serves.
+Claude Code runs as `claude -p` with a cleared environment that holds only what the
+module sets: its session's private home, XDG, temporary and configuration folders, a
+fixed `PATH` and `LANG`, the file it reads each run's model and effort from, settings
+for Claude Code's own behaviour (such as no automatic compaction, updates, telemetry
+or error reporting), the gateway's address and its launch key. It is offered only the
+tools of the session's plan, which the module's MCP server serves.
 
-The module signals only processes whose recorded identity still matches, so a reused
-pid is never signalled (`process_identity::tests::signal_refuses_reused_pid`). These
-measures keep module secrets away from the tools the model runs; they do not confine
-what those tools can do as the user.
+To stop a host, the module and the holders use the child process they started or,
+where the system has one, a verified process handle, and they refuse a target whose
+recorded identity no longer matches (`process_identity::tests::signal_refuses_reused_pid`).
+Where they fall back to a pid (on macOS, or on Linux without process handles), the
+identity check and the signal are separate steps, so a pid reused between them could
+be signalled. These measures keep module secrets away from the tools the model runs;
+they do not confine what those tools can do as the user.
 
 ### Files
 
@@ -169,7 +185,8 @@ those it can call the endpoints above. It can alter owner-writable configuration
 binaries.
 
 It **cannot** act as `thalamus-harness` towards the daemon merely by claiming the
-name: that identity comes from the daemon's check of the module's launch nonce.
+name: that identity comes from the daemon's attestation, through the registration
+channel the daemon hands the module or, without it, the module's launch nonce.
 
 Protect the daemon, the module binary, its data folders and the user account as one
 trust boundary.
