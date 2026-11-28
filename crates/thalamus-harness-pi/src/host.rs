@@ -954,7 +954,17 @@ fn head_arguments(session_file: &Path, extensions: &[PathBuf]) -> Result<Vec<Str
     };
     let mut arguments: Vec<String> = ["--mode", "rpc", "--session"].map(str::to_owned).to_vec();
     arguments.push(utf8(session_file)?);
-    arguments.push("--no-extensions".into());
+    arguments.extend(
+        [
+            "--no-extensions",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-approve",
+            "--offline",
+        ]
+        .map(str::to_owned),
+    );
     for extension in extensions {
         arguments.push("-e".into());
         arguments.push(utf8(&fs::canonicalize(extension)?)?);
@@ -1391,13 +1401,30 @@ fn spawn(prepared: Prepared, version: Option<String>) -> Result<(PiHost, PiStdio
                 let _ = exit_tx.send(Some(exit));
             }
         })?;
-    let log = private_file(&prepared.launch_dir.join(STDERR_LOG_FILE))?;
+    let mut log = private_file(&prepared.launch_dir.join(STDERR_LOG_FILE))?;
+    let mut secrets: Vec<_> = prepared
+        .env
+        .iter()
+        .filter(|(name, _)| {
+            !["PATH", "HOME", "PI_CODING_AGENT_DIR"]
+                .iter()
+                .any(|fixed| name == *fixed)
+        })
+        .map(|(_, value)| value.as_encoded_bytes().to_vec())
+        .collect();
+    secrets.extend(
+        prepared
+            .bridge
+            .iter()
+            .map(|bridge| bridge.token.as_bytes().to_vec()),
+    );
     let (stderr_tx, stderr_rx) = mpsc::channel::<std::process::ChildStderr>();
     std::thread::Builder::new()
         .name("pi-host-stderr".into())
         .spawn(move || {
             if let Ok(stderr) = stderr_rx.recv() {
-                copy_capped(stderr, log);
+                copy_capped(stderr, &mut log, secrets);
+                let _ = log.sync_all();
             }
         })?;
 
@@ -1630,24 +1657,50 @@ fn fd_identity(fd: std::os::fd::RawFd) -> io::Result<(u64, u64)> {
     Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
 
-/// Keeps reading after the cap so a chatty Pi never blocks on a full stderr pipe.
-fn copy_capped(mut stderr: std::process::ChildStderr, mut log: fs::File) {
+/// Mask before applying the output cap. Keep enough unread bytes to recognize a
+/// secret split across pipe reads, and drain the pipe even after reaching the cap.
+fn copy_capped(mut stderr: impl Read, mut log: impl Write, mut secrets: Vec<Vec<u8>>) {
+    secrets.retain(|secret| !secret.is_empty());
+    secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let lookahead = secrets.first().map_or(1, Vec::len);
     let mut written = 0;
     let mut buffer = [0u8; 8192];
+    let mut pending = Vec::new();
     loop {
-        match stderr.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => {
-                let count = n.min(STDERR_LOG_LIMIT - written);
-                if count > 0 && log.write_all(&buffer[..count]).is_ok() {
-                    written += count;
-                }
-            }
+        let read = match stderr.read(&mut buffer) {
+            Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
+        };
+        if written < STDERR_LOG_LIMIT {
+            pending.extend_from_slice(&buffer[..read]);
+            let mut at = 0;
+            let mut masked = Vec::new();
+            while at < pending.len() && (read == 0 || pending.len() - at >= lookahead) {
+                if let Some(secret) = secrets
+                    .iter()
+                    .find(|secret| pending[at..].starts_with(secret))
+                {
+                    masked.extend_from_slice(b"[redacted]");
+                    at += secret.len();
+                } else {
+                    masked.push(pending[at]);
+                    at += 1;
+                }
+            }
+            pending.drain(..at);
+            let count = masked.len().min(STDERR_LOG_LIMIT - written);
+            if log.write_all(&masked[..count]).is_err() {
+                written = STDERR_LOG_LIMIT;
+            } else {
+                written += count;
+            }
+        }
+        if read == 0 {
+            break;
         }
     }
-    let _ = log.sync_all();
+    let _ = log.flush();
 }
 
 /// Closes stdin, then SIGTERM, then SIGKILL, each after the previous step's grace. Pi's

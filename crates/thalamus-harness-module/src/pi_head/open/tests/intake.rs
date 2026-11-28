@@ -678,6 +678,162 @@ async fn a_long_catch_up_is_stored_in_bounded_writes() {
     assert_eq!(writes() - before, 3, "600 entries, 200 a write");
 }
 
+async fn replay_a_long_replacement(stop: bool) {
+    use crate::runner::store::{
+        self,
+        window::{CutHead, WindowCut},
+    };
+
+    let f = fixture();
+    let (key, _) = head(&f, "bounded-replacement").await;
+    // Finish the catch-up that attach scheduled before simulating an interruption.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while Arc::strong_count(&f.endpoint) > 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "attach catch-up is still running"
+        );
+        tokio::task::yield_now().await;
+    }
+    let mut entries = Vec::new();
+    let mut parent: Option<String> = None;
+    for turn in 0..300 {
+        let (u, a) = (format!("u{turn}"), format!("a{turn}"));
+        entries.push(user(&u, parent.as_deref(), "ask"));
+        entries.push(reply(&a, &u, "answer"));
+        parent = Some(a);
+    }
+    pi_writes(&f, &key, &entries);
+    f.endpoint.take_in(&key, false).await.unwrap();
+    let store = store::Store::open(f.store.clone())
+        .unwrap()
+        .with_high_water(crate::high_water::test_handle(&f.store));
+    let runner = runner(&f);
+    let record = runner.session(&key).unwrap().unwrap();
+    let late = user("late", Some("a299"), "old user in the last batch");
+    pi_writes(&f, &key, &[late.clone(), hides("mask", "late", "a0")]);
+    store
+        .write(&key, |tx| {
+            tx.ingest_window(
+                &record,
+                &[store::window::WindowInput {
+                    entry: store::transcript::NewEntry {
+                        raw: &late.to_string(),
+                        written_at: 42,
+                        run_id: Some("old-run"),
+                        delivered_as: Some("turn"),
+                        tag_rendered: false,
+                    },
+                    tags: &[],
+                }],
+                None,
+            )?;
+            let catalog = tx.entry_catalog(&record.lineage)?;
+            tx.set_window_cut(
+                &record.lineage,
+                Some(&WindowCut {
+                    first_ordinal: catalog.first_ordinal,
+                    mid: "marker".into(),
+                    summary_mid: "summary".into(),
+                    first_mid: "u0".into(),
+                    digest: "cut".into(),
+                    marker_written_at: None,
+                    head: Some(CutHead {
+                        mid: "head".into(),
+                        digest: "head".into(),
+                        written_at: 1,
+                        lineage: record.lineage.clone(),
+                        through_ordinal: catalog.first_ordinal + 20,
+                        checkpoint: 1,
+                    }),
+                }),
+            )
+        })
+        .unwrap();
+    let facts = |endpoint: &Endpoint| {
+        let rows = endpoint.runner.stored_entry_index(&key).unwrap();
+        let late = rows.iter().find(|row| row.mid == "late").unwrap();
+        (
+            late.written_at,
+            late.run_id.clone(),
+            late.delivered_as.clone(),
+        )
+    };
+    let old_facts = facts(&f.endpoint);
+    assert_eq!(old_facts, (42, Some("old-run".into()), Some("turn".into())));
+    let writes = || f.endpoint.intake.writes.load(Ordering::Relaxed);
+    let before = writes();
+    let request = "read-after-early-edit";
+    if stop {
+        f.endpoint
+            .intake
+            .stop_after_write
+            .store(before + 1, Ordering::Relaxed);
+        assert_eq!(
+            f.endpoint.take_in_for(&key, true, Some(request)).await,
+            Err("intake_stopped_for_test")
+        );
+        let (replacement, version, prefix) = line(&f, &key);
+        assert_eq!(
+            prefix.len(),
+            201,
+            "the kept row and one batch, not the entire suffix"
+        );
+        assert_ne!(replacement, record.lineage);
+        assert_eq!(version, record.history_version + 1);
+        let step = |store: &store::Store| {
+            store.snapshot(&key, |tx| tx.transport()).unwrap().1["last_step"].clone()
+        };
+        assert_ne!(
+            step(&store)["request_id"],
+            request,
+            "not yet through the whole journal"
+        );
+        // Drop the old instance and reopen its store without the read cursor or
+        // removed-entry facts.
+        drop((store, runner));
+        let f = reopened(f).await;
+        let store = store::Store::open(f.store.clone())
+            .unwrap()
+            .with_high_water(crate::high_water::test_handle(&f.store));
+        let next = f.endpoint;
+        next.take_in_for(&key, true, Some(request)).await.unwrap();
+        let after = next.runner.session(&key).unwrap().unwrap();
+        assert_eq!(
+            (after.lineage, after.history_version),
+            (replacement, version)
+        );
+        assert_eq!(next.runner.stored_entry_index(&key).unwrap().len(), 601);
+        assert_eq!(step(&store)["request_id"], request);
+        assert_eq!(step(&store)["included_through_mid"], "late");
+    } else {
+        f.endpoint
+            .take_in_for(&key, true, Some(request))
+            .await
+            .unwrap();
+        assert_eq!(writes() - before, 3);
+        let (replacement, version, ids) = line(&f, &key);
+        assert_ne!(replacement, record.lineage);
+        assert_eq!(version, record.history_version + 1);
+        assert_eq!(ids.len(), 601);
+        assert_eq!(
+            facts(&f.endpoint),
+            old_facts,
+            "late replay must preserve removed-entry facts"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_three_batch_replacement_preserves_late_removed_entry_facts() {
+    replay_a_long_replacement(false).await;
+}
+
+#[tokio::test]
+async fn a_replacement_resumes_after_one_batch_without_replacing_again() {
+    replay_a_long_replacement(true).await;
+}
+
 /// A session under a compaction provider stores each reply without the tag number the
 /// model echoed at its start, so the stored body differs from the journal's line. The
 /// check a first read makes of the line's newest entries compares them as stored: an

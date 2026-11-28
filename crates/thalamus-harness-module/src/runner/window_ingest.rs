@@ -4,11 +4,15 @@ use super::window::unreadable;
 use super::{store, Runner};
 use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, Step};
 use serde_json::{json, Value};
+use std::{collections::BTreeMap, sync::Mutex};
 
 #[derive(Clone, Copy)]
 enum Observe<'a> {
     Default,
-    Publish(&'a (dyn Fn() + Send + Sync)),
+    Publish(
+        &'a (dyn Fn() + Send + Sync),
+        &'a Mutex<super::host_journal::PiReplay>,
+    ),
 }
 
 impl Runner {
@@ -81,6 +85,7 @@ impl Runner {
         kept: Option<usize>,
         read_at: DispatchMark,
         publish: &(dyn Fn() + Send + Sync),
+        replay: &Mutex<super::host_journal::PiReplay>,
     ) -> Result<BatchAck, &'static str> {
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         let rewrite = kept.map(|count| super::lineage::PrefixRewrite {
@@ -90,7 +95,7 @@ impl Runner {
         Box::pin(self.batch_locked_inner(
             session_ref,
             batch,
-            Some(Observe::Publish(publish)),
+            Some(Observe::Publish(publish, replay)),
             &mut guard,
             rewrite,
             read_at,
@@ -238,11 +243,25 @@ impl Runner {
         // with no parent needs the plan's run, or it would take the newest kept entry's
         // run. Usage/step marks, recorded calls and part numbers survive the cut separately
         // (store::truncate's module notes); they don't supply that reply's run.
+        let replayed = match (moving.is_none(), observe) {
+            (true, Some(Observe::Publish(_, replay))) => {
+                let replay = replay.lock().unwrap();
+                batch
+                    .messages
+                    .iter()
+                    .filter(|message| replay.had(&session.lineage, &message.mid))
+                    .map(|message| (message.mid.clone(), replay.removed[&message.mid].clone()))
+                    .collect::<BTreeMap<_, _>>()
+            }
+            _ => BTreeMap::new(),
+        };
         let restored = |mid: &str| -> Option<&super::lineage::RemovedEntry> {
-            let (moving, earlier) = moving.as_ref()?;
-            moving
-                .removed(mid)
-                .or_else(|| earlier.get(mid).and_then(|earlier| moving.removed(earlier)))
+            match &moving {
+                Some((moving, earlier)) => moving
+                    .removed(mid)
+                    .or_else(|| earlier.get(mid).and_then(|earlier| moving.removed(earlier))),
+                None => replayed.get(mid),
+            }
         };
         if session.harness == "pi" {
             for message in &mut batch.messages {
@@ -949,7 +968,13 @@ impl Runner {
                 self.store.window_changed(session_ref);
                 "window_ingest_failed"
             })?;
-        if let Some(Observe::Publish(publish)) = observe {
+        if let Some(Observe::Publish(publish, replay)) = observe {
+            if let Some((moving, _)) = moving {
+                *replay.lock().unwrap() = super::host_journal::PiReplay {
+                    lineage: session.lineage.clone(),
+                    removed: moving.into_removed(),
+                };
+            }
             publish();
         }
         self.forget_committed_submissions(session_ref);

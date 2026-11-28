@@ -200,17 +200,40 @@ impl Runner {
         let mut guard = Some(self.lock(&reference).await);
         let record = match self.session(&reference)? {
             Some(record) => {
-                if record.project_root != request.cwd
+                if !record.head
+                    || record.project_root != request.cwd
                     || record.expired_at.is_some()
                     || record.ended_reason.is_some()
                 {
                     return Err(Refusal::invalid("session_id"));
                 }
+                use super::store::harness_content::ContentLocator::Pi;
+                let Some(Pi { file, session }) = &record.content else {
+                    return Err(Refusal::invalid("session_file"));
+                };
+                let requested = std::path::Path::new(&request.session_file);
+                if session != &request.session_id
+                    || !requested.is_absolute()
+                    || (file != requested
+                        && !std::fs::canonicalize(file).is_ok_and(|recorded| {
+                            std::fs::canonicalize(requested).is_ok_and(|named| named == recorded)
+                        }))
+                {
+                    return Err(Refusal::invalid("session_file"));
+                }
+                if let Some(token) = &request.launch {
+                    host.check_bind(token, &record.key).map_err(|code| {
+                        Refusal::new(
+                            code,
+                            "another Pi is bound to the session",
+                            Some(json!({"field":"session_id"})),
+                        )
+                    })?;
+                }
                 let mut attached = record.clone();
                 // Pi may have restarted on another model since the session froze one.
                 self.record_pi_model(&mut attached, &request.model);
                 self.seed_pi_selection(&mut attached, &request.model);
-                record_pi_journal(&mut attached, request);
                 let patch = RecordPatch::between(&record, &attached);
                 if patch.is_empty() {
                     attached
@@ -1116,15 +1139,6 @@ impl Runner {
         self.hosts
             .get(harness)
             .is_some_and(|host| host.supervises_idle_parking())
-    }
-}
-
-/// Record where Pi keeps this session's entries, when the attach names another file than
-/// the one recorded (Pi moved or the session was resumed from a copy).
-fn record_pi_journal(record: &mut SessionRecord, request: &crate::pi_head::OpenRequest) {
-    let journal = pi_journal(request);
-    if journal.is_some() && record.content != journal {
-        record.content = journal;
     }
 }
 

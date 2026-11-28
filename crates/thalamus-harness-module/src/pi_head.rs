@@ -135,6 +135,7 @@ struct HostedPi {
 /// The answer to an attach of a held Pi the module hasn't adopted yet: the extension waits
 /// and tries again.
 pub(crate) const RECOVERING: &str = "recovering";
+const SESSION_BOUND: &str = "pi_head_session_already_bound";
 
 /// How many of the newest entries on Pi's active path the first look for an entry the
 /// line also holds goes through, when the path left the line's newest entry; each further
@@ -987,6 +988,19 @@ impl PiHeadHost {
         }
     }
 
+    pub(crate) fn check_bind(&self, token: &str, key: &str) -> Result<(), &'static str> {
+        let token = launch_hash(token);
+        let attached = self.attached.lock().unwrap();
+        if attached
+            .get(key)
+            .and_then(|current| current.rpc.as_ref())
+            .is_some_and(|(bound, _)| bound != &token)
+        {
+            return Err(SESSION_BOUND);
+        }
+        Ok(())
+    }
+
     /// The module refused the attach of the Pi started with `token`: its supervisor
     /// stops it.
     pub(crate) fn refuse_launch(&self, token: &str, reason: &str) {
@@ -1020,7 +1034,7 @@ impl PiHeadHost {
         key: &str,
         session: &SessionId,
         cwd: &str,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), &'static str> {
         let token = launch_hash(token);
         self.bind_launch_hash(&token, key, session, cwd)
     }
@@ -1031,7 +1045,7 @@ impl PiHeadHost {
         key: &str,
         session: &SessionId,
         cwd: &str,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<(), &'static str> {
         let (rpc, attach, identity) = {
             let hosted = self.hosted.lock().unwrap();
             let pi = hosted.get(token).ok_or("pi_head_not_hosted")?;
@@ -1042,29 +1056,26 @@ impl PiHeadHost {
             )
         };
         let held = identity.is_some();
-        if let Some(identity) = identity {
-            self.held_keys.lock().unwrap().insert(key.into(), identity);
-        }
-        let (reference, abandoned) = {
+        let reference = {
             let mut attached = self.attached.lock().unwrap();
             let current = attached
                 .get_mut(key)
                 .filter(|current| &current.session == session)
                 .ok_or("pi_head_detached")?;
-            let same = current
+            if current
                 .rpc
                 .as_ref()
-                .is_some_and(|(bound, _)| bound == token);
-            let mut abandoned = BTreeMap::new();
-            if !same && current.rpc.is_some() {
-                // What was handed to another Pi can't be judged by this one's counts.
-                abandoned = std::mem::take(&mut current.handed);
-                current.stops = Arc::default();
+                .is_some_and(|(bound, _)| bound != token)
+            {
+                return Err(SESSION_BOUND);
             }
             current.rpc = Some((token.to_owned(), rpc.clone()));
             current.cwd = cwd.to_owned();
-            (current.reference.clone(), abandoned)
+            current.reference.clone()
         };
+        if let Some(identity) = identity {
+            self.held_keys.lock().unwrap().insert(key.into(), identity);
+        }
         // A held Pi outlives module restarts, and nothing can be handed to it until its
         // extension opens the session in this instance. Said once each time this instance
         // takes a Pi on (a launch or an adoption), with how long the open took, so the log
@@ -1080,7 +1091,6 @@ impl PiHeadHost {
                 since_taken_on_ms = taken_on_at.elapsed().as_millis() as u64,
                 "a held Pi's session is bound to it in this module instance");
         }
-        self.abandon_handed(&reference, abandoned);
         let listener = self.listener.read().unwrap().clone();
         let changed = reference.clone();
         let (host, pipe, bound) = (Arc::downgrade(self), Arc::downgrade(&rpc), key.to_owned());

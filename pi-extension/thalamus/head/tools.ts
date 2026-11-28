@@ -308,7 +308,7 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
     surfaces.set(id, surface!);
   }
 
-  // The plan's system text replaces Pi's own prompt on every run of an attached session.
+  // An attached session uses only the plan's system text, even when the plan has none.
   // An unreachable module leaves the surface as it was; a pending change then waits.
   pi.on("before_agent_start", async (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
@@ -341,7 +341,7 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
       asks?.runStarted(id!, undefined);
       onError(error);
     }
-    return typeof surface.system_text === "string" ? { systemPrompt: surface.system_text } : undefined;
+    return { systemPrompt: typeof surface.system_text === "string" ? surface.system_text : "" };
   });
 
   // Every tool call a model step makes passes this gate: Pi runs each one through its

@@ -77,6 +77,9 @@ pending = os.path.join(HERE, "captured-%d.pending" % PID)
 with open(pending, "w") as handle:
     json.dump(captured, handle)
 os.rename(pending, os.path.join(HERE, "captured-%d.json" % PID))
+if OPTIONS.get("stderr_env"):
+    # Place the secret across the launcher's first pipe-read boundary.
+    os.write(2, b"x" * 8188 + os.environ[OPTIONS["stderr_env"]].encode() + b": after\n")
 
 argv = sys.argv[1:]
 session_id = argv[argv.index("--session-id") + 1] if "--session-id" in argv else None

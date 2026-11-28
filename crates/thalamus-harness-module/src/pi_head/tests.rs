@@ -933,8 +933,7 @@ async fn a_steer_queued_while_a_stop_aborts_the_turn_is_preserved_after_it() {
 
 /// A delivery handed to a Pi that exits or is stopped before it lands can't be judged
 /// by the Pi started next, which never heard of it, and no landing for it can come: its
-/// outcome is unknown, so it no longer holds back the session's message starts. The same
-/// holds when another Pi binds the session before the first was released.
+/// outcome is unknown, so it no longer holds back the session's message starts.
 #[tokio::test]
 async fn a_delivery_handed_to_a_pi_that_goes_away_has_an_unknown_outcome() {
     let f = fixture().await;
@@ -946,24 +945,44 @@ async fn a_delivery_handed_to_a_pi_that_goes_away_has_an_unknown_outcome() {
     until_handed(&f).await;
     f.host.release_pi(LAUNCH);
     assert_eq!(receipt(&f, "gone").state, ReceiptState::OutcomeUnknown);
+}
 
+#[tokio::test]
+async fn a_second_launch_cannot_replace_a_live_pis_binding() {
+    let f = fixture().await;
+    f.host.release_pi(LAUNCH);
     let _first = f
         .host
         .host_pi("first", PathBuf::from(SESSION_FILE), f.pi.rpc.clone());
     f.host
         .bind_launch("first", KEY, &f.session, "/project")
         .unwrap();
-    f.host.deliver(KEY, queued("replaced")).await.unwrap();
+    f.host
+        .deliver(
+            KEY,
+            DeliveryRequest {
+                class: DeliveryClass::Queue,
+                ..request(&f.session, "in-flight")
+            },
+        )
+        .await
+        .unwrap();
     until_handed(&f).await;
-    assert_eq!(receipt(&f, "replaced").state, ReceiptState::HandedToHost);
     let second = FakePi::start();
     let _second = f
         .host
         .host_pi("second", PathBuf::from(SESSION_FILE), second.rpc.clone());
+    assert_eq!(
+        f.host.bind_launch("second", KEY, &f.session, "/project"),
+        Err(SESSION_BOUND)
+    );
+    assert!(f.host.bound_to(&f.session.0, &launch_hash("first")));
+    assert_eq!(receipt(&f, "in-flight").state, ReceiptState::HandedToHost);
+    f.host.release_pi("first");
     f.host
         .bind_launch("second", KEY, &f.session, "/project")
         .unwrap();
-    assert_eq!(receipt(&f, "replaced").state, ReceiptState::OutcomeUnknown);
+    assert_eq!(receipt(&f, "in-flight").state, ReceiptState::OutcomeUnknown);
 }
 
 /// At a stop that keeps the hosts, this module instance lets its Pi go: the Pi keeps

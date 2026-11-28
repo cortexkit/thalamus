@@ -26,11 +26,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+mod intake;
+pub use intake::PathBatch;
+
 const BLOCK_BYTES: usize = 64 << 10;
 /// How much of the file's start a read takes for the session's header line, which every
 /// read checks; a longer header is read on from there.
 const HEADER_BYTES: u64 = 4 << 10;
-const MAX_LINE_BYTES: usize = 64 << 20;
+pub const MAX_LINE_BYTES: usize = 64 << 20;
 
 #[derive(Debug)]
 pub enum Error {
@@ -153,6 +156,7 @@ impl Index {
 pub struct Journal {
     path: PathBuf,
     session: String,
+    intake_file: Option<File>,
     index: Index,
     /// A stretch of the file, kept for the length of one lookup so a walk or a run of
     /// neighbouring entries reads each byte once: one block, or, when a backward walk
@@ -178,6 +182,7 @@ impl Journal {
         Self {
             path: path.to_owned(),
             session: session.to_owned(),
+            intake_file: None,
             index: Index::default(),
             cache_start: 0,
             cache: Vec::new(),
@@ -711,16 +716,17 @@ impl Journal {
                 return Ok(None);
             }
             let bytes = &block[skip..];
-            if let Some(newline) = bytes.iter().position(|b| *b == b'\n') {
+            let newline = bytes.iter().position(|b| *b == b'\n');
+            if line.len() + newline.unwrap_or(bytes.len()) > MAX_LINE_BYTES {
+                return Err(Error::Invalid("an entry is larger than 64 MiB".into()));
+            }
+            if let Some(newline) = newline {
                 line.extend_from_slice(&bytes[..newline]);
                 let next = offset + line.len() as u64 + 1;
                 return Ok(Some((line, next)));
             }
             line.extend_from_slice(bytes);
             at += bytes.len() as u64;
-            if line.len() > MAX_LINE_BYTES {
-                return Err(Error::Invalid("an entry is larger than 64 MiB".into()));
-            }
         }
     }
 

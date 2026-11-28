@@ -1511,14 +1511,12 @@ impl Endpoint {
             .session(&reference)
             .map_err(|_| "shim_unavailable")?
             .ok_or("session_missing")?;
-        self.host
-            .bind_launch(
-                launch,
-                &record.key,
-                &SessionId(request.session_id.clone()),
-                &request.cwd,
-            )
-            .map_err(|_| "pi_head_not_hosted")?;
+        self.host.bind_launch(
+            launch,
+            &record.key,
+            &SessionId(request.session_id.clone()),
+            &request.cwd,
+        )?;
         self.host.set_answers_forks(&record.key, forks);
         self.runner
             .recover_pi_handoffs(&self.host, &reference)

@@ -17,6 +17,7 @@ mod on_demand_restart;
 mod plan_view;
 mod read_tool;
 mod say_live;
+mod seal;
 mod send_answers_early;
 mod shared_groups;
 mod tool_input_delta;

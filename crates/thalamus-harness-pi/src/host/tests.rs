@@ -1577,6 +1577,11 @@ async fn a_hosted_head_resumes_its_session_file_with_a_private_environment() {
             "--session",
             file,
             "--no-extensions",
+            "--no-context-files",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-approve",
+            "--offline",
             "-e",
             bridge,
             "-e",
@@ -1659,6 +1664,37 @@ async fn a_hosted_head_keeps_the_previous_runs_stderr() {
     second.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_direct_pis_stderr_masks_launch_secrets_before_logging() {
+    let fixture = Fixture::new(serde_json::json!({"stderr_env": "TEST_LAUNCH_BEARER"}));
+    let mut launch = fixture.head();
+    let secret = "synthetic-bearer-for-the-stderr-test";
+    launch
+        .env
+        .push(("TEST_LAUNCH_BEARER".into(), secret.into()));
+    let (mut host, _stdio) = fixture.start_head(launch).await.unwrap();
+    fixture.captured(host.record().process.pid).await;
+    let log = host.stderr_log_path();
+    host.shutdown().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = fs::read_to_string(&log).unwrap();
+        if text.ends_with(": after\n") {
+            assert!(
+                !text.contains(secret),
+                "the child secret reached stderr log"
+            );
+            assert!(text.ends_with("[redacted]: after\n"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the child's stderr was not drained"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// A held head's launch is the hosted head's launch, resolved without starting anything:
 /// the same arguments, working folder and environment built from nothing, and an inventory
 /// record that, once a holder names Pi and itself in it, every sweep recognises and leaves
@@ -1678,6 +1714,11 @@ async fn a_held_head_launch_is_the_hosted_launch_with_its_record_left_to_the_hol
             "--session".into(),
             file.display().to_string(),
             "--no-extensions".into(),
+            "--no-context-files".into(),
+            "--no-skills".into(),
+            "--no-prompt-templates".into(),
+            "--no-approve".into(),
+            "--offline".into(),
             "-e".into(),
             fixture.bridge.extension.display().to_string(),
             "-e".into(),

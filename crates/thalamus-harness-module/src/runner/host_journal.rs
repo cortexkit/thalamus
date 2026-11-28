@@ -11,6 +11,21 @@ use super::window::unreadable;
 use super::*;
 use store::truncate::{CutOutcome, LineCut};
 
+/// Removed-entry facts retained while Pi streams the rest of a replacement. These
+/// are deliberately not stored. After a module restart, any rows not yet written are
+/// appended to the new line without recovering the old write time, run or delivery facts.
+#[derive(Default)]
+pub(crate) struct PiReplay {
+    pub(super) lineage: String,
+    pub(super) removed: BTreeMap<String, super::lineage::RemovedEntry>,
+}
+
+impl PiReplay {
+    pub(crate) fn had(&self, lineage: &str, mid: &str) -> bool {
+        self.lineage == lineage && self.removed.contains_key(mid)
+    }
+}
+
 /// Where a journal entry stands on a session's current history line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Standing {

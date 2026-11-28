@@ -323,26 +323,27 @@ impl PiHeadHost {
                 .await);
         }
         let session = SessionId(ready.native_id);
-        if self
+        if let Err(reason) = self
             .attach(
                 key,
                 &launch.session_ref,
                 session.clone(),
                 metadata.model.clone(),
             )
-            .is_err()
-            || supervisor
-                .host()
-                .bind_launch_hash(
+            .map_err(|_| "pi_session_mismatch")
+            .and_then(|()| {
+                supervisor.host().bind_launch_hash(
                     generation.id(),
                     key,
                     &session,
                     &generation.working_dir.to_string_lossy(),
                 )
-                .is_err()
+            })
         {
-            self.detach(key, &session);
-            return Err(pending.fail("pi_session_mismatch", None).await);
+            if reason != SESSION_BOUND {
+                self.detach(key, &session);
+            }
+            return Err(pending.fail(reason, None).await);
         }
         self.set_answers_forks(key, metadata.forks);
         self.associate_session_file(key, generation.request.paths.session_file.clone());

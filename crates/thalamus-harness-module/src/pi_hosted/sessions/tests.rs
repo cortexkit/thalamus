@@ -184,7 +184,12 @@ async fn pi_on_demand_paths_prepare_two_launches_without_touching_the_journals()
                 "rpc",
                 "--session",
                 paths.session_file.to_str().unwrap(),
-                "--no-extensions"
+                "--no-extensions",
+                "--no-context-files",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-approve",
+                "--offline"
             ]
         );
         assert_eq!(prepared.working_dir, cwd);

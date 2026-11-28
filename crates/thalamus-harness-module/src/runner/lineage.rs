@@ -264,6 +264,13 @@ pub(super) const PREFIX_MOVED: &str = "prefix_line_moved";
 pub(super) const PREFIX_UNFIT: &str = "prefix_cut_unfit";
 
 impl PrefixPlan {
+    pub(super) fn into_removed(self) -> std::collections::BTreeMap<String, RemovedEntry> {
+        match self {
+            Self::Cut { removed, .. } => removed,
+            Self::Copy(moving) => moving.removed,
+        }
+    }
+
     /// The facts a removed entry gives to the same message when it is stored again.
     pub(super) fn removed(&self, mid: &str) -> Option<&RemovedEntry> {
         match self {
@@ -397,6 +404,7 @@ pub(super) struct SurvivorMove {
 
 /// Facts of an entry removed by a cut or a [`SurvivorMove`] that the same message keeps
 /// when it is stored again after the kept prefix.
+#[derive(Clone)]
 pub(super) struct RemovedEntry {
     /// The run it belonged to, if any.
     pub(super) run_id: Option<String>,

@@ -89,6 +89,13 @@ function rig({ surface, confirm, override, model, toolConnection }: {
 const changed = { generation: 1, system_text: "NEW SYSTEM", tools: [tool("read")], install: true };
 const effective = { generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
 
+test("an_attached_plan_without_system_text_never_inherits_the_pi_prompt", async () => {
+  const empty = { ...effective, system_text: null };
+  const r = rig({ surface: () => empty, confirm: () => empty });
+  await r.start();
+  assert.equal(await r.run(), "");
+});
+
 test("a_due_change_is_installed_read_back_and_confirmed_at_the_runs_start", async () => {
   const r = rig({ surface: () => changed, confirm: () => ({ ...changed, install: undefined }) });
   await r.start();

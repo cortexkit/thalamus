@@ -15,11 +15,11 @@
 //! ([`crate::runner::host_journal`]). An edit of the newest reply so costs one entry.
 use super::*;
 use crate::bridge::shim_v4::{Batch, Message, Step};
-use crate::runner::host_journal::{LineCutDone, Standing};
+use crate::runner::host_journal::{LineCutDone, PiReplay, Standing};
 use crate::runner::store::harness_content::ContentLocator;
 use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
 use std::collections::{BTreeMap, BTreeSet};
-use thalamus_harness_pi::content::{Found, Journal};
+use thalamus_harness_pi::content::{Found, Journal, PathBatch};
 
 /// How many of the line's newest entries the first read after an attach reads again from
 /// the journal. The module may have stopped between Pi writing an edit and the line
@@ -31,14 +31,14 @@ const RECHECK_ENTRIES: u64 = 32;
 /// write holds the store's writer for long.
 const WRITE_ENTRIES: usize = 200;
 const WRITE_BYTES: usize = 4 << 20;
-/// How far back the first look for the newest entry the line and a moved active path
-/// share goes; each further look goes four times as far.
+/// How many ids to compare at a time when looking for a shared fork point.
 const FORK_LOOK: usize = 64;
 
 /// One session's journal and the reader's place in it.
 pub(super) struct Reader {
     journal: Arc<Mutex<Journal>>,
     turn: Arc<Mutex<JournalTurn>>,
+    replay: Mutex<PiReplay>,
     /// The newest journal entry taken in, of any kind. `None` until the first read after
     /// an attach, and again after a read that failed part way: the next read then starts
     /// from the line's own newest entries.
@@ -93,6 +93,8 @@ pub(in crate::pi_head) struct Intake {
     /// stored in pieces.
     #[cfg(test)]
     pub(super) writes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) stop_after_write: std::sync::atomic::AtomicUsize,
 }
 
 impl Intake {
@@ -128,6 +130,26 @@ fn counted(entry: &Value) -> bool {
 
 fn id_of(entry: &Value) -> Option<&str> {
     entry["id"].as_str().filter(|id| !id.is_empty())
+}
+
+fn last_id(batch: &PathBatch) -> Result<String, &'static str> {
+    batch
+        .entries
+        .last()
+        .and_then(|found| id_of(&found.entry))
+        .map(str::to_owned)
+        .ok_or("invalid_message")
+}
+
+fn note_cut(end: &mut Option<u64>, ordinal: u64) {
+    *end = Some(end.map_or(ordinal, |end| end.min(ordinal)));
+}
+
+fn standing_row(found: &Found) -> Result<(String, Value), &'static str> {
+    Ok((
+        id_of(&found.entry).ok_or("invalid_message")?.to_owned(),
+        served(found)?,
+    ))
 }
 
 /// The body the runner stores and serves for a journal entry. The private-use character
@@ -299,6 +321,7 @@ impl Endpoint {
         let reader = Arc::new(tokio::sync::Mutex::new(Reader {
             journal: Arc::new(Mutex::new(Journal::new(&file, &session))),
             turn: turn.clone(),
+            replay: Mutex::default(),
             cursor: None,
         }));
         readers.insert(
@@ -355,10 +378,15 @@ impl Endpoint {
         let mut reader = reader.lock().await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            match self
+            let result = self
                 .take_in_once(reference, session, step, request, &mut reader)
-                .await
-            {
+                .await;
+            reader
+                .journal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish_intake();
+            match result {
                 Ok(()) => return Ok(()),
                 Err(reason) => {
                     let busy = reason == SESSION_BUSY || reason == STORE_BUSY || reason == "reopen";
@@ -408,130 +436,39 @@ impl Endpoint {
                     .map(|(_, ordinal)| ordinal + 1);
             }
         }
-        let wanted = after.clone();
-        let mut found = read(&reader.journal, move |journal| {
-            journal.path_after(wanted.as_deref())
-        })
-        .await?;
+        read(&reader.journal, Journal::start_intake).await?;
+        let mut found = self.path_batch(reader, after.clone()).await?;
         let branched = found.is_none();
         let mut prior_user = None;
         if branched {
             // Discard a reply from the old branch even if the new branch has no reply.
             prior_user = std::mem::take(&mut *reader.turn.lock().unwrap()).user;
-            // `after` is no longer on Pi's active path: the path moved to another branch.
-            // The line is cut after the newest entry both still hold.
             let fork = self.fork(reference, reader).await?;
             tracing::warn!(target: "pi_head", session = %reference, left = ?after, shared = ?fork.as_ref().map(|(mid, _)| mid),
                 "Pi's active path left the session's newest entries; the history is cut back to the newest entry both hold. \
                  Another process writing the same session file causes this too");
             agreed_end = Some(fork.as_ref().map_or(0, |(_, ordinal)| ordinal + 1));
             after = fork.map(|(mid, _)| mid);
-            let wanted = after.clone();
-            found = read(&reader.journal, move |journal| {
-                journal.path_after(wanted.as_deref())
-            })
-            .await?;
+            found = self.path_batch(reader, after.clone()).await?;
         }
-        let mut found = found.ok_or("journal_moved")?;
-        let checked = recheck || agreed_end.is_some();
-        // An edit the active path no longer holds (one on a branch it moved away from, or
-        // on one it left while the module was down) may have changed an entry it still
-        // holds from before the branches parted. Pi serves that entry unedited again, so
-        // it is looked at as an edit's target is. Such an edit was written after the
-        // entry both branches share, so only the lines after `after` are read for it.
-        let left_behind = match after.clone().filter(|_| checked) {
-            Some(after) => read(&reader.journal, move |journal| {
-                journal.edit_targets_off_path_after(&after)
-            })
+        let mut batch = found.ok_or("journal_moved")?;
+        let checked = (recheck && !line_empty) || branched;
+        let (mut prefix, keep_end) = if checked || after.is_some() {
+            self.reconcile(
+                reference,
+                reader,
+                after.as_deref(),
+                &batch,
+                checked,
+                agreed_end,
+            )
             .await?
-            .unwrap_or_default(),
-            None => Vec::new(),
-        };
-        // The entries the read brought that count, and the entries an edit among them
-        // (or one left behind) changes that it didn't bring.
-        let listed: BTreeSet<String> = found
-            .iter()
-            .filter_map(|found| id_of(&found.entry).map(str::to_owned))
-            .collect();
-        let outside: Vec<String> = found
-            .iter()
-            .filter(|found| found.entry["type"] == "context_edit")
-            .filter_map(|found| found.entry["targetId"].as_str())
-            .chain(left_behind.iter().map(String::as_str))
-            .filter(|target| !listed.contains(*target))
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let mut keep_end = agreed_end.filter(|_| checked);
-        // Ids the line didn't hold before this read: the only ones a delivery can land on.
-        let mut absent: BTreeSet<String> = BTreeSet::new();
-        let mut prefix = 0;
-        if line_empty {
-            absent = listed.clone();
         } else {
-            let mut rows = Vec::new();
-            if checked {
-                for found in found.iter().filter(|found| counted(&found.entry)) {
-                    let id = id_of(&found.entry).ok_or("invalid_message")?;
-                    rows.push((id.to_owned(), served(found)?));
-                }
-            }
-            let within = rows.len();
-            if !outside.is_empty() {
-                let targets = outside.clone();
-                let edited = read(&reader.journal, move |journal| {
-                    let ids: Vec<&str> = targets.iter().map(String::as_str).collect();
-                    journal.entries(&ids)
-                })
-                .await?;
-                for target in &outside {
-                    // A target the active path doesn't hold, or one the line never
-                    // counted, changes nothing the line holds.
-                    if let Some(found) = edited.get(target).filter(|found| counted(&found.entry)) {
-                        rows.push((target.clone(), served(found)?));
-                    }
-                }
-            }
-            let standing = if rows.is_empty() {
-                Vec::new()
-            } else {
-                self.runner.line_standing(reference, &rows)?
-            };
-            if checked {
-                prefix = standing[..within]
-                    .iter()
-                    .take_while(|standing| matches!(standing, Standing::Same(_)))
-                    .count();
-                if let Some(Standing::Same(ordinal)) = prefix.checked_sub(1).map(|at| standing[at])
-                {
-                    keep_end = Some(ordinal + 1);
-                }
-                for ((id, _), standing) in rows[..within].iter().zip(&standing[..within]) {
-                    if *standing == Standing::Absent {
-                        absent.insert(id.clone());
-                    }
-                }
-                // `keep_end` now ends the line where it stops agreeing with the journal:
-                // an entry the line holds past that point (one the journal's path no
-                // longer has there) is cut with the rest and stored again in its place.
-            } else {
-                absent = found
-                    .iter()
-                    .filter(|found| counted(&found.entry))
-                    .filter_map(|found| id_of(&found.entry).map(str::to_owned))
-                    .collect();
-            }
-            for standing in &standing {
-                if let Standing::Changed(ordinal) = standing {
-                    keep_end = Some(keep_end.map_or(*ordinal, |end| end.min(*ordinal)));
-                }
-            }
-        }
-        // The line is cut where it stops agreeing with the journal, and the journal's
-        // entries from there on are read again, under their edits.
-        let mut replace: Option<usize> = None;
+            (0, None)
+        };
+        let mut replace = None;
         let mut cut = false;
+        let mut previously_stored = BTreeSet::new();
         if let Some(keep_end) = keep_end {
             if !recheck && !branched {
                 prior_user = std::mem::take(&mut *reader.turn.lock().unwrap()).user;
@@ -542,6 +479,7 @@ impl Endpoint {
                     tracing::info!(target: "pi_head", session = %reference, removed = removed.len(), keep_end,
                         "the session's newest entries were cut to follow Pi's journal");
                     cut = true;
+                    previously_stored.extend(removed);
                 }
                 LineCutDone::Unfit { reason, kept } => {
                     tracing::warn!(target: "pi_head", session = %reference, reason, kept,
@@ -550,61 +488,212 @@ impl Endpoint {
                 }
             }
             if cut || replace.is_some() {
-                // The line now ends with this entry, which is where the read stands if
-                // the journal holds nothing after it.
                 after = self.runner.line_mid_before(reference, keep_end)?;
-                let wanted = after.clone();
-                found = read(&reader.journal, move |journal| {
-                    journal.path_after(wanted.as_deref())
-                })
-                .await?
-                .ok_or("journal_moved")?;
+                batch = self
+                    .path_batch(reader, after.clone())
+                    .await?
+                    .ok_or("journal_moved")?;
                 prefix = 0;
+                if replace.is_some() {
+                    // The rewrite records removed ids for later pages. On this first page,
+                    // don't match an already recorded user entry to a pending delivery again.
+                    previously_stored = self.stored_users(reference, &batch)?;
+                }
             }
         }
-        let newest = found
-            .last()
-            .and_then(|found| id_of(&found.entry))
-            .map(str::to_owned);
         let mut turn = reader.turn.lock().unwrap().clone();
         if prior_user.is_some() && prior_user == after {
-            // The new path still starts after the same prompt, but its reply is new.
             turn.user = prior_user;
         }
-        for found in found
-            .iter()
-            .filter(|found| counted(&found.entry))
-            .take(prefix)
-        {
-            turn.take(&found.entry, found.last_edit.as_ref());
+        let mut stored = false;
+        loop {
+            if !batch.entries.is_empty() {
+                after = Some(last_id(&batch)?);
+            }
+            let mut entries = Vec::new();
+            let mut absent = BTreeSet::new();
+            for found in batch
+                .entries
+                .into_iter()
+                .filter(|found| counted(&found.entry))
+            {
+                if prefix > 0 {
+                    prefix -= 1;
+                    turn.take(&found.entry, found.last_edit.as_ref());
+                } else {
+                    let id = id_of(&found.entry).ok_or("invalid_message")?;
+                    if !previously_stored.contains(id) {
+                        absent.insert(id.to_owned());
+                    }
+                    entries.push(found);
+                }
+            }
+            stored |= self
+                .store_entries(
+                    reference,
+                    session,
+                    entries,
+                    &absent,
+                    step && !batch.more,
+                    request,
+                    replace.take(),
+                    read_at,
+                    &reader.turn,
+                    &mut turn,
+                    &reader.replay,
+                )
+                .await?;
+            if !batch.more {
+                break;
+            }
+            batch = self
+                .path_batch(reader, after.clone())
+                .await?
+                .ok_or("journal_moved")?;
         }
-        let entries: Vec<Found> = found
-            .into_iter()
-            .filter(|found| counted(&found.entry))
-            .skip(prefix)
-            .collect();
-        let stored = self
-            .store_entries(
-                reference,
-                session,
-                entries,
-                &absent,
-                step,
-                request,
-                replace,
-                read_at,
-                &reader.turn,
-                &mut turn,
-            )
-            .await?;
         if stored || cut || step {
             // The provider hears of what changed, and the runner checks whether Pi owes a
             // marker for history the applied view leaves out.
             self.runner.compaction_wrote(reference);
         }
-        // Nothing after the entry the read started from: that is where it stands.
-        reader.cursor = newest.or(after);
+        reader.cursor = after;
+        *reader.replay.lock().unwrap() = PiReplay::default();
         Ok(())
+    }
+
+    async fn path_batch(
+        &self,
+        reader: &Reader,
+        after: Option<String>,
+    ) -> Result<Option<PathBatch>, &'static str> {
+        read(&reader.journal, move |journal| {
+            journal.intake_after(after.as_deref(), WRITE_ENTRIES, WRITE_BYTES)
+        })
+        .await
+    }
+
+    /// Compare bounded batches before writing anything. An edit near the end of the
+    /// scan can change an entry near its start, or an entry before the scan's anchor.
+    async fn reconcile(
+        &self,
+        reference: &str,
+        reader: &Reader,
+        after: Option<&str>,
+        first: &PathBatch,
+        checked: bool,
+        mut end: Option<u64>,
+    ) -> Result<(usize, Option<u64>), &'static str> {
+        let mut prefix = 0;
+        let mut agreeing = checked;
+        let mut changed: Option<u64> = None;
+        let mut next;
+        let mut batch = first;
+        loop {
+            if checked {
+                let rows = batch
+                    .entries
+                    .iter()
+                    .filter(|found| counted(&found.entry))
+                    .map(standing_row)
+                    .collect::<Result<Vec<_>, _>>()?;
+                for standing in self.runner.line_standing(reference, &rows)? {
+                    if let (true, Standing::Same(ordinal)) = (agreeing, standing) {
+                        prefix += 1;
+                        end = Some(ordinal + 1);
+                    } else {
+                        agreeing = false;
+                    }
+                    if let Standing::Changed(ordinal) = standing {
+                        note_cut(&mut changed, ordinal);
+                    }
+                }
+            }
+            for target in batch
+                .entries
+                .iter()
+                .filter(|found| found.entry["type"] == "context_edit")
+                .filter_map(|found| found.entry["targetId"].as_str())
+            {
+                self.edited(reference, reader, target.to_owned(), &mut changed)
+                    .await?;
+            }
+            if !batch.more {
+                break;
+            }
+            let cursor = last_id(batch)?;
+            next = self
+                .path_batch(reader, Some(cursor))
+                .await?
+                .ok_or("journal_moved")?;
+            batch = &next;
+        }
+        if let Some(after) = after.filter(|_| checked) {
+            let mut offset = None;
+            loop {
+                let anchor = after.to_owned();
+                let (targets, next) = read(&reader.journal, move |journal| {
+                    journal.intake_abandoned_edits(&anchor, offset, WRITE_BYTES)
+                })
+                .await?;
+                for target in targets {
+                    self.edited(reference, reader, target, &mut changed).await?;
+                }
+                if next.is_none() {
+                    break;
+                }
+                offset = next;
+            }
+        }
+        if let Some(changed) = changed {
+            note_cut(&mut end, changed);
+        }
+        Ok((prefix, end))
+    }
+
+    async fn edited(
+        &self,
+        reference: &str,
+        reader: &Reader,
+        target: String,
+        changed: &mut Option<u64>,
+    ) -> Result<(), &'static str> {
+        if let Some(found) = read(&reader.journal, {
+            let target = target.clone();
+            move |journal| journal.intake_entry(&target)
+        })
+        .await?
+        .filter(|found| counted(&found.entry))
+        {
+            if let [Standing::Changed(ordinal)] = self
+                .runner
+                .line_standing(reference, &[(target, served(&found)?)])?
+                .as_slice()
+            {
+                note_cut(changed, *ordinal);
+            }
+        }
+        Ok(())
+    }
+
+    fn stored_users(
+        &self,
+        reference: &str,
+        first: &PathBatch,
+    ) -> Result<BTreeSet<String>, &'static str> {
+        let rows = first
+            .entries
+            .iter()
+            .filter(|found| {
+                found.entry["type"] == "message" && found.entry["message"]["role"] == "user"
+            })
+            .map(standing_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let standings = self.runner.line_standing(reference, &rows)?;
+        Ok(rows
+            .into_iter()
+            .zip(standings)
+            .filter_map(|((id, _), standing)| (standing != Standing::Absent).then_some(id))
+            .collect())
     }
 
     /// The newest entry Pi's active path and the session's line both hold, with its
@@ -615,24 +704,26 @@ impl Endpoint {
         reference: &str,
         reader: &Reader,
     ) -> Result<Option<(String, u64)>, &'static str> {
-        let mut look = FORK_LOOK;
+        let mut skip = 0;
         loop {
-            let (ids, whole) =
-                read(&reader.journal, move |journal| journal.newest_ids(look)).await?;
+            let ids = read(&reader.journal, move |journal| {
+                journal.intake_newest(skip, FORK_LOOK)
+            })
+            .await?;
             if let Some(shared) = self.runner.first_on_line(reference, &ids)? {
                 return Ok(Some(shared));
             }
-            if whole {
+            if ids.len() < FORK_LOOK {
                 return match self.runner.line_entry_back(reference, 0)? {
                     None => Ok(None),
                     Some(_) => {
-                        tracing::error!(target: "pi_head", session = %reference, journal_entries = ids.len(),
+                        tracing::error!(target: "pi_head", session = %reference, journal_entries = skip + ids.len(),
                             "Pi's journal holds none of the session's stored entries; the session's history is left as it is");
                         Err("journal_diverged")
                     }
                 };
             }
-            look = look.saturating_mul(4);
+            skip += ids.len();
         }
     }
 
@@ -656,6 +747,7 @@ impl Endpoint {
         read_at: crate::runner::DispatchMark,
         known_turn: &Mutex<JournalTurn>,
         turn: &mut JournalTurn,
+        replay: &Mutex<PiReplay>,
     ) -> Result<bool, &'static str> {
         let mut messages = Vec::with_capacity(entries.len());
         for found in entries {
@@ -737,9 +829,11 @@ impl Endpoint {
             for message in &chunk {
                 turn.take(&message.message, message.edit.as_ref());
             }
+            let batch_lineage = lineage(&self.runner)?;
             let fresh: Vec<Value> = chunk
                 .iter()
                 .filter(|message| absent.contains(&message.mid))
+                .filter(|message| !replay.lock().unwrap().had(&batch_lineage, &message.mid))
                 .map(|message| &message.message)
                 .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user")
                 .cloned()
@@ -747,7 +841,7 @@ impl Endpoint {
             let landed = self.land(reference, session, &fresh)?;
             let batch = Batch {
                 historical: false,
-                lineage: lineage(&self.runner)?,
+                lineage: batch_lineage,
                 base: None,
                 messages: chunk,
                 steps: if last { confirmation() } else { Vec::new() },
@@ -756,14 +850,30 @@ impl Endpoint {
             let publish = || *known_turn.lock().unwrap() = turn.clone();
             let ack = self
                 .runner
-                .batch_with_host_facts(reference, batch, replace, read_at, &publish)
+                .batch_with_host_facts(reference, batch, replace, read_at, &publish, replay)
                 .await?;
             stored |= !ack.assigned.is_empty();
             #[cfg(test)]
-            self.intake
+            let writes = self
+                .intake
                 .writes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
             self.stored_by_pi(reference, landed).await;
+            #[cfg(test)]
+            if self
+                .intake
+                .stop_after_write
+                .compare_exchange(
+                    writes,
+                    0,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return Err("intake_stopped_for_test");
+            }
             if last {
                 return Ok(stored);
             }

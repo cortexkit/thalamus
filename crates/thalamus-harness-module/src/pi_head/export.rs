@@ -6,6 +6,7 @@ use crate::runner::export::ExportFile;
 use crate::runner::host::ExportError;
 use std::io::{BufRead, Read};
 use std::path::Path;
+use thalamus_harness_pi::content::MAX_LINE_BYTES;
 
 /// Copy session `session`'s journal `journal` into `file`, up to its last complete line.
 /// The journal's first line must be that session's header, as for every read of it.
@@ -36,7 +37,16 @@ pub(crate) fn copy_journal(
     let mut found = newest.is_none();
     loop {
         line.clear();
-        lines.read_until(b'\n', &mut line).map_err(unreadable)?;
+        // One extra byte permits a newline after a line of exactly MAX_LINE_BYTES.
+        (&mut lines)
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(unreadable)?;
+        if line.len() > MAX_LINE_BYTES && line.last() != Some(&b'\n') {
+            return Err(ExportError::Unavailable(
+                "the journal has a line larger than 64 MiB".into(),
+            ));
+        }
         // The end, or a last line without its newline: Pi is still writing it.
         if line.last() != Some(&b'\n') {
             break;
@@ -119,6 +129,24 @@ mod tests {
         let path = journal(dir.path(), &whole);
         let copied = copy(dir.path(), &path, Some("a1")).unwrap();
         assert_eq!(copied, whole.as_bytes());
+    }
+
+    #[test]
+    fn a_copy_refuses_an_oversized_torn_line() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal(dir.path(), &format!("{HEADER}\n"));
+        let mut live = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let bytes = vec![b' '; 1 << 20];
+        for _ in 0..=64 {
+            live.write_all(&bytes).unwrap();
+        }
+        assert!(
+            matches!(copy(dir.path(), &path, None), Err(ExportError::Unavailable(reason)) if reason.contains("larger than 64 MiB"))
+        );
     }
 
     #[test]

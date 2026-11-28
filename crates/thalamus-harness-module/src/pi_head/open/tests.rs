@@ -1214,6 +1214,56 @@ async fn an_attach_names_rpc_control_and_reads_pis_state() {
     );
 }
 
+#[tokio::test]
+async fn a_listed_pi_cannot_attach_an_existing_session_from_another_journal() {
+    use crate::runner::store::harness_content::ContentLocator;
+    let f = fixture();
+    open(&f, "pi-one").await;
+    f.endpoint.host.release_pi(TEST_LAUNCH);
+    let other = Path::new("/project/elsewhere.jsonl");
+    let mut request = payload("pi-one");
+    request["launch"] = json!(launch_for_file(&f, other));
+    request["session_file"] = json!(other);
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, request)
+        .await;
+    assert_eq!(reply["accepted"], false, "{reply}");
+    assert_eq!(reply["detail"]["field"], "session_file", "{reply}");
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(record.content, Some(ContentLocator::Pi { file, .. }) if file == Path::new(TEST_SESSION_FILE))
+    );
+}
+
+#[tokio::test]
+async fn a_listed_pi_cannot_claim_a_record_that_is_not_a_head() {
+    let f = fixture();
+    open(&f, "pi-one").await;
+    let reference = reference("pi-one");
+    let mut record = f.endpoint.runner.session(&reference).unwrap().unwrap();
+    record.head = false;
+    let store = crate::runner::store::Store::open(f.store.clone())
+        .unwrap()
+        .with_high_water(crate::high_water::test_handle(&f.store));
+    store
+        .write(&reference, |tx| {
+            tx.put_session(&record, f.endpoint.runner.now())
+        })
+        .unwrap();
+    let (_, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_eq!(reply["accepted"], false, "{reply}");
+    assert_eq!(reply["detail"]["field"], "session_id", "{reply}");
+}
+
 /// Only a Pi the module started attaches: an attach naming no launch token, or one the
 /// module didn't give, or naming another session file than its Pi was started on, is
 /// refused, and the Pi's supervisor hears of each refusal of its Pi.
@@ -1395,6 +1445,8 @@ pub(crate) struct RealPi {
     pub(crate) session: String,
     /// Pi's home, agent and session folders.
     root: tempfile::TempDir,
+    host: std::sync::Weak<PiHeadHost>,
+    launch_hash: String,
     _attached: Arc<crate::holder::attached::Attached>,
     _secrets: crate::module_secrets::Secrets,
 }
@@ -1427,6 +1479,9 @@ impl RealPi {
                 "the stopped Pi is not proven gone"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if let Some(host) = self.host.upgrade() {
+            host.release_pi_hashed(&self.launch_hash);
         }
     }
 }
@@ -1750,6 +1805,8 @@ async fn start_real_pi_on(
         events,
         port,
         session,
+        host: Arc::downgrade(&f.endpoint.host),
+        launch_hash: crate::pi_head::launch_hash(&token),
         root,
         _attached: attached,
         _secrets: secrets,

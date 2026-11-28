@@ -20,6 +20,21 @@ async fn prepare(f: &Fixture) {
     .unwrap();
 }
 
+async fn restart_fake_pi(f: &mut Fixture) {
+    let host = host(f);
+    let record = runner(f).session(&reference("pi-one")).unwrap().unwrap();
+    let old = host.attached.lock().unwrap()[&record.key]
+        .rpc
+        .as_ref()
+        .unwrap()
+        .0
+        .clone();
+    // A real supervisor releases the stopped child before starting its successor.
+    host.release_pi_hashed(&old);
+    f.pi = crate::pi_hosted::rpc::tests::FakePi::start();
+    prepare(f).await;
+}
+
 async fn status(f: &Fixture) -> Value {
     call_as(
         &runner(f),
@@ -95,8 +110,7 @@ async fn zero_write(closed_before_build: bool, twice: bool) {
     proof_count(&f, 1).await;
     assert_eq!(received(&f), 0);
     if closed_before_build && !twice {
-        f.pi = crate::pi_hosted::rpc::tests::FakePi::start();
-        prepare(&f).await;
+        restart_fake_pi(&mut f).await;
     }
     runner(&f).host_reported(&reference("pi-one")).await;
     // The first proof keeps the send pending and gives it a new delivery id.
@@ -150,8 +164,7 @@ async fn zero_write(closed_before_build: bool, twice: bool) {
     runner(&f).host_reported(&reference("pi-one")).await;
     total += received(&f);
     assert_eq!(total, expected, "after a module restart");
-    f.pi = crate::pi_hosted::rpc::tests::FakePi::start();
-    prepare(&f).await;
+    restart_fake_pi(&mut f).await;
     for _ in 0..2 {
         runner(&f).host_reported(&reference("pi-one")).await;
     }
