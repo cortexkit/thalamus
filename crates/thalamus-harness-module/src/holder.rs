@@ -198,14 +198,31 @@ fn test_image() -> std::io::Result<std::path::PathBuf> {
                 .nth(2)
                 .ok_or("no workspace root")?
                 .to_path_buf();
-            let status = std::process::Command::new(cargo)
-                .args([
-                    "build",
-                    "-p",
-                    "thalamus-harness-module",
-                    "--bin",
-                    "ck-thalamus-harness",
-                ])
+            let mut build = std::process::Command::new(cargo);
+            build.args([
+                "build",
+                "-p",
+                "thalamus-harness-module",
+                "--bin",
+                "ck-thalamus-harness",
+            ]);
+            // The nested build publishes to the executable path the integration tests
+            // launch. Match their features so the rebuilt image keeps the test-only code
+            // those tests expect.
+            let features: &[&str] = &[
+                #[cfg(feature = "test-support")]
+                "test-support",
+                #[cfg(feature = "keeper-test-seams")]
+                "keeper-test-seams",
+                #[cfg(feature = "restart-survival-real")]
+                "restart-survival-real",
+                #[cfg(feature = "runner-crash-hooks")]
+                "runner-crash-hooks",
+            ];
+            for feature in features {
+                build.args(["--features", feature]);
+            }
+            let status = build
                 .current_dir(&root)
                 .status()
                 .map_err(|error| error.to_string())?;
@@ -250,6 +267,46 @@ pub fn holder_entry() -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "test-support", unix))]
+    #[tokio::test]
+    async fn a_nested_holder_build_keeps_the_test_read_grant_request() {
+        use super::{client, protocol, LaunchSpec};
+
+        let root = tempfile::tempdir().unwrap();
+        let image = cortexkit_test_support::ckdev_binary(super::test_image().unwrap());
+        let secret = super::secret::random_hex(32);
+        let spec = LaunchSpec {
+            host_id: "test-read-grant".into(),
+            kind: "test".into(),
+            program: "/bin/sleep".into(),
+            args: vec!["600".into()],
+            ..LaunchSpec::default()
+        };
+        let mut holder = client::launch(root.path(), &image, &spec, &secret).unwrap();
+        let credentials = client::Credentials::of(Some(secret.as_bytes()), &holder.record).unwrap();
+        let answer = tokio::time::timeout(super::HELLO_WAIT, async {
+            let mut module = client::hello(&credentials, "reader", 1).await?;
+            module.read_grant_for_test().await
+        })
+        .await;
+        let _ = holder.child.kill();
+        holder.child.wait().unwrap();
+
+        // A holder that recognizes the request refuses it because this host has no proxy.
+        // A holder built without test-support closes the attachment instead.
+        let error = answer
+            .unwrap()
+            .expect_err("a host without a proxy granted reads");
+        assert!(
+            matches!(
+                &error,
+                client::ClientError::Refused { code, message }
+                    if code == protocol::code::BAD_REQUEST && message == "the host has no read listener"
+            ),
+            "{error:?}"
+        );
+    }
+
     /// A start's wait on a holder and its re-ask interval keep their production values.
     #[test]
     fn the_start_waits_keep_their_production_values() {
