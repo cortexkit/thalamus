@@ -16,8 +16,8 @@ Turn events come from the runner's own run records: a run starting is a turn sta
 a run ending is the turn ending with the run's outcome (`completed`, `stopped` when the run
 was cancelled or interrupted, `failed` otherwise). The runner's record is definite, so these
 events are `strong` and come from `protocol`. The runners publish `turn_started` and
-`turn_ended` only; `idle` and `host_exited` keep their schema for other publishers. Codex is
-not a publication source in this implementation.
+`turn_ended` only; `idle` and `host_exited` keep their schema for other publishers.
+`codex` remains a valid v1 wire value, but Thalamus does not host Codex or publish its events.
 
 ## Subjects
 

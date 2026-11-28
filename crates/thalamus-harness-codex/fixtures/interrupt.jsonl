@@ -1,3 +1,0 @@
-{"direction":"in","message":{"id":2,"method":"turn/interrupt","params":{"threadId":"T","turnId":"U"}}}
-{"direction":"out","message":{"id":2,"result":{}}}
-{"direction":"out","message":{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"interrupted","items":[],"itemsView":"notLoaded","error":null}}}}

@@ -41,9 +41,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings >$T/clippy 2>&1 |
 cargo clippy --locked -p thalamus-harness-module --tests --features restart-survival-real -- -D warnings >$T/clippy-restart 2>&1 \
   || fail "clippy with restart-survival-real" $T/clippy-restart
 step "fmt and clippy passed"
-# Thalamus must also build for Windows. These crates check clean for the GNU target,
-# which the build server has installed; the OpenCode, Pi, Claude Code and Codex host
-# crates are not covered by this check.
+# Check the high-water crate for the Windows GNU target installed on the build server.
+# This check does not cover the host adapters.
 cargo check --locked --all-targets --target x86_64-pc-windows-gnu \
   -p thalamus-high-water \
   >$T/windows 2>&1 || fail "windows check" $T/windows

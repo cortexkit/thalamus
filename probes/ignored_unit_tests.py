@@ -998,31 +998,6 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_TEST_CLAUDE_CODE_UPSTREAM=standin sends it to the stand-in model instead.
     # Without either it refuses to run.
     "thalamus-harness-module runner::tests_claude_code_real::compaction_live::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model",
-    # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
-    # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
-    "thalamus-harness-omp host::tests::real_omp_private_host",
-    # THALAMUS_CODEX_BIN: pinned codex-cli 0.144.0 with fresh HOME/CODEX_HOME/XDG;
-    # loopback fake Responses provider, no operator auth or provider quota.
-    "thalamus-harness-codex host::tests::real_codex_private_host",
-    # THALAMUS_CODEX_BIN: the same sealed host and loopback fake Responses provider; the model
-    # calls a fake module tool once through the authenticated MCP front, then apply_patch adds
-    # one file inside the private workspace under Codex's network-off workspace-write sandbox.
-    "thalamus-harness-codex mcp::tests::live_tests::real_codex_module_tool_and_apply_patch",
-    # THALAMUS_CODEX_BIN: same rig; Codex's own sandboxed shell reads the front's bearer from
-    # the sealed config and tries an authenticated tools/call; the front must see nothing,
-    # while the same command run outside the sandbox (positive control) reaches it.
-    "thalamus-harness-codex mcp::tests::live_tests::real_codex_sandboxed_shell_cannot_reach_the_front",
-    # THALAMUS_CODEX_BIN: the sealed gateway launch from HostLauncher, through a loopback
-    # fake gateway to a loopback fake backend; registration before spawn, the Codex CLI
-    # identity pair and x-ck-instance on every request. No operator auth or quota.
-    "thalamus-harness-codex gateway::tests::live::real_codex_through_a_fake_gateway",
-    # The child half of the shipping-gateway conformance rig. Its parent integration
-    # test, which started a private daemon, the shipping gateway and fake vault,
-    # router and ChatGPT, is no longer in this tree, so nothing launches it. Run alone
-    # it needs THALAMUS_CODEX_BIN (Codex 0.144.0) and the ports and evidence directory
-    # that parent supplied: THALAMUS_CODEX_OBSERVER_PORT, THALAMUS_CODEX_BRIDGE_PORT,
-    # THALAMUS_CODEX_GATEWAY_PORT and THALAMUS_CODEX_EVIDENCE.
-    "thalamus-harness-codex gateway::conformance::real_codex_gateway_conformance_driver",
     # See probes/harness-llm-runner-conformance/README.md for CK_SUBC_BIN and the
     # selected KIT_HOST prerequisites.
     "harness-llm-runner-conformance::live real_runner_conformance",
@@ -1044,15 +1019,6 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_PI_BIN: the pinned Pi 1.3.0 release, on a private agent dir against the probes'
     # loopback fake provider (probes/pi/mock_provider.py); never the operator's ~/.pi.
     "thalamus-harness-pi host::tests::real_pi_private_host",
-    # THALAMUS_CLAUDE_BIN: Claude Code 2.1.291 with private HOME/config and the loopback
-    # fake_provider.mjs as the model; init, idle EOF, and cleanup of a busy Claude process
-    # left orphaned after its owner died. No real provider usage or billing is consumed.
-    "thalamus-harness-claude host::tests::real_claude_private_host_init_eof_and_busy_owner_sweep",
-    # THALAMUS_CLAUDE_BIN: Claude Code 2.1.291 with private HOME/config and scrubbed tool env.
-    # Node (THALAMUS_NODE_BIN optionally overrides its path) runs the loopback model in
-    # probes/claude-code/fake_provider.mjs; a real subagent calls the session's MCP server
-    # without spending API quota.
-    "thalamus-harness-claude mcp::tests::live::real_claude_subagent_tool_attribution",
     # THALAMUS_CLAUDE_CODE_BIN: Claude Code 2.1.332 with private HOME and data, cache, state and config folders, a
     # dummy key, and the spike's stand-in model (probes/claude-code-spike/standin.py, python3):
     # a plan tool runs through the module's MCP server and tool lane, and every request carries
@@ -1203,10 +1169,6 @@ REGISTERED = (
 LINUX_ONLY_MODULES = (
     "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
     "harness-llm-runner-conformance::live ",
-    "thalamus-harness-claude host::tests::",
-    "thalamus-harness-claude mcp::tests::live::",
-    "thalamus-harness-codex host::tests::",
-    "thalamus-harness-codex mcp::tests::live_tests::",
     "thalamus-harness-module pi_hosted::tests::identity::",
     "thalamus-harness-module pi_hosted::tests::real::",
     "thalamus-harness-module vault_relay::identity_tests::",

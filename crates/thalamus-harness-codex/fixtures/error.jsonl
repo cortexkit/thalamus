@@ -1,3 +1,0 @@
-{"direction":"in","message":{"id":2,"method":"turn/steer","params":{"threadId":"T","expectedTurnId":"U","input":[{"type":"text","text":"MUST_NOT_LAND"}]}}}
-{"direction":"out","message":{"id":2,"error":{"code":-32600,"message":"expected active turn id U but found not-the-active-turn"}}}
-{"direction":"out","message":{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"failed","items":[],"itemsView":"notLoaded","error":{"message":"synthetic provider failure","codexErrorInfo":"other","additionalDetails":null}}}}}
