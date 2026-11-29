@@ -365,7 +365,11 @@ impl Tx<'_> {
     }
 
     pub fn erase_session_tables(&self) -> rusqlite::Result<()> {
+        let began = std::time::Instant::now();
         self.payer_retire()?;
+        let payer_ms = began.elapsed().as_millis();
+        // Each table's rows deleted and time taken, for the warning below.
+        let mut deletes: Vec<(&str, usize, u128)> = Vec::new();
         for table in CONTENT_TABLES {
             // The removals journal replays this erase onto restored copies of the store,
             // before migrations run; a copy older than a table has nothing in it.
@@ -377,10 +381,26 @@ impl Tx<'_> {
             if !exists {
                 continue;
             }
-            self.tx.execute(
+            let started = std::time::Instant::now();
+            let rows = self.tx.execute(
                 &format!("DELETE FROM {table} WHERE session_ref=?1"),
                 [self.session_ref],
             )?;
+            deletes.push((table, rows, started.elapsed().as_millis()));
+        }
+        // Which part of a slow erase took the time: the payer store's retirement or a
+        // table's delete, with the rows it removed. Logged only past the writer's own
+        // long-call bound, so ordinary retirements stay quiet.
+        if began.elapsed() > super::LONG_WRITER_CALL {
+            deletes.sort_by_key(|(_, _, ms)| std::cmp::Reverse(*ms));
+            let slowest: Vec<String> = deletes
+                .iter()
+                .take(3)
+                .map(|(table, rows, ms)| format!("{table}:{rows}rows:{ms}ms"))
+                .collect();
+            tracing::warn!(target: "store", session = self.session_ref, payer_ms,
+                total_rows = deletes.iter().map(|(_, rows, _)| rows).sum::<usize>(),
+                slowest = %slowest.join(","), "slow session erase");
         }
         Ok(())
     }
