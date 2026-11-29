@@ -26,6 +26,18 @@ impl Tx<'_> {
         self.read_tool_catalogs(generation, None)
     }
 
+    /// Move every recorded probe of this session `by_ms` into the past, as if that much
+    /// time had gone by since the catalogs were last read.
+    #[cfg(test)]
+    pub(crate) fn age_catalog_probes(&self, by_ms: u64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_tool_catalog_probe SET attempted_at_ms=attempted_at_ms-?2 \
+             WHERE session_ref=?1",
+            params![self.session_ref, sql_i64(by_ms)?],
+        )?;
+        Ok(())
+    }
+
     pub(in crate::runner) fn due_tool_catalogs(
         &self,
         generation: u64,
@@ -135,13 +147,19 @@ impl Tx<'_> {
 
     /// Keep the catalog requests a plan's admission made, for background discovery to
     /// repeat. `keeps` is whether discovery runs for the session's host
-    /// (`Runner::discovers_tools_on`); otherwise nothing is written.
+    /// (`Runner::discovers_tools_on`); otherwise nothing is written. The admission has just
+    /// read each catalog at `fetched_at_ms`, which counts as that provider's last probe:
+    /// discovery reads it again a probe interval later, not at the session's first run end.
+    /// A one-shot session (a worker's or a sidekick's) usually ends within that interval,
+    /// and its owner removes its scope as it ends. Treating it as never probed made its
+    /// first run end queue a probe at about that moment, which the owner then refused.
     pub(crate) fn save_tool_catalogs(
         &self,
         keeps: bool,
         applied: u64,
         generation: u64,
         catalogs: &[Catalog],
+        fetched_at_ms: u64,
     ) -> rusqlite::Result<()> {
         if !keeps {
             return Ok(());
@@ -156,6 +174,12 @@ impl Tx<'_> {
                 "INSERT INTO harness_runner_tool_catalog(session_ref,generation,provider,request,digest) \
                  VALUES (?1,?2,?3,?4,?5)",
                 params![self.session_ref, sql_i64(generation)?, catalog.provider, encode(&catalog.request)?, catalog.digest],
+            )?;
+            self.tx.execute(
+                "INSERT INTO harness_runner_tool_catalog_probe(session_ref,provider,attempted_at_ms) \
+                 VALUES (?1,?2,?3) ON CONFLICT(session_ref,provider) \
+                 DO UPDATE SET attempted_at_ms=max(attempted_at_ms,excluded.attempted_at_ms)",
+                params![self.session_ref, catalog.provider, sql_i64(fetched_at_ms)?],
             )?;
         }
         Ok(())

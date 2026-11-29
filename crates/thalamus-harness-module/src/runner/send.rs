@@ -2184,6 +2184,7 @@ impl Runner {
                     session.baseline.applied_generation,
                     session.baseline.applied_generation,
                     &tool_catalogs,
+                    now,
                 )?;
                 tx.put_output_ref_catalog(
                     session.plan_identity.as_deref().unwrap_or_default(),
@@ -2856,6 +2857,7 @@ impl Runner {
                         session.baseline.applied_generation,
                         session.baseline.applied_generation,
                         requests,
+                        self.now(),
                     )?;
                     tx.put_output_ref_catalog(
                         session.plan_identity.as_deref().unwrap_or_default(),

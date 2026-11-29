@@ -195,23 +195,14 @@ fn module_tools(f: &Fixture) -> Arc<HeadTools> {
 async fn module_start_with_many_recorded_sessions_opens_no_provider_routes_until_use() {
     let (f, provider) = notifying_fixture();
     let (reference, bound) = idle_session(&f).await;
-    // The turn that created the fixture queues catalog discovery when it ends. Let that
-    // work finish before measuring routes opened by startup alone.
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let ready = f
-                .runner
-                .store
-                .snapshot(&reference, |tx| tx.ready_catalog_evaluation())
-                .unwrap();
-            if ready.is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the setup run's catalog discovery must finish");
+    // The setup turn's end queues no catalog read: admission read the catalogs moments
+    // before, which counts as the last probe. So no discovery runs behind the measurement.
+    let ready = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.ready_catalog_evaluation())
+        .unwrap();
+    assert!(ready.is_none(), "the setup run read the catalogs again");
     let original = f.runner.session(&reference).unwrap().unwrap();
     for index in 1..32 {
         let mut record = original.clone();

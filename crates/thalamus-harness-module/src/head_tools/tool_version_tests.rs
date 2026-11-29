@@ -484,6 +484,8 @@ async fn refresh_refetch_takes_the_named_major_only_at_the_requested_rung() {
         .unwrap()
         .insert("aft".into(), "-later".into());
     let before = plan_reads(&hosted).len();
+    // The refresh read the catalogs it admitted; probe as if one probe interval had passed.
+    hosted.runner.age_catalog_probes_for_test(&hosted.reference);
     hosted
         .runner
         .warm_tool_catalogs_for_test(&hosted.reference, hosted.runner.now())
@@ -587,6 +589,8 @@ async fn reconcile_discovery_a_hung_provider_does_not_delay_the_first_request() 
 
     let hosted = versioned_bash().await;
     advance_catalog(&hosted);
+    // Admission read the catalogs just now; probe as if one probe interval had passed.
+    hosted.runner.age_catalog_probes_for_test(&hosted.reference);
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     *hosted.provider.catalog_gate.lock().unwrap() = Some(gate.clone());
     let runner = hosted.runner.clone();
@@ -638,6 +642,9 @@ async fn reconcile_discovery_uses_exact_requests_and_commits_pins_only_on_confir
     let original = hosted.runner.session(&hosted.reference).unwrap().unwrap();
     let new_schema = advance_catalog(&hosted);
     let new_pin = format!("tp2:bash:{new_schema}:2");
+    // Admission read the catalogs just now; the first probe below comes one probe
+    // interval later.
+    hosted.runner.age_catalog_probes_for_test(&hosted.reference);
     let now = hosted.runner.now();
     let warm = |minutes: u64| {
         hosted
@@ -797,7 +804,7 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
     let generation = session.baseline.applied_generation;
     store
         .write(&hosted.reference, |tx| {
-            tx.save_tool_catalogs(true, generation, generation, &[])
+            tx.save_tool_catalogs(true, generation, generation, &[], 0)
         })
         .unwrap();
     assert!(hosted

@@ -857,6 +857,7 @@ impl Runner {
                         session.baseline.applied_generation,
                         request.generation,
                         &admitted.tool_catalogs,
+                        self.now(),
                     )?;
                     tx.put_output_ref_catalog(&catalog, &admitted.reference_slots)?;
                     Self::fork_callers_accepted(tx, &session.harness, &request.plan)

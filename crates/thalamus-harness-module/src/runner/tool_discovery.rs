@@ -230,6 +230,15 @@ impl Runner {
         self.warm_catalogs(reference, now).await.unwrap();
     }
 
+    /// Move the session's last catalog probes a probe interval into the past, so a test
+    /// can probe right after an admission, which counts as the last probe.
+    #[cfg(test)]
+    pub(crate) fn age_catalog_probes_for_test(&self, reference: &str) {
+        self.store
+            .write(reference, |tx| tx.age_catalog_probes(PROBE_INTERVAL_MS))
+            .unwrap();
+    }
+
     /// Let real-host tests await a fresh read even if the previous run already probed.
     #[cfg(test)]
     pub(crate) async fn warm_tool_catalogs_after_probe_interval_for_test(&self, reference: &str) {
@@ -579,6 +588,8 @@ mod tests {
             .lock()
             .unwrap()
             .insert("aft".into(), "-new".into());
+        // Admission read the catalogs just now; probe as if one probe interval had passed.
+        f.runner.age_catalog_probes_for_test(&reference);
         f.runner
             .warm_tool_catalogs_for_test(&reference, f.runner.now())
             .await;
@@ -688,10 +699,12 @@ mod tests {
             .unwrap()
             .insert("aft".into(), "-new".into());
         // Commit an ending directly so the test depends only on the post-commit hook,
-        // not on when the stand-in reports its reply to the observer.
+        // not on when the stand-in reports its reply to the observer. The admission read
+        // the catalogs just now; a probe interval has gone by since.
         f.runner
             .store
             .write(&reference, |tx| {
+                tx.age_catalog_probes(PROBE_INTERVAL_MS)?;
                 let mut run = tx.run_state::<super::super::RunRecord>(run_id)?.unwrap();
                 run.state = "completed".into();
                 run.ended_at = Some(f.runner.now());
@@ -719,5 +732,43 @@ mod tests {
             surface,
             "warming alone does not change the next ordinary request"
         );
+    }
+
+    /// A plan's admission has just read the session's catalogs, so discovery reads them
+    /// again only a probe interval later: a run that ends before then queues no read.
+    #[tokio::test]
+    async fn admission_counts_as_the_catalogs_last_probe() {
+        use super::super::{
+            stand_in::{fixture, owner},
+            tests::{send, worker_plan},
+        };
+
+        let f = fixture();
+        let mut request = send("hello", "first");
+        request["plan"] = worker_plan();
+        let before = f.runner.now();
+        f.call(&owner(), "session.send", request).await.unwrap();
+        let reference = owner().session_ref().unwrap();
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        let generation = session.baseline.applied_generation;
+        let due = |at: u64| {
+            f.runner
+                .store
+                .snapshot(&reference, |tx| tx.due_tool_catalogs(generation, at))
+                .unwrap()
+                .into_iter()
+                .map(|catalog| catalog.provider)
+                .collect::<Vec<_>>()
+        };
+        let after = f.runner.now();
+        let saved = f
+            .runner
+            .store
+            .snapshot(&reference, |tx| tx.tool_catalogs(generation))
+            .unwrap();
+        assert!(!saved.is_empty());
+        assert_eq!(due(after), Vec::<String>::new(), "read at admission");
+        assert_eq!(due(before + PROBE_INTERVAL_MS - 1), Vec::<String>::new());
+        assert_eq!(due(after + PROBE_INTERVAL_MS).len(), saved.len());
     }
 }

@@ -422,6 +422,7 @@ impl Runner {
                         record.baseline.applied_generation,
                         record.baseline.applied_generation,
                         &admitted.tool_catalogs,
+                        self.now(),
                     )?;
                     tx.put_output_ref_catalog(
                         record.plan_identity.as_deref().unwrap_or_default(),
