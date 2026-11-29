@@ -70,8 +70,10 @@ impl Differs {
 
 /// A short digest of the tools a surface carries, which an answer in full names as
 /// `tools_digest` and a plugin echoes back as `held.tools` with the request it kept.
-/// Only the module computes it, so its form needs to be stable within one build only:
-/// a digest from another build differs, and the request is answered in full.
+/// It hashes the tools' JSON as this build serializes it. Only the module computes it,
+/// so it needs to be stable within one build only. A build that serializes the same
+/// tools differently (its key order, a new member) gives another digest after a
+/// restart; the request is then answered in full once, which sends the same bytes.
 pub(crate) fn tools_digest(tools: &Value) -> String {
     let bytes = serde_json::to_vec(tools).unwrap_or_default();
     cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes)[..16].to_owned()
