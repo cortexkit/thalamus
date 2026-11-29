@@ -12,10 +12,11 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.7.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The extension has a lockfile because its tests import Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip the text Claude Code adds to each request. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
-| `scripts/` | `gate.sh` (the landing gate) and `check-cortexkit-layout.sh`. |
+| `scripts/` | `gate.sh` (the landing gate), `check-cortexkit-layout.sh`, and `release/` (release build, macOS signing/notarization, and ZIP asset packaging). |
 | `tests/support/` | Test helpers shared across crates. |
 | `docs/` | Public contracts and operator guides, one topic per file. |
 | `.github/workflows/ci.yml` | The CI job. |
+| `.github/workflows/release.yml` | The GitHub release workflow (builds, signs/notarizes on macOS, packages, and publishes release assets; see [deploy and roll back](docs/deploy-and-rollback.md#github-releases)). |
 
 ## Crates
 
