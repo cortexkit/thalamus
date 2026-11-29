@@ -229,14 +229,16 @@ mod tests {
         assert_eq!(journal.read_through(), row.len() as u64 + 4);
     }
 
-    #[cfg(unix)]
     #[test]
     fn journal_refuses_a_link_at_the_session_file_for_refresh_and_readback() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
         let target = dir.path().join("other.jsonl");
         std::fs::write(&target, b"{}\n").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(target, &path).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(target, &path).unwrap();
 
         let mut journal = Journal::new(path);
         for error in [journal.refresh().unwrap_err(), journal.open().unwrap_err()] {

@@ -2802,10 +2802,11 @@ async fn open_on_journal(f: &Fixture, session: &str) -> Value {
     let mut body = payload(session);
     body["session_file"] = json!(file);
     body["launch"] = json!(launch_for_file(f, &file));
-    let (status, reply) = f
-        .endpoint
-        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, body)
-        .await;
+    let (status, reply) = Box::pin(
+        f.endpoint
+            .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, body),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_ne!(reply["accepted"], false, "{reply}");
     reply
@@ -2978,7 +2979,9 @@ async fn store_entries(f: &Fixture, key: &str, entries: &[Value]) {
         lines.push_str(&format!("{entry}\n"));
     }
     std::fs::write(&file, journal + &lines).unwrap();
-    f.endpoint.take_in(key, false).await.unwrap();
+    // Each await of store_entries would otherwise reserve space for the journal reader
+    // on the test thread's stack.
+    Box::pin(f.endpoint.take_in(key, false)).await.unwrap();
 }
 
 /// The run each of `mids` belongs to on `key`'s history.
@@ -4564,7 +4567,11 @@ async fn real_pi_head_a_tool_change_strips_earlier_signed_reasoning() {
 /// The extension's request to `path` on the session `pi-one`, with `fields`, as `token`
 /// authorizes it: the module's answer.
 async fn pi_route(f: &Fixture, token: &str, path: &'static str, fields: Value) -> Value {
-    f.endpoint.exchange(token, path, report(fields)).await.1
+    // The route future has room for its largest handler. Box it here so tests that
+    // exercise several routes don't keep a copy in each call site's stack slot.
+    Box::pin(f.endpoint.exchange(token, path, report(fields)))
+        .await
+        .1
 }
 
 /// Pi's first run on `pi-one` has made its model request on `probe` and finished, but

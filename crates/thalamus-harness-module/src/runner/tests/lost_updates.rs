@@ -565,8 +565,9 @@ impl crate::runner::plan::HeadPlanSource for HeadPlan {
 /// A Pi head's attach on `model`.
 fn pi_attach(model: &str) -> crate::pi_head::OpenRequest {
     serde_json::from_value(json!({
-        "session_id": "lost-updates-head", "session_file": "/must-not-be-opened/session.jsonl",
-        "cwd": "/project", "pi_version": "1.4.0",
+        "session_id": "lost-updates-head",
+        "session_file": crate::tests::absolute_path("/must-not-be-opened/session.jsonl"),
+        "cwd": crate::tests::absolute_path("/project"), "pi_version": "1.4.0",
         "model": {"provider": "test", "id": model, "context_window": 1000,
             "max_output_tokens": 200}}))
     .unwrap()
@@ -608,10 +609,11 @@ async fn a_pi_head_attach_waits_for_a_writer_holding_the_sessions_lock() {
         .write(&reference, |tx| tx.put_session(&read, 1))
         .unwrap();
     drop(guard);
-    match early {
-        std::task::Poll::Ready(attached) => drop(attached),
-        std::task::Poll::Pending => drop(attach.await),
+    let _ = match early {
+        std::task::Poll::Ready(attached) => attached,
+        std::task::Poll::Pending => attach.await,
     }
+    .expect("reattach on the second model");
     let session = runner.session(&reference).unwrap().unwrap();
     assert_eq!(
         session.frozen.get("model"),

@@ -2268,7 +2268,6 @@ impl Opencode2Host {
 
     /// Watch the server as `watch` says, for a test that can't wait out the defaults.
     #[cfg(test)]
-    #[cfg(unix)]
     pub(crate) fn set_watch(&self, watch: Watch) {
         *self.watch.lock().unwrap() = watch;
     }
