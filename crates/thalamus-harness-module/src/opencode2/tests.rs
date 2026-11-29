@@ -244,6 +244,7 @@ async fn a_dead_holders_runs_end_once_and_spare_the_next_servers_runs() {
         control_endpoint: "127.0.0.1:1".into(),
         launch_digest: String::new(),
         digest_algorithm: None,
+        relay_provisioned: false,
         plugin: crate::holder::record::PluginEntry::default(),
         highest_generation: 0,
         instance: None,

@@ -160,9 +160,7 @@ async fn judge(
         };
     match described {
         Some(Ok(description)) => {
-            compat
-                .judged
-                .note(&found.host_id, compat.verdict(&description.record));
+            note_verdict(&description.record, compat, secrets);
             compat.problems(&description.record)
         }
         // The holder answered, and speaks no control protocol this build does.
@@ -181,10 +179,17 @@ async fn judge(
         // doesn't wait on it a second time.
         _ => {
             compat.silent.note(found);
-            compat.judged.note(&found.host_id, compat.verdict(found));
+            note_verdict(found, compat, secrets);
             compat.problems(found)
         }
     }
+}
+
+fn note_verdict(record: &HolderRecord, compat: &Compat, secrets: &crate::module_secrets::Snapshot) {
+    if !crate::module_secrets::has_saved_relay(secrets, record) {
+        compat.note_missing_relay(record);
+    }
+    compat.judged.note(&record.host_id, compat.verdict(record));
 }
 
 /// The store's recorded chain versions, read without the lease, or why this build can't

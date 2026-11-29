@@ -274,6 +274,7 @@ impl Secrets {
         let (data, image, mut spec) = (data.to_owned(), image.to_owned(), spec.clone());
         let host_id = spec.host_id.clone();
         self.revoke_relay(&host_id);
+        let mut relay_provisioned = false;
         if let Some((vault, plugins)) = relay {
             if let Some(relay) = vault.relay() {
                 let launch = relay.mint();
@@ -287,10 +288,17 @@ impl Secrets {
                 })?;
                 self.install_relay(&host_id, relay.offer(saved.bearer, saved.plugins));
                 launch.install(&mut spec.env);
+                relay_provisioned = true;
             }
         }
         let result = tokio::task::spawn_blocking(move || {
-            crate::holder::launch(&data, &image, &spec, &secret)
+            crate::holder::client::launch_recording_relay(
+                &data,
+                &image,
+                &spec,
+                &secret,
+                relay_provisioned,
+            )
         })
         .await
         .map_err(|_| std::io::Error::other("the holder launch task failed"));
@@ -353,42 +361,37 @@ impl Secrets {
         }
     }
 
-    /// Restore only an authenticated holder's still-running host. A saved value from an
-    /// older launch of the same host id does not match this holder's control secret.
+    /// Restore only an authenticated holder's still-running host. Return false if that
+    /// launch has no usable saved capability, or None if there is no relay or live host.
     pub(crate) async fn restore_relay(
         &self,
         record: &crate::holder::record::HolderRecord,
         holder_secret: &str,
-    ) {
-        let Some(relay) = self.1.relay.get() else {
-            return;
-        };
-        if self.relay_grant(&record.host_id).is_some() || record.stopped {
-            return;
-        }
-        let saved = self.get(&relay_name(&record.host_id)).await;
-        let saved = match saved {
-            Ok(None) => return,
-            Ok(Some(saved)) => {
-                serde_json::from_slice::<capability::Saved>(saved.value.expose()).ok()
-            }
-            Err(_) => None,
-        };
-        let Some(saved) = saved else {
-            tracing::warn!(target: "vault_relay", host = %record.host_id, "could not restore the host's vault relay capability");
-            return;
-        };
-        if capability::equal(&saved.holder, &capability::hash(holder_secret))
-            && record
+    ) -> Option<bool> {
+        let relay = self.1.relay.get()?;
+        if record.stopped
+            || !record
                 .host
                 .as_ref()
                 .is_some_and(|host| crate::holder::classify::running(&host.identity) == Ok(true))
         {
-            let mut active = self.1.active.lock().unwrap_or_else(|p| p.into_inner());
-            active
-                .entry(record.host_id.clone())
-                .or_insert_with(|| relay.offer(saved.bearer, saved.plugins));
+            return None;
         }
+        if self.relay_grant(&record.host_id).is_some() {
+            return Some(true);
+        }
+        if !record.relay_provisioned {
+            return Some(false);
+        }
+        let saved = self.get(&relay_name(&record.host_id)).await.ok().flatten();
+        let Some(saved) = matching_relay(record, saved.as_ref(), holder_secret.as_bytes()) else {
+            return Some(false);
+        };
+        let mut active = self.1.active.lock().unwrap_or_else(|p| p.into_inner());
+        active
+            .entry(record.host_id.clone())
+            .or_insert_with(|| relay.offer(saved.bearer, saved.plugins));
+        Some(true)
     }
 
     pub(crate) async fn delete_holder(&self, host_id: &str) -> Result<(), crate::Error> {
@@ -432,6 +435,9 @@ impl Secrets {
                     {
                         if let Ok(Some(record)) = crate::holder::record::read_record(&path) {
                             names.push(holder_name(&record.host_id));
+                            if record.relay_provisioned {
+                                names.push(relay_name(&record.host_id));
+                            }
                         }
                     }
                 }
@@ -543,6 +549,33 @@ impl Secrets {
         }
         Ok(())
     }
+}
+
+fn matching_relay(
+    record: &crate::holder::record::HolderRecord,
+    saved: Option<&ModuleSecret>,
+    holder_secret: &[u8],
+) -> Option<capability::Saved> {
+    if !record.relay_provisioned {
+        return None;
+    }
+    let saved: capability::Saved = serde_json::from_slice(saved?.value.expose()).ok()?;
+    capability::equal(&saved.holder, &capability::hash(holder_secret)).then_some(saved)
+}
+
+pub(crate) fn has_saved_relay(
+    snapshot: &Snapshot,
+    record: &crate::holder::record::HolderRecord,
+) -> bool {
+    let Some(holder) = snapshot.get(&holder_name(&record.host_id)) else {
+        return false;
+    };
+    matching_relay(
+        record,
+        snapshot.get(&relay_name(&record.host_id)),
+        holder.value.expose(),
+    )
+    .is_some()
 }
 
 pub(crate) async fn connect(

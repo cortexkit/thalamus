@@ -54,6 +54,7 @@ async fn an_unknown_server_refuses_operations_at_once_and_only_the_watcher_asks_
         control_endpoint: endpoint,
         launch_digest: String::new(),
         digest_algorithm: None,
+        relay_provisioned: false,
         plugin: crate::holder::record::PluginEntry::default(),
         highest_generation: 0,
         instance: None,

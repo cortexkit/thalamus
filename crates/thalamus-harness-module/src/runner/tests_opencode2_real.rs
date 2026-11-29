@@ -492,13 +492,13 @@ impl Rig {
         // lease epoch, and an Unknown or silent server is named on health.
         host.set_generation(generation);
         host.set_secrets(secrets.clone());
-        if config.loader.is_some() {
+        if config.loader.is_some() || vault.is_some() {
             let mut compat = crate::holder::compat::Compat::this_build();
             let mut expected: crate::holder::compat::Expectation =
                 crate::opencode2::launch_digests(config, vault.is_some())
                     .unwrap()
                     .into();
-            expected.replace_changed_launch = true;
+            expected.replace_changed_launch = config.loader.is_some();
             compat.opencode2_launch = Some((
                 root.to_owned(),
                 crate::opencode2::launch_facts(config, vault.is_some()).unwrap(),
@@ -506,6 +506,15 @@ impl Rig {
             compat
                 .digests
                 .insert(crate::opencode2::held::HOST_ID.into(), expected);
+            if vault.is_some() {
+                compat.source = Some(crate::holder::digest::source(
+                    root,
+                    Arc::new(crate::config::LaunchConfig {
+                        opencode2: Some(config.clone()),
+                        ..Default::default()
+                    }),
+                ));
+            }
             host.set_compat(compat);
         }
         if let Some((hello, reask)) = waits {
@@ -17036,6 +17045,7 @@ async fn real_opencode2_the_vault_accessor_reads_and_watches_across_a_module_res
     // A short label: the relay's socket path lives under it.
     let (rig, report, ask) = vault_probe_rig("v15r", files.path()).await;
     let pid = rig.running.server_pid().await.expect("a running server");
+    assert!(held_record(&rig).relay_provisioned);
     let grant_name = crate::module_secrets::relay_name("opencode2");
     let kept = rig.secrets.get(&grant_name).await.unwrap().unwrap();
     let saved: crate::vault_relay::capability::Saved =
@@ -17060,6 +17070,7 @@ async fn real_opencode2_the_vault_accessor_reads_and_watches_across_a_module_res
         })
         .await;
     reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
+    assert!(rig.runner.host_drain_deadline("opencode2").is_none());
     let vault = rig.vault.as_ref().unwrap();
     assert_eq!(
         rig.secrets.get(&grant_name).await.unwrap().unwrap().version,

@@ -307,6 +307,7 @@ fn live_opencode2_holder(
         control_endpoint: "127.0.0.1:1".into(),
         launch_digest: launch.into(),
         digest_algorithm: Some(ALGORITHM.into()),
+        relay_provisioned: false,
         plugin: PluginEntry {
             path: None,
             digest: plugin.into(),

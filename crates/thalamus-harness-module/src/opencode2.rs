@@ -3060,11 +3060,7 @@ impl Opencode2Host {
     /// How long a stop waits for the server to be proven gone ([`STOP_WITHIN`]).
     async fn delete_holder_secret(&self) {
         if let Ok(secrets) = self.secrets() {
-            if secrets
-                .delete_holder(self.role.holder_id())
-                .await
-                .is_err()
-            {
+            if secrets.delete_holder(self.role.holder_id()).await.is_err() {
                 tracing::warn!(target: "opencode2", "the stopped holder's secret could not be deleted from claustrum");
             }
         }

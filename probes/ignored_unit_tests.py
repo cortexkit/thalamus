@@ -656,6 +656,7 @@ LOCAL_HOST_BINARY = {
     # On the real OpenCode server, a changed launch holds new turns through replacement.
     # A busy turn completes on the old server unless it reaches the planned update bound.
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_launch_update_drains_before_replacing_the_server",
+    "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_missing_relay_grant_drains_then_launches_with_a_fresh_grant",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_launch_update_interrupts_only_at_the_drain_bound",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_runs_end_by_their_holders_evidence_with_its_reason",
     # A fork's question in flight when the module stops keeping its hosts carries on

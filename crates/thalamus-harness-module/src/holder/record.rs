@@ -117,6 +117,10 @@ pub struct HolderRecord {
     /// in a record an earlier build wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_algorithm: Option<String>,
+    /// The launch received a per-host vault relay capability. Offline placement can
+    /// read this marker, but adoption still checks the separate Claustrum entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay_provisioned: bool,
     #[serde(default)]
     pub plugin: PluginEntry,
     /// The highest generation any module instance attached at; a `hello` must exceed it,
@@ -501,6 +505,7 @@ mod tests {
             control_endpoint: "127.0.0.1:4000".into(),
             launch_digest: String::new(),
             digest_algorithm: None,
+            relay_provisioned: false,
             plugin: PluginEntry::default(),
             highest_generation: 0,
             instance: None,

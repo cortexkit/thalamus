@@ -34,6 +34,37 @@ fn save(dir: &Path, record: &HolderRecord) {
     record::write_record(&record::record_path(dir, &record.host_id), record).unwrap();
 }
 
+#[test]
+fn staging_reports_an_unmarked_relay_host_as_replaced_after_draining() {
+    let (dir, mut record, mut compat) = fixture();
+    compat.source = Some(crate::holder::digest::source(
+        dir.path(),
+        std::sync::Arc::new(crate::config::LaunchConfig {
+            opencode2: Some(
+                serde_json::from_value(json!({"executable":"opencode", "plugin":"plugin"}))
+                    .unwrap(),
+            ),
+            ..Default::default()
+        }),
+    ));
+    assert!(!record.relay_provisioned, "old records have no marker");
+    save(dir.path(), &record);
+    let decision = check(dir.path(), &compat).unwrap();
+    assert_eq!(decision.placement, Placement::Restart);
+    assert_eq!(
+        decision.replaced,
+        ["drains, then replaced: opencode2: its launch has no usable vault relay capability"]
+    );
+    assert!(decision.flagged.is_empty());
+
+    record.relay_provisioned = true;
+    save(dir.path(), &record);
+    let decision = check(dir.path(), &compat).unwrap();
+    assert_eq!(decision.placement, Placement::Restart);
+    assert!(decision.replaced.is_empty());
+    assert!(decision.flagged.is_empty());
+}
+
 /// A candidate that would replace the held host (another plugin digest or digest
 /// algorithm) allows a restart, naming the host replaced: its start replaces that host
 /// alone, and every other host is kept. One that would adopt it with other launch settings

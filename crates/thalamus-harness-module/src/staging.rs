@@ -11,6 +11,9 @@
 //!   allows a restart: the candidate's start stops that host alone through its holder and
 //!   launches it fresh, so that host's turns end at the restart and every other host's go
 //!   on (`replaced`);
+//! - a host that needs the relay but has no per-launch capability marker also allows a
+//!   restart: its turns drain before it is replaced (`replaced`). Staging cannot check
+//!   the saved capability itself; live startup checks Claustrum.
 //! - a host the candidate would adopt, flagged or not, allows a restart;
 //! - a host whose plugin digest the candidate can't compute, or records that can't be
 //!   read, refuse the card: nothing could be measured to place it on.
@@ -37,9 +40,8 @@ pub struct Decision {
     pub protocols: Vec<String>,
     /// Held hosts with neither a candidate digest nor on-demand recovery need a terminal placement.
     pub digests: Vec<String>,
-    /// Hosts the candidate would replace (another plugin, or digests computed another
-    /// way): they allow a restart, at which the candidate's start stops each of them alone
-    /// and launches it fresh. Their turns end at the restart; every other host's go on.
+    /// Hosts the candidate would replace after restart. A host missing the relay marker
+    /// drains existing turns before replacement if its plugin can still be served.
     pub replaced: Vec<String>,
     /// Hosts whose plugin digest the candidate can't compute: each refuses the card.
     pub unmeasured: Vec<String>,
@@ -85,7 +87,20 @@ pub fn check(holders: &Path, candidate: &Compat) -> Result<Decision, String> {
             decision.protocols.push(format!("{}: plugin protocol inventory is unknown (empty protocols_in_use); terminal placement is required", found.host_id));
         }
         decision.protocols.extend(candidate.problems(&found));
-        match candidate.verdict(&found) {
+        let verdict = candidate.verdict(&found);
+        if !found.relay_provisioned
+            && candidate.expects_relay(&found)
+            && path.file_stem().and_then(|stem| stem.to_str()) == Some(found.host_id.as_str())
+            && !matches!(verdict, Verdict::Leave(_) | Verdict::Replace(_))
+        {
+            decision.replaced.push(format!(
+                "{}{}",
+                crate::holder::compat::DRAIN_PREFIX,
+                crate::holder::compat::relay_drain_reason(&found),
+            ));
+            continue;
+        }
+        match verdict {
             Verdict::Adopt => {}
             Verdict::AdoptFlagged(reason) => decision.flagged.push(reason),
             Verdict::Drain(reason) => decision

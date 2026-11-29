@@ -147,6 +147,16 @@ pub fn launch(
     spec: &LaunchSpec,
     secret: &str,
 ) -> Result<HolderLaunch, LaunchError> {
+    launch_recording_relay(data, holder_exe, spec, secret, false)
+}
+
+pub(crate) fn launch_recording_relay(
+    data: &Path,
+    holder_exe: &Path,
+    spec: &LaunchSpec,
+    secret: &str,
+    relay_provisioned: bool,
+) -> Result<HolderLaunch, LaunchError> {
     super::secret::validate(secret.as_bytes())?;
     if spec.rpc && spec.term_grace.is_some() {
         return Err(io::Error::other("rpc and term_grace cannot be set together").into());
@@ -262,6 +272,7 @@ pub fn launch(
             control_endpoint: ready.control_endpoint,
             launch_digest: spec.launch_digest.clone(),
             digest_algorithm: spec.digest_algorithm.clone(),
+            relay_provisioned,
             plugin: spec.plugin.clone(),
             highest_generation: 0,
             instance: None,

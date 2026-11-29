@@ -132,6 +132,7 @@ async fn an_executable_change_cannot_launch_when_the_database_copy_fails() {
         control_endpoint: String::new(),
         launch_digest: "old launch".into(),
         digest_algorithm: Some(digest::ALGORITHM.into()),
+        relay_provisioned: false,
         plugin: Default::default(),
         highest_generation: 1,
         instance: None,

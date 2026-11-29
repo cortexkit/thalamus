@@ -73,6 +73,7 @@ fn gone(workers: &Opencode2Host, reason: record::ExitReason) {
         control_endpoint: String::new(),
         launch_digest: String::new(),
         digest_algorithm: None,
+        relay_provisioned: false,
         plugin: Default::default(),
         highest_generation: 1,
         instance: None,

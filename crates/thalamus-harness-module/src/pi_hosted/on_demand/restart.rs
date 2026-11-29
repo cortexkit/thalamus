@@ -190,7 +190,10 @@ impl Supervisor {
                             session_file: request.paths.session_file.clone(),
                             agent_dir: generation.agent_dir.clone(),
                         };
-                        let current = supervise::head_digests(
+                        let current = !matches!(
+                            settings.compat.verdict(&attached.record),
+                            crate::holder::compat::Verdict::Drain(_)
+                        ) && supervise::head_digests(
                             &record,
                             &settings.hosted,
                             &settings.home,

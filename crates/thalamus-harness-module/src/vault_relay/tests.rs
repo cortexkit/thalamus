@@ -1482,6 +1482,7 @@ mod relay {
             control_endpoint: "127.0.0.1:1".into(),
             launch_digest: String::new(),
             digest_algorithm: None,
+            relay_provisioned: true,
             plugin: PluginEntry::default(),
             highest_generation: 1,
             instance: None,

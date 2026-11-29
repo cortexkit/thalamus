@@ -6,8 +6,8 @@ use tokio::sync::watch;
 
 pub(crate) type Hash = [u8; 32];
 
-pub(crate) fn hash(token: &str) -> Hash {
-    Sha256::digest(token.as_bytes()).into()
+pub(crate) fn hash(token: impl AsRef<[u8]>) -> Hash {
+    Sha256::digest(token).into()
 }
 
 pub(crate) fn equal(a: &Hash, b: &Hash) -> bool {

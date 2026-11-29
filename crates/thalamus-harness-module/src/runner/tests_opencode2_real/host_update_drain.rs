@@ -3,23 +3,33 @@ use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode in THALAMUS_OPENCODE2_BIN and THALAMUS_TEST_HOLDER_IMAGE; loopback stand-in model"]
 async fn real_opencode2_launch_update_drains_before_replacing_the_server() {
-    drain(false).await;
+    drain(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode in THALAMUS_OPENCODE2_BIN and THALAMUS_TEST_HOLDER_IMAGE; loopback stand-in model"]
 async fn real_opencode2_launch_update_interrupts_only_at_the_drain_bound() {
-    drain(true).await;
+    drain(true, false).await;
 }
 
-async fn drain(bound: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode in THALAMUS_OPENCODE2_BIN and THALAMUS_TEST_HOLDER_IMAGE; loopback stand-in model"]
+async fn real_opencode2_missing_relay_grant_drains_then_launches_with_a_fresh_grant() {
+    drain(false, true).await;
+}
+
+async fn drain(bound: bool, missing_relay: bool) {
     let versions = crate::tests::loader_versions::Versions::new("opencode2-plugin");
     let mut rig = Rig::start_full_loader_version(
-        "real-opencode2-host-drain",
+        if missing_relay {
+            "vrd"
+        } else {
+            "real-opencode2-host-drain"
+        },
         None,
         Default::default(),
         false,
-        None,
+        missing_relay.then_some(true),
         Some(versions.loader.clone()),
         Some(versions.a.clone()),
     )
@@ -38,12 +48,21 @@ async fn drain(bound: bool) {
     }
     let long = stalled(&rig, &running, "long-draining-turn").await;
     let old = held_record(&rig).host.unwrap().identity;
-    // Each run uses one OpenCode executable. Change the launch environment to exercise a
-    // replacement that does not migrate the database.
-    rig.config
-        .hosts
-        .env
-        .insert("THALAMUS_TEST_DRAIN_LAUNCH".into(), "changed".into());
+    let grant_name = crate::module_secrets::relay_name(crate::opencode2::held::HOST_ID);
+    let old_grant = if missing_relay {
+        let stored = rig.secrets.get(&grant_name).await.unwrap().unwrap();
+        let old: crate::vault_relay::capability::Saved =
+            serde_json::from_slice(stored.value.expose()).unwrap();
+        rig.secrets.delete(&grant_name).await.unwrap();
+        Some(old)
+    } else {
+        // A changed environment needs a new launch, not a database migration.
+        rig.config
+            .hosts
+            .env
+            .insert("THALAMUS_TEST_DRAIN_LAUNCH".into(), "changed".into());
+        None
+    };
     let (rig, reached) = rig.reopened(None).await;
     reached.expect("the held server should be adopted through its keeper");
     let ended = status_of(&rig, &running, &long);
@@ -53,6 +72,9 @@ async fn drain(bound: bool) {
         ended.reason
     );
     assert_eq!(rig.running.server_pid().await, Some(old.pid));
+    if missing_relay {
+        assert!(rig.secrets.relay_grant("opencode2").is_none());
+    }
     let held = rig
         .call(
             &waiting,
@@ -80,6 +102,14 @@ async fn drain(bound: bool) {
     }
     let new = new_server(&rig, old.pid).await;
     assert_ne!(new, old.pid);
+    if let Some(old_grant) = old_grant {
+        assert!(held_record(&rig).relay_provisioned);
+        let stored = rig.secrets.get(&grant_name).await.unwrap().unwrap();
+        let fresh: crate::vault_relay::capability::Saved =
+            serde_json::from_slice(stored.value.expose()).unwrap();
+        assert!(fresh.bearer != old_grant.bearer);
+        assert!(rig.secrets.relay_grant("opencode2").is_some());
+    }
     let resumed = started(
         &rig,
         &waiting,

@@ -1660,6 +1660,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 )
                 .await;
                 if let Classification::Live(attached) = classified {
+                    drain::begin(&settings, &record, &attached.record);
                     adopted = Some(HeldHead {
                         attached: Arc::new(attached),
                         hash,

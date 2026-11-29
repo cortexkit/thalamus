@@ -142,7 +142,7 @@ pub enum Verdict {
     /// The plugin digest is the recorded one, but the launch digest differs or can't be
     /// computed, as the reason says: adopted and served all the same.
     AdoptFlagged(String),
-    /// Only the launch digest differs: serve the host while its existing turns finish.
+    /// The launch needs replacing: serve existing turns until they finish or the drain expires.
     Drain(String),
     /// The plugin digest differs, or the digests were computed another way: this build
     /// must not serve the host's plugin. The host is to be stopped and launched fresh.
@@ -226,6 +226,8 @@ pub struct Compat {
     pub silent: SilentHolders,
     /// The verdicts the start's preflight reached, shared with that preflight.
     pub judged: JudgedHosts,
+    /// Carried holders whose vault relay capability could not be recovered.
+    relay_missing: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Default for Compat {
@@ -260,7 +262,47 @@ impl Compat {
             opencode2_launch: None,
             silent: SilentHolders::default(),
             judged: JudgedHosts::default(),
+            relay_missing: Arc::default(),
         }
+    }
+
+    pub(crate) fn expects_relay(&self, record: &HolderRecord) -> bool {
+        let Some(source) = &self.source else {
+            return false;
+        };
+        if record.pi.is_none() {
+            return source.config.opencode2.is_some()
+                && self.digests.contains_key(&record.host_id)
+                && matches!(record.host_id.as_str(), "opencode2" | "opencode2-workers");
+        }
+        #[cfg(unix)]
+        return source
+            .config
+            .pi
+            .as_ref()
+            .and_then(|pi| pi.hosted_heads.as_ref())
+            .is_some()
+            && (self.digests.contains_key(&record.host_id)
+                || crate::pi_hosted::sessions::is_session_holder(&record.host_id));
+        #[cfg(not(unix))]
+        false
+    }
+
+    pub(crate) fn note_missing_relay(&self, record: &HolderRecord) {
+        if self.expects_relay(record) {
+            self.relay_missing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(SilentHolders::key(record));
+        }
+    }
+
+    fn relay_drain(&self, record: &HolderRecord) -> Option<Verdict> {
+        self.relay_missing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&SilentHolders::key(record))
+            .then(|| Verdict::Drain(relay_drain_reason(record)))
     }
 
     /// Every protocol of `record`'s this build can't serve, each named for the operator;
@@ -304,7 +346,7 @@ impl Compat {
     pub fn verdict(&self, record: &HolderRecord) -> Verdict {
         let host = &record.host_id;
         let Some(expected) = self.digests.get(host) else {
-            return Verdict::NotConfigured;
+            return self.relay_drain(record).unwrap_or(Verdict::NotConfigured);
         };
         let algorithm = record.digest_algorithm.clone().unwrap_or_default();
         if algorithm != expected.algorithm {
@@ -326,6 +368,9 @@ impl Compat {
                 ))
             }
             Ok(_) => {}
+        }
+        if let Some(drain) = self.relay_drain(record) {
+            return drain;
         }
         let sidecar = self
             .opencode2_launch
@@ -398,6 +443,13 @@ impl Compat {
     }
 }
 
+pub(crate) fn relay_drain_reason(record: &HolderRecord) -> String {
+    format!(
+        "{}: its launch has no usable vault relay capability",
+        record.host_id
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,6 +479,7 @@ mod tests {
             control_endpoint: "127.0.0.1:1".into(),
             launch_digest: "sha256:launch".into(),
             digest_algorithm: Some("algorithm/1".into()),
+            relay_provisioned: false,
             plugin: PluginEntry {
                 path: None,
                 digest: "sha256:plugin".into(),

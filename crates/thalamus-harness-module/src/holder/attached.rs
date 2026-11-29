@@ -275,8 +275,8 @@ impl Attached {
         let writer = Arc::new(tokio::sync::Mutex::new(writer));
         let replies = Arc::new(Mutex::new(Replies::default()));
         let (ended_sender, ended) = tokio::sync::watch::channel(None);
-        if !to_replace {
-            secrets.restore_relay(&record, &credentials.secret).await;
+        if !to_replace && secrets.restore_relay(&record, &credentials.secret).await == Some(false) {
+            compat.note_missing_relay(&record);
         }
         let reader = tokio::spawn(read(
             reader,

@@ -386,7 +386,11 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   leaves the module answering with `Degraded` health and no runner.
 - **Hosts.** A host disabled since the last start is stopped through its holder if
   it was carried across the restart; its runs end `interrupted`/`runner_shutdown`.
-  An enabled carried host whose launch settings changed is drained and replaced.
+   When changed launch settings require a replacement, the carried host drains its current
+   turns first. Other launch changes can wait until the next launch. A host whose per-launch
+   vault relay capability cannot be restored also drains and is replaced, with no relay access
+   while it drains. Placement checks report launches with no capability marker; startup also
+   verifies the saved grant in Claustrum.
   The OpenCode 2 server starts when a session needs it, or at start when
   live sessions are recorded, under a holder (`<data>/holders/opencode2.json`): the
   module reaches it only through the holder's host-call listener and never learns its

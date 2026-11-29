@@ -221,6 +221,92 @@ fn wait_until(bound: Duration, what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+#[tokio::test]
+async fn preflight_drains_a_relay_host_without_its_own_saved_capability() {
+    use crate::holder::compat::{Digests, Verdict};
+    use crate::module_secrets::{holder_name, relay_name, Secrets};
+    use crate::vault_relay::{capability, share::Plugin};
+    let dir = tempfile::tempdir().unwrap();
+    let id = crate::opencode2::held::HOST_ID;
+    let digests = Digests {
+        algorithm: crate::holder::digest::ALGORITHM.into(),
+        launch: "same-launch".into(),
+        plugin: "same-plugin".into(),
+    };
+    let mut launched = held_with(
+        dir.path(),
+        id,
+        &["opencode2-plugin/1"],
+        Some(digests.clone()),
+    );
+    let holder_path = record::record_path(&launched.dir, id);
+    let held = record::read_record(&holder_path).unwrap().unwrap();
+    assert!(!held.relay_provisioned);
+    end(&mut launched);
+
+    let new_compat = || {
+        let mut compat = Compat::this_build();
+        compat.source = Some(crate::holder::digest::source(
+            dir.path(),
+            Arc::new(crate::config::LaunchConfig {
+                opencode2: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "executable":"opencode", "plugin":"plugin"
+                    }))
+                    .unwrap(),
+                ),
+                ..Default::default()
+            }),
+        ));
+        compat.digests.insert(id.into(), digests.clone().into());
+        compat
+    };
+    let secrets = Secrets::stand_in_for(&[&launched]);
+    let health = crate::health::Health::default();
+    for (marked, hash, expected_to_keep) in [
+        (false, None, false),
+        (true, None, false),
+        (
+            true,
+            Some(capability::hash("the wrong control secret")),
+            false,
+        ),
+        (
+            true,
+            Some(capability::hash(&launched.credentials.secret)),
+            true,
+        ),
+    ] {
+        let mut held = held.clone();
+        held.relay_provisioned = marked;
+        record::write_record(&holder_path, &held).unwrap();
+        let name = relay_name(id);
+        if let Some(hash) = hash {
+            secrets.delete(&name).await.unwrap();
+            let saved = capability::Saved {
+                bearer: capability::hash("test relay bearer"),
+                holder: hash,
+                plugins: vec![Plugin::Anthropic],
+            };
+            secrets
+                .put(&name, &serde_json::to_vec(&saved).unwrap(), None)
+                .await
+                .unwrap();
+        }
+        let snapshot = secrets.snapshot(dir.path(), &health).await.unwrap();
+        assert!(snapshot.contains_key(&holder_name(id)));
+        let compat = new_compat();
+        note_verdict(&held, &compat, &snapshot);
+        if expected_to_keep {
+            assert_eq!(compat.verdict(&held), Verdict::Adopt);
+        } else {
+            assert!(
+                matches!(compat.verdict(&held), Verdict::Drain(reason) if reason.contains("vault relay"))
+            );
+        }
+    }
+}
+
 /// Kill the holder `launched` started; its keeper then stops the host, and the record
 /// becomes Gone.
 fn end(launched: &mut crate::holder::HolderLaunch) {
