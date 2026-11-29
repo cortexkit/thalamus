@@ -1,6 +1,7 @@
 //! Shared assertions for the tool version lifecycle, driven by each real host.
 
 use super::{store::tool_call_records::CallState, test_fakes::FakeProvider, Binding, Runner};
+use crate::sqlite_integer::read_u64;
 use cortexkit_role_tool_provider::catalog::{schema_digest, ToolVersion};
 use cortexkit_store::SqliteStore;
 use serde_json::{json, Value};
@@ -304,7 +305,7 @@ impl Scenario<'_> {
         let (settlements, observed): (u64, String) = self.store.with_read(|conn| conn.query_row(
             "SELECT COUNT(*), COALESCE(MAX(outcome), '') FROM observed_tool_outcome WHERE call_key=?1",
             [key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((read_u64(row, 0)?, row.get(1)?)),
         )).unwrap();
         assert_eq!(settlements, 1, "expected one committed result for {key}");
         let outcome: Value = serde_json::from_str(&observed).unwrap();

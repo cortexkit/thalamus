@@ -27,6 +27,7 @@
 //! know how to move.
 
 use crate::runner::call_identity::{ImportedCalls, Through};
+use crate::sqlite_integer::{read_optional_u64, read_u64, read_usize};
 use rusqlite::{types::Value as Sql, Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::{
@@ -466,7 +467,7 @@ fn count(conn: &Connection, table: &str, column: &str, value: &str) -> rusqlite:
             quote(column)
         ),
         [value],
-        |row| row.get(0),
+        |row| read_usize(row, 0),
     )
 }
 
@@ -760,7 +761,7 @@ fn plan(src: &Connection, args: &Args) -> Result<Vec<Plan>, String> {
                  MAX(ordinal), MAX(written_at) FROM harness_runner_message_index WHERE session_ref=?1",
                 [&from_ref],
                 |row| {
-                    Ok(match (row.get::<_, Option<String>>(0)?, row.get::<_, Option<u64>>(1)?, row.get::<_, Option<u64>>(2)?) {
+                    Ok(match (row.get::<_, Option<String>>(0)?, read_optional_u64(row, 1)?, read_optional_u64(row, 2)?) {
                         (Some(mid), Some(ordinal), Some(written_at)) => Some(Through { mid, ordinal, written_at }),
                         _ => None,
                     })
@@ -772,7 +773,7 @@ fn plan(src: &Connection, args: &Args) -> Result<Vec<Plan>, String> {
             .query_row(
                 "SELECT COUNT(DISTINCT wal_seq) FROM harness_runner_event WHERE session_ref=?1",
                 [&from_ref],
-                |row| row.get(0),
+                |row| read_u64(row, 0),
             )
             .map_err(sql)?;
         let adapter_sequence: u64 = src
@@ -780,7 +781,7 @@ fn plan(src: &Connection, args: &Args) -> Result<Vec<Plan>, String> {
                 "SELECT COALESCE(SUM(json_extract(checkpoint,'$.sequence')),0) FROM harness_adapter_checkpoint \
                  WHERE session=?1 AND json_type(checkpoint,'$.sequence')='integer'",
                 [session],
-                |row| row.get(0),
+                |row| read_u64(row, 0),
             )
             .optional()
             .unwrap_or(None)

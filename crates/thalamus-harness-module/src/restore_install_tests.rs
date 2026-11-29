@@ -2,6 +2,7 @@
 //! directories: its own chains and identity, and its next start detecting the
 //! restore.
 
+use crate::sqlite_integer::read_u64;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -268,7 +269,7 @@ fn applied(path: &Path) -> u64 {
     conn.query_row(
         "SELECT applied_removal_seq FROM cortexkit_removals WHERE id = 1",
         [],
-        |r| r.get(0),
+        |r| read_u64(r, 0),
     )
     .unwrap()
 }

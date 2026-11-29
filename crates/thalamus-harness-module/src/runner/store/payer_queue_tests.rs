@@ -2,6 +2,7 @@
 //! OpenCode 2 and Pi reports matched to their stored rows, and leftovers going out.
 use super::*;
 use crate::payer::report::stand_in;
+use crate::sqlite_integer::read_u64;
 use std::sync::atomic::AtomicU64;
 
 struct Rig {
@@ -236,11 +237,7 @@ fn payer_cache_split_vectors_are_recorded_through_the_real_intake() {
             .payer_db
             .with_read(|conn| {
                 let mut query = conn.prepare("SELECT * FROM payer_record WHERE attempt_id=?1")?;
-                let columns: Vec<String> = query
-                    .column_names()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
+                let columns: Vec<String> = query.column_names().map(str::to_owned).collect();
                 query.query_row([&attempt], |row| {
                     let mut object = serde_json::Map::new();
                     for (index, name) in columns.iter().enumerate() {
@@ -886,7 +883,7 @@ fn replaying_an_outbox_entry_already_in_payer_is_idempotent() {
             c.query_row(
                 "SELECT COUNT(*) FROM payer_record WHERE attempt_id='restored-attempt'",
                 [],
-                |r| r.get(0),
+                |r| read_u64(r, 0),
             )
         })
         .unwrap();
@@ -921,7 +918,7 @@ fn an_attempt_id_offered_for_another_request_is_counted_and_not_written() {
             c.query_row(
                 "SELECT COUNT(*), MAX(session) FROM payer_record WHERE attempt_id='attempt-1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((read_u64(r, 0)?, r.get(1)?)),
             )
         })
         .unwrap();

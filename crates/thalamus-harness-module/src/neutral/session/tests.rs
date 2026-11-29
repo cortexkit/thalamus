@@ -1,3 +1,4 @@
+use crate::sqlite_integer::read_u64;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -358,7 +359,7 @@ fn writes(store: &cortexkit_store::SqliteStore) -> (u64, u64) {
                 "SELECT COUNT(*) FILTER (WHERE part='views'), COUNT(*) FILTER (WHERE part='state') \
                  FROM written",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
             )?;
             conn.execute("DELETE FROM written", [])?;
             Ok(counts)

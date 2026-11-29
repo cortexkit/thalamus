@@ -18,6 +18,7 @@
 //!
 //! The chain has a namespace of its own, so a build without it ignores both tables and a
 //! rollback stays a plain swap of binaries.
+use crate::sqlite_integer::read_u64;
 use crate::Error;
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
@@ -335,7 +336,7 @@ impl Cursors {
             let mut change_total = |id: &str, bytes: u64| -> rusqlite::Result<()> {
                 if let Some(current) = total {
                     let old = previous
-                        .query_row(params![cursor.session_ref, id], |row| row.get::<_, u64>(0))
+                        .query_row(params![cursor.session_ref, id], |row| read_u64(row, 0))
                         .optional()?
                         .unwrap_or(0);
                     total = current.checked_sub(old).and_then(|sum| sum.checked_add(bytes));

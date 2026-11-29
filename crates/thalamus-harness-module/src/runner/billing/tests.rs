@@ -3,6 +3,7 @@ use crate::runner::{
     stand_in::{fixture, owner, Fixture},
     tests::send,
 };
+use crate::sqlite_integer::sql_i64;
 use std::sync::atomic::Ordering;
 
 fn billing(f: &Fixture) -> Arc<Billing> {
@@ -175,7 +176,7 @@ async fn writer_hold_for_900_sessions() {
     f.store.with_conn_fenced(|tx| {
         tx.execute("DELETE FROM harness_runner_session", [])?;
         for i in 0..900 {
-            tx.execute("INSERT INTO harness_runner_session(session_ref, record, updated_at) VALUES (?1, ?2, ?3)", rusqlite::params![format!("s{i:04}"), record, f.runner.now()])?;
+            tx.execute("INSERT INTO harness_runner_session(session_ref, record, updated_at) VALUES (?1, ?2, ?3)", rusqlite::params![format!("s{i:04}"), record, sql_i64(f.runner.now())?])?;
         }
         Ok(())
     }).unwrap();

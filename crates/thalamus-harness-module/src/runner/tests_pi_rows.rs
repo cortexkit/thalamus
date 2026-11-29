@@ -7,6 +7,7 @@
 //! session's lock released.
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::*;
+use crate::sqlite_integer::{read_u64, sql_i64};
 
 /// 2026-10-31T10:00:00Z, in milliseconds since the epoch.
 const TEN_O_CLOCK: u64 = 1_793_440_800_000;
@@ -1020,7 +1021,7 @@ fn leave_numbers(rig: &Rig, keep_end: u64) {
             ("from-cut-b", keep_end),
             ("beyond-end", keep_end + 9),
         ] {
-            conn.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,1)", rusqlite::params![rig.reference, mid, ordinal])?;
+            conn.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,1)", rusqlite::params![rig.reference, mid, sql_i64(ordinal)?])?;
         }
         Ok(())
     }).unwrap();
@@ -1230,7 +1231,7 @@ async fn a_prefix_rewrite_keeps_a_renamed_replys_run_and_counts_its_step_once() 
     let delivery = json!({"mode": "idle_start"}).to_string();
     let updated = rig.store.with_conn(|conn| conn.execute(
         "UPDATE harness_runner_entry SET written_at=?3,delivered_as=?4 WHERE session_ref=?1 AND mid=?2",
-        rusqlite::params![rig.reference, "a2", stored_time, delivery],
+        rusqlite::params![rig.reference, "a2", sql_i64(stored_time)?, delivery],
     )).unwrap();
     assert_eq!(updated, 1);
     let old = rig.entry("a2");
@@ -1275,7 +1276,7 @@ async fn a_prefix_rewrite_keeps_a_renamed_replys_run_and_counts_its_step_once() 
     assert_eq!(usage(), spent, "the same model step was counted twice");
     let marked: u64 = rig.store.with_conn(|conn| conn.query_row(
         "SELECT COUNT(*) FROM harness_runner_usage_step WHERE session_ref=?1 AND mid IN ('a2','renamed-a2')",
-        [&rig.reference], |r| r.get(0),
+        [&rig.reference], |r| read_u64(r, 0),
     )).unwrap();
     assert_eq!(marked, 2);
     assert_eq!(

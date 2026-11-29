@@ -1,4 +1,5 @@
 use super::*;
+use crate::sqlite_integer::read_usize;
 use subc_protocol::{
     scope::{ScopeAttributes, ScopeKind, ScopeStamp},
     Principal,
@@ -750,7 +751,9 @@ fn event_namespace_does_not_raise_old_ledger_floor_and_retention_is_bounded() {
     assert_eq!(waiting, ["waiting"]);
     let total: usize = store
         .with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM harness_event_body", [], |r| r.get(0))
+            conn.query_row("SELECT COUNT(*) FROM harness_event_body", [], |r| {
+                read_usize(r, 0)
+            })
         })
         .unwrap();
     // The newest bodies up to the bound, and the unpublished one beyond it.

@@ -2,6 +2,7 @@
 //! leaves Claude Code's interrupt marker in the stopped prompt's message, which the next
 //! request sends merged with the prompt, and a person's prompt of the same text follows.
 use super::*;
+use crate::sqlite_integer::{read_u64, sql_i64};
 
 /// Count body reads made by the runner, not the host's own journal follower. Delegating
 /// facts unchanged keeps tool-result and host-part reads faithful to the real file.
@@ -192,7 +193,7 @@ async fn real_claude_code_marks_interrupt_parts_and_rewrites_history_in_place_du
     );
     let keep_end: u64 = rig.store.with_conn(|conn| conn.query_row(
         "SELECT MIN(changed_from) FROM harness_runner_history_rewrite WHERE session_ref=?1 AND history_version>?2",
-        rusqlite::params![reference, before_merge.history_version], |r| r.get(0),
+        rusqlite::params![reference, sql_i64(before_merge.history_version)?], |r| read_u64(r, 0),
     )).unwrap();
     let kept: Vec<_> = prefix_before
         .iter()

@@ -42,6 +42,7 @@
 //! it rewrites have the shape every build reads.
 use super::*;
 use crate::runner::media::MediaPart;
+use crate::sqlite_integer::{read_u64, sql_i64};
 
 pub(crate) const NAMESPACE: &str = "runner_media_backfill";
 pub(crate) const VERSION: u32 = 1;
@@ -285,10 +286,10 @@ impl Store {
                 [],
                 |r| {
                     Ok(Settled::Finished(Fixed {
-                        sessions: r.get(0)?,
-                        messages: r.get(1)?,
-                        media: r.get(2)?,
-                        unread: r.get(3)?,
+                        sessions: read_u64(r, 0)?,
+                        messages: read_u64(r, 1)?,
+                        media: read_u64(r, 2)?,
+                        unread: read_u64(r, 3)?,
                     }))
                 },
             )
@@ -372,7 +373,7 @@ impl Tx<'_> {
             .prepare(
                 "SELECT mid FROM harness_runner_media_backfill_candidate WHERE session_ref=?1 ORDER BY mid LIMIT ?2",
             )?
-            .query_map(params![self.session_ref, limit], |r| r.get(0))?
+            .query_map(params![self.session_ref, sql_i64(limit)?], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut entries = Vec::new();
         let mut query = self.tx.prepare(CANDIDATE_ENTRIES)?;
@@ -380,7 +381,7 @@ impl Tx<'_> {
             let rows = query.query_map(params![self.session_ref, mid], |r| {
                 Ok(Candidate {
                     lineage: r.get(0)?,
-                    ordinal: r.get(1)?,
+                    ordinal: read_u64(r, 1)?,
                     mid: mid.clone(),
                     entry_digest: r.get(2)?,
                     tag_rendered: r.get(3)?,
@@ -448,7 +449,7 @@ impl Tx<'_> {
                 .tx
                 .query_row(
                     "SELECT parts, payloads FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                    params![self.session_ref, entry.lineage, entry.ordinal],
+                    params![self.session_ref, entry.lineage, sql_i64(entry.ordinal)?],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -487,7 +488,7 @@ impl Tx<'_> {
                 params![
                     self.session_ref,
                     entry.lineage,
-                    entry.ordinal,
+                    sql_i64(entry.ordinal)?,
                     entry.mid,
                     entry.entry_digest,
                     described.digest,
@@ -506,7 +507,7 @@ impl Tx<'_> {
         }
         self.tx.execute(
             "UPDATE harness_runner_media_backfill_totals SET unread=unread+?1",
-            [unread],
+            [sql_i64(unread)?],
         )?;
         Ok(staged)
     }
@@ -526,7 +527,7 @@ impl Tx<'_> {
             .query_map([self.session_ref], |r| {
                 Ok((
                     r.get(0)?,
-                    r.get(1)?,
+                    read_u64(r, 1)?,
                     r.get(2)?,
                     r.get(3)?,
                     r.get(4)?,
@@ -547,7 +548,14 @@ impl Tx<'_> {
                 "INSERT OR REPLACE INTO harness_runner_entry_media
                     (session_ref,lineage,ordinal,digest,parts,payloads)
                  VALUES (?1,?2,?3,?4,?5,?6)",
-                params![self.session_ref, lineage, ordinal, digest, parts, payloads],
+                params![
+                    self.session_ref,
+                    lineage,
+                    sql_i64(ordinal)?,
+                    digest,
+                    parts,
+                    payloads
+                ],
             )?;
             let media = decode_media(&media)?;
             self.put_media_index(&lineage, &mid, &media)?;
@@ -585,7 +593,7 @@ impl Tx<'_> {
         }
         self.tx.execute(
             "UPDATE harness_runner_media_backfill_totals SET sessions=sessions+?1, messages=messages+?2, media=media+?3",
-            params![fixed.sessions, fixed.messages, fixed.media],
+            params![sql_i64(fixed.sessions)?, sql_i64(fixed.messages)?, sql_i64(fixed.media)?],
         )?;
         Ok(fixed)
     }

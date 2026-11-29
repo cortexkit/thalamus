@@ -27,6 +27,7 @@
 //! leaves the replay a pool as tight as a macOS machine's 16,384 ports held for 30 s each.
 //! The job runs in a network namespace of its own, so this touches no other job.
 use super::*;
+use crate::sqlite_integer::read_u64;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -422,7 +423,7 @@ async fn real_opencode2_probe_subscribe_replay_and_the_holders_connections() {
             conn.query_row(
                 "SELECT count(*) FROM harness_runner_event WHERE session_ref=?1",
                 [&reference],
-                |r| r.get(0),
+                |r| read_u64(r, 0),
             )
         })
         .unwrap();
@@ -431,7 +432,7 @@ async fn real_opencode2_probe_subscribe_replay_and_the_holders_connections() {
         .with_conn(|conn| {
             let mut query = conn.prepare("SELECT coalesce(json_extract(event,'$.event.type'),json_extract(event,'$.event')),count(*) FROM harness_runner_event WHERE session_ref=?1 GROUP BY 1")?;
             let rows = query.query_map([&reference], |r| {
-                Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get(1)?))
+                Ok((r.get::<_, Option<String>>(0)?.unwrap_or_default(), read_u64(r, 1)?))
             })?;
             rows.collect()
         })

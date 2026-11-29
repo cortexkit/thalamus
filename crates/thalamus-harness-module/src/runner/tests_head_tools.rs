@@ -3,6 +3,7 @@ use super::stand_in::{owner, FakeProvider, Fixture, ProviderHandle, StandInHost}
 use super::*;
 use crate::head_tools::{HeadTools, ToolOp};
 use crate::native_tools::{OpenedRoute, Outcome, Provider};
+use crate::sqlite_integer::read_usize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -285,7 +286,7 @@ async fn provider_notice_keys_are_scoped_and_erased_with_runner_content_at_reten
     for provider in ["aft", "other-provider"] {
         for (session, expected) in [(reference.as_str(), 0), ("another-session", 1)] {
             let count = f.store.with_read(|connection| {
-                connection.query_row("SELECT count(*) FROM harness_runner_provider_notice_key WHERE session_ref=?1 AND provider=?2", [session, provider], |row| row.get::<_, usize>(0))
+                connection.query_row("SELECT count(*) FROM harness_runner_provider_notice_key WHERE session_ref=?1 AND provider=?2", [session, provider], |row| read_usize(row, 0))
             }).unwrap();
             assert_eq!(count, expected, "{session}: {provider}");
         }

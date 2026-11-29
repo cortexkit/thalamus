@@ -5,6 +5,8 @@
 //! the harness's own store, through the same reader as `session.read`.
 use super::read::{FRAME_HEADER, FRAME_LIMIT};
 use super::*;
+#[cfg(test)]
+use crate::sqlite_integer::sql_i64;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_role_llm_runner::{
     display::{self, DisplayPage},
@@ -1147,7 +1149,7 @@ mod tests {
             .with_conn(|conn| {
                 conn.execute(
                     "UPDATE harness_runner_entry SET entry_digest=entry_digest||'+' WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                    rusqlite::params![key, line, ordinal],
+                    rusqlite::params![key, line, sql_i64(ordinal)?],
                 )
             })
             .unwrap();

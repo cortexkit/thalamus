@@ -24,6 +24,7 @@
 //! names its message's id, so a row left at an ordinal another message now holds is
 //! never taken for that message.
 use super::*;
+use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 
 /// The migration chain creating the table, a namespace of its own: a build that doesn't
 /// know the namespace ignores it, so rolling back leaves the table unread.
@@ -88,7 +89,7 @@ impl Tx<'_> {
                  FROM runner_compaction_session WHERE session_ref=?1 AND json_valid(views)",
                 )?
                 .query_row(params![self.session_ref, last], |row| {
-                    row.get::<_, Option<u64>>(0)
+                    read_optional_u64(row, 0)
                 })
                 .optional()?
                 .flatten();
@@ -173,16 +174,16 @@ impl Tx<'_> {
                         "SELECT ordinal, high FROM harness_runner_message_numbers
                      WHERE session_ref=?1 AND ordinal>=?2 AND ordinal<?3 AND high IS NOT NULL
                      ORDER BY ordinal DESC LIMIT 1",
-                        params![self.session_ref, left, middle],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        params![self.session_ref, sql_i64(left)?, sql_i64(middle)?],
+                        |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)),
                     )
                     .optional()?;
                 let from = previous.map_or(left, |(at, _)| at);
                 let held: u64 = self.tx.query_row(
                     "SELECT COUNT(*) FROM harness_runner_message_numbers
                      WHERE session_ref=?1 AND ordinal>=?2 AND ordinal<=?3",
-                    params![self.session_ref, from, middle],
-                    |r| r.get(0),
+                    params![self.session_ref, sql_i64(from)?, sql_i64(middle)?],
+                    |r| read_u64(r, 0),
                 )?;
                 if held != middle - from + 1 || !checked(from) {
                     return Ok(NumberLookup::Filling);
@@ -238,8 +239,8 @@ impl Tx<'_> {
             .tx
             .query_row(
                 "SELECT mid, high FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
-                params![self.session_ref, ordinal],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                params![self.session_ref, sql_i64(ordinal)?],
+                |r| Ok((r.get(0)?, read_optional_u64(r, 1)?)),
             )
             .optional()?;
         let Some((stored, high)) = row else {
@@ -249,7 +250,7 @@ impl Tx<'_> {
             Some(mid) => stored == mid,
             None => self.tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3)",
-                params![self.session_ref, stored, ordinal],
+                params![self.session_ref, stored, sql_i64(ordinal)?],
                 |r| r.get(0),
             )?,
         };
@@ -265,15 +266,15 @@ impl Tx<'_> {
                 "SELECT ordinal, high FROM harness_runner_message_numbers
                  WHERE session_ref=?1 AND ordinal<?2 AND high IS NOT NULL
                  ORDER BY ordinal DESC LIMIT 1",
-                params![self.session_ref, ordinal],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                params![self.session_ref, sql_i64(ordinal)?],
+                |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)),
             )
             .optional()?
             .unwrap_or((0, 0));
         let held: u64 = self.tx.query_row(
             "SELECT COUNT(*) FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>?2 AND ordinal<=?3",
-            params![self.session_ref, from, ordinal],
-            |r| r.get(0),
+            params![self.session_ref, sql_i64(from)?, sql_i64(ordinal)?],
+            |r| read_u64(r, 0),
         )?;
         Ok((held == ordinal - from).then_some(through))
     }
@@ -293,7 +294,7 @@ impl Tx<'_> {
         let (Some(through), Some(count)) = (through, count) else {
             self.tx.execute(
                 "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
-                params![self.session_ref, ordinal],
+                params![self.session_ref, sql_i64(ordinal)?],
             )?;
             return Ok(None);
         };
@@ -302,10 +303,10 @@ impl Tx<'_> {
             "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)",
             params![
                 self.session_ref,
-                ordinal,
+                sql_i64(ordinal)?,
                 mid,
-                numbers.map(|(low, _)| low),
-                numbers.map(|(_, high)| high)
+                optional_sql_i64(numbers.map(|(low, _)| low))?,
+                optional_sql_i64(numbers.map(|(_, high)| high))?
             ],
         )?;
         Ok(Some(through + count))
@@ -323,15 +324,19 @@ impl Tx<'_> {
         let mut out = Vec::with_capacity(mids.len());
         for mid in mids {
             let Some(ordinal) = index
-                .query_row(params![self.session_ref, mid], |r| r.get::<_, u64>(0))
+                .query_row(params![self.session_ref, mid], |r| read_u64(r, 0))
                 .optional()?
             else {
                 out.push(Stored::NotIndexed);
                 continue;
             };
             let row: Option<(String, Option<u64>, Option<u64>)> = numbers
-                .query_row(params![self.session_ref, ordinal], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                .query_row(params![self.session_ref, sql_i64(ordinal)?], |r| {
+                    Ok((
+                        r.get(0)?,
+                        read_optional_u64(r, 1)?,
+                        read_optional_u64(r, 2)?,
+                    ))
                 })
                 .optional()?;
             out.push(match row {
@@ -374,9 +379,7 @@ pub(crate) fn seed_message_numbers(
     )?;
     for (mid, numbers) in mapped {
         if let Some(ordinal) = index
-            .query_row(params![session_ref, lineage, mid], |row| {
-                row.get::<_, u64>(0)
-            })
+            .query_row(params![session_ref, lineage, mid], |row| read_u64(row, 0))
             .optional()?
         {
             at.push((ordinal, mid.as_str(), *numbers));
@@ -392,9 +395,10 @@ pub(crate) fn seed_message_numbers(
                 "SELECT ordinal, mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>?3 AND ordinal<?4 ORDER BY ordinal",
             )?;
         let rows = query
-            .query_map(params![session_ref, lineage, oldest, newest], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?
+            .query_map(
+                params![session_ref, lineage, sql_i64(oldest)?, sql_i64(newest)?],
+                |r| Ok((read_u64(r, 0)?, r.get(1)?)),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
             .filter(|(ordinal, _)| !mapped_at.contains(ordinal))
@@ -421,10 +425,10 @@ pub(crate) fn seed_message_numbers(
             write,
             params![
                 session_ref,
-                ordinal,
+                sql_i64(ordinal)?,
                 mid,
-                numbers.map(|(low, _)| low),
-                numbers.map(|(_, high)| high)
+                optional_sql_i64(numbers.map(|(low, _)| low))?,
+                optional_sql_i64(numbers.map(|(_, high)| high))?
             ],
         )?;
     }
@@ -450,8 +454,9 @@ impl Tx<'_> {
         )?;
         let rows = query
             .query_map([self.session_ref], |r| {
-                let (low, high): (Option<u64>, Option<u64>) = (r.get(2)?, r.get(3)?);
-                Ok((r.get(0)?, r.get(1)?, low.zip(high)))
+                let (low, high): (Option<u64>, Option<u64>) =
+                    (read_optional_u64(r, 2)?, read_optional_u64(r, 3)?);
+                Ok((read_u64(r, 0)?, r.get(1)?, low.zip(high)))
             })?
             .collect();
         rows
@@ -469,9 +474,9 @@ impl Tx<'_> {
                 "UPDATE harness_runner_message_numbers SET low=?3, high=?4 WHERE session_ref=?1 AND ordinal=?2",
                 params![
                     self.session_ref,
-                    ordinal,
-                    numbers.map(|(low, _)| low),
-                    numbers.map(|(_, high)| high)
+                    sql_i64(ordinal)?,
+                    optional_sql_i64(numbers.map(|(low, _)| low))?,
+                    optional_sql_i64(numbers.map(|(_, high)| high))?
                 ],
             ),
             None => self.tx.execute(

@@ -1,6 +1,7 @@
 //! Opt-in measurements of imported histories, using the real-host rig and its seed copier.
 
 use super::*;
+use crate::sqlite_integer::read_u64;
 mod number_fill_cost;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -154,14 +155,14 @@ async fn realistic_history(rig: &Rig, id: &str, size: usize) {
         .query_row(
             "SELECT sum(length(CAST(data AS BLOB))) FROM session_message WHERE session_id=?1",
             [id],
-            |r| r.get(0),
+            |r| read_u64(r, 0),
         )
         .unwrap();
     let parts: u64 = db
         .query_row(
             "SELECT sum(length(CAST(data AS BLOB))) FROM session_part WHERE session_id=?1",
             [id],
-            |r| r.get(0),
+            |r| read_u64(r, 0),
         )
         .unwrap();
     emit(
@@ -397,7 +398,7 @@ fn owed_state(rig: &Rig, reference: &str) -> Value {
     rig.store.with_conn(|conn| {
         let (rows, owed, without_writing): (u64, u64, u64) = conn.query_row(
             "SELECT count(*), coalesce(sum(mid<>''),0), coalesce(sum(mid<>'' AND json_extract(request,'$.writing') IS NULL),0) FROM harness_runner_output_ref_request WHERE session_ref=?1",
-            [reference], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            [reference], |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?, read_u64(r, 2)?)))?;
         let mut query = conn.prepare("SELECT mid,request FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid<>'' ORDER BY mid LIMIT 3")?;
         let examples = query.query_map([reference], |r| Ok(json!({"mid": r.get::<_, String>(0)?,
             "request": r.get::<_, String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -673,7 +674,7 @@ async fn measure(size: usize) {
             while !stopped.load(Ordering::SeqCst) {
                 let counts: BTreeMap<String, u64> = store.with_conn(|conn| {
                     let mut query = conn.prepare("SELECT session_ref,count(*) FROM harness_runner_output_ref_request WHERE mid<>'' GROUP BY session_ref")?;
-                    let rows = query.query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?;
+                    let rows = query.query_map([], |r| Ok((r.get(0)?,read_u64(r, 1)?)))?;
                     rows.collect()
                 }).unwrap();
                 if counts != prior {
@@ -960,7 +961,7 @@ async fn measure(size: usize) {
     let answers = rig.store.with_conn(|conn| {
         let mut query = conn.prepare("SELECT route, count(*), sum(length(answer))/1024, max(length(answer))/1024 FROM harness_runner_request_answers GROUP BY route")?;
         let rows = query.query_map([], |r| Ok(json!({"route": r.get::<_, String>(0)?,
-            "count": r.get::<_, u64>(1)?, "sum_kib": r.get::<_, u64>(2)?, "max_kib": r.get::<_, u64>(3)?})))?
+            "count": read_u64(r, 1)?, "sum_kib": read_u64(r, 2)?, "max_kib": read_u64(r, 3)?})))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     });

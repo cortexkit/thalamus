@@ -9,6 +9,7 @@
 //! from the window, not from the history.
 use super::window::NUMBERS_OFF_LINE;
 use super::*;
+use crate::sqlite_integer::sql_i64;
 
 impl Tx<'_> {
     /// How many numbers of the session [`Tx::forget_numbers_off_line`] would forget for
@@ -17,7 +18,7 @@ impl Tx<'_> {
         let first = self.window_first(lineage)?;
         let count: i64 = self.tx.query_row(
             &format!("SELECT COUNT(*) FROM harness_runner_message_index WHERE {NUMBERS_OFF_LINE}"),
-            params![self.session_ref, lineage, first],
+            params![self.session_ref, lineage, sql_i64(first)?],
             |r| r.get(0),
         )?;
         Ok(count as u64)
@@ -40,7 +41,7 @@ impl Tx<'_> {
             params![
                 self.session_ref,
                 lineage,
-                first,
+                sql_i64(first)?,
                 i64::try_from(limit).unwrap_or(i64::MAX)
             ],
         )?;

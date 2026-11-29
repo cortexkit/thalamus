@@ -1,5 +1,6 @@
 //! Startup restore repair shared by the harness's adapters and runner surface.
 
+use crate::sqlite_integer::{read_optional_u64, read_u64, sql_i64};
 use cortexkit_store::SqliteStore;
 use runner_state::{self as runner, LostSession, RunnerStateLost};
 use rusqlite::{params, Transaction};
@@ -85,23 +86,23 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
             .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, Option<u64>>(1)?.unwrap_or(0),
-                    r.get::<_, Option<u64>>(2)?.unwrap_or(0),
-                    r.get::<_, Option<u64>>(3)?.unwrap_or(0),
+                    read_optional_u64(r, 1)?.unwrap_or(0),
+                    read_optional_u64(r, 2)?.unwrap_or(0),
+                    read_optional_u64(r, 3)?.unwrap_or(0),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (session, lineage_no, lineage_generation, history_version) in rows {
-            let rendered: u64 = tx.query_row("SELECT COALESCE(json_extract(record,'$.render_seq'),0) FROM harness_runner_session WHERE session_ref=?1", [&session], |row| row.get(0))?;
+            let rendered: u64 = tx.query_row("SELECT COALESCE(json_extract(record,'$.render_seq'),0) FROM harness_runner_session WHERE session_ref=?1", [&session], |row| read_u64(row, 0))?;
             highest_render = highest_render.max(rendered);
-            tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", params![session,scrub.raise(RENDERS.name).apply(rendered)])?;
+            tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", params![session,sql_i64(scrub.raise(RENDERS.name).apply(rendered))?])?;
             highest = highest
                 .max(lineage_no)
                 .max(lineage_generation)
                 .max(history_version);
             tx.execute(
                 "UPDATE harness_runner_session SET record=json_set(record,'$.lineage_no',?2,'$.lineage_generation',?3,'$.history_version',?4) WHERE session_ref=?1",
-                params![session, scrub.raise(LINEAGES.name).apply(lineage_no),scrub.raise(LINEAGES.name).apply(lineage_generation),scrub.raise(LINEAGES.name).apply(history_version)],
+                params![session, sql_i64(scrub.raise(LINEAGES.name).apply(lineage_no))?,sql_i64(scrub.raise(LINEAGES.name).apply(lineage_generation))?,sql_i64(scrub.raise(LINEAGES.name).apply(history_version))?],
             )?;
             scrub.mark_affected(tx, runner::OWNER, &session)?;
             // A retired session has no event log left to tell, and its retention fence

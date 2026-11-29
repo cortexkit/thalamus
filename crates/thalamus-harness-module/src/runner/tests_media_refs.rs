@@ -6,6 +6,7 @@
 use super::output_references::{hold, ingest, key, opencode2_setup};
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::sqlite_integer::sql_i64;
 use cortexkit_role_llm_runner::content_digest::sha256_hex;
 use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
 
@@ -328,7 +329,7 @@ async fn media_refs_serve_an_image_without_a_media_record_as_descriptors_do() {
             .with_conn_fenced(|tx| {
                 let stored: String = tx.query_row(
                     "SELECT payloads FROM harness_runner_entry_media WHERE session_ref=?1 AND ordinal=?2",
-                    rusqlite::params![key(), ordinal],
+                    rusqlite::params![key(), sql_i64(*ordinal)?],
                     |r| r.get(0),
                 )?;
                 let url = message.pointer(at).unwrap().as_str().unwrap();
@@ -349,7 +350,7 @@ async fn media_refs_serve_an_image_without_a_media_record_as_descriptors_do() {
                     .collect();
                 tx.execute(
                     "UPDATE harness_runner_entry_media SET payloads=?3 WHERE session_ref=?1 AND ordinal=?2",
-                    rusqlite::params![key(), ordinal, serde_json::to_string(&payloads).unwrap()],
+                    rusqlite::params![key(), sql_i64(*ordinal)?, serde_json::to_string(&payloads).unwrap()],
                 )?;
                 tx.execute(
                     "DELETE FROM harness_runner_media WHERE session_ref=?1",

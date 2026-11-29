@@ -5,6 +5,7 @@
 use super::{encode, entries::visit_media, params, OptionalExtension, Tx};
 use crate::runner::descriptor::{Described, Payload, Reference};
 use crate::runner::media::{MediaPart, StoredPart};
+use crate::sqlite_integer::{read_u64, sql_i64};
 use cortexkit_store::SqliteStore;
 
 pub(crate) const INDEX_NAMESPACE: &str = "runner_media";
@@ -64,7 +65,7 @@ pub(crate) fn convert_legacy(db: &SqliteStore) -> Result<(), crate::Error> {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, u64>(2)?,
+                        read_u64(r, 2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
                         r.get::<_, String>(5)?,
@@ -94,11 +95,11 @@ pub(crate) fn convert_legacy(db: &SqliteStore) -> Result<(), crate::Error> {
                 .stored();
                 tx.execute(
                     "INSERT OR IGNORE INTO harness_runner_entry_media(session_ref,lineage,ordinal,digest,parts,payloads) VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![session_ref, lineage, ordinal, digest, parts, encode(&stored)?],
+                    params![session_ref, lineage, sql_i64(ordinal)?, digest, parts, encode(&stored)?],
                 )?;
                 tx.execute(
                     "DELETE FROM harness_runner_entry_media_legacy WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                    params![session_ref, lineage, ordinal],
+                    params![session_ref, lineage, sql_i64(ordinal)?],
                 )?;
                 converted += 1;
             }
@@ -178,7 +179,7 @@ impl Tx<'_> {
                     mid,
                     part.path,
                     part.mime,
-                    part.size
+                    sql_i64(part.size)?
                 ],
             )?;
         }
@@ -197,7 +198,7 @@ impl Tx<'_> {
                 "SELECT mid, path, mime, size FROM harness_runner_media
                  WHERE session_ref=?1 AND lineage=?2 AND sha256=?3 LIMIT 1",
                 params![self.session_ref, lineage, sha256],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, read_u64(r, 3)?)),
             )
             .optional()
     }
@@ -221,7 +222,7 @@ impl Tx<'_> {
             params![
                 self.session_ref,
                 lineage,
-                ordinal,
+                sql_i64(ordinal)?,
                 described.digest,
                 parts,
                 payloads
@@ -250,7 +251,7 @@ impl Tx<'_> {
             .query_row(
                 "SELECT digest, parts, payloads FROM harness_runner_entry_media
                  WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                params![self.session_ref, lineage, ordinal],
+                params![self.session_ref, lineage, sql_i64(ordinal)?],
                 |row| {
                     let digest: String = row.get(0)?;
                     let parts: String = row.get(1)?;
@@ -273,7 +274,7 @@ impl Tx<'_> {
                 .tx
                 .query_row(
                     "SELECT role FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                    params![self.session_ref, lineage, ordinal],
+                    params![self.session_ref, lineage, sql_i64(ordinal)?],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
@@ -282,8 +283,8 @@ impl Tx<'_> {
         if !rebuild {
             let envelope = self.tx.query_row(
                 "SELECT written_at, run_id, delivered_as FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                params![self.session_ref, lineage, ordinal],
-                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
+                params![self.session_ref, lineage, sql_i64(ordinal)?],
+                |r| Ok((read_u64(r, 0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
             ).optional()?;
             let Some((written_at, run_id, delivered_as)) = envelope else {
                 return Ok(None);
@@ -369,7 +370,7 @@ impl Tx<'_> {
         self.tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM harness_runner_entry_media
              WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3)",
-            params![self.session_ref, lineage, ordinal],
+            params![self.session_ref, lineage, sql_i64(ordinal)?],
             |row| row.get(0),
         )
     }

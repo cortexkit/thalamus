@@ -12,6 +12,8 @@
 //! of them, in the order they were stored. Rows stored while that many are held stay in
 //! the store alone and are read back, in order, once the ones held are sent.
 use super::{Queued, QUEUE_CAPACITY};
+#[cfg(test)]
+use crate::sqlite_integer::read_u64;
 use crate::Error;
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, types::ValueRef, OptionalExtension};
@@ -651,7 +653,9 @@ mod tests {
         assert_eq!(outbox.held(), 5);
         let queued: u64 = store
             .with_read(|conn| {
-                conn.query_row("SELECT count(*) FROM harness_fact_outbox", [], |r| r.get(0))
+                conn.query_row("SELECT count(*) FROM harness_fact_outbox", [], |r| {
+                    read_u64(r, 0)
+                })
             })
             .unwrap();
         assert_eq!(queued, 1);
@@ -697,7 +701,7 @@ mod tests {
             ..observation.clone()
         };
         assert!(outbox.push(&rejected, 102, false, false).is_err());
-        let counts: (u64,u64) = store.with_read(|conn| conn.query_row("SELECT (SELECT count(*) FROM harness_runner_routing_outbox),(SELECT count(*) FROM harness_fact_outbox)", [], |r| Ok((r.get(0)?,r.get(1)?)))).unwrap();
+        let counts: (u64,u64) = store.with_read(|conn| conn.query_row("SELECT (SELECT count(*) FROM harness_runner_routing_outbox),(SELECT count(*) FROM harness_fact_outbox)", [], |r| Ok((read_u64(r, 0)?,read_u64(r, 1)?)))).unwrap();
         assert_eq!(counts, (1, 1));
         let mut large = observation.clone();
         large.event_id = "large".into();
@@ -712,7 +716,7 @@ mod tests {
                 .with_read(|conn| conn.query_row(
                     "SELECT count(*) FROM harness_fact_outbox",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| read_u64(r, 0)
                 ))
                 .unwrap(),
             1

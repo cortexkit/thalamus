@@ -1,6 +1,7 @@
 //! Module-owned tool times survive after the tool lane discards the cached answer.
 //! Keep this namespace independent so a previous build can still open the store.
 use super::*;
+use crate::sqlite_integer::{read_optional_u64, sql_i64};
 
 pub(crate) const NAMESPACE: &str = "runner_call_times";
 pub(crate) const VERSION: u32 = 1;
@@ -27,7 +28,7 @@ impl Tx<'_> {
         self.tx.execute(
             "INSERT INTO harness_runner_call_times(session_ref,call_key,dispatched_at) VALUES (?1,?2,?3) \
              ON CONFLICT(session_ref,call_key) DO UPDATE SET dispatched_at=excluded.dispatched_at WHERE dispatched_at IS NULL",
-            params![self.session_ref, key, at],
+            params![self.session_ref, key, sql_i64(at)?],
         )?;
         Ok(())
     }
@@ -36,7 +37,7 @@ impl Tx<'_> {
         self.tx.execute(
             "UPDATE harness_runner_call_times SET answered_at=?3 \
              WHERE session_ref=?1 AND call_key=?2 AND answered_at IS NULL",
-            params![self.session_ref, key, at],
+            params![self.session_ref, key, sql_i64(at)?],
         )?;
         Ok(())
     }
@@ -49,8 +50,8 @@ impl Tx<'_> {
                 params![self.session_ref, key],
                 |row| {
                     Ok(CallTimes {
-                        dispatched_at: row.get(0)?,
-                        answered_at: row.get(1)?,
+                        dispatched_at: read_optional_u64(row, 0)?,
+                        answered_at: read_optional_u64(row, 1)?,
                     })
                 },
             )

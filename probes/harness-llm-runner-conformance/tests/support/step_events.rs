@@ -279,9 +279,12 @@ fn recorded(root: &Path, session: &str) -> Result<Vec<RecordedStep>, HarnessErro
     let mut statement = conn.prepare("SELECT e.lineage,e.ordinal,e.mid,e.run_id FROM harness_runner_entry e JOIN harness_runner_usage_step u USING(session_ref,mid) WHERE e.session_ref=?1 ORDER BY e.lineage,e.ordinal").map_err(error)?;
     let rows = statement
         .query_map([&reference], |r| {
+            let ordinal: i64 = r.get(1)?;
+            let ordinal = u64::try_from(ordinal)
+                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, ordinal))?;
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, u64>(1)?,
+                ordinal,
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
             ))

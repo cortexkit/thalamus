@@ -56,6 +56,7 @@
 //!   part's number to a new part.
 use super::*;
 use crate::runner::SessionRecord;
+use crate::sqlite_integer::{optional_sql_i64, read_u64, sql_i64};
 
 /// A planned removal of a history line's newest entries, used by undo, prefix
 /// replacement and host-journal intake.
@@ -175,7 +176,7 @@ impl Tx<'_> {
             .cut_query(
                 "SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
                 params![self.session_ref, lineage, mid],
-                |r| r.get(0),
+                |r| read_u64(r, 0),
             )?
             .pop())
     }
@@ -191,7 +192,7 @@ impl Tx<'_> {
             .cut_query(
                 "SELECT ordinal, entry_digest FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
                 params![self.session_ref, lineage, mid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((read_u64(r, 0)?, r.get(1)?)),
             )?
             .pop())
     }
@@ -207,8 +208,8 @@ impl Tx<'_> {
                 "SELECT ordinal FROM harness_runner_entry
                  WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 AND origin='host'
                  ORDER BY ordinal LIMIT 1",
-                params![self.session_ref, lineage, ordinal],
-                |r| r.get(0),
+                params![self.session_ref, lineage, sql_i64(ordinal)?],
+                |r| read_u64(r, 0),
             )?
             .pop())
     }
@@ -223,10 +224,10 @@ impl Tx<'_> {
         self.cut_query(
             "SELECT ordinal, mid, origin, run_id FROM harness_runner_entry
              WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal",
-            params![self.session_ref, lineage, from],
+            params![self.session_ref, lineage, sql_i64(from)?],
             |r| {
                 Ok(LineEntry {
-                    ordinal: r.get(0)?,
+                    ordinal: read_u64(r, 0)?,
                     mid: r.get(1)?,
                     host: r.get::<_, String>(2)? == "host",
                     run_id: r.get(3)?,
@@ -251,13 +252,13 @@ impl Tx<'_> {
             params![
                 self.session_ref,
                 lineage,
-                from,
-                before,
+                sql_i64(from)?,
+                sql_i64(before)?,
                 i64::try_from(limit).unwrap_or(i64::MAX)
             ],
             |r| {
                 Ok(LineEntry {
-                    ordinal: r.get(0)?,
+                    ordinal: read_u64(r, 0)?,
                     mid: r.get(1)?,
                     host: true,
                     run_id: r.get(2)?,
@@ -332,7 +333,7 @@ impl Tx<'_> {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let keep_end = cut.keep_end;
-        let base = params![self.session_ref, lineage, keep_end];
+        let base = params![self.session_ref, lineage, sql_i64(keep_end)?];
         // The rows numbered from the cut on, by their ordinal keys.
         for table in [
             "harness_runner_entry",
@@ -350,13 +351,13 @@ impl Tx<'_> {
         // keeps a clean retained window free of assignments for messages it doesn't hold.
         self.cut_execute(
             "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal>=?2",
-            params![self.session_ref, keep_end],
+            params![self.session_ref, sql_i64(keep_end)?],
         )?;
         // The part numbers of the messages from the cut on go with their index rows: the
         // messages stored after the cut count on from the last row it keeps.
         self.cut_execute(
             "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>=?2",
-            params![self.session_ref, keep_end],
+            params![self.session_ref, sql_i64(keep_end)?],
         )?;
         // What is keyed by the removed messages' ids.
         for entry in &removed {
@@ -451,7 +452,7 @@ impl Tx<'_> {
             Some(last) if last >= catalog.first_ordinal => self
                 .cut_query(
                     "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                    params![self.session_ref, lineage, last],
+                    params![self.session_ref, lineage, sql_i64(last)?],
                     |r| r.get(0),
                 )?
                 .pop(),
@@ -462,8 +463,8 @@ impl Tx<'_> {
                 .cut_query(
                     "SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
                      AND role='assistant' AND ordinal<?3 ORDER BY ordinal DESC LIMIT 1",
-                    params![self.session_ref, lineage, keep_end],
-                    |r| r.get::<_, u64>(0),
+                    params![self.session_ref, lineage, sql_i64(keep_end)?],
+                    |r| read_u64(r, 0),
                 )?
                 .pop(),
             kept => kept,
@@ -491,17 +492,17 @@ impl Tx<'_> {
             params![
                 self.session_ref,
                 lineage,
-                keep_end,
-                catalog.host_count.saturating_sub(host_removed),
+                sql_i64(keep_end)?,
+                sql_i64(catalog.host_count.saturating_sub(host_removed))?,
                 last_mid,
-                last_assistant,
+                optional_sql_i64(last_assistant)?,
                 latest_run,
-                projection_through
+                optional_sql_i64(projection_through)?
             ],
         )?;
         self.cut_execute(
             "UPDATE harness_runner_window SET row_count=row_count-?3 WHERE session_ref=?1 AND lineage=?2",
-            params![self.session_ref, lineage, removed.len() as u64],
+            params![self.session_ref, lineage, sql_i64(removed.len())?],
         )?;
         Ok(())
     }
@@ -522,7 +523,7 @@ impl Tx<'_> {
             .cut_query(
                 "SELECT run_id FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
                  AND ordinal>=?3 AND ordinal<?4 AND run_id IS NOT NULL ORDER BY ordinal DESC LIMIT 1",
-                params![self.session_ref, lineage, keep_end.saturating_sub(NEAR), keep_end],
+                params![self.session_ref, lineage, sql_i64(keep_end.saturating_sub(NEAR))?, sql_i64(keep_end)?],
                 |r| r.get(0),
             )?
             .pop();
@@ -538,9 +539,11 @@ impl Tx<'_> {
              AND ordinal<?3 AND run_id IS NOT NULL ORDER BY ordinal DESC LIMIT 1"
         };
         Ok(self
-            .cut_query(sql, params![self.session_ref, lineage, keep_end], |r| {
-                r.get(0)
-            })?
+            .cut_query(
+                sql,
+                params![self.session_ref, lineage, sql_i64(keep_end)?],
+                |r| r.get(0),
+            )?
             .pop())
     }
 }

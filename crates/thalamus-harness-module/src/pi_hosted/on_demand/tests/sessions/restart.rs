@@ -1,5 +1,6 @@
 use super::*;
 use crate::pi_hosted::supervise::{drain, recovering, start_with, Settings};
+use crate::sqlite_integer::read_u64;
 
 struct Restarted {
     runner: Arc<Runner>,
@@ -163,7 +164,7 @@ async fn pi_session_restart_does_not_launch_a_completed_worker_without_its_holde
             conn.query_row(
                 "SELECT count(*) FROM harness_runner_live_call WHERE session_ref=?1",
                 [&rig.reference],
-                |r| r.get(0),
+                |r| read_u64(r, 0),
             )
         })
         .unwrap();

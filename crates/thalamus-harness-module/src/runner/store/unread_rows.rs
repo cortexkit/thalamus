@@ -7,6 +7,8 @@
 //! tables stay: their migrations have shipped, and a fresh store keeps the schema those
 //! migrations record.
 use super::*;
+#[cfg(test)]
+use crate::sqlite_integer::{read_u64, sql_i64};
 
 /// Each table whose rows are reclaimed, with its primary key columns.
 const TABLES: &[(&str, &str)] = &[
@@ -83,7 +85,7 @@ mod tests {
         db.with_conn_fenced(|tx| {
             let mut fact = tx.prepare("INSERT INTO harness_runner_entry_fact(session_ref,lineage,ordinal,mid,parts,chars_through,facts) VALUES (?1,'lin_g1_0123456789abcdef',?2,?3,'[[false,120]]',?4,?5)")?;
             for n in 0..facts {
-                fact.execute(params![format!("s{}", n % 50), n, format!("msg_{n:026}"), n * 120, own])?;
+                fact.execute(params![format!("s{}", n % 50), sql_i64(n)?, format!("msg_{n:026}"), sql_i64(n * 120)?, own])?;
             }
             let mut digest = tx.prepare(
                 "INSERT INTO harness_runner_model_digest(session_ref,mid,digest) VALUES (?1,?2,?3)",
@@ -97,8 +99,12 @@ mod tests {
     }
 
     fn rows(db: &SqliteStore, table: &str) -> u64 {
-        db.with_read(|c| c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)))
-            .unwrap()
+        db.with_read(|c| {
+            c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                read_u64(r, 0)
+            })
+        })
+        .unwrap()
     }
 
     /// Every row of both tables goes, `batch` rows per transaction, and nothing else

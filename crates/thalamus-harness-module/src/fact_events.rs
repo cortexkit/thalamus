@@ -1,5 +1,6 @@
 //! Independently drained, bounded fact streams backed by committed source records.
 use crate::session_events::{Bus, Notice};
+use crate::sqlite_integer::{read_u64, sql_i64};
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -113,7 +114,7 @@ pub(crate) fn queue(tx: &Transaction<'_>, notice: &Notice) -> rusqlite::Result<(
     let pending: u64 = tx.query_row(
         "SELECT pending FROM harness_fact_metrics WHERE event_name=?1",
         [&notice.event_name],
-        |r| r.get(0),
+        |r| read_u64(r, 0),
     )?;
     if pending > PENDING_CAP {
         // Routing retains its direct outbox row until this stream copy is acknowledged;
@@ -121,10 +122,14 @@ pub(crate) fn queue(tx: &Transaction<'_>, notice: &Notice) -> rusqlite::Result<(
         // status when an older notice has been dropped.
         tx.execute("DELETE FROM harness_fact_outbox WHERE seq IN
             (SELECT seq FROM harness_fact_outbox WHERE event_name=?1 AND published=0 ORDER BY seq LIMIT ?2)",
-            params![notice.event_name,pending-PENDING_CAP])?;
+            params![notice.event_name,sql_i64(pending-PENDING_CAP)?])?;
         tx.execute(
             "UPDATE harness_fact_metrics SET pending=?2,dropped=dropped+?3 WHERE event_name=?1",
-            params![notice.event_name, PENDING_CAP, pending - PENDING_CAP],
+            params![
+                notice.event_name,
+                sql_i64(PENDING_CAP)?,
+                sql_i64(pending - PENDING_CAP)?
+            ],
         )?;
     }
     Ok(())
@@ -136,7 +141,7 @@ fn warn_dropped(store: &SqliteStore, kind: &str, now_ms: u64) -> Result<bool, cr
             conn.query_row(
                 "SELECT dropped>warned_dropped AND (last_warn_ms IS NULL OR ?2-last_warn_ms>=?3)
          FROM harness_fact_metrics WHERE event_name=?1",
-                params![kind, now_ms, HOUR_MS],
+                params![kind, sql_i64(now_ms)?, sql_i64(HOUR_MS)?],
                 |r| r.get::<_, bool>(0),
             )
             .optional()
@@ -150,7 +155,7 @@ fn warn_dropped(store: &SqliteStore, kind: &str, now_ms: u64) -> Result<bool, cr
     let dropped = store.with_conn_fenced(|tx|tx.query_row(
         "UPDATE harness_fact_metrics SET last_warn_ms=?2,warned_dropped=dropped
          WHERE event_name=?1 AND dropped>warned_dropped AND (last_warn_ms IS NULL OR ?2-last_warn_ms>=?3)
-         RETURNING dropped",params![kind,now_ms,HOUR_MS],|r|r.get::<_,u64>(0)).optional())?;
+         RETURNING dropped",params![kind,sql_i64(now_ms)?,sql_i64(HOUR_MS)?],|r|read_u64(r, 0)).optional())?;
     if let Some(dropped) = dropped {
         tracing::warn!(target: "fact_events", kind, dropped, reason="pending_cap", "oldest stream copies dropped; durable source retains the facts");
     }
@@ -185,9 +190,7 @@ fn warn_skipped(
         let mut stmt = conn.prepare(
             "SELECT reason,count FROM harness_fact_skipped WHERE event_name=?1 ORDER BY reason",
         )?;
-        let rows = stmt.query_map([kind], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))
-        })?;
+        let rows = stmt.query_map([kind], |r| Ok((r.get::<_, String>(0)?, read_u64(r, 1)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     })?;
     let mut warnings = warnings.lock().unwrap_or_else(|p| p.into_inner());
@@ -385,7 +388,7 @@ impl Publisher {
             // Twenty-four hours exceeds the server's duplicate window. A source that
             // reoffers an older id is deduplicated by the reader's event id instead.
             tx.execute("DELETE FROM harness_fact_outbox WHERE event_name=?1 AND published=1 AND published_at_ms<?2",
-                params![kind.as_ref(),now_ms.saturating_sub(PUBLISHED_RETENTION_MS)])?;
+                params![kind.as_ref(),sql_i64(now_ms.saturating_sub(PUBLISHED_RETENTION_MS))?])?;
             Ok(())
         })).await??;
         self.last_prune_ms.store(now_ms, Ordering::Relaxed);
@@ -407,7 +410,7 @@ impl Publisher {
         let kind = self.kind.clone();
         let batch = tokio::task::spawn_blocking(move || store.with_read(|conn| {
             let mut stmt = conn.prepare("SELECT event_id,body FROM harness_fact_outbox WHERE event_name=?1 AND published=0 ORDER BY seq LIMIT ?2")?;
-            let rows = stmt.query_map(params![kind.as_ref(),BATCH_SIZE], |r| Ok(Notice::fact(&kind,r.get(0)?,r.get(1)?)))?;
+            let rows = stmt.query_map(params![kind.as_ref(),sql_i64(BATCH_SIZE)?], |r| Ok(Notice::fact(&kind,r.get(0)?,r.get(1)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })).await??;
         let mut acked = Vec::new();
@@ -435,9 +438,9 @@ impl Publisher {
             let mut count = 0;
             for id in &acked {
                 count += tx.execute("UPDATE harness_fact_outbox SET published=1,published_at_ms=?3,body='' WHERE event_name=?1 AND event_id=?2 AND published=0",
-                    params![kind.as_ref(),id,crate::now().0])?;
+                    params![kind.as_ref(),id,sql_i64(crate::now().0)?])?;
             }
-            tx.execute("UPDATE harness_fact_metrics SET pending=pending-?2 WHERE event_name=?1",params![kind.as_ref(),count])?;
+            tx.execute("UPDATE harness_fact_metrics SET pending=pending-?2 WHERE event_name=?1",params![kind.as_ref(),sql_i64(count)?])?;
             Ok(count)
         })).await??;
         self.published.fetch_add(count as u64, Ordering::Relaxed);
@@ -479,7 +482,7 @@ impl Publisher {
                 conn.query_row(
                     "SELECT pending,dropped FROM harness_fact_metrics WHERE event_name=?1",
                     [self.kind.as_ref()],
-                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
+                    |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)),
                 )
                 .optional()
                 .map(|counts| counts.unwrap_or((0, 0)))
@@ -491,7 +494,7 @@ impl Publisher {
                 let mut stmt =
                     conn.prepare("SELECT reason,count FROM harness_fact_skipped WHERE event_name=?1 ORDER BY reason")?;
                 let rows =
-                    stmt.query_map([self.kind.as_ref()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+                    stmt.query_map([self.kind.as_ref()], |r| Ok((r.get::<_, String>(0)?, read_u64(r, 1)?)))?;
                 rows.collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()
             })
             .ok();

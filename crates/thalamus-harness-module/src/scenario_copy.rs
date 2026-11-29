@@ -1,5 +1,6 @@
 //! Operator-only copies of frozen histories on the shared OpenCode server.
 
+use crate::sqlite_integer::read_u64;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -12,7 +13,7 @@ pub(crate) fn copied_rows(database: &std::path::Path, session: &str) -> Result<(
             Ok(conn.query_row(
                 "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM session_message WHERE session_id=?1",
                 [session],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
             )?)
         })
         .map_err(|error| error.to_string())

@@ -2,6 +2,7 @@ use super::*;
 use crate::runner::store::dead_lines::tests::{
     fill, live_session_with_a_dead_line, rows, session, CURRENT, DEAD_LINE, S,
 };
+use crate::sqlite_integer::{read_u64, sql_i64};
 use cortexkit_store::SqliteStore;
 use rusqlite::params;
 use serde_json::json;
@@ -42,7 +43,7 @@ fn data(name: &str) -> PathBuf {
                 "dead-only" => dead_only.as_str(),
                 mid => mid,
             };
-            number.execute(params![session, mid, ordinal])?;
+            number.execute(params![session, mid, sql_i64(*ordinal)?])?;
         }
         Ok(())
     })
@@ -73,7 +74,7 @@ fn numbers(db: &SqliteStore) -> Vec<(String, u64)> {
             "SELECT session_ref, ordinal FROM harness_runner_message_index ORDER BY 1, 2",
         )?;
         let rows = query
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([], |r| Ok((r.get(0)?, read_u64(r, 1)?)))?
             .collect();
         rows
     })

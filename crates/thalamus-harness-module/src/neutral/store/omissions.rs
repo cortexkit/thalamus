@@ -1,5 +1,6 @@
 use super::{params, CompactionStore, HashMap, HashSet, Loaded};
 use crate::runner::store::message_numbers::{seed_message_numbers, Numbers};
+use crate::sqlite_integer::sql_i64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
@@ -32,7 +33,7 @@ impl Reseed<'_> {
         // cannot move even if another write was queued while we decided the omission.
         let rendered: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM runner_part_number WHERE session_ref=?1 AND number>=?2)",
-            params![session_ref, self.first_number],
+            params![session_ref, sql_i64(self.first_number)?],
             |row| row.get(0),
         )?;
         if rendered {

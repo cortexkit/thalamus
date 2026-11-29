@@ -2,6 +2,7 @@
 //! (`cortexkit-role-compaction`): a notice owed is kept until it goes.
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::sqlite_integer::read_u64;
 use std::sync::atomic::Ordering;
 
 /// A host that renders compaction and lists a Pi session's journal rows, so the
@@ -302,7 +303,7 @@ async fn a_managed_step_that_changes_no_view_writes_only_its_request() {
                     "SELECT COUNT(*) FILTER (WHERE part='views'), \
                      COUNT(*) FILTER (WHERE part='state') FROM written",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
                 )?;
                 conn.execute("DELETE FROM written", [])?;
                 Ok(counts)

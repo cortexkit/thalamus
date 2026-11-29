@@ -7,6 +7,7 @@
 //! namespace ignores it and still opens the store, so a rollback stays a plain swap.
 use super::*;
 use crate::runner::fork::{AskRecord, Flight, FlightRecord};
+use crate::sqlite_integer::{read_u64, sql_i64};
 
 pub(crate) const NAMESPACE: &str = "runner_forks";
 pub(crate) const VERSION: u32 = 1;
@@ -88,7 +89,7 @@ impl Tx<'_> {
             .query_row(
                 "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 \
              AND role='assistant' AND origin='host' AND ordinal<=?3 ORDER BY ordinal DESC LIMIT 1",
-                params![self.session_ref, lineage, ordinal],
+                params![self.session_ref, lineage, sql_i64(ordinal)?],
                 |row| row.get(0),
             )
             .optional()
@@ -106,8 +107,8 @@ impl Tx<'_> {
             .query_row(
                 "SELECT mid, ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 \
              AND role='assistant' AND origin='host' AND ordinal<=?3 ORDER BY ordinal DESC LIMIT 1",
-                params![self.session_ref, lineage, through],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                params![self.session_ref, lineage, sql_i64(through)?],
+                |row| Ok((row.get(0)?, read_u64(row, 1)?)),
             )
             .optional()
     }

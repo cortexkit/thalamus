@@ -2,6 +2,7 @@
 //! session sequence numbers live separately so pruning acknowledged notices cannot reuse an id.
 use super::{send, store::Tx, Baseline, RunRecord, SendRecord, SendState};
 use crate::session_events::Notice;
+use crate::sqlite_integer::read_u64;
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::json;
@@ -150,7 +151,7 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
         "INSERT INTO harness_send_notice_sequence(session_ref,seq) VALUES (?1,1)
          ON CONFLICT(session_ref) DO UPDATE SET seq=seq+1 RETURNING seq",
         [tx.session_ref],
-        |r| r.get(0),
+        |r| read_u64(r, 0),
     )?;
     tx.tx.execute(
         "INSERT INTO harness_send_notice_position(session_ref,send_id,projection) VALUES (?1,?2,?3)

@@ -59,7 +59,9 @@ fn main() {
             let started = Instant::now();
             store
                 .with_conn_fenced(|tx| {
-                    tx.execute("INSERT INTO turns VALUES (?1)", [n])?;
+                    let id = i64::try_from(n)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    tx.execute("INSERT INTO turns VALUES (?1)", [id])?;
                     if counted {
                         for family in families {
                             handle.admit(tx, family.name, 1).map_err(|e| {

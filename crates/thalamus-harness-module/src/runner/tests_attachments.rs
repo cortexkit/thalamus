@@ -1,6 +1,7 @@
 //! Upload admission and history authorization use the real store and runner route.
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::sqlite_integer::read_u64;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_llm_runner::content_digest::sha256_hex;
 
@@ -502,7 +503,7 @@ async fn served_uri(f: &Fixture, binding: &Binding, mid: &str) -> Value {
             c.query_row(
                 "SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND mid=?2",
                 [binding.session_ref().unwrap().as_str(), mid],
-                |r| r.get(0),
+                |r| read_u64(r, 0),
             )
         })
         .unwrap();

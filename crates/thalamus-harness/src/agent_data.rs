@@ -1333,7 +1333,9 @@ fn execute(
                 }
                 for mut steer in snapshot.steers {
                     steer.session = session.clone();
-                    tx.execute("INSERT INTO harness_emulated_steer(delivery_id,session,host_sequence,record) VALUES (?1,?2,?3,?4)", params![steer.delivery_id.0, session.0, steer.anchor.host_sequence, serde_json::to_string(&steer)?])?;
+                    let sequence = i64::try_from(steer.anchor.host_sequence)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    tx.execute("INSERT INTO harness_emulated_steer(delivery_id,session,host_sequence,record) VALUES (?1,?2,?3,?4)", params![steer.delivery_id.0, session.0, sequence, serde_json::to_string(&steer)?])?;
                 }
                 tx.execute("INSERT INTO harness_agent_session(session,record,baseline) VALUES (?1,?2,?3) ON CONFLICT(session) DO UPDATE SET record=excluded.record,baseline=excluded.baseline", params![session.0, serde_json::to_string(&snapshot.record)?, item.bytes])?;
                 crate::high_water::mark_moved(tx, &session.0)?;

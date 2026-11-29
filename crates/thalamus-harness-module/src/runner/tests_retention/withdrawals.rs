@@ -2,6 +2,7 @@ use super::*;
 use crate::native_tools::{read_late_once, HandedBack, RouteSource};
 use crate::runner::stand_in::Fixture;
 use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
+use crate::sqlite_integer::read_usize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -297,7 +298,7 @@ async fn retirement_prunes_deleted_call_identities_after_the_provider_replay_win
                 tx.query_row(
                     "SELECT count(*) FROM harness_runner_deleted_call",
                     [],
-                    |row| row.get::<_, usize>(0),
+                    |row| read_usize(row, 0),
                 )
             })
             .unwrap()

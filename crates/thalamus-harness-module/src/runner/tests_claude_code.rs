@@ -6,6 +6,7 @@
 //! the index holds, the one the host gave each message.
 use super::*;
 use crate::claude_code::journal::Journal;
+use crate::sqlite_integer::{read_u64, sql_i64};
 use thalamus_harness::contract::SessionId;
 
 mod attest;
@@ -1026,8 +1027,8 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
         .with_conn(|conn| {
             conn.query_row(
                 "SELECT MIN(changed_from) FROM harness_runner_history_rewrite WHERE session_ref=?1 AND history_version>?2",
-                rusqlite::params![reference, version],
-                |r| r.get(0),
+                rusqlite::params![reference, sql_i64(version)?],
+                |r| read_u64(r, 0),
             )
         })
         .unwrap();
@@ -1080,7 +1081,7 @@ impl Rig {
                         rusqlite::params![
                             self.reference(),
                             crate::claude_code::journal::message_hash(message),
-                            ordinal
+                            sql_i64(*ordinal)?
                         ],
                     )?;
                 }

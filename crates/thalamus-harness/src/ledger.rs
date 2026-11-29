@@ -1028,7 +1028,10 @@ impl Ledger {
             if let Some(handle) = &self.high_water {
                 let value = serde_json::to_value(checkpoint)?;
                 if let Some(next) = value.get("sequence").and_then(serde_json::Value::as_u64) {
-                    let old: u64 = tx.query_row("SELECT COALESCE(json_extract(checkpoint,'$.sequence'),0) FROM harness_adapter_checkpoint WHERE adapter=?1 AND session=?2", params![adapter,session.0], |r| r.get(0)).optional()?.unwrap_or(handle.floor(crate::high_water::SESSION_EVENT.name));
+                    let old = tx.query_row("SELECT COALESCE(json_extract(checkpoint,'$.sequence'),0) FROM harness_adapter_checkpoint WHERE adapter=?1 AND session=?2", params![adapter,session.0], |r| {
+                        let sequence: i64 = r.get(0)?;
+                        u64::try_from(sequence).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, sequence))
+                    }).optional()?.unwrap_or(handle.floor(crate::high_water::SESSION_EVENT.name));
                     let count = next.checked_sub(old).ok_or(rusqlite::Error::InvalidQuery)?;
                     handle.admit(tx, crate::high_water::SESSION_EVENT.name, count)
                         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;

@@ -1,5 +1,6 @@
 //! Versioned user-command policy and invocation records, separate from model history.
 use super::*;
+use crate::sqlite_integer::{optional_sql_i64, sql_i64};
 
 pub(crate) const NAMESPACE: &str = "runner_user_commands";
 pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
@@ -62,10 +63,10 @@ impl Tx<'_> {
         let Some(before) = now.checked_sub(TERMINAL_RETENTION_MS) else {
             return Ok(false);
         };
-        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND terminal_ms IS NOT NULL AND terminal_ms<=?2)",params![self.session_ref,before],|row|row.get(0))
+        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND terminal_ms IS NOT NULL AND terminal_ms<=?2)",params![self.session_ref,sql_i64(before)?],|row|row.get(0))
     }
     pub(in crate::runner) fn commands_due(&self, now: u64) -> rusqlite::Result<bool> {
-        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL AND json_extract(record,'$.next_pull_ms')<=?2)",params![self.session_ref,now],|row|row.get(0))
+        self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL AND json_extract(record,'$.next_pull_ms')<=?2)",params![self.session_ref,sql_i64(now)?],|row|row.get(0))
     }
     pub(in crate::runner) fn commands_pending(&self) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL)", [self.session_ref], |row| row.get(0))
@@ -75,7 +76,7 @@ impl Tx<'_> {
         now: u64,
     ) -> rusqlite::Result<Vec<T>> {
         let mut statement = self.tx.prepare("SELECT record FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL AND json_extract(record,'$.next_pull_ms')<=?2 ORDER BY rowid")?;
-        let rows = statement.query_map(params![self.session_ref, now], |row| {
+        let rows = statement.query_map(params![self.session_ref, sql_i64(now)?], |row| {
             row.get::<_, String>(0)
         })?;
         rows.map(|row| decode(&row?)).collect()
@@ -86,14 +87,14 @@ impl Tx<'_> {
     ) -> rusqlite::Result<()> {
         self.tx.execute("INSERT INTO harness_runner_user_command VALUES (?1,?2,?3,?4,?5)
             ON CONFLICT(session_ref,invocation_id) DO UPDATE SET record=excluded.record, terminal_ms=excluded.terminal_ms",
-            params![self.session_ref,format!("invoke:{}",record.invocation_id),record.call_key,encode(record)?,record.terminal_ms])?;
+            params![self.session_ref,format!("invoke:{}",record.invocation_id),record.call_key,encode(record)?,optional_sql_i64(record.terminal_ms)?])?;
         Ok(())
     }
     pub(in crate::runner) fn expire_user_commands(&self, now: u64) -> rusqlite::Result<()> {
         let Some(before) = now.checked_sub(TERMINAL_RETENTION_MS) else {
             return Ok(());
         };
-        self.tx.execute("DELETE FROM harness_runner_user_command WHERE session_ref=?1 AND terminal_ms IS NOT NULL AND terminal_ms<=?2",params![self.session_ref,before])?;
+        self.tx.execute("DELETE FROM harness_runner_user_command WHERE session_ref=?1 AND terminal_ms IS NOT NULL AND terminal_ms<=?2",params![self.session_ref,sql_i64(before)?])?;
         Ok(())
     }
 }

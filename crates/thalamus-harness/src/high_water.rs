@@ -92,7 +92,13 @@ pub fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
     }
     scrub.lift_floor(tx, SESSION_EVENT.name, highest)?;
     if exists(tx, "sqlite_sequence")? {
-        tx.execute("UPDATE sqlite_sequence SET seq=CASE WHEN ?1=0 THEN seq+?2 ELSE MAX(seq,?1) END WHERE name='harness_outbox'", match scrub.raise(RECEIPT_OUTBOX.name) { thalamus_high_water::Raise::By(n) => [0,n], thalamus_high_water::Raise::AtLeast(n) => [n,0] })?;
+        let as_integer =
+            |n| i64::try_from(n).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)));
+        let bounds = match scrub.raise(RECEIPT_OUTBOX.name) {
+            thalamus_high_water::Raise::By(n) => [0, as_integer(n)?],
+            thalamus_high_water::Raise::AtLeast(n) => [as_integer(n)?, 0],
+        };
+        tx.execute("UPDATE sqlite_sequence SET seq=CASE WHEN ?1=0 THEN seq+?2 ELSE MAX(seq,?1) END WHERE name='harness_outbox'", bounds)?;
     }
     scrub.lift_floor(tx, RECEIPT_OUTBOX.name, 0)?;
     Ok(())

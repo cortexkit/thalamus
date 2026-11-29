@@ -20,6 +20,7 @@
 //! stop holding, and the fill then decides that history again.
 
 use super::*;
+use crate::sqlite_integer::{read_u64, sql_i64};
 
 /// The migration chain creating the stretches' table, a namespace of its own: a build
 /// that doesn't know the namespace ignores it, and older builds serve no read from the
@@ -153,12 +154,12 @@ impl Tx<'_> {
                     } else {
                         Kind::Down
                     },
-                    first: r.get(1)?,
-                    last: r.get(2)?,
+                    first: read_u64(r, 1)?,
+                    last: read_u64(r, 2)?,
                     first_mid: r.get(3)?,
                     last_mid: r.get(4)?,
-                    low: r.get(5)?,
-                    high: r.get(6)?,
+                    low: read_u64(r, 5)?,
+                    high: read_u64(r, 6)?,
                     through_mid: r.get(7)?,
                     cause: r.get(8)?,
                 })
@@ -213,19 +214,19 @@ impl Tx<'_> {
             params![
                 self.session_ref,
                 kind.label(),
-                first,
-                last,
+                sql_i64(first)?,
+                sql_i64(last)?,
                 first_mid,
                 last_mid,
-                low,
-                high,
+                sql_i64(low)?,
+                sql_i64(high)?,
                 through_mid,
                 cause.label()
             ],
         )?;
         self.tx.execute(
             "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>=?2 AND ordinal<=?3",
-            params![self.session_ref, first, last],
+            params![self.session_ref, sql_i64(first)?, sql_i64(last)?],
         )?;
         Ok(self
             .numbers_unknown(lineage)?

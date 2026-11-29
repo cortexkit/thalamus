@@ -40,7 +40,7 @@ async-trait = "0.1"
 libc = "0.2"
 tempfile = "3"
 tiny_http = "0.12"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 # The live compaction probe's private bus and its observer.
 cortexkit-bus-testkit = "=0.9.6"
 subc-client-rs = "=0.43.0"

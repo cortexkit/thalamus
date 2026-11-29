@@ -1,6 +1,7 @@
 //! Read-only session facts shared by the sweep and the host I/O fence.
 use super::{Store, Tx};
 use crate::runner::{io_phase::IoMembers, sweep::SweepSession};
+use crate::sqlite_integer::read_u64;
 use rusqlite::OptionalExtension;
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeSet, HashMap};
@@ -122,7 +123,7 @@ impl Store {
             let owned = tx
                 .tx
                 .prepare_cached("SELECT epoch FROM cortexkit_fence WHERE id=0")
-                .and_then(|mut query| query.query_row([], |row| row.get::<_, u64>(0)).optional())
+                .and_then(|mut query| query.query_row([], |row| read_u64(row, 0)).optional())
                 .is_ok_and(|epoch| epoch == Some(self.db.epoch()));
             if let Some(cached) = cached.filter(|_| {
                 owned

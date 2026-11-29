@@ -1,5 +1,6 @@
 use super::*;
 use crate::session_events::ROUTE_FACT;
+use crate::sqlite_integer::{read_u64, sql_i64};
 use async_trait::async_trait;
 use sha2::Digest;
 use std::sync::{atomic::AtomicBool, Mutex};
@@ -378,7 +379,7 @@ async fn batches_stop_at_failure_commit_earlier_acks_and_publish_at_most_64() {
     assert_eq!(publisher.snapshot()["published"], 3);
     assert_eq!(publisher.snapshot()["failures"], 1);
     let acked: u64 = store.with_read(|conn|conn.query_row(
-        "SELECT count(*) FROM harness_fact_outbox WHERE published=1 AND published_at_ms IS NOT NULL",[],|r|r.get(0))).unwrap();
+        "SELECT count(*) FROM harness_fact_outbox WHERE published=1 AND published_at_ms IS NOT NULL",[],|r|read_u64(r, 0))).unwrap();
     assert_eq!(acked, 3);
     *bus.refuse_id.lock().unwrap() = None;
     assert!(publisher.flush_batch(&bus).await);
@@ -405,7 +406,7 @@ async fn all_acknowledgements_in_a_batch_share_one_transaction() {
             conn.query_row(
                 "SELECT count(*) FROM harness_fact_outbox WHERE published=1",
                 [],
-                |r| r.get(0),
+                |r| read_u64(r, 0),
             )
         })
         .unwrap();
@@ -433,11 +434,11 @@ async fn published_keys_expire_after_24_hours_on_hourly_maintenance_only() {
         .with_conn_fenced(|tx| {
             tx.execute(
                 "UPDATE harness_fact_outbox SET published_at_ms=?1 WHERE event_id='row-0'",
-                [now - PUBLISHED_RETENTION_MS - 1],
+                [sql_i64(now - PUBLISHED_RETENTION_MS - 1)?],
             )?;
             tx.execute(
                 "UPDATE harness_fact_outbox SET published_at_ms=?1 WHERE event_id='row-1'",
-                [now - PUBLISHED_RETENTION_MS],
+                [sql_i64(now - PUBLISHED_RETENTION_MS)?],
             )?;
             Ok(())
         })
@@ -636,7 +637,7 @@ fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() 
             conn.query_row(
                 "SELECT count(*) FROM harness_fact_outbox WHERE event_name=?1 AND published=0",
                 [ROUTE_FACT],
-                |r| r.get(0),
+                |r| read_u64(r, 0),
             )
         })
         .unwrap();

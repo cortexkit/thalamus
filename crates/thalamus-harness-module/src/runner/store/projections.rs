@@ -8,6 +8,7 @@
 //! folded, so a replayed append can never count an entry twice.
 use super::{entries::*, params, OptionalExtension, Tx};
 use crate::runner::usage::EntryFacts;
+use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 use cortexkit_role_llm_runner::run::RunUsage;
 use std::collections::BTreeMap;
 
@@ -209,7 +210,7 @@ impl Tx<'_> {
                 "SELECT {COLUMNS} FROM harness_runner_entry \
                  WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal"
             ))?
-            .query_map(params![self.session_ref, lineage, start], extract)?
+            .query_map(params![self.session_ref, lineage, sql_i64(start)?], extract)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut turn = Vec::new();
         for entry in tail {
@@ -264,8 +265,8 @@ impl Tx<'_> {
             .is_some_and(|through| entries[0].ordinal <= through);
         for entry in entries {
             match delivered {
-                Some((mid, delivered)) => self.tx.execute("UPDATE harness_runner_entry SET run_id=?4,delivered_as=CASE WHEN mid=?3 THEN ?5 ELSE delivered_as END WHERE session_ref=?1 AND lineage=?2 AND ordinal=?6", params![self.session_ref,lineage,mid,run,delivered,entry.ordinal])?,
-                None => self.tx.execute("UPDATE harness_runner_entry SET run_id=?3 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?4", params![self.session_ref,lineage,run,entry.ordinal])?,
+                Some((mid, delivered)) => self.tx.execute("UPDATE harness_runner_entry SET run_id=?4,delivered_as=CASE WHEN mid=?3 THEN ?5 ELSE delivered_as END WHERE session_ref=?1 AND lineage=?2 AND ordinal=?6", params![self.session_ref,lineage,mid,run,delivered,sql_i64(entry.ordinal)?])?,
+                None => self.tx.execute("UPDATE harness_runner_entry SET run_id=?3 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?4", params![self.session_ref,lineage,run,sql_i64(entry.ordinal)?])?,
             };
             self.count_step(lineage, entry.ordinal, &entry.mid, run, &entry.raw)?;
             summary.fold(
@@ -307,13 +308,13 @@ impl Tx<'_> {
                     super::records::decoded(super::records::Kind::Run);
                     let usage: String = r.get(5)?;
                     Ok(RunFacts {
-                        start: r.get(0)?,
-                        last_entry: r.get(1)?,
-                        final_assistant: r.get(2)?,
+                        start: read_optional_u64(r, 0)?,
+                        last_entry: read_optional_u64(r, 1)?,
+                        final_assistant: read_optional_u64(r, 2)?,
                         final_finish: r.get(3)?,
-                        completed_steps: r.get(4)?,
+                        completed_steps: read_u64(r, 4)?,
                         usage: super::decode(&usage)?,
-                        through: r.get(6)?,
+                        through: read_optional_u64(r, 6)?,
                     })
                 },
             )
@@ -339,13 +340,13 @@ impl Tx<'_> {
                 self.session_ref,
                 lineage,
                 run_id,
-                facts.start,
-                facts.last_entry,
-                facts.final_assistant,
+                optional_sql_i64(facts.start)?,
+                optional_sql_i64(facts.last_entry)?,
+                optional_sql_i64(facts.final_assistant)?,
                 facts.final_finish,
-                facts.completed_steps,
+                sql_i64(facts.completed_steps)?,
                 super::encode(&facts.usage)?,
-                facts.through
+                optional_sql_i64(facts.through)?
             ],
         )?;
         super::records::written(super::records::Kind::Run);
@@ -446,7 +447,7 @@ impl Tx<'_> {
                  WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 ORDER BY ordinal"
             ))?;
             let entries = statement
-                .query_map(params![self.session_ref, lineage, count], extract)?
+                .query_map(params![self.session_ref, lineage, sql_i64(count)?], extract)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for entry in self.hydrate(entries)? {
                 #[cfg(test)]
@@ -464,7 +465,7 @@ impl Tx<'_> {
         }
         self.tx.execute(
             "UPDATE harness_runner_lineage SET projection_through=?3 WHERE session_ref=?1 AND lineage=?2",
-            params![self.session_ref, lineage, count],
+            params![self.session_ref, lineage, sql_i64(count)?],
         )?;
         Ok(())
     }
@@ -502,7 +503,7 @@ impl Tx<'_> {
         self.tx
             .query_row(
                 &format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3"),
-                params![self.session_ref, lineage, ordinal],
+                params![self.session_ref, lineage, sql_i64(ordinal)?],
                 extract,
             )
             .optional()
@@ -522,7 +523,10 @@ impl Tx<'_> {
         let mut found = Vec::with_capacity(ordinals.len());
         for ordinal in ordinals {
             if let Some(entry) = query
-                .query_row(params![self.session_ref, lineage, ordinal], extract)
+                .query_row(
+                    params![self.session_ref, lineage, sql_i64(*ordinal)?],
+                    extract,
+                )
                 .optional()?
             {
                 found.push(entry);
@@ -571,7 +575,7 @@ impl Tx<'_> {
             .query_row(
                 "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
                  AND role='assistant' AND ordinal<?3 ORDER BY ordinal DESC LIMIT 1",
-                params![self.session_ref, lineage, ordinal],
+                params![self.session_ref, lineage, sql_i64(ordinal)?],
                 |row| row.get(0),
             )
             .optional()
@@ -596,7 +600,7 @@ impl Tx<'_> {
                     "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
                      AND origin='host' AND ordinal>=?3 AND ordinal<=?4 ORDER BY ordinal {order} LIMIT 1"
                 ),
-                params![self.session_ref, lineage, low, high.min(i64::MAX as u64)],
+                params![self.session_ref, lineage, sql_i64(low)?, sql_i64(high.min(i64::MAX as u64))?],
                 |r| r.get(0),
             )
             .optional()

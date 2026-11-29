@@ -1,6 +1,7 @@
 //! Opt-in CPU accounting for the sweep's stand-in measurement. The hooks do no clock
 //! reads unless the measuring test has enabled them on its current thread.
 use super::*;
+use crate::sqlite_integer::read_usize;
 use std::cell::RefCell;
 use std::panic::Location;
 use std::time::Duration;
@@ -364,7 +365,7 @@ async fn sweep_cost_with_frozen_plans_and_intake() {
             c.query_row(
                 "SELECT length(record) FROM harness_runner_session WHERE session_ref=?1",
                 [&busy[0].0],
-                |r| r.get(0),
+                |r| read_usize(r, 0),
             )
         })
         .unwrap();
@@ -406,7 +407,7 @@ async fn sweep_cost_with_frozen_plans_and_intake() {
     println!("historical accepted/delivered sends={history_sends}, per busy session=1500..3821");
     let large_rows: (usize, usize, usize) = rig.store.with_conn(|c| c.query_row(
         "SELECT count(*), min(length(record)), max(length(record)) FROM harness_runner_session WHERE length(record)>100000", [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        |r| Ok((read_usize(r, 0)?, read_usize(r, 1)?, read_usize(r, 2)?))
     )).unwrap();
     println!(
         "large inline change rows: {large_rows:?}; sample change bytes={}",

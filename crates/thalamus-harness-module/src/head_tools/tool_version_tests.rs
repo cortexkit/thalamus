@@ -4,6 +4,7 @@ use crate::runner::{
     store::{tool_call_records::ToolCallRecord, Store},
     Binding, RunRecord,
 };
+use crate::sqlite_integer::read_u64;
 use cortexkit_role_tool_provider::catalog::{schema_digest, ToolVersion};
 
 fn version(provider: &FakeProvider, tool: &str, major: u64, minor: u64) {
@@ -920,7 +921,7 @@ fn tool_changes(store: &cortexkit_store::SqliteStore) -> u64 {
             conn.query_row(
                 "SELECT count(*) FROM harness_runner_tool_change",
                 [],
-                |row| row.get(0),
+                |row| read_u64(row, 0),
             )
         })
         .unwrap()

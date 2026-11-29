@@ -1,5 +1,6 @@
 use super::*;
 use crate::runner::store::entry_codec::EntryCodec;
+use crate::sqlite_integer::sql_i64;
 use serde_json::json;
 
 fn version(store: &Store, reference: &str) -> u64 {
@@ -154,17 +155,17 @@ fn store_rows(store: &Store, session_ref: &str, lineage: &str, rows: &[Stored]) 
                 entry.execute(params![
                     session_ref,
                     lineage,
-                    ordinal,
+                    sql_i64(ordinal)?,
                     stored.row["id"].as_str().unwrap(),
                     crate::runner::store::entry_codec::opencode2::model_role(&stored.row).unwrap(),
                     crate::runner::store::harness_content::entry_digest(&served),
-                    raw.len(),
+                    sql_i64(raw.len())?,
                     stored.held.then_some(&raw),
                 ])?;
                 record.execute(params![
                     session_ref,
                     lineage,
-                    ordinal,
+                    sql_i64(ordinal)?,
                     cortexkit_role_llm_runner::content_digest::content_digest(&served),
                     stored.parts.to_string(),
                 ])?;
@@ -246,7 +247,7 @@ fn record_parts(store: &Store, session_ref: &str, lineage: &str, ordinal: u64) -
         .with_read(|c| {
             c.query_row(
                 "SELECT parts FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                params![session_ref, lineage, ordinal],
+                params![session_ref, lineage, sql_i64(ordinal)?],
                 |r| r.get(0),
             )
         })

@@ -1,6 +1,7 @@
 //! Bounded live metadata reads and independently updated call records. Explicit
 //! run readers may hydrate a run's history; model-step observation never does.
 use super::{decode, encode, params, OptionalExtension, Tx};
+use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, read_usize, sql_i64};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
@@ -136,9 +137,7 @@ impl Tx<'_> {
              WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2
                AND json_extract(summary,'$.state')='paused'",
             )?
-            .query_row(params![self.session_ref, lineage], |row| {
-                row.get::<_, usize>(0)
-            })?;
+            .query_row(params![self.session_ref, lineage], |row| read_usize(row, 0))?;
 
         let mut sends = self.tx.prepare_cached(
             "SELECT json_extract(s.record,'$.run_id'),
@@ -609,7 +608,7 @@ impl Tx<'_> {
         self.store_payload(id, header)?;
         if let Some(calls) = value["calls"].as_array() {
             let old = self.tx.prepare("SELECT slot,native_mid,tool_call_id,json_extract(record,'$.cut_cause') FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2")?
-                .query_map(params![self.session_ref,id], |row| Ok((row.get::<_,usize>(0)?,
+                .query_map(params![self.session_ref,id], |row| Ok((read_usize(row, 0)?,
                     (row.get::<_,String>(1)?, row.get::<_,String>(2)?, row.get::<_,Option<String>>(3)?))))?
                 .collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
             let removed = self.tx.execute(
@@ -620,7 +619,7 @@ impl Tx<'_> {
                 written(Kind::Call);
             }
             for (slot, call) in calls.iter().enumerate() {
-                let numbered=self.tx.query_row("SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",params![self.session_ref,value["lineage"].as_str(),call["ordinal"].as_u64()],|row| row.get::<_,String>(0)).optional()?;
+                let numbered=self.tx.query_row("SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",params![self.session_ref,value["lineage"].as_str(),optional_sql_i64(call["ordinal"].as_u64())?],|row| row.get::<_,String>(0)).optional()?;
                 let mut call = if numbered.is_some() {
                     stored_call(call)
                 } else {
@@ -636,7 +635,7 @@ impl Tx<'_> {
                 }
                 let position = call["position"].as_u64().unwrap_or(slot as u64);
                 encoded(Kind::Call);
-                self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![self.session_ref,id,slot,mid,position,call["tool_call_id"].as_str().unwrap_or_default(),call["outcome"].as_str().unwrap_or("pending"),encode(&call)?])?;
+                self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![self.session_ref,id,sql_i64(slot)?,mid,sql_i64(position)?,call["tool_call_id"].as_str().unwrap_or_default(),call["outcome"].as_str().unwrap_or("pending"),encode(&call)?])?;
                 written(Kind::Call);
             }
         }
@@ -661,7 +660,7 @@ impl Tx<'_> {
                 written(Kind::Call);
             }
             for (cursor, offset) in cursors {
-                self.tx.execute("INSERT INTO harness_runner_call_cursor(session_ref,run_id,cursor,offset) VALUES (?1,?2,?3,?4)",params![self.session_ref,id,cursor,offset.as_u64()])?;
+                self.tx.execute("INSERT INTO harness_runner_call_cursor(session_ref,run_id,cursor,offset) VALUES (?1,?2,?3,?4)",params![self.session_ref,id,cursor,optional_sql_i64(offset.as_u64())?])?;
                 written(Kind::Call);
             }
         }
@@ -829,7 +828,7 @@ impl Tx<'_> {
     ) -> rusqlite::Result<()> {
         self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_call_cursor(session_ref,run_id,cursor,offset) VALUES (?1,?2,?3,?4)",
-            params![self.session_ref, run, cursor, offset],
+            params![self.session_ref, run, cursor, sql_i64(offset)?],
         )?;
         written(Kind::Call);
         Ok(())
@@ -851,15 +850,18 @@ impl Tx<'_> {
                    AND (run_id, slot) > (?2, ?3)
                  ORDER BY run_id, slot LIMIT ?4",
             )?
-            .query_map(params![self.session_ref, run, slot, limit as i64], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })?
+            .query_map(
+                params![self.session_ref, run, sql_i64(slot)?, limit as i64],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        read_u64(row, 1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<_>>()?;
         let next = (rows.len() == limit)
             .then(|| rows.last().map(|row| (row.0.clone(), row.1)))
@@ -909,11 +911,11 @@ impl Tx<'_> {
         for (run_id, slot, mid, position, raw, entry) in rows {
             let same_record: bool = self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_call
                 WHERE session_ref=?1 AND run_id=?2 AND slot=?3 AND record=?4 AND native_mid=?5 AND position=?6)",
-                params![self.session_ref, run_id, slot, raw, mid, position], |r| r.get(0))?;
+                params![self.session_ref, run_id, sql_i64(slot)?, raw, mid, position], |r| r.get(0))?;
             let same_entry = match &entry {
                 Some((lineage, entry)) => self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_entry
                     WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3 AND mid=?4 AND entry_digest=?5 AND COALESCE(raw,'')=?6)",
-                    params![self.session_ref, lineage, entry.ordinal, mid, entry.entry_digest, entry.raw], |r| r.get(0))?,
+                    params![self.session_ref, lineage, sql_i64(entry.ordinal)?, mid, entry.entry_digest, entry.raw], |r| r.get(0))?,
                 None => true,
             };
             if !same_record || !same_entry {
@@ -932,7 +934,7 @@ impl Tx<'_> {
             record["args"] = Value::Null;
             self.tx.execute(
                 "UPDATE harness_runner_call SET record=?4 WHERE session_ref=?1 AND run_id=?2 AND slot=?3",
-                params![self.session_ref, run_id, slot, encode(&record)?],
+                params![self.session_ref, run_id, sql_i64(slot)?, encode(&record)?],
             )?;
             written(Kind::Call);
             released += 1;
@@ -953,11 +955,11 @@ impl Tx<'_> {
         call: &cortexkit_role_llm_runner::tool_calls::RunToolCall,
     ) -> rusqlite::Result<bool> {
         let position = call.position.unwrap_or(0);
-        let old=self.tx.query_row("SELECT slot,outcome FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 AND native_mid=?3 AND position=?4",params![self.session_ref,id,mid,position],|row| Ok((row.get::<_,u64>(0)?,row.get::<_,String>(1)?))).optional()?;
+        let old=self.tx.query_row("SELECT slot,outcome FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2 AND native_mid=?3 AND position=?4",params![self.session_ref,id,mid,position],|row| Ok((read_u64(row, 0)?,row.get::<_,String>(1)?))).optional()?;
         if old.is_some() {
             decoded(Kind::Call);
         }
-        let slot=match &old { Some((slot,_)) => *slot, None => self.tx.query_row("SELECT COALESCE(MAX(slot)+1,0) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id],|row| row.get(0))? };
+        let slot=match &old { Some((slot,_)) => *slot, None => self.tx.query_row("SELECT COALESCE(MAX(slot)+1,0) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id],|row| read_u64(row, 0))? };
         encoded(Kind::Call);
         let call_record = serde_json::to_value(call)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -966,7 +968,7 @@ impl Tx<'_> {
         } else {
             call_record
         };
-        self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_ref,run_id,slot) DO UPDATE SET native_mid=excluded.native_mid,position=excluded.position,tool_call_id=excluded.tool_call_id,outcome=excluded.outcome,record=excluded.record",params![self.session_ref,id,slot,mid,position,call.tool_call_id,call.outcome,encode(&call_record)?])?;
+        self.tx.execute("INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_ref,run_id,slot) DO UPDATE SET native_mid=excluded.native_mid,position=excluded.position,tool_call_id=excluded.tool_call_id,outcome=excluded.outcome,record=excluded.record",params![self.session_ref,id,sql_i64(slot)?,mid,position,call.tool_call_id,call.outcome,encode(&call_record)?])?;
         written(Kind::Call);
         Ok(
             !matches!(call.outcome.as_str(), "pending" | "indeterminate")
@@ -1001,14 +1003,14 @@ impl Tx<'_> {
             // rebuilt on read. Only this additional fact needs to be kept here.
             let slot: u64 = self.tx.query_row(
                 "SELECT COALESCE(MAX(slot)+1,0) FROM harness_runner_call WHERE session_ref=?1 AND run_id=?2",
-                params![self.session_ref, run], |row| row.get(0),
+                params![self.session_ref, run], |row| read_u64(row, 0),
             )?;
             let call = serde_json::json!({"tool_call_id":id,"name":"","args":null,
                 "ordinal":0,"outcome":"not_executed","cut_cause":cause});
             self.tx.execute(
                 "INSERT INTO harness_runner_call(session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record)
                  VALUES (?1,?2,?3,?4,?3,?5,'not_executed',?6)",
-                params![self.session_ref, run, slot, mid, id, encode(&call)?],
+                params![self.session_ref, run, sql_i64(slot)?, mid, id, encode(&call)?],
             )?;
         }
         written(Kind::Call);
@@ -1141,7 +1143,7 @@ impl Tx<'_> {
             Ok((
                 row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<u64>>(2)?,
+                read_optional_u64(row, 2)?,
                 row.get::<_, Option<String>>(3)?,
             ))
         })?;
@@ -1289,9 +1291,9 @@ impl Tx<'_> {
                      AND json_extract(summary,'$.lineage')=?2)",
             params![self.session_ref, lineage],
             |row| {
-                let ended = row.get::<_, Option<u64>>(0)?.unwrap_or(0);
-                let started = row.get::<_, Option<u64>>(1)?;
-                let ceiling = row.get::<_, Option<u64>>(2)?;
+                let ended = read_optional_u64(row, 0)?.unwrap_or(0);
+                let started = read_optional_u64(row, 1)?;
+                let ceiling = read_optional_u64(row, 2)?;
                 let paused = row.get::<_, Option<bool>>(3)?.unwrap_or(false);
                 Ok((
                     ended,
@@ -1431,7 +1433,7 @@ impl Tx<'_> {
                 |row| {
                     Ok(HostAck {
                         mid: row.get(0)?,
-                        ordinal: row.get(1)?,
+                        ordinal: read_u64(row, 1)?,
                         digest: row.get(2)?,
                         last_part_id: row.get(3)?,
                     })
@@ -1442,9 +1444,9 @@ impl Tx<'_> {
     pub(crate) fn owned_ranges(&self, lineage: &str) -> rusqlite::Result<Vec<(u64, u64)>> {
         let mut query=self.tx.prepare("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='runner' ORDER BY ordinal")?;
         let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for ordinal in query.query_map(params![self.session_ref, lineage], |row| {
-            row.get::<_, u64>(0)
-        })? {
+        for ordinal in
+            query.query_map(params![self.session_ref, lineage], |row| read_u64(row, 0))?
+        {
             let ordinal = ordinal?;
             if let Some(last) = ranges.last_mut().filter(|last| last.1 == ordinal) {
                 last.1 += 1;
@@ -1522,7 +1524,7 @@ impl Tx<'_> {
                 .map(|raw| parse::<Value>(&raw?, Kind::Call))
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             value["calls"] = json!(records);
-            let cursors=self.tx.prepare("SELECT cursor,offset FROM harness_runner_call_cursor WHERE session_ref=?1 AND run_id=?2")?.query_map(params![self.session_ref,id],|row| { decoded(Kind::Call); Ok((row.get::<_,String>(0)?,row.get::<_,usize>(1)?)) })?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
+            let cursors=self.tx.prepare("SELECT cursor,offset FROM harness_runner_call_cursor WHERE session_ref=?1 AND run_id=?2")?.query_map(params![self.session_ref,id],|row| { decoded(Kind::Call); Ok((row.get::<_,String>(0)?,read_usize(row, 1)?)) })?.collect::<rusqlite::Result<std::collections::BTreeMap<_,_>>>()?;
             value["call_cursors"] = json!(cursors);
         }
         serde_json::from_value(value)

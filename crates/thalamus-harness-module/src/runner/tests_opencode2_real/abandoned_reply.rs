@@ -1,5 +1,6 @@
 //! A killed server's partial reply must not block a session's later messages.
 use super::*;
+use crate::sqlite_integer::read_u64;
 
 mod omitted_parts;
 
@@ -190,7 +191,7 @@ async fn real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_p
             conn.query_row(
                 "SELECT COUNT(*) FROM harness_runner_entry WHERE session_ref=?1 AND mid=?2",
                 rusqlite::params![reference, mid],
-                |row| row.get::<_, u64>(0),
+                |row| read_u64(row, 0),
             )
         })
         .unwrap();
@@ -302,7 +303,7 @@ fn history_version(rig: &Rig, reference: &str) -> u64 {
             conn.query_row(
                 "SELECT json_extract(record,'$.history_version') FROM harness_runner_session WHERE session_ref=?1",
                 [reference],
-                |row| row.get::<_, u64>(0),
+                |row| read_u64(row, 0),
             )
         })
         .unwrap()

@@ -23,6 +23,7 @@
 use super::message_numbers::Numbers;
 use super::number_unknown::{Cause, Kind};
 use super::*;
+use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 
 /// The migration chain creating the fill's state, a namespace of its own: a build that
 /// doesn't know the namespace ignores it, so rolling back leaves the table unread.
@@ -126,18 +127,18 @@ impl Tx<'_> {
                 [self.session_ref],
                 |r| {
                     let state: String = r.get(1)?;
-                    let forward: Option<u64> = r.get(5)?;
-                    let forward_high: Option<u64> = r.get(6)?;
+                    let forward: Option<u64> = read_optional_u64(r, 5)?;
+                    let forward_high: Option<u64> = read_optional_u64(r, 6)?;
                     let found: Option<i64> = r.get(7)?;
-                    let expected: Option<u64> = r.get(8)?;
+                    let expected: Option<u64> = read_optional_u64(r, 8)?;
                     Ok(FillState {
                         lineage: r.get(0)?,
                         filled: state == "filled",
                         unfillable: (state == "unfillable")
                             .then(|| found.zip(expected))
                             .flatten(),
-                        start: r.get(2)?,
-                        frontier: r.get(3)?,
+                        start: read_optional_u64(r, 2)?,
+                        frontier: read_optional_u64(r, 3)?,
                         checked: r.get(4)?,
                         forward: forward.zip(forward_high),
                     })
@@ -160,13 +161,13 @@ impl Tx<'_> {
                 self.session_ref,
                 state.lineage,
                 label,
-                state.start,
-                state.frontier,
+                optional_sql_i64(state.start)?,
+                optional_sql_i64(state.frontier)?,
                 state.checked,
-                state.forward.map(|(at, _)| at),
-                state.forward.map(|(_, high)| high),
+                optional_sql_i64(state.forward.map(|(at, _)| at))?,
+                optional_sql_i64(state.forward.map(|(_, high)| high))?,
                 state.unfillable.map(|(found, _)| found),
-                state.unfillable.map(|(_, expected)| expected)
+                optional_sql_i64(state.unfillable.map(|(_, expected)| expected))?
             ],
         )?;
         Ok(())
@@ -180,9 +181,9 @@ impl Tx<'_> {
         self.tx
             .query_row(
                 "SELECT mid, low, high FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
-                params![self.session_ref, ordinal],
+                params![self.session_ref, sql_i64(ordinal)?],
                 |r| {
-                    let (low, high): (Option<u64>, Option<u64>) = (r.get(1)?, r.get(2)?);
+                    let (low, high): (Option<u64>, Option<u64>) = (read_optional_u64(r, 1)?, read_optional_u64(r, 2)?);
                     Ok((r.get(0)?, low.zip(high)))
                 },
             )
@@ -206,7 +207,7 @@ impl Tx<'_> {
              WHERE r.session_ref=?1 AND NOT EXISTS(SELECT 1 FROM harness_runner_message_numbers p
                  WHERE p.session_ref=?1 AND p.ordinal=r.ordinal-1)",
             [self.session_ref],
-            |r| r.get(0),
+            |r| read_optional_u64(r, 0),
         )
     }
 
@@ -217,8 +218,8 @@ impl Tx<'_> {
             .query_row(
                 "SELECT ordinal, low FROM harness_runner_message_numbers
                  WHERE session_ref=?1 AND ordinal>=?2 AND low IS NOT NULL ORDER BY ordinal LIMIT 1",
-                params![self.session_ref, ordinal],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                params![self.session_ref, sql_i64(ordinal)?],
+                |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)),
             )
             .optional()
     }
@@ -228,7 +229,7 @@ impl Tx<'_> {
         self.tx.query_row(
             "SELECT MIN(ordinal) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2",
             params![self.session_ref, lineage],
-            |r| r.get(0),
+            |r| read_optional_u64(r, 0),
         )
     }
 
@@ -424,7 +425,7 @@ impl Tx<'_> {
                     "SELECT mid FROM harness_runner_message_numbers
                      WHERE session_ref=?1 AND ordinal>=?2 AND ordinal<?3 AND low IS NOT NULL
                      ORDER BY ordinal DESC LIMIT 1",
-                    params![self.session_ref, bottom, start],
+                    params![self.session_ref, sql_i64(bottom)?, sql_i64(start)?],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -493,10 +494,10 @@ impl Tx<'_> {
         for (ordinal, mid, numbers) in counted {
             put.execute(params![
                 self.session_ref,
-                ordinal,
+                sql_i64(*ordinal)?,
                 mid,
-                numbers.map(|(low, _)| low),
-                numbers.map(|(_, high)| high)
+                optional_sql_i64(numbers.map(|(low, _)| low))?,
+                optional_sql_i64(numbers.map(|(_, high)| high))?
             ])?;
         }
         Ok(())
@@ -620,7 +621,7 @@ impl Tx<'_> {
     pub(crate) fn refill_numbers_through(&self, ordinal: u64) -> rusqlite::Result<usize> {
         let deleted = self.tx.execute(
             "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal<=?2",
-            params![self.session_ref, ordinal],
+            params![self.session_ref, sql_i64(ordinal)?],
         )?;
         if let Some(mut state) = self.number_fill_state()? {
             state.filled = false;
@@ -647,7 +648,7 @@ impl Tx<'_> {
         ))?;
         let found = query
             .query_map(
-                params![self.session_ref, lineage, from, through],
+                params![self.session_ref, lineage, sql_i64(from)?, sql_i64(through)?],
                 super::entries::extract,
             )?
             .collect();
@@ -670,7 +671,7 @@ impl Store {
             let mut found = tx.number_fill_entries(lineage, from, through)?;
             let previous: Option<String> = tx.tx.query_row(
                 "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 AND origin='host' ORDER BY ordinal DESC LIMIT 1",
-                params![session_ref, lineage, from], |row| row.get(0),
+                params![session_ref, lineage, sql_i64(from)?], |row| row.get(0),
             ).optional()?;
             let read = tx.body_read(&mut found)?;
             Ok((found, read, previous))

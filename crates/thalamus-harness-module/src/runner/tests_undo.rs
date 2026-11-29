@@ -5,6 +5,7 @@
 //! every reader sees afterwards.
 use super::*;
 use crate::runner::{Undo, UndoWitness};
+use crate::sqlite_integer::read_u64;
 
 /// A user message the in-memory host stores as given, as OpenCode 2 keeps one.
 fn row(id: &str) -> Value {
@@ -688,7 +689,7 @@ async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_b
             conn.query_row(
                 "SELECT COUNT(*), MAX(ordinal) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2",
                 rusqlite::params![key(), lineage],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)),
             )
         })
         .unwrap();

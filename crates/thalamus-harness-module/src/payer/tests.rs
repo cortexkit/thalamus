@@ -4,6 +4,7 @@
 use super::matching::{self, Decision, End, Queued, RowCounts};
 use super::report::{self, kinds, Read, Report, Row};
 use super::*;
+use crate::sqlite_integer::{read_optional_u64, read_u64};
 use serde_json::json;
 
 fn read(value: Value) -> Report {
@@ -674,8 +675,8 @@ fn opening_payer_store_discards_retired_bus_rows_only_and_is_idempotent() {
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
-                            r.get::<_, u64>(3)?,
-                            r.get::<_, Option<u64>>(4)?,
+                            read_u64(r, 3)?,
+                            read_optional_u64(r, 4)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>();

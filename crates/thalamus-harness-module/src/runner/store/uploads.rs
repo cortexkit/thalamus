@@ -5,6 +5,7 @@
 //! byte count and the resumable SHA-256 state over those bytes. Commit checks the
 //! declared size and digest against that state without reading the bytes back.
 use super::*;
+use crate::sqlite_integer::{read_optional_u64, read_u64, sql_i64};
 use crate::stream_digest;
 
 pub(crate) const NAMESPACE: &str = "runner_uploads";
@@ -67,10 +68,10 @@ fn count_io(read: usize, written: usize) {
 fn upload_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Upload> {
     let upload = Upload {
         mime: r.get(0)?,
-        size: r.get(1)?,
+        size: read_u64(r, 1)?,
         sha256: r.get(2)?,
-        committed_at: r.get(3)?,
-        received: r.get(4)?,
+        committed_at: read_optional_u64(r, 3)?,
+        received: read_u64(r, 4)?,
         digest_state: r.get(5)?,
         gone: r.get(6)?,
     };
@@ -105,7 +106,7 @@ fn chunk_range(
             start as i64,
             end.min(i64::MAX as u64) as i64
         ],
-        |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        |r| Ok((read_u64(r, 0)?, r.get::<_, Vec<u8>>(1)?)),
     )?;
     for row in rows {
         let (offset, data) = row?;
@@ -127,7 +128,7 @@ fn write_chunk(
 ) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO harness_runner_upload_chunk VALUES (?1,?2,?3,?4)",
-        params![session_ref, upload_id, offset, data],
+        params![session_ref, upload_id, sql_i64(offset)?, data],
     )?;
     count_io(0, data.len());
     Ok(())
@@ -145,7 +146,7 @@ impl Tx<'_> {
         let state = stream_digest::State::default()
             .save()
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.to_string().into()))?;
-        self.tx.execute("INSERT INTO harness_runner_upload(session_ref,upload_id,mime,size,sha256,received,digest_state) VALUES (?1,?2,?3,?4,?5,0,?6)", params![self.session_ref,id,request.mime,request.bytes,request.sha256,state])?;
+        self.tx.execute("INSERT INTO harness_runner_upload(session_ref,upload_id,mime,size,sha256,received,digest_state) VALUES (?1,?2,?3,?4,?5,0,?6)", params![self.session_ref,id,request.mime,sql_i64(request.bytes)?,request.sha256,state])?;
         Ok(())
     }
 
@@ -216,7 +217,7 @@ impl Tx<'_> {
         let received = offset + bytes.len() as u64;
         self.tx.execute(
             "UPDATE harness_runner_upload SET received=?3, digest_state=?4 WHERE session_ref=?1 AND upload_id=?2",
-            params![self.session_ref, id, received, digest_state],
+            params![self.session_ref, id, sql_i64(received)?, digest_state],
         )?;
         count_io(0, digest_state.len());
         Ok(())
@@ -224,7 +225,7 @@ impl Tx<'_> {
     pub(crate) fn commit_upload(&self, id: &str, at: u64) -> rusqlite::Result<()> {
         self.tx.execute(
             "UPDATE harness_runner_upload SET committed_at=?3, digest_state=NULL WHERE session_ref=?1 AND upload_id=?2",
-            params![self.session_ref, id, at],
+            params![self.session_ref, id, sql_i64(at)?],
         )?;
         Ok(())
     }
@@ -343,7 +344,7 @@ fn delivery_uploads(
                 "SELECT mime,size FROM harness_runner_upload
                  WHERE session_ref=?1 AND upload_id=?2 AND committed_at IS NOT NULL AND gone=0",
                 params![session, id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, read_u64(r, 1)?)),
             )?;
             Ok((mime, chunk_range(conn, &session, &id, 0, size)?))
         })

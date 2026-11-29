@@ -3,6 +3,7 @@
 //! summary later, but reads must keep the bytes first reported to the runner.
 use super::{params, transcript::NewEntry, OptionalExtension, Tx};
 use crate::runner::SessionRecord;
+use crate::sqlite_integer::{optional_sql_i64, read_u64, sql_i64};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -133,19 +134,19 @@ impl Tx<'_> {
         if !installed {
             return Ok(0);
         }
-        Ok(self.tx.query_row("SELECT first_ordinal FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage], |r| r.get(0)).optional()?.unwrap_or(1))
+        Ok(self.tx.query_row("SELECT first_ordinal FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage], |r| read_u64(r, 0)).optional()?.unwrap_or(1))
     }
 
     pub(crate) fn window_len(&self, lineage: &str) -> rusqlite::Result<u64> {
         self.tx.query_row(
             "SELECT row_count FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2",
             params![self.session_ref, lineage],
-            |row| row.get(0),
+            |row| read_u64(row, 0),
         )
     }
 
     pub(crate) fn message_assignment(&self, mid: &str) -> rusqlite::Result<Option<Assigned>> {
-        self.tx.query_row("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: r.get(0)?, written_at: r.get(1)? })).optional()
+        self.tx.query_row("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: read_u64(r, 0)?, written_at: read_u64(r, 1)? })).optional()
     }
 
     /// `mid`'s number when it names an entry of `lineage`: the line holds an entry with
@@ -192,7 +193,7 @@ impl Tx<'_> {
         let first = self.window_first(lineage)?;
         self.tx.execute(
             &format!("DELETE FROM harness_runner_message_index WHERE {NUMBERS_OFF_LINE}"),
-            params![self.session_ref, lineage, first],
+            params![self.session_ref, lineage, sql_i64(first)?],
         )?;
         // The part numbers of the messages the line no longer holds where they stood go
         // too (`message_numbers`); those below the retained window stay, as the index's do.
@@ -201,7 +202,7 @@ impl Tx<'_> {
              AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1
                  AND e.lineage=?2 AND e.ordinal=harness_runner_message_numbers.ordinal
                  AND e.mid=harness_runner_message_numbers.mid)",
-            params![self.session_ref, lineage, first],
+            params![self.session_ref, lineage, sql_i64(first)?],
         )?;
         Ok(())
     }
@@ -213,7 +214,7 @@ impl Tx<'_> {
         limit: usize,
     ) -> rusqlite::Result<Vec<u64>> {
         let order = if from.is_some() { "ASC" } else { "DESC" };
-        self.tx.prepare(&format!("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal {order} LIMIT ?4"))?.query_map(params![self.session_ref,lineage,from.unwrap_or(0),limit], |row| row.get(0))?.collect()
+        self.tx.prepare(&format!("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal {order} LIMIT ?4"))?.query_map(params![self.session_ref,lineage,sql_i64(from.unwrap_or(0))?,sql_i64(limit)?], |row| read_u64(row, 0))?.collect()
     }
 
     pub(crate) fn window_cut(&self, lineage: &str) -> rusqlite::Result<Option<WindowCut>> {
@@ -242,10 +243,10 @@ impl Tx<'_> {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        self.tx.execute("UPDATE harness_runner_window SET cut=?3, first_ordinal=COALESCE(?4, first_ordinal) WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,encoded,cut.map(|cut| cut.first_ordinal)])?;
+        self.tx.execute("UPDATE harness_runner_window SET cut=?3, first_ordinal=COALESCE(?4, first_ordinal) WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,encoded,optional_sql_i64(cut.map(|cut| cut.first_ordinal))?])?;
         if let Some(cut) = cut {
             if self.window_len(lineage)? == 0 {
-                self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3,last_mid=NULL,last_assistant_ordinal=NULL,latest_attributed_run=NULL,host_count=0 WHERE session_ref=?1 AND lineage=?2",params![self.session_ref,lineage,cut.first_ordinal])?;
+                self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3,last_mid=NULL,last_assistant_ordinal=NULL,latest_attributed_run=NULL,host_count=0 WHERE session_ref=?1 AND lineage=?2",params![self.session_ref,lineage,sql_i64(cut.first_ordinal)?])?;
             }
         }
         Ok(())
@@ -310,12 +311,12 @@ impl Tx<'_> {
                 if catalog.end != 0 {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
-                self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,next])?;
-                self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,next])?;
+                self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage,sql_i64(next)?])?;
+                self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,sql_i64(next)?])?;
             }
             self.insert_entry(session, entry, input.entry)?;
             for tag in input.tags {
-                self.tx.execute("INSERT INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?2,?3,?4,?5)", params![self.session_ref,lineage,mid,tag.part_id,tag.n])?;
+                self.tx.execute("INSERT INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?2,?3,?4,?5)", params![self.session_ref,lineage,mid,tag.part_id,sql_i64(tag.n)?])?;
             }
             assigned.push(
                 self.message_assignment(mid)?
@@ -360,13 +361,13 @@ impl Tx<'_> {
         }
         let encoded = serde_json::to_string(cut)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal,cut) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal,cut=excluded.cut", params![self.session_ref,lineage,cut.first_ordinal,encoded])?;
+        self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal,cut) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal,cut=excluded.cut", params![self.session_ref,lineage,sql_i64(cut.first_ordinal)?,encoded])?;
         self.tx.execute(
             "DELETE FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3",
-            params![self.session_ref, lineage, cut.first_ordinal],
+            params![self.session_ref, lineage, sql_i64(cut.first_ordinal)?],
         )?;
         self.tx.execute("UPDATE harness_runner_window SET row_count=(SELECT COUNT(*) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2) WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage])?;
-        self.tx.execute("DELETE FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3", params![self.session_ref,lineage,cut.first_ordinal])?;
+        self.tx.execute("DELETE FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3", params![self.session_ref,lineage,sql_i64(cut.first_ordinal)?])?;
         self.tx.execute("DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_media.mid)", params![self.session_ref,lineage])?;
         self.tx.execute("DELETE FROM harness_runner_entry_part WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_entry_part.mid)", params![self.session_ref,lineage])?;
         self.tx.execute("DELETE FROM harness_runner_window_tag WHERE session_ref=?1 AND lineage=?2 AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1 AND e.lineage=?2 AND e.mid=harness_runner_window_tag.mid)", params![self.session_ref,lineage])?;
@@ -448,7 +449,7 @@ impl Tx<'_> {
                 .admit(self.tx, crate::high_water::RENDERS.name, count)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         }
-        self.change_session_record(self.session_ref, "UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", &[&next])?;
+        self.change_session_record(self.session_ref, "UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", &[&sql_i64(next)?])?;
         Ok(next)
     }
 
@@ -458,7 +459,7 @@ impl Tx<'_> {
             .query_row(
                 "SELECT seq,record FROM harness_runner_window_transport WHERE session_ref=?1",
                 [self.session_ref],
-                |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+                |row| Ok((read_u64(row, 0)?, row.get::<_, String>(1)?)),
             )
             .optional()?
             .map(|(seq, raw)| {
@@ -481,7 +482,7 @@ impl Tx<'_> {
         let seq = seq.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
         self.tx.execute(
             "INSERT INTO harness_runner_window_transport(session_ref,seq,record) VALUES (?1,?2,?3) ON CONFLICT(session_ref) DO UPDATE SET seq=excluded.seq,record=excluded.record",
-            params![self.session_ref, seq, value.to_string()],
+            params![self.session_ref, sql_i64(seq)?, value.to_string()],
         )?;
         Ok(seq)
     }
@@ -517,7 +518,7 @@ impl Tx<'_> {
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, u64>(1)?,
+                        read_u64(row, 1)?,
                         row.get::<_, String>(2)?,
                     ))
                 },
@@ -534,7 +535,7 @@ impl Tx<'_> {
         state["view_seq"] = serde_json::json!(next);
         state["view_version"] = view["view_version"].clone();
         let seq = self.put_transport(&state)?;
-        self.tx.execute("INSERT INTO harness_runner_window_view(session_ref,lineage,seq,record) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET lineage=excluded.lineage,seq=excluded.seq,record=excluded.record",params![self.session_ref,lineage,seq,raw])?;
+        self.tx.execute("INSERT INTO harness_runner_window_view(session_ref,lineage,seq,record) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref) DO UPDATE SET lineage=excluded.lineage,seq=excluded.seq,record=excluded.record",params![self.session_ref,lineage,sql_i64(seq)?,raw])?;
         Ok(seq)
     }
 

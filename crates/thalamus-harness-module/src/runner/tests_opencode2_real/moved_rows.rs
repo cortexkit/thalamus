@@ -261,8 +261,7 @@ fn index(
                 }
                 let mut query =
                     conn.prepare(&format!("SELECT * FROM \"{table}\" WHERE session_ref=?1"))?;
-                let names: Vec<String> =
-                    query.column_names().iter().map(|n| n.to_string()).collect();
+                let names: Vec<String> = query.column_names().map(|n| n.to_string()).collect();
                 let mut rows = Vec::new();
                 let mut found = query.query([reference])?;
                 while let Some(row) = found.next()? {

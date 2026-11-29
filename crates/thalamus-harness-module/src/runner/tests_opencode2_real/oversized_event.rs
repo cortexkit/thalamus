@@ -1,4 +1,5 @@
 use super::*;
+use crate::sqlite_integer::read_u64;
 use std::time::Duration;
 
 fn passes(native: &str) -> u64 {
@@ -130,7 +131,7 @@ async fn real_opencode2_an_oversized_person_message_only_wakes_its_session() {
             conn.query_row(
                 "SELECT COUNT(*) FROM harness_runner_entry WHERE session_ref=?1 AND mid=?2",
                 rusqlite::params![reference, mid],
-                |row| row.get::<_, u64>(0),
+                |row| read_u64(row, 0),
             )
         })
         .unwrap();

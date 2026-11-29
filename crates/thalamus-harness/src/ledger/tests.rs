@@ -106,7 +106,7 @@ fn receipt_commit_hook_writes_atomically_and_an_error_rolls_back() {
             .store
             .with_read(
                 |c| c.query_row("SELECT count(*) FROM receipt_work", [], |r| r
-                    .get::<_, u64>(0))
+                    .get::<_, i64>(0))
             )
             .unwrap(),
         1

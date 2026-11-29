@@ -2,6 +2,7 @@
 //! copied under its new reference, only the members naming the session change, and every
 //! refusal leaves the target as it was.
 use super::*;
+use crate::sqlite_integer::read_u64;
 use rusqlite::params;
 use serde_json::json;
 
@@ -168,7 +169,7 @@ fn clock(path: &Path, family: &str) -> u64 {
         .query_row(
             "SELECT value FROM high_water_clock WHERE family=?1",
             [family],
-            |row| row.get(0),
+            |row| read_u64(row, 0),
         )
         .unwrap()
 }
@@ -278,7 +279,7 @@ async fn moved_send_notice_sequences_continue_without_reusing_message_ids() {
             db.with_read(|c| c.query_row(
                 "SELECT seq FROM harness_send_notice_sequence WHERE session_ref=?1",
                 [&stores.from_ref],
-                |r| r.get::<_, u64>(0)
+                |r| read_u64(r, 0)
             ))
             .unwrap(),
             7
@@ -300,7 +301,7 @@ async fn moved_send_notice_sequences_continue_without_reusing_message_ids() {
         .unwrap();
     let (seq,id,body): (u64,String,String) = db.with_read(|c|c.query_row(
         "SELECT p.seq,o.event_id,o.body FROM harness_send_notice_sequence p CROSS JOIN harness_fact_outbox o WHERE p.session_ref=?1 AND o.event_name='send_state.aft'",
-        [&stores.to_ref], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))).unwrap();
+        [&stores.to_ref], |r|Ok((read_u64(r, 0)?,r.get(1)?,r.get(2)?)))).unwrap();
     assert_eq!(seq, 8);
     assert_eq!(id, format!("{}:move-send:8", stores.to_ref));
     let body: Value = serde_json::from_str(&body).unwrap();

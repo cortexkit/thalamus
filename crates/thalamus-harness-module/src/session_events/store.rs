@@ -1,4 +1,5 @@
 use super::{not_visible, Get, Notice, Refusal, Viewer};
+use crate::sqlite_integer::{read_optional_u64, sql_i64};
 use crate::{management::SessionScope, Error};
 use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
@@ -31,8 +32,8 @@ impl Bodies {
     pub(super) fn prune(&self, now: u64) -> Result<(), Error> {
         self.0.with_conn_fenced(|conn| {
             // Both bounds leave the publisher's only copy of unsent notices intact.
-            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND retained_at < ?1", [now.saturating_sub(MAX_AGE_MS)])?;
-            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)", [MAX_BODIES])?;
+            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND retained_at < ?1", [sql_i64(now.saturating_sub(MAX_AGE_MS))?])?;
+            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)", [sql_i64(MAX_BODIES)?])?;
             Ok(())
         })?;
         Ok(())
@@ -46,7 +47,7 @@ impl Bodies {
             .map(serde_json::to_string)
             .transpose()?;
         self.0.with_conn_fenced(|conn| {
-            conn.execute("INSERT OR IGNORE INTO harness_event_body(event_key,event_name,body,digest,session_ref,agent,scope,retained_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![notice.event_key, notice.event_name, notice.body, notice.digest, notice.session_ref, notice.agent, scope, now])?;
+            conn.execute("INSERT OR IGNORE INTO harness_event_body(event_key,event_name,body,digest,session_ref,agent,scope,retained_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![notice.event_key, notice.event_name, notice.body, notice.digest, notice.session_ref, notice.agent, scope, sql_i64(now)?])?;
             Ok(())
         })?;
         Ok(())
@@ -70,8 +71,8 @@ impl Bodies {
         Ok(())
     }
     fn load(&self, key: &str, retained_since: u64) -> Result<Option<(Notice, Option<u64>)>, Error> {
-        let row = self.0.with_read(|conn| conn.query_row("SELECT event_name,body,digest,session_ref,agent,scope,published_at FROM harness_event_body WHERE event_key=?1 AND retained_at>=?2", params![key, retained_since], |r| Ok((
-            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, Option<u64>>(6)?
+        let row = self.0.with_read(|conn| conn.query_row("SELECT event_name,body,digest,session_ref,agent,scope,published_at FROM harness_event_body WHERE event_key=?1 AND retained_at>=?2", params![key, sql_i64(retained_since)?], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, read_optional_u64(r, 6)?
         ))).optional())?;
         row.map(
             |(event_name, body, digest, session_ref, agent, scope, published_at)| {
@@ -99,7 +100,7 @@ impl Bodies {
         let keys = self.0.with_read(|conn| {
             let mut statement = conn.prepare("SELECT event_key FROM harness_event_body WHERE published_at IS NULL ORDER BY retained_at, rowid LIMIT ?1")?;
             let keys = statement
-                .query_map([limit], |r| r.get::<_, String>(0))?
+                .query_map([sql_i64(limit)?], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(keys)
         })?;
@@ -113,7 +114,7 @@ impl Bodies {
     }
     pub(super) fn published(&self, key: &str, now: u64) -> Result<(), Error> {
         self.0.with_conn_fenced(|conn| {
-            conn.execute("UPDATE harness_event_body SET published_at=COALESCE(published_at,?2) WHERE event_key=?1", params![key, now])?;
+            conn.execute("UPDATE harness_event_body SET published_at=COALESCE(published_at,?2) WHERE event_key=?1", params![key, sql_i64(now)?])?;
             Ok(())
         })?;
         Ok(())

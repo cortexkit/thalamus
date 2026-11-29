@@ -1,4 +1,5 @@
 use super::*;
+use crate::sqlite_integer::sql_i64;
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -63,11 +64,11 @@ pub(crate) fn fill(db: &SqliteStore, session: &str, lineage: &str, entries: u64)
     db.with_conn_fenced(|tx| {
         tx.execute(
             "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count,projection_through) VALUES (?1,?2,?3,?3)",
-            params![session, lineage, entries + 1],
+            params![session, lineage, sql_i64(entries + 1)?],
         )?;
         tx.execute(
             "INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal,row_count) VALUES (?1,?2,1,?3)",
-            params![session, lineage, entries],
+            params![session, lineage, sql_i64(entries)?],
         )?;
         let mut entry = tx.prepare("INSERT INTO harness_runner_entry(session_ref,lineage,ordinal,mid,written_at,role,origin,host_semantic_digest,entry_digest,tag_rendered,raw_bytes,raw) VALUES (?1,?2,?3,?4,1,'assistant','host','h','d',0,?5,?6)")?;
         let mut media = tx.prepare("INSERT INTO harness_runner_entry_media(session_ref,lineage,ordinal,digest,parts,payloads) VALUES (?1,?2,?3,'d','[]','[]')")?;
@@ -80,7 +81,8 @@ pub(crate) fn fill(db: &SqliteStore, session: &str, lineage: &str, entries: u64)
         for ordinal in 1..=entries {
             let mid = format!("msg_{lineage}_{ordinal:08}");
             let raw = json!({"id": mid}).to_string();
-            entry.execute(params![session, lineage, ordinal, mid, raw.len(), raw])?;
+            let ordinal = sql_i64(ordinal)?;
+            entry.execute(params![session, lineage, ordinal, mid, sql_i64(raw.len())?, raw])?;
             media.execute(params![session, lineage, ordinal])?;
             part.execute(params![session, lineage, mid])?;
             tag.execute(params![session, lineage, mid, ordinal])?;

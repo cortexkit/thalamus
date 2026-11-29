@@ -5,6 +5,7 @@
 //! summaries and indexes in `projections` instead.
 use super::{entries::*, params, OptionalExtension, Tx};
 use crate::runner::{RunRecord, SessionRecord};
+use crate::sqlite_integer::{read_u64, sql_i64};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -52,7 +53,7 @@ impl Tx<'_> {
         lineage: &str,
         run: &str,
     ) -> rusqlite::Result<Option<u64>> {
-        self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1", params![self.session_ref,lineage,run], |r| r.get(0)).optional()
+        self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1", params![self.session_ref,lineage,run], |r| read_u64(r, 0)).optional()
     }
 
     /// An append writes only the new entries. A replacement moves the session to a new
@@ -136,12 +137,12 @@ impl Tx<'_> {
                     "a resync met a message numbered before entries it just appended");
             }
             if catalog.end != ordinal {
-                self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,session.lineage,ordinal])?;
+                self.tx.execute("UPDATE harness_runner_lineage SET entry_count=?3,projection_through=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,session.lineage,sql_i64(ordinal)?])?;
             }
             if self.window_len(&session.lineage)? == 0
                 && self.window_cut(&session.lineage)?.is_none()
             {
-                self.tx.execute("UPDATE harness_runner_window SET first_ordinal=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,session.lineage,ordinal])?;
+                self.tx.execute("UPDATE harness_runner_window SET first_ordinal=?3 WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,session.lineage,sql_i64(ordinal)?])?;
             }
             let tag_rendered = prior.map(|e| e.tag_rendered).unwrap_or_else(|| {
                 run_id
@@ -198,7 +199,7 @@ impl Tx<'_> {
                         == serde_json::from_str::<Value>(b).ok()
                 })
                 .count();
-            self.tx.execute("INSERT INTO harness_runner_transition(session_ref,old_lineage,new_lineage,prefix_count) VALUES (?1,?2,?3,?4)", params![self.session_ref,snapshot.lineage,session.lineage,prefix])?;
+            self.tx.execute("INSERT INTO harness_runner_transition(session_ref,old_lineage,new_lineage,prefix_count) VALUES (?1,?2,?3,?4)", params![self.session_ref,snapshot.lineage,session.lineage,sql_i64(prefix)?])?;
         }
         // An older entry can change run when a delivery receipt arrives after it was
         // stored. Only the runs that gained or lost an entry get their summaries rebuilt.
@@ -211,7 +212,7 @@ impl Tx<'_> {
             else {
                 continue;
             };
-            let changed = self.tx.execute("UPDATE harness_runner_entry SET run_id=?4 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3 AND run_id IS NOT ?4", params![self.session_ref,session.lineage,stored.ordinal,run])?;
+            let changed = self.tx.execute("UPDATE harness_runner_entry SET run_id=?4 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3 AND run_id IS NOT ?4", params![self.session_ref,session.lineage,sql_i64(stored.ordinal)?,run])?;
             if changed > 0 {
                 moved.extend(stored.run_id.iter().chain(run.iter()).cloned());
             }
@@ -364,7 +365,7 @@ impl Tx<'_> {
                 continue;
             }
             let native_position = part.wire as u32;
-            self.tx.execute("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![self.session_ref,session.lineage,mid,part.wire,part.id,native_position,part.digest])?;
+            self.tx.execute("INSERT INTO harness_runner_entry_part(session_ref,lineage,mid,wire_part,native_id,native_position,content_digest) VALUES (?1,?2,?3,?4,?5,?6,?7)", params![self.session_ref,session.lineage,mid,sql_i64(part.wire)?,part.id,native_position,part.digest])?;
         }
         Ok(())
     }

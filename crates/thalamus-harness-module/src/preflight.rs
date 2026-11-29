@@ -31,6 +31,7 @@ use crate::holder::{
     protocol::code,
     record::{self, Absence, HolderRecord},
 };
+use crate::sqlite_integer::read_u64;
 use cortexkit_store_types::StorageDescriptor;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -233,9 +234,8 @@ pub fn recheck_store(store: &cortexkit_store::SqliteStore) -> Result<(), Refusal
             let mut statement = connection.prepare(
                 "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace",
             )?;
-            let rows = statement.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
-            })?;
+            let rows =
+                statement.query_map([], |row| Ok((row.get::<_, String>(0)?, read_u64(row, 1)?)))?;
             for row in rows {
                 let (namespace, version) = row?;
                 versions.insert(namespace, version);

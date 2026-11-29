@@ -1,6 +1,7 @@
 //! Reconcile discovery state is separate from the owner-visible plan baseline.
 
 use super::*;
+use crate::sqlite_integer::{optional_sql_i64, sql_i64};
 use cortexkit_role_tool_provider::catalog::CatalogRequest;
 
 use crate::runner::tool_discovery::{Candidate, Catalog, Evaluation, PROBE_INTERVAL_MS};
@@ -46,7 +47,12 @@ impl Tx<'_> {
              ORDER BY c.provider",
         )?;
         let mapped = rows.query_map(
-            params![self.session_ref, generation, now, PROBE_INTERVAL_MS],
+            params![
+                self.session_ref,
+                sql_i64(generation)?,
+                optional_sql_i64(now)?,
+                sql_i64(PROBE_INTERVAL_MS)?
+            ],
             |row| {
                 Ok(Catalog {
                     provider: row.get(0)?,
@@ -68,7 +74,12 @@ impl Tx<'_> {
             "INSERT INTO harness_runner_tool_catalog_probe(session_ref,provider,attempted_at_ms) \
              VALUES (?1,?2,?3) ON CONFLICT(session_ref,provider) DO UPDATE SET attempted_at_ms=?3 \
              WHERE attempted_at_ms+?4<=?3",
-            params![self.session_ref, provider, now, PROBE_INTERVAL_MS],
+            params![
+                self.session_ref,
+                provider,
+                sql_i64(now)?,
+                sql_i64(PROBE_INTERVAL_MS)?
+            ],
         )? != 0)
     }
 
@@ -113,11 +124,11 @@ impl Tx<'_> {
             "INSERT INTO harness_runner_tool_catalog(session_ref,generation,provider,request,digest) \
              SELECT session_ref,?3,provider,request,digest FROM harness_runner_tool_catalog \
              WHERE session_ref=?1 AND generation=?2",
-            params![self.session_ref, from, to],
+            params![self.session_ref, sql_i64(from)?, sql_i64(to)?],
         )?;
         self.tx.execute(
             "DELETE FROM harness_runner_tool_catalog WHERE session_ref=?1 AND generation NOT IN (?2,?3)",
-            params![self.session_ref, applied, to],
+            params![self.session_ref, sql_i64(applied)?, sql_i64(to)?],
         )?;
         Ok(())
     }
@@ -138,13 +149,13 @@ impl Tx<'_> {
         self.tx.execute(
             "DELETE FROM harness_runner_tool_catalog WHERE session_ref=?1 \
              AND (generation<>?2 OR generation=?3)",
-            params![self.session_ref, applied, generation],
+            params![self.session_ref, sql_i64(applied)?, sql_i64(generation)?],
         )?;
         for catalog in catalogs {
             self.tx.execute(
                 "INSERT INTO harness_runner_tool_catalog(session_ref,generation,provider,request,digest) \
                  VALUES (?1,?2,?3,?4,?5)",
-                params![self.session_ref, generation, catalog.provider, encode(&catalog.request)?, catalog.digest],
+                params![self.session_ref, sql_i64(generation)?, catalog.provider, encode(&catalog.request)?, catalog.digest],
             )?;
         }
         Ok(())
@@ -159,7 +170,7 @@ impl Tx<'_> {
         self.tx.execute(
             "UPDATE harness_runner_tool_catalog SET digest=?4 \
              WHERE session_ref=?1 AND generation=?2 AND provider=?3",
-            params![self.session_ref, generation, provider, digest],
+            params![self.session_ref, sql_i64(generation)?, provider, digest],
         )?;
         Ok(())
     }

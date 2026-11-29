@@ -37,6 +37,28 @@ pub(crate) fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {
     (store, ledger)
 }
 
+#[test]
+fn bundled_store_sqlite_includes_the_wal_reset_fix() {
+    let root = scratch::scratch("sqlite-version");
+    let path = root.join("store.db");
+    let descriptor = serde_json::from_value(ack(&path).storage.unwrap()).unwrap();
+    let store = cortexkit_store::open_sqlite(&descriptor).unwrap();
+    let version: String = store
+        .with_read(|conn| conn.query_row("SELECT sqlite_version()", [], |row| row.get(0)))
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+
+    let components: Vec<u32> = version
+        .split('.')
+        .map(|part| part.parse().unwrap())
+        .collect();
+    assert!(
+        components.as_slice() >= &[3, 51, 3],
+        "SQLite {version} predates the WAL-reset fix in 3.51.3"
+    );
+}
+
 /// [`open`], for a store an instance in this process has just let go: its store lease is
 /// waited for first ([`await_lease`]).
 pub(crate) fn open_once_let_go(path: &Path, within: Duration) -> (Arc<SqliteStore>, SharedLedger) {

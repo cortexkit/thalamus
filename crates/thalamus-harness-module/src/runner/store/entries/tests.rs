@@ -1,5 +1,6 @@
 use super::*;
 use crate::runner::store::Store;
+use crate::sqlite_integer::{read_u64, sql_i64};
 use cortexkit_store::{Migration, SqliteStore};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use std::{
@@ -1112,7 +1113,12 @@ fn runner_written_entries_are_read_from_the_origin_index_alone() {
                      SELECT 'session','lineage',i,'msg_'||i,i,'user',
                          CASE WHEN i IN (?2,?3,?4) THEN 'runner' ELSE 'host' END,
                          's','d',0,400,substr(hex(zeroblob(200)),1,400) FROM n",
-                    params![size, written[0], written[1], written[2]],
+                    params![
+                        sql_i64(size)?,
+                        sql_i64(written[0])?,
+                        sql_i64(written[1])?,
+                        sql_i64(written[2])?
+                    ],
                 )?;
                 Ok(())
             })
@@ -1122,7 +1128,7 @@ fn runner_written_entries_are_read_from_the_origin_index_alone() {
                 let plans: Vec<String> = tx
                     .tx
                     .prepare(&format!("EXPLAIN QUERY PLAN {RUNNER_WRITTEN}"))?
-                    .query_map(params!["session", "lineage", size], |r| r.get(3))?
+                    .query_map(params!["session", "lineage", sql_i64(size)?], |r| r.get(3))?
                     .collect::<rusqlite::Result<_>>()?;
                 assert!(
                     plans.iter().any(|plan| plan
@@ -1150,15 +1156,15 @@ fn runner_written_entries_are_read_from_the_origin_index_alone() {
                 let scanned: u64 = tx.tx.query_row(
                     "SELECT count(*) FROM harness_runner_entry
                      WHERE session_ref=?1 AND lineage=?2 AND ordinal<=?3 AND +origin='runner'",
-                    params!["session", "lineage", size],
-                    |r| r.get(0),
+                    params!["session", "lineage", sql_i64(size)?],
+                    |r| read_u64(r, 0),
                 )?;
                 let scan = started.elapsed();
                 assert_eq!(scanned, 3);
                 let held: u64 = tx.tx.query_row(
                     "SELECT count(*) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2",
                     params!["session", "lineage"],
-                    |r| r.get(0),
+                    |r| read_u64(r, 0),
                 )?;
                 assert_eq!(held, size, "the line holds every entry");
                 eprintln!(

@@ -12,6 +12,7 @@
 //! store.
 use super::*;
 use crate::runner::step_events::RecordedStep;
+use crate::sqlite_integer::read_optional_u64;
 use cortexkit_role_llm_runner::usage::SessionUsage;
 
 pub(crate) const NAMESPACE: &str = "runner_session_usage";
@@ -207,7 +208,7 @@ impl Tx<'_> {
             .query_row(
                 "SELECT json_extract(views, '$.applied.version') FROM runner_compaction_session WHERE session_ref=?1",
                 [self.session_ref],
-                |row| row.get(0),
+                |row| read_optional_u64(row, 0),
             )
             .optional()?
             .flatten();

@@ -871,13 +871,14 @@ pub fn pending_stops(root: &Path, name: &str) -> Result<usize, HarnessError> {
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(error)?;
-    connection
+    let count: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM harness_runner_deferred_interrupts WHERE session_ref=?1",
             [reference],
             |row| row.get(0),
         )
-        .map_err(error)
+        .map_err(error)?;
+    usize::try_from(count).map_err(error)
 }
 
 pub fn tool_call_record(root: &Path, name: &str, key: &str) -> Result<Value, HarnessError> {
@@ -892,12 +893,17 @@ pub fn tool_call_record(root: &Path, name: &str, key: &str) -> Result<Value, Har
             "SELECT incarnation,provider_key,state,dispatches,changed_at FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
             [&reference, key],
             |row| {
+                let unsigned = |column| {
+                    let value: i64 = row.get(column)?;
+                    u64::try_from(value)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+                };
                 Ok(json!({
                     "incarnation":row.get::<_, String>(0)?,
                     "provider_key":row.get::<_, String>(1)?,
                     "state":row.get::<_, String>(2)?,
-                    "dispatches":row.get::<_, u64>(3)?,
-                    "changed_at":row.get::<_, u64>(4)?,
+                    "dispatches":unsigned(3)?,
+                    "changed_at":unsigned(4)?,
                 }))
             },
         )
@@ -922,13 +928,14 @@ pub fn recovery_snapshot(root: &Path, name: &str) -> Result<Value, HarnessError>
             .collect::<Result<Vec<_>, _>>()
             .map_err(error)
     };
-    let events: usize = connection
+    let events: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM harness_runner_event WHERE session_ref=?1",
             [&reference],
             |row| row.get(0),
         )
         .map_err(error)?;
+    let events = usize::try_from(events).map_err(error)?;
     Ok(
         json!({"session":rows("harness_runner_session")?,"sends":rows("harness_runner_send")?,"runs":rows("harness_runner_run")?,"events":events}),
     )
@@ -1166,6 +1173,8 @@ pub fn stored_controls(
     let sub = cursor["sub_index"]
         .as_u64()
         .ok_or_else(|| error("saved cursor has no sub_index"))?;
+    let wal = i64::try_from(wal).map_err(error)?;
+    let sub = i64::try_from(sub).map_err(error)?;
     let connection = Connection::open_with_flags(
         root.join("data/cortexkit/thalamus-harness/store.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,

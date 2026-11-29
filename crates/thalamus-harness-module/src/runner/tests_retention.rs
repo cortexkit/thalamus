@@ -1,6 +1,7 @@
 //! Retiring a session's lifetime, and which runners take a send's `retention`.
 use super::*;
 use crate::runner::stand_in::{fixture, owner};
+use crate::sqlite_integer::read_u64;
 
 #[path = "tests_retention/withdrawals.rs"]
 mod withdrawals;
@@ -474,7 +475,7 @@ async fn retiring_a_session_erases_refusals_report_acks_and_deferred_interrupts(
             .query_row(
                 &format!("SELECT COUNT(*) FROM {table} WHERE session_ref=?1"),
                 [&reference],
-                |r| r.get(0),
+                |r| read_u64(r, 0),
             )
             .unwrap();
         assert_eq!(left, 0, "retired session rows remain in {table}");

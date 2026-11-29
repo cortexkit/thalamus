@@ -8,6 +8,7 @@
 //! after a transaction that appended events has committed. A subscription waits on it
 //! instead of polling the store, so an idle session costs no reads at all.
 use super::{Cursor, Error};
+use crate::sqlite_integer::read_u64;
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Serialize};
@@ -1453,7 +1454,7 @@ impl Store {
         // here, so no status or result read ever sees entries without their summaries.
         let stale: Vec<(String, String, u64)> = store.with_conn(|conn| {
             let mut query = conn.prepare("SELECT session_ref, lineage, entry_count FROM harness_runner_lineage l WHERE entry_count>0 AND projection_through IS NOT entry_count AND (EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=l.session_ref AND w.lineage=l.lineage) OR NOT EXISTS(SELECT 1 FROM harness_runner_session s WHERE s.session_ref=l.session_ref))")?;
-            let stale = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
+            let stale = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, read_u64(r, 2)?)))?.collect();
             stale
         })?;
         for (session_ref, lineage, count) in stale {
@@ -2306,8 +2307,8 @@ impl Store {
             c.query_row(LINEAGE_START, [session_ref, lineage], |row| {
                 Ok(Cursor {
                     epoch: self.epoch(),
-                    wal_seq: row.get::<_, u64>(0)?,
-                    sub_index: row.get::<_, u64>(1)?,
+                    wal_seq: read_u64(row, 0)?,
+                    sub_index: read_u64(row, 1)?,
                     session: Some(Cursor::session_of(session_ref)),
                 })
             })

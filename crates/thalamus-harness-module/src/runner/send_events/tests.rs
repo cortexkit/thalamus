@@ -5,6 +5,7 @@ use crate::runner::{
     Delivered, NotDelivered, SessionRecord,
 };
 use crate::session_events::{Bus, Notice};
+use crate::sqlite_integer::read_u64;
 use serde_json::Value;
 use std::sync::Mutex;
 use thalamus_harness::{
@@ -317,7 +318,7 @@ async fn send_state_reserved_sender_without_reader_gets_notices() {
                 c.query_row(
                     "SELECT count(*) FROM harness_send_notice_position",
                     [],
-                    |r| r.get(0),
+                    |r| read_u64(r, 0),
                 )
             })
             .unwrap();
@@ -441,7 +442,7 @@ async fn send_state_receipt_only_change_wakes_active_send_and_rollback_is_silent
         drop(notification);
         assert_eq!(
             tx.query_row("SELECT count(*) FROM harness_fact_outbox", [], |r| r
-                .get::<_, u64>(0))?,
+                .get::<_, i64>(0))?,
             2
         );
         Err(rusqlite::Error::InvalidQuery)
@@ -572,7 +573,7 @@ async fn send_state_retirement_erases_positions_and_late_receipts_cannot_recreat
             .with_read(|c| c.query_row(
                 "SELECT count(*) FROM harness_send_notice_position WHERE session_ref=?1",
                 [&s.session],
-                |r| r.get::<_, u64>(0)
+                |r| read_u64(r, 0)
             ))
             .unwrap(),
         0
@@ -582,7 +583,7 @@ async fn send_state_retirement_erases_positions_and_late_receipts_cannot_recreat
             .with_read(|c| c.query_row(
                 "SELECT count(*) FROM harness_send_notice_sequence WHERE session_ref=?1",
                 [&s.session],
-                |r| r.get::<_, u64>(0)
+                |r| read_u64(r, 0)
             ))
             .unwrap(),
         0
@@ -622,7 +623,7 @@ async fn send_state_retirement_erases_positions_and_late_receipts_cannot_recreat
             .with_read(|c| c.query_row(
                 "SELECT count(*) FROM harness_send_notice_position WHERE session_ref=?1",
                 [&s.session],
-                |r| r.get::<_, u64>(0)
+                |r| read_u64(r, 0)
             ))
             .unwrap(),
         0
