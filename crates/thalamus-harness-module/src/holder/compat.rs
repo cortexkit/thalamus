@@ -228,6 +228,8 @@ pub struct Compat {
     pub judged: JudgedHosts,
     /// Carried holders whose vault relay capability could not be recovered.
     relay_missing: Arc<Mutex<BTreeSet<String>>>,
+    /// Set when this start's vault relay didn't open ([`Self::relay_unavailable`]).
+    relay_unavailable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for Compat {
@@ -263,7 +265,22 @@ impl Compat {
             silent: SilentHolders::default(),
             judged: JudgedHosts::default(),
             relay_missing: Arc::default(),
+            relay_unavailable: Arc::default(),
         }
+    }
+
+    /// This start's vault relay didn't open, so a host launched now gets no relay
+    /// capability either. Draining and replacing a carried host for a missing capability
+    /// would only end its runs and launch it again without one, so every relay drain noted
+    /// so far is dropped and none is noted after this. The next start whose relay opens
+    /// notes them again from the holder records.
+    pub(crate) fn relay_unavailable(&self) {
+        // The flag is set under the set's lock, so a note racing this call either lands
+        // before the clear or sees the flag.
+        let mut missing = self.relay_missing.lock().unwrap_or_else(|p| p.into_inner());
+        self.relay_unavailable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        missing.clear();
     }
 
     pub(crate) fn expects_relay(&self, record: &HolderRecord) -> bool {
@@ -289,11 +306,15 @@ impl Compat {
     }
 
     pub(crate) fn note_missing_relay(&self, record: &HolderRecord) {
-        if self.expects_relay(record) {
-            self.relay_missing
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(SilentHolders::key(record));
+        if !self.expects_relay(record) {
+            return;
+        }
+        let mut missing = self.relay_missing.lock().unwrap_or_else(|p| p.into_inner());
+        if !self
+            .relay_unavailable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            missing.insert(SilentHolders::key(record));
         }
     }
 

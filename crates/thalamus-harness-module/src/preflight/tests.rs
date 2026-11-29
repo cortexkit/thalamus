@@ -303,6 +303,12 @@ async fn preflight_drains_a_relay_host_without_its_own_saved_capability() {
             assert!(
                 matches!(compat.verdict(&held), Verdict::Drain(reason) if reason.contains("vault relay"))
             );
+            // When this start's relay didn't open, a replacement would launch without a
+            // capability too: the host is adopted as it is, also when it is judged again.
+            compat.relay_unavailable();
+            assert_eq!(compat.verdict(&held), Verdict::Adopt);
+            note_verdict(&held, &compat, &snapshot);
+            assert_eq!(compat.verdict(&held), Verdict::Adopt);
         }
     }
 }

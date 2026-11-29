@@ -1300,6 +1300,9 @@ async fn run_inner(
                         &health,
                     )
                     .await;
+                    if vault_relay.relay.is_none() {
+                        compat.relay_unavailable();
+                    }
                     // A configured Pi host's attach endpoint and the heads it starts, which reach
                     // the vault through the relay while it is on. If the endpoint can't start, only
                     // Pi heads are lost: every other host's sessions keep being served.
