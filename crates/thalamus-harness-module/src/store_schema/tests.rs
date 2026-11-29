@@ -7,7 +7,7 @@ use crate::{preflight, tests, wire};
 
 const BASELINE: &str = include_str!("../../test-vectors/store-schema-baseline.sql");
 const OLD_VERSION: &str =
-    "run Thalamus build d298bf681 first; harness_ledger is at version 4, expected 5";
+    "run Thalamus build fed625f31 first; harness_ledger is at version 4, expected 5";
 
 fn from_squash_point(path: &Path) -> Connection {
     let conn = Connection::open(path).unwrap();
@@ -194,5 +194,5 @@ fn a_partial_old_chain_set_is_refused_even_with_a_new_chain() {
     let error = wire::open_ledger(&hello)
         .err()
         .expect("opened a partial old store");
-    assert_eq!(error.to_string(), "start refused by its compatibility preflight: store_before_squash_point: run Thalamus build d298bf681 first; runner_window is missing (expected version 3)");
+    assert_eq!(error.to_string(), "start refused by its compatibility preflight: store_before_squash_point: run Thalamus build fed625f31 first; runner_window is missing (expected version 3)");
 }

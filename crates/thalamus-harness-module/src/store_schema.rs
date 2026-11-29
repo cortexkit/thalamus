@@ -56,7 +56,7 @@ pub(crate) fn check_floor(recorded: impl Fn(&str) -> Option<u64>) -> Result<(), 
         return Ok(());
     }
     Err(format!(
-        "run Thalamus build d298bf681 first; {}",
+        "run Thalamus build fed625f31 first; {}",
         problems.join("; ")
     ))
 }

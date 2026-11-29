@@ -157,7 +157,7 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
     assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
     assert_eq!(
         String::from_utf8(rejected.stderr).unwrap(),
-        "ck-thalamus-harness restore-install: refused: store_before_squash_point: run Thalamus build d298bf681 first; harness_ledger is at version 4, expected 5\n"
+        "ck-thalamus-harness restore-install: refused: store_before_squash_point: run Thalamus build fed625f31 first; harness_ledger is at version 4, expected 5\n"
     );
     assert!(!target.exists());
     {

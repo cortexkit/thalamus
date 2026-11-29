@@ -73,9 +73,10 @@ versions as JSON, without opening a store.
 | `thalamus_high_water` | `thalamus-high-water` | [Restore marker, counters, floors and repair records](../crates/thalamus-high-water/src/schema.sql) |
 | `thalamus` | `thalamus-harness-module` | [Other runner, compaction, event and module state](../crates/thalamus-harness-module/src/store_schema.sql) |
 
-Version 1 reproduces the schema of the pre-squash build `d298bf681`. An existing
-store that records any of that build's 59 chains must record all of them at exactly
-that build's versions. Otherwise, startup and `restore-install` refuse with
+Version 1 reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
+through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
+existing store that records any of those 59 chains must record all of them at exactly
+those versions. Otherwise, startup and `restore-install` refuse with
 `store_before_squash_point`: run the squash-point build first. The squash leaves
 those records and the existing schema intact. A fresh install records only the three
 new chains; a start interrupted while applying them can finish on restart. The
