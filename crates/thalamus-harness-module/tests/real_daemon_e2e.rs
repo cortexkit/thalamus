@@ -115,7 +115,13 @@ async fn route_open(
                 let error: Value = serde_json::from_slice(&body).map_err(|error| {
                     format!("invalid route.open Error body ({error}); {last_reply}")
                 })?;
-                if error["code"] != "target_unavailable" {
+                // The daemon answers `module_warming` while the module it supervises has
+                // not registered yet (a start under load), and `target_unavailable` while
+                // the module has no forwarding connection; both clear on their own.
+                if !matches!(
+                    error["code"].as_str(),
+                    Some("target_unavailable" | "module_warming")
+                ) {
                     return Err(format!("route.open failed; last reply: {last_reply}"));
                 }
             }
@@ -437,6 +443,14 @@ mod route_open_retry_tests {
             (
                 FrameType::Error,
                 json!({
+                    "code": "module_warming",
+                    "message": "module_id 'thalamus-harness' is supervised but not available",
+                    "detail": {"expected_back": true, "state": "running"},
+                }),
+            ),
+            (
+                FrameType::Error,
+                json!({
                     "code": "target_unavailable",
                     "message": "module has no live forwarding connection",
                 }),
@@ -460,7 +474,7 @@ mod route_open_retry_tests {
 
         assert_eq!(route["route_channel"], 12);
         assert_eq!(route["route_epoch"], 3);
-        assert_eq!(server.await.unwrap(), 2, "route.open was not retried once");
+        assert_eq!(server.await.unwrap(), 3, "route.open was not retried twice");
     }
 
     #[tokio::test]
