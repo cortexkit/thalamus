@@ -34,27 +34,19 @@ mod tests {
     #[tokio::test]
     async fn windows_claude_stdio_uses_pipes_and_stdin_close_stops_its_job() {
         let dir = tempfile::tempdir().unwrap();
-        let mut env = super::super::environment(dir.path());
-        env.insert("THALAMUS_TEST_PIPE".into(), "probe".into());
-        let executable = Path::new(&env["SystemRoot"]).join(r"System32\cmd.exe");
-        let (child, mut stdin, stdout) = spawn(
-            &executable,
-            [
-                "/d",
-                "/q",
-                "/c",
-                "set /p THALAMUS_TEST_PIPE= & set THALAMUS_TEST_PIPE & set /p done=",
-            ],
-            dir.path(),
-            env,
-            |_| Ok(()),
-        )
-        .unwrap();
-        stdin.write_all(b"from-thalamus\r\n").await.unwrap();
+        let env = super::super::environment(dir.path());
+        // Match every line directly so no shell interprets the input or arguments.
+        let executable = Path::new(&env["SystemRoot"]).join(r"System32\findstr.exe");
+        let (child, mut stdin, stdout) =
+            spawn(&executable, ["^"], dir.path(), env, |_| Ok(())).unwrap();
+        stdin
+            .write_all(b"THALAMUS_TEST_PIPE=from-thalamus\r\n")
+            .await
+            .unwrap();
         stdin.flush().await.unwrap();
         let mut lines = tokio::io::BufReader::new(stdout).lines();
         let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
-        // Stop even if cmd.exe didn't echo, so no pipe reader is left blocked.
+        // Stop even if findstr didn't echo, so no pipe reader is left blocked.
         child.stop(move || drop(stdin)).await.unwrap();
         assert_eq!(
             line.unwrap().unwrap().as_deref(),
