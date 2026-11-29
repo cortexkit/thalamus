@@ -112,7 +112,7 @@ async fn upload_sweep_expires_unreferenced_uploads_but_preserves_accepted_sends(
     )
     .await
     .unwrap();
-    let cutoff = f.runner.now() - 24 * 60 * 60 * 1000;
+    let cutoff = i64::try_from(f.runner.now() - 24 * 60 * 60 * 1000).unwrap();
     f.store.with_conn(|db| {
         db.execute("UPDATE harness_runner_upload SET committed_at=?4 WHERE session_ref=?1 AND upload_id IN (?2,?3)",
             rusqlite::params![key, orphan, used, cutoff])
@@ -129,7 +129,7 @@ async fn upload_sweep_expires_unreferenced_uploads_but_preserves_accepted_sends(
             .unwrap();
         assert_eq!(result["state"], status, "{result}");
     }
-    let chunks: u64 = f.store.with_conn(|db| db.query_row(
+    let chunks: i64 = f.store.with_conn(|db| db.query_row(
         "SELECT count(*) FROM harness_runner_upload_chunk WHERE session_ref=?1 AND upload_id=?2", rusqlite::params![key,orphan], |row| row.get(0))).unwrap();
     assert_eq!(chunks, 0);
 }

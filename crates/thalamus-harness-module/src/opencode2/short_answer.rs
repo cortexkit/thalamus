@@ -381,7 +381,10 @@ mod tests {
             offered["install"] = json!(true);
             offered
         };
-        assert_eq!(differs(held(), offered_unplanned, None), Differs::PlanOffered);
+        assert_eq!(
+            differs(held(), offered_unplanned, None),
+            Differs::PlanOffered
+        );
         let mut offered = surface();
         offered["install"] = json!(true);
         assert_eq!(differs(held(), offered, Some(&plan)), Differs::PlanOffered);
@@ -533,7 +536,10 @@ mod tests {
             let mut full = unplanned(reaching.clone());
             answered(&held, &mut full, None);
             assert_eq!(full["held"], json!({"same": false, "why": "tail_edited"}));
-            assert_eq!(full["ride_plan"], reaching, "an answer in full keeps its rides");
+            assert_eq!(
+                full["ride_plan"], reaching,
+                "an answer in full keeps its rides"
+            );
             assert_eq!(full["system_text"], "text");
         }
         let with = |member: &str, value: Value| {
@@ -544,9 +550,15 @@ mod tests {
         let why = |held: Value| tail(&held, &unplanned(earlier.clone()), None).unwrap_err();
         assert_eq!(why(with("generation", json!(3))), Differs::PlanChanged);
         assert_eq!(why(with("generation", Value::Null)), Differs::PlanChanged);
-        assert_eq!(why(with("through", Value::Null)), Differs::ThroughNotPlanned);
+        assert_eq!(
+            why(with("through", Value::Null)),
+            Differs::ThroughNotPlanned
+        );
         assert_eq!(why(with("tail", Value::Null)), Differs::TailEdited);
-        assert_eq!(why(with("tail", json!([{"tags": []}]))), Differs::TailEdited);
+        assert_eq!(
+            why(with("tail", json!([{"tags": []}]))),
+            Differs::TailEdited
+        );
     }
 
     #[test]

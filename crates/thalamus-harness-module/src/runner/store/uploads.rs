@@ -160,7 +160,7 @@ impl Tx<'_> {
             "SELECT count(*), coalesce(sum(size),0) FROM harness_runner_upload
              WHERE session_ref=?1 AND gone=0",
             [self.session_ref],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
         )?;
         if count >= SESSION_UPLOAD_COUNT
             || bytes.saturating_add(request.bytes) > SESSION_UPLOAD_BYTES
@@ -182,8 +182,10 @@ impl Tx<'_> {
                  WHERE d.session_ref=u.session_ref AND d.sha256=u.sha256 AND d.upload_id=u.upload_id)
              LIMIT ?3",
         )?;
-        let ids =
-            statement.query_map(params![self.session_ref, cutoff, limit], |row| row.get(0))?;
+        let ids = statement.query_map(
+            params![self.session_ref, sql_i64(cutoff)?, sql_i64(limit)?],
+            |row| row.get(0),
+        )?;
         ids.collect()
     }
 
