@@ -1726,6 +1726,32 @@ impl Runner {
             .as_ref()
             .map(super::session_change::identity_without_effort)
             .transpose()?;
+        // Starting an existing copy attaches to its native content. A fresh head
+        // has no copy locator and keeps the host's default placement.
+        let server = if head.is_some() {
+            self.store
+                .snapshot(session_ref, |tx| tx.scenario_copy_content())?
+                .filter(|content| content.harness() == binding.harness())
+                .and_then(|content| content.server().map(str::to_owned))
+        } else {
+            None
+        };
+        let open_id = launch_id(session_ref, lineage_no, 0);
+        // A host can check a new session's project folder before admission asks that
+        // folder for its model catalog.
+        if let Some(check) = folder.as_deref().and_then(|project_root| {
+            selected_host.check_new_session_project_root(
+                project_root,
+                head.as_ref(),
+                &open_id,
+                server.as_deref(),
+                binding.stamp.as_ref(),
+            )
+        }) {
+            self.session_io_host(session_ref, guard, check)
+                .await?
+                .map_err(|reply| launch_refusal(reply, &[]))?;
+        }
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
             Some(plan) => {
@@ -1900,17 +1926,8 @@ impl Runner {
                 .into(),
             scope,
             native_id: head.clone(),
-            // Starting an existing copy attaches to its native content. A fresh
-            // head start has no copy locator and keeps the host's default placement.
-            server: if head.is_some() {
-                self.store
-                    .snapshot(session_ref, |tx| tx.scenario_copy_content())?
-                    .filter(|content| content.harness() == binding.harness())
-                    .and_then(|content| content.server().map(str::to_owned))
-            } else {
-                None
-            },
-            open_id: launch_id(session_ref, lineage_no, 0),
+            server,
+            open_id,
             no_tools: limits.no_tools,
             submit: None,
             agent,

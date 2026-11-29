@@ -201,6 +201,56 @@ fn hit(trace: &[String], method: &str, native: &str, suffix: &str) -> bool {
 }
 
 #[tokio::test]
+async fn only_new_opencode2_sessions_refuse_a_missing_project_root() {
+    let mut rig = Rig::new(false);
+    rig.runner = runner(&rig);
+    let server = serve_answering(&rig.host, MODEL, |request| {
+        (request.starts_with("GET /api/session/ses_")
+            && !request.starts_with("GET /api/session/ses_already_hosted "))
+        .then_some((404, Value::Null))
+    })
+    .await;
+    let project = rig.root.join("missing-project");
+
+    for (id, host_start) in [("ses_new_head", true), ("ses_first_send", false)] {
+        let mut binding = binding(&rig, id, ScopeKind::Head);
+        binding.set_folder(&project);
+        let refusal = if host_start {
+            call(
+                &rig,
+                &binding,
+                "harness.host_start",
+                json!({"send_id":id, "model":{"provider":"anthropic", "model":MODEL}, "plan":plan()}),
+            )
+            .await
+        } else {
+            send(&rig, &binding, id, true).await
+        }
+        .expect_err("a new session needs an existing project folder");
+        assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"field":"scope", "problem":"workdir_missing"}))
+        );
+    }
+
+    let mut existing = binding(&rig, "ses_already_hosted", ScopeKind::Head);
+    existing.set_folder(&project);
+    let started = call(
+        &rig,
+        &existing,
+        "harness.host_start",
+        json!({"send_id":"existing", "model":{"provider":"anthropic", "model":MODEL}, "plan":plan()}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["started"], true, "{started}");
+    assert!(!asked(&server)
+        .iter()
+        .any(|line| line.starts_with("POST /api/session ")));
+}
+
+#[tokio::test]
 async fn worker_server_places_only_stamped_non_head_sends() {
     let mut rig = Rig::new(true);
     rig.runner = runner(&rig);

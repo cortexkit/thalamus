@@ -139,10 +139,11 @@ impl Opencode2Host {
 
     pub(super) fn launch_server(
         &self,
-        launch: &Launch,
+        server: Option<&str>,
+        native_id: Option<&NativeSessionId>,
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<&Self, Value> {
-        if let Some(key) = launch.server.as_deref() {
+        if let Some(key) = server {
             return self
                 .alternate_server(key)
                 .map(|alternate| alternate.map_or(self, |workers| workers.server.as_ref()))
@@ -151,7 +152,7 @@ impl Opencode2Host {
         // `harness.host_start` supplies a native id. It always opens on heads,
         // regardless of the stamp. Only first sends use the stamp for placement.
         if self.config.worker_server
-            && launch.native_id.is_none()
+            && native_id.is_none()
             && stamp.is_some_and(|stamp| stamp.kind != subc_protocol::scope::ScopeKind::Head)
         {
             return self
@@ -165,19 +166,24 @@ impl Opencode2Host {
         Ok(self)
     }
 
+    pub(super) fn launch_native_id(
+        native_id: Option<&NativeSessionId>,
+        open_id: &uuid::Uuid,
+    ) -> NativeSessionId {
+        // A head keeps the id its owner chose; any other session gets an id derived
+        // from its launch so a retried launch finds the same session.
+        native_id
+            .cloned()
+            .unwrap_or_else(|| NativeSessionId(session_id(open_id)))
+    }
+
     pub(super) async fn launch_session(
         &self,
         key: &str,
         launch: &Launch,
     ) -> Result<Launched, Value> {
         let client = self.client().await?;
-        // A session started for a head (`harness.host_start`) keeps the id its owner
-        // chose; any other gets one derived from its launch, so a retried launch finds it.
-        // Either way a session the server doesn't hold yet is created under that id.
-        let native = launch
-            .native_id
-            .clone()
-            .unwrap_or_else(|| NativeSessionId(session_id(&launch.open_id)));
+        let native = Self::launch_native_id(launch.native_id.as_ref(), &launch.open_id);
         let existing = client
             .session(&native.0)
             .await
@@ -186,6 +192,7 @@ impl Opencode2Host {
         let created = existing.is_none();
         match existing {
             None => {
+                canonicalize_project_root(&launch.project_root)?;
                 client
                     .create_session(&native.0, &launch.project_root, model)
                     .await

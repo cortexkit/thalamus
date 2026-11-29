@@ -27,7 +27,8 @@ use super::stream::{self, Event, Progress};
 use super::{billing, gateway, mcp, tool_names};
 use crate::management::SharedLedger;
 use crate::runner::host::{
-    Host, HostState, Launch, Launched, SteerHandoff, TurnEnding, UntakenSteers,
+    canonicalize_project_root, Host, HostState, Launch, Launched, SteerHandoff, TurnEnding,
+    UntakenSteers,
 };
 use crate::runner::store::harness_content::ContentLocator;
 use crate::runner::Runner;
@@ -4532,8 +4533,7 @@ impl Host for ClaudeCodeHost {
             .as_ref()
             .map(|model| model.id.clone())
             .ok_or_else(|| refusal("model_required", "a Claude Code session needs a model"))?;
-        let project = std::fs::canonicalize(&launch.project_root)
-            .map_err(|error| refusal("project_root_missing", error))?;
+        let project = canonicalize_project_root(&launch.project_root)?;
         let folder = self.folder.join("sessions").join(id.to_string());
         let created = !folder.exists();
         if created {

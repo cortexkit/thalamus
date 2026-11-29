@@ -2509,6 +2509,78 @@ async fn real_opencode2_head_starts_without_a_turn_and_takes_its_first_send() {
     rig.running.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_start_requires_an_existing_project_root() {
+    let rig = Rig::start("real-opencode2-missing-project").await;
+    let id = "ses_missingproject001";
+    let binding = rig.binding(id);
+    let project = binding.project_root().unwrap();
+    std::fs::remove_dir(project).unwrap();
+    let start = json!({"send_id":"start-1", "plan":plan(&["prefrontal-core"]), "model":model()});
+    let body = json!({"method":"harness.host_start", "params":start}).to_string();
+    let refusal = Box::pin(rig.runner.dispatch(&binding, body.as_bytes()))
+        .await
+        .expect_err("a start in a missing project folder must be refused");
+    assert_eq!(refusal.code, "invalid_params");
+    assert_eq!(
+        refusal.message,
+        "the folder the route's scope names doesn't exist"
+    );
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"field":"scope", "problem":"workdir_missing"}))
+    );
+    assert!(rig
+        .runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .is_none());
+    let on_server = || server_api(&rig, "GET", &format!("/api/session/{id}"), None)["data"].clone();
+    assert!(
+        on_server().is_null(),
+        "the refused session exists on the server"
+    );
+
+    std::fs::create_dir(project).unwrap();
+    let started = rig
+        .call(&binding, "harness.host_start", start.clone())
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    assert_eq!(on_server()["id"], id);
+
+    // Use the same project so its model catalog was read before the folder was removed.
+    let existing_id = "ses_existingproject001";
+    let mut existing = binding.clone();
+    existing.identity = BindIdentity::new(crate::opencode2::HARNESS, existing_id);
+    let seeded = server_api(
+        &rig,
+        "POST",
+        "/api/session",
+        Some(&json!({"id":existing_id, "location":{"directory":project},
+            "model":{"providerID":"probe", "id":"probe"}})),
+    );
+    assert_eq!(seeded["data"]["id"], existing_id, "{seeded}");
+    let reference = existing.session_ref().unwrap();
+    assert!(rig.runner.session(&reference).unwrap().is_none());
+    std::fs::remove_dir_all(project).unwrap();
+    let attached = rig.call(&existing, "harness.host_start", start).await;
+    assert_eq!(attached["started"], true, "{attached}");
+    let adoption = rig
+        .call(
+            &existing,
+            "session.adopt",
+            json!({"send_id":"adopt-1", "plan":plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(
+        adoption["applied_plan_digest"],
+        attached["applied_plan_digest"]
+    );
+    assert_eq!(native_of(&rig, &existing), existing_id);
+    rig.running.shutdown().await;
+}
+
 /// A start refused after the shared server created the head's session (a refusal decided
 /// once host work began) deletes that session: neither the runner nor the server holds
 /// it, and the next start of the same session creates it afresh. A session the server

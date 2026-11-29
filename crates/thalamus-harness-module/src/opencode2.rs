@@ -18,8 +18,9 @@ use crate::{
     runner::{
         export::ExportFile,
         host::{
-            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, StandbyBind,
-            StandbyCheck, StandbySession, SteerHandoff,
+            canonicalize_project_root, ExportCount, ExportError, Host, HostExport, HostState,
+            Launch, Launched, ProjectRootCheck, StandbyBind, StandbyCheck, StandbySession,
+            SteerHandoff,
         },
         store::harness_content::ContentLocator,
     },
@@ -3811,13 +3812,41 @@ impl Host for Opencode2Host {
             .map(|(context, output)| (context, Some(output))))
     }
 
+    fn check_new_session_project_root<'a>(
+        &'a self,
+        project_root: &str,
+        native_id: Option<&NativeSessionId>,
+        open_id: &uuid::Uuid,
+        server: Option<&str>,
+        stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Option<ProjectRootCheck<'a>> {
+        let missing = canonicalize_project_root(project_root).err()?;
+        let server = self.launch_server(server, native_id, stamp);
+        let native = Self::launch_native_id(native_id, open_id);
+        Some(Box::pin(async move {
+            let server = server?;
+            let _activity = server.activity();
+            let existing = server
+                .client()
+                .await?
+                .session(&native.0)
+                .await
+                .map_err(|error| refusal("host_unavailable", error))?;
+            if existing.is_none() {
+                return Err(missing);
+            }
+            Ok(())
+        }))
+    }
+
     async fn launch(
         &self,
         key: &str,
         launch: &Launch,
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
-        let server = self.launch_server(launch, stamp)?;
+        let server =
+            self.launch_server(launch.server.as_deref(), launch.native_id.as_ref(), stamp)?;
         let _activity = server.activity();
         if server.role == ServerRole::Workers && launch.server.is_none() {
             server.check_admission_model(launch).await?;

@@ -122,6 +122,14 @@ pub struct Launch {
     pub open_surface: Option<OpenSurface>,
 }
 
+/// Resolve the project root or return `project_root_missing` so the runner can
+/// report an invalid scope to the caller.
+pub(crate) fn canonicalize_project_root(project_root: &str) -> Result<std::path::PathBuf, Value> {
+    std::fs::canonicalize(project_root).map_err(|error| {
+        serde_json::json!({"ok": false, "error": "project_root_missing", "message": error.to_string()})
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpenSurface {
     pub generation: u64,
@@ -341,6 +349,10 @@ pub enum ExportError {
 /// refusal, never "unsupported model", because asking again shortly gets the real answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelsUnknown;
+
+pub type ProjectRootCheck<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Value>> + Send + 'a>>;
+
 #[async_trait]
 pub trait Host: Send + Sync {
     /// An alternate instance of this host serving the recorded content. A host
@@ -375,6 +387,19 @@ pub trait Host: Send + Sync {
     /// A private process supervisor can own idle parking instead of the runner's timer.
     fn supervises_idle_parking(&self) -> bool {
         false
+    }
+
+    /// Check a new session's project folder before admission uses it for model lookup.
+    /// Return a future only if host I/O is needed to decide whether the folder is required.
+    fn check_new_session_project_root<'a>(
+        &'a self,
+        _project_root: &str,
+        _native_id: Option<&NativeSessionId>,
+        _open_id: &uuid::Uuid,
+        _server: Option<&str>,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Option<ProjectRootCheck<'a>> {
+        None
     }
 
     /// A cold private host may need to start before it can validate a named model.
