@@ -609,50 +609,28 @@ impl Tx<'_> {
 
 #[cfg(test)]
 mod tests {
-    /// A store that applied the window storage's first version before it gained the
-    /// unattributed-entry and origin indexes gets them when it opens, and a query naming
-    /// one runs there. Without them every observation pass on that store failed with
-    /// "no such index".
+    /// The entry queries name these indexes, so they must exist on a fresh store.
     #[test]
-    fn a_store_from_before_the_entry_indexes_gets_them_at_open() {
-        use thalamus_harness::ledger::llm_runner as ledger;
-        const ADDED: [&str; 3] = [
+    fn a_fresh_store_has_the_entry_indexes() {
+        const INDEXES: [&str; 3] = [
             "harness_runner_entry_origin_order",
             "harness_runner_unowned_mid",
             "harness_runner_unowned_parent",
         ];
         let dir = tempfile::tempdir().unwrap();
         let (db, _) = crate::tests::open(&dir.path().join("store.db"));
-        ledger::enable(&db).unwrap();
-        // The window storage's first three versions as such a store applied them: the
-        // first without the three indexes.
-        let first: String = ledger::WINDOW_MIGRATIONS[0]
-            .statements
-            .lines()
-            .filter(|line| !ADDED.iter().any(|name| line.contains(name)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut shipped = ledger::WINDOW_MIGRATIONS.to_vec();
-        shipped[0].statements = Box::leak(first.into_boxed_str());
-        db.migrate(ledger::WINDOW_NAMESPACE, &shipped).unwrap();
         let present = |db: &cortexkit_store::SqliteStore| -> Vec<String> {
             db.with_read(|conn| {
                 let mut statement = conn.prepare(
                     "SELECT name FROM sqlite_master WHERE type='index' AND name IN (?1,?2,?3) ORDER BY name",
                 )?;
                 let rows = statement
-                    .query_map(rusqlite::params![ADDED[0], ADDED[1], ADDED[2]], |row| row.get(0))?;
+                    .query_map(rusqlite::params![INDEXES[0], INDEXES[1], INDEXES[2]], |row| row.get(0))?;
                 rows.collect()
             })
             .unwrap()
         };
-        assert!(
-            present(&db).is_empty(),
-            "the old first version created the indexes"
-        );
-        let opened = super::super::Store::open(db.clone()).unwrap();
-        drop(opened);
-        assert_eq!(present(&db), ADDED);
+        assert_eq!(present(&db), INDEXES);
         db.with_read(|conn| conn.prepare(&super::unowned_answer_sql()).map(drop))
             .unwrap();
     }
@@ -664,12 +642,6 @@ mod tests {
     fn the_newest_user_of_a_run_is_found_through_the_run_index() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = crate::tests::open(&dir.path().join("store.db"));
-        store
-            .migrate(
-                thalamus_harness::ledger::llm_runner::NAMESPACE,
-                thalamus_harness::ledger::llm_runner::MIGRATIONS,
-            )
-            .unwrap();
         let plan: Vec<String> = store
             .with_read(|conn| {
                 let mut statement =
@@ -696,32 +668,6 @@ mod tests {
     fn per_turn_entry_reads_use_their_indexes() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = crate::tests::open(&dir.path().join("store.db"));
-        use thalamus_harness::ledger;
-        for (namespace, migrations) in [
-            (ledger::HARNESS_LEDGER_NAMESPACE, ledger::MIGRATIONS),
-            (
-                ledger::DELIVERY_MESSAGE_NAMESPACE,
-                ledger::DELIVERY_MESSAGE_MIGRATIONS,
-            ),
-            (
-                ledger::DELIVERY_HANDED_NAMESPACE,
-                ledger::DELIVERY_HANDED_MIGRATIONS,
-            ),
-            (
-                ledger::LATE_RESULTS_NAMESPACE,
-                ledger::LATE_RESULTS_MIGRATIONS,
-            ),
-            (
-                ledger::llm_runner::NAMESPACE,
-                ledger::llm_runner::MIGRATIONS,
-            ),
-            (
-                ledger::llm_runner::WINDOW_NAMESPACE,
-                ledger::llm_runner::WINDOW_MIGRATIONS,
-            ),
-        ] {
-            store.migrate(namespace, migrations).unwrap();
-        }
         for (name, sql, expected) in [
             (
                 "a run's newest assistant entry",

@@ -1,6 +1,6 @@
 //! A caller-provided leased SQLite store, immutable deliveries and their receipts.
 //!
-//! Schema versions 1 and 2 created `harness_outbox` and `harness_callback_refusal`, a
+//! `harness_outbox` and `harness_callback_refusal` were a
 //! callback outbox drained to an outside receiver. Nothing receives those callbacks any
 //! more, so the ledger neither writes nor reads them; the tables stay so that the
 //! schema, and a rollback build that still reads them, are unchanged. A caller that
@@ -12,55 +12,26 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-pub mod delete;
-pub mod llm_runner;
-pub mod open;
+pub const HARNESS_LEDGER_NAMESPACE: &str = "thalamus_ledger";
+pub const MIGRATION_VERSION: u32 = 1;
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: MIGRATION_VERSION,
+    statements: include_str!("schema.sql"),
+}];
 
-pub const HARNESS_LEDGER_NAMESPACE: &str = "harness_ledger";
-/// The index of deliveries by the message each wrote (`harness_delivery_message`), so a
-/// runner finds which of a window's messages a send wrote without reading every send of
-/// the session. Its own namespace, so a build without it still opens the store.
-pub const DELIVERY_MESSAGE_NAMESPACE: &str = "harness_delivery_message";
-pub const DELIVERY_MESSAGE_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "CREATE INDEX harness_delivery_message \
-        ON harness_delivery(json_extract(receipt,'$.host_metadata.message_id'));",
-}];
-/// The index of deliveries handed to their host and not yet settled
-/// (`harness_delivery_handed`), so a runner checks for one without reading every send of
-/// the session. Its own namespace, like the message index.
-pub const DELIVERY_HANDED_NAMESPACE: &str = "harness_delivery_handed";
-pub const DELIVERY_HANDED_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "CREATE INDEX harness_delivery_handed \
-        ON harness_delivery(state) WHERE state = 'handed_to_host';",
-}];
-/// The pending work for landed receipt text conversion. An empty index makes checking
-/// for legacy text cheap even when the ledger has years of landed receipts.
-pub const DELIVERY_LANDED_TEXT_NAMESPACE: &str = "harness_delivery_landed_text";
-pub const DELIVERY_LANDED_TEXT_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements:
-        "CREATE INDEX harness_delivery_landed_text ON harness_delivery(id) \
-        WHERE state = 'landed' AND json_extract(receipt,'$.request.text_sha256') IS NULL \
-        AND json_type(receipt,'$.request.text') = 'text' AND receipt -> '$.request.text' <> '\"\"';",
-}];
-/// The late results tool providers report to this module (`harness_late_results`). A
-/// provider keeps one feed of late results for each module that calls it, across every
-/// session, and erases what the module acknowledges. So the module reads each provider's
-/// feed with one cursor, stores every entry here before acknowledging, and each waiting
-/// call or command reads its own entries from here. Its own namespace, so a build without
-/// it still opens the store.
-pub const LATE_RESULTS_NAMESPACE: &str = "harness_late_results";
-pub const LATE_RESULTS_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements:
-        "CREATE TABLE harness_late_result (provider TEXT NOT NULL, event_id TEXT NOT NULL, \
-            call_key TEXT NOT NULL, entry TEXT NOT NULL, stored_at INTEGER NOT NULL, \
-            PRIMARY KEY(provider, event_id));
-        CREATE INDEX harness_late_result_call ON harness_late_result(provider, call_key);
-        CREATE TABLE harness_late_cursor (provider TEXT PRIMARY KEY, cursor TEXT NOT NULL);",
-}];
+/// Install the ledger, including the runner's base and window tables.
+pub fn migrate(store: &SqliteStore) -> Result<()> {
+    let outcome = store.migrate(HARNESS_LEDGER_NAMESPACE, MIGRATIONS)?;
+    if outcome.store_ahead() {
+        return Err(LedgerRefusal::SchemaAhead {
+            recorded: outcome.recorded,
+            supported: outcome.chain_max,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// How long a stored late result waits for the call or command it belongs to: an hour,
 /// the longest either waits (a person's command is cut off after an hour, and no tool
 /// declares a longer reply limit). One nobody took in that time is dropped. Stored entries
@@ -80,37 +51,6 @@ pub fn forget_late_in(
         params![provider, call_key],
     )
 }
-pub const MIGRATION_VERSION: u32 = 5;
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: include_str!("schema.sql"),
-}, Migration {
-    version: 2,
-    statements: "CREATE TABLE harness_callback_refusal (sequence INTEGER PRIMARY KEY REFERENCES harness_outbox(sequence), code TEXT NOT NULL, refused_at INTEGER NOT NULL);",
-}, Migration {
-    version: 3,
-    statements: "CREATE TABLE harness_adapter_checkpoint (adapter TEXT NOT NULL, session TEXT NOT NULL, checkpoint TEXT NOT NULL, PRIMARY KEY(adapter, session));",
-}, Migration {
-    // Replace the forward-only trigger to add exactly one edge: an `outcome_unknown`
-    // delivery may become `not_sent` only when a dead host's history proves it never
-    // landed. Every other edge is unchanged, so SQLite keeps refusing any other way out of
-    // `outcome_unknown` even if the Rust check is bypassed. Rollback consequence: a build
-    // that supports only version 3 refuses a store migrated to this version (SchemaAhead).
-    version: 4,
-    statements: "DROP TRIGGER harness_forward_only;
-CREATE TRIGGER harness_forward_only BEFORE UPDATE OF state ON harness_delivery
-WHEN NOT (
-    (OLD.state = 'accepted' AND NEW.state IN ('handed_to_host', 'not_sent')) OR
-    (OLD.state = 'handed_to_host' AND NEW.state IN ('landed', 'not_sent', 'outcome_unknown')) OR
-    (OLD.state = 'outcome_unknown' AND NEW.state = 'landed' AND json_extract(NEW.receipt, '$.state.evidence.evidence') = 'host_history') OR
-    (OLD.state = 'outcome_unknown' AND NEW.state = 'not_sent' AND json_extract(NEW.receipt, '$.state.reason.reason') = 'host_exited_before_landing')
-)
-BEGIN SELECT RAISE(ABORT, 'harness_invalid_transition'); END;",
-}, Migration {
-    version: 5,
-    statements: include_str!("agent_data.sql"),
-}];
-
 /// Milliseconds in the caller's clock domain. The ledger never reads wall time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timestamp(pub u64);
@@ -525,25 +465,7 @@ impl Ledger {
     /// Attach to the caller's store and record migration versions in `cortexkit_schema_version`,
     /// where deployment checks can detect schemas an older rollback build cannot open.
     pub fn open(store: Arc<SqliteStore>, default_hold_limit: HoldLimit) -> Result<Self> {
-        for (namespace, migrations) in [
-            (HARNESS_LEDGER_NAMESPACE, MIGRATIONS),
-            (DELIVERY_MESSAGE_NAMESPACE, DELIVERY_MESSAGE_MIGRATIONS),
-            (DELIVERY_HANDED_NAMESPACE, DELIVERY_HANDED_MIGRATIONS),
-            (
-                DELIVERY_LANDED_TEXT_NAMESPACE,
-                DELIVERY_LANDED_TEXT_MIGRATIONS,
-            ),
-            (LATE_RESULTS_NAMESPACE, LATE_RESULTS_MIGRATIONS),
-        ] {
-            let outcome = store.migrate(namespace, migrations)?;
-            if outcome.store_ahead() {
-                return Err(LedgerRefusal::SchemaAhead {
-                    recorded: outcome.recorded,
-                    supported: outcome.chain_max,
-                }
-                .into());
-            }
-        }
+        migrate(&store)?;
         Ok(Self {
             store,
             default_hold_limit,

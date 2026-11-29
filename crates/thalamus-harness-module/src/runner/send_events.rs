@@ -3,37 +3,14 @@
 use super::{send, store::Tx, Baseline, RunRecord, SendRecord, SendState};
 use crate::session_events::Notice;
 use crate::sqlite_integer::read_u64;
-use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use thalamus_harness::ledger::{Receipt, ReceiptState};
 
-pub(crate) const NAMESPACE: &str = "runner_send_events";
-pub(crate) const VERSION: u32 = 1;
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_send_notice_position (
-        session_ref TEXT NOT NULL, send_id TEXT NOT NULL,
-        projection TEXT NOT NULL,
-        PRIMARY KEY(session_ref,send_id));
-    CREATE TABLE harness_send_notice_sequence (
-        session_ref TEXT PRIMARY KEY, seq INTEGER NOT NULL);
-    CREATE INDEX harness_send_notice_run ON harness_runner_send(session_ref,json_extract(record,'$.run_id'));
-    CREATE INDEX harness_send_notice_delivery ON harness_runner_send(json_extract(record,'$.delivery_id'));",
-}];
-
 pub(crate) fn sender(kind: &str) -> Option<&str> {
     kind.strip_prefix("send_state.").filter(|s| !s.is_empty())
-}
-
-pub(crate) fn enable(store: &SqliteStore) -> Result<(), crate::Error> {
-    crate::fact_events::enable(store)?;
-    if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("send notice schema ahead".into());
-    }
-    Ok(())
 }
 
 fn encode(value: &impl serde::Serialize) -> rusqlite::Result<String> {

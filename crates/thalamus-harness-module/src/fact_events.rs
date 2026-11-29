@@ -11,13 +11,13 @@ use std::sync::{
 };
 use std::time::Duration;
 
-pub(crate) const NAMESPACE: &str = "harness_fact_events";
-pub(crate) const VERSION: u32 = 1;
+const NAMESPACE: &str = "harness_fact_events";
+const VERSION: u32 = 1;
 const PENDING_CAP: u64 = 50_000;
 const BATCH_SIZE: usize = 64;
 const HOUR_MS: u64 = 60 * 60 * 1_000;
 const PUBLISHED_RETENTION_MS: u64 = 24 * HOUR_MS;
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
+const MIGRATIONS: &[Migration] = &[Migration {
     version: VERSION,
     statements: "CREATE TABLE harness_fact_outbox (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -36,7 +36,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
         last_warn_ms INTEGER);",
 }];
 
-pub(crate) fn enable(store: &SqliteStore) -> Result<(), crate::Error> {
+pub(crate) fn enable_payer(store: &SqliteStore) -> Result<(), crate::Error> {
     if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
         return Err("fact event schema ahead".into());
     }
@@ -287,7 +287,7 @@ pub(crate) enum Delivery {
 
 impl Publisher {
     pub(crate) fn open(store: Arc<SqliteStore>, kind: &str) -> Result<Arc<Self>, crate::Error> {
-        enable(&store)?;
+        crate::store_schema::migrate_main(&store)?;
         Ok(Arc::new(Self {
             store,
             kind: kind.into(),

@@ -82,6 +82,7 @@ pub(crate) mod scenario_copy;
 pub mod session_events;
 pub mod session_rows;
 pub mod staging;
+mod store_schema;
 mod stream_digest;
 pub mod vault_relay;
 pub mod wire;

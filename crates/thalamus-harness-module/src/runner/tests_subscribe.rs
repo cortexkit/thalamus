@@ -7,7 +7,6 @@ use super::*;
 fn an_event_that_is_not_json_does_not_stop_the_lineage_index() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _) = crate::tests::open(&dir.path().join("store.db"));
-    thalamus_harness::ledger::llm_runner::enable(&db).unwrap();
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO harness_runner_event VALUES ('s',1,0,'{not json')",

@@ -1,23 +1,9 @@
 //! Durable billing boundaries for native scenario forks, including unadopted copies.
 
-use super::{decode, encode, harness_content::ContentLocator, SqliteStore, Tx};
+use super::{decode, encode, harness_content::ContentLocator, Tx};
 use crate::sqlite_integer::{read_u64, sql_i64};
-use crate::Error;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-
-pub(crate) const NAMESPACE: &str = "runner_scenario_copies";
-pub(crate) const VERSION: u32 = 1;
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, &[cortexkit_store::Migration {
-        version: VERSION,
-        statements: "CREATE TABLE harness_runner_scenario_copy (native TEXT PRIMARY KEY, session_ref TEXT NOT NULL UNIQUE, imported_through_seq INTEGER NOT NULL CHECK(imported_through_seq >= 0), copied_at_ms INTEGER NOT NULL, caller_principal TEXT NOT NULL) WITHOUT ROWID;",
-    }])?.store_ahead() {
-        return Err("runner scenario copies schema ahead".into());
-    }
-    Ok(())
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Copy {

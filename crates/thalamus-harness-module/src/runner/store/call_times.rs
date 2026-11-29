@@ -3,20 +3,6 @@
 use super::*;
 use crate::sqlite_integer::{read_optional_u64, sql_i64};
 
-pub(crate) const NAMESPACE: &str = "runner_call_times";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_call_times (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), dispatched_at INTEGER, answered_at INTEGER, PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner call times schema ahead".into());
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CallTimes {
     pub dispatched_at: Option<u64>,

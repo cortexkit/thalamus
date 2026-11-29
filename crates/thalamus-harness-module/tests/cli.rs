@@ -117,70 +117,70 @@ fn version_and_migration_chains_are_offline() {
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::Value::Object(
             [
-                ("harness_delivery_handed", 1_u32),
-                ("harness_delivery_landed_text", 1_u32),
-                ("harness_delivery_message", 1_u32),
-                ("harness_events", 1_u32),
-                ("harness_fact_events", 1_u32),
-                ("harness_late_results", 1_u32),
-                ("harness_ledger", 5_u32),
-                ("harness_runner", 8_u32),
-                ("harness_runner_cleanup", 1_u32),
-                ("harness_shim", 1_u32),
-                ("high_water", 1_u32),
-                ("runner_agent_streams", 1_u32),
-                ("runner_call_identity", 1_u32),
-                ("runner_call_times", 1_u32),
-                ("runner_compaction_progress", 1_u32),
-                ("runner_compaction_session", 1_u32),
-                ("runner_deferred_interrupts", 1_u32),
-                ("runner_deleted_calls", 1_u32),
-                ("runner_display_rules", 1_u32),
-                ("runner_entry_indexes", 1_u32),
-                ("runner_event_lineage", 1_u32),
-                ("runner_forks", 1_u32),
-                ("runner_history_floor", 1_u32),
-                ("runner_history_rewrite", 1_u32),
-                ("runner_media", 1_u32),
-                ("runner_media_backfill", 1_u32),
-                ("runner_message_numbers", 1_u32),
-                ("runner_model_digest", 1_u32),
-                ("runner_number_fill", 1_u32),
-                ("runner_number_unknown", 1_u32),
-                ("runner_output_ref_index", 1_u32),
-                ("runner_output_refs", 1_u32),
-                ("runner_part_numbers", 1_u32),
-                ("runner_part_omissions", 1_u32),
-                ("runner_payer_queue", 1_u32),
-                ("runner_provider_notice_keys", 1_u32),
-                ("runner_reply_view", 1_u32),
-                ("runner_request_answers", 1_u32),
-                ("runner_step_refusals", 1_u32),
-                ("runner_tool_changes", 1_u32),
-                ("runner_tool_catalogs", 1_u32),
-                ("runner_run_request_facts", 1_u32),
-                ("runner_report_acks", 1_u32),
-                ("runner_restore_calls", 1_u32),
-                ("runner_retention", 1_u32),
-                ("runner_routing_outbox", 1_u32),
-                ("runner_scenario_copies", 1_u32),
-                ("runner_send_events", 1_u32),
-                ("runner_session_parts", 1_u32),
-                ("runner_session_usage", 1_u32),
-                ("runner_signed_floor", 1_u32),
-                ("runner_statement_seq", 1_u32),
-                ("runner_stop_all", 1_u32),
-                ("runner_tool_calls", 1_u32),
-                ("runner_tool_call_routes", 1_u32),
-                ("runner_uploads", 1_u32),
-                ("runner_user_commands", 1_u32),
-                ("runner_window", 3_u32),
-                ("runner_yielded_calls", 1_u32),
+                ("thalamus", 1_u32),
+                ("thalamus_high_water", 1_u32),
+                ("thalamus_ledger", 1_u32),
             ]
             .into_iter()
             .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))
             .collect()
         )
+    );
+}
+
+#[test]
+fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
+    let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    let dir = tempfile::tempdir().unwrap();
+    let backup = dir.path().join("backup.db");
+    let target = dir.path().join("restored");
+    let conn = rusqlite::Connection::open(&backup).unwrap();
+    conn.execute_batch(include_str!("../test-vectors/store-schema-baseline.sql"))
+        .unwrap();
+    conn.execute(
+        "DELETE FROM cortexkit_schema_version WHERE namespace='harness_ledger' AND version=5",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let install = || {
+        Command::new(&binary)
+            .arg("restore-install")
+            .arg(&backup)
+            .arg("--into")
+            .arg(&target)
+            .arg("--rollback-snapshot")
+            .output()
+            .unwrap()
+    };
+    let rejected = install();
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    assert_eq!(
+        String::from_utf8(rejected.stderr).unwrap(),
+        "ck-thalamus-harness restore-install: refused: store_before_squash_point: run Thalamus build d298bf681 first; harness_ledger is at version 4, expected 5\n"
+    );
+    assert!(!target.exists());
+    {
+        let conn = rusqlite::Connection::open(&backup).unwrap();
+        conn.execute(
+            "INSERT INTO cortexkit_schema_version VALUES ('harness_ledger', 5, 0)",
+            [],
+        )
+        .unwrap();
+    }
+    let accepted = install();
+    assert!(accepted.status.success(), "{accepted:?}");
+    let conn = rusqlite::Connection::open(target.join("store.db")).unwrap();
+    let recorded: Vec<(String, u32)> = conn.prepare("SELECT namespace, version FROM cortexkit_schema_version WHERE namespace LIKE 'thalamus%' ORDER BY namespace")
+        .unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+        .collect::<Result<_, _>>().unwrap();
+    assert_eq!(
+        recorded,
+        [
+            ("thalamus".into(), 1),
+            ("thalamus_high_water".into(), 1),
+            ("thalamus_ledger".into(), 1)
+        ]
     );
 }
 

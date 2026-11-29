@@ -12,7 +12,7 @@ pub(crate) mod say_live;
 #[path = "../tests/support/scratch.rs"]
 pub(crate) mod scratch;
 
-fn ack(path: &Path) -> ModuleHelloAckBody {
+pub(crate) fn ack(path: &Path) -> ModuleHelloAckBody {
     ModuleHelloAckBody {
         resume_token: None,
         negotiated_ver: 2,
@@ -334,13 +334,16 @@ async fn a_store_from_the_schema_baseline_starts_into_the_fresh_schema() {
         .unwrap()
         .execute_batch(&std::fs::read_to_string(&baseline).unwrap())
         .unwrap();
+    // The squash-point dump predates the three new records. Treat version 1 as
+    // already applied, so a change to this shipped DDL reaches only the fresh store.
+    rusqlite::Connection::open(&old_path)
+        .unwrap()
+        .execute_batch(
+            "INSERT OR IGNORE INTO cortexkit_schema_version VALUES
+                ('thalamus', 1, 0), ('thalamus_ledger', 1, 0), ('thalamus_high_water', 1, 0);",
+        )
+        .unwrap();
     let started = started_schema(&old_path);
-    assert!(
-        started
-            .iter()
-            .any(|(_, name, _)| name == "harness_runner_call_times"),
-        "the independent timing table must be installed on a pre-timing store"
-    );
     let missing: Vec<_> = fresh.iter().filter(|o| !started.contains(o)).collect();
     let extra: Vec<_> = started.iter().filter(|o| !fresh.contains(o)).collect();
     assert!(
@@ -381,7 +384,7 @@ fn schema_ahead_is_refused_without_opening_ledger() {
             .migrate(
                 HARNESS_LEDGER_NAMESPACE,
                 &[Migration {
-                    version: 6,
+                    version: 2,
                     statements: "SELECT 1;",
                 }],
             )
@@ -394,9 +397,9 @@ fn schema_ahead_is_refused_without_opening_ledger() {
     // The start's compatibility preflight reads the chain versions before the ledger
     // opens, so the refusal names the chain and both versions in its words.
     assert!(
-        error.contains("harness_ledger")
-            && error.contains("version 6")
-            && error.contains("up to 5"),
+        error.contains("thalamus_ledger")
+            && error.contains("version 2")
+            && error.contains("up to 1"),
         "{error}"
     );
 }

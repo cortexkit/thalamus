@@ -1,0 +1,76 @@
+//! The three migration chains for the module's main store and their adoption floor.
+
+mod squash_point;
+#[cfg(test)]
+mod tests;
+
+use cortexkit_store::{Migration, SqliteStore};
+use thalamus_high_water::restore_install::{apply, VerifyError};
+
+const MODULE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("store_schema.sql"),
+}];
+
+pub(crate) const LEGACY_LEDGER: &str = "harness_ledger";
+
+pub(crate) const CHAINS: [(&str, &[Migration]); 3] = [
+    (
+        thalamus_high_water::NAMESPACE,
+        thalamus_high_water::MIGRATIONS,
+    ),
+    (
+        thalamus_harness::ledger::HARNESS_LEDGER_NAMESPACE,
+        thalamus_harness::ledger::MIGRATIONS,
+    ),
+    ("thalamus", MODULE_MIGRATIONS),
+];
+
+pub(crate) fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {
+    for (namespace, migrations) in CHAINS {
+        apply(store, namespace, migrations)?;
+    }
+    Ok(())
+}
+
+/// An upgraded store keeps these records, including when `move-sessions` reads it.
+pub(crate) use squash_point::CHAINS as OLD_CHAINS;
+
+/// Check just the retired chains the squash replaces. New chain versions are checked by
+/// the regular compatibility check, and a partial new set can finish after an interruption.
+pub(crate) fn check_floor(recorded: impl Fn(&str) -> Option<u64>) -> Result<(), String> {
+    if OLD_CHAINS.iter().all(|(name, _)| recorded(name).is_none()) {
+        return Ok(());
+    }
+    let problems = OLD_CHAINS
+        .iter()
+        .filter_map(|&(name, expected)| match recorded(name) {
+            Some(version) if version == expected => None,
+            Some(version) => Some(format!(
+                "{name} is at version {version}, expected {expected}"
+            )),
+            None => Some(format!("{name} is missing (expected version {expected})")),
+        })
+        .collect::<Vec<_>>();
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "run Thalamus build d298bf681 first; {}",
+        problems.join("; ")
+    ))
+}
+
+pub(crate) fn migrate_main(store: &SqliteStore) -> Result<(), crate::Error> {
+    migrate(store).map_err(|err| match err {
+        VerifyError::Ahead {
+            namespace,
+            recorded,
+            chain,
+        } => format!(
+            "store chain {namespace} is at version {recorded}; this build knows up to {chain}"
+        )
+        .into(),
+        VerifyError::Other(detail) => detail.into(),
+    })
+}

@@ -22,35 +22,6 @@
 use super::*;
 use crate::sqlite_integer::{read_u64, sql_i64};
 
-/// The migration chain creating the stretches' table, a namespace of its own: a build
-/// that doesn't know the namespace ignores it, and older builds serve no read from the
-/// numbers table, so rolling back leaves the table unread and harmless.
-pub(crate) const NAMESPACE: &str = "runner_number_unknown";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_number_unknown (
-    session_ref TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    first INTEGER NOT NULL,
-    last INTEGER NOT NULL,
-    first_mid TEXT NOT NULL,
-    last_mid TEXT NOT NULL,
-    low INTEGER NOT NULL,
-    high INTEGER NOT NULL,
-    through_mid TEXT,
-    cause TEXT NOT NULL,
-    PRIMARY KEY (session_ref, kind)
-) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner number unknown schema ahead".into());
-    }
-    Ok(())
-}
-
 /// Which of a session's stretches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {

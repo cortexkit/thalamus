@@ -490,7 +490,7 @@ async fn retiring_a_session_erases_refusals_report_acks_and_deferred_interrupts(
 }
 
 #[tokio::test]
-async fn opening_a_retired_store_fences_tables_created_by_late_migration_chains() {
+async fn opening_a_retired_store_fences_tables_created_when_the_squash_finishes() {
     let f = fixture();
     f.call(&owner(), "session.send", send("hello", "late-table"))
         .await
@@ -503,9 +503,9 @@ async fn opening_a_retired_store_fences_tables_created_by_late_migration_chains(
         .retire(&reference, &mut session, f.runner.now())
         .unwrap();
     f.store.with_conn_fenced(|tx| {
-        // A previous build had already retired a session and installed its fences,
-        // but had no migration chain for this table.
-        tx.execute_batch("DROP TABLE harness_runner_run_request_facts; DELETE FROM cortexkit_schema_version WHERE namespace='runner_run_request_facts';")?;
+        // A store that already had retention fences is missing the module's chain and
+        // one of the tables that chain installs. Its fences must cover the new table too.
+        tx.execute_batch("DROP TABLE harness_runner_run_request_facts; DELETE FROM cortexkit_schema_version WHERE namespace='thalamus';")?;
         let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name LIKE 'retention_%')", [], |row| row.get(0))?;
         assert!(existing);
         let retired: bool = tx.query_row("SELECT retired FROM runner_retention WHERE session=?1", [&reference], |row| row.get(0))?;

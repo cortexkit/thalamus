@@ -402,6 +402,7 @@ fn open_ledger_reporting(
     // holds, so they are read again before any chain migrates. A refusal drops the store,
     // and its lease with it.
     crate::preflight::recheck_store(&store)?;
+    crate::store_schema::migrate_main(&store)?;
     let path = match &descriptor.backend {
         cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path),
         _ => unreachable!(),
@@ -616,9 +617,6 @@ pub(crate) fn open_runner(
             tracing::error!(target: "payer", %error, "the payer store didn't open; requests go without payer rows");
         }
     }
-    // The agent streams' cursor chain is applied at every start, streams on or off, so a
-    // start's chains don't depend on the configuration.
-    crate::agent_streams::migrate(store)?;
     open_compaction(
         &runner,
         store,
@@ -3023,8 +3021,8 @@ mod runner_wire_tests {
     #[tokio::test]
     async fn a_stream_service_start_error_runs_the_orderly_stop() {
         startup_error_records_a_clean_stop(
-            "UPDATE cortexkit_schema_version SET version = version + 1 WHERE namespace = 'runner_agent_streams'",
-            "agent stream cursor schema ahead",
+            "UPDATE cortexkit_schema_version SET version = version + 1 WHERE namespace = 'thalamus'",
+            "store chain thalamus is at version 2; this build knows up to 1",
         ).await;
     }
 

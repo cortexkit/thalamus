@@ -199,7 +199,7 @@ pub fn check_store(descriptor: &StorageDescriptor) -> Result<StoreVersions, Vec<
     match cortexkit_store::read_schema_versions(descriptor) {
         Ok(None) => Ok(StoreVersions::Missing),
         Ok(Some(versions)) => {
-            let problems = ahead(&versions);
+            let problems = store_problems(&versions);
             if problems.is_empty() {
                 Ok(StoreVersions::Read(versions))
             } else {
@@ -211,8 +211,7 @@ pub fn check_store(descriptor: &StorageDescriptor) -> Result<StoreVersions, Vec<
 }
 
 /// The store's chain versions read again once this instance holds the lease, before any
-/// chain migrates: they can move between the preflight and the lease. A read that fails
-/// passes, since every chain refuses a store ahead of it when it migrates.
+/// chain migrates: they can move between the preflight and the lease.
 ///
 /// It reads through `store`, the connection this instance has just opened, and never
 /// through [`cortexkit_store::read_schema_versions`]. That function opens and closes the
@@ -243,23 +242,20 @@ pub fn recheck_store(store: &cortexkit_store::SqliteStore) -> Result<(), Refusal
         }
         Ok(versions)
     });
-    match read {
-        Ok(versions) => {
-            let problems = ahead(&versions);
-            if problems.is_empty() {
-                Ok(())
-            } else {
-                Err(Refusal(problems))
-            }
-        }
-        Err(_) => Ok(()),
+    let versions =
+        read.map_err(|err| Refusal(vec![format!("cannot read store chain versions: {err}")]))?;
+    let problems = store_problems(&versions);
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Refusal(problems))
     }
 }
 
-/// Each chain this build migrates whose recorded version is above the one it knows. A
-/// namespace this build doesn't migrate at all is a later build's addition, which this
-/// build ignores.
-fn ahead(versions: &BTreeMap<String, u64>) -> Vec<String> {
+fn store_problems(versions: &BTreeMap<String, u64>) -> Vec<String> {
+    if let Err(detail) = crate::store_schema::check_floor(|name| versions.get(name).copied()) {
+        return vec![format!("store_before_squash_point: {detail}")];
+    }
     crate::cli::chain_versions()
         .into_iter()
         .filter_map(|(namespace, ours)| {

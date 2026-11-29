@@ -520,6 +520,7 @@ const RETIRED_CHAINS: &[(&str, u32)] = &[("runner_contract", 1)];
 fn not_ahead(conn: &Connection, which: &str) -> Result<(), String> {
     let known: BTreeMap<&str, u32> = crate::cli::chain_versions()
         .into_iter()
+        .chain(crate::store_schema::OLD_CHAINS.map(|(name, version)| (name, version as u32)))
         .chain(RETIRED_CHAINS.iter().copied())
         .collect();
     for (namespace, version) in chains(conn).map_err(|e| format!("{which} store: {e}"))? {

@@ -6,15 +6,6 @@
 use super::*;
 use std::collections::BTreeSet;
 
-pub(crate) const NAMESPACE: &str = "runner_display_rules";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_display_rules (applied INTEGER NOT NULL);
-INSERT INTO harness_runner_display_rules(applied) VALUES (0);
-CREATE TABLE harness_runner_resealed_replies (session_ref TEXT PRIMARY KEY) WITHOUT ROWID;",
-}];
-
 /// How this build shows stored messages. Raise it with every change to how an
 /// already-stored message is shown:
 /// 1. Model replies are shown without the tag the model echoed.
@@ -61,13 +52,6 @@ fn raised_by(applied: u64, session_ref: &str, with_rides: &BTreeSet<String>) -> 
     // Rules 4 to 6 raise no session here: each raises the sessions it changes later,
     // when it finds them.
     applied < 2 || (applied < 3 && with_rides.contains(session_ref))
-}
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner display rules schema ahead".into());
-    }
-    Ok(())
 }
 
 impl Store {
@@ -207,6 +191,10 @@ mod tests {
     fn a_new_display_rule_raises_each_live_sessions_history_version_once() {
         let dir = tempfile::tempdir().unwrap();
         let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        db.with_conn_fenced(|tx| {
+            tx.execute("UPDATE harness_runner_display_rules SET applied=0", [])
+        })
+        .unwrap();
         let store = Store::open(db).unwrap();
         let session = |reference: &str, expired: bool| {
             json!({"lineage": format!("lin_{reference}"),

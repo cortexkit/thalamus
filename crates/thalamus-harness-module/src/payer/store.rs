@@ -98,7 +98,7 @@ pub(crate) fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), cr
     if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
         return Err("payer store schema ahead".into());
     }
-    crate::fact_events::enable(&store)?;
+    crate::fact_events::enable_payer(&store)?;
     // Payer bus facts have no reader. A rollback build would only publish these
     // queued copies to a subject with no consumer; Astrocyte reads payer_record directly.
     store.with_conn_fenced(|tx| {
@@ -108,7 +108,7 @@ pub(crate) fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), cr
         )?;
         Ok(())
     })?;
-    let handle = thalamus_high_water::check(
+    let handle = thalamus_high_water::check_payer(
         &store,
         &thalamus_high_water::Config::new(crate::MODULE_ID, path, FAMILIES),
     )?

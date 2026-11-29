@@ -1,24 +1,18 @@
 //! The edits a view applies to a session's stored messages, and the namespace of an earlier
 //! shim's step journal.
 //!
-//! The `harness_shim` namespace is the journal of an earlier step protocol. Nothing
-//! writes it any more; it is still migrated so retention erases the rows older builds
-//! wrote, and so a rollback to such a build still opens the store.
+//! Nothing writes the earlier step journal any more. Its tables remain so retention
+//! can erase the rows older builds wrote.
+#[cfg(test)]
 use crate::Error;
-use cortexkit_store::{Migration, SqliteStore};
+#[cfg(test)]
+use cortexkit_store::SqliteStore;
 #[cfg(test)]
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
 use std::sync::Arc;
-
-pub const NAMESPACE: &str = "harness_shim";
-pub const MIGRATION_VERSION: u32 = 1;
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: include_str!("shim/schema.sql"),
-}];
 
 /// Which string of a part a text edit changes: a text or reasoning part's `text`, or a
 /// tool part's result text: `state.output`, or for a failed call the string OpenCode
@@ -117,17 +111,6 @@ pub enum Ingested {
     Mismatch(Cursor),
 }
 
-/// Migrates the v3 journal namespace (`harness_shim`). Earlier builds stored each
-/// finished message the plugin uploaded there; nothing writes it any more. The namespace
-/// stays so the rows those builds wrote are still erased by retention, and so a rollback
-/// to such a build still opens the store.
-pub fn migrate(store: &SqliteStore) -> Result<(), Error> {
-    if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("harness_shim_schema_ahead".into());
-    }
-    Ok(())
-}
-
 /// The v3 journal's rows, which tests seed to prove retention still erases them.
 #[cfg(test)]
 pub struct Journal {
@@ -168,7 +151,7 @@ fn read_cursor(conn: &rusqlite::Connection, session: &str) -> rusqlite::Result<C
 #[cfg(test)]
 impl Journal {
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
-        migrate(&store)?;
+        crate::store_schema::migrate_main(&store)?;
         Ok(Self { store })
     }
 

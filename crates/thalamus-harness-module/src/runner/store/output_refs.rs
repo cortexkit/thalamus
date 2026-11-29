@@ -10,68 +10,9 @@ pub(crate) struct Request {
     pub numbers: std::collections::BTreeMap<u64, (String, String)>,
 }
 
-pub(crate) const NAMESPACE: &str = "runner_output_refs";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_output_ref_set (
-        session_ref TEXT NOT NULL, set_id TEXT NOT NULL, mid TEXT NOT NULL,
-        call_key TEXT NOT NULL, descriptor TEXT NOT NULL, records TEXT NOT NULL,
-        PRIMARY KEY(session_ref,set_id), UNIQUE(session_ref,mid,call_key)) WITHOUT ROWID;
-    CREATE TABLE harness_runner_output_ref_content (
-        session_ref TEXT NOT NULL, sha256 TEXT NOT NULL, content BLOB NOT NULL,
-        PRIMARY KEY(session_ref,sha256)) WITHOUT ROWID;
-    CREATE TABLE harness_runner_output_ref_request (
-        session_ref TEXT NOT NULL, mid TEXT NOT NULL, request TEXT NOT NULL,
-        PRIMARY KEY(session_ref,mid)) WITHOUT ROWID;
-    CREATE TABLE harness_runner_output_ref_catalog (
-        session_ref TEXT NOT NULL, plan_id TEXT NOT NULL, catalog TEXT NOT NULL,
-        PRIMARY KEY(session_ref,plan_id)) WITHOUT ROWID;",
-}];
-
-/// Where each reference id sits: its set and its position in that set's records, so a
-/// reference read finds its record by id instead of scanning every set of the session.
-/// The table is derived from the sets alone, filled once from the sets already stored
-/// and kept current by triggers on the set table, so a set that a build without this
-/// table writes (after a rollback) is indexed all the same. It is a chain of its own: a
-/// build that predates it ignores the table and opens the store as before. A migration
-/// that rebuilds the set table drops these triggers and must create them again.
-pub(crate) const INDEX_NAMESPACE: &str = "runner_output_ref_index";
-pub(crate) const INDEX_VERSION: u32 = 1;
-pub(crate) const INDEX_MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: INDEX_VERSION,
-    statements: "CREATE TABLE harness_runner_output_ref_id (
-        session_ref TEXT NOT NULL, ref_id TEXT NOT NULL, set_id TEXT NOT NULL,
-        position INTEGER NOT NULL,
-        PRIMARY KEY(session_ref,ref_id,set_id)) WITHOUT ROWID;
-    CREATE INDEX harness_runner_output_ref_id_set
-        ON harness_runner_output_ref_id(session_ref,set_id);
-    INSERT OR IGNORE INTO harness_runner_output_ref_id
-        SELECT s.session_ref, json_extract(r.value,'$.ref_id'), s.set_id, r.key
-        FROM harness_runner_output_ref_set s, json_each(s.records) r
-        WHERE json_type(r.value,'$.ref_id')='text';
-    CREATE TRIGGER harness_runner_output_ref_id_insert
-    AFTER INSERT ON harness_runner_output_ref_set BEGIN
-        INSERT OR IGNORE INTO harness_runner_output_ref_id
-            SELECT NEW.session_ref, json_extract(value,'$.ref_id'), NEW.set_id, key
-            FROM json_each(NEW.records) WHERE json_type(value,'$.ref_id')='text';
-    END;
-    CREATE TRIGGER harness_runner_output_ref_id_update
-    AFTER UPDATE ON harness_runner_output_ref_set BEGIN
-        DELETE FROM harness_runner_output_ref_id
-            WHERE session_ref=OLD.session_ref AND set_id=OLD.set_id;
-        INSERT OR IGNORE INTO harness_runner_output_ref_id
-            SELECT NEW.session_ref, json_extract(value,'$.ref_id'), NEW.set_id, key
-            FROM json_each(NEW.records) WHERE json_type(value,'$.ref_id')='text';
-    END;
-    CREATE TRIGGER harness_runner_output_ref_id_delete
-    AFTER DELETE ON harness_runner_output_ref_set BEGIN
-        DELETE FROM harness_runner_output_ref_id
-            WHERE session_ref=OLD.session_ref AND set_id=OLD.set_id;
-    END;",
-}];
-
-/// A reference's record, found through the index. Several sets of one session holding
+/// A reference's record, found through the index, which triggers keep in sync with the
+/// sets. A migration rebuilding the set table must recreate those triggers. Several sets
+/// of one session holding
 /// the same id resolve to the first set by id, as a scan of the sets in key order would.
 pub(crate) const RECORD_BY_REF: &str = "SELECT json_extract(s.records, '$[' || i.position || ']')
     FROM harness_runner_output_ref_id i
@@ -81,17 +22,6 @@ pub(crate) const RECORD_BY_REF: &str = "SELECT json_extract(s.records, '$[' || i
 /// `?4` bytes of a snapshot from byte `?3` (counted from 1), cut by SQLite so the rest of
 /// the snapshot never leaves the store.
 pub(crate) const CONTENT_RANGE: &str = "SELECT substr(content,?3,?4) FROM harness_runner_output_ref_content WHERE session_ref=?1 AND sha256=?2";
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner output references schema ahead".into());
-    }
-    // The index reads the set table, so it follows the chain that creates it.
-    if db.migrate(INDEX_NAMESPACE, INDEX_MIGRATIONS)?.store_ahead() {
-        return Err("runner output reference index schema ahead".into());
-    }
-    Ok(())
-}
 
 /// The reference work an OpenCode 2 reply owes from the transaction that stores it until
 /// its sets are written, kept in the request table under the reply's id. Resolving reads

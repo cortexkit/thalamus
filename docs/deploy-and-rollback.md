@@ -68,6 +68,21 @@ The store's schema is a set of migration chains, each a namespace with its own v
 that only moves forward; a build refuses a store that records a version above the one it
 knows. `--migration-chains` prints the chains a build applies.
 
+The schema squash replaces the old 59 chains with `thalamus_ledger`,
+`thalamus_high_water`, and `thalamus`. On an existing installation, first run build
+`d298bf681` (the squash point), and keep that binary as the rollback copy. The squash
+build refuses to start or install a backup if any of those 59 chains is present but
+their set or versions don't match the squash point. The refusal
+`store_before_squash_point` names the build to run first and the mismatched records.
+For an older backup, open the backup with the squash-point build in a separate data
+directory before installing it. The rollback-floor probe compares reported chains;
+its `SAFE` verdict does not replace this startup and restore requirement.
+
+The squash keeps the old records and doesn't rewrite the schema. Build `d298bf681`
+can reopen the upgraded store and ignores the new records. A store created fresh by
+the squash build has no old records and is not a rollback target for a pre-squash
+binary. The separate payer store is unchanged.
+
 Keep the currently placed binary as the rollback copy, then run, for the module's
 live store:
 

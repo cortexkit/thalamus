@@ -2,30 +2,9 @@
 use super::*;
 use crate::sqlite_integer::{optional_sql_i64, sql_i64};
 
-pub(crate) const NAMESPACE: &str = "runner_user_commands";
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: 1,
-    statements: "CREATE TABLE IF NOT EXISTS harness_runner_user_command (
-        session_ref TEXT NOT NULL, invocation_id TEXT NOT NULL,
-        call_key TEXT NOT NULL, record TEXT NOT NULL, terminal_ms INTEGER,
-        PRIMARY KEY(session_ref,invocation_id), UNIQUE(session_ref,call_key));
-    CREATE INDEX IF NOT EXISTS harness_runner_command_terminal
-        ON harness_runner_user_command(session_ref,terminal_ms) WHERE terminal_ms IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS harness_runner_command_due
-        ON harness_runner_user_command(session_ref,json_extract(record,'$.next_pull_ms'))
-        WHERE invocation_id<>'' AND terminal_ms IS NULL;",
-}];
-
 // llm-runner CONTRACT §9.10 retains invocation state for 24 hours after a
 // terminal result, or until the session ends, whichever comes first.
 const TERMINAL_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
-
-pub(super) fn enable(store: &SqliteStore) -> Result<(), Error> {
-    if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner user command schema ahead".into());
-    }
-    Ok(())
-}
 
 impl Tx<'_> {
     pub(in crate::runner) fn reset_user_commands(&self, interactive: bool) -> rusqlite::Result<()> {

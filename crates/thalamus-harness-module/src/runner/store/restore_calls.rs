@@ -22,20 +22,6 @@
 //! Its own namespace, so a build without it still opens the store and never reads it.
 use super::*;
 
-pub(crate) const NAMESPACE: &str = "runner_restore_calls";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_restore_calls (session_ref TEXT NOT NULL, message_id TEXT NOT NULL CHECK(length(message_id) BETWEEN 1 AND 512), stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,message_id)) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner restore-calls schema ahead".into());
-    }
-    Ok(())
-}
-
 /// The id of the message a call key names, for the keys hosts give their calls: OpenCode
 /// 2's `<message id>/<call id>`, Pi's `<session id>/<entry id>/<call id>`, and the
 /// `<entry id>/<call id>` a moved Pi session's calls keep. The message is the segment

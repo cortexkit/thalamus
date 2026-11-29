@@ -9,24 +9,6 @@ use super::*;
 use crate::runner::fork::{AskRecord, Flight, FlightRecord};
 use crate::sqlite_integer::{read_u64, sql_i64};
 
-pub(crate) const NAMESPACE: &str = "runner_forks";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_fork (fork_id TEXT PRIMARY KEY, session_ref TEXT NOT NULL, child TEXT NOT NULL, record TEXT NOT NULL) WITHOUT ROWID;
-CREATE INDEX harness_runner_fork_session ON harness_runner_fork(session_ref);
-CREATE INDEX harness_runner_fork_child ON harness_runner_fork(child);
-CREATE TABLE harness_runner_fork_ask (fork_id TEXT NOT NULL, ask_id TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(fork_id, ask_id)) WITHOUT ROWID;
-CREATE TABLE harness_runner_fork_callers (session_ref TEXT PRIMARY KEY, callers TEXT NOT NULL) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner fork schema ahead".into());
-    }
-    Ok(())
-}
-
 /// What the billing roots file needs of a fork's record (`runner::fork::ForkRecord`).
 #[derive(serde::Deserialize)]
 struct BillingFork {

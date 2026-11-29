@@ -2,32 +2,6 @@
 
 use super::*;
 
-pub(crate) const NAMESPACE: &str = "runner_tool_changes";
-pub(crate) const VERSION: u32 = 1;
-const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_tool_change (
-        session_ref TEXT NOT NULL,
-        call_key TEXT NOT NULL,
-        wal_seq INTEGER NOT NULL,
-        sub_index INTEGER NOT NULL,
-        event TEXT NOT NULL,
-        PRIMARY KEY(session_ref,call_key),
-        UNIQUE(session_ref,wal_seq,sub_index)
-    ) WITHOUT ROWID;
-    CREATE VIEW harness_runner_subscribe_event AS
-        SELECT session_ref,wal_seq,sub_index,event FROM harness_runner_event
-        UNION ALL
-        SELECT session_ref,wal_seq,sub_index,event FROM harness_runner_tool_change;",
-}];
-
-pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner tool changes schema ahead".into());
-    }
-    Ok(())
-}
-
 impl Tx<'_> {
     /// Append the control only from the transaction that settled the call. The stored
     /// provider is the one selected by the plan for that dispatch, even if the plan

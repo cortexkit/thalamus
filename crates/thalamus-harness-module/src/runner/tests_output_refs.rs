@@ -331,10 +331,9 @@ async fn references_owed_when_a_process_stopped_are_resolved_at_the_next_start()
     }
 }
 
-/// Sets stored before the index existed are in it once it is added, and it follows every
-/// set stored or removed after, whatever writes it.
+/// The reference index follows every set stored or removed, whatever writes it.
 #[test]
-fn the_index_holds_sets_from_before_it_and_after() {
+fn the_index_follows_direct_and_runner_writes() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
     let set = |ref_id: &str, set_id: &str, mid: &str| {
@@ -343,12 +342,6 @@ fn the_index_holds_sets_from_before_it_and_after() {
         let descriptor = wire::Descriptor::new(set_id, mid, "rich-ui/1", &resolution.records);
         (descriptor, resolution)
     };
-    // A set as a build without the index stores it.
-    db.migrate(
-        store::output_refs::NAMESPACE,
-        store::output_refs::MIGRATIONS,
-    )
-    .unwrap();
     let (old, old_resolution) = set("old-ref", "old-set", "old-mid");
     db.with_conn(|c| {
         c.execute(
@@ -361,7 +354,6 @@ fn the_index_holds_sets_from_before_it_and_after() {
         )
     })
     .unwrap();
-    store::output_refs::enable(&db).unwrap();
     let found = |ref_id: &str| {
         db.with_conn_fenced(|tx| store::Tx::detached(tx, "s").output_ref_record(ref_id))
             .unwrap()

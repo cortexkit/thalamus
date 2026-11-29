@@ -965,24 +965,9 @@ fn update_raw(connection: &Connection, id: &str, to: &ReceiptState) -> rusqlite:
 }
 
 #[test]
-fn migrated_trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown() {
+fn trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown() {
     let mut store = scratch_store();
-    // Start from the version-3 schema, whose trigger refused every move out of
-    // `outcome_unknown` except a host-history landing, then apply the later migrations.
-    store
-        .migrate(HARNESS_LEDGER_NAMESPACE, &MIGRATIONS[..3])
-        .unwrap();
     let host_exited = not_sent_for(NotSentReason::HostExitedBeforeLanding);
-    store
-        .with_conn(|connection| {
-            insert_raw(connection, "before-v4", &ReceiptState::OutcomeUnknown);
-            assert!(
-                update_raw(connection, "before-v4", &host_exited).is_err(),
-                "version 3 already allowed the host-exit edge, so this test proves nothing"
-            );
-            Ok(())
-        })
-        .unwrap();
     open(&mut store);
     let emulated = ReceiptState::Landed {
         via: LandedVia::Emulated,
@@ -1031,10 +1016,6 @@ fn migrated_trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown() {
                     }
                 }
             }
-            assert_eq!(
-                update_raw(connection, "before-v4", &host_exited).unwrap(),
-                1
-            );
             Ok(())
         })
         .unwrap();
@@ -1779,8 +1760,8 @@ fn migration_namespace_is_independent_and_newer_schema_is_refused() {
         store.with_conn(|connection| connection.execute_batch("CREATE TABLE steer_send (sentinel TEXT); INSERT INTO steer_send VALUES ('untouched'); PRAGMA user_version = 17;")).unwrap();
         {
             let ledger = open(&mut store);
-            assert_eq!(MIGRATIONS.len(), 5);
-            assert_eq!(HARNESS_LEDGER_NAMESPACE, "harness_ledger");
+            assert_eq!(MIGRATIONS.len(), 1);
+            assert_eq!(HARNESS_LEDGER_NAMESPACE, "thalamus_ledger");
             ledger.store.with_conn(|connection| {
                 assert_eq!(connection.query_row("SELECT sentinel FROM steer_send", [], |r| r.get::<_, String>(0))?, "untouched");
                 assert_eq!(connection.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?, 17);
@@ -1806,8 +1787,8 @@ fn migration_namespace_is_independent_and_newer_schema_is_refused() {
     assert!(matches!(
         Ledger::open(Arc::clone(&store.store), HoldLimit(100)),
         Err(LedgerError::Refused(LedgerRefusal::SchemaAhead {
-            recorded: 6,
-            supported: 5
+            recorded: 2,
+            supported: 1
         }))
     ));
     assert_eq!(snapshot(&store), before);
@@ -1831,187 +1812,4 @@ fn failed_receipt_write_rolls_back_and_reports_no_change() {
     ));
     assert_eq!(snapshot(&ledger.store), before);
     assert!(changes.lock().unwrap().is_empty());
-}
-
-#[test]
-fn delete_namespace_does_not_raise_the_rollback_ledger_chain() {
-    let mut store = scratch_store();
-    store
-        .migrate(delete::NAMESPACE, delete::MIGRATIONS)
-        .unwrap();
-    // Ledger::open applies only the existing ledger chain, as a rollback build would.
-    let ledger = open(&mut store);
-    assert!(ledger
-        .session_receipts(&SessionId("s".into()))
-        .unwrap()
-        .is_empty());
-    assert_eq!(MIGRATION_VERSION, 5);
-}
-
-#[test]
-fn open_namespace_keeps_deployed_ledger_and_delete_versions_readable() {
-    let mut store = scratch_store();
-    let mut ledger = open(&mut store);
-    ledger.enable_session_deletion().unwrap();
-    ledger.enable_session_open().unwrap();
-    ledger
-        .reserve_open(
-            "owner",
-            "uuid",
-            "digest",
-            &SessionId("reserved".into()),
-            &serde_json::json!({"pending":true}),
-        )
-        .unwrap();
-    assert!(ledger
-        .open_records::<serde_json::Value>(Some("other"))
-        .unwrap()
-        .is_empty());
-    drop(ledger);
-    let ledger = open(&mut store);
-    ledger.enable_session_deletion().unwrap();
-    assert_eq!(MIGRATION_VERSION, 5);
-    assert_eq!(delete::VERSION, 1);
-    let rows = ledger
-        .open_records::<serde_json::Value>(Some("owner"))
-        .unwrap();
-    assert_eq!(rows[0].session, SessionId("reserved".into()));
-    assert_eq!(rows[0].digest, "digest");
-    assert_eq!(rows[0].metadata, serde_json::json!({"pending":true}));
-}
-
-#[test]
-fn remember_session_is_immutable_and_owner_filtered_including_tombstones() {
-    let mut store = scratch_store();
-    let mut ledger = open(&mut store);
-    ledger.enable_session_deletion().unwrap();
-    ledger.enable_session_deletion().unwrap();
-    let session = SessionId("s".into());
-    ledger
-        .remember_session("owner", &session, &Some("original"))
-        .unwrap();
-    ledger
-        .remember_session("other", &session, &Some("replacement"))
-        .unwrap();
-    assert!(ledger
-        .managed_sessions::<Option<String>>("other")
-        .unwrap()
-        .is_empty());
-    let rows = ledger.managed_sessions::<Option<String>>("owner").unwrap();
-    assert_eq!(rows[0].metadata.as_deref(), Some("original"));
-    assert!(!rows[0].deleting);
-    assert!(ledger.begin_session_deletion("other", &session).is_err());
-    ledger.begin_session_deletion("owner", &session).unwrap();
-    assert!(ledger.finish_deletion_step("owner", &session, 2).is_err());
-    for step in 1..=3 {
-        ledger
-            .finish_deletion_step("owner", &session, step)
-            .unwrap();
-    }
-    let rows = ledger.managed_sessions::<Option<String>>("owner").unwrap();
-    assert_eq!(rows[0].completed, 3);
-    assert_eq!(rows[0].metadata, None);
-    assert!(rows[0].deleting);
-    assert!(ledger
-        .managed_sessions::<Option<String>>("other")
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn forget_session_preserves_callback_rows_an_older_build_wrote() {
-    let mut store = scratch_store();
-    let mut ledger = open(&mut store);
-    ledger.enable_session_deletion().unwrap();
-    let session = SessionId("s".into());
-    ledger
-        .remember_session("owner", &session, &Some("metadata"))
-        .unwrap();
-    ledger.accept(request("retired"), Timestamp(0)).unwrap();
-    let receipt = ledger
-        .transition(&DeliveryId("retired".into()), not_sent(), Timestamp(1))
-        .unwrap();
-    // A callback and its refusal, as an older build recorded them for this delivery.
-    ledger
-        .store
-        .with_conn(|c| {
-            c.execute(
-                "INSERT INTO harness_outbox (recipient, receipt, resolution) VALUES (?1, ?2, 0)",
-                params![
-                    r#"{"recipient":"core","effect_id":"retired"}"#,
-                    serde_json::to_string(&receipt).unwrap()
-                ],
-            )?;
-            c.execute(
-                "INSERT INTO harness_callback_refusal VALUES (1, 'refused', 2)",
-                [],
-            )
-        })
-        .unwrap();
-    ledger
-        .save_adapter_checkpoint("pi", &session, &"checkpoint")
-        .unwrap();
-    ledger.begin_session_deletion("owner", &session).unwrap();
-    for step in 1..=3 {
-        ledger
-            .finish_deletion_step("owner", &session, step)
-            .unwrap();
-    }
-    assert!(ledger.session_receipts(&session).unwrap().is_empty());
-    assert_eq!(
-        ledger.adapter_checkpoint::<String>("pi", &session).unwrap(),
-        None
-    );
-    store
-        .with_conn(|c| {
-            assert_eq!(
-                c.query_row("SELECT count(*) FROM harness_outbox", [], |r| r
-                    .get::<_, u32>(0))?,
-                1
-            );
-            assert_eq!(
-                c.query_row("SELECT count(*) FROM harness_callback_refusal", [], |r| r
-                    .get::<_, u32>(
-                    0
-                ))?,
-                1
-            );
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn deletion_respects_agent_data_fences_and_namespace_ahead() {
-    let mut store = scratch_store();
-    let mut ledger = open(&mut store);
-    ledger.enable_session_deletion().unwrap();
-    let session = SessionId("s".into());
-    ledger
-        .remember_session("owner", &session, &Some("metadata"))
-        .unwrap();
-    store
-        .with_conn(|c| {
-            c.execute(
-                "INSERT INTO harness_agent_fence VALUES ('s','cut','holder')",
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    assert!(ledger.begin_session_deletion("owner", &session).is_err());
-    assert!(ledger.finish_deletion_step("owner", &session, 1).is_err());
-    store
-        .migrate(
-            delete::NAMESPACE,
-            &[
-                delete::MIGRATIONS[0],
-                cortexkit_store::Migration {
-                    version: 2,
-                    statements: "SELECT 1;",
-                },
-            ],
-        )
-        .unwrap();
-    assert!(ledger.enable_session_deletion().is_err());
 }

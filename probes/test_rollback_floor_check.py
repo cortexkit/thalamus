@@ -98,6 +98,23 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("staged_runner_window_unsupported", out)
 
+    def test_the_squashed_ledger_can_open_a_pruned_window(self) -> None:
+        store = self.store({"harness_runner": 8, "runner_window": 3})
+        self.window(store, 10)
+        staged = self.binary("squash", {"thalamus": 1, "thalamus_high_water": 1, "thalamus_ledger": 1})
+        rollback = self.binary("squash-point", {"harness_runner": 8, "runner_window": 3})
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn("SAFE", out)
+        code, out = self.run_probe("--staged", rollback, "--rollback", staged, "--store", store)
+        self.assertEqual(code, 0, out)
+
+        unsupported = self.binary("pre-window", {"harness_runner": 8})
+        code, out = self.run_probe("--staged", unsupported, "--rollback", unsupported, "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("staged_runner_window_unsupported", out)
+        self.assertIn("rollback_runner_window_unsupported", out)
+
     def test_equal_chains_plus_a_new_one_are_safe(self) -> None:
         store = self.store(self.PRODUCTION)
         staged = self.binary(

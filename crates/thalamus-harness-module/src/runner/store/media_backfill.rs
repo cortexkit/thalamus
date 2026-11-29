@@ -44,20 +44,6 @@ use super::*;
 use crate::runner::media::MediaPart;
 use crate::sqlite_integer::{read_u64, sql_i64};
 
-pub(crate) const NAMESPACE: &str = "runner_media_backfill";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    // `scanned_through` is the OpenCode 2 `seq` the database scan has read up to, NULL
-    // before its first page. The totals row records whether the pass finished and what it
-    // fixed.
-    statements: "CREATE TABLE harness_runner_media_backfill (session_ref TEXT PRIMARY KEY, scanned_through INTEGER, scanned INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
-CREATE TABLE harness_runner_media_backfill_candidate (session_ref TEXT NOT NULL, mid TEXT NOT NULL, PRIMARY KEY(session_ref,mid)) WITHOUT ROWID;
-CREATE TABLE harness_runner_media_backfill_staged (session_ref TEXT NOT NULL, lineage TEXT NOT NULL, ordinal INTEGER NOT NULL, mid TEXT NOT NULL, entry_digest TEXT NOT NULL, digest TEXT NOT NULL, parts TEXT NOT NULL, payloads TEXT NOT NULL, media TEXT NOT NULL, PRIMARY KEY(session_ref,lineage,ordinal)) WITHOUT ROWID;
-CREATE TABLE harness_runner_media_backfill_totals (finished INTEGER NOT NULL, sessions INTEGER NOT NULL, messages INTEGER NOT NULL, media INTEGER NOT NULL, unread INTEGER NOT NULL);
-INSERT INTO harness_runner_media_backfill_totals VALUES (0,0,0,0,0);",
-}];
-
 /// The text that marks a stored message holding a tool result's inline media: a file
 /// block's `uri` member holding a `data:` URL, as OpenCode 2 and the runner write JSON
 /// (no space after the colon). The pass reads back only messages carrying it.
@@ -106,13 +92,6 @@ pub(crate) const PART_DIGEST_CANDIDATES: &str =
        AND e.session_ref=l.session_ref AND e.lineage=l.lineage AND e.role IN ('user','system')
        AND m.session_ref=e.session_ref AND m.lineage=e.lineage AND m.ordinal=e.ordinal
        AND instr(m.parts, '\"part\":\"text\"') = 0";
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner media backfill schema ahead".into());
-    }
-    Ok(())
-}
 
 /// Put every live OpenCode 2 session on the pass's list, inside the start's display-rules
 /// transaction `tx`. A store with none has nothing to fix: the pass is recorded finished.

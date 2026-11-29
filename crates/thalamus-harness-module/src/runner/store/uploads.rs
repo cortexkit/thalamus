@@ -8,25 +8,9 @@ use super::*;
 use crate::sqlite_integer::{read_optional_u64, read_u64, sql_i64};
 use crate::stream_digest;
 
-pub(crate) const NAMESPACE: &str = "runner_uploads";
-pub(crate) const VERSION: u32 = 1;
 pub(crate) const SESSION_UPLOAD_COUNT: u64 = 2_000;
 pub(crate) const SESSION_UPLOAD_BYTES: u64 = 1 << 30;
 const UNREFERENCED_UPLOAD_MS: u64 = 24 * 60 * 60 * 1000;
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, &[cortexkit_store::Migration {
-        version: VERSION,
-        statements: "CREATE TABLE harness_runner_upload (session_ref TEXT NOT NULL, upload_id TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, committed_at INTEGER, received INTEGER NOT NULL DEFAULT 0, digest_state TEXT, gone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_ref,upload_id));
-        CREATE TABLE harness_runner_upload_chunk (session_ref TEXT NOT NULL, upload_id TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(session_ref,upload_id,offset));
-        CREATE TABLE harness_runner_upload_send (session_ref TEXT NOT NULL, delivery_id TEXT NOT NULL, uploads TEXT NOT NULL, PRIMARY KEY(session_ref,delivery_id));
-        CREATE UNIQUE INDEX harness_runner_upload_delivery ON harness_runner_upload_send(delivery_id);
-        CREATE TABLE harness_runner_upload_digest (session_ref TEXT NOT NULL, sha256 TEXT NOT NULL, upload_id TEXT NOT NULL, delivery_id TEXT NOT NULL, PRIMARY KEY(session_ref,sha256,upload_id,delivery_id));",
-    }])?.store_ahead() {
-        return Err("runner uploads schema ahead".into());
-    }
-    Ok(())
-}
 
 /// An upload's metadata and progress, never its bytes.
 pub(crate) struct Upload {

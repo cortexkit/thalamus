@@ -6,13 +6,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const NAMESPACE: &str = "runner_deferred_interrupts";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_deferred_interrupts (session_ref TEXT NOT NULL, run_id TEXT NOT NULL, intent TEXT NOT NULL, PRIMARY KEY(session_ref,run_id)) WITHOUT ROWID;",
-}];
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Intent {
@@ -21,13 +14,6 @@ pub(crate) struct Intent {
     pub expected_host: thalamus_harness::process_identity::ProcessIdentity,
     pub restore_epoch: Option<String>,
     pub lineage: String,
-}
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner deferred-interrupt schema ahead".into());
-    }
-    Ok(())
 }
 
 impl Intent {

@@ -5,9 +5,6 @@
 //! Rows wait here while routing is away, across a stop that couldn't send them and
 //! across a crash; the next start sends what an earlier run left, oldest first.
 //!
-//! The table has a namespace of its own, so a build without it ignores it and a rollback
-//! stays a plain swap of binaries.
-//!
 //! The relay holds only the outbox's oldest rows in memory, at most [`QUEUE_CAPACITY`]
 //! of them, in the order they were stored. Rows stored while that many are held stay in
 //! the store alone and are read back, in order, once the ones held are sent.
@@ -15,7 +12,7 @@ use super::{Queued, QUEUE_CAPACITY};
 #[cfg(test)]
 use crate::sqlite_integer::read_u64;
 use crate::Error;
-use cortexkit_store::{Migration, SqliteStore};
+use cortexkit_store::SqliteStore;
 use rusqlite::{params, types::ValueRef, OptionalExtension};
 use serde_json::Value;
 use std::{
@@ -26,25 +23,6 @@ use std::{
         Arc, Mutex, MutexGuard, RwLock, Weak,
     },
 };
-
-pub(crate) const NAMESPACE: &str = "runner_routing_outbox";
-pub(crate) const VERSION: u32 = 1;
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: VERSION,
-    // `seq` is the order rows were stored in, which is the order they are sent in.
-    // AUTOINCREMENT keeps it from reusing the number of a row already deleted, so a row
-    // stored later always sorts after every row stored before it. `parked` is why a send
-    // set the row aside (see [`Outbox::park`]), null while it waits to be sent.
-    statements: "CREATE TABLE harness_runner_routing_outbox (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        event_id TEXT NOT NULL UNIQUE,
-        module TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        params TEXT NOT NULL,
-        stored_at_ms INTEGER NOT NULL,
-        parked TEXT
-    );",
-}];
 
 /// An outbox holding more rows than this is logged at warning with its row count, at
 /// the start and each time the count passes another multiple of it while it grows.
@@ -146,17 +124,14 @@ impl Outbox {
         tokio::task::spawn_blocking(move || op(&outbox)).await?
     }
 
-    /// The outbox in `store`, its migration applied. Every row an earlier run left is
+    /// The outbox in `store`. Every row an earlier run left is
     /// sent before any this run stores, parked rows included: each start gives a parked
     /// row one more try.
     pub(super) fn open(
         store: Arc<SqliteStore>,
         parked_sink: Option<ParkedSink>,
     ) -> Result<Self, Error> {
-        crate::fact_events::enable(&store)?;
-        if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-            return Err("routing observation outbox schema ahead".into());
-        }
+        crate::store_schema::migrate_main(&store)?;
         let (held, parked): (i64, i64) = store.with_read(|connection| {
             connection.query_row(
                 "SELECT count(*), count(parked) FROM harness_runner_routing_outbox",

@@ -6,20 +6,6 @@ use cortexkit_role_tool_provider::catalog::CatalogRequest;
 
 use crate::runner::tool_discovery::{Candidate, Catalog, Evaluation, PROBE_INTERVAL_MS};
 
-pub(crate) const NAMESPACE: &str = "runner_tool_catalogs";
-pub(crate) const VERSION: u32 = 1;
-const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: include_str!("tool_catalogs.sql"),
-}];
-
-pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner tool catalogs schema ahead".into());
-    }
-    Ok(())
-}
-
 impl Tx<'_> {
     #[cfg(test)]
     pub(crate) fn tool_catalogs(&self, generation: u64) -> rusqlite::Result<Vec<Catalog>> {

@@ -14,25 +14,11 @@
 //! rows, so they need no schema change.
 use super::*;
 
-pub(crate) const NAMESPACE: &str = "runner_request_answers";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_request_answers (session_ref TEXT NOT NULL, route TEXT NOT NULL, request_id TEXT NOT NULL CHECK(length(request_id) BETWEEN 1 AND 128), answer TEXT NOT NULL, restore_epoch TEXT, plan_identity TEXT, stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,route,request_id)) WITHOUT ROWID;",
-}];
-
 /// How many answers are kept for each session and route, newest first: a request is
 /// repeated only while its plugin waits for the reply, and a session's model requests go
 /// one at a time, so only the latest few matter. Eight leaves room for the account
 /// questions a session can have open together on its routing route.
 pub(crate) const KEPT_PER_ROUTE: u32 = 8;
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner request-answers schema ahead".into());
-    }
-    Ok(())
-}
 
 /// The route `caller`'s `session.promote` answers are kept under. Plugin routes are plain
 /// names, so a JSON array never collides with one.

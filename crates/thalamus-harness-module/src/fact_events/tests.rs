@@ -33,7 +33,7 @@ impl Bus for FakeBus {
 
 fn store(label: &str) -> Arc<SqliteStore> {
     let store = crate::routing::tests::scratch_store(label);
-    enable(&store).unwrap();
+    crate::store_schema::migrate_main(&store).unwrap();
     store
 }
 

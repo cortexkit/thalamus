@@ -1,0 +1,198 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use rusqlite::Connection;
+
+use crate::{preflight, tests, wire};
+
+const BASELINE: &str = include_str!("../../test-vectors/store-schema-baseline.sql");
+const OLD_VERSION: &str =
+    "run Thalamus build d298bf681 first; harness_ledger is at version 4, expected 5";
+
+fn from_squash_point(path: &Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(BASELINE).unwrap();
+    conn
+}
+
+fn versions(conn: &Connection) -> BTreeMap<String, u32> {
+    conn.prepare("SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
+    conn.prepare(
+        "SELECT namespace, version, applied_at_unix FROM cortexkit_schema_version
+         WHERE namespace NOT IN ('thalamus', 'thalamus_ledger', 'thalamus_high_water')
+         ORDER BY namespace, version",
+    )
+    .unwrap()
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+fn seeds(conn: &Connection) -> (i64, i64, [i64; 5]) {
+    (
+        conn.query_row("SELECT active FROM harness_agent_swap", [], |row| {
+            row.get(0)
+        })
+        .unwrap(),
+        conn.query_row(
+            "SELECT applied FROM harness_runner_display_rules",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap(),
+        conn.query_row(
+            "SELECT * FROM harness_runner_media_backfill_totals",
+            [],
+            |row| {
+                Ok([
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )
+        .unwrap(),
+    )
+}
+
+fn without_writer_metadata(schema: &[(String, String, String)]) -> Vec<&(String, String, String)> {
+    schema
+        .iter()
+        .filter(|(_, name, _)| !matches!(name.as_str(), "cortexkit_owner" | "cortexkit_fence"))
+        .collect()
+}
+
+fn stored_schema(conn: &Connection) -> Vec<(String, String, String)> {
+    conn.prepare("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type, name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn new_chains() -> BTreeMap<String, u32> {
+    BTreeMap::from([
+        ("thalamus".into(), 1),
+        ("thalamus_ledger".into(), 1),
+        ("thalamus_high_water".into(), 1),
+    ])
+}
+
+#[tokio::test]
+async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let conn = from_squash_point(&path);
+    assert_eq!(versions(&conn).len(), 59);
+    // A real store can have advanced these singleton rows since it was seeded.
+    conn.execute_batch(
+        "UPDATE harness_agent_swap SET active=1;
+         UPDATE harness_runner_display_rules SET applied=17;
+         UPDATE harness_runner_media_backfill_totals SET sessions=7;
+         INSERT INTO cortexkit_schema_version VALUES ('leftover', 123, 45);",
+    )
+    .unwrap();
+    let schema = stored_schema(&conn);
+    let seeds_before = seeds(&conn);
+    let old_before = old_rows(&conn);
+    let mut expected = versions(&conn);
+    expected.extend(new_chains());
+    drop(conn);
+    let opened = tests::started_schema(&path);
+    assert_eq!(
+        without_writer_metadata(&opened),
+        without_writer_metadata(&schema)
+    );
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(versions(&conn), expected);
+    assert_eq!(old_rows(&conn), old_before);
+    assert_eq!(seeds(&conn), seeds_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_squash_finishes_from_a_fresh_or_squash_point_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = tests::started_schema(&dir.path().join("reference.db"));
+    for upgraded in [false, true] {
+        let case = tempfile::tempdir().unwrap();
+        let path = case.path().join("store.db");
+        if upgraded {
+            from_squash_point(&path);
+        }
+        let hello = tests::ack(&path);
+        let descriptor = serde_json::from_value(hello.storage.clone().unwrap()).unwrap();
+        let store = cortexkit_store::open_sqlite(&descriptor).unwrap();
+        let (name, chain) = super::CHAINS[0];
+        thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
+        let (mut expected, old_before) = store
+            .with_read(|conn| Ok((versions(conn), old_rows(conn))))
+            .unwrap();
+        assert_eq!(expected.len(), if upgraded { 60 } else { 1 });
+        drop(store);
+        tests::await_lease(&path, std::time::Duration::from_secs(2));
+        expected.extend(new_chains());
+        assert_eq!(tests::started_schema(&path), fresh);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(versions(&conn), expected);
+        assert_eq!(old_rows(&conn), old_before);
+        assert_eq!(seeds(&conn), (0, 6, [1, 0, 0, 0, 0]));
+    }
+}
+
+#[test]
+fn a_store_before_the_squash_point_is_refused_before_migrating() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    drop(from_squash_point(&path));
+    let hello = tests::ack(&path);
+    let descriptor = serde_json::from_value(hello.storage.clone().unwrap()).unwrap();
+    let problem = format!("store_before_squash_point: {OLD_VERSION}");
+    let writer = cortexkit_store::open_sqlite(&descriptor).unwrap();
+    writer.with_conn_fenced(|tx| {
+        tx.execute("DELETE FROM cortexkit_schema_version WHERE namespace='harness_ledger' AND version=5", [])
+    }).unwrap();
+    let expected = writer.with_read(|conn| Ok(versions(conn))).unwrap();
+    assert_eq!(
+        preflight::check_store(&descriptor).unwrap_err(),
+        std::slice::from_ref(&problem)
+    );
+    drop(writer);
+    let error = wire::open_ledger(&hello)
+        .err()
+        .expect("opened a pre-squash store");
+    assert_eq!(
+        error.to_string(),
+        format!("start refused by its compatibility preflight: {problem}")
+    );
+    assert_eq!(versions(&Connection::open(&path).unwrap()), expected);
+}
+
+#[test]
+fn a_partial_old_chain_set_is_refused_even_with_a_new_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let conn = from_squash_point(&path);
+    conn.execute_batch(
+        "DELETE FROM cortexkit_schema_version WHERE namespace='runner_window';
+         INSERT INTO cortexkit_schema_version VALUES ('thalamus', 1, 0);",
+    )
+    .unwrap();
+    drop(conn);
+    let hello = tests::ack(&path);
+    let error = wire::open_ledger(&hello)
+        .err()
+        .expect("opened a partial old store");
+    assert_eq!(error.to_string(), "start refused by its compatibility preflight: store_before_squash_point: run Thalamus build d298bf681 first; runner_window is missing (expected version 3)");
+}

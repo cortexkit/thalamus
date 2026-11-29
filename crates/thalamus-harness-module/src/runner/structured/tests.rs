@@ -526,8 +526,8 @@ async fn additive_run_member_keeps_the_old_store_version_and_can_be_opened_on_ro
     }
     let mut f = fixture();
     let (reference, run_id) = start(&f, "submit_tool").await;
-    let version = thalamus_harness::ledger::llm_runner::VERSION;
-    assert_eq!(version, 8);
+    let version = thalamus_harness::ledger::MIGRATION_VERSION;
+    assert_eq!(version, 1);
     let raw: Value = f
         .runner
         .store

@@ -5,21 +5,6 @@
 use super::*;
 use crate::native_tools::HandedBack;
 
-pub(crate) const NAMESPACE: &str = "runner_yielded_calls";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_yielded_call (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), provider TEXT NOT NULL, provider_key TEXT NOT NULL CHECK(length(provider_key)>0), carrier TEXT NOT NULL, tool TEXT NOT NULL, scope TEXT NOT NULL, yielded_at INTEGER NOT NULL, noticed_at INTEGER, PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;
-CREATE INDEX harness_runner_yielded_call_waiting ON harness_runner_yielded_call(provider,provider_key) WHERE noticed_at IS NULL;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner yielded call schema ahead".into());
-    }
-    Ok(())
-}
-
 // The ledger keeps a stored late result however old it is while it belongs to a
 // handed-back call whose notice hasn't been dealt with: the module may be down when the
 // result comes, and the notice is sent once it starts again. That condition is part of

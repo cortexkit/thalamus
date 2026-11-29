@@ -5,23 +5,3 @@
 //!
 //! The migration that creates it stays, under its own namespace, so every store keeps
 //! the schema the shipped chain recorded.
-use super::*;
-
-pub(crate) const NAMESPACE: &str = "runner_model_digest";
-pub(crate) const VERSION: u32 = 1;
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db
-        .migrate(
-            NAMESPACE,
-            &[cortexkit_store::Migration {
-                version: VERSION,
-                statements: "CREATE TABLE harness_runner_model_digest (session_ref TEXT NOT NULL, mid TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(session_ref,mid)) WITHOUT ROWID;",
-            }],
-        )?
-        .store_ahead()
-    {
-        return Err("runner model digest schema ahead".into());
-    }
-    Ok(())
-}

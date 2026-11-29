@@ -164,11 +164,6 @@ pub use restore::{RestoreRequest, Restorer};
 /// The management operation that rebuilds missing harness data from the streams.
 pub const RESTORE_OPERATION: &str = "agent_streams.restore";
 
-/// Apply the agent streams' cursor chain to `store`.
-pub(crate) fn migrate(store: &Arc<cortexkit_store::SqliteStore>) -> Result<(), crate::Error> {
-    cursor::Cursors::open(store.clone()).map(|_| ())
-}
-
 /// Whether the store's restore check found it restored or replaced since its last run, so
 /// every stream cursor is checked against Engram before anything is admitted.
 pub fn restore_reported(report: &thalamus_high_water::Report) -> bool {

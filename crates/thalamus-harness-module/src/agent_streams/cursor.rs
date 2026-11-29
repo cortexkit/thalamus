@@ -1,4 +1,4 @@
-//! The durable cursor of each agent stream: the `runner_agent_streams` migration chain.
+//! The durable cursor of each agent stream.
 //!
 //! One row per streamed session holds the container, the stream's durable end as Engram
 //! acknowledged it, the SHA-256 state at that end, and the producer's position in the
@@ -15,53 +15,13 @@
 //! found by comparing them with OpenCode's own. It changes in the same transactions as the
 //! row, so it always describes the stream up to the recorded end. No message body is ever
 //! stored here.
-//!
-//! The chain has a namespace of its own, so a build without it ignores both tables and a
-//! rollback stays a plain swap of binaries.
 use crate::sqlite_integer::read_u64;
 use crate::Error;
-use cortexkit_store::{Migration, SqliteStore};
+use cortexkit_store::SqliteStore;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-
-pub(crate) const NAMESPACE: &str = "runner_agent_streams";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    version: VERSION,
-    // `bytes` and `digest` are the size and SHA-256 of the record's newest payload in the
-    // stream, so the producer knows the session's message bytes and whether a row changed
-    // without keeping its body. `put_at` is the stream end just past the frame that first put the record; a record
-    // removed by a frame still unconfirmed in the cloud keeps its row, marked with that
-    // frame's end in `removed_at`, until the cloud confirms the removal, so a resend from
-    // an earlier end can bring it back.
-    statements: "CREATE TABLE harness_runner_agent_stream (
-        session_ref TEXT PRIMARY KEY,
-        container TEXT NOT NULL,
-        harness TEXT NOT NULL,
-        native_session TEXT NOT NULL,
-        host_version TEXT NOT NULL,
-        stream_end INTEGER NOT NULL,
-        hash_state TEXT NOT NULL,
-        position TEXT NOT NULL,
-        unconfirmed TEXT NOT NULL,
-        partial TEXT,
-        retention TEXT,
-        cloud_end INTEGER NOT NULL,
-        covered INTEGER NOT NULL,
-        updated_at_ms INTEGER NOT NULL
-    ) WITHOUT ROWID;
-    CREATE TABLE harness_runner_agent_stream_id (
-        session_ref TEXT NOT NULL,
-        record_id TEXT NOT NULL,
-        bytes INTEGER NOT NULL,
-        digest TEXT NOT NULL,
-        put_at INTEGER NOT NULL,
-        removed_at INTEGER,
-        PRIMARY KEY(session_ref, record_id)
-    ) WITHOUT ROWID;",
-}];
 
 /// The producer's place in the harness data at a stream end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,9 +167,7 @@ const COLUMNS: &str = "session_ref, container, harness, native_session, host_ver
 
 impl Cursors {
     pub(crate) fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
-        if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-            return Err("agent stream cursor schema ahead".into());
-        }
+        crate::store_schema::migrate_main(&store)?;
         Ok(Self {
             store,
             message_totals: Default::default(),

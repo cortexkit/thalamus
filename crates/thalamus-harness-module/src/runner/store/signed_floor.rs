@@ -8,21 +8,6 @@
 use super::*;
 use crate::runner::signed_floor::Floor;
 
-pub(crate) const NAMESPACE: &str = "runner_signed_floor";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_signed_floor (session_ref TEXT PRIMARY KEY, through_mid TEXT NOT NULL CHECK(length(through_mid)>0), through_ordinal INTEGER NOT NULL CHECK(through_ordinal>=0), tools_digest TEXT NOT NULL) WITHOUT ROWID;
-CREATE TABLE harness_runner_offered_tools (session_ref TEXT PRIMARY KEY, tools TEXT NOT NULL) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner signed floor schema ahead".into());
-    }
-    Ok(())
-}
-
 impl Tx<'_> {
     /// The session's signed floor, `None` for a session without one.
     pub(crate) fn signed_floor(&self) -> rusqlite::Result<Option<Floor>> {

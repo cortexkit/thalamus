@@ -156,13 +156,32 @@ fn read_floors(conn: &Connection) -> rusqlite::Result<BTreeMap<String, u64>> {
     rows.collect()
 }
 
-/// Classify the store against its sidecar. Applies the `high_water` migration and
-/// reads; writes nothing else.
+/// Classify the store against its sidecar. Applies the high-water migrations and reads;
+/// writes nothing else.
 ///
 /// Run it first, right after the store is opened and before any other write: the
 /// writer-fence cross-check reads the epoch the previous run left, and a write that
 /// allocates before [`Opening::finish`] would not be reserved.
 pub fn check(store: &SqliteStore, config: &Config<'_>) -> Result<Opening, Error> {
+    check_namespace(store, config, NAMESPACE, MIGRATIONS)
+}
+
+/// Classify the separate payer database, which keeps its original high-water chain.
+pub fn check_payer(store: &SqliteStore, config: &Config<'_>) -> Result<Opening, Error> {
+    check_namespace(
+        store,
+        config,
+        crate::schema::PAYER_NAMESPACE,
+        crate::schema::PAYER_MIGRATIONS,
+    )
+}
+
+fn check_namespace(
+    store: &SqliteStore,
+    config: &Config<'_>,
+    namespace: &str,
+    migrations: &[cortexkit_store::Migration],
+) -> Result<Opening, Error> {
     for (at, family) in config.families.iter().enumerate() {
         assert!(
             family.block > 0,
@@ -175,7 +194,7 @@ pub fn check(store: &SqliteStore, config: &Config<'_>) -> Result<Opening, Error>
             family.name
         );
     }
-    let outcome = store.migrate(NAMESPACE, MIGRATIONS)?;
+    let outcome = store.migrate(namespace, migrations)?;
     if outcome.store_ahead() {
         return Err(Error::SchemaAhead {
             recorded: outcome.recorded,

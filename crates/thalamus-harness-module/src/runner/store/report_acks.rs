@@ -1,20 +1,6 @@
 //! Report-consumption identities are retained until the producer no longer queues them.
 use super::*;
 
-pub(crate) const NAMESPACE: &str = "runner_report_acks";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_report_acks (session_ref TEXT NOT NULL, key TEXT NOT NULL, restore_epoch TEXT, stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,key)) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner report-acks schema ahead".into());
-    }
-    Ok(())
-}
-
 impl Tx<'_> {
     pub(crate) fn report_acked(&self, key: &str, epoch: Option<&str>) -> rusqlite::Result<bool> {
         self.tx.query_row(

@@ -2,12 +2,16 @@
 
 use cortexkit_store::Migration;
 
-/// The migration namespace. A namespace of its own, like the runner's tag ledger, so a
-/// binary that predates these tables still opens the store: cortexkit-store ignores a
-/// namespace a binary does not know, but refuses one it knows recorded above its chain.
-pub const NAMESPACE: &str = "high_water";
+pub const NAMESPACE: &str = "thalamus_high_water";
 
 pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("schema.sql"),
+}];
+
+// Payer data lives in its own file and keeps its existing migration namespace.
+pub(crate) const PAYER_NAMESPACE: &str = "high_water";
+pub(crate) const PAYER_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: "
         -- One row per family: how many numbers the family has handed out in this store,

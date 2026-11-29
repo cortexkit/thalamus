@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_compaction::view::AppliedView;
-use cortexkit_store::{Migration, SqliteStore};
+use cortexkit_store::SqliteStore;
 use rusqlite::{params, OptionalExtension};
 
 use super::notices::Outbox;
@@ -42,97 +42,6 @@ use super::views::{Rendered, Views};
 mod omissions;
 pub(crate) use omissions::recorded_for_message;
 pub(super) use omissions::{Decision, OmissionWrite, PartDecision, Reseed};
-
-/// The chains `--migration-chains` reports, so the deploy check sees these tables.
-pub(crate) const NAMESPACE: &str = "runner_compaction_session";
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-CREATE TABLE runner_compaction_session (
-    session_ref TEXT PRIMARY KEY NOT NULL,
-    views TEXT NOT NULL,
-    outbox TEXT NOT NULL,
-    setup TEXT NOT NULL
-);",
-}];
-/// The parts of a session's compaction state that change at nearly every step and
-/// notice, apart from its views (see the module notes). Not `runner_compaction_state`:
-/// stores an earlier compaction engine wrote may still hold a table of that name, which
-/// `crate::high_water::runner_state` repairs.
-pub(crate) const PROGRESS_NAMESPACE: &str = "runner_compaction_progress";
-pub(crate) const PROGRESS_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-CREATE TABLE runner_compaction_progress (
-    session_ref TEXT PRIMARY KEY NOT NULL,
-    outbox TEXT NOT NULL,
-    setup TEXT NOT NULL,
-    requests TEXT NOT NULL
-);",
-}];
-pub(crate) const NUMBERS_NAMESPACE: &str = "runner_part_numbers";
-pub(crate) const NUMBERS_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-CREATE TABLE runner_part_number (
-    session_ref TEXT NOT NULL,
-    number INTEGER NOT NULL,
-    since_ms INTEGER NOT NULL,
-    mid TEXT NOT NULL,
-    part TEXT NOT NULL,
-    PRIMARY KEY(session_ref, number, since_ms)
-) WITHOUT ROWID;
-CREATE INDEX runner_part_number_mid ON runner_part_number(session_ref, mid);",
-}];
-pub(crate) const OMISSIONS_NAMESPACE: &str = "runner_part_omissions";
-pub(crate) const OMISSIONS_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-CREATE TABLE runner_part_omission (
-    session_ref TEXT NOT NULL,
-    mid TEXT NOT NULL,
-    part TEXT NOT NULL,
-    decision INTEGER NOT NULL CHECK(decision IN (0,1,2)),
-    PRIMARY KEY(session_ref,mid,part)
-) WITHOUT ROWID;",
-}];
-/// The view each reply was produced under (`Views::generated_under`), one row per
-/// reply. A step reads and writes only the replies it maps, so a session's attributions
-/// growing with every turn doesn't grow what each turn loads and saves.
-pub(crate) const REPLY_VIEW_NAMESPACE: &str = "runner_reply_view";
-pub(crate) const REPLY_VIEW_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-CREATE TABLE runner_reply_view (
-    session_ref TEXT NOT NULL,
-    mid TEXT NOT NULL,
-    view TEXT NOT NULL,
-    PRIMARY KEY(session_ref, mid)
-) WITHOUT ROWID;",
-}];
-/// The highest statement stamp each session has reserved (`statement_seq` in Setup and
-/// conditions, compaction contract W3.5). A table of its own, never a member of a JSON
-/// row: a build that doesn't know the stamp rewrites the progress row with only the
-/// members it knows, and a stamp kept there would start again from zero after a rollback
-/// and a roll-forward, below stamps the provider already holds.
-pub(crate) const STATEMENT_SEQ_NAMESPACE: &str = "runner_statement_seq";
-pub(crate) const STATEMENT_SEQ_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-CREATE TABLE runner_statement_seq (
-    session_ref TEXT PRIMARY KEY NOT NULL,
-    reserved_through INTEGER NOT NULL
-);",
-}];
-pub(crate) const FLOOR_NAMESPACE: &str = "runner_history_floor";
-pub(crate) const FLOOR_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-CREATE TABLE runner_history_floor (
-    session_ref TEXT PRIMARY KEY NOT NULL,
-    history_version INTEGER NOT NULL
-);",
-}];
 
 /// A session's compaction state as stored.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -352,38 +261,7 @@ impl CompactionStore {
     }
 
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, crate::Error> {
-        open_views(&store)?;
-        if store
-            .migrate(FLOOR_NAMESPACE, FLOOR_MIGRATIONS)?
-            .store_ahead()
-        {
-            return Err("runner_history_floor_schema_ahead".into());
-        }
-        if store
-            .migrate(NUMBERS_NAMESPACE, NUMBERS_MIGRATIONS)?
-            .store_ahead()
-        {
-            return Err("runner_part_numbers_schema_ahead".into());
-        }
-        open_omissions(&store)?;
-        if store
-            .migrate(REPLY_VIEW_NAMESPACE, REPLY_VIEW_MIGRATIONS)?
-            .store_ahead()
-        {
-            return Err("runner_reply_view_schema_ahead".into());
-        }
-        if store
-            .migrate(PROGRESS_NAMESPACE, PROGRESS_MIGRATIONS)?
-            .store_ahead()
-        {
-            return Err("runner_compaction_progress_schema_ahead".into());
-        }
-        if store
-            .migrate(STATEMENT_SEQ_NAMESPACE, STATEMENT_SEQ_MIGRATIONS)?
-            .store_ahead()
-        {
-            return Err("runner_statement_seq_schema_ahead".into());
-        }
+        crate::store_schema::migrate_main(&store)?;
         // The sessions whose views skip one part's replaces of their applied view, counted
         // once at the start over the views themselves: few sessions hold views, so one read
         // of them all costs little, and every views write keeps the count after it.
@@ -964,23 +842,6 @@ impl CompactionStore {
         })?;
         Ok(())
     }
-}
-
-pub(crate) fn open_omissions(store: &SqliteStore) -> Result<(), crate::Error> {
-    if store
-        .migrate(OMISSIONS_NAMESPACE, OMISSIONS_MIGRATIONS)?
-        .store_ahead()
-    {
-        return Err("runner_part_omissions_schema_ahead".into());
-    }
-    Ok(())
-}
-
-pub(crate) fn open_views(store: &SqliteStore) -> Result<(), crate::Error> {
-    if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner_compaction_session_schema_ahead".into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

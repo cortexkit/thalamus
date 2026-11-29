@@ -1,7 +1,7 @@
 use super::{not_visible, Get, Notice, Refusal, Viewer};
 use crate::sqlite_integer::{read_optional_u64, sql_i64};
 use crate::{management::SessionScope, Error};
-use cortexkit_store::{Migration, SqliteStore};
+use cortexkit_store::SqliteStore;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -9,24 +9,10 @@ use subc_protocol::{scope::ScopeStamp, Principal};
 
 pub(super) const MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(super) const MAX_BODIES: usize = 10_000;
-/// The session-event store's chain, named so `--migration-chains` reports it.
-pub(crate) const NAMESPACE: &str = "harness_events";
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    statements: "
-CREATE TABLE harness_event_body (
- event_key TEXT PRIMARY KEY, event_name TEXT NOT NULL, body TEXT NOT NULL,
- digest TEXT NOT NULL, session_ref TEXT NOT NULL, agent TEXT, scope TEXT,
- retained_at INTEGER NOT NULL, published_at INTEGER);
-CREATE INDEX harness_event_age ON harness_event_body(retained_at);",
-}];
-
 pub struct Bodies(Arc<SqliteStore>);
 impl Bodies {
     pub fn open(store: Arc<SqliteStore>) -> Result<Arc<Self>, Error> {
-        if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-            return Err("harness_events_schema_ahead".into());
-        }
+        crate::store_schema::migrate_main(&store)?;
         Ok(Arc::new(Self(store)))
     }
     pub(super) fn prune(&self, now: u64) -> Result<(), Error> {

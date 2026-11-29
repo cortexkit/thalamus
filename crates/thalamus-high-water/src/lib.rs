@@ -45,7 +45,7 @@ mod tests;
 pub use boot::boot_identity;
 pub use classify::{Case, Deficit, Reason};
 pub use handle::{
-    check, now_ms, Affected, Config, FamilyReport, HighWater, Opening, Report, Scrub,
+    check, check_payer, now_ms, Affected, Config, FamilyReport, HighWater, Opening, Report, Scrub,
 };
 pub use schema::{MIGRATIONS, NAMESPACE};
 pub use sidecar::{sidecar_path, SIDECAR_FILE};

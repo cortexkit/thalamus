@@ -546,7 +546,7 @@ impl Ledger {
             return Ok(serde_json::to_value(role::describe::DescribeReply::new(
                 REF_KINDS.iter().map(|s| s.to_string()).collect(),
                 vec![role::describe::Store::new(
-                    HARNESS_LEDGER_NAMESPACE,
+                    "harness_ledger",
                     STORE_SYNC_CLASS,
                 )],
                 true,

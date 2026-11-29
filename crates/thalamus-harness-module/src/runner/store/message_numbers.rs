@@ -26,29 +26,6 @@
 use super::*;
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 
-/// The migration chain creating the table, a namespace of its own: a build that doesn't
-/// know the namespace ignores it, so rolling back leaves the table unread.
-pub(crate) const NAMESPACE: &str = "runner_message_numbers";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_message_numbers (
-    session_ref TEXT NOT NULL,
-    ordinal INTEGER NOT NULL,
-    mid TEXT NOT NULL,
-    low INTEGER,
-    high INTEGER,
-    PRIMARY KEY(session_ref, ordinal)
-) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner message numbers schema ahead".into());
-    }
-    Ok(())
-}
-
 /// A message's numbers: the lowest and highest its parts take, or `None` when none of
 /// its parts takes one.
 pub(crate) type Numbers = Option<(u64, u64)>;

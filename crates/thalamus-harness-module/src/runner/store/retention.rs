@@ -172,18 +172,6 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_agent_stream_id",
 ];
 
-pub(super) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    crate::runner::store::retention_fence::enable(db)?;
-    if db.migrate("harness_runner_cleanup", &[cortexkit_store::Migration {
-        version: 1,
-        statements: "CREATE TABLE harness_runner_cleanup (session_ref TEXT NOT NULL, lineage TEXT NOT NULL, compaction INTEGER NOT NULL, shim INTEGER NOT NULL, host INTEGER NOT NULL, PRIMARY KEY(session_ref,lineage));
-        CREATE TABLE harness_runner_retired_native (native_id TEXT PRIMARY KEY NOT NULL);",
-    }])?.store_ahead() {
-        return Err("harness runner cleanup schema ahead".into());
-    }
-    Ok(())
-}
-
 impl Store {
     #[track_caller]
     pub(crate) fn publish_billing(

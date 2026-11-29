@@ -323,36 +323,6 @@ pub(crate) static RECORD_DECODES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// The index that finds where a session's current history line begins in its event log
-/// ([`Store::lineage_cursor`]), which every subscription reads when it attaches. Without
-/// it that read parses every event the session ever logged, which for a long-running
-/// session (an agent's main one) is over a hundred thousand. Only the few events that name a lineage (`admitted`, `host_started`,
-/// `lineage_changed`) are indexed. An event that is not valid JSON is left out: without
-/// `json_valid` first, building the index fails on such a row, and with it the start.
-pub(crate) const EVENT_LINEAGE_NAMESPACE: &str = "runner_event_lineage";
-pub(crate) const EVENT_LINEAGE_VERSION: u32 = 1;
-pub(crate) const EVENT_LINEAGE_MIGRATIONS: &[cortexkit_store::Migration] =
-    &[cortexkit_store::Migration {
-        version: EVENT_LINEAGE_VERSION,
-        statements: "CREATE INDEX harness_runner_event_lineage ON harness_runner_event(session_ref, json_extract(event,'$.lineage_id'), wal_seq, sub_index) WHERE json_valid(event) AND json_extract(event,'$.lineage_id') IS NOT NULL;",
-    }];
-
-/// Three indexes the window storage's first version gained after some stores had
-/// already applied it. A store never reruns a version it recorded, so such a store
-/// lacked them, and every query naming one failed with "no such index". They are
-/// created here by a migration namespace of their own, with its own version numbers.
-/// A build that doesn't know a namespace ignores it, so the previous build still opens
-/// the store; `IF NOT EXISTS` leaves a store that has them unchanged.
-pub(crate) const ENTRY_INDEXES_NAMESPACE: &str = "runner_entry_indexes";
-pub(crate) const ENTRY_INDEXES_VERSION: u32 = 1;
-pub(crate) const ENTRY_INDEXES_MIGRATIONS: &[cortexkit_store::Migration] =
-    &[cortexkit_store::Migration {
-        version: ENTRY_INDEXES_VERSION,
-        statements: "CREATE INDEX IF NOT EXISTS harness_runner_entry_origin_order ON harness_runner_entry(session_ref, lineage, origin, ordinal);
-CREATE INDEX IF NOT EXISTS harness_runner_unowned_mid ON harness_runner_entry(session_ref, lineage, mid) WHERE run_id IS NULL;
-CREATE INDEX IF NOT EXISTS harness_runner_unowned_parent ON harness_runner_entry(session_ref, lineage, parent_mid) WHERE run_id IS NULL;",
-    }];
-
 /// [`Store::lineage_cursor`]'s query. It repeats the index's expression and its
 /// condition word for word, which is what lets SQLite read it through
 /// `harness_runner_event_lineage` instead of walking the session's events.
@@ -360,21 +330,6 @@ pub(crate) const LINEAGE_START: &str = "SELECT wal_seq, sub_index FROM harness_r
      WHERE session_ref=?1 AND json_valid(event) AND json_extract(event,'$.lineage_id')=?2 \
      ORDER BY wal_seq DESC, sub_index DESC LIMIT 1";
 
-/// What each raise of a session's history version changed, for `session.history`'s
-/// cursors (llm-runner §4.6): a cursor holds while the entry it was minted beside and
-/// every older entry are unchanged. Each row names the lowest ordinal the raise to
-/// `history_version` changed, NULL when it changed none. A raised version with no row
-/// is one whose change isn't known (raised by a build before this table, by a store's
-/// restore, or by a new display rule), and a cursor from before it expires. A session
-/// keeps only its newest [`HISTORY_REWRITES_KEPT`] rows, so a cursor from before those
-/// expires the same way. A build before this table neither reads nor writes it.
-pub(crate) const HISTORY_REWRITE_NAMESPACE: &str = "runner_history_rewrite";
-pub(crate) const HISTORY_REWRITE_VERSION: u32 = 1;
-pub(crate) const HISTORY_REWRITE_MIGRATIONS: &[cortexkit_store::Migration] =
-    &[cortexkit_store::Migration {
-        version: HISTORY_REWRITE_VERSION,
-        statements: "CREATE TABLE harness_runner_history_rewrite (session_ref TEXT NOT NULL, history_version INTEGER NOT NULL, changed_from INTEGER, PRIMARY KEY(session_ref, history_version)) WITHOUT ROWID;",
-    }];
 /// How many raises of its history version a session keeps the record of.
 pub(crate) const HISTORY_REWRITES_KEPT: u64 = 1_000;
 
@@ -1415,29 +1370,7 @@ impl Store {
     #[track_caller]
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         let _timing = WriterTiming::at_open();
-        thalamus_harness::ledger::llm_runner::enable(&store)?;
-        thalamus_harness::ledger::llm_runner::enable_window(&store)?;
-        super::send_events::enable(&store)?;
-        tool_changes::enable(&store)?;
-        tool_catalogs::enable(&store)?;
-        if store
-            .migrate(EVENT_LINEAGE_NAMESPACE, EVENT_LINEAGE_MIGRATIONS)?
-            .store_ahead()
-        {
-            return Err("runner event lineage index schema ahead".into());
-        }
-        if store
-            .migrate(ENTRY_INDEXES_NAMESPACE, ENTRY_INDEXES_MIGRATIONS)?
-            .store_ahead()
-        {
-            return Err("runner entry index schema ahead".into());
-        }
-        if store
-            .migrate(HISTORY_REWRITE_NAMESPACE, HISTORY_REWRITE_MIGRATIONS)?
-            .store_ahead()
-        {
-            return Err("runner history rewrite schema ahead".into());
-        }
+        crate::store_schema::migrate_main(&store)?;
         let content = Arc::new(harness_content::ContentSources::default());
         store.with_conn(|conn| {
             let invalid: bool = conn.query_row("SELECT EXISTS(
@@ -1483,10 +1416,6 @@ impl Store {
                 .rebuild_projections(&lineage, count)
             })?;
         }
-        retention::enable(&store)?;
-        crate::bridge::shim::migrate(&store)?;
-        user_commands::enable(&store)?;
-        media::enable_index(&store)?;
         media::convert_legacy(&store)?;
         // Rebuilding a fenced table drops its retention triggers. When any session was
         // ever retired, put them back before anything writes.
@@ -1497,40 +1426,6 @@ impl Store {
                 |r| r.get(0),
             )
         })?;
-        if fenced {
-            store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
-        }
-        uploads::enable(&store)?;
-        session_usage::enable(&store)?;
-        model_digest::enable(&store)?;
-        call_identity::enable(&store)?;
-        call_times::enable(&store)?;
-        output_refs::enable(&store)?;
-        display_rules::enable(&store)?;
-        media_backfill::enable(&store)?;
-        session_parts::enable(&store)?;
-        tool_call_records::enable(&store)?;
-        handed_back_calls::enable(&store)?;
-        deleted_calls::enable(&store)?;
-        provider_notice_keys::enable(&store)?;
-        stop_all_replies::enable(&store)?;
-        request_answers::enable(&store)?;
-        run_request_facts::enable(&store)?;
-        report_acks::enable(&store)?;
-        step_refusals::enable(&store)?;
-        deferred_interrupts::enable(&store)?;
-        restore_calls::enable(&store)?;
-        forks::enable(&store)?;
-        scenario_copies::enable(&store)?;
-        payer_queue::enable(&store)?;
-        signed_floor::enable(&store)?;
-        message_numbers::enable(&store)?;
-        crate::neutral::store::open_views(&store)?;
-        crate::neutral::store::open_omissions(&store)?;
-        number_fill::enable(&store)?;
-        number_unknown::enable(&store)?;
-        // A late chain may have created a table the earlier fence pass skipped.
-        // Retired sessions must be fenced there before any writer is exposed.
         if fenced {
             store.with_conn_fenced(|tx| Tx::detached(tx, "").install_retention_fences())?;
         }

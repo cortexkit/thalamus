@@ -4,20 +4,6 @@
 //! store and never reads it.
 use super::*;
 
-pub(crate) const NAMESPACE: &str = "runner_stop_all";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_stop_all (session_ref TEXT NOT NULL, request_id TEXT NOT NULL CHECK(length(request_id) BETWEEN 1 AND 128), reply TEXT NOT NULL, stored_at INTEGER NOT NULL, PRIMARY KEY(session_ref,request_id)) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner stop-all schema ahead".into());
-    }
-    Ok(())
-}
-
 impl Tx<'_> {
     /// The reply stored for the session's stop request `request_id`, if one was.
     pub(crate) fn stop_all_reply(&self, request_id: &str) -> rusqlite::Result<Option<Value>> {

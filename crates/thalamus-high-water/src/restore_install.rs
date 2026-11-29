@@ -92,6 +92,9 @@ const JOURNALS: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// Checks the live data directory under the writer lease before placement starts.
 pub type PlacementGuard = fn(&Path) -> Result<(), Refusal>;
 
+/// Checks the restored file's recorded versions before it is copied or migrated.
+pub type VersionGuard = fn(&[(String, u32)]) -> Result<(), Refusal>;
+
 /// What a binary tells the command about its own store.
 pub struct Module<'a> {
     /// The binary's name, used in every printed line.
@@ -112,6 +115,7 @@ pub struct Module<'a> {
     /// Each namespace's highest migration version in this binary, as
     /// `--migration-chains` prints them.
     pub chains: Vec<(String, u32)>,
+    pub check_versions: Option<VersionGuard>,
     /// Run this binary's migrations on the copy. The store is a scratch store under
     /// the held lease. It must not open the high-water sidecar: that would rewrite it.
     #[allow(clippy::type_complexity)]
@@ -204,6 +208,7 @@ pub enum Refusal {
     ScratchUnreadable(String),
     IntegrityFailed(String),
     ForeignStore(String),
+    StoreBeforeSquashPoint(String),
     NamespaceAhead {
         namespace: String,
         recorded: u32,
@@ -264,6 +269,7 @@ impl Refusal {
             Self::ScratchUnreadable(_) => "restored-file-unreadable",
             Self::IntegrityFailed(_) => "integrity-check-failed",
             Self::ForeignStore(_) => "foreign-store",
+            Self::StoreBeforeSquashPoint(_) => "store_before_squash_point",
             Self::NamespaceAhead { .. } => "namespace-ahead",
             Self::CopyAheadOfRemovals { .. } => "copy-ahead-of-removals",
             Self::RemovalsJournalMissing { .. } => "removals-journal-missing",
@@ -296,6 +302,7 @@ impl fmt::Display for Refusal {
             Self::ScratchUnreadable(detail) => write!(f, "{detail}"),
             Self::IntegrityFailed(detail) => write!(f, "PRAGMA integrity_check reported: {detail}"),
             Self::ForeignStore(detail) => write!(f, "{detail}"),
+            Self::StoreBeforeSquashPoint(detail) => write!(f, "{detail}"),
             Self::NamespaceAhead { namespace, recorded, chain } => write!(
                 f,
                 "namespace {namespace} is at version {recorded}, but this binary's chain ends at {chain}"
@@ -1015,6 +1022,9 @@ fn check_restored(module: &Module<'_>, scratch: &Path, live: &Path) -> Result<Re
                 module.module_id
             )));
         }
+    }
+    if let Some(check) = module.check_versions {
+        check(&versions)?;
     }
     for (namespace, recorded) in &versions {
         if let Some((_, chain)) = module.chains.iter().find(|(known, _)| known == namespace) {

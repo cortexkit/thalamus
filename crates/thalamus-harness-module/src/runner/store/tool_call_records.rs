@@ -5,32 +5,6 @@
 //! the call twice. Its own namespace, so a build without it still opens the store.
 use super::*;
 
-pub(crate) const NAMESPACE: &str = "runner_tool_calls";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_tool_call (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), tool_call_id TEXT NOT NULL, incarnation TEXT NOT NULL, provider TEXT NOT NULL, tool TEXT NOT NULL, schema_pin TEXT NOT NULL, args_digest TEXT NOT NULL, args TEXT, execution_mode TEXT, scope TEXT NOT NULL, deadline_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('dispatched','held','done','unknown','tombstone')), outcome TEXT, provider_key TEXT NOT NULL, dispatches INTEGER NOT NULL CHECK(dispatches>0), withdrawal TEXT, changed_at INTEGER NOT NULL, PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;
-CREATE INDEX harness_runner_tool_call_open ON harness_runner_tool_call(provider,provider_key) WHERE state IN ('dispatched','held');
-CREATE INDEX harness_runner_tool_call_model ON harness_runner_tool_call(session_ref,tool_call_id);",
-}];
-
-pub(crate) const ROUTE_NAMESPACE: &str = "runner_tool_call_routes";
-pub(crate) const ROUTE_VERSION: u32 = 1;
-pub(crate) const ROUTE_MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: ROUTE_VERSION,
-    statements: "ALTER TABLE harness_runner_tool_call ADD COLUMN tool_route TEXT;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner tool call schema ahead".into());
-    }
-    if db.migrate(ROUTE_NAMESPACE, ROUTE_MIGRATIONS)?.store_ahead() {
-        return Err("runner tool call route schema ahead".into());
-    }
-    Ok(())
-}
-
 /// How long a call's record is kept once the host's history holds the call's result: the
 /// record then only says the call ran, so a late repeat of it is told its result is no
 /// longer held instead of running it again.

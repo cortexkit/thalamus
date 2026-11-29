@@ -1,25 +1,11 @@
 //! The newest run to ask for a model step keeps its request guards across restarts.
 use super::*;
 
-pub(crate) const NAMESPACE: &str = "runner_run_request_facts";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_run_request_facts (session_ref TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL, first_request_seen INTEGER NOT NULL, final_step INTEGER NOT NULL, stored_at INTEGER NOT NULL);",
-}];
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub run_id: String,
     pub first_request_seen: bool,
     pub final_step: bool,
-}
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner run-request facts schema ahead".into());
-    }
-    Ok(())
 }
 
 impl Tx<'_> {

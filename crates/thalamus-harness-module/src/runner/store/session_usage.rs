@@ -15,26 +15,6 @@ use crate::runner::step_events::RecordedStep;
 use crate::sqlite_integer::read_optional_u64;
 use cortexkit_role_llm_runner::usage::SessionUsage;
 
-pub(crate) const NAMESPACE: &str = "runner_session_usage";
-pub(crate) const VERSION: u32 = 1;
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db
-        .migrate(
-            NAMESPACE,
-            &[cortexkit_store::Migration {
-                version: VERSION,
-                statements: "CREATE TABLE harness_runner_usage_step (session_ref TEXT NOT NULL, mid TEXT NOT NULL, PRIMARY KEY(session_ref,mid)) WITHOUT ROWID;
-        CREATE TABLE harness_runner_session_usage (session_ref TEXT PRIMARY KEY, usage TEXT NOT NULL);",
-            }],
-        )?
-        .store_ahead()
-    {
-        return Err("runner session usage schema ahead".into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;
 

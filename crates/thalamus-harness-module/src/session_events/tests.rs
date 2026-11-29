@@ -721,7 +721,7 @@ fn event_namespace_does_not_raise_old_ledger_floor_and_retention_is_bounded() {
     publisher.bodies.save(&n, 1).unwrap();
     publisher.bodies.published(&n.event_key, 1).unwrap();
     let old = Ledger::open(store.clone(), HoldLimit(60_000)).unwrap();
-    assert_eq!(store.migrate("harness_events", &[]).unwrap().recorded, 1);
+    assert_eq!(store.migrate("thalamus", &[]).unwrap().recorded, 1);
     publisher.bodies.prune(store::MAX_AGE_MS + 2).unwrap();
     assert!(publisher
         .bodies

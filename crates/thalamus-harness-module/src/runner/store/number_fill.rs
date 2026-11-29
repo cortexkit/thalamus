@@ -25,33 +25,6 @@ use super::number_unknown::{Cause, Kind};
 use super::*;
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 
-/// The migration chain creating the fill's state, a namespace of its own: a build that
-/// doesn't know the namespace ignores it, so rolling back leaves the table unread.
-pub(crate) const NAMESPACE: &str = "runner_number_fill";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_number_fill (
-    session_ref TEXT PRIMARY KEY NOT NULL,
-    lineage TEXT NOT NULL,
-    state TEXT NOT NULL,
-    start INTEGER,
-    frontier INTEGER,
-    checked INTEGER NOT NULL DEFAULT 0,
-    forward INTEGER,
-    forward_high INTEGER,
-    found INTEGER,
-    expected INTEGER
-) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner number fill schema ahead".into());
-    }
-    Ok(())
-}
-
 /// How many messages one step of the fill reads.
 pub(crate) const BATCH: u64 = 64;
 

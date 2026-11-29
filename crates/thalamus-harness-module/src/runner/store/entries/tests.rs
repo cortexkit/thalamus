@@ -7,8 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use thalamus_harness::ledger::llm_runner::{self, MIGRATIONS, NAMESPACE, VERSION};
-
+use thalamus_harness::ledger::{self, HARNESS_LEDGER_NAMESPACE, MIGRATIONS, MIGRATION_VERSION};
 fn open_db(path: &Path) -> Arc<SqliteStore> {
     Arc::new(
         crate::removals::open(&StorageDescriptor {
@@ -239,76 +238,26 @@ fn fresh_and_missing_namespace_install_all_entry_tables() {
 }
 
 #[test]
-fn empty_legacy_migrates_and_nonempty_or_unknown_history_refuses_without_changes() {
-    for record in [
-        r#"{"history":[]}"#,
-        r#"{"history":["original raw"]}"#,
-        r#"{}"#,
-        r#"{"history":null}"#,
-        "not json",
-    ] {
-        let (_, db) = database("entry-legacy");
-        db.migrate(NAMESPACE, &MIGRATIONS[..2]).unwrap();
-        db.with_conn(|c| {
-            c.execute(
-                "INSERT INTO harness_runner_session VALUES ('legacy',?1,1)",
-                [record],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-        let result = llm_runner::enable(&db);
-        let empty = record == r#"{"history":[]}"#;
-        if empty {
-            result.unwrap();
-        } else {
-            let error = result.unwrap_err().to_string();
-            assert!(
-                error.contains(
-                    "legacy development runner store requires explicit reset or offline conversion"
-                ),
-                "{error}"
-            );
-        }
-        db.with_read(|c| {
-            assert_eq!(
-                c.query_row("SELECT record FROM harness_runner_session", [], |r| r
-                    .get::<_, String>(0))?,
-                if empty { r#"{}"# } else { record }
-            );
-            let installed: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='harness_runner_entry')",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(installed, empty);
-            Ok(())
-        })
-        .unwrap();
-        let outcome = db.migrate(NAMESPACE, &MIGRATIONS[..2]).unwrap();
-        assert_eq!(outcome.recorded, if empty { VERSION } else { 2 });
-    }
-}
-
-#[test]
 fn schema_ahead_and_rollback_floor_still_refuse() {
     let (_, db) = database("entry-ahead");
-    llm_runner::enable(&db).unwrap();
+    ledger::migrate(&db).unwrap();
     assert!(db
-        .migrate(NAMESPACE, &MIGRATIONS[..2])
+        .migrate(HARNESS_LEDGER_NAMESPACE, &[])
         .unwrap()
         .store_ahead());
     let mut ahead = MIGRATIONS.to_vec();
     ahead.push(Migration {
-        version: VERSION + 1,
+        version: MIGRATION_VERSION + 1,
         statements: "CREATE TABLE future_runner(value TEXT);",
     });
-    db.migrate(NAMESPACE, &ahead).unwrap();
-    let error = llm_runner::enable(&db).unwrap_err().to_string();
+    db.migrate(HARNESS_LEDGER_NAMESPACE, &ahead).unwrap();
+    let error = ledger::migrate(&db).unwrap_err().to_string();
     assert!(error.contains("SchemaAhead"), "{error}");
-    assert!(db.migrate(NAMESPACE, MIGRATIONS).unwrap().store_ahead());
+    assert!(db
+        .migrate(HARNESS_LEDGER_NAMESPACE, MIGRATIONS)
+        .unwrap()
+        .store_ahead());
 }
-
 #[test]
 fn huge_entry_is_storage_too_large_without_truncation_or_cursor_advance() {
     let (_, store) = fixture();

@@ -20,7 +20,7 @@ A namespace only the staged build applies is a new chain, which older binaries i
 normally safe. Runner windows are an exception. A build that knows `runner_window` can drop
 a session's earliest message rows (pruning it); older runners require every row from the
 first, so they cannot open a store holding a pruned session. Such a store needs both the
-staged build and the rollback to report `runner_window`.
+staged build and the rollback to report `runner_window` or `thalamus_ledger`.
 A namespace only the store holds is a leftover of removed code, which the staged build
 ignores the same way. Both are listed rather than silently skipped.
 
@@ -211,16 +211,20 @@ def check_runner_window(
 ) -> tuple[list[str], list[Refusal]]:
     if not pruned:
         return [], []
+    # The squash folded runner_window into thalamus_ledger version 1.
+    def supports_windows(chains: dict[str, int]) -> bool:
+        return chains.get("runner_window", 0) >= 1 or chains.get("thalamus_ledger", 0) >= 1
+
     refusals = []
-    if staged.get("runner_window", 0) < 1:
+    if not supports_windows(staged):
         refusals.append(Refusal(
             "runner_window", 1, "staged_runner_window_unsupported",
-            "staged_runner_window_unsupported: pruned runner sessions require runner_window",
+            "staged_runner_window_unsupported: pruned runner sessions require runner_window or thalamus_ledger",
         ))
-    if rollback is None or rollback.get("runner_window", 0) < 1:
+    if rollback is None or not supports_windows(rollback):
         refusals.append(Refusal(
             "runner_window", 1, "rollback_runner_window_unsupported",
-            "rollback_runner_window_unsupported: pruned runner sessions require a rollback reporting runner_window",
+            "rollback_runner_window_unsupported: pruned runner sessions require a rollback reporting runner_window or thalamus_ledger",
         ))
     return ["  runner windows: pruned session content; older runners cannot open this store"], refusals
 

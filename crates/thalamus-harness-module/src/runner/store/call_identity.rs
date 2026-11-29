@@ -2,20 +2,6 @@
 //! is independent so older builds can still open the store after a rollback.
 use super::*;
 
-pub(crate) const NAMESPACE: &str = "runner_call_identity";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_call_dispatch (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), module_id TEXT NOT NULL, schema_pin TEXT NOT NULL CHECK(length(schema_pin)>0), PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner call identity schema ahead".into());
-    }
-    Ok(())
-}
-
 impl Tx<'_> {
     pub(crate) fn record_timed_call_dispatch(
         &mut self,

@@ -8,38 +8,6 @@ use crate::runner::media::{MediaPart, StoredPart};
 use crate::sqlite_integer::{read_u64, sql_i64};
 use cortexkit_store::SqliteStore;
 
-pub(crate) const INDEX_NAMESPACE: &str = "runner_media";
-pub(crate) const INDEX_VERSION: u32 = 1;
-
-/// The media index is keyed by message id, not by how or where entries are stored. Its
-/// first version also indexed every entry stored before it from that entry's descriptor
-/// record, whose `base` held each media payload's reference at its own path (records in
-/// that form now sit in `harness_runner_entry_media_legacy` until [`convert_legacy`]
-/// converts them); an entry without a record gets its rows when a read computes it.
-pub(crate) fn enable_index(db: &SqliteStore) -> Result<(), crate::Error> {
-    if db
-        .migrate(
-            INDEX_NAMESPACE,
-            &[cortexkit_store::Migration {
-                version: INDEX_VERSION,
-                statements: "CREATE TABLE harness_runner_media (session_ref TEXT NOT NULL, lineage TEXT NOT NULL, sha256 TEXT NOT NULL, mid TEXT NOT NULL, path TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(session_ref,lineage,sha256,mid,path)) WITHOUT ROWID;
-                INSERT OR IGNORE INTO harness_runner_media
-                    SELECT m.session_ref, m.lineage, json_extract(j.value,'$.sha256'), e.mid, j.fullkey,
-                           json_extract(j.value,'$.mime'), json_extract(j.value,'$.byte_size')
-                    FROM harness_runner_entry_media_legacy m
-                    JOIN harness_runner_entry e
-                      ON e.session_ref = m.session_ref AND e.lineage = m.lineage AND e.ordinal = m.ordinal,
-                    json_tree(m.base) j
-                    WHERE j.key = 'url' AND j.type = 'object' AND json_extract(j.value,'$.type') = 'media_ref';",
-            }],
-        )?
-        .store_ahead()
-    {
-        return Err("runner media index schema ahead".into());
-    }
-    Ok(())
-}
-
 /// Convert descriptor records written while records kept a described copy of each
 /// message (`harness_runner_entry_media_legacy`): every reference that copy carried
 /// becomes a stored reference at its own pointer, and the old fallback references are

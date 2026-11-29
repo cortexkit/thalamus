@@ -27,30 +27,6 @@ use serde_json::json;
 #[path = "payer_queue_tests.rs"]
 mod tests;
 
-pub(crate) const NAMESPACE: &str = "runner_payer_queue";
-pub(crate) const VERSION: u32 = 1;
-pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
-    version: VERSION,
-    statements: "CREATE TABLE harness_runner_payer_report (
-        session_ref TEXT NOT NULL, attempt_id TEXT NOT NULL, arrival INTEGER NOT NULL,
-        request_group INTEGER NOT NULL, harness TEXT NOT NULL, session TEXT NOT NULL,
-        report TEXT NOT NULL, received_at_ms INTEGER NOT NULL,
-        PRIMARY KEY(session_ref, attempt_id)) WITHOUT ROWID;
-    CREATE TABLE harness_runner_payer_awaiting (
-        session_ref TEXT NOT NULL, response_id TEXT NOT NULL, step_ref TEXT NOT NULL,
-        stored_at_ms INTEGER NOT NULL,
-        PRIMARY KEY(session_ref, response_id)) WITHOUT ROWID;
-    CREATE TABLE harness_runner_payer_outbox (
-        seq INTEGER PRIMARY KEY, attempt_id TEXT NOT NULL UNIQUE, row TEXT NOT NULL);",
-}];
-
-pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
-    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("runner payer queue schema ahead".into());
-    }
-    Ok(())
-}
-
 /// The feed name the Pi host's rows carry.
 const PI: &str = "pi";
 /// The feed name the OpenCode 2 host's rows carry.

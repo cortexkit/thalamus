@@ -15,7 +15,7 @@ use subc_protocol::ModuleHelloAckBody;
 use thalamus_high_water::restore_install::{install, Fault, Refusal, Request};
 use thalamus_high_water::{Deficit, HighWater, Raise, SIDECAR_FILE};
 
-use super::{chains, module};
+use super::module;
 use crate::MODULE_ID;
 
 /// The HELLO_ACK the daemon sends, with the descriptor it delivers for the store.
@@ -133,7 +133,24 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
     }
     assert_eq!(std::fs::read(rig.live.join(SIDECAR_FILE)).unwrap(), sidecar);
 
-    let (_store, handle) = start(&rig.live);
+    let (store, handle) = start(&rig.live);
+    let chains: BTreeMap<String, u32> = store
+        .with_read(|conn| {
+            conn.prepare(
+                "SELECT namespace, MAX(version) FROM cortexkit_schema_version GROUP BY namespace",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+        })
+        .unwrap();
+    assert_eq!(
+        chains,
+        BTreeMap::from([
+            ("thalamus".into(), 1),
+            ("thalamus_high_water".into(), 1),
+            ("thalamus_ledger".into(), 1),
+        ])
+    );
     let report = handle.report();
     assert!(report.scrubbed, "{report:?}");
     let tags = report
@@ -179,7 +196,7 @@ fn a_copy_newer_than_this_harness_is_refused() {
     let rig = rig();
     let conn = rusqlite::Connection::open(&rig.restored).unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO cortexkit_schema_version VALUES ('harness_runner', 99, 0)",
+        "INSERT OR REPLACE INTO cortexkit_schema_version VALUES ('thalamus', 99, 0)",
         [],
     )
     .unwrap();
@@ -187,8 +204,8 @@ fn a_copy_newer_than_this_harness_is_refused() {
     let before = snapshot(&rig.live);
     let refusal = install(&module(rig.live.clone()), &request(&rig), Fault::None).unwrap_err();
     assert!(
-        matches!(&refusal, Refusal::NamespaceAhead { namespace, recorded: 99, .. } if namespace == "harness_runner"),
-        "a chain applied only at start is still checked against --migration-chains: {refusal:?}"
+        matches!(&refusal, Refusal::NamespaceAhead { namespace, recorded: 99, .. } if namespace == "thalamus"),
+        "a known chain is checked against --migration-chains: {refusal:?}"
     );
     assert_eq!(snapshot(&rig.live), before);
 }
@@ -213,7 +230,7 @@ fn the_subcommand_refuses_an_unknown_flag() {
 #[test]
 fn the_migrated_chains_are_reported_chains() {
     let reported: BTreeMap<String, u32> = super::chain_versions().into_iter().collect();
-    for (namespace, migrations) in chains() {
+    for (namespace, migrations) in crate::store_schema::CHAINS {
         assert_eq!(
             reported.get(namespace),
             Some(&migrations.last().unwrap().version),
