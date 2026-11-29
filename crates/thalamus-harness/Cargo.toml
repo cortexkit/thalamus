@@ -3,7 +3,7 @@ name = "thalamus-harness"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Pure harness adapter contract, liveness merge, and durable delivery receipt ledger"
+description = "Shared harness types, process ownership, and durable delivery receipts"
 
 [features]
 test-support = ["thalamus-host-supervisor/test-support"]
@@ -11,11 +11,6 @@ test-support = ["thalamus-host-supervisor/test-support"]
 [dependencies]
 thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
 thalamus-high-water = { path = "../thalamus-high-water" }
-async-trait = { workspace = true }
-bytes = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
 libc = "0.2"
 rusqlite = { workspace = true }
 cortexkit-store = { workspace = true }
@@ -24,9 +19,7 @@ cortexkit-role-llm-runner = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
-subtle = "2.6.1"
 tokio = { workspace = true, features = ["net", "time", "macros", "rt", "process"] }
-tokio-stream = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

@@ -1,10 +1,7 @@
-//! A shared interface for driving harness conversations. Capabilities describe which host
-//! primitives are available; session facts qualify behavior that depends on launch settings
-//! or the session's current model.
-use async_trait::async_trait;
+//! Shared harness identities, capabilities, delivery errors, and session events.
+//! Session facts qualify behavior that depends on launch settings or the current model.
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, pin::Pin};
-use tokio_stream::Stream;
+use std::collections::BTreeMap;
 
 macro_rules! id {
     ($($name:ident),+ $(,)?) => {$ (
@@ -231,36 +228,6 @@ pub struct ProviderBind {
     pub scope: ScopeFacts,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LaunchPlan {
-    pub arguments: Vec<String>,
-    pub permission_rules: Vec<String>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TranscriptCursor(pub String);
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TranscriptMessage {
-    pub id: MessageId,
-    pub origin: DeliveryOrigin,
-    pub bytes: Vec<u8>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TranscriptPage {
-    pub messages: Vec<TranscriptMessage>,
-    pub next: Option<TranscriptCursor>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostFacts {
-    pub capabilities: Capabilities,
-    pub scope: ScopeFacts,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Accepted;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Shown;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Done;
-
 // Separate enums prevent an operation from returning a refusal that has no meaning for it.
 macro_rules! errors {
     ($name:ident { $($variant:ident),+ $(,)? }) => {
@@ -273,30 +240,6 @@ macro_rules! errors {
         impl std::error::Error for $name {}
     };
 }
-errors!(OpenSessionError {
-    RunnerUnsupported,
-    HostBusy,
-    HostGone,
-    NotAdmitted,
-    InvalidLaunchPlan,
-    ProjectRootNotApplied,
-    TransportUnavailable
-});
-errors!(ResumeSessionError {
-    RunnerUnsupported,
-    HostBusy,
-    HostGone,
-    SessionGone,
-    NotAdmitted,
-    TransportUnavailable
-});
-errors!(CompactError {
-    CompactUnsupported,
-    HostBusy,
-    SessionGone,
-    NotAdmitted,
-    TransportUnavailable
-});
 errors!(DeliverError {
     SteerUnsupported,
     QueueUnsupported,
@@ -310,37 +253,8 @@ errors!(DeliverError {
     OutcomeUnknown,
     NoAdapter
 });
-errors!(NotifyUiError {
-    UiNoticeUnsupported,
-    HostBusy,
-    SessionGone,
-    NotAdmitted,
-    TransportUnavailable
-});
 errors!(InterruptError {
     InterruptUnsupported,
-    SessionGone,
-    NotAdmitted,
-    TransportUnavailable
-});
-errors!(ReadTranscriptError {
-    TranscriptPagesUnsupported,
-    InvalidCursor,
-    SessionGone,
-    NotAdmitted,
-    TransportUnavailable
-});
-errors!(HostFactsError {
-    SessionGone,
-    NotAdmitted,
-    TransportUnavailable
-});
-errors!(CloseSessionError {
-    SessionGone,
-    NotAdmitted,
-    TransportUnavailable
-});
-errors!(EventsError {
     SessionGone,
     NotAdmitted,
     TransportUnavailable
@@ -429,68 +343,6 @@ pub struct AdapterEvent {
     pub quality: Quality,
     pub source: FactSource,
     pub kind: AdapterEventKind,
-}
-pub type EventStream = Pin<Box<dyn Stream<Item = Result<AdapterEvent, EventsError>> + Send>>;
-
-#[async_trait]
-pub trait Adapter: Send + Sync {
-    async fn open_session(
-        &self,
-        host: &HostHandle,
-        launch_plan: &LaunchPlan,
-    ) -> Result<SessionHandle, OpenSessionError>;
-    async fn compact(
-        &self,
-        session: &SessionHandle,
-        reason: &str,
-    ) -> Result<Accepted, CompactError>;
-    async fn resume_session(
-        &self,
-        host: &HostHandle,
-        native_id: &NativeSessionId,
-    ) -> Result<SessionHandle, ResumeSessionError>;
-    /// Acceptance is not proof of landing. A system notice must reach the model without
-    /// becoming a person's turn, counting as user input, or starting title generation.
-    async fn deliver(
-        &self,
-        session: &SessionHandle,
-        delivery_id: &DeliveryId,
-        class: DeliveryClass,
-        text: &str,
-        origin: DeliveryOrigin,
-    ) -> Result<Accepted, DeliverError>;
-    async fn notify_ui(
-        &self,
-        session: &SessionHandle,
-        notice: &str,
-    ) -> Result<Shown, NotifyUiError>;
-    async fn interrupt(
-        &self,
-        session: &SessionHandle,
-        reason: &str,
-    ) -> Result<Done, InterruptError>;
-    async fn read_transcript(
-        &self,
-        session: &SessionHandle,
-        cursor: Option<&TranscriptCursor>,
-    ) -> Result<TranscriptPage, ReadTranscriptError>;
-    async fn host_facts(&self, session: &SessionHandle) -> Result<HostFacts, HostFactsError>;
-    async fn read_history(
-        &self,
-        _session: &SessionHandle,
-        _cursor: Option<&str>,
-        _limit: usize,
-    ) -> Result<crate::read_surface::Page, crate::read_surface::ReadError> {
-        Err(crate::read_surface::ReadError::Unsupported)
-    }
-    async fn status_snapshot(
-        &self,
-        _session: &SessionHandle,
-    ) -> Result<crate::read_surface::Status, crate::read_surface::ReadError> {
-        Err(crate::read_surface::ReadError::Unsupported)
-    }
-    async fn close_session(&self, session: &SessionHandle) -> Result<Done, CloseSessionError>;
-    async fn events(&self, session: &SessionHandle) -> Result<EventStream, EventsError>;
 }
 
 #[cfg(test)]
@@ -604,9 +456,5 @@ mod tests {
                 event
             );
         }
-        assert_eq!(
-            serde_json::to_string(&NotifyUiError::UiNoticeUnsupported).unwrap(),
-            "\"ui_notice_unsupported\""
-        );
     }
 }

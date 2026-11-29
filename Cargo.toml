@@ -148,7 +148,6 @@ bytes = "1"
 # Upstream TLS (api.anthropic.com): rustls, no native-tls, consistent with the
 # rest of the CortexKit workspace.
 hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "ring", "http1", "tls12"] }
-tokio-stream = "0.1"
 
 # The subc daemon the real-daemon integration tests build and run (`ck-subc`). Cargo
 # ignores this table; it exists so the fact has one written home. It tracks the
