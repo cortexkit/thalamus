@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::process::CommandExt;
 use subc_protocol::config::CONFIG_GATE_CAPABILITY;
 use subc_transport::connection_file::LocalEndpoint;
 
@@ -34,8 +33,13 @@ async fn converted_settings(gate: bool) {
     let deployment = rig.join("deployment.json");
     // Pi is installed but has no hosted heads, so startup brings up the Pi adapter
     // without launching an idle process. The converter is the only source of user settings.
+    #[cfg(unix)]
     let legacy = json!({"carry_containment":false, "pi":{"fork_tools":false},
                         "payer":{"declare":["pi"]}});
+    // Pi hosting is not supported on Windows. Exercise the same conversion and
+    // config gate using a setting that applies regardless of the installed hosts.
+    #[cfg(windows)]
+    let legacy = json!({"carry_containment":false});
     std::fs::write(&deployment, serde_json::to_vec(&legacy).unwrap()).unwrap();
     std::fs::write(config.join("subc.jsonc"), serde_json::to_vec(&json!({
         "version":1,"storage":{"backend":"sqlite","data_home":data},
@@ -47,14 +51,20 @@ async fn converted_settings(gate: bool) {
         }
     })).unwrap()).unwrap();
     let mut command = Command::new(daemon);
+    #[cfg(unix)]
+    command.process_group(0);
     command
-        .process_group(0)
         .env("XDG_CONFIG_HOME", &home)
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_DATA_HOME", &data)
         .env("SUBC_PORT", "0")
         .stdout(std::fs::File::create(rig.join("daemon.log")).unwrap())
         .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    command
+        .env("USERPROFILE", rig)
+        .env("APPDATA", &home)
+        .env("LOCALAPPDATA", &data);
     if gate {
         command
             .arg("--config-store-root")
@@ -68,10 +78,22 @@ async fn converted_settings(gate: bool) {
     let connection = runtime.join("subc-connection.json");
     wait_for_file(&connection).await;
     let published = connection_file::read_with_local_endpoint(&connection).unwrap();
-    let Some(LocalEndpoint::Unix { path }) = published.local_endpoint else {
-        panic!("missing local endpoint");
+    #[cfg(unix)]
+    let mut client = {
+        let Some(LocalEndpoint::Unix { path }) = published.local_endpoint else {
+            panic!("missing local endpoint");
+        };
+        tokio::net::UnixStream::connect(path).await.unwrap()
     };
-    let mut client = tokio::net::UnixStream::connect(path).await.unwrap();
+    #[cfg(windows)]
+    let mut client = {
+        let Some(LocalEndpoint::Pipe { name }) = published.local_endpoint else {
+            panic!("missing local named pipe");
+        };
+        tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(name)
+            .unwrap()
+    };
     authenticate_client(&mut client, &published.info, Duration::from_secs(3))
         .await
         .unwrap();
@@ -115,8 +137,12 @@ async fn converted_settings(gate: bool) {
     }
     let user = config.join("thalamus-harness.jsonc");
     let converted: Value = serde_json::from_slice(&std::fs::read(user).unwrap()).unwrap();
-    assert_eq!(converted["pi"], json!({"enabled":true,"fork_tools":false}));
-    assert_eq!(converted["payer"]["declare"], json!(["pi"]));
+    assert_eq!(converted["carry_containment"], false);
+    #[cfg(unix)]
+    {
+        assert_eq!(converted["pi"], json!({"enabled":true,"fork_tools":false}));
+        assert_eq!(converted["payer"]["declare"], json!(["pi"]));
+    }
     let route = rpc(
         &mut client,
         0,
@@ -125,7 +151,7 @@ async fn converted_settings(gate: bool) {
         json!({
             "op":"route.open",
             "target":RouteTarget::ManagementSurface { module_id: MODULE_ID.into() },
-            "identity":BindIdentity::new("pi", "converted-settings"),
+            "identity":BindIdentity::new(if cfg!(unix) { "pi" } else { "harness-e2e" }, "converted-settings"),
         }),
     )
     .await;
@@ -138,14 +164,22 @@ async fn converted_settings(gate: bool) {
         json!({"method":"role.describe","params":{}}),
     )
     .await;
-    let groups = describe["result"]["capabilities"].as_array().unwrap();
-    assert!(
-        groups.iter().any(|group| group == "step_events"),
-        "Pi is not served: {describe}"
-    );
-    assert!(
-        !groups.iter().any(|group| group == "fork_tools"),
-        "converted setting was not used: {describe}"
+    #[cfg(unix)]
+    {
+        let groups = describe["result"]["capabilities"].as_array().unwrap();
+        assert!(
+            groups.iter().any(|group| group == "step_events"),
+            "Pi is not served: {describe}"
+        );
+        assert!(
+            !groups.iter().any(|group| group == "fork_tools"),
+            "converted setting was not used: {describe}"
+        );
+    }
+    #[cfg(windows)]
+    assert_eq!(
+        describe["result"]["extensions"],
+        json!(["harness.host_start"])
     );
     corr += 1;
     let (ty, body) = rpc_frame(
@@ -163,12 +197,24 @@ async fn converted_settings(gate: bool) {
         assert_eq!(answer["effective"]["pi"]["sessions_max"], 6);
         assert_eq!(answer["effective"]["pi"]["idle_stop_minutes"], 2);
         assert_eq!(answer["sources"]["/carry_containment"], "user");
+        let field = if cfg!(unix) {
+            "/pi/fork_tools"
+        } else {
+            "/carry_containment"
+        };
         // Planning makes the daemon ask the running module to review the supplied
         // bytes, without changing the file or the runner's active settings.
-        let plan = rpc(&mut client, 0, 0, corr + 1, json!({
-            "op":"config.plan", "base_generations":{MODULE_ID:0},
-                "edits":[{"module_id":MODULE_ID,"layer":"user","path":"/pi/fork_tools","set":true}],
-        })).await;
+        let plan = rpc(
+            &mut client,
+            0,
+            0,
+            corr + 1,
+            json!({
+                "op":"config.plan", "base_generations":{MODULE_ID:0},
+                    "edits":[{"module_id":MODULE_ID,"layer":"user","path":field,"set":true}],
+            }),
+        )
+        .await;
         assert!(
             plan["view"].get("refusals").is_none(),
             "{}",
@@ -179,9 +225,7 @@ async fn converted_settings(gate: bool) {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(
-                    |field| field["path"] == "/pi/fork_tools" && field["apply"] == "module_restart"
-                ),
+                .any(|row| row["path"] == field && row["apply"] == "module_restart"),
             "{plan}"
         );
     } else {

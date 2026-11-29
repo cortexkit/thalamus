@@ -1,4 +1,8 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Value};
 use std::{
@@ -173,28 +177,36 @@ async fn wait_json(path: &std::path::Path, ready: impl Fn(&Value) -> bool) -> Va
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
 async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() {
-    use std::os::unix::process::CommandExt;
     let rig = scratch::scratch("real-daemon");
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
     let vault = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
-    assert_eq!(binary.file_name().unwrap(), "ckdev-thalamus-harness");
+    assert_eq!(
+        binary.file_name().unwrap().to_str().unwrap(),
+        format!("ckdev-thalamus-harness{}", std::env::consts::EXE_SUFFIX),
+    );
     let source = pinned_daemon::build_ck_subc();
     let daemon_binary = ckdev_binary(&source);
-    let wrapper = rig.join("witness.sh");
-    let exit_file = rig.join("module.exit");
-    // The shell records wait's exit status for the module, independently of the
-    // daemon. Kill only the daemon PID: killing the group would also kill the
-    // module and could not prove that observing socket EOF makes it exit itself.
-    thalamus_harness::test_support::write_executable(
-        &wrapper,
-        format!(
-            "#!/bin/sh\n\"{}\" \"$@\" &\nchild=$!\nwait \"$child\"\necho \"$?\" > \"{}\"\n",
-            binary.display(),
-            exit_file.display()
+    // On Windows the daemon's kill-on-close Job Object ends the module when
+    // the daemon dies, so the module's exit cannot prove it observed registration EOF.
+    #[cfg(unix)]
+    let (program, exit_file) = {
+        let wrapper = rig.join("witness.sh");
+        let exit_file = rig.join("module.exit");
+        // The shell records the module's exit status independently of the daemon.
+        thalamus_harness::test_support::write_executable(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n\"{}\" \"$@\" &\nchild=$!\nwait \"$child\"\necho \"$?\" > \"{}\"\n",
+                binary.display(),
+                exit_file.display()
+            )
+            .as_bytes(),
         )
-        .as_bytes(),
-    )
-    .unwrap();
+        .unwrap();
+        (wrapper, exit_file)
+    };
+    #[cfg(windows)]
+    let program = binary;
     let config = rig.join("config/cortexkit");
     let runtime = rig.join("runtime");
     let data = rig.join("data");
@@ -209,7 +221,7 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         config.join("subc.jsonc"),
         serde_json::to_vec_pretty(&json!({
             "version":1,"storage":{"backend":"sqlite","data_home":data},
-            "modules":{MODULE_ID:{"program":wrapper,"reserved":true,"registration_channel":true,"args":[],
+            "modules":{MODULE_ID:{"program":program,"reserved":true,"registration_channel":true,"args":[],
                     "env":{"THALAMUS_HARNESS_CONFIG":harness_config,"XDG_CONFIG_HOME":rig.join("config")}},
                 "claustrum":{"program":vault,"reserved":true,"env":{"FIXTURE_EVIDENCE":vault_metadata,"FIXTURE_VAULT_READY":vault_ready}}}
         }))
@@ -217,19 +229,25 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
     )
     .unwrap();
     let mut command = Command::new(daemon_binary);
+    #[cfg(unix)]
+    command.process_group(0);
     command
-        .process_group(0)
         .env("XDG_CONFIG_HOME", rig.join("config"))
         .env("XDG_RUNTIME_DIR", &runtime)
         .env("XDG_DATA_HOME", &data)
         .env("SUBC_PORT", "0")
         .stdout(std::fs::File::create(rig.join("daemon.log")).unwrap())
         .stderr(Stdio::inherit());
+    #[cfg(windows)]
+    command
+        .env("USERPROFILE", &rig)
+        .env("APPDATA", rig.join("config"))
+        .env("LOCALAPPDATA", &data);
     // The daemon and the module it supervises create directories after startup, so their
     // inherited umask must not make those paths group-writable on shared CI runners.
     set_test_child_umask(&mut command);
     let child = command.spawn().unwrap();
-    let mut daemon = Daemon { child };
+    let _daemon = Daemon { child };
     let connection_file = runtime.join("subc-connection.json");
     wait_for_file(&connection_file).await;
     let connection = connection_file::read(&connection_file).unwrap();
@@ -299,6 +317,29 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
     );
     std::fs::write(&vault_ready, "ready").unwrap();
     wait_json(&vault_metadata, |metadata| metadata["items"] == json!([])).await;
+    #[cfg(windows)]
+    let instance = {
+        let snapshot = rpc(
+            &mut consumer,
+            0,
+            0,
+            corr,
+            json!({"op":"supervisor.spawn_snapshot"}),
+        )
+        .await;
+        corr += 1;
+        let pid = snapshot["live"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["module_id"] == MODULE_ID)
+            .and_then(|row| row["pid"].as_u64())
+            .and_then(|pid| u32::try_from(pid).ok())
+            .expect("supervisor snapshot names the registered module");
+        thalamus_harness::process_identity::read_identity(pid)
+            .unwrap()
+            .expect("registered module is alive before disable")
+    };
     // No host is enabled, so neither boot should create a relay capability.
     rpc(
         &mut consumer,
@@ -309,8 +350,21 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
     )
     .await;
     corr += 1;
-    wait_for_file(&exit_file).await;
-    std::fs::remove_file(&exit_file).unwrap();
+    #[cfg(unix)]
+    {
+        wait_for_file(&exit_file).await;
+        std::fs::remove_file(&exit_file).unwrap();
+    }
+    #[cfg(windows)]
+    timeout(Duration::from_secs(60), async {
+        while thalamus_harness::process_identity::read_identity(instance.pid).unwrap()
+            == Some(instance.clone())
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("disabling the module stops its original process");
     std::fs::remove_file(&vault_metadata).unwrap();
     rpc(
         &mut consumer,
@@ -383,19 +437,26 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    daemon.child.kill().unwrap();
-    daemon.child.wait().unwrap();
-    wait_for_file(&exit_file).await;
-    assert_ne!(
-        std::fs::read_to_string(exit_file).unwrap().trim(),
-        "0",
-        "unrequested registration EOF must exit nonzero so the daemon restarts the module"
-    );
+    #[cfg(unix)]
+    {
+        let mut daemon = _daemon;
+        // Kill only the daemon; killing its group would also kill the module.
+        daemon.child.kill().unwrap();
+        daemon.child.wait().unwrap();
+        wait_for_file(&exit_file).await;
+        assert_ne!(
+            std::fs::read_to_string(exit_file).unwrap().trim(),
+            "0",
+            "unrequested registration EOF must exit nonzero so the daemon restarts the module"
+        );
+    }
 }
 
 #[path = "real_daemon_e2e/config_gate.rs"]
 mod config_gate;
 
+// Windows has no in-place daemon upgrade. The existing Linux rig also uses
+// Linux-specific supervision and executable swap checks.
 #[cfg(target_os = "linux")]
 #[path = "real_daemon_e2e/live_upgrade.rs"]
 mod live_upgrade;

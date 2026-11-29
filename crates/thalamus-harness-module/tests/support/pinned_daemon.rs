@@ -55,6 +55,22 @@ pub fn build_ck_subc() -> PathBuf {
             .canonicalize()
             .expect("prebuilt daemon path");
         assert!(binary.is_file(), "prebuilt daemon is not a file");
+        // Offline Windows runners receive a prebuilt binary and its attested hash.
+        // Unix rigs may still point at a binary they built from the pinned checkout.
+        let expected = std::env::var("THALAMUS_SUBCONSCIOUS_BIN_SHA256");
+        if cfg!(windows) || expected.is_ok() {
+            use sha2::{Digest, Sha256};
+            let expected =
+                expected.expect("set THALAMUS_SUBCONSCIOUS_BIN_SHA256 for the prebuilt daemon");
+            let bytes =
+                std::fs::read(&binary).expect("read prebuilt daemon for SHA-256 verification");
+            assert_eq!(
+                format!("{:x}", Sha256::digest(bytes)),
+                expected.to_ascii_lowercase(),
+                "prebuilt daemon SHA-256 mismatch: {}",
+                binary.display()
+            );
+        }
         return binary;
     }
     let root = subconscious_root();
