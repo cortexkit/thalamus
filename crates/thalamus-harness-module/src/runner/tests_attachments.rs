@@ -47,6 +47,91 @@ async fn upload(f: &Fixture, bytes: &[u8]) -> String {
     commit(f, &owner(), &id).await.unwrap();
     id
 }
+
+#[tokio::test]
+async fn upload_admission_reserves_bytes_and_count_for_each_session() {
+    let f = fixture();
+    let binding = owner();
+    admit(&f, &binding).await;
+    let key = binding.session_ref().unwrap();
+    let existing = begin(&f, &binding, b"x", &sha256_hex(b"x")).await;
+    let params = json!({"mime":"image/png","bytes":1,"sha256":sha256_hex(b"x")});
+    f.store
+        .with_conn(|db| {
+            db.execute(
+                "UPDATE harness_runner_upload SET size=?3 WHERE session_ref=?1 AND upload_id=?2",
+                rusqlite::params![key, existing, 1_i64 << 30],
+            )
+        })
+        .unwrap();
+    let refused = f
+        .call(&binding, "session.upload_begin", params.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "upload_quota_exceeded");
+    f.store
+        .with_conn(|db| {
+            db.execute(
+                "UPDATE harness_runner_upload SET size=1 WHERE session_ref=?1",
+                [&key],
+            )?;
+            db.execute(
+                "WITH RECURSIVE ids(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM ids WHERE n<1999)
+            INSERT INTO harness_runner_upload(session_ref,upload_id,mime,size,sha256)
+            SELECT ?1, 'fixture-' || n, 'image/png', 1, 'fixture' FROM ids",
+                [&key],
+            )
+        })
+        .unwrap();
+    let refused = f
+        .call(&binding, "session.upload_begin", params)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "upload_quota_exceeded");
+}
+
+#[tokio::test]
+async fn upload_sweep_expires_unreferenced_uploads_but_preserves_accepted_sends() {
+    let f = fixture();
+    f.clock.store(
+        2 * 24 * 60 * 60 * 1000,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let binding = owner();
+    admit(&f, &binding).await;
+    let key = binding.session_ref().unwrap();
+    let orphan = upload(&f, b"orphan").await;
+    let used = upload(&f, b"used").await;
+    let recent = upload(&f, b"recent").await;
+    f.call(
+        &binding,
+        "session.send",
+        json!({"send_id":"file", "prompt":"show this",
+        "content":[{"type":"upload","upload_id":used}]}),
+    )
+    .await
+    .unwrap();
+    let cutoff = f.runner.now() - 24 * 60 * 60 * 1000;
+    f.store.with_conn(|db| {
+        db.execute("UPDATE harness_runner_upload SET committed_at=?4 WHERE session_ref=?1 AND upload_id IN (?2,?3)",
+            rusqlite::params![key, orphan, used, cutoff])
+    }).unwrap();
+    f.runner.sweep().await;
+    for (id, status) in [
+        (&orphan, "gone"),
+        (&used, "committed"),
+        (&recent, "committed"),
+    ] {
+        let result = f
+            .call(&binding, "session.upload_status", json!({"upload_id": id}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], status, "{result}");
+    }
+    let chunks: u64 = f.store.with_conn(|db| db.query_row(
+        "SELECT count(*) FROM harness_runner_upload_chunk WHERE session_ref=?1 AND upload_id=?2", rusqlite::params![key,orphan], |row| row.get(0))).unwrap();
+    assert_eq!(chunks, 0);
+}
 /// A send whose delivery list (`delivery: ["steer", ...]`) puts `steer` first, sent
 /// while a run is going, joins that run under a new delivery id. The host reads the send's files by that delivery, so its
 /// uploads must be found under it, or a photo sent mid-turn is posted as an empty message.

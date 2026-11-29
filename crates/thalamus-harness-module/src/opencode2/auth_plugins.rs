@@ -15,7 +15,9 @@ mod abandoned;
 pub(crate) struct Facts {
     holder: ProcessIdentity,
     pub facts: Value,
-    pub digest: String,
+    digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_digest: Option<String>,
     #[serde(default)]
     pub state: State,
 }
@@ -29,10 +31,35 @@ pub(crate) enum State {
 }
 
 impl Facts {
-    pub(crate) fn needs_update(&self, current: &Value) -> bool {
-        auth_only(&self.facts, current)
-            || (self.state == State::Pending && same_launch_except_auth(&self.facts, current))
+    pub(crate) fn held_digest(&self) -> &str {
+        self.launch_digest.as_deref().unwrap_or(&self.digest)
     }
+
+    pub(crate) fn needs_update(&self, current: &Value) -> bool {
+        let current = redact(current.clone());
+        auth_only(&self.facts, &current)
+            || (self.state == State::Pending && same_launch_except_auth(&self.facts, &current))
+    }
+
+    fn redact(&mut self) {
+        self.facts = redact(std::mem::take(&mut self.facts));
+        let digest = crate::holder::digest::launch_digest(&self.facts);
+        self.launch_digest = Some(std::mem::replace(&mut self.digest, digest));
+    }
+}
+
+// These configuration objects can contain secrets under arbitrary keys. Keep each
+// object's digest, not an allowlist of values guessed to be safe. The original launch
+// digest remains separate so updating the sidecar does not change holder placement.
+fn redact(mut facts: Value) -> Value {
+    if let Some(facts) = facts.as_object_mut() {
+        for field in ["env", "providers", "auth", "logins"] {
+            if let Some(value) = facts.get_mut(field) {
+                *value = json!(crate::holder::digest::launch_digest(value));
+            }
+        }
+    }
+    facts
 }
 
 #[cfg(test)]
@@ -83,23 +110,49 @@ pub(super) fn read_any_server(root: &Path, record: &HolderRecord) -> Option<Fact
     ) {
         return unavailable(root, "not_opencode2_holder");
     }
-    let bytes = match std::fs::read(path(root, &record.host_id)) {
+    let facts = load(root, &path(root, &record.host_id))?;
+    if facts.holder != record.holder.identity {
+        return unavailable(root, "sidecar_holder_identity_mismatch");
+    }
+    Some(facts)
+}
+
+fn load(root: &Path, sidecar: &Path) -> Option<Facts> {
+    let bytes = match std::fs::read(sidecar) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return unavailable(root, "sidecar_not_found");
         }
         Err(_) => return unavailable(root, "sidecar_unreadable"),
     };
-    let Ok(facts) = serde_json::from_slice::<Facts>(&bytes) else {
+    let Ok(mut facts) = serde_json::from_slice::<Facts>(&bytes) else {
+        retire_invalid(root, sidecar);
         return unavailable(root, "sidecar_invalid");
     };
-    if facts.holder != record.holder.identity {
-        return unavailable(root, "sidecar_holder_identity_mismatch");
-    }
     if facts.digest != crate::holder::digest::launch_digest(&facts.facts) {
+        retire_invalid(root, sidecar);
         return unavailable(root, "sidecar_digest_mismatch");
     }
+    if facts.launch_digest.is_none() {
+        facts.redact();
+        if save(sidecar, &facts).is_err() {
+            retire_invalid(root, sidecar);
+            unavailable::<()>(root, "sidecar_redaction_write_failed");
+        }
+    }
     Some(facts)
+}
+
+fn retire_invalid(root: &Path, sidecar: &Path) {
+    if let Err(error) = std::fs::remove_file(sidecar) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            unavailable::<()>(root, "sidecar_remove_failed");
+        }
+    }
+}
+
+fn save(sidecar: &Path, facts: &Facts) -> std::io::Result<()> {
+    write_private_atomically(sidecar, &serde_json::to_vec(facts)?)
 }
 
 pub(crate) fn expectation(root: &Path, config: Option<&Config>) -> Option<(PathBuf, Value)> {
@@ -158,7 +211,15 @@ impl Opencode2Host {
 
     pub(super) async fn reap_abandoned_auth_checks(&self) {
         let root = self.data_root.clone();
-        match tokio::task::spawn_blocking(move || abandoned::reap(&root)).await {
+        match tokio::task::spawn_blocking(move || {
+            // Retire both old sidecars even if neither server will be adopted.
+            for id in [held::HOST_ID, held::WORKERS_HOST_ID] {
+                load(&root, &path(&root, id));
+            }
+            abandoned::reap(&root)
+        })
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!(target: "opencode2", %error, "could not scan for abandoned sign-in checks")
@@ -180,16 +241,15 @@ impl Opencode2Host {
         facts: Value,
         state: State,
     ) -> std::io::Result<()> {
-        let recorded = Facts {
+        let mut recorded = Facts {
             holder: record.holder.identity.clone(),
             digest: crate::holder::digest::launch_digest(&facts),
             facts,
             state,
+            launch_digest: None,
         };
-        write_private_atomically(
-            &path(&self.data_root, self.role.holder_id()),
-            &serde_json::to_vec(&recorded)?,
-        )
+        recorded.redact();
+        save(&path(&self.data_root, self.role.holder_id()), &recorded)
     }
 
     pub(super) async fn update_auth_plugins(&self, held: &held::Held) {

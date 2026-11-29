@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
@@ -50,6 +50,7 @@ mod attachments;
 mod drain;
 pub mod driver;
 pub mod endpoint;
+mod fetch_budget;
 mod loader;
 mod prompt;
 #[cfg(test)]
@@ -1146,6 +1147,7 @@ struct Transcripts {
     /// an earlier connection isn't trusted unless the driver read what its session missed
     /// meanwhile ([`Opencode2Host::events_connected`]).
     epoch: u64,
+    budget_warned: HashSet<String>,
 }
 
 impl Default for Transcripts {
@@ -1158,6 +1160,7 @@ impl Default for Transcripts {
             total: TRANSCRIPTS_HEAP_BYTES,
             reading: BTreeMap::new(),
             epoch: 0,
+            budget_warned: HashSet::new(),
         }
     }
 }
@@ -1579,6 +1582,8 @@ impl Opencode2Host {
             .get()
             .and_then(std::sync::Weak::upgrade)
             .is_some_and(|driver| !driver.gap_pending(native));
+        let mut budget =
+            fetch_budget::Budget::new(fetch_budget::WINDOW_BYTES, fetch_budget::WINDOW_ROWS);
         if let Some(mut held) = kept.filter(|held| fed && held.epoch == epoch) {
             let start = match after {
                 None => held.whole.then_some(0),
@@ -1595,7 +1600,9 @@ impl Opencode2Host {
                 return Ok(rows);
             }
             let older = match after {
-                Some(after) => Box::pin(self.read_before_kept(native, after, &held)).await,
+                Some(after) => {
+                    Box::pin(self.read_before_kept(native, after, &held, &mut budget)).await?
+                }
                 None => None,
             };
             if let Some((rows, _requests, _read)) = older {
@@ -1607,7 +1614,7 @@ impl Opencode2Host {
         }
         // Boxed: a read can run on a caller's stack (a driver pass's undo, a step), and the
         // paged read's future is large in a debug build.
-        let (held, _requests) = Box::pin(self.read_from_server(native, after)).await?;
+        let (held, _requests) = Box::pin(self.read_from_server(native, after, budget)).await?;
         #[cfg(test)]
         Self::note_window_reads(
             native,
@@ -1641,6 +1648,7 @@ impl Opencode2Host {
         &self,
         native: &str,
         after: Option<&str>,
+        mut budget: fetch_budget::Budget,
     ) -> Result<(Option<Held>, usize), ReadError> {
         let client = self
             .client()
@@ -1652,12 +1660,26 @@ impl Opencode2Host {
         let mut found = None;
         let mut requests = 0;
         let mut older_pages = Vec::new();
+        let mut seen = HashSet::new();
         loop {
+            let limit = budget.limit(TRANSCRIPT_PAGE);
+            if limit == 0 || budget.bytes_left() == 0 {
+                return Err(self.window_budget_exhausted(native, &budget).await);
+            }
             let order = if after.is_some() { "desc" } else { "asc" };
-            let (rows, cursors) = client
-                .messages(native, order, cursor.as_deref(), TRANSCRIPT_PAGE)
+            let (rows, cursors, bytes) = match client
+                .messages_bounded(native, order, cursor.as_deref(), limit, budget.bytes_left())
                 .await
-                .map_err(|_| ReadError::TransportUnavailable)?;
+            {
+                Ok(page) => page,
+                Err(thalamus_harness_opencode::http::ClientError::TooLarge) => {
+                    return Err(self.window_budget_exhausted(native, &budget).await);
+                }
+                Err(_) => return Err(ReadError::TransportUnavailable),
+            };
+            if !budget.charge(bytes, rows.len()) {
+                return Err(self.window_budget_exhausted(native, &budget).await);
+            }
             requests += 1;
             for row in rows {
                 if after.is_some() && row["id"].as_str() == after {
@@ -1666,29 +1688,37 @@ impl Opencode2Host {
                 }
                 fresh.push(row);
             }
-            let Some(next) = cursors["next"].as_str().filter(|_| found.is_none()) else {
+            if found.is_some() {
+                break;
+            }
+            let Some(next) = fetch_budget::continuation(&cursors, &mut seen)
+                .map_err(|_| ReadError::TransportUnavailable)?
+            else {
                 break;
             };
             if after.is_some()
                 && !fresh.is_empty()
-                && next.len() <= 1024
                 && older_pages
                     .last()
                     .is_none_or(|(seen, _)| *seen < fresh.len())
             {
-                older_pages.push((fresh.len(), next.to_owned()));
+                older_pages.push((fresh.len(), next.clone()));
             }
             if let (Some(after), 1) = (after, requests) {
                 requests += 1;
-                let held = client
-                    .message(native, after)
+                match client
+                    .message_presence(native, after, budget.bytes_left())
                     .await
-                    .map_err(|_| ReadError::TransportUnavailable)?;
-                if held.is_none() {
-                    return Ok((None, requests));
+                {
+                    Ok(None) => return Ok((None, requests)),
+                    Ok(Some(bytes)) if budget.charge(bytes, 1) => {}
+                    Ok(Some(_)) | Err(thalamus_harness_opencode::http::ClientError::TooLarge) => {
+                        return Err(self.window_budget_exhausted(native, &budget).await);
+                    }
+                    Err(_) => return Err(ReadError::TransportUnavailable),
                 }
             }
-            cursor = Some(next.to_owned());
+            cursor = Some(next);
         }
         let listed = fresh.len() + usize::from(found.is_some());
         let mut held = match (after, found) {
@@ -1716,6 +1746,24 @@ impl Opencode2Host {
         Ok((Some(held), requests))
     }
 
+    async fn window_budget_exhausted(
+        &self,
+        native: &str,
+        budget: &fetch_budget::Budget,
+    ) -> ReadError {
+        if self
+            .transcripts
+            .lock()
+            .await
+            .budget_warned
+            .insert(native.to_owned())
+        {
+            tracing::warn!(target: "opencode2", session = native, bytes = budget.bytes, rows = budget.rows,
+                "OpenCode transcript read reached its budget; no partial window returned");
+        }
+        ReadError::TransportUnavailable
+    }
+
     /// `native`'s finished messages after `after` as the server lists them now, read
     /// without the kept transcript and keeping nothing: what tests compare the kept
     /// transcript's answers with.
@@ -1725,7 +1773,9 @@ impl Opencode2Host {
         native: &str,
         after: Option<&str>,
     ) -> Result<Option<Vec<Row>>, ReadError> {
-        let (held, _) = self.read_from_server(native, after).await?;
+        let budget =
+            fetch_budget::Budget::new(fetch_budget::WINDOW_BYTES, fetch_budget::WINDOW_ROWS);
+        let (held, _) = self.read_from_server(native, after, budget).await?;
         Ok(held
             .and_then(|held| crate::runner::store::harness_content::rows_after(&held.rows, after)))
     }

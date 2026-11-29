@@ -21,7 +21,7 @@ use crate::runner::store::entry_codec::opencode2::model_role;
 use crate::runner::{Runner, Undo, UndoWitness};
 use schedule::{Activity, Failure, Note, Schedule};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use thalamus_harness_opencode::v2::Client;
 
@@ -67,6 +67,7 @@ pub struct Driver {
     schedules: Mutex<HashMap<String, Arc<Schedule>>>,
     /// One pass at a time per session, whether a wake-up or a caller started it.
     passes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    catch_ups: Mutex<HashMap<String, CatchUp>>,
     /// Per session, the queue of live events its task turns into frames for the runner.
     live: Mutex<HashMap<String, Arc<live::Queue>>>,
     /// Per session, the rows newer than the newest stored message that the last pass
@@ -116,6 +117,17 @@ struct Handed {
     launched_at_ms: Option<u64>,
 }
 
+#[derive(Clone)]
+struct CatchUp {
+    launched_at_ms: Option<u64>,
+    lineage: String,
+    held: Option<String>,
+    /// Seek the surviving anchor newest-first without retaining rows, then take in
+    /// the interval after it oldest-first so each committed batch is a durable prefix.
+    order: &'static str,
+    cursor: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 struct Sequence {
     through: u64,
@@ -140,6 +152,7 @@ impl Driver {
             runner,
             schedules: Mutex::new(HashMap::new()),
             passes: Mutex::new(HashMap::new()),
+            catch_ups: Mutex::new(HashMap::new()),
             handed: Mutex::new(HashMap::new()),
             rewritten: Mutex::new(HashMap::new()),
             named_rows: Mutex::new(HashMap::new()),
@@ -296,7 +309,11 @@ impl Driver {
                 queue
             }
         };
-        queue.push(live::slim(event));
+        if queue.push(live::slim(event)) {
+            // The event stream itself is intact. Only the live projection fell behind;
+            // read the session's rows to recover what it couldn't show in real time.
+            self.wake(native);
+        }
     }
 
     /// The event stream connected, at the start or again after it dropped, and the events
@@ -467,6 +484,7 @@ impl Driver {
             queue.close();
         }
         self.passes.lock().unwrap().remove(native);
+        self.catch_ups.lock().unwrap().remove(native);
         self.handed.lock().unwrap().remove(native);
         self.rewritten.lock().unwrap().remove(native);
         self.named_rows.lock().unwrap().remove(native);
@@ -481,7 +499,10 @@ impl Driver {
     /// known final ([`provisional`]), so a pass would hand the runner nothing the step
     /// reads. Anything it can't tell answers `true`.
     pub(crate) fn bring_in_needed(&self, native: &str, newest: &str) -> bool {
-        if self.gap_pending(native) || self.named_rows.lock().unwrap().contains_key(native) {
+        if self.gap_pending(native)
+            || self.catch_ups.lock().unwrap().contains_key(native)
+            || self.named_rows.lock().unwrap().contains_key(native)
+        {
             return true;
         }
         if self
@@ -512,12 +533,17 @@ impl Driver {
     /// doesn't hold, nothing else is done: the runner's own state is already current,
     /// and the driver's own passes look after a running session. Answers whether the pass
     /// handed the runner anything: new or changed messages, or an undo.
-    pub(crate) async fn bring_in(&self, native: &str) -> Result<bool, crate::Error> {
+    pub(crate) async fn bring_in(self: &Arc<Self>, native: &str) -> Result<bool, crate::Error> {
         // The pass is awaited here directly, not through another async layer: each layer
         // would keep its own copy of the pass's (large) future in a debug build. The host
         // runs this on a task of its own ([`Opencode2Host::bring_in`]).
         let outcome = self.pass(native, true).await;
         self.note(native, &outcome.clone().map(|(activity, _)| activity));
+        if outcome.is_ok() && self.catch_ups.lock().unwrap().contains_key(native) {
+            return Err(Failure::Busy("transcript_catch_up_pending".into())
+                .to_string()
+                .into());
+        }
         outcome
             .map(|(_, handed)| handed)
             .map_err(|failure| failure.to_string().into())
@@ -571,7 +597,11 @@ impl Driver {
     /// or an undo). With `quiet`, a pass that finds nothing new and nothing removed stops
     /// there, without reporting to the runner or asking whether the session runs (and
     /// answers [`Activity::Unknown`]).
-    async fn pass(&self, native: &str, quiet: bool) -> Result<(Activity, bool), Failure> {
+    async fn pass(
+        self: &Arc<Self>,
+        native: &str,
+        quiet: bool,
+    ) -> Result<(Activity, bool), Failure> {
         let _activity = self.host.activity();
         let lock = self
             .passes
@@ -600,7 +630,7 @@ impl Driver {
     }
 
     async fn pass_on_server(
-        &self,
+        self: &Arc<Self>,
         runner: Arc<Runner>,
         client: Arc<Client>,
         native: &str,
@@ -649,25 +679,83 @@ impl Driver {
                 .newest_stored_mid(&reference)
                 .map_err(|error| stored(error.to_string()))?;
         }
+        let resume = self
+            .catch_ups
+            .lock()
+            .unwrap()
+            .get(native)
+            .cloned()
+            .filter(|saved| {
+                !took_file
+                    && saved.launched_at_ms == launched_at_ms
+                    && saved.lineage == record.lineage
+                    && saved.held == newest_held
+            });
+        let order = resume.as_ref().map_or("desc", |saved| saved.order);
+        let seeking = resume.is_some() && order == "desc";
+        let ascending = order == "asc";
+        let resumed_cursor = resume.and_then(|saved| saved.cursor);
+        let mut next_catch_up = None;
         let mut fresh = Vec::new();
-        let mut survivor = None;
+        let mut survivor = if ascending { newest_held.clone() } else { None };
         // What the server lists just older than the survivor: the rest of the page it was
         // met on, and where the list goes on from there. An undo checks its cut on them.
         let mut older = Vec::new();
         let mut older_next: Option<String> = None;
-        let mut cursor: Option<String> = None;
+        let mut cursor = resumed_cursor.clone();
+        let mut seen: HashSet<_> = cursor.iter().cloned().collect();
+        use super::fetch_budget::{continuation, Budget, INTAKE_BYTES, INTAKE_ROWS};
+        let mut budget = Budget::new(INTAKE_BYTES, INTAKE_ROWS);
         // Where a pass that hands something over spent its time, logged once at its end. A
         // model request waits on such a pass whenever its newest message isn't stored yet,
         // so these are the parts of a step's `bring_in_ms`.
         let started = std::time::Instant::now();
         'pages: loop {
-            let size = if cursor.is_none() { FIRST_PAGE } else { PAGE };
-            let (rows, cursors) = match first_page.take() {
-                Some(page) => page,
-                None => client
-                    .messages(native, "desc", cursor.as_deref(), size)
+            let size = budget.limit(if cursor.is_none() { FIRST_PAGE } else { PAGE });
+            let page = if size == 0 || budget.bytes_left() == 0 {
+                None
+            } else if let Some((rows, cursors)) = first_page.take() {
+                let bytes =
+                    rows.iter().map(super::json_size).sum::<usize>() + super::json_size(&cursors);
+                Some((rows, cursors, bytes))
+            } else {
+                match client
+                    .messages_bounded(native, order, cursor.as_deref(), size, budget.bytes_left())
                     .await
-                    .map_err(read)?,
+                {
+                    Ok(page) => Some(page),
+                    Err(thalamus_harness_opencode::http::ClientError::TooLarge)
+                        if budget.bytes != 0 =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(read(error)),
+                }
+            };
+            if page
+                .as_ref()
+                .is_some_and(|(rows, _, _)| rows.len() > size as usize)
+            {
+                return Err(Failure::Read("transcript_page_exceeds_row_limit".into()));
+            }
+            let Some((rows, cursors, _)) =
+                page.filter(|(rows, _, bytes)| budget.charge(*bytes, rows.len()))
+            else {
+                if ascending {
+                    next_catch_up = Some(("asc", cursor));
+                    break;
+                }
+                self.save_catch_up(
+                    native,
+                    CatchUp {
+                        launched_at_ms,
+                        lineage: record.lineage,
+                        held: newest_held,
+                        order: "desc",
+                        cursor,
+                    },
+                );
+                return Ok((Activity::Busy, false));
             };
             #[cfg(test)]
             {
@@ -683,23 +771,35 @@ impl Driver {
                 let id = row["id"]
                     .as_str()
                     .ok_or_else(|| stored("message without an id".into()))?;
-                if runner
-                    .message_stored(&reference, id)
-                    .map_err(|error| stored(error.to_string()))?
+                if !ascending
+                    && runner
+                        .message_stored(&reference, id)
+                        .map_err(|error| stored(error.to_string()))?
                 {
                     survivor = Some(id.to_owned());
                     older = listing.collect();
                     older_next = cursors["next"].as_str().map(str::to_owned);
                     break 'pages;
                 }
-                fresh.push(row);
+                if !seeking {
+                    fresh.push(row);
+                }
             }
-            match cursors["next"].as_str() {
-                Some(next) => cursor = Some(next.to_owned()),
+            match continuation(&cursors, &mut seen)
+                .map_err(|reason| Failure::Read(reason.into()))?
+            {
+                Some(next) => cursor = Some(next),
                 None => break,
             }
         }
-        fresh.reverse();
+        if seeking {
+            let cursor = survivor
+                .as_deref()
+                .map(super::fetch_budget::ascending_after);
+            next_catch_up = Some(("asc", cursor));
+        } else if !ascending {
+            fresh.reverse();
+        }
         let listed = started.elapsed();
         // OpenCode removes a session's newest messages when a person undoes turns, and
         // then the first stored message met walking the server's list isn't the newest
@@ -729,7 +829,7 @@ impl Driver {
         } else {
             Vec::new()
         };
-        let late = if mentions.is_empty() {
+        let late = if seeking || ascending || mentions.is_empty() {
             Vec::new()
         } else {
             Box::pin(self.late_rows(
@@ -756,7 +856,9 @@ impl Driver {
         // Both are boxed so that the pass's own future, already large in a debug build,
         // doesn't grow by theirs.
         let rewritten = Box::pin(self.read_rewritten(&client, native, &fresh)).await;
-        if late.is_empty() {
+        if seeking || ascending {
+            self.host.events_missed(native).await;
+        } else if late.is_empty() {
             Box::pin(self.host.passed(
                 native,
                 survivor.as_deref(),
@@ -777,7 +879,7 @@ impl Driver {
             launched_at_ms,
         };
         let unchanged = late.is_empty() && self.handed.lock().unwrap().get(native) == Some(&handed);
-        if quiet && unchanged && !removed && !took_file && !retaken {
+        if quiet && !seeking && !ascending && unchanged && !removed && !took_file && !retaken {
             self.finish_named_rows(native, &mentions);
             return Ok((Activity::Unknown, false));
         }
@@ -867,7 +969,37 @@ impl Driver {
         .await
         .map_err(|error| handing_failure(error.to_string(), oldest))?;
         self.note_stored_replies(native, &stored_now);
-        self.finish_named_rows(native, &mentions);
+        if seeking || ascending {
+            if ascending && stored_now.stopped_at.is_some() {
+                // An unfinished reply stops intake, not pagination: read it again
+                // before advancing past its page.
+                next_catch_up = Some(("asc", resumed_cursor));
+            }
+            if let Some((order, cursor)) = next_catch_up {
+                let held = runner
+                    .newest_stored_mid(&reference)
+                    .map_err(|error| stored(error.to_string()))?;
+                self.save_catch_up(
+                    native,
+                    CatchUp {
+                        launched_at_ms,
+                        lineage,
+                        held,
+                        order,
+                        cursor,
+                    },
+                );
+                return Ok((
+                    Activity::Busy,
+                    removed || retaken || stored_now.wrote || took_file,
+                ));
+            }
+            self.catch_ups.lock().unwrap().remove(native);
+            self.wake(native);
+        } else {
+            self.catch_ups.lock().unwrap().remove(native);
+            self.finish_named_rows(native, &mentions);
+        }
         self.handed
             .lock()
             .unwrap()
@@ -903,6 +1035,14 @@ impl Driver {
             }
         }
         Ok((activity, removed || retaken || !unchanged || took_file))
+    }
+
+    fn save_catch_up(self: &Arc<Self>, native: &str, progress: CatchUp) {
+        self.catch_ups
+            .lock()
+            .unwrap()
+            .insert(native.to_owned(), progress);
+        self.wake(native);
     }
 
     /// Keep in the host how each turn among `fresh` ended ([`turn_ends`]), each named by
@@ -1812,18 +1952,12 @@ mod live {
         slim
     }
 
-    /// How many bytes of streamed text a session's queue holds while its task waits on
-    /// the runner.
+    /// How much one live queue can retain while its task waits on the runner.
     pub(super) const QUEUE_BYTES: usize = 1 << 20;
+    const QUEUE_EVENTS: usize = 4096;
 
-    /// One session's live events, waiting for its task. A reply's streamed fragments
-    /// queue up to [`QUEUE_BYTES`] of text; past that they are dropped, and the next
-    /// frames the runner takes carry a display gap, so readers know words are missing
-    /// until the stored message replaces them. The events that place fragments (a
-    /// reply's start, each content item's start, a content replacement) and a tool call's
-    /// hand-over to execution are never dropped: they are a few per step, and without them
-    /// later fragments would land in the wrong part, and a reply's `message_started` or a
-    /// running call's `tool_started` would never go out.
+    /// One session's live events, waiting for its task. Overflow falls back to the
+    /// stored messages rather than applying fragments at potentially wrong positions.
     #[derive(Default)]
     pub(super) struct Queue {
         waiting: Mutex<Waiting>,
@@ -1833,29 +1967,34 @@ mod live {
     #[derive(Default)]
     struct Waiting {
         events: VecDeque<Value>,
-        /// Bytes of streamed text in `events`.
+        /// Estimated retained bytes of all queued events, including tool inputs.
         bytes: usize,
-        /// Fragments were dropped since the task last took the queue.
+        /// The live projection fell behind since its task last took the queue.
         gap: bool,
         closed: bool,
     }
 
     impl Queue {
-        pub(super) fn push(&self, event: Value) {
+        /// True on the transition to a gap, so the producer can schedule a catch-up.
+        pub(super) fn push(&self, event: Value) -> bool {
             let mut waiting = self.waiting.lock().unwrap();
-            if waiting.closed {
-                return;
+            if waiting.closed || waiting.gap {
+                return false;
             }
-            if let Some(delta) = event["data"]["delta"].as_str() {
-                if waiting.bytes + delta.len() > QUEUE_BYTES {
-                    waiting.gap = true;
-                    return;
-                }
-                waiting.bytes += delta.len();
+            let bytes = crate::runner::store::harness_content::kept_row_heap(&event);
+            let overflow =
+                waiting.events.len() >= QUEUE_EVENTS || bytes > QUEUE_BYTES - waiting.bytes;
+            if overflow {
+                waiting.gap = true;
+                waiting.events.clear();
+                waiting.bytes = 0;
+            } else {
+                waiting.bytes += bytes;
+                waiting.events.push_back(event);
             }
-            waiting.events.push_back(event);
             drop(waiting);
             self.ready.notify_one();
+            overflow
         }
 
         /// Everything queued, and whether fragments were dropped since the last take;
@@ -2026,6 +2165,9 @@ mod live {
     pub(super) async fn follow(driver: Weak<Driver>, native: String, queue: Arc<Queue>) {
         let mut replies: HashMap<String, Reply> = HashMap::new();
         while let Some((events, dropped)) = queue.take().await {
+            if dropped {
+                replies.clear();
+            }
             let (batch, lost) = batch(&mut replies, &events);
             let gap = dropped || lost;
             if batch.is_empty() && !gap {
@@ -2185,11 +2327,9 @@ mod live {
             assert!(relevant(&called("msg_c")));
         }
 
-        /// Streamed text past the queue's budget is dropped and the next take says so,
-        /// while the events that place fragments queue whatever the budget; a take empties
-        /// the budget again.
+        /// A saturated queue reports a gap rather than applying out-of-order placements.
         #[tokio::test]
-        async fn a_full_queue_drops_text_as_a_gap_and_keeps_every_placing_event() {
+        async fn a_full_live_queue_reports_a_gap_and_restarts_after_the_take() {
             let queue = Queue::default();
             let delta = |text: &str| {
                 slim(&event(
@@ -2215,24 +2355,8 @@ mod live {
                 json!({"assistantMessageID": "msg_c", "content": [{"type": "text", "text": chunk}]}),
             )));
             let (events, gap) = queue.take().await.unwrap();
-            assert!(gap, "the dropped text shows as a gap");
-            let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
-            assert_eq!(
-                kinds,
-                [
-                    "session.step.started",
-                    "session.text.delta",
-                    "session.text.delta",
-                    "session.text.delta",
-                    "session.text.delta",
-                    "session.text.started",
-                    "session.message.content.updated",
-                ]
-            );
-            assert!(
-                events.iter().all(|e| e["data"].get("content").is_none()),
-                "the queue keeps only what the live lane reads"
-            );
+            assert!(gap, "incomplete live positions require a gap");
+            assert!(events.is_empty());
             queue.push(delta("after"));
             let (events, gap) = queue.take().await.unwrap();
             assert!(!gap);
@@ -2240,6 +2364,26 @@ mod live {
             queue.close();
             queue.push(delta("closed"));
             assert!(queue.take().await.is_none());
+        }
+
+        #[tokio::test]
+        async fn live_queue_bounds_tool_inputs_and_event_count() {
+            let queue = Queue::default();
+            for _ in 0..3 {
+                queue.push(slim(&event(
+                    "session.tool.called",
+                    json!({"input": "x".repeat(QUEUE_BYTES / 2)}),
+                )));
+            }
+            let (events, gap) = taken(&queue).await;
+            assert!(gap, "tool inputs must count towards the byte limit");
+            assert!(events.is_empty());
+            for _ in 0..=4096 {
+                queue.push(Value::Null);
+            }
+            let (events, gap) = taken(&queue).await;
+            assert!(gap, "even empty entries count towards the event limit");
+            assert!(events.is_empty());
         }
 
         /// The positions of a finished reply are dropped when the next one starts: the

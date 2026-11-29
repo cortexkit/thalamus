@@ -143,7 +143,8 @@ The OpenCode 2 server runs with a private home, configuration, data and temporar
 folder. It hosts every OpenCode 2 session in one process, so each plugin it loads,
 an auth plugin included, can act for every session on that server, not only the one
 whose request it handles. Inherited `OPENCODE_*`, `SUBC_*` and `THALAMUS_*` variables and common provider
-keys are cleared, project configuration and external skills are off, and every
+keys are cleared, both OpenCode 2.4.2 project-config switches are pinned, external
+skills are off, and every
 built-in tool is removed, so the model's tools are the plan's, which the module runs
 through their providers under the session's scope. The plugin token stays out of the
 shell the model's tools run in (`bridge_token_reaches_bridge_only_through_inherited_fd`
@@ -153,6 +154,12 @@ with three values masked: the server's password, the Basic authorization form of
 and the plugin token (`holder::host_log::tests::secrets_never_reach_the_log`). Nothing
 else is masked, so other credentials and conversation content the server prints stay
 in that log; review it before sharing it.
+
+Unattended OpenCode sign-ins discard both output streams. The module logs and reports
+fixed failure reasons, not command output that could include the vault relay bearer or
+another credential. Launch-facts sidecars keep digests of the environment, provider and
+authentication settings, and login configuration. Retiring a plaintext sidecar does not
+change the comparison digest used to place an unchanged server.
 
 A hosted Pi head's environment is built from nothing
 (`a_hosted_head_resumes_its_session_file_with_a_private_environment` in
@@ -190,6 +197,18 @@ each Claude Code session's journal,
 data folder. The module's own store holds message indexes and digests, uploads,
 compaction views (which include summaries of the conversation) and published event
 bodies. Keep all of them out of diagnostic bundles.
+
+OpenCode full transcript windows fail without returning a partial window after 256 MiB
+or 50,000 rows; intake catches up in resumable batches of at most 64 MiB or 10,000 rows.
+Repeated page cursors are refused. SSE parsing caps both an unfinished line and event
+at 64 MiB; events above the 1 MiB forwarding limit are recovered by a catch-up read.
+Each session's live queue holds at most 4,096 events or 1 MiB; overflow also requests a
+catch-up read rather than applying incomplete live changes. Moved-row files are capped
+at 4 GiB and 2,000,000 rows, with a 64 MiB line cap and 1 KiB message ID cap.
+
+Each session can reserve 1 GiB across at most 2,000 uploads, counting open and committed
+uploads. Retention sweeps remove committed uploads not referenced by any accepted send
+once they are 24 hours old. Referenced uploads count until the session is retired.
 
 ### What a same-user process can and cannot do
 

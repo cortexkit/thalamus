@@ -639,7 +639,7 @@ impl HostControl {
                     catch_up = true;
                     let mut body = response.into_body();
                     let mut lines = Lines::default();
-                    let mut data: Vec<String> = Vec::new();
+                    let mut data = EventData::default();
                     // A stream that stays silent past the idle bound is taken for dead.
                     while let Ok(Some(frame)) =
                         tokio::time::timeout(EVENTS_IDLE, body.frame()).await
@@ -649,16 +649,7 @@ impl HostControl {
                             continue;
                         };
                         lines.feed(&chunk, |line| {
-                            let line = String::from_utf8_lossy(line);
-                            let line = line.trim_end_matches('\r');
-                            if line.is_empty() {
-                                if !data.is_empty() {
-                                    event(Some(data.join("\n")));
-                                    data.clear();
-                                }
-                            } else if let Some(value) = line.strip_prefix("data:") {
-                                data.push(value.strip_prefix(' ').unwrap_or(value).to_owned());
-                            }
+                            data.line(line, EVENT_PARSE_BYTES, &mut event);
                             true
                         });
                     }
@@ -672,57 +663,121 @@ impl HostControl {
     }
 }
 
-/// The lines of a stream that arrives in pieces of any size. One large event (a long
-/// tool result, a replaced reply) can arrive in hundreds of small pieces, and the one task
-/// reading the stream serves every session's events: so each byte is searched for a line
-/// end once, from where the last search stopped, and the lines a piece completes leave
-/// the buffer together. The work then grows with the bytes that arrive, never with the
-/// bytes times the pieces or the lines they carry.
+/// Events below this ceiling can still be checked for a session-scoped catch-up at
+/// the smaller forwarding limit. Beyond it, parsing must not retain an unfinished body.
+const EVENT_PARSE_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+struct EventData {
+    data: String,
+    has_data: bool,
+    discarded: bool,
+}
+
+impl EventData {
+    fn line(
+        &mut self,
+        line: Result<&[u8], usize>,
+        cap: usize,
+        event: &mut impl FnMut(Option<String>),
+    ) {
+        let line = match line {
+            Ok(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            Err(bytes) => {
+                self.overflow(bytes, event);
+                return;
+            }
+        };
+        if line.is_empty() {
+            if !self.discarded && self.has_data {
+                event(Some(std::mem::take(&mut self.data)));
+            }
+            *self = Self::default();
+        } else if !self.discarded {
+            if let Some(value) = line.strip_prefix(b"data:") {
+                let value = value.strip_prefix(b" ").unwrap_or(value);
+                let bytes = self.data.len() + usize::from(self.has_data) + value.len();
+                if bytes > cap {
+                    self.overflow(bytes, event);
+                } else if let Ok(value) = std::str::from_utf8(value) {
+                    if self.has_data {
+                        self.data.push('\n');
+                    }
+                    self.data.push_str(value);
+                    self.has_data = true;
+                } else {
+                    self.overflow(bytes, event);
+                }
+            }
+        }
+    }
+
+    fn overflow(&mut self, bytes: usize, event: &mut impl FnMut(Option<String>)) {
+        if !self.discarded {
+            log_line!("WARN holder_sse_global_catch_up: discarded event at {bytes} bytes");
+            self.data = String::new();
+            self.discarded = true;
+            event(None);
+        }
+    }
+}
+
+/// Search each chunk once. Only an unfinished line is carried to the next chunk.
 #[derive(Default)]
 struct Lines {
     /// The start of a line whose end hasn't arrived yet.
     pending: Vec<u8>,
-    /// How much of `pending` was already searched for a line end and holds none.
-    searched: usize,
+    discarding_line: bool,
     /// For tests: the bytes searched and the bytes moved within the buffer so far.
     #[cfg(test)]
     work: usize,
 }
 
 impl Lines {
-    /// Take `bytes`, handing each line they complete to `line` without its `\n`, oldest
-    /// first. Answers `false` as soon as `line` does, handing it nothing more.
-    fn feed(&mut self, bytes: &[u8], mut line: impl FnMut(&[u8]) -> bool) -> bool {
-        self.pending.extend_from_slice(bytes);
-        let mut start = 0;
-        let mut from = self.searched;
-        let mut going = true;
-        while going {
-            let Some(end) = self.pending[from..].iter().position(|byte| *byte == b'\n') else {
-                break;
-            };
+    fn feed(&mut self, bytes: &[u8], line: impl FnMut(Result<&[u8], usize>) -> bool) -> bool {
+        self.feed_limit(bytes, EVENT_PARSE_BYTES, line)
+    }
+
+    fn feed_limit(
+        &mut self,
+        bytes: &[u8],
+        cap: usize,
+        mut line: impl FnMut(Result<&[u8], usize>) -> bool,
+    ) -> bool {
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
             #[cfg(test)]
             {
-                self.work += end + 1;
+                self.work += part.len();
             }
-            let end = from + end;
-            going = line(&self.pending[start..end]);
-            start = end + 1;
-            from = start;
-        }
-        // Past the last line end, the bytes were searched to the end unless `line` stopped
-        // the search first.
-        let searched = if going { self.pending.len() } else { from };
-        #[cfg(test)]
-        {
-            self.work += searched - from;
-            if start > 0 {
-                self.work += self.pending.len() - start;
+            let ended = part.ends_with(b"\n");
+            if self.discarding_line {
+                self.discarding_line = !ended;
+                continue;
+            }
+            let part = part.strip_suffix(b"\n").unwrap_or(part);
+            let bytes = self.pending.len() + part.len();
+            if bytes > cap {
+                self.pending = Vec::new();
+                self.discarding_line = !ended;
+                if !line(Err(bytes)) {
+                    return false;
+                }
+            } else if ended && self.pending.is_empty() {
+                if !line(Ok(part)) {
+                    return false;
+                }
+            } else {
+                self.pending.extend_from_slice(part);
+                if ended {
+                    let more = line(Ok(&self.pending));
+                    self.pending.clear();
+                    if !more {
+                        return false;
+                    }
+                }
             }
         }
-        self.pending.drain(..start);
-        self.searched = searched - start;
-        going
+        true
     }
 }
 
@@ -741,7 +796,7 @@ fn announced(line: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Lines;
+    use super::{EventData, Lines};
 
     #[tokio::test]
     async fn a_subscription_stalled_before_headers_reconnects_with_a_gap() {
@@ -809,7 +864,7 @@ mod tests {
         let mut seen = Vec::new();
         for piece in long.as_bytes().chunks(1024) {
             assert!(lines.feed(piece, |line| {
-                seen.push(line.len());
+                seen.push(line.unwrap().len());
                 true
             }));
         }
@@ -840,7 +895,8 @@ mod tests {
 
         let mut lines = Lines::default();
         let mut got: Vec<String> = Vec::new();
-        let mut take = |line: &[u8]| {
+        let mut take = |line: Result<&[u8], usize>| {
+            let line = line.unwrap();
             got.push(String::from_utf8(line.to_vec()).unwrap());
             line != b"stop"
         };
@@ -849,6 +905,40 @@ mod tests {
         assert!(lines.feed(b"ta: d\n", &mut take));
         assert!(!lines.feed(b"x\nstop\nnever\n", &mut take));
         assert_eq!(got, ["data: ab", "data: c", "data: d", "x", "stop"]);
+    }
+
+    #[test]
+    fn event_stream_overflow_signals_one_gap_and_resynchronizes() {
+        let mut lines = Lines::default();
+        let mut data = EventData::default();
+        let mut seen = Vec::new();
+        for chunk in [
+            b"data: 1234567".as_slice(),
+            b"8901234",
+            b"ignored\n\ndata: 123456789\n",
+            b"data: 123456789\n\ndata: ok\n\n",
+        ] {
+            lines.feed_limit(chunk, 16, |line| {
+                data.line(line, 16, &mut |event| seen.push(event));
+                true
+            });
+            assert!(lines.pending.len() <= 16);
+            assert!(data.data.len() <= 16);
+        }
+        assert_eq!(seen, [None, None, Some("ok".into())]);
+    }
+
+    #[test]
+    fn event_stream_does_not_retain_an_unfinished_line_past_the_limit() {
+        let mut lines = Lines::default();
+        let chunk = vec![b'x'; 1 << 20];
+        for _ in 0..65 {
+            lines.feed(&chunk, |_| true);
+        }
+        assert!(
+            lines.pending.len() <= 64 << 20,
+            "unfinished line exceeded the cap"
+        );
     }
 
     #[test]

@@ -378,7 +378,7 @@ impl Compat {
             .and_then(|(root, _)| crate::opencode2::auth_plugins::read(root, record));
         let held_launch = sidecar
             .as_ref()
-            .map_or(&record.launch_digest, |s| &s.digest);
+            .map_or(record.launch_digest.as_str(), |s| s.held_digest());
         match &expected.launch {
             Ok(launch) if launch == held_launch && sidecar.as_ref().is_none_or(|s| s.state == crate::opencode2::auth_plugins::State::Applied) => Verdict::Adopt,
             Ok(_) if sidecar.as_ref().zip(self.opencode2_launch.as_ref()).is_some_and(|(s, (_, facts))| {

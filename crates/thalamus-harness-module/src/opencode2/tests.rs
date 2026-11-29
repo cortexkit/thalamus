@@ -847,6 +847,37 @@ fn looking_up_a_native_session_does_not_visit_unrelated_attachments() {
 }
 
 #[tokio::test]
+async fn a_transcript_window_refuses_a_repeating_cursor_without_returning_partial_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let host = super::prompt_tests::host(root.path(), false);
+    let mut pages = 0;
+    let server = super::prompt_tests::server_replying(10, false, false, move |request| {
+        assert!(request.contains("/message?"), "{request}");
+        pages += 1;
+        if pages <= 2 {
+            (
+                200,
+                json!({"data": [row("msg_one", "one")], "cursor": {"next": "same"}}),
+            )
+        } else {
+            (200, json!({"data": []}))
+        }
+    })
+    .await;
+    let client = server.client.clone();
+    host.seams
+        .launch
+        .set(Box::new(move || Ok(client.clone())))
+        .ok()
+        .unwrap();
+    assert!(matches!(
+        host.finished_messages_after("ses_prompt", None).await,
+        Err(ReadError::TransportUnavailable)
+    ));
+    assert_eq!(server.asked.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_window_over_budget_does_not_fetch_its_cached_suffix_again() {
     let root = tempfile::tempdir().unwrap();
     let host = Arc::new(super::prompt_tests::host(root.path(), false));

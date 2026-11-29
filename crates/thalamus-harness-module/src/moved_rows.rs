@@ -25,6 +25,11 @@ use serde_json::Value;
 
 pub const SUBCOMMAND: &str = "install-moved-rows";
 
+const LINE_BYTES: usize = 64 * 1024 * 1024;
+const FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const FILE_ROWS: usize = 2_000_000;
+const ID_BYTES: usize = 1024;
+
 /// The folder, under the module's data folder, where moved sessions' rows wait.
 pub fn folder(root: &Path) -> PathBuf {
     root.join("moved-rows")
@@ -95,18 +100,13 @@ pub(crate) fn mark_taken(dir: &Path, session: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// What the rows file says of one line: its message id, as a struct so that reading it
-/// skips the rest of the message without building it.
-#[derive(serde::Deserialize)]
-struct IdOnly {
-    id: String,
-}
-
 /// A rows file read one line at a time.
-pub(crate) struct Lines {
-    reader: std::io::BufReader<std::fs::File>,
+pub(crate) struct Lines<R = std::io::BufReader<std::fs::File>> {
+    reader: R,
     /// The line read last, kept to read the next one into.
-    line: String,
+    line: Vec<u8>,
+    bytes: u64,
+    pending: bool,
     /// How many lines were read.
     pub(crate) read: usize,
 }
@@ -115,46 +115,84 @@ impl Lines {
     pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let file = std::fs::File::open(path)
             .map_err(|error| format!("reading {}: {error}", path.display()))?;
-        Ok(Self {
-            reader: std::io::BufReader::new(file),
-            line: String::new(),
+        Ok(Self::new(std::io::BufReader::new(file)))
+    }
+}
+
+impl<R: BufRead> Lines<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            line: Vec::new(),
+            bytes: 0,
+            pending: false,
             read: 0,
-        })
+        }
     }
 
-    /// The next line's text without its line end, or `None` at the end of the file.
-    fn next_text(&mut self) -> Result<Option<&str>, String> {
+    /// Fill one line without allocating past the cap, even without a newline.
+    fn advance(&mut self) -> Result<bool, String> {
+        if std::mem::take(&mut self.pending) {
+            return Ok(true);
+        }
         self.line.clear();
-        let n = self
-            .reader
-            .read_line(&mut self.line)
-            .map_err(|error| format!("line {}: {error}", self.read + 1))?;
-        if n == 0 {
-            return Ok(None);
+        let at = self.read + 1;
+        loop {
+            let buf = self
+                .reader
+                .fill_buf()
+                .map_err(|error| format!("line {at}: {error}"))?;
+            if buf.is_empty() {
+                break;
+            }
+            if self.read == FILE_ROWS {
+                return Err(format!("moved rows exceed {FILE_ROWS} lines"));
+            }
+            let newline = buf.iter().position(|b| *b == b'\n');
+            let take = newline.map_or(buf.len(), |at| at + 1);
+            if take > LINE_BYTES - self.line.len() {
+                return Err(format!("line {at} exceeds {LINE_BYTES} bytes"));
+            }
+            if take as u64 > FILE_BYTES - self.bytes {
+                return Err(format!("moved rows exceed {FILE_BYTES} bytes"));
+            }
+            self.line.extend_from_slice(&buf[..take]);
+            self.reader.consume(take);
+            self.bytes += take as u64;
+            if newline.is_some() {
+                break;
+            }
+        }
+        if self.line.is_empty() {
+            return Ok(false);
         }
         self.read += 1;
-        Ok(Some(self.line.trim_end_matches(['\n', '\r'])))
+        Ok(true)
+    }
+
+    fn row(&self) -> Result<Value, String> {
+        let row = serde_json::from_slice(&self.line)
+            .map_err(|error| format!("line {}: {error}", self.read))?;
+        checked_id(&row, self.read)?;
+        Ok(row)
     }
 
     /// The next line's message, or `None` at the end of the file.
     pub(crate) fn next_row(&mut self) -> Result<Option<Value>, String> {
-        let at = self.read + 1;
-        match self.next_text()? {
-            None => Ok(None),
-            Some(text) => serde_json::from_str(text)
-                .map(Some)
-                .map_err(|error| format!("line {at}: {error}")),
-        }
+        self.advance()?.then(|| self.row()).transpose()
     }
 
-    /// Up to `n` next messages, oldest first; fewer only at the end of the file.
+    /// The next batch is bounded by both row count and encoded bytes.
     pub(crate) fn next_rows(&mut self, n: usize) -> Result<Vec<Value>, String> {
         let mut rows = Vec::with_capacity(n);
-        while rows.len() < n {
-            match self.next_row()? {
-                Some(row) => rows.push(row),
-                None => break,
+        let mut bytes = 0;
+        while rows.len() < n && self.advance()? {
+            if self.line.len() > LINE_BYTES - bytes {
+                self.pending = true;
+                break;
             }
+            bytes += self.line.len();
+            rows.push(self.row()?);
         }
         Ok(rows)
     }
@@ -162,7 +200,7 @@ impl Lines {
     /// Read past the next `n` lines without decoding them.
     pub(crate) fn skip(&mut self, n: usize) -> Result<(), String> {
         for _ in 0..n {
-            if self.next_text()?.is_none() {
+            if !self.advance()? {
                 break;
             }
         }
@@ -171,16 +209,29 @@ impl Lines {
 }
 
 /// One line of the rows file, checked when it is read.
-fn checked_id(text: &str, at: usize) -> Result<String, String> {
-    if text.trim().is_empty() {
-        return Err(format!("line {at} is empty"));
-    }
-    let value: Value =
-        serde_json::from_str(text).map_err(|error| format!("line {at} isn't JSON: {error}"))?;
+fn checked_id(value: &Value, at: usize) -> Result<&str, String> {
     match value["id"].as_str() {
-        Some(id) if value.is_object() && !id.is_empty() => Ok(id.to_owned()),
+        Some(id) if id.len() > ID_BYTES => Err(format!("line {at}: id exceeds {ID_BYTES} bytes")),
+        Some(id) if !id.is_empty() => Ok(id),
         _ => Err(format!("line {at} is no message with an id")),
     }
+}
+
+fn line_id(line: &[u8], at: usize) -> Result<String, String> {
+    // Survey only needs an ID for most rows; skip the rest without building Values.
+    #[derive(serde::Deserialize)]
+    struct IdOnly {
+        id: String,
+    }
+    if line.iter().copied().find(|b| !b.is_ascii_whitespace()) != Some(b'{') {
+        return Err(format!("line {at} is no message with an id"));
+    }
+    let IdOnly { id } =
+        serde_json::from_slice(line).map_err(|error| format!("line {at}: {error}"))?;
+    if id.is_empty() || id.len() > ID_BYTES {
+        return Err(format!("line {at}: id must be 1 to {ID_BYTES} bytes"));
+    }
+    Ok(id)
 }
 
 /// What a check of a rows file found.
@@ -198,22 +249,24 @@ fn check_copy(input: impl BufRead, mut out: impl Write) -> Result<Checked, Strin
     let mut seen = HashSet::new();
     let mut first = None;
     let mut last = String::new();
-    let mut lines = 0usize;
-    for text in input.lines() {
-        let text = text.map_err(|error| format!("line {}: {error}", lines + 1))?;
-        lines += 1;
-        let id = checked_id(&text, lines)?;
+    let mut input = Lines::new(input);
+    while let Some(row) = input.next_row()? {
+        let lines = input.read;
+        let id = checked_id(&row, lines)?.to_owned();
         if !seen.insert(id.clone()) {
             return Err(format!("line {lines}: message {id} is listed twice"));
         }
-        out.write_all(text.as_bytes())
-            .and_then(|()| out.write_all(b"\n"))
+        out.write_all(&input.line)
             .map_err(|error| error.to_string())?;
         first.get_or_insert_with(|| id.clone());
         last = id;
     }
     let first = first.ok_or("the file holds no message")?;
-    Ok(Checked { lines, first, last })
+    Ok(Checked {
+        lines: input.read,
+        first,
+        last,
+    })
 }
 
 /// Check the rows file `from` and put a copy in the folder for `session`, owner-only. A
@@ -297,19 +350,17 @@ pub(crate) fn survey(
     let mut survey = Survey::default();
     loop {
         let at = lines.read;
-        let Some(text) = lines.next_text()? else {
+        if !lines.advance()? {
             break;
-        };
-        let id: IdOnly =
-            serde_json::from_str(text).map_err(|error| format!("line {}: {error}", at + 1))?;
-        if held == Some(id.id.as_str()) {
+        }
+        let id = line_id(&lines.line, at + 1)?;
+        if held == Some(id.as_str()) {
             survey.held_at = Some(at);
         }
-        if wanted.contains(&id.id) {
-            let row: Value =
-                serde_json::from_str(text).map_err(|error| format!("line {}: {error}", at + 1))?;
+        if wanted.contains(&id) {
+            let row = lines.row()?;
             let digest = crate::runner::store::transcript::digest(&row);
-            survey.found.insert(id.id, (at, digest));
+            survey.found.insert(id, (at, digest));
         }
     }
     survey.lines = lines.read;

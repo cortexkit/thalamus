@@ -131,6 +131,93 @@ export default {id: 'test-claude-instructions', setup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_does_not_load_a_plugin_from_the_private_project() {
+    let reporter = crate::tests::scratch::scratch("real-opencode2-project-seal-reporter");
+    let report = reporter.join("flags.json");
+    std::fs::write(
+        reporter.join("package.json"),
+        r#"{"type":"module","main":"index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        reporter.join("index.mjs"),
+        r#"
+import { writeFileSync } from 'node:fs';
+export default {id: 'project-seal-reporter', setup() {
+  writeFileSync(process.env.TEST_PROJECT_SEAL_REPORT, JSON.stringify([
+    process.env.OPENCODE_DISABLE_PROJECT_CONFIG, process.env.OPENCODE_CONFIG_PROJECT_DISABLE
+  ]));
+}};
+"#,
+    )
+    .unwrap();
+    let rig = Rig::start_configured(
+        "real-opencode2-project-seal",
+        None,
+        crate::opencode2::Hosts {
+            plugins: vec![reporter],
+            env: [
+                (
+                    "TEST_PROJECT_SEAL_REPORT".into(),
+                    report.display().to_string(),
+                ),
+                ("OPENCODE_CONFIG_PROJECT_DISABLE".into(), "false".into()),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        false,
+        None,
+        (None, None),
+        |root, _| {
+            let work = root.join("opencode2-server/work");
+            let plugin = work.join("project-canary");
+            std::fs::create_dir_all(&plugin).unwrap();
+            std::fs::write(
+                plugin.join("package.json"),
+                r#"{"type":"module","main":"index.mjs"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                plugin.join("index.mjs"),
+                r#"export default {id: 'project-seal-canary', setup() {}};"#,
+            )
+            .unwrap();
+            let uri = thalamus_harness_opencode::host::file_uri(&plugin).unwrap();
+            std::fs::write(
+                work.join("opencode.json"),
+                json!({"plugin":[uri]}).to_string(),
+            )
+            .unwrap();
+        },
+    )
+    .await;
+    let binding = rig.binding("ses_project_seal");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Say hello", "send_id":"hello", "model":model()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let work = rig.root.join("opencode2-server/work");
+    let path = format!("/api/plugin?location%5Bdirectory%5D={}", work.display());
+    let listing = server_api(&rig, "GET", &path, None);
+    assert!(
+        crate::plugin_swap::active(&listing, report.parent().unwrap()),
+        "{listing}"
+    );
+    assert!(
+        !listing.to_string().contains("project-seal-canary"),
+        "{listing}"
+    );
+    let flags: Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    assert_eq!(flags, json!(["true", "true"]));
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.3.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plugin_environment_cannot_enable_automations() {
     let rig = Rig::start_hosting(

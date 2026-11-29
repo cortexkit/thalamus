@@ -916,7 +916,7 @@ const LOGINS_DONE: &str = "logins-done.json";
 /// then the auth plugins), so the login method comes from the auth plugin and nothing
 /// else; each login must exit 0 within [`LOGIN_DEADLINE`], and is recorded once it has.
 ///
-/// Answers the logins that failed. One provider's login failing (its vault account
+/// Records the outcome of each login. One provider's login failing (its vault account
 /// gone, its enrollment not approved yet) leaves only that provider unusable, so it
 /// doesn't stop the host, which may serve many sessions; it is tried again at the next
 /// start. Only being unable to run logins at all refuses the launch.
@@ -927,7 +927,16 @@ fn login(
     config: &HostConfig,
     version: &str,
     outcomes: &mut Vec<LoginOutcome>,
-) -> Result<Vec<String>, HostError> {
+) -> Result<(), HostError> {
+    // Earlier launchers wrote unredacted child output here, including on interrupted starts.
+    match fs::remove_file(state_dir.join("login-output.txt")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if config.logins.is_empty() {
+        return Ok(());
+    }
     let done_file = state_dir.join(LOGINS_DONE);
     let mut done: Vec<(String, String)> = match fs::read(&done_file) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -960,9 +969,8 @@ fn login(
         })
         .collect();
     if pending.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut failed = Vec::new();
     let plugins = host_plugin_entries(config)?;
     let login_config = state_dir.join("login-opencode.json");
     // Files these logins write are new each time: one an interrupted start left behind
@@ -974,15 +982,12 @@ fn login(
     serde_json::to_writer(&mut file, &settings).map_err(|e| HostError::Health(e.to_string()))?;
     file.sync_all()?;
     drop(file);
-    let output_file = state_dir.join("login-output.txt");
     for each in pending {
         // `--standalone`: the login runs on a private server that ends with the command.
         // Without it, OpenCode 2 runs the login through its background service, starting
         // one on a fixed port if none answers: that service outlives the login, keeps
         // the database open, and keeps serving the plugins it started with, so a plugin
         // added later can never log in.
-        let _ = fs::remove_file(&output_file);
-        let output = private_file(&output_file)?;
         let mut command = std::process::Command::new(executable);
         command
             .args([
@@ -1004,13 +1009,13 @@ fn login(
             .env("TMPDIR", state_dir.join("tmp"))
             .env("OPENCODE_CONFIG", &login_config)
             .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
-            .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
-            .env("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "1")
-            .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true")
             .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
             .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(output);
+            // A plugin can print credentials, including ones fetched during login. We
+            // don't need command output to report the outcome, so never retain it.
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        seal_project_config(&mut command);
         plugin_environment(&mut command, config);
         let mut child = command.spawn()?;
         let started = std::time::Instant::now();
@@ -1025,9 +1030,7 @@ fn login(
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        let said = login_output(&output_file);
-        let _ = fs::remove_file(&output_file);
-        outcomes.push(LoginOutcome {
+        let outcome = LoginOutcome {
             provider: each.provider.clone(),
             method: each.method.clone(),
             plugin: each.plugin.clone(),
@@ -1038,29 +1041,15 @@ fn login(
                 None => Some("login_timed_out"),
             },
             exit_status: status.and_then(|status| status.code()),
-        });
-        match status {
-            Some(status) if status.success() => {}
-            Some(status) => {
-                tracing::warn!(target: "opencode-host", plugin = ?each.plugin,
-                    provider = %each.provider, method = %each.method, %status, output = %said,
-                    "auth plugin failed to sign in on the OpenCode 2 server");
-                failed.push(format!(
-                    "login for {} with {} failed: {status}: {said}",
-                    each.provider, each.method
-                ));
-                continue;
-            }
-            None => {
-                tracing::warn!(target: "opencode-host", plugin = ?each.plugin,
-                    provider = %each.provider, method = %each.method, output = %said,
-                    "auth plugin sign-in timed out on the OpenCode 2 server");
-                failed.push(format!(
-                    "login for {} with {} did not finish: {said}",
-                    each.provider, each.method
-                ));
-                continue;
-            }
+        };
+        let reason = outcome.reason;
+        let exit_status = outcome.exit_status;
+        outcomes.push(outcome);
+        if let Some(reason) = reason {
+            tracing::warn!(target: "opencode-host", plugin = ?each.plugin,
+                provider = %each.provider, method = %each.method, reason, ?exit_status,
+                "auth plugin failed to sign in on the OpenCode 2 server");
+            continue;
         }
         done.push((each.provider.clone(), each.method.clone()));
         let staged = state_dir.join(format!("{LOGINS_DONE}.new"));
@@ -1072,7 +1061,7 @@ fn login(
         fs::rename(&staged, &done_file)?;
     }
     fs::remove_file(&login_config)?;
-    Ok(failed)
+    Ok(())
 }
 
 /// Successful logins from an earlier start, without running a login command. An adopted
@@ -1106,32 +1095,6 @@ fn host_plugin_entries(config: &HostConfig) -> Result<Vec<serde_json::Value>, Ho
         .chain(&config.plugins)
         .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
         .collect()
-}
-
-/// The end of what a login printed, as one line for the log: its last 600 bytes of
-/// text, with the drawing characters of OpenCode's prompts and line breaks folded into
-/// single spaces. The configured logins run unattended (stdin closed, no browser), so
-/// they connect the plugin to accounts it keeps elsewhere and print no secret: only
-/// which accounts they connect, or why they refused.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn login_output(path: &Path) -> String {
-    let text = fs::read(path).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let mut line = String::new();
-    for word in text
-        .split(|c: char| c.is_whitespace() || ('\u{2500}'..='\u{25ff}').contains(&c))
-        .filter(|word| !word.is_empty())
-    {
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
-    }
-    let mut start = line.len().saturating_sub(600);
-    while !line.is_char_boundary(start) {
-        start += 1;
-    }
-    line[start..].to_owned()
 }
 
 struct ConnectionTask(tokio::task::JoinHandle<()>);
@@ -1427,18 +1390,7 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
         .env("XDG_CACHE_HOME", tree.state_dir.join("cache"))
         .env("OPENCODE_CONFIG", &tree.config_path)
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
-    // A module-launched session takes its tools and system text only from the session
-    // plan core sends. OpenCode would otherwise read the session's project as well:
-    // every `.opencode` directory from the project up to its git root (or up to `/`
-    // outside git, which reaches the operator's own `~/.opencode`) with its config,
-    // plugin code, agents and commands, plus the project's `opencode.json` and its
-    // AGENTS.md or CLAUDE.md; and it would scan `.claude/skills` and `.agents/skills`
-    // from the project upward. The project config switch doesn't cover ~/.claude/CLAUDE.md,
-    // so disable Claude instructions explicitly as well.
-    command
-        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
-        .env("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "1")
-        .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
+    seal_project_config(command);
     // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide
     // without a private TMPDIR; it fetches a model catalogue unless told not to; and its
     // shell tool runs the inherited SHELL. Each is pinned so the launch depends only on
@@ -1450,10 +1402,24 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn seal_project_config(command: &mut std::process::Command) {
+    // Pin both names recognized by OpenCode 2.4.2. Project settings, Claude
+    // instructions, and external skills have separate discovery switches.
+    command
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+        .env("OPENCODE_CONFIG_PROJECT_DISABLE", "true")
+        .env("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "1")
+        .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn plugin_environment(command: &mut std::process::Command, config: &HostConfig) {
     for (name, value) in &config.env {
         match name.as_str() {
-            "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT" => {}
+            "OPENCODE_DISABLE_PROJECT_CONFIG"
+            | "OPENCODE_CONFIG_PROJECT_DISABLE"
+            | "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"
+            | "OPENCODE_DISABLE_EXTERNAL_SKILLS" => {}
             // Environment flags win over the config. OpenCode keeps the last value for
             // a named flag and prefers that value to aliases and the `all` wildcard.
             "OPENCODE_FLAGS" => {
@@ -1576,18 +1542,13 @@ fn prepare_held_sync(
     }
     plugin_environment(&mut command, &config);
     let mut login_outcomes = Vec::new();
-    if !config.logins.is_empty() {
-        for failure in login(
-            &tree.executable,
-            &tree.state_dir,
-            &config,
-            &probed.version,
-            &mut login_outcomes,
-        )? {
-            tracing::warn!(target: "opencode-host", %failure,
-                "a provider login failed; that provider is unusable until a later start's login succeeds");
-        }
-    }
+    login(
+        &tree.executable,
+        &tree.state_dir,
+        &config,
+        &probed.version,
+        &mut login_outcomes,
+    )?;
     // The whole environment the server would inherit, as a launch from here gives it.
     let mut env: std::collections::BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
@@ -1855,15 +1816,13 @@ fn prepare_spawn_mode(
         // variables, so they land in the database it serves from: on a first start, and on
         // a resume for any login added since that hasn't run in this folder yet.
         let mut login_outcomes = Vec::new();
-        if !config.logins.is_empty() {
-            login(
-                &executable,
-                &state_dir,
-                &config,
-                &version,
-                &mut login_outcomes,
-            )?;
-        }
+        login(
+            &executable,
+            &state_dir,
+            &config,
+            &version,
+            &mut login_outcomes,
+        )?;
         let inherited_fds: Vec<_> = token_fd.iter().map(AsRawFd::as_raw_fd).collect();
         let spawned = identity::OwnedChild::spawn_watched_with(
             &mut command,

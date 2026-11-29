@@ -93,6 +93,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::not_delivered::real_opencode2_unreachable_server_retries_once_then_never_receives_the_prompt",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_responses_route",
     "thalamus-harness-module runner::tests_opencode2_real::sealed_launch::real_opencode2_does_not_discover_claude_instruction_files",
+    "thalamus-harness-module runner::tests_opencode2_real::sealed_launch::real_opencode2_does_not_load_a_plugin_from_the_private_project",
     "thalamus-harness-module runner::tests_opencode2_real::sealed_launch::real_opencode2_plugin_environment_cannot_enable_automations",
     # A prompt or steer parked in a real OpenCode 2 server's inbox when the server stops
     # is withdrawn through the next server and runs once, in order; a module dying in

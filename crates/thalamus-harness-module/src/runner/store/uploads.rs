@@ -9,6 +9,9 @@ use crate::stream_digest;
 
 pub(crate) const NAMESPACE: &str = "runner_uploads";
 pub(crate) const VERSION: u32 = 1;
+pub(crate) const SESSION_UPLOAD_COUNT: u64 = 2_000;
+pub(crate) const SESSION_UPLOAD_BYTES: u64 = 1 << 30;
+const UNREFERENCED_UPLOAD_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
     if db.migrate(NAMESPACE, &[cortexkit_store::Migration {
@@ -143,6 +146,61 @@ impl Tx<'_> {
             .save()
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.to_string().into()))?;
         self.tx.execute("INSERT INTO harness_runner_upload(session_ref,upload_id,mime,size,sha256,received,digest_state) VALUES (?1,?2,?3,?4,?5,0,?6)", params![self.session_ref,id,request.mime,request.bytes,request.sha256,state])?;
+        Ok(())
+    }
+
+    /// Reserve the declared size while inserting the upload, in one writer transaction.
+    pub(crate) fn reserve_upload(
+        &self,
+        id: &str,
+        request: &cortexkit_role_llm_runner::attachments::UploadBeginRequest,
+    ) -> rusqlite::Result<bool> {
+        let (count, bytes): (u64, u64) = self.tx.query_row(
+            "SELECT count(*), coalesce(sum(size),0) FROM harness_runner_upload
+             WHERE session_ref=?1 AND gone=0",
+            [self.session_ref],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if count >= SESSION_UPLOAD_COUNT
+            || bytes.saturating_add(request.bytes) > SESSION_UPLOAD_BYTES
+        {
+            return Ok(false);
+        }
+        self.begin_upload(id, request)?;
+        Ok(true)
+    }
+
+    fn expired_uploads(&self, now: u64, limit: usize) -> rusqlite::Result<Vec<String>> {
+        let Some(cutoff) = now.checked_sub(UNREFERENCED_UPLOAD_MS) else {
+            return Ok(Vec::new());
+        };
+        let mut statement = self.tx.prepare_cached(
+            "SELECT upload_id FROM harness_runner_upload u
+             WHERE session_ref=?1 AND gone=0 AND committed_at<=?2
+             AND NOT EXISTS (SELECT 1 FROM harness_runner_upload_digest d
+                 WHERE d.session_ref=u.session_ref AND d.sha256=u.sha256 AND d.upload_id=u.upload_id)
+             LIMIT ?3",
+        )?;
+        let ids =
+            statement.query_map(params![self.session_ref, cutoff, limit], |row| row.get(0))?;
+        ids.collect()
+    }
+
+    pub(crate) fn has_expired_uploads(&self, now: u64) -> rusqlite::Result<bool> {
+        Ok(!self.expired_uploads(now, 1)?.is_empty())
+    }
+
+    pub(crate) fn expire_uploads(&self, now: u64) -> rusqlite::Result<()> {
+        for id in self.expired_uploads(now, 32)? {
+            self.tx.execute(
+                "DELETE FROM harness_runner_upload_chunk WHERE session_ref=?1 AND upload_id=?2",
+                params![self.session_ref, id],
+            )?;
+            self.tx.execute(
+                "DELETE FROM harness_runner_upload WHERE session_ref=?1 AND upload_id=?2",
+                params![self.session_ref, id],
+            )?;
+        }
         Ok(())
     }
     /// Store one appended chunk at `offset` and the upload's new progress. No chunk

@@ -13,6 +13,7 @@
   "env": {
     "HOME": "<root>/opencode2-server/home",
     "OPENCODE_CONFIG": "<root>/opencode2-server/opencode.json",
+    "OPENCODE_CONFIG_PROJECT_DISABLE": "true",
     "OPENCODE_DISABLE_AUTOUPDATE": "true",
     "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT": "1",
     "OPENCODE_DISABLE_EXTERNAL_SKILLS": "true",

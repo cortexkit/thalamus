@@ -41,12 +41,8 @@ fn compat(root: &Path, facts: &Value) -> Compat {
 
 fn write(root: &Path, record: &HolderRecord, facts: &Value) {
     crate::holder::record::private_dir(&crate::holder::holders_dir(root)).unwrap();
-    let sidecar = Facts {
-        holder: record.holder.identity.clone(),
-        facts: facts.clone(),
-        digest: crate::holder::digest::launch_digest(facts),
-        state: State::Applied,
-    };
+    let sidecar = json!({"holder": record.holder.identity, "facts": facts,
+        "digest": crate::holder::digest::launch_digest(facts), "state": "applied"});
     write_private_atomically(
         &path(root, held::HOST_ID),
         &serde_json::to_vec(&sidecar).unwrap(),
@@ -211,7 +207,7 @@ fn auth_plugins_sidecar_is_authoritative_in_both_update_directions() {
     assert_eq!(compat(root.path(), &b).verdict(&record), Verdict::Adopt);
     write(root.path(), &record, &b);
     assert_eq!(compat(root.path(), &b).verdict(&record), Verdict::Adopt);
-    assert!(auth_only(&read(root.path(), &record).unwrap().facts, &a));
+    assert!(read(root.path(), &record).unwrap().needs_update(&a));
     assert_eq!(compat(root.path(), &a).verdict(&record), Verdict::Adopt);
     for key in a
         .as_object()
@@ -232,6 +228,30 @@ fn auth_plugins_sidecar_is_authoritative_in_both_update_directions() {
     let mut loader = compat(root.path(), &b);
     loader.digests.get_mut(held::HOST_ID).unwrap().plugin = Ok("new-loader".into());
     assert!(matches!(loader.verdict(&record), Verdict::Replace(_)));
+}
+
+#[test]
+fn auth_plugins_retires_plaintext_sidecar_without_changing_holder_placement() {
+    let root = tempfile::tempdir().unwrap();
+    let mut a = facts("a");
+    a["env"] = json!({"ARBITRARY": "private-env-value"});
+    a["providers"] = json!({"provider":{"test":{"options":{"apiKey":"private-provider-value"}}}});
+    a["auth"] = json!({"test": "private-auth-value"});
+    let record = record(&a);
+    write(root.path(), &record, &a);
+    assert_eq!(compat(root.path(), &a).verdict(&record), Verdict::Adopt);
+    let file = std::fs::read_to_string(path(root.path(), held::HOST_ID)).unwrap();
+    assert!(
+        !file.contains("private-"),
+        "legacy facts must not retain values"
+    );
+    assert_eq!(compat(root.path(), &a).verdict(&record), Verdict::Adopt);
+    let mut changed = a;
+    changed["env"]["ARBITRARY"] = json!("another-value");
+    assert!(matches!(
+        compat(root.path(), &changed).verdict(&record),
+        Verdict::Drain(_)
+    ));
 }
 
 #[test]

@@ -78,8 +78,15 @@ impl Runner {
                 return Err(refused(errors::MEDIA_UNSUPPORTED));
             }
             let id = uuid::Uuid::new_v4().to_string();
-            self.store
-                .write(&key, |tx| tx.begin_upload(&id, &request))?;
+            if !self
+                .store
+                .write(&key, |tx| tx.reserve_upload(&id, &request))?
+            {
+                let mut error = refused("upload_quota_exceeded");
+                error.message =
+                    "This session is limited to 2,000 uploads and 1 GiB of upload data.".into();
+                return Err(error);
+            }
             return Ok(json!(wire::UploadBeginReply::new(id)));
         }
         let id = params

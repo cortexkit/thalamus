@@ -1,4 +1,4 @@
-use super::{finished, Held, Opencode2Host, Row, TRANSCRIPT_PAGE};
+use super::{fetch_budget, finished, Held, Opencode2Host, ReadError, Row, TRANSCRIPT_PAGE};
 use std::collections::HashSet;
 
 impl Opencode2Host {
@@ -11,29 +11,49 @@ impl Opencode2Host {
         native: &str,
         after: &str,
         held: &Held,
-    ) -> Option<(Vec<Row>, usize, usize)> {
-        let (at, cursor) = held.older_pages.first()?;
+        budget: &mut fetch_budget::Budget,
+    ) -> Result<Option<(Vec<Row>, usize, usize)>, ReadError> {
+        let Some((at, cursor)) = held.older_pages.first() else {
+            return Ok(None);
+        };
         let (overlap, suffix) = held.rows.split_at(*at);
         let mut overlap = overlap.iter().rev();
         let suffix_ids: HashSet<_> = suffix.iter().filter_map(|row| row["id"].as_str()).collect();
-        let client = self.client().await.ok()?;
+        let Ok(client) = self.client().await else {
+            return Ok(None);
+        };
         if self.launched_at_ms(&client).await != held.launched_at_ms {
-            return None;
+            return Ok(None);
         }
 
         let mut cursor = cursor.clone();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::from([cursor.clone()]);
         let mut prefix = Vec::new();
-        while seen.insert(cursor.clone()) {
-            let (rows, cursors) = client
-                .messages(native, "desc", Some(&cursor), TRANSCRIPT_PAGE)
+        loop {
+            let limit = budget.limit(TRANSCRIPT_PAGE);
+            if limit == 0 || budget.bytes_left() == 0 {
+                return Err(self.window_budget_exhausted(native, budget).await);
+            }
+            let (rows, cursors, bytes) = match client
+                .messages_bounded(native, "desc", Some(&cursor), limit, budget.bytes_left())
                 .await
-                .ok()?;
+            {
+                Ok(page) => page,
+                Err(thalamus_harness_opencode::http::ClientError::TooLarge) => {
+                    return Err(self.window_budget_exhausted(native, budget).await)
+                }
+                Err(_) => return Ok(None),
+            };
+            if !budget.charge(bytes, rows.len()) {
+                return Err(self.window_budget_exhausted(native, budget).await);
+            }
             for row in rows {
-                let id = row["id"].as_str()?;
+                let Some(id) = row["id"].as_str() else {
+                    return Ok(None);
+                };
                 if id == after {
                     if overlap.next().is_some() {
-                        return None;
+                        return Ok(None);
                     }
                     prefix.reverse();
                     let read = prefix.len();
@@ -45,19 +65,23 @@ impl Opencode2Host {
                     if rows.len() == read {
                         rows.extend_from_slice(suffix);
                     }
-                    return Some((rows, seen.len(), read + 1));
+                    return Ok(Some((rows, seen.len(), read + 1)));
                 }
                 // The cursor may overlap the kept rows if we trimmed between page
                 // boundaries. Reject a changed overlap or a page that repeats the suffix.
                 if suffix_ids.contains(id)
                     || overlap.next().is_some_and(|kept| kept["id"] != row["id"])
                 {
-                    return None;
+                    return Ok(None);
                 }
                 prefix.push(row);
             }
-            cursor = cursors["next"].as_str()?.to_owned();
+            let Some(next) = fetch_budget::continuation(&cursors, &mut seen)
+                .map_err(|_| ReadError::TransportUnavailable)?
+            else {
+                return Ok(None);
+            };
+            cursor = next;
         }
-        None
     }
 }

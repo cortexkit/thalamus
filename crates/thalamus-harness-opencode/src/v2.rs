@@ -264,6 +264,22 @@ impl Client {
             .map(|reply| reply["data"].clone()))
     }
 
+    /// A bounded existence check; the caller only needs to know whether the anchor
+    /// still exists and how much of its read budget the response consumed.
+    pub async fn message_presence(
+        &self,
+        session: &str,
+        mid: &str,
+        bytes: usize,
+    ) -> Result<Option<usize>, ClientError> {
+        let path = format!("/api/session/{}/message/{}", segment(session), segment(mid));
+        Ok(self
+            .http
+            .raw_json(&path, BUDGET, bytes.min(MESSAGE_BYTES))
+            .await?
+            .map(|body| body.len()))
+    }
+
     /// One stored message's JSON text exactly as the server wrote it (the reply's `data`),
     /// or `None` when it holds none by that id. Decoding into a `Value` would sort every
     /// object's keys, so a caller that passes the message on byte for byte reads it here.
@@ -295,6 +311,28 @@ impl Client {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<(Vec<Value>, Value), ClientError> {
+        let (rows, cursor, _) = self
+            .messages_bounded(session, order, cursor, limit, MESSAGE_BYTES)
+            .await?;
+        Ok((rows, cursor))
+    }
+
+    /// A page constrained by the caller's remaining byte budget, with its decoded
+    /// body length. Smaller-page retries use the same ceiling.
+    pub async fn messages_bounded(
+        &self,
+        session: &str,
+        order: &str,
+        cursor: Option<&str>,
+        limit: u32,
+        bytes: usize,
+    ) -> Result<(Vec<Value>, Value, usize), ClientError> {
+        #[derive(serde::Deserialize)]
+        struct Page {
+            data: Vec<Value>,
+            #[serde(default)]
+            cursor: Value,
+        }
         // A page of large messages (long tool outputs) can outgrow what one reply takes:
         // the same page is asked again for fewer messages, down to one, and the cursors
         // carry on from wherever the shorter page ends. Callers follow `next`, never the
@@ -311,18 +349,16 @@ impl Client {
             } else {
                 PAGE_BYTES
             };
-            let reply = match self.http.json_capped(&path, BUDGET, cap).await {
+            let reply = match self.http.raw_json(&path, BUDGET, cap.min(bytes)).await {
                 Err(ClientError::TooLarge) if limit > 1 => {
                     limit = (limit / 4).max(1);
                     continue;
                 }
                 reply => reply?.ok_or(ClientError::Gone)?,
             };
-            let rows = reply["data"]
-                .as_array()
-                .cloned()
-                .ok_or(ClientError::InvalidResponse)?;
-            return Ok((rows, reply["cursor"].clone()));
+            let Page { data, cursor } =
+                serde_json::from_slice(&reply).map_err(|_| ClientError::InvalidResponse)?;
+            return Ok((data, cursor, reply.len()));
         }
     }
 

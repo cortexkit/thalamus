@@ -106,6 +106,17 @@ fn a_rows_file_that_isnt_one_message_with_an_id_per_line_is_refused() {
 }
 
 #[test]
+fn moved_rows_rejects_overlong_ids_before_publication_and_at_intake() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("rows.jsonl");
+    let folder = folder(dir.path());
+    std::fs::write(&from, text(&[row(&"x".repeat(1025))])).unwrap();
+    assert!(install(&folder, "overlong", &from).is_err());
+    assert!(waiting(&folder, "overlong").unwrap().is_none());
+    assert!(survey(&from, None, &HashSet::new()).is_err());
+}
+
+#[test]
 fn a_survey_finds_the_stored_line_and_the_digests_asked_for() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rows.jsonl");

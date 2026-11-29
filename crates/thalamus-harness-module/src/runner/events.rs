@@ -3969,6 +3969,22 @@ impl Runner {
         if !listed && !session.eligible {
             return (Next::Gone, false);
         }
+        let upload_now = self.now();
+        let uploads_due = self
+            .store
+            .snapshot(session_ref, |tx| tx.has_expired_uploads(upload_now));
+        if matches!(uploads_due, Ok(true)) {
+            // A send holds its gate across the gap between checking file references and
+            // committing them, even if it has to release the session's mutation lock.
+            if let Ok(_send) = self.send_mutex(session_ref).try_lock_owned() {
+                if let Err(error) = self
+                    .store
+                    .write(session_ref, |tx| tx.expire_uploads(upload_now))
+                {
+                    tracing::warn!(target: "runner", %error, "upload expiry will retry on the next sweep");
+                }
+            }
+        }
         let deadline = self.retention_deadline(
             session_ref,
             &session.lineage,

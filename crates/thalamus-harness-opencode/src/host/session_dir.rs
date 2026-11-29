@@ -1,15 +1,8 @@
 //! The private folder every module-launched OpenCode session is served from.
 //!
-//! OpenCode 1.18.35 reads configuration, plugin code, agents, commands and skills from every
-//! `.opencode` directory between the directory a session is opened in and that directory's
-//! project root, and its core configuration layer does so whatever
-//! `OPENCODE_DISABLE_PROJECT_CONFIG` says (`fs.up` from `location.directory` to
-//! `location.project.directory` in packages/core/src/config.ts:177-185; every
-//! `{plugin,plugins}/*.{ts,js}` found there is imported by the always-registered
-//! `ConfigExternalPlugin`, packages/core/src/plugin/internal.ts:119 and
-//! packages/core/src/config/plugin/external.ts:58-88). A session is therefore never opened in
-//! the caller's project. It is opened in this folder, inside the host's durable state
-//! directory, and the folder is made its own project root so the walk cannot leave it.
+//! A session is never opened in the caller's project. It is opened in this folder, inside
+//! the host's durable state directory, and the folder is made its own project root. This
+//! bounds OpenCode's project discovery even without the launcher's project-config switches.
 //!
 //! OpenCode takes the project root of a directory from `Git.repo.discover`: the nearest
 //! `.git` at or above the directory, accepted when `git rev-parse --git-dir` and
