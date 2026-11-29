@@ -14,9 +14,9 @@ paid for each model request is kept apart, in the payer store Astrocyte reads (�
 The store holds the delivery ledger and the runner's records: sessions, sends, runs,
 their events, uploads, compaction state, published session events, and an index of
 every message in each session's history. The index keeps each message's id, number,
-parts and digests, not its body. Message bodies stay in the host's own store, the
-OpenCode 2 server's database or Pi's session journal, and are read back from there
-when a read needs them, checked against the digest taken when the message first
+parts and digests, not its body. Message bodies stay in the host's own store: the
+OpenCode 2 server's database, Pi's session journal or Claude Code's session file.
+Reads fetch them from there and check the digest taken when the message first
 arrived. A body that no longer matches is refused, never served under the same id. The
 one exception is a message Pi reports before its journal holds it: the runner keeps
 that body until Pi has written the same message, then drops it.
@@ -92,7 +92,7 @@ separate payer store (§6) is not part of the squash.
 | Compaction state | Views, the notice outbox and whether the provider has accepted the session's Setup, part numbers, the view each reply was produced under, the highest history version served. `runner_statement_seq` holds the highest statement stamp (`statement_seq`, compaction contract W3.5) each session reserved, raised a block of 1,000 at a time before any stamp of the block is sent, so stamps never go down across a restart. It is a table of its own so a rollback build, which rewrites the progress row with only the members it knows, never drops it. The statement epoch beside each stamp is not stored: every Setup mints one, and a module start sets each session up again. For the same reason the stored "Setup accepted" answer counts only within the process that received it. A view a host couldn't render keeps its fallback (compaction contract W6.6a) in the views' own row (`render_fallback`), which an older build ignores; a start counts the views whose fallback skips one part (`views_with_skipped_edits` in health) with one query over this table's views. |
 | Session events | Published event bodies, kept for seven days and at most 10,000 bodies. |
 | Compaction replay | `runner_part_omission` keeps OpenCode 2 replay decisions keyed by `(session_ref, mid, part)`. A part is kept (`0`), omitted (`1`), or was shown still running (`2`). Only the running observation can change, once the part settles; omission also requires proof that no rendered number moves. |
-| Agent streams | Each streamed agent session's place in its Engram stream (`harness_runner_agent_stream`): the container, the durable end Engram acknowledged with the SHA-256 state there, the producer's position in the harness data, and every frame end admitted but not yet in the cloud, so a stream can be checked against Engram and resent from an end it holds. `harness_runner_agent_stream_id` lists the record ids an OpenCode 2 stream holds, with each payload's size and SHA-256. No message body is stored. Applied at every start; written only while `agent_streams.enabled` is on. |
+| Agent streams | Each streamed agent session's place in its Engram stream (`harness_runner_agent_stream`): the container, the durable end Engram acknowledged with the SHA-256 state there, the producer's position in the harness data, and every frame end admitted but not yet in the cloud, so a stream can be checked against Engram and resent from an end it holds. `harness_runner_agent_stream_id` lists the record ids an OpenCode 2 stream holds, with each payload's size and SHA-256. No message body is stored. The module starts the producer when the runner is ready. |
 | Routing relay | Account observations (`route.account_observe`) not yet sent to routing, keyed by event id and kept in the order they happened. A row is deleted once routing has it or routing itself refuses it, never on the daemon's refusal, and waits while routing is away, across a stop and across a crash. A row whose answer couldn't be read, that the daemon refuses for a reason no wait changes, or that can't be read back is kept, marked parked, and tried again at the next start. |
 | Restore detection | The store's restore marker (§4). |
 | Payer queue | OpenCode 2 and Pi `billing` reports waiting for the transcript row their reply became, Pi rows waiting for their report, and payer rows decided but not yet written to the payer store. |
@@ -167,9 +167,10 @@ staged binary reports through `--migration-chains`, for every namespace in both:
 | Only the store has it | Listed. Unknown chains are ignored; the squash build separately checks its 59 retired chains against the squash point before it opens or restores a store. |
 
 It also refuses a store that has applied removals while its removals journal is
-missing, or whose journal ends before what the store has applied. A rollback binary
-that cannot report its chains is treated as stopping at the store's versions. The check
-opens the store read-only. Exit codes: `0` safe, `1` refused, `2` could not measure,
+missing, or whose journal ends before what the store has applied. An unmeasurable
+rollback binary is an error. For a rollback build known to predate `--migration-chains`,
+pass `--rollback-predates-chains` to use the store's versions instead. The check opens
+the store read-only. Exit codes: `0` safe, `1` refused, `2` could not measure,
 which must be treated as refused. Its cases are tested by
 `probes/test_rollback_floor_check.py`. The procedure is in
 [deploy and roll back](deploy-and-rollback.md).

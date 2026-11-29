@@ -10,10 +10,10 @@ harness runs the model loop; Thalamus makes every model request follow the plan,
 the plan's tools, and serves the session's history back. It applies Magic Context to
 those sessions through the compaction contract defined by `cortexkit-role-compaction`.
 
-Thalamus never stores what the harness already stores. Message bodies stay in the
-harness's own store (OpenCode 2's database, Pi's journal, Claude Code's session file);
-Thalamus keeps only what the harness lacks: ids, numbering, digests, sends, runs, tool
-calls and compaction state.
+Each host's own store supplies message bodies: OpenCode 2's database, Pi's journal
+or Claude Code's session file. Thalamus indexes the messages and keeps the runner's own
+state, including sends, runs, tool calls and compaction state. When Pi reports a message
+before writing it to its journal, Thalamus holds that body until the journal has it.
 
 `STRUCTURE.md` maps the folders and says where new code goes.
 
@@ -29,8 +29,8 @@ the user settings and installed by the corresponding section of the deployment
 | `pi` | One headless Pi process per session. With `pi.hosted_heads` configured, the module starts both listed heads and sessions from a send. | `pi` |
 | `claude-code` | Claude Code sessions (below). | `claude_code` |
 
-The module has one daemon identity, data folder
-(`<data home>/cortexkit/thalamus-harness/`), store and logs, shared by every host. What
+The module has one daemon identity and data folder
+(`<data home>/cortexkit/thalamus-harness/`), with stores and logs shared by every host. What
 it declares to a session (its `role.describe`, ops and capability groups) follows the
 session's harness.
 
@@ -74,7 +74,8 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   through the tool providers that serve them.
 - **Delivery ledger** (`thalamus-harness::ledger`): a receipt for every message handed
   to a host. See the [delivery receipt contract](docs/delivery-receipt-contract.md).
-- **Store**: one SQLite file. See the [data model](docs/data-model.md).
+- **Store**: a main SQLite store for runner state and a separate SQLite payer store.
+  See the [data model](docs/data-model.md).
 
 ## What the module offers and uses
 
@@ -336,8 +337,9 @@ unreduced until the provider's first view applies.
 
 ## Storage and rollback
 
-The module keeps its state in one SQLite store whose path the daemon gives in its
-`HELLO_ACK`, opened through `cortexkit-store` under the daemon's single-writer lease.
+The module opens its main SQLite store at the path the daemon gives in `HELLO_ACK`,
+through `cortexkit-store` under the daemon's single-writer lease. The separate payer
+store records who paid for each model request.
 The main store has three migration chains; `--migration-chains` prints them, and a
 test requires a fresh start to record exactly those. In-place upgrades from the old
 chains require the complete squash-point versions. Migrations only go forward, and a

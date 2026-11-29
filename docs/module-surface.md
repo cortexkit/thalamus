@@ -177,8 +177,9 @@ reported as a warning. The launcher removes `CLAUSTRUM_SUBC_CONNECTION`,
 `OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE` from the combined variables,
 regardless of their source.
 
-The vault relay always runs. It gives hosted auth plugins access to their accounts
-through the module's vault grant, without giving a plugin a direct vault connection.
+The module starts the vault relay without a configuration switch. The relay gives hosted
+auth plugins access to their accounts through the module's vault grant, without giving a
+plugin a direct vault connection.
 If the relay cannot open, hosts still start without relay access to the vault and
 health reports the relay unavailable. There is no direct-connection fallback.
 

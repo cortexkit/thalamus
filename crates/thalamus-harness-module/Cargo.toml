@@ -74,7 +74,6 @@ cortexkit-bus-nats = "=0.5.9"
 async-nats = "=0.50.0"
 futures-util = "0.3"
 base64 = "0.22"
-cortexkit-role-agent-data = { workspace = true }
 cortexkit-role-llm-runner = { workspace = true }
 fusiform-protocol = { workspace = true }
 # Derives Pi and Claude Code step hints' `harness_step_ref` (`runner::step_events`).

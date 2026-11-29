@@ -252,10 +252,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest probes/test_process_signal_refusals.py
 
-      # The shared process guard the OpenCode and Pi probes use: it records each host it
-      # starts and signals only those. These
-      # tests start, stop and signal real child processes, which by the fleet rule happens
-      # only on the Linux build machines, never on a person's own computer.
+      # Exercise the process guard shared by the OpenCode and Pi probes. It records
+      # each host it starts and signals only those children. Run this suite on Linux.
       - name: Private host process guard tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes/opencode -p 'test_*.py'

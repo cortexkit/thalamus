@@ -52,8 +52,8 @@ The full gate, `scripts/gate.sh`, and every check CI runs are listed in
 - [ARCHITECTURE.md](ARCHITECTURE.md): the modules, one turn's flow, compaction, storage and lifecycle.
 - [STRUCTURE.md](STRUCTURE.md): where things are, where new code goes, and the gates.
 - [docs/module-surface.md](docs/module-surface.md): command line, configuration, management operations and health.
-- [docs/harness-llm-runner.md](docs/harness-llm-runner.md): the `llm-runner/v1` surface each module serves.
-- [docs/harness-session-events.md](docs/harness-session-events.md): the session events the modules publish.
+- [docs/harness-llm-runner.md](docs/harness-llm-runner.md): the `llm-runner/v1` surface by harness.
+- [docs/harness-session-events.md](docs/harness-session-events.md): the session events the module publishes.
 - [docs/delivery-receipt-contract.md](docs/delivery-receipt-contract.md): delivery receipts and their states.
 - [docs/data-model.md](docs/data-model.md): the store, its migration chains and the rollback floor.
 - [docs/deploy-and-rollback.md](docs/deploy-and-rollback.md): placing a new build and putting the previous one back.

@@ -35,7 +35,7 @@ def ensure_private_port(port):
 def private_run_root(script_name):
     """Return this script's stable, mode-0700 directory for runtime state and ledgers."""
     safe_name = "".join(char if char.isalnum() or char in "-_" else "-" for char in script_name)
-    base = Path(tempfile.gettempdir()) / ("thalamus-hosts-%s" % getattr(os, "getuid", lambda: 0)())
+    base = Path(tempfile.gettempdir()) / ("thalamus-private-hosts-%s" % getattr(os, "getuid", lambda: 0)())
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(base, 0o700)
     root = base / safe_name
@@ -184,15 +184,6 @@ def _group_exists(pgid):
         return True
 
 
-def _wait_group_gone(pgid, timeout):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not _group_exists(pgid):
-            return True
-        time.sleep(0.05)
-    return not _group_exists(pgid)
-
-
 def _command_points_into(argv, runtime_dir):
     try:
         runtime_dir = Path(runtime_dir).resolve(strict=False)
@@ -209,14 +200,6 @@ def _command_points_into(argv, runtime_dir):
         except (OSError, RuntimeError):
             continue
     return False
-
-
-def command_points_into_runtime(identity, runtime_dir):
-    try:
-        runtime_dir = Path(os.path.abspath(os.fspath(runtime_dir)))
-    except (OSError, RuntimeError):
-        return False
-    return bool(identity and _command_points_into(identity["argv"], runtime_dir))
 
 
 def _process_ids():
@@ -603,12 +586,6 @@ class ProcessGroupManager:
         self._save()
         return record
 
-    def signal_external(self, pid, sig):
-        record = self.external_processes.get(_positive_pid(pid))
-        if record is None or not _record_matches(record, self.private_dir):
-            raise RuntimeError("external process identity changed; refusing to signal it")
-        return _signal_process(record["pid"], sig, record)
-
     def stop_external(self, pid):
         record = self.external_processes.get(int(pid))
         if record is None:
@@ -617,15 +594,6 @@ class ProcessGroupManager:
             _terminate_record(record)
         self.external_processes.pop(int(pid), None)
         self._save()
-
-    def signal_member(self, process, sig):
-        """Signal this manager's own unreaped child process, which reserves its pid."""
-        entry = self.processes.get(process.pid)
-        if entry is None or entry["process"] is not process:
-            raise RuntimeError("process is not registered for cleanup")
-        if not _signal_process(process.pid, sig, process=process):
-            raise RuntimeError("private host process is already gone")
-        return True
 
     def start(self, argv, *, runtime_dir, **kwargs):
         global _PENDING_SIGNAL

@@ -12,7 +12,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.7.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The extension has a lockfile because its tests import Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip the text Claude Code adds to each request. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
-| `scripts/` | `gate.sh` (the landing gate), `check-cortexkit-layout.sh`, and `release/` (release build, macOS signing/notarization, and ZIP asset packaging). |
+| `scripts/` | `gate.sh` and `gate-parallel.sh` (serial and parallel landing checks), `check-cortexkit-layout.sh`, and `release/` (release build, macOS signing/notarization, and ZIP asset packaging). |
 | `tests/support/` | Test helpers shared across crates. |
 | `docs/` | Public contracts and operator guides, one topic per file. |
 | `.github/workflows/ci.yml` | The CI job. |
@@ -118,7 +118,8 @@ stand-in model. Each needs its pinned version:
 
 - **OpenCode 2.4.2:** `probes/opencode-linux/fetch.sh <folder> 2.4.2` fetches the Linux
   build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`. The
-  script's default is 2.4.2; 2.4.1 is still accepted for rollback.
+  script's default is 2.4.2; 2.4.1 is still accepted for rollback. Pass `2.3.2`
+  explicitly for probes that name that version.
 - **Pi 1.7.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. Hosted heads still
   accept Pi 1.6.1 and 1.6.0 for rollback.

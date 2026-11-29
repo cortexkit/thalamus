@@ -1181,11 +1181,9 @@ REGISTERED = (
     CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
 )
 
-# Test modules that compile only on Linux (`#![cfg(target_os = "linux")]`): they start and
-# stop real host processes, which the fleet's process rule allows only on the Linux build
-# machines. On any other system their registered tests are missing from the listing by
-# design, so they are checked only on Linux. A new Linux-only module not named here shows up
-# on other systems as VANISHED, which is the safe way for this list to be out of date.
+# These tests are compiled only on Linux, so their registered names are absent from
+# other platforms' listings by design. A new Linux-only module not named here shows up
+# on other platforms as VANISHED until the register is updated.
 LINUX_ONLY_MODULES = (
     "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
     "harness-llm-runner-conformance::live ",

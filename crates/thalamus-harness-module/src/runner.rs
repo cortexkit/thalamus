@@ -1064,9 +1064,6 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
 /// (`runner::plan_notes::note_form`), appending it to the result otherwise.
 const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
-/// Each Pi slice enables its groups here only after both halves are implemented.
-pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[];
-
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
 /// OpenCode 2's and Claude Code's for their sessions, and the fallback list, [`GROUPS`],
 /// for any other harness name.

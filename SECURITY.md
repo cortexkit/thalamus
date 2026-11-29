@@ -44,9 +44,8 @@ the vault, Claustrum, which the module reads under its own principal,
   The credential is then in the host's memory.
   When routing chooses an account, the module tells the plugin only the
   account and credential ids, never a secret.
-- The exception is operator configuration: `opencode2.hosts.auth` is copied into the
-  OpenCode 2 server's private `auth.json` when that file does not exist yet, so
-  anything secret the operator puts there is held by the server's private folder.
+- The deployment file rejects `opencode2.hosts.auth`. The legacy configuration
+  converter accepts it only when it is an empty object and drops it.
 - A Pi head's agent folder must hold only anthropic-auth's vault placeholder in its
   `auth.json`; `pi-head add` refuses a head whose `auth.json` holds anything else.
 - Claude Code's model requests go through the module's gateway. Just before it
@@ -197,8 +196,9 @@ Conversation content lives in the hosts' stores: the OpenCode 2 databases under
 Pi head's session journal, and each Claude Code session's journal,
 `claude-code/sessions/<id>/config/projects/<project>/<session-id>.jsonl` in the module's
 data folder. The module's own store holds message indexes and digests, uploads,
-compaction views (which include summaries of the conversation) and published event
-bodies. Keep all of them out of diagnostic bundles.
+compaction views (which include summaries of the conversation), published event
+bodies and message bodies Pi reported before its journal held them. Keep all of
+them out of diagnostic bundles.
 
 OpenCode full transcript windows fail without returning a partial window after 256 MiB
 or 50,000 rows; intake catches up in resumable batches of at most 64 MiB or 10,000 rows.

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Render bounded evidence from the probe's own captured output."""
-import ast
 import json
 import sys
 

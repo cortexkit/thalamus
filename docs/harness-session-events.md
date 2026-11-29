@@ -323,10 +323,10 @@ timings.
 
 ## Module publication and retrieval
 
-The module takes `cortexkit-bus-client =0.1.20`, `cortexkit-bus-naming =0.4.7` and
-`cortexkit-bus-nats =0.5.9` from crates.io. Routing facts retain the acknowledged raw NATS
-publisher: `publish_event` omits `Ck-Content-Digest`, while `publish_claim_check` empties the
-body. Lifecycle notices and live hints retain their header-only and plain NATS paths.
+The module takes `cortexkit-bus-client =0.2.1`, `cortexkit-bus-naming =0.4.7` and
+`cortexkit-bus-nats =0.5.9` from crates.io. Routing facts use the bus client's acknowledged
+`publish_event`, which sends the body inline with its `Ck-Content-Digest`. Session lifecycle
+notices use acknowledged NATS publication; live hints are header-only and not stored.
 Subjects come from `AccountNames::event_subject`, using the publishing module's
 id, `thalamus-harness`. Its manifest declares all four v1 session events, with the
 `session_ref` and `agent` headers.
@@ -349,10 +349,10 @@ The body is exactly `SessionEvent::to_bytes()`, with no envelope or extra fields
 - `Ck-Content-Digest`: bare lowercase SHA-256 hex of the body bytes. The header spelling and
   digest representation follow [Basal's public templates contract, line 220](https://github.com/cortexkit/basal/blob/master/docs/templates.md#L220).
 - `session_ref`: the correlation-only session hash.
-- `agent`: only when resolved from the session's own authoritative scope stamp, never from
-  the requesting caller or an event body. The module obtains that stamp with `scope.describe`
-  on its registered module connection and checks owner/ref/epoch before using its agent.
-  Failed resolution omits the agent and grants no same-agent visibility.
+- `agent`: derived from the session's daemon-attested route scope, never from an event
+  body or the caller's claimed agent. The stamp must match the recorded owner, scope
+  reference and epoch, and authorize the Prefrontal owner. If it does not resolve an
+  agent, the header is omitted and the event grants no same-agent visibility.
 
 Adapter observation only maps and pushes to memory; it never awaits SQLite, credential RPCs,
 NATS or a publish acknowledgement. A separate worker persists and publishes. Its memory queue

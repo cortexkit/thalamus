@@ -1,7 +1,6 @@
 """Fixed-loader rehearsal helpers; imported by probe.py, never a shipping plugin."""
 import concurrent.futures
 import json
-import os
 from pathlib import Path
 import shutil
 import socket

@@ -22,7 +22,8 @@ contract.
 
 Engram restores this module's store as a plain SQLite file, `store.db` with no
 `-wal` or `-shm`, into a directory you choose. It does not put the file in place.
-Stop the module, then run:
+Stop the module with a terminal stop (`ck module stop thalamus-harness`) so its held
+hosts stop too, then run:
 
 ```sh
 ck-thalamus-harness restore-install --from-backup <restored-db> [--into <dir>]
@@ -34,9 +35,11 @@ instead if you are placing a snapshot taken on this machine before deployment.
 A copy with any starter policy set to `backup: false` requires one of these
 flags; the command will not guess whether to keep those sessions.
 
-It refuses with one line naming the reason, and leaves the live directory as it
-was (once the lease is taken, the epoch in its lease file goes up; nothing else
-changes), when:
+It refuses before taking the lease if a holder record is unreadable or its processes
+are not proven gone (`hosts-may-be-alive`). A restart-mode stop is not enough.
+
+Other refusals leave the live directory as it was apart from the lease file's epoch
+if the command already took the lease:
 
 - the module still holds its store (`module-running`). The check takes the
   store's own single-writer lease, so a running module is found however it was

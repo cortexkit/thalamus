@@ -139,7 +139,6 @@ fn pi_describe_lists_exactly_the_head_groups() {
     assert_eq!(served, required);
     assert_eq!(value["fork_idle_s"], 600);
     assert!(value.get("extensions").is_none());
-    assert!(PI_GROUP_OMISSIONS.is_empty());
 }
 
 /// A host whose sessions are kept across a restart declares `restart_survival` on top

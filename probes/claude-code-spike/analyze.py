@@ -76,13 +76,6 @@ def brief_block(b) -> str:
     return str(t)
 
 
-def brief_msg(m) -> str:
-    c = m.get("content")
-    if isinstance(c, str):
-        return f"{m.get('role')}:str:{c[:70]!r}"
-    return f"{m.get('role')}:[" + ", ".join(brief_block(b) for b in c or []) + "]"
-
-
 def mod_events(out: Path) -> list[dict]:
     """The mod's event files, one folder per Claude Code process, in order."""
     d = out / "mod"

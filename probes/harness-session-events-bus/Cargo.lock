@@ -2395,7 +2395,6 @@ dependencies = [
  "cortexkit-length-refusal",
  "cortexkit-log",
  "cortexkit-paths",
- "cortexkit-role-agent-data",
  "cortexkit-role-compaction",
  "cortexkit-role-llm-runner",
  "cortexkit-role-routing",

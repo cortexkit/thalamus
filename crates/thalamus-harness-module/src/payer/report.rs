@@ -8,8 +8,7 @@
 //! The report's `usage` is already normalized by the plugin (`input`, `output`,
 //! `cache_read`, `cache_write` or `cache_write_5m` + `cache_write_1h`, `reasoning`,
 //! `reasoning_included_in_output`), with counts the provider didn't report left out.
-//! [`usage_json`] maps it onto the `usage_json` shape the payer store's contract names
-//! (BROCA's `bill-attempts/v1` envelope usage).
+//! [`usage_json`] maps it onto the payer store's `bill-attempts/v1` usage shape.
 //!
 //! The end-of-request part may also carry `cache`, the step's actual cache facts
 //! ([`cortexkit_role_llm_runner::cache::Report`]): `ttl_ms` or `implicit: true`, never

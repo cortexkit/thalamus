@@ -354,7 +354,9 @@ the request it signs.
   `media: "media_refs"` serves each message as an inline read does, with the same pages
   and limits, except that a photo or file holding its own bytes becomes, in place, the
   `media_ref` a `descriptors` read serves for it. Large text, tool arguments and
-  reasoning stay inline, and a file named only by URL stays as it is. The ref's
+  reasoning stay inline, and a file named only by URL stays as it is. A tool's output
+  stays exactly as the inline read serves it, its pictures as omission markers, unless
+  the read asks `tool_media: "refs"` (below). The ref's
   `sha256` is what `session.media_read` takes. A runner not declaring the group
   refuses the mode as `invalid_params` naming `media`. Display rows carry each photo as a
   file part with the same reference on every host.
@@ -364,7 +366,7 @@ the request it signs.
   host's store: OpenCode 2's tool file, Pi's tool-result image data, Claude Code's
   tool-result source. `session.media_read` serves them by the ref's `sha256`. A runner
   not declaring the group refuses the option as `invalid_params`.
-- **Hand-back** (`call_yield`, both hosts). A plan may mark one sender `person: true`, the
+- **Hand-back** (`call_yield`, all three hosts). A plan may mark one sender `person: true`, the
   app that carries the person's own messages. When that sender steers, and its send is
   neither a `notice` nor words spoken for an agent, the runner first stores the send. It
   then asks each provider that declares `call-yield/v1` to hand back the session's
@@ -377,7 +379,7 @@ the request it signs.
   session as a notice from that provider naming the call, and a restarted module still
   delivers it. A queued message, a notice, a relayed peer message or a message from an
   unmarked sender never hands a call back. Stop still reaches the provider as a cancel.
-- **Urgent hand-back** (`notice_yield`, both hosts). The session's scope owner, which
+- **Urgent hand-back** (`notice_yield`, all three hosts). The session's scope owner, which
   composes the plan, may mark any sender entry `yields: true`, including another module's.
   Without a scope owner or without `notice_yield`, even `yields: false` is refused
   `invalid_params` naming `plan.senders[i].yields`, whether the plan comes with the session's
@@ -391,15 +393,15 @@ the request it signs.
   With no call waiting, the send is an ordinary steer. A handed-back call's late result
   reaches the model as the same notice for either reason, which says the call was handed
   back so a new message could go in.
-- **Relayed agent notices** (`notice_with_speaks_for`, both hosts). Under
+- **Relayed agent notices** (`notice_with_speaks_for`, all three hosts). Under
   `message_marks`, a send from the scope owner may carry `speaks_for` and `notice: true`
   together (another agent's words relayed as an automatic message), and `speaks_for` may
   name the agent (`name`, 1-64 printable ASCII bytes, for display only). The name is kept
   with the send's mark and served wherever the mark is: reads, raw history, display rows,
   riding `notices` facts and `notice_delivered` events. It is part of the send's retry
   identity: a resend whose name is added, removed or changed is refused `send_id_reuse`
-  naming `speaks_for`. Claude Code declares this group too: its send record supplies
-  the same marks on the message read back from its session file. All three hosts also
+  naming `speaks_for`. On Claude Code, the send record supplies the marks for the
+  message read back from its session file. All three hosts also
   declare `notice_keep`: an owner's `notice: true, keep: true` send keeps its own
   transcript entry and serves both marks on opted-in reads, raw history and display
   rows. A kept notice cannot ride a tool result.
@@ -412,7 +414,7 @@ the request it signs.
   A handed-back tool call's terminal result reaches the session through the
   late-results feed as a notice from the provider. Its stable call key identifies the
   send so a retry or module restart cannot deliver the result twice.
-- **Stop everything** (`stop_all`, both hosts). `session.stop_all {request_id, run_id?}`,
+- **Stop everything** (`stop_all`, all three hosts). `session.stop_all {request_id, run_id?}`,
   from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
   running one) as an immediate `run.cancel` does. Once that run's end is stored, it asks
   every tool provider of the session's plan and of that run's calls to stop what it runs
@@ -704,7 +706,7 @@ a continuation Claude Code sends on its own when no cap held the run, stay. A se
 earlier build created keeps its version, and with it these texts.
 
 A message a module's send wrote names that module as `sender`, and, beside it, the
-`send_id` that send carried (`send_ids`, both hosts): on `session.read` with
+`send_id` that send carried (`send_ids`, all three hosts): on `session.read` with
 `include_display_facts: true`, and on every raw `session.history` entry. It is the value
 a notice of the same send names. Both come from the send record the runner keeps beside
 the message, never from the message, so neither changes its bytes, its digests or the
@@ -763,7 +765,7 @@ moved here from another runner with `move-sessions` keeps that runner's keys for
 calls it held, and each such call is served with `call_carrier` naming that runner (`call_identity`, `imported_call_carrier`). A call made after the move has this
 module's key and no carrier.
 
-`run.tool_calls` (`run_tool_calls`, both hosts) lists a run's calls in the order the
+`run.tool_calls` (`run_tool_calls`, all three hosts) lists a run's calls in the order the
 model made them, each at its reply's ordinal and its position among that reply's calls,
 with its `call_key`, its outcome, the module it was dispatched to and, once its result
 is stored, that result's size and ordinal. On OpenCode 2 the list is the run's call
@@ -774,7 +776,7 @@ reports running from a reply not stored yet is listed `indeterminate` at the ord
 reply will take. A Pi call is `succeeded` or `failed` once its result is stored,
 `indeterminate` while it is out or if its turn ended without a result, and
 `not_executed` when its reply stopped for any reason other than to use tools, since Pi
-never runs those calls. On both hosts the list reads the same after a module restart:
+never runs those calls. On OpenCode 2 and Pi the list reads the same after a module restart:
 OpenCode 2's call records and Pi's journal are durable, and on Pi the list keeps nothing
 of its own but the paging cursors it hands out.
 
