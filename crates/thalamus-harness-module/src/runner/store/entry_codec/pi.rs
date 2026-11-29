@@ -37,6 +37,15 @@ pub(crate) fn timestamp(at: u64) -> String {
 }
 
 impl EntryCodec for Pi {
+    fn tool_output_pointers(&self, stored: &Value) -> Vec<String> {
+        let message = &stored["message"];
+        if message["role"] == "toolResult" && message.get("content").is_some() {
+            vec!["/message/content".into()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn omit_unindexed_tool_media(&self, stored: &Value, rendered: &mut Value) {
         let result = &stored["message"];
         if result["role"] != "toolResult" {

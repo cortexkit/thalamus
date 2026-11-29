@@ -112,16 +112,13 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "interrupt_reason",
         "fork_answer",
         "plan_view",
+        "tool_media_refs",
     ];
     assert_eq!(GROUPS_PI, declared);
-    let mut declared_in_build = declared.to_vec();
-    if cfg!(feature = "test-support") {
-        declared_in_build.push(groups::TOOL_MEDIA_REFS);
-    }
     let mut capabilities: Vec<String> =
         serde_json::from_value(value["capabilities"].clone()).unwrap();
     capabilities.sort();
-    let mut expected: Vec<String> = declared_in_build.iter().map(|g| (*g).to_owned()).collect();
+    let mut expected: Vec<String> = declared.iter().map(|g| (*g).to_owned()).collect();
     // Declared at run time, while the fork-effort list names a model on Pi.
     expected.push("fork_effort".to_owned());
     expected.push(groups::SERVES.to_owned());
@@ -131,7 +128,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
     // contract's required ops and the one Thalamus extension a head serves for its move
     // to Broca (`session.export`).
     let mut required: Vec<&str> = cortexkit_role_llm_runner::REQUIRED_OPS.to_vec();
-    for group in declared_in_build {
+    for group in declared {
         required.extend(cortexkit_role_llm_runner::capabilities::group_ops(group).unwrap());
     }
     required.push(export::SESSION_EXPORT);

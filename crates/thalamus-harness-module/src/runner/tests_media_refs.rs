@@ -1,8 +1,6 @@
-//! `media: "media_refs"` reads of OpenCode 2 sessions (llm-runner 0.8.15, §4.2 and
-//! §9.12): an inline read in every respect except that each byte-backed photo or file
-//! becomes, in place, the `media_ref` a descriptors read serves for it. Pages are read
-//! through `Runner::page`, the serializer `session.read` and raw `session.history` share,
-//! on a session whose stored rows are OpenCode 2's.
+//! `media: "media_refs"` reads: tool outputs that inline flattens stay flattened
+//! unless `tool_media: "refs"` was requested. `Runner::page` is shared by
+//! `session.read` and raw `session.history`.
 use super::output_references::{hold, ingest, key, opencode2_setup};
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
@@ -112,13 +110,11 @@ fn media_ref(sha256: &str, bytes: usize) -> Value {
         "sha256": sha256, "width": 1, "height": 1})
 }
 
-/// A user's photo and a tool's image each become, in place, exactly the `media_ref` a
-/// descriptors read serves, hashed over the decoded bytes. Everything else is served as
-/// stored: the picture named only by URL, and the reasoning, tool arguments, tool-result
-/// text and reply text a descriptors read replaces because they're large. The entry
-/// carries the inline envelope (no digests), and its bytes are read by the served digest.
+/// The user's photo becomes the descriptor's ref. The tool output stays as inline
+/// serves it unless the caller opts in, in which case the tool image becomes a ref too.
+/// Unrelated payloads and the entry envelope are unchanged.
 #[tokio::test]
-async fn media_refs_serve_the_descriptor_media_ref_in_place_and_keep_large_payloads_inline() {
+async fn opencode2_plain_media_refs_keep_the_inline_tool_output() {
     let (f, runner, session) = opencode2_setup().await;
     let bytes = crate::runner::descriptor::base64_bytes(PNG).unwrap();
     let sha256 = sha256_hex(&bytes);
@@ -132,6 +128,26 @@ async fn media_refs_serve_the_descriptor_media_ref_in_place_and_keep_large_paylo
     let described = read(MediaMode::Descriptors).await.unwrap();
     let blocks = read(MediaMode::Blocks).await.unwrap();
     let inline = read(MediaMode::Inline).await.unwrap();
+    let opted_in: Value = serde_json::from_str(
+        &runner
+            .page(
+                &key(),
+                &session,
+                ReadMode::Range {
+                    from_ordinal: ordinals[0],
+                },
+                10,
+                3 << 20,
+                MediaMode::MediaRefs,
+                super::super::read::ReadOptions {
+                    tool_media_refs: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
 
     let photo = entry(&refs, "msg_photo");
     let photo_ref = &photo["message"]["files"][0]["data"];
@@ -141,7 +157,27 @@ async fn media_refs_serve_the_descriptor_media_ref_in_place_and_keep_large_paylo
         entry(&described, "msg_photo")["message"]["files"][0]["data"],
         "the photo's ref differs from the one descriptors serve"
     );
-    let tool = entry(&refs, "msg_tool");
+    let output_at = "/content/1/state/content";
+    let inline_output = entry(&inline, "msg_tool")["message"]
+        .pointer(output_at)
+        .unwrap();
+    assert!(inline_output[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("reason=not_requested"));
+    let mut tool = entry(&refs, "msg_tool")["message"].clone();
+    let output = tool.pointer_mut(output_at).unwrap();
+    assert!(
+        serde_json::to_vec(output).unwrap() == serde_json::to_vec(inline_output).unwrap(),
+        "OpenCode 2 plain read tool output differed from inline"
+    );
+    *output = entry(&blocks, "msg_tool")["message"]
+        .pointer(output_at)
+        .unwrap()
+        .clone();
+    assert_eq!(tool, entry(&blocks, "msg_tool")["message"]);
+
+    let tool = entry(&opted_in, "msg_tool");
     let at = "/content/1/state/content/1/uri";
     let tool_ref = tool["message"].pointer(at).unwrap();
     assert_eq!(*tool_ref, media_ref(&sha256, bytes.len()), "{tool}");
@@ -153,8 +189,8 @@ async fn media_refs_serve_the_descriptor_media_ref_in_place_and_keep_large_paylo
         "the tool image's ref differs from the one descriptors serve"
     );
 
-    // Put the stored bytes back where the refs stand: what's left is exactly the stored
-    // message, so every large payload and the URL-only picture are served as stored.
+    // Put the stored bytes back: the URL-only picture and the large payloads are
+    // unchanged in the opted-in read too.
     for (mid, at, stored) in [
         ("msg_photo", "/files/0/data", json!(PNG)),
         (
@@ -163,7 +199,7 @@ async fn media_refs_serve_the_descriptor_media_ref_in_place_and_keep_large_paylo
             json!(format!("data:image/png;base64,{PNG}")),
         ),
     ] {
-        let mut message = entry(&refs, mid)["message"].clone();
+        let mut message = entry(&opted_in, mid)["message"].clone();
         *message.pointer_mut(at).unwrap() = stored;
         assert_eq!(message, entry(&blocks, mid)["message"], "{mid}");
     }
@@ -307,11 +343,10 @@ async fn media_refs_page_and_refuse_oversized_messages_as_inline_reads_do() {
 }
 
 /// A tool-result image stored before the OpenCode 2 codec took a data URL in `uri` as
-/// media has a descriptor record that kept the URL as text and no media index row. A
-/// media_refs read serves such an image exactly as a descriptors read does: a large one
-/// as the record's `text_ref`, a small one as its stored URL. It hashes nothing itself.
+/// media still gets the inline marker on a plain refs read. Descriptors keep serving
+/// the legacy URL as text: a `text_ref` over `PART_INLINE_MAX`, else the URL itself.
 #[tokio::test]
-async fn media_refs_serve_an_image_without_a_media_record_as_descriptors_do() {
+async fn media_refs_keep_inline_tool_output_even_without_a_media_record() {
     use crate::runner::descriptor::{Payload, Reference};
     use base64::Engine;
     let (f, runner, session) = opencode2_setup().await;
@@ -380,14 +415,31 @@ async fn media_refs_serve_an_image_without_a_media_record_as_descriptors_do() {
     )
     .await
     .unwrap();
+    let inline = page(
+        &runner,
+        &session,
+        ordinals[0],
+        10,
+        3 << 20,
+        MediaMode::Inline,
+    )
+    .await
+    .unwrap();
     let served = |page: &Value, mid: &str| entry(page, mid)["message"].pointer(at).unwrap().clone();
-    assert_eq!(served(&refs, "msg_big")["type"], "text_ref");
-    assert_eq!(served(&refs, "msg_big"), served(&described, "msg_big"));
+    for mid in ["msg_big", "msg_small"] {
+        let output = |page: &Value| {
+            entry(page, mid)["message"]["content"][1]["state"]["content"].to_string()
+        };
+        assert!(
+            output(&refs) == output(&inline),
+            "{mid}: plain read tool output differed from inline"
+        );
+    }
+    assert_eq!(served(&described, "msg_big")["type"], "text_ref");
     assert_eq!(
-        served(&refs, "msg_small"),
+        served(&described, "msg_small"),
         json!(format!("data:image/png;base64,{PNG}"))
     );
-    assert_eq!(served(&refs, "msg_small"), served(&described, "msg_small"));
     // Large text elsewhere still stays as stored.
     assert_eq!(
         entry(&refs, "msg_big")["message"]["content"][2]["text"],
@@ -451,7 +503,7 @@ async fn tool_media_refs_is_admitted_only_by_declaring_session_read_runners() {
         crate::claude_code::HARNESS,
         "opencode",
     ] {
-        let enabled = cfg!(feature = "test-support") && harness != "opencode";
+        let enabled = harness != "opencode";
         assert_eq!(
             declared_host_groups(harness).contains(&groups::TOOL_MEDIA_REFS),
             enabled,

@@ -1356,16 +1356,16 @@ impl Runner {
             // in place. Display rows project a row's media from the stored message as
             // references the reader fetches, so the read feeding them keeps it.
             let keep_media = options.display_rows;
-            let rendered = match media {
-                MediaMode::Inline if !keep_media => self
-                    .host_for(session)
+            let inline_media = || {
+                self.host_for(session)
                     .ok()
                     .and_then(|host| host.inline_media(&message))
                     .or_else(|| super::attachments::inline(&message, &session.harness))
-                    .or(shown),
-                // Each media payload's reference comes from the entry's descriptor record,
-                // the one a descriptors read serves it from, without decoding the bytes
-                // again. Only tool media absent from the index needs an omission marker.
+            };
+            let rendered = match media {
+                MediaMode::Inline if !keep_media => inline_media().or(shown),
+                // References use the same descriptor record as a descriptors read. Opted-in
+                // tool outputs keep their structure, with markers for unindexed media.
                 MediaMode::MediaRefs => {
                     let found = self.stored_description(session_ref, session, stored, true)?;
                     let mut rendered = super::attachments::media_refs(
@@ -1374,10 +1374,28 @@ impl Runner {
                         &found.described.forced,
                     )
                     .map_err(|_| unreadable(index, "media_refs_unplaced"))?;
-                    if options.tool_media_refs {
-                        super::store::entry_codec::for_session(session)
-                            .map_err(|_| unreadable(index, "entry_codec_missing"))?
-                            .omit_unindexed_tool_media(&message, &mut rendered);
+                    if options.tool_media_refs || !keep_media {
+                        let codec = super::store::entry_codec::for_session(session)
+                            .map_err(|_| unreadable(index, "entry_codec_missing"))?;
+                        if options.tool_media_refs {
+                            codec.omit_unindexed_tool_media(&message, &mut rendered);
+                        } else {
+                            // Plain refs may replace inline payloads, not restore tool
+                            // images the inline view has flattened to text.
+                            let outputs = codec.tool_output_pointers(&message);
+                            if let Some(mut inline) =
+                                (!outputs.is_empty()).then(inline_media).flatten()
+                            {
+                                for pointer in outputs {
+                                    if let (Some(from), Some(to)) = (
+                                        inline.pointer_mut(&pointer),
+                                        rendered.pointer_mut(&pointer),
+                                    ) {
+                                        *to = from.take();
+                                    }
+                                }
+                            }
+                        }
                     }
                     Some(rendered)
                 }

@@ -2275,6 +2275,25 @@ impl LlmRunnerSubject for Subject {
             Host::Pi => Vec::new(),
         }
     }
+    /// Where a tool's output sits inside tool-result part `part_key`, so the tool-media
+    /// cases compare only the output: an OpenCode 2 tool part's `state.content`, or a
+    /// Claude Code `tool_result` block's `content`. Both keys are the part's position
+    /// ([`Self::read_parts`]). A part with no stored output yet (a pending call) has no
+    /// pointer. Pi serves no part keys through this rig, so it names none.
+    fn media_refs_tool_output_pointer(&self, message: &Value, part_key: &str) -> Option<String> {
+        let index: usize = part_key.parse().ok()?;
+        let part = &message["content"][index];
+        match self.host {
+            Host::OpenCode2 if message["type"] == "assistant" && part["type"] == "tool" => part
+                ["state"]
+                .get("content")
+                .map(|_| format!("/content/{index}/state/content")),
+            Host::ClaudeCode if part["type"] == "tool_result" => part
+                .get("content")
+                .map(|_| format!("/content/{index}/content")),
+            _ => None,
+        }
+    }
     /// A person's message for the tag-read cases, sent the way a person's app sends one:
     /// through the plan's `person: true` sender, with the app's own id for the message as
     /// `client_message_id`. Its text names `marker`, and it carries an uploaded text file

@@ -41,6 +41,73 @@ async fn adopted_on_journal(f: &Fixture) -> (crate::runner::Binding, Value, Stri
     (core, body, crate::pi_head::launch_hash(&token))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn pi_plain_media_refs_keep_the_inline_tool_output() {
+    use std::io::Write as _;
+
+    let f = fixture();
+    let (core, body, _) = adopted_on_journal(&f).await;
+    let image = json!({"type": "image", "mimeType": "image/png", "data":
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8ioAAAAASUVORK5CYII="});
+    let mut journal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(body["session_file"].as_str().unwrap())
+        .unwrap();
+    for row in [
+        json!({"type": "message", "id": "00000001", "parentId": null,
+        "timestamp": "2026-11-07T10:00:01.000Z", "message": {"role": "user", "content": [
+            {"type": "text", "text": "Look."}, image
+        ]}}),
+        json!({"type": "message", "id": "00000002", "parentId": "00000001",
+        "timestamp": "2026-11-07T10:00:02.000Z", "message": {"role": "assistant", "content": [
+            {"type": "toolCall", "id": "call_shot", "name": "shot", "arguments": {}}
+        ]}}),
+        json!({"type": "message", "id": "00000003", "parentId": "00000002",
+        "timestamp": "2026-11-07T10:00:03.000Z", "message": {
+            "role": "toolResult", "toolCallId": "call_shot", "toolName": "shot", "isError": false,
+            "content": [{"type": "text", "text": "before"}, image, {"type": "text", "text": "after"}]
+        }}),
+    ] {
+        writeln!(journal, "{row}").unwrap();
+    }
+    journal_updated(&f, "pi-one").await;
+
+    let runner = &f.endpoint.runner;
+    let read = |params| call_as(runner, &core, "session.read", params);
+    let inline = read(json!({"from_ordinal": 1, "media": "inline"}))
+        .await
+        .unwrap();
+    let plain = read(json!({"from_ordinal": 1, "media": "media_refs"}))
+        .await
+        .unwrap();
+    let opted_in = read(json!({"from_ordinal": 1, "media": "media_refs", "tool_media": "refs"}))
+        .await
+        .unwrap();
+
+    let message = |page: &Value, id: &str| {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == id)
+            .unwrap_or_else(|| panic!("missing {id}: {page}"))["message"]["message"]
+            .clone()
+    };
+    let photo = message(&plain, "00000001")["content"][1]["data"].clone();
+    assert_eq!(photo["type"], "media_ref");
+    let shown = message(&inline, "00000003")["content"].clone();
+    assert!(shown[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("reason=not_requested"));
+    assert_eq!(
+        message(&plain, "00000003")["content"].to_string(),
+        shown.to_string()
+    );
+    assert_eq!(message(&opted_in, "00000003")["content"][1]["data"], photo);
+}
+
 /// [`adopted_on_journal`], whose module then restarted while the Pi ran on under its
 /// holder: the new instance has adopted the Pi and finished the session's recovery, but
 /// the extension hasn't opened the session here again. Answers core's binding and the

@@ -36,6 +36,17 @@ fn is_turn(message: &Value) -> bool {
 }
 
 impl EntryCodec for Anthropic {
+    fn tool_output_pointers(&self, stored: &Value) -> Vec<String> {
+        stored["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, part)| part["type"] == "tool_result" && part.get("content").is_some())
+            .map(|(index, _)| format!("/content/{index}/content"))
+            .collect()
+    }
+
     fn omit_unindexed_tool_media(&self, stored: &Value, rendered: &mut Value) {
         for (result, shown) in super::paired_items(stored, rendered, "content") {
             if result["type"] != "tool_result" {

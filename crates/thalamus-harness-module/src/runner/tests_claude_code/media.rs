@@ -10,6 +10,52 @@ use base64::Engine as _;
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGM8ISfHwMDAxAAGAA0EAQijE05aAAAAAElFTkSuQmCC";
 
 #[tokio::test]
+async fn claude_code_plain_media_refs_keep_the_inline_tool_output() {
+    let rig = Rig::new("").await;
+    let image = json!({"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": PNG
+    }});
+    let photo = json!({"role": "user", "content": [{"type": "text", "text": "Look."}, image]});
+    let call = json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "toolu_shot", "name": "shot", "input": {}}
+    ]});
+    let result = json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_shot", "content": [
+            {"type": "text", "text": "before"}, image, {"type": "text", "text": "after"}
+        ]}
+    ]});
+    rig.append(&[
+        blob(&photo),
+        blob(&call),
+        blob(&result),
+        request("r0", None, 0, &[&photo, &call, &result]),
+    ]);
+    rig.catch_up().await;
+
+    let inline = rig.call("session.read", json!({"media": "inline"})).await;
+    let plain = rig
+        .call("session.read", json!({"media": "media_refs"}))
+        .await;
+    let opted_in = rig
+        .call(
+            "session.read",
+            json!({"media": "media_refs", "tool_media": "refs"}),
+        )
+        .await;
+
+    let photo = &plain["messages"][0]["message"]["content"][1]["source"]["data"];
+    assert_eq!(photo["type"], "media_ref");
+    let output = |page: &Value| page["messages"][2]["message"]["content"][0]["content"].clone();
+    let shown = output(&inline);
+    assert!(shown[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("reason=not_requested"));
+    assert_eq!(output(&plain).to_string(), shown.to_string());
+    assert_eq!(&output(&opted_in)[1]["source"]["data"], photo);
+}
+
+#[tokio::test]
 async fn a_photo_is_read_from_the_session_file_and_refused_like_any_read_once_it_is_gone() {
     let mut rig = Rig::new("").await;
     // The session names where its messages live, as a launch through the runner records,

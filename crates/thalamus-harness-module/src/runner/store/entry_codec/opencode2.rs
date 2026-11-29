@@ -63,6 +63,20 @@ fn content(row: &Value) -> &[Value] {
 }
 
 impl EntryCodec for OpenCode2 {
+    fn tool_output_pointers(&self, stored: &Value) -> Vec<String> {
+        if stored["type"] != "assistant" {
+            return Vec::new();
+        }
+        stored["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, part)| part["type"] == "tool" && part["state"].get("content").is_some())
+            .map(|(index, _)| format!("/content/{index}/state/content"))
+            .collect()
+    }
+
     fn omit_unindexed_tool_media(&self, stored: &Value, rendered: &mut Value) {
         for (item, shown) in super::paired_items(stored, rendered, "content") {
             if item["type"] != "tool" {

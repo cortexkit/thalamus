@@ -50,6 +50,33 @@ async fn call(runner: &Runner, binding: &Binding, method: &str, params: Value) -
         .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
 }
 
+/// The serialized output subtrees in a raw page, in the order the host serves them.
+fn tool_outputs(page: &str, host: &str) -> Vec<String> {
+    let page: Value = serde_json::from_str(page).unwrap();
+    read_tool::parts(&page["messages"])
+        .flat_map(|entry| {
+            let message = &entry["message"];
+            match host {
+                "opencode2" if message["type"] == "assistant" => {
+                    read_tool::parts(&message["content"])
+                        .filter(|part| part["type"] == "tool")
+                        .filter_map(|part| part["state"].get("content"))
+                        .collect::<Vec<_>>()
+                }
+                "claude-code" => read_tool::parts(&message["content"])
+                    .filter(|part| part["type"] == "tool_result")
+                    .map(|part| &part["content"])
+                    .collect(),
+                "pi" if message["message"]["role"] == "toolResult" => {
+                    vec![&message["message"]["content"]]
+                }
+                _ => Vec::new(),
+            }
+        })
+        .map(Value::to_string)
+        .collect()
+}
+
 pub(crate) async fn check_and_record(
     runner: &Runner,
     binding: &Binding,
@@ -69,17 +96,26 @@ pub(crate) async fn check_and_record(
         json!({"from_ordinal": from, "media": "media_refs", "tool_media": "refs"}),
     )
     .await;
-    assert_eq!(
-        raw_page,
-        call(
-            runner,
-            binding,
-            "session.read",
-            json!({"from_ordinal": from, "media": "media_refs"}),
-        )
-        .await,
-        "already indexed images must keep the existing media_refs reply"
-    );
+    let plain = call(
+        runner,
+        binding,
+        "session.read",
+        json!({"from_ordinal": from, "media": "media_refs"}),
+    )
+    .await;
+    let inline = call(
+        runner,
+        binding,
+        "session.read",
+        json!({"from_ordinal": from, "media": "inline"}),
+    )
+    .await;
+    let inline_outputs = tool_outputs(&inline, host);
+    assert_eq!(inline_outputs.len(), 2, "{inline}");
+    assert!(inline_outputs
+        .iter()
+        .any(|output| output.contains("reason=not_requested")));
+    assert_eq!(tool_outputs(&plain, host), inline_outputs);
     assert!(
         !raw_page.contains(PNG),
         "the page carried inline image bytes"
@@ -146,6 +182,7 @@ pub(crate) async fn check_and_record(
         let dir = PathBuf::from(dir).join(host);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("session-read.json"), raw_page).unwrap();
+        fs::write(dir.join("session-read-plain.json"), plain).unwrap();
         fs::write(dir.join("session-media-read.json"), raw_media).unwrap();
     }
 }

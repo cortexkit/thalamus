@@ -28,6 +28,9 @@ pub(crate) trait EntryCodec: Sync {
     /// out of its replies when its run rendered tags.
     fn exposed(&self, value: &Value, tag_rendered: bool) -> Value;
     fn describe(&self, value: &Value, tag_rendered: bool) -> Description;
+    /// JSON pointers to the whole tool outputs in a stored message, excluding calls
+    /// that have no output yet.
+    fn tool_output_pointers(&self, stored: &Value) -> Vec<String>;
     /// In an opted-in read, omit any tool-result bytes whose payload the descriptor
     /// projection could not replace with a reference. Keep each marker in its native
     /// result's content so other blocks and the call association are preserved.
