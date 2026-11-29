@@ -741,14 +741,20 @@ export function createThalamus({
   };
   // What the module said, admitting a prompt, about the first request of the run the
   // prompt starts: a reason it must ask, or none (`Surface.run_start`). Also called by a
-  // replay of recorded requests, which admits no prompt. `generation` is the plan
-  // generation the admission answered under. A change can apply between the session's
-  // last request and the prompt (a flush, a refresh applied at once, a change the run's
-  // start commits), and the kept request went out under the generation before it: the
-  // run's first request is then not joined from it.
-  const promptAdmitted = (session: string, runStart: Surface["run_start"], generation?: number) => {
-    const kept = stitcher.generation(session);
-    asks.admitted(session, runStart, Number.isSafeInteger(generation) && kept !== undefined && kept !== generation);
+  // replay of recorded requests, which admits no prompt. `generation` and `tools` are the
+  // plan generation and the tools the admission answered with. The kept request went out
+  // with the previous run's: a plan change can apply between the two (a flush, a refresh
+  // applied at once, a change the run's start commits), and a run's own tools can differ
+  // (one with structured output adds a tool its next run drops). The run's first request
+  // is then not joined from the kept one.
+  const promptAdmitted = (session: string, runStart: Surface["run_start"], generation?: number, tools?: readonly { name: string }[]) => {
+    const keptGeneration = stitcher.generation(session);
+    const keptTools = stitcher.toolNames(session);
+    const names = tools?.map((tool) => tool.name);
+    const changed = Number.isSafeInteger(generation) && keptGeneration !== undefined && keptGeneration !== generation ? "plan_changed"
+      : names !== undefined && keptTools !== undefined && names.join("\n") !== keptTools.join("\n") ? "tools_changed"
+        : undefined;
+    asks.admitted(session, runStart, changed);
   };
   // A structured-output run ends at its counted `submit_result` call. OpenCode starts each
   // call as its part finishes streaming, so a call the model emitted after
@@ -986,7 +992,7 @@ export function createThalamus({
   async function admit(ctx: HostContext, sessionID: string) {
     const surface = await surfaceOf(sessionID);
     runOver.delete(sessionID);
-    promptAdmitted(sessionID, surface.run_start, surface.generation);
+    promptAdmitted(sessionID, surface.run_start, surface.generation, surface.tools);
     takeRunCache(sessionID, surface.cache);
     await ensure(ctx, surface.tools);
   }

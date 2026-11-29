@@ -56,12 +56,16 @@ test("a run's first request need not ask once the prompt's admission said nothin
   assert.equal(asks.decide("ses", prompt, true, M).must, "run_start");
   asks.admitted("ses", {});
   assert.equal(asks.decide("ses", prompt, true, M).must, "run_start");
-  // A plan generation other than the kept request's makes the run's first request ask,
-  // even when the admission names nothing waiting; a reason it names comes first.
-  asks.admitted("ses", { asks: null }, true);
+  // A plan generation or tools other than the kept request's make the run's first
+  // request ask, even when the admission names nothing waiting; a reason it names comes
+  // first.
+  asks.admitted("ses", { asks: null }, "plan_changed");
   assert.equal(asks.decide("ses", prompt, true, M).must, "waits:run:plan_changed");
   asks.sent("ses", asks.decide("ses", prompt, true, M), {}, M);
-  asks.admitted("ses", { asks: "setup" }, true);
+  asks.admitted("ses", { asks: null }, "tools_changed");
+  assert.equal(asks.decide("ses", prompt, true, M).must, "waits:run:tools_changed");
+  asks.sent("ses", asks.decide("ses", prompt, true, M), {}, M);
+  asks.admitted("ses", { asks: "setup" }, "plan_changed");
   assert.equal(asks.decide("ses", prompt, true, M).must, "waits:run:setup");
   asks.sent("ses", asks.decide("ses", prompt, true, M), {}, M);
   // Another model, a limit and the room still make such a request ask.
