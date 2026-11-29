@@ -128,6 +128,32 @@ struct CatchUp {
     cursor: Option<String>,
 }
 
+struct Pass {
+    activity: Activity,
+    handed: bool,
+    /// A read budget ended the pass before it could finish. Unlike an unfinished
+    /// reply, more history can be taken in now without waiting for the host to write.
+    more_history: bool,
+}
+
+impl Pass {
+    fn done(activity: Activity, handed: bool) -> Self {
+        Self {
+            activity,
+            handed,
+            more_history: false,
+        }
+    }
+
+    fn more(handed: bool) -> Self {
+        Self {
+            activity: Activity::Busy,
+            handed,
+            more_history: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Sequence {
     through: u64,
@@ -209,10 +235,7 @@ impl Driver {
                         .entry(native.clone())
                         .or_default() += 1;
                 }
-                let outcome = driver
-                    .pass(&native, false)
-                    .await
-                    .map(|(activity, _)| activity);
+                let outcome = driver.pass(&native, false).await.map(|pass| pass.activity);
                 driver.note(&native, &outcome);
                 Some(outcome)
             }
@@ -531,22 +554,29 @@ impl Driver {
     /// Bring `native`'s new finished messages in now, so what the runner stores is
     /// current before a caller counts on it. When the server has nothing the runner
     /// doesn't hold, nothing else is done: the runner's own state is already current,
-    /// and the driver's own passes look after a running session. Answers whether the pass
+    /// and the driver's own passes look after a running session. Answers whether any pass
     /// handed the runner anything: new or changed messages, or an undo.
     pub(crate) async fn bring_in(self: &Arc<Self>, native: &str) -> Result<bool, crate::Error> {
-        // The pass is awaited here directly, not through another async layer: each layer
-        // would keep its own copy of the pass's (large) future in a debug build. The host
-        // runs this on a task of its own ([`Opencode2Host::bring_in`]).
-        let outcome = self.pass(native, true).await;
-        self.note(native, &outcome.clone().map(|(activity, _)| activity));
-        if outcome.is_ok() && self.catch_ups.lock().unwrap().contains_key(native) {
-            return Err(Failure::Busy("transcript_catch_up_pending".into())
-                .to_string()
-                .into());
+        // Adoption keeps its history-intake guard until this call returns. Reaching
+        // a per-pass read limit isn't a failure or the end of that history: keep the
+        // guard while following the continuation, without keeping earlier page bodies.
+        let mut handed = false;
+        loop {
+            let outcome = self.pass(native, true).await;
+            self.note(
+                native,
+                &outcome
+                    .as_ref()
+                    .map(|pass| pass.activity)
+                    .map_err(Clone::clone),
+            );
+            let pass = outcome.map_err(|failure| -> crate::Error { failure.to_string().into() })?;
+            handed |= pass.handed;
+            if !pass.more_history {
+                return Ok(handed);
+            }
+            tokio::task::yield_now().await;
         }
-        outcome
-            .map(|(_, handed)| handed)
-            .map_err(|failure| failure.to_string().into())
     }
 
     /// Record a pass's `outcome` in the session's failures. A session whose passes keep
@@ -597,11 +627,7 @@ impl Driver {
     /// or an undo). With `quiet`, a pass that finds nothing new and nothing removed stops
     /// there, without reporting to the runner or asking whether the session runs (and
     /// answers [`Activity::Unknown`]).
-    async fn pass(
-        self: &Arc<Self>,
-        native: &str,
-        quiet: bool,
-    ) -> Result<(Activity, bool), Failure> {
+    async fn pass(self: &Arc<Self>, native: &str, quiet: bool) -> Result<Pass, Failure> {
         let _activity = self.host.activity();
         let lock = self
             .passes
@@ -612,19 +638,22 @@ impl Driver {
             .clone();
         let _pass = lock.lock().await;
         let Some(runner) = self.runner.upgrade() else {
-            return Ok((Activity::Idle, false));
+            return Ok(Pass::done(Activity::Idle, false));
         };
         let Some((_, reference)) = self.host.hosted(native) else {
-            return Ok((Activity::Idle, false));
+            return Ok(Pass::done(Activity::Idle, false));
         };
         // A session of a restored store takes nothing in until its recovery has checked it
         // against the server's history (`crate::runner::restored`), which a pass would
         // otherwise change under the check. The next event or operation passes again.
         if runner.restore_waits(&reference) {
-            return Ok((Activity::Unknown, false));
+            return Ok(Pass::done(Activity::Unknown, false));
         }
-        let Some(client) = self.host.running_client().await else {
-            return Ok((Activity::Idle, false));
+        let client = self.host.running_client().await;
+        #[cfg(test)]
+        let client = client.or_else(|| self.event_client.get().cloned());
+        let Some(client) = client else {
+            return Ok(Pass::done(Activity::Idle, false));
         };
         Box::pin(self.pass_on_server(runner, client, native, reference, quiet)).await
     }
@@ -636,7 +665,7 @@ impl Driver {
         native: &str,
         reference: String,
         quiet: bool,
-    ) -> Result<(Activity, bool), Failure> {
+    ) -> Result<Pass, Failure> {
         let read =
             |error: thalamus_harness_opencode::http::ClientError| Failure::Read(error.to_string());
         let stored = |detail: String| Failure::Ingest { detail, at: None };
@@ -755,7 +784,7 @@ impl Driver {
                         cursor,
                     },
                 );
-                return Ok((Activity::Busy, false));
+                return Ok(Pass::more(false));
             };
             #[cfg(test)]
             {
@@ -881,7 +910,7 @@ impl Driver {
         let unchanged = late.is_empty() && self.handed.lock().unwrap().get(native) == Some(&handed);
         if quiet && !seeking && !ascending && unchanged && !removed && !took_file && !retaken {
             self.finish_named_rows(native, &mentions);
-            return Ok((Activity::Unknown, false));
+            return Ok(Pass::done(Activity::Unknown, false));
         }
         let kept = started.elapsed();
         let rows = fresh.len();
@@ -971,9 +1000,29 @@ impl Driver {
         self.note_stored_replies(native, &stored_now);
         if seeking || ascending {
             if ascending && stored_now.stopped_at.is_some() {
-                // An unfinished reply stops intake, not pagination: read it again
-                // before advancing past its page.
-                next_catch_up = Some(("asc", resumed_cursor));
+                // Don't wait for the model request that may itself be waiting for
+                // this pass. The scheduled reader will revisit the unfinished row.
+                let held = runner
+                    .newest_stored_mid(&reference)
+                    .map_err(|error| stored(error.to_string()))?;
+                let cursor = held
+                    .as_deref()
+                    .map(super::fetch_budget::ascending_after)
+                    .or(resumed_cursor);
+                self.catch_ups.lock().unwrap().insert(
+                    native.to_owned(),
+                    CatchUp {
+                        launched_at_ms,
+                        lineage,
+                        held,
+                        order: "asc",
+                        cursor,
+                    },
+                );
+                return Ok(Pass::done(
+                    Activity::Busy,
+                    removed || retaken || stored_now.wrote || took_file,
+                ));
             }
             if let Some((order, cursor)) = next_catch_up {
                 let held = runner
@@ -989,8 +1038,7 @@ impl Driver {
                         cursor,
                     },
                 );
-                return Ok((
-                    Activity::Busy,
+                return Ok(Pass::more(
                     removed || retaken || stored_now.wrote || took_file,
                 ));
             }
@@ -1034,7 +1082,10 @@ impl Driver {
                 crate::agent_streams::note(&reference, crate::agent_streams::Change::RunEnded);
             }
         }
-        Ok((activity, removed || retaken || !unchanged || took_file))
+        Ok(Pass::done(
+            activity,
+            removed || retaken || !unchanged || took_file,
+        ))
     }
 
     fn save_catch_up(self: &Arc<Self>, native: &str, progress: CatchUp) {
@@ -2861,6 +2912,71 @@ mod tests {
 
     fn catch_up_driver(label: &str) -> Arc<Driver> {
         Driver::start(catch_up_host(label), Weak::new())
+    }
+
+    #[tokio::test]
+    async fn bringing_in_history_follows_the_continuation_but_not_an_unfinished_reply() {
+        use crate::runner::stand_in::{fixture, owner};
+
+        let fixture = fixture();
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        fixture
+            .call(
+                &binding,
+                "session.send",
+                json!({"prompt": "first", "send_id": "first",
+            "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+            )
+            .await
+            .unwrap();
+        fixture.handover_finished(&reference).await;
+        let hosted = TestDriver::hosting(&fixture.runner, &reference);
+        let driver = &hosted.driver;
+        let held = fixture.runner.newest_stored_mid(&reference).unwrap();
+        let lineage = fixture.runner.session(&reference).unwrap().unwrap().lineage;
+        // Start at the cursor a bounded descending pass would leave. Its next pass
+        // finds the anchor, then the ascending pass can commit rows after the anchor.
+        driver.catch_ups.lock().unwrap().insert(
+            hosted.native.clone(),
+            CatchUp {
+                launched_at_ms: None,
+                lineage,
+                held: held.clone(),
+                order: "desc",
+                cursor: Some("before-budget-end".into()),
+            },
+        );
+        let fake = super::super::prompt_tests::server_replying(6, false, false, move |request| {
+            if request.contains("cursor=before-budget-end") {
+                let anchor: Vec<_> = held.iter().map(|mid| json!({"id":mid})).collect();
+                (200, json!({"data":anchor}))
+            } else if request.contains("/message?") {
+                (200, json!({"data":[
+                    {"id":"msg_intake_prompt", "type":"user", "text":"last prompt", "time":{"created":3}},
+                    {"id":"msg_unfinished_reply", "type":"assistant", "content":[], "time":{"created":4}},
+                ]}))
+            } else {
+                panic!("unexpected request: {request}");
+            }
+        }).await;
+        assert!(driver.event_client.set(fake.client.clone()).is_ok());
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(driver.bring_in(&hosted.native)),
+        )
+        .await
+        .expect("intake waited for the unfinished reply");
+        assert!(outcome.unwrap());
+        assert!(fixture
+            .runner
+            .message_stored(&reference, "msg_intake_prompt")
+            .unwrap());
+        assert!(!fixture
+            .runner
+            .message_stored(&reference, "msg_unfinished_reply")
+            .unwrap());
+        driver.forget(&hosted.native);
     }
 
     #[tokio::test]

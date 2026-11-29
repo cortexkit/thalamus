@@ -163,7 +163,7 @@ async fn serve(
 async fn a_pass_retakes_the_settled_cut_reply_before_indexing_the_next_answer() {
     let rig = Box::pin(Rig::start(false)).await;
     let runner = &rig.fixture.runner;
-    let (_, wrote) = Box::pin(rig.hosted.driver.pass_on_server(
+    let pass = Box::pin(rig.hosted.driver.pass_on_server(
         runner.clone(),
         rig.client.clone(),
         &rig.hosted.native,
@@ -172,7 +172,7 @@ async fn a_pass_retakes_the_settled_cut_reply_before_indexing_the_next_answer() 
     ))
     .await
     .unwrap();
-    assert!(wrote);
+    assert!(pass.handed);
     let newest = runner.newest_reply(&rig.reference).unwrap().unwrap();
     assert_eq!(newest.mid, NEXT, "the pass did not index the next answer");
     let entry = rig
