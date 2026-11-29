@@ -1,6 +1,7 @@
 //! Frozen owner catalogs and the module-owned execution/Push route.
 use crate::management::SharedLedger;
 use async_trait::async_trait;
+use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
 use cortexkit_role_tool_provider::{
     catalog::{check_reply, reply_deadline_ms, CatalogAnswer, CatalogRequest, CatalogTool},
     errors::{is_transient, withdraw_retry_delay_ms, WITHDRAW_PENDING},
@@ -3194,7 +3195,6 @@ impl OwnerLane {
         body: Value,
         budget: Duration,
         cancelled: &mut oneshot::Receiver<()>,
-        federated_pure: Option<bool>,
     ) -> ToolReply {
         let call_id = identity.call_key;
         // Only recorded calls can be handed back: their late notice survives restart.
@@ -3273,23 +3273,20 @@ impl OwnerLane {
             other => other,
         };
         ToolReply {
-            result: result.map_err(|outcome| match federated_pure {
-                Some(pure) => tool_routes::federation_outcome(outcome, pure),
-                None => outcome,
-            }),
+            result,
             stopped,
             asked,
         }
     }
 
-    pub async fn execute(
+    async fn execute(
         self: &Arc<Self>,
         runner: impl Into<NoticeTarget>,
         session: SessionHandle,
         name: &str,
         identity: CallIdentity<'_>,
         args: Value,
-        federated_pure: Option<bool>,
+        routed: Option<(&ToolRoute, bool)>,
     ) -> Outcome {
         let call_id = identity.call_key;
         let Some(tool) = self.tools.iter().find(|tool| tool.name == name) else {
@@ -3347,6 +3344,7 @@ impl OwnerLane {
                 )
                 .map_err(|_| ())
         });
+        let mut answered_route = None;
         let outcome = if recorded.is_err() {
             Outcome::Cancelled
         } else {
@@ -3379,7 +3377,6 @@ impl OwnerLane {
                         body.clone(),
                         deadline.saturating_duration_since(tokio::time::Instant::now()),
                         &mut cancelled,
-                        federated_pure,
                     )
                     .await;
                 if reply.stopped
@@ -3485,11 +3482,23 @@ impl OwnerLane {
                     }
                 }
                 Err(_) if stopped => Outcome::Cancelled,
-                Err(outcome @ Outcome::OutcomeUnknown { .. }) => {
-                    self.watch_late(&route, &session, tool, &identity, target, None);
+                Err(mut outcome) => {
+                    if let Some((choice, pure)) = routed {
+                        // Check the reply itself: a lost read's refusal is synthesized below.
+                        if matches!(&outcome, Outcome::ProviderError { code, .. }
+                            if !code.starts_with("fed_") && code != "module_reloading")
+                        {
+                            answered_route = Some(choice);
+                        }
+                        if self.module_id.starts_with("fed:") {
+                            outcome = tool_routes::federation_outcome(outcome, pure);
+                        }
+                    }
+                    if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+                        self.watch_late(&route, &session, tool, &identity, target, None);
+                    }
                     outcome
                 }
-                Err(outcome) => outcome,
             }
         };
         self.held
@@ -3498,7 +3507,16 @@ impl OwnerLane {
             .remove(call_id);
         self.leave(call_id);
         // A held call is measured on its late result, the payload the model sees.
-        bounded(tool, outcome)
+        let mut outcome = bounded(tool, outcome);
+        if let (Some(choice), Outcome::ProviderError { message, .. }) =
+            (answered_route, &mut outcome)
+        {
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str(&ToolRoutes::ran_on_text(&choice.value));
+        }
+        outcome
     }
     /// End call `call_id`, which its provider handed back on the person's steer with the
     /// held reply `reply`, on that reply's interim content. The call is never put among

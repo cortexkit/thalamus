@@ -114,9 +114,10 @@ impl Lane {
         name: &str,
         identity: CallIdentity<'_>,
         args: Value,
-        provider: &str,
+        destination: (&str, &ToolRoute),
         pure: bool,
     ) -> Outcome {
+        let (provider, route) = destination;
         let Some(default) = self
             .entries
             .iter()
@@ -163,14 +164,7 @@ impl Lane {
             return outcome;
         }
         match entry
-            .execute(
-                runner,
-                session,
-                name,
-                identity,
-                args,
-                provider.starts_with("fed:").then_some(pure),
-            )
+            .execute(runner, session, name, identity, args, Some((route, pure)))
             .await
         {
             Outcome::ProviderUnavailable { .. } => unavailable_target(provider),
@@ -274,17 +268,13 @@ pub(crate) fn never_sent(code: &str) -> bool {
 
 pub(super) fn federation_outcome(outcome: Outcome, pure: bool) -> Outcome {
     match outcome {
-        Outcome::ProviderError { ref code, .. }
-            if never_sent(code)
-                || matches!(code.as_str(), "executor_error" | "module_reloading") =>
-        {
-            outcome
-        }
         Outcome::ProviderError {
             code,
             message,
             detail,
-        } if !pure => Outcome::unknown(code, json!({"message": message, "detail": detail})),
+        } if !pure && code.starts_with("fed_") && !never_sent(&code) => {
+            Outcome::unknown(code, json!({"message": message, "detail": detail}))
+        }
         Outcome::OutcomeUnknown { code, detail, .. } if pure => Outcome::ProviderError {
             code,
             message: "No result was received from the computer. This read can be retried.".into(),
@@ -298,19 +288,13 @@ pub(super) fn federation_outcome(outcome: Outcome, pure: bool) -> Outcome {
     }
 }
 
-/// Attach the location to the provider's terminal result, not to a dispatch refusal.
+/// Attach the location to a parts result, including when replayed from its call record.
 pub(crate) fn annotate(outcome: &mut Value, route: Option<&ToolRoute>) {
     let Some(route) = route else { return };
-    let part = json!({"type":"text", "text":ToolRoutes::ran_on_text(&route.value)});
-    if outcome["outcome"] == "provider_error" && outcome["code"] == "executor_error" {
-        let text = outcome["message"].as_str().unwrap_or_default();
-        *outcome = json!({"outcome":"completed","result":{
-            "isError":true,"content":[{"type":"text","text":text}]
-        }});
-    }
     if outcome["outcome"] != "completed" {
         return;
     }
+    let part = json!({"type":"text", "text":ToolRoutes::ran_on_text(&route.value)});
     let body = &mut outcome["result"];
     if let Some(text) = body["output"].as_str() {
         let content = json!([{"type":"text","text":text},part]);

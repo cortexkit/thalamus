@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.10.4` in `Cargo.toml`), for OpenCode 2,
+`cortexkit-role-llm-runner` (pinned at `=0.10.5` in `Cargo.toml`), for OpenCode 2,
 Pi, and Claude Code sessions. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -78,7 +78,7 @@ Claude Code session never declares it.
 
 OpenCode 2, Pi and Claude Code always declare `tool_versions` alongside `session_change`
 and `live_events`. They install compatible newer tool definitions at run-start reconcile
-points, report major-version refusals as `tool_changed` on `session.subscribe`, and
+points, report default-provider major-version refusals as `tool_changed` on `session.subscribe`, and
 accept `session.refresh` with `refetch` to reload named providers. On Claude Code a
 version keeps the tool's name, so the run's first request carries it: the gateway renders
 the new definition, and the module's tool lane runs the call on it. A plan change that
@@ -178,18 +178,24 @@ that clashes with a marked tool's schema is refused before admission.
 
 A call without a machine, or with the value for this computer, uses the plan
 item's provider. An unknown value is an error before dispatch. The runner strips
-the machine from dispatched arguments and uses the original schema pin. A result
-from a different computer ends with one text part, `Ran on <name>.`. The model's
-original arguments remain in the transcript. `run.tool_calls` shows the stripped
-arguments, and tool-call reads name the target in `dispatched_to` and include
-`tool_route: {argument, value}` only for a non-default dispatch.
+the machine from dispatched arguments and uses the original schema pin. A parts
+result from a different computer ends with one text part, `Ran on <name>.`. A
+provider error keeps its code and detail, with `Ran on <name>.` at the end of its
+message. A schema refusal from that computer does not raise `tool_changed`, since
+the default provider's tools did not change. The model's original arguments remain
+in the transcript. `run.tool_calls` shows the stripped arguments, and tool-call
+reads name the target in `dispatched_to` and include `tool_route: {argument, value}`
+only for a non-default dispatch.
 
 The runner records the resolved provider before sending, so recovery never follows
-a changed machine mapping. Only an explicit federation code that proves non-delivery,
-such as `fed_not_sent` or `fed_peer_away`, permits retrying a mutating call. The
-allowlist comes from Callosum fed-wire §8.8.1; `fed_partition` and unlisted codes
-do not prove non-delivery, so their outcome is unknown. An explicitly pure call is safe to retry;
-a refusal returned to the running model does not trigger a new automatic retry.
+a changed machine mapping. Only `fed_*` codes are federation refusals. Only those
+that prove non-delivery, such as `fed_not_sent` or `fed_peer_away`, permit retrying
+a mutating call. The allowlist comes from Callosum fed-wire §8.8.1; `fed_partition`
+and other unlisted federation codes do not prove non-delivery. A mutating call's
+outcome is unknown in that case or when its route is lost. An explicitly pure call
+is safe to retry, but a refusal returned to the running model does not trigger a
+new automatic retry. The runner's own errors and federation refusals do not say
+where the call ran.
 
 ### Plan changes (`session_change`)
 

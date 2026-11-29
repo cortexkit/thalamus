@@ -60,6 +60,21 @@ async fn routed() -> Hosted {
     hosted_with_plan(|provider| Arc::new(provider), setup, &Routed).await
 }
 
+fn refuse_bash(hosted: &Hosted, provider: &str, code: &str, detail: &Value) {
+    hosted
+        .provider
+        .tool_errors
+        .lock()
+        .unwrap()
+        .entry((provider.into(), "bash".into()))
+        .or_default()
+        .push_back(Outcome::ProviderError {
+            code: code.into(),
+            message: "fixture refusal".into(),
+            detail: detail.clone(),
+        });
+}
+
 #[tokio::test]
 async fn tool_routes_changes_only_the_marked_schema_and_keeps_the_off_surface_bytes() {
     let old = hosted_with_catalog(|p| Arc::new(p), |_| {}).await;
@@ -263,37 +278,77 @@ async fn tool_routes_restart_before_dispatch_uses_the_recorded_target_not_the_up
 async fn tool_routes_distinguishes_federation_refusals_without_adding_live_retries() {
     for mode in [ExecutionMode::Mutating, ExecutionMode::Pure] {
         let hosted = routed().await;
+        hosted.bash_answers(json!({"output":"local reply"}));
         *hosted.provider.execution_modes.lock().unwrap() = vec![(PEER.into(), "bash".into(), mode)];
+        let detail = json!({"source":"fixture", "retryable":false});
         for (key, code) in [
             ("never", "fed_bad_call"),
             ("maybe", "fed_partition"),
             ("unlisted", "unknown_error"),
+            ("executor", "executor_error"),
         ] {
-            hosted
-                .provider
-                .tool_errors
-                .lock()
-                .unwrap()
-                .entry((PEER.into(), "bash".into()))
-                .or_default()
-                .push_back(Outcome::ProviderError {
-                    code: code.into(),
-                    message: "fixture refusal".into(),
-                    detail: Value::Null,
-                });
+            refuse_bash(&hosted, PEER, code, &detail);
             let result = hosted
                 .execute(bash(key, json!({"command":key,"machine":"workstation"})))
                 .await
                 .unwrap();
-            assert_eq!(result["result"]["code"], code, "{result}");
+            if !code.starts_with("fed_") {
+                refuse_bash(&hosted, "aft", code, &detail);
+                let mut default = hosted
+                    .execute(bash(&format!("{key}-default"), json!({"command":key})))
+                    .await
+                    .unwrap();
+                assert_eq!(default["result"]["outcome"], "provider_error");
+                assert_eq!(default["result"]["code"], code);
+                assert_eq!(default["result"]["detail"], detail);
+                default["result"]["message"] = json!("fixture refusal Ran on workstation.");
+                assert_eq!(result, default, "{mode:?}: {code}");
+                continue;
+            }
             let expected = if key == "never" || mode == ExecutionMode::Pure {
                 "provider_error"
             } else {
                 "outcome_unknown"
             };
+            assert_eq!(result["result"]["code"], code, "{result}");
             assert_eq!(result["result"]["outcome"], expected, "{mode:?}: {result}");
             assert!(!result.to_string().contains("Ran on"));
         }
-        assert_eq!(hosted.runs("bash"), 3);
+        assert_eq!(hosted.runs("bash"), 6);
+    }
+}
+
+#[tokio::test]
+async fn tool_routes_schema_refusal_raises_tool_changed_only_for_default_dispatch() {
+    let hosted = routed().await;
+    hosted.bash_answers(json!({"output":"local reply"}));
+    hosted.runner.enable_tool_versions_for_test();
+    *hosted.provider.execution_modes.lock().unwrap() =
+        vec![(PEER.into(), "bash".into(), ExecutionMode::Pure)];
+    let detail = json!({"tool":"bash", "expected":"frozen-pin", "current":"changed-pin"});
+    for (machine, provider) in [("here", "aft"), ("workstation", PEER)] {
+        refuse_bash(&hosted, provider, "tool_major_changed", &detail);
+        let result = hosted
+            .execute(bash(
+                machine,
+                json!({"command":"example","machine":machine}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result["result"]["outcome"], "provider_error");
+        assert_eq!(result["result"]["code"], "tool_major_changed");
+        assert_eq!(result["result"]["detail"], detail);
+
+        let emitted: bool = hosted
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM harness_runner_tool_change WHERE call_key=?1)",
+                    [&format!("msg_1/{machine}")],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(emitted, provider == "aft", "tool_changed for {machine}");
     }
 }

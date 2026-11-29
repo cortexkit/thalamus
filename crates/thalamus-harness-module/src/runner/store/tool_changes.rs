@@ -52,11 +52,16 @@ impl Tx<'_> {
         if !self.entry_harness()?.as_deref().is_some_and(enabled) {
             return Ok(());
         }
-        let provider: String = self.tx.query_row(
-            "SELECT provider FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
+        let (provider, routed): (String, bool) = self.tx.query_row(
+            "SELECT provider, COALESCE(json_extract(tool_route,'$.remote'),0) \
+             FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
             params![self.session_ref, key],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        if routed {
+            // The target refused the pin, but the default provider's catalog did not change.
+            return Ok(());
+        }
         let event = serde_json::json!({"event": {
             "type": "tool_changed", "provider": provider, "tool": tool,
             "expected": expected, "current": current,

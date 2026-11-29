@@ -916,14 +916,14 @@ impl HeadTools {
                 late_ready: Some(late_ready.clone()),
             };
             let outcome = match &sent.remote {
-                Some((provider, _)) => {
+                Some((provider, route)) => {
                     lane.execute_routed(
                         target.clone(),
                         handle,
                         &tool,
                         identity,
                         args,
-                        provider,
+                        (provider, route),
                         sent.pure,
                     )
                     .await
