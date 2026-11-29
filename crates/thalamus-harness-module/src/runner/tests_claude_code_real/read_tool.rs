@@ -51,3 +51,36 @@ async fn real_claude_code_read_tool_session_read() {
     );
     read_tool::record("claude-code", &body);
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN; loopback stand-in model"]
+async fn real_claude_code_read_png_tool_media_refs() {
+    use crate::tests::tool_media_refs;
+    let script = json!({"cc-read-png": [
+        {"tools": [{"name": "mcp__thalamus__read", "input": tool_media_refs::image_input()}]},
+        {"tools": [{"name": "mcp__thalamus__read", "input": read_tool::input(false)}]},
+        {"text": read_tool::CLOSING}
+    ]});
+    let rig = Rig::start_with("real-claude-code-read-png", None, &script).await;
+    let binding = rig.binding("cc-read-png");
+    rig.provider.modules.lock().unwrap().insert("aft".into());
+    let (plan, png) = tool_media_refs::plan(&rig.provider);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-read-png]] Read the fixture PNG and source lines.",
+            "send_id": "read-png", "model": model(), "plan": plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    tool_media_refs::check_and_record(
+        &rig.runner,
+        &binding,
+        "claude-code",
+        cortexkit_role_llm_runner::serializer_profile::ANTHROPIC_MESSAGES,
+        1,
+        &png,
+    )
+    .await;
+}

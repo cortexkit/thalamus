@@ -159,9 +159,12 @@ class Mock(BaseHTTPRequestHandler):
                     "index": 0, "id": "call_say", "type": "function",
                     "function": {"name": "say", "arguments": '{"text":"The build passed.","reply_to":"handoff_1"}'}}]}
                 finish = "tool_calls"
-        if "READ_TOOL_SAMPLE" in newest_user:
+        if "READ_TOOL_SAMPLE" in newest_user or "TOOL_MEDIA_SAMPLE" in newest_user:
             answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
-            for read_id, path in [("call_read_0", "src/search.rs"), ("call_read_1", "missing.rs")]:
+            paths = (["fixture.png", "src/search.rs"] if "TOOL_MEDIA_SAMPLE" in newest_user
+                     else ["src/search.rs", "missing.rs"])
+            for i, path in enumerate(paths):
+                read_id = f"call_read_{i}"
                 if read_id not in answered:
                     delta = {"role": "assistant", "content": None, "tool_calls": [{
                         "index": 0, "id": read_id, "type": "function", "function": {

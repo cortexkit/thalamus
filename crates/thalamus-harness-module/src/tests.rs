@@ -11,6 +11,8 @@ pub(crate) mod read_tool;
 pub(crate) mod say_live;
 #[path = "../tests/support/scratch.rs"]
 pub(crate) mod scratch;
+#[cfg(all(unix, feature = "test-support"))]
+pub(crate) mod tool_media_refs;
 
 pub(crate) fn ack(path: &Path) -> ModuleHelloAckBody {
     ModuleHelloAckBody {

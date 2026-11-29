@@ -37,6 +37,27 @@ pub(crate) fn timestamp(at: u64) -> String {
 }
 
 impl EntryCodec for Pi {
+    fn omit_unindexed_tool_media(&self, stored: &Value, rendered: &mut Value) {
+        let result = &stored["message"];
+        if result["role"] != "toolResult" {
+            return;
+        }
+        let Some(shown) = rendered.get_mut("message") else {
+            return;
+        };
+        for (block, shown) in super::paired_items(result, shown, "content") {
+            if block["type"] != "image" || shown["data"]["type"] == "media_ref" {
+                continue;
+            }
+            if let Some(bytes) = block["data"].as_str().and_then(media::base64_bytes) {
+                let mime = block["mimeType"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream");
+                *shown = super::tool_media_marker(mime, &bytes);
+            }
+        }
+    }
+
     fn host_parts(&self, _value: &Value) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
         Some(Vec::new())
     }

@@ -60,3 +60,37 @@ async fn real_pi_read_tool_session_read() {
     read_tool::record("pi", &body);
     hosted.shutdown().await;
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Pi in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_read_png_tool_media_refs() {
+    use crate::tests::tool_media_refs;
+    let rig = rig_with_commit("012345678".into()).await;
+    let (plan, png) = tool_media_refs::plan(&open_tests::provider(&rig.f));
+    open_tests::set_attach_plan(&rig.f, plan.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt_plan(&runner, plan).await;
+    let before = open_tests::call_as(&runner, &core, "session.read", json!({"from_ordinal": 1}))
+        .await
+        .unwrap();
+    let from = read_tool::parts(&before["messages"])
+        .last()
+        .map_or(1, |entry| entry["ordinal"].as_u64().unwrap() + 1);
+    let send = json!({"send_id": "read-png", "prompt": "TOOL_MEDIA_SAMPLE"});
+    let turn = open_tests::went_out(&runner, &core, &send).await;
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    tool_media_refs::check_and_record(
+        &runner,
+        &core,
+        "pi",
+        cortexkit_role_llm_runner::serializer_profile::PI,
+        from,
+        &png,
+    )
+    .await;
+    hosted.shutdown().await;
+}

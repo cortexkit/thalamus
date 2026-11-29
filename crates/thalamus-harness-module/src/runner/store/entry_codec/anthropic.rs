@@ -36,6 +36,29 @@ fn is_turn(message: &Value) -> bool {
 }
 
 impl EntryCodec for Anthropic {
+    fn omit_unindexed_tool_media(&self, stored: &Value, rendered: &mut Value) {
+        for (result, shown) in super::paired_items(stored, rendered, "content") {
+            if result["type"] != "tool_result" {
+                continue;
+            }
+            for (block, shown) in super::paired_items(result, shown, "content") {
+                let source = &block["source"];
+                if !matches!(block["type"].as_str(), Some("image" | "document"))
+                    || source["type"] != "base64"
+                    || shown["source"]["data"]["type"] == "media_ref"
+                {
+                    continue;
+                }
+                if let Some(bytes) = source["data"].as_str().and_then(media::base64_bytes) {
+                    let mime = source["media_type"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream");
+                    *shown = super::tool_media_marker(mime, &bytes);
+                }
+            }
+        }
+    }
+
     fn finish_source(&self) -> Option<&'static str> {
         Some("anthropic.messages")
     }

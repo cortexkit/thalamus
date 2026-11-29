@@ -63,6 +63,25 @@ fn content(row: &Value) -> &[Value] {
 }
 
 impl EntryCodec for OpenCode2 {
+    fn omit_unindexed_tool_media(&self, stored: &Value, rendered: &mut Value) {
+        for (item, shown) in super::paired_items(stored, rendered, "content") {
+            if item["type"] != "tool" {
+                continue;
+            }
+            let Some(state) = shown.get_mut("state") else {
+                continue;
+            };
+            for (block, shown) in super::paired_items(&item["state"], state, "content") {
+                if shown["uri"]["type"] == "media_ref" || shown["data"]["type"] == "media_ref" {
+                    continue;
+                }
+                if let Some((_, mime, bytes)) = inline_media(block) {
+                    *shown = super::tool_media_marker(&mime, &bytes);
+                }
+            }
+        }
+    }
+
     fn display_part_key(&self, value: &Value, part: &str) -> String {
         if value["type"] == "synthetic" && part == "text" {
             "0".into()

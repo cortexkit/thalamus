@@ -43,3 +43,30 @@ async fn real_opencode2_read_tool_session_read() {
     read_tool::record("opencode2", &body);
     rig.running.shutdown().await;
 }
+
+#[cfg(feature = "test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_read_png_tool_media_refs() {
+    use crate::tests::tool_media_refs;
+    let rig = Rig::start("real-opencode2-read-png").await;
+    let binding = rig.binding("ses_readpng000001");
+    let (plan, png) = tool_media_refs::plan(&rig.provider);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_MEDIA_SAMPLE", "send_id": "read-png", "model": model(), "plan": plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    tool_media_refs::check_and_record(
+        &rig.runner,
+        &binding,
+        "opencode2",
+        cortexkit_role_llm_runner::serializer_profile::OPENCODE_V2,
+        1,
+        &png,
+    )
+    .await;
+    rig.running.shutdown().await;
+}

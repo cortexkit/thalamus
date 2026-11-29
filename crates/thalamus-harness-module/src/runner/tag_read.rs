@@ -293,6 +293,7 @@ impl Runner {
                     senders: false,
                     marks: false,
                     display_rows: false,
+                    tool_media_refs: false,
                 },
             )
             .await?;

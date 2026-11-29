@@ -320,10 +320,8 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
 }
 
 /// Refuse `media: "media_refs"` before any read work when the session's runner doesn't
-/// declare the `media_refs` group (Pi, Claude Code and the fallback list), as
-/// `invalid_params {field: "media"}`. Other modes are left to the read itself: a
-/// `blocks` read on a runner without `attachments` was served before this check existed,
-/// and this check doesn't change that.
+/// declare the `media_refs` group, as `invalid_params {field: "media"}`. Other modes
+/// keep their previous admission, including `blocks` without `attachments`.
 pub(super) fn check_media_refs(media: Option<MediaMode>, declared: &[&str]) -> Result<(), Refusal> {
     match media {
         Some(MediaMode::MediaRefs) => MediaMode::MediaRefs
@@ -549,7 +547,8 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 /// carry them. `marks` serves those display marks alone, for a runner that declares
 /// `message_marks` but not `message_senders`. `display_rows` says the
 /// entries feed `session.history` display rows, which describe media by refs projected
-/// from the stored message.
+/// from the stored message. `tool_media_refs` opts in to tool-result media in the body,
+/// using omission markers where no reference is available.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ReadOptions {
     pub rich_ui: bool,
@@ -557,6 +556,7 @@ pub(super) struct ReadOptions {
     pub senders: bool,
     pub marks: bool,
     pub display_rows: bool,
+    pub tool_media_refs: bool,
 }
 
 /// Each tool call's stored times, in call order (llm-runner `read_display_facts`). An
@@ -1133,6 +1133,7 @@ impl Runner {
                 "include_originals",
                 "view",
                 "media",
+                "tool_media",
                 "include_rich_ui",
                 "include_display_facts",
             ],
@@ -1141,7 +1142,14 @@ impl Runner {
         request
             .check_display_facts(declared)
             .map_err(Refusal::invalid)?;
-        check_media_refs(request.media, declared)?;
+        let tool_media_refs = request.tool_media.is_some();
+        if tool_media_refs {
+            request
+                .check_media(&super::declared_host_groups(binding.harness()))
+                .map_err(Refusal::invalid)?;
+        } else {
+            check_media_refs(request.media, declared)?;
+        }
         let mode = request.mode().map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
         for _ in 0..=3 {
@@ -1199,9 +1207,8 @@ impl Runner {
                     ReadOptions {
                         rich_ui: request.include_rich_ui,
                         display_facts: request.include_display_facts,
-                        senders: false,
-                        marks: false,
-                        display_rows: false,
+                        tool_media_refs,
+                        ..ReadOptions::default()
                     },
                 )
                 .await;
@@ -1357,18 +1364,22 @@ impl Runner {
                     .or_else(|| super::attachments::inline(&message, &session.harness))
                     .or(shown),
                 // Each media payload's reference comes from the entry's descriptor record,
-                // the one a descriptors read serves it from, so the two reads agree byte
-                // for byte and no payload is decoded or hashed here.
+                // the one a descriptors read serves it from, without decoding the bytes
+                // again. Only tool media absent from the index needs an omission marker.
                 MediaMode::MediaRefs => {
                     let found = self.stored_description(session_ref, session, stored, true)?;
-                    Some(
-                        super::attachments::media_refs(
-                            &message,
-                            &session.harness,
-                            &found.described.forced,
-                        )
-                        .map_err(|_| unreadable(index, "media_refs_unplaced"))?,
+                    let mut rendered = super::attachments::media_refs(
+                        &message,
+                        &session.harness,
+                        &found.described.forced,
                     )
+                    .map_err(|_| unreadable(index, "media_refs_unplaced"))?;
+                    if options.tool_media_refs {
+                        super::store::entry_codec::for_session(session)
+                            .map_err(|_| unreadable(index, "entry_codec_missing"))?
+                            .omit_unindexed_tool_media(&message, &mut rendered);
+                    }
+                    Some(rendered)
                 }
                 MediaMode::Inline => shown,
                 _ => None,

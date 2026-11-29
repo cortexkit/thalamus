@@ -441,3 +441,134 @@ async fn media_refs_is_refused_by_name_where_the_group_is_not_declared() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn tool_media_refs_is_admitted_only_by_declaring_session_read_runners() {
+    let f = fixture();
+    for harness in [
+        crate::opencode2::HARNESS,
+        crate::pi_head::HARNESS,
+        crate::claude_code::HARNESS,
+        "opencode",
+    ] {
+        let enabled = cfg!(feature = "test-support") && harness != "opencode";
+        assert_eq!(
+            declared_host_groups(harness).contains(&groups::TOOL_MEDIA_REFS),
+            enabled,
+            "{harness}"
+        );
+        let mut binding = owner();
+        binding.identity.harness = harness.into();
+        let opts = json!({"media": "media_refs", "tool_media": "refs"});
+        let read = f.call(&binding, "session.read", opts.clone()).await;
+        if enabled {
+            assert_eq!(read.unwrap()["messages"], json!([]), "{harness}");
+        } else {
+            check_tool_media_refusal(read.unwrap_err());
+        }
+        for bad in [
+            json!({"tool_media": "refs"}),
+            json!({"media": "inline", "tool_media": "refs"}),
+            json!({"media": "blocks", "tool_media": "refs"}),
+            json!({"media": "descriptors", "tool_media": "refs"}),
+            json!({"media": "media_refs", "tool_media": "inline"}),
+            json!({"media": "media_refs", "tool_media": null}),
+            json!({"media": "media_refs", "tool_media": 1}),
+        ] {
+            check_tool_media_refusal(f.call(&binding, "session.read", bad).await.unwrap_err());
+        }
+        check_tool_media_refusal(f.call(&binding, "session.history", opts).await.unwrap_err());
+    }
+}
+
+fn check_tool_media_refusal(refusal: Refusal) {
+    assert_eq!(refusal.code, errors::INVALID_PARAMS);
+    assert_eq!(refusal.detail.unwrap()["field"], "tool_media");
+}
+
+fn check_tool_media_projection(harness: &str, stored: Value, at: &str, payload: &str) {
+    use crate::runner::store::entry_codec;
+
+    let codec = entry_codec::for_harness(harness).unwrap();
+    let (described, _, _) = codec.describe(&stored, false).unwrap();
+    let sha256 = sha256_hex(&crate::runner::descriptor::base64_bytes(PNG).unwrap());
+    let bytes = 68;
+    let payload_at = format!("{at}/1/{payload}");
+    let rendered =
+        |forced: &[_]| super::super::attachments::media_refs(&stored, harness, forced).unwrap();
+    let mut indexed = rendered(&described.forced);
+    let old_reply = indexed.clone();
+    codec.omit_unindexed_tool_media(&stored, &mut indexed);
+    assert_eq!(indexed, old_reply);
+    assert_eq!(
+        indexed.pointer(&payload_at).unwrap(),
+        &media_ref(&sha256, bytes)
+    );
+
+    // Simulate a tool result recorded before its media was indexed. A read must not
+    // advertise a reference for bytes that session.media_read cannot look up.
+    let forced: Vec<_> = described
+        .forced
+        .into_iter()
+        .filter(|p| p.pointer != payload_at)
+        .collect();
+    let mut unindexed = rendered(&forced);
+    assert_eq!(unindexed, stored);
+    codec.omit_unindexed_tool_media(&stored, &mut unindexed);
+    assert_eq!(
+        unindexed.pointer(at).unwrap(),
+        &json!([
+            {"type":"text", "text":"before"},
+            {"type":"text", "text":format!("[media not shown: kind=image mime=image/png bytes={bytes} sha256={} reason=not_requested]", &sha256[..12])},
+            {"type":"text", "text":"after"},
+        ])
+    );
+}
+
+#[test]
+fn tool_media_refs_opencode2_uses_the_tool_file_uri() {
+    check_tool_media_projection(
+        crate::opencode2::HARNESS,
+        json!({"id":"row", "type":"assistant", "content":[
+            {"type":"tool", "id":"call", "name":"read", "state":{"status":"completed", "content":[
+                {"type":"text", "text":"before"},
+                {"type":"file", "mime":"image/png", "uri":format!("data:image/png;base64,{PNG}")},
+                {"type":"text", "text":"after"}
+            ]}}
+        ]}),
+        "/content/0/state/content",
+        "uri",
+    );
+}
+
+#[test]
+fn tool_media_refs_pi_uses_the_tool_result_image_data() {
+    check_tool_media_projection(
+        crate::pi_head::HARNESS,
+        json!({"id":"row", "type":"message", "message":{
+            "role":"toolResult", "toolCallId":"call", "toolName":"read", "content":[
+                {"type":"text", "text":"before"},
+                {"type":"image", "mimeType":"image/png", "data":PNG},
+                {"type":"text", "text":"after"}
+            ]
+        }}),
+        "/message/content",
+        "data",
+    );
+}
+
+#[test]
+fn tool_media_refs_claude_code_uses_the_tool_result_source_data() {
+    check_tool_media_projection(
+        crate::claude_code::HARNESS,
+        json!({"role":"user", "content":[
+            {"type":"tool_result", "tool_use_id":"call", "content":[
+                {"type":"text", "text":"before"},
+                {"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":PNG}},
+                {"type":"text", "text":"after"}
+            ]}
+        ]}),
+        "/content/0/content",
+        "source/data",
+    );
+}

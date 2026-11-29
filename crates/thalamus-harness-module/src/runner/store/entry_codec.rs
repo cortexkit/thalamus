@@ -28,6 +28,10 @@ pub(crate) trait EntryCodec: Sync {
     /// out of its replies when its run rendered tags.
     fn exposed(&self, value: &Value, tag_rendered: bool) -> Value;
     fn describe(&self, value: &Value, tag_rendered: bool) -> Description;
+    /// In an opted-in read, omit any tool-result bytes whose payload the descriptor
+    /// projection could not replace with a reference. Keep each marker in its native
+    /// result's content so other blocks and the call association are preserved.
+    fn omit_unindexed_tool_media(&self, _stored: &Value, _rendered: &mut Value) {}
     /// Candidate wrappers and their enclosed words, in stored part order. Only a
     /// matching durable send can establish that the host wrapped each part on the
     /// person's behalf. In the legacy mode only single-message carriers are eligible.
@@ -109,6 +113,32 @@ pub(crate) trait EntryCodec: Sync {
     /// marker); `None` when the mapping can't read it, as a read of the whole session then
     /// can't either.
     fn numbered_parts(&self, value: &Value, mid: &str, written_at: u64) -> Option<u64>;
+}
+
+/// Walk corresponding array members after a payload-only projection.
+fn paired_items<'a>(
+    stored: &'a Value,
+    rendered: &'a mut Value,
+    key: &str,
+) -> impl Iterator<Item = (&'a Value, &'a mut Value)> {
+    stored[key].as_array().into_iter().flatten().zip(
+        rendered
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten(),
+    )
+}
+
+fn tool_media_marker(mime: &str, bytes: &[u8]) -> Value {
+    let text = cortexkit_role_llm_runner::attachments::marker(
+        crate::runner::descriptor::media_kind(mime),
+        mime,
+        bytes.len() as u64,
+        &cortexkit_role_llm_runner::content_digest::sha256_hex(bytes),
+        "not_requested",
+    );
+    serde_json::json!({"type": "text", "text": text})
 }
 
 #[derive(Default)]

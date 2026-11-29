@@ -1055,6 +1055,18 @@ const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "ste
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[];
 
+// Keep the declaration off until Occipital, the app's transcript reader, has checked
+// the recorded tool-result shapes. Test builds exercise both declaration and admission.
+const SERVE_TOOL_MEDIA_REFS: bool = cfg!(feature = "test-support");
+
+fn declares_tool_media_refs(harness: &str) -> bool {
+    SERVE_TOOL_MEDIA_REFS
+        && matches!(
+            harness,
+            crate::opencode2::HARNESS | crate::pi_head::HARNESS | crate::claude_code::HARNESS
+        )
+}
+
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
 /// OpenCode 2's and Claude Code's for their sessions, and the fallback list, [`GROUPS`],
 /// for any other harness name.
@@ -1075,6 +1087,9 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     if group == groups::FORK_EFFORT {
         return fork::effort::declared(harness);
     }
+    if group == groups::TOOL_MEDIA_REFS {
+        return declares_tool_media_refs(harness);
+    }
     groups_for_harness(harness).contains(&group)
 }
 
@@ -1093,6 +1108,9 @@ pub(crate) fn declared_host_groups(harness: &str) -> Vec<&'static str> {
     let mut capabilities = declared(groups_for_harness(harness));
     if fork::effort::declared(harness) {
         capabilities.push(groups::FORK_EFFORT);
+    }
+    if declares_tool_media_refs(harness) {
+        capabilities.push(groups::TOOL_MEDIA_REFS);
     }
     capabilities
 }
