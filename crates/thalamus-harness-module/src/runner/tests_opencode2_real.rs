@@ -52,6 +52,8 @@ mod tool_routes;
 mod tool_versions;
 #[path = "fork/opencode2/tools_tests.rs"]
 mod tools_tests;
+#[path = "../opencode2/worker_server_tests.rs"]
+mod worker_server;
 
 struct Kill(std::process::Child);
 impl Drop for Kill {
@@ -61,7 +63,7 @@ impl Drop for Kill {
     }
 }
 
-/// A runner hosting OpenCode 2 sessions on one real server, against a stand-in model.
+/// A runner hosting OpenCode 2 sessions on real servers, against a stand-in model.
 pub(super) struct Rig {
     pub(super) runner: Arc<Runner>,
     running: crate::opencode2::Running,
@@ -319,8 +321,23 @@ impl Rig {
         hosts: crate::opencode2::Hosts,
         claude: bool,
         vault: Option<bool>,
-        (loader, version): (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
+        plugin: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
         configure: impl FnOnce(&std::path::Path, &mut Value),
+    ) -> Self {
+        Self::start_configured_host(label, mc, hosts, claude, vault, plugin, |root, cfg| {
+            configure(root, &mut cfg.providers);
+        })
+        .await
+    }
+
+    async fn start_configured_host(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+        hosts: crate::opencode2::Hosts,
+        claude: bool,
+        vault: Option<bool>,
+        (loader, version): (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
+        configure: impl FnOnce(&std::path::Path, &mut crate::opencode2::Config),
     ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
@@ -374,8 +391,7 @@ impl Rig {
                 },
             });
         }
-        configure(&root, &mut providers);
-        let config = crate::opencode2::Config {
+        let mut config = crate::opencode2::Config {
             fork_tools: false,
             worker_server: false,
             drain_max_minutes: crate::config::default_drain_max_minutes(),
@@ -385,6 +401,7 @@ impl Rig {
             providers,
             hosts,
         };
+        configure(&root, &mut config);
         let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
         provider
             .texts
@@ -544,6 +561,11 @@ impl Rig {
         .unwrap();
         if let Some(mc) = mc {
             super::test_providers::attach_to_runner(&runner, store, mc);
+        }
+        if config.worker_server {
+            // Before delivering a worker prompt, even during recovery, the runner must
+            // list the session and its OpenCode database in the billing roots file.
+            runner.enable_billing(root, None).unwrap();
         }
         // As a module start does: the watcher ends runs whose host went quiet.
         let watcher = watch.then(|| runner.spawn_watcher());

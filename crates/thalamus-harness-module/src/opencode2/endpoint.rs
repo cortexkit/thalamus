@@ -27,6 +27,9 @@ use hyper::StatusCode;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[cfg(test)]
+pub(crate) mod test_steps;
+
 /// Bump when the plugin/module exchange changes so that an older plugin can no
 /// longer be served. Staging relies on this version to refuse incompatible module builds;
 /// the current exchange has no independent version field on each request.
@@ -79,6 +82,8 @@ pub struct Endpoint {
     /// By OpenCode session id, the JSON text OpenCode wrote for each row the session
     /// keeps below its compaction marker ([`Endpoint::row_texts`]).
     row_texts: std::sync::Mutex<std::collections::HashMap<String, KeptTexts>>,
+    #[cfg(test)]
+    step_exchanges: std::sync::OnceLock<test_steps::StepExchanges>,
 }
 
 /// What a model request's compaction step planned: the plan the request renders from,
@@ -342,6 +347,8 @@ impl Endpoint {
             answered: Default::default(),
             final_steps: Default::default(),
             row_texts: Default::default(),
+            #[cfg(test)]
+            step_exchanges: Default::default(),
         })
     }
 
@@ -493,6 +500,23 @@ impl Endpoint {
     }
 
     pub(crate) async fn exchange_headers(
+        &self,
+        token: &str,
+        path: &str,
+        headers: &[(String, String)],
+        value: Value,
+    ) -> (StatusCode, Value) {
+        #[cfg(test)]
+        let step = self.observe_step(path, &value);
+        let answer = self.exchange_with_loader(token, path, headers, value).await;
+        #[cfg(test)]
+        if let Some(step) = step {
+            step.answered(&answer);
+        }
+        answer
+    }
+
+    async fn exchange_with_loader(
         &self,
         token: &str,
         path: &str,

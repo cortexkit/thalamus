@@ -635,6 +635,8 @@ LOCAL_HOST_BINARY = {
     # from those messages read one at a time, with the whole transcript's bytes.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_before_the_window_answer_as_the_whole_transcript",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_worker_rows_wait_for_astrocyte_then_go",
+    "thalamus-harness-module runner::tests_opencode2_real::worker_server::real_opencode2_worker_burst_keeps_head_exchanges_on_their_own_endpoint",
+    "thalamus-harness-module runner::tests_opencode2_real::worker_server::real_opencode2_both_held_servers_finish_their_in_flight_turns_after_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_retention_released_head_rows_wait_for_strict_watermark",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_retention_adopts_native_fixture_name",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_slow_server_is_kept",
