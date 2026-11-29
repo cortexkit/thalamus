@@ -290,7 +290,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::tool_input_delta::real_pi_records_tool_input_delta",
     "thalamus-harness-module pi_hosted::tests::real::say_live::real_pi_say_live_and_read",
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_tool_session_read",
-    "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_png_tool_media_refs",
+    # real_pi_read_png_tool_media_refs: test-support only (the test-only sample helper);
+    # the real Pi suite, run with that feature, runs it.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_sends_a_datetime_notice",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
@@ -508,7 +509,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
     "thalamus-harness-module runner::tests_opencode2_real::say_live::real_opencode2_say_live_and_read",
     "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_read_tool_session_read",
-    "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_read_png_tool_media_refs",
+    # real_opencode2_read_png_tool_media_refs compiles only with --features test-support
+    # (its sample helper is test-only), so this listing doesn't see it; the real
+    # OpenCode 2 suite, run with that feature, runs it.
     # The same server: a running tool call's start reaches a subscriber while the call
     # runs, before its finish, and a replay from the start taken mid-call carries it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs",
@@ -882,7 +885,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::tool_input_delta::real_claude_code_records_tool_input_delta",
     "thalamus-harness-module runner::tests_claude_code_real::say_live::real_claude_code_say_live_and_read",
     "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_tool_session_read",
-    "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_png_tool_media_refs",
+    # real_claude_code_read_png_tool_media_refs: test-support only, like the OpenCode 2
+    # one; the real Claude Code suite runs it.
     # The same real host publishes a hint per model step, including a provider refusal.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_failed_step_publishes_a_failed_hint",
