@@ -145,6 +145,7 @@ impl Rig {
     fn dispatched(&self, key: &str, pin: &str) {
         let (_, id) = key.split_once('/').unwrap();
         let record = ToolCallRecord {
+            tool_route: None,
             call_key: key.into(),
             tool_call_id: id.into(),
             incarnation: "this".into(),

@@ -944,6 +944,7 @@ async fn a_failed_tool_changed_insert_rolls_back_the_call_outcome() {
     bind_and_start_run(&hosted).await;
     let detail = bump_bash(&hosted);
     let record = ToolCallRecord {
+        tool_route: None,
         call_key: REFUSED_KEY.into(),
         tool_call_id: "incompatible".into(),
         incarnation: "test-instance".into(),

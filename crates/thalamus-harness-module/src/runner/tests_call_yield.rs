@@ -961,6 +961,7 @@ async fn a_handed_back_calls_result_reaches_the_session_after_a_restart() {
     let key = "msg_1/call_1";
     let carrier = crate::MODULE_ID;
     let record = store::tool_call_records::ToolCallRecord {
+        tool_route: None,
         call_key: key.into(),
         tool_call_id: "call_1".into(),
         incarnation: "earlier".into(),

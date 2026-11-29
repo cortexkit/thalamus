@@ -2332,6 +2332,7 @@ mod display_state_tests {
 
     fn settled_anthropic_call(outcome: Value) -> ToolCallRecord {
         ToolCallRecord {
+            tool_route: None,
             call_key: "reply/call".into(),
             tool_call_id: "call".into(),
             provider: "relay".into(),

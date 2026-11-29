@@ -193,6 +193,8 @@ pub(crate) struct PendingPlan {
     /// (`Host::reinstalls_in_place`): it is handed them at its next run's start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_definitions: Option<Shared<Value>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub routes: crate::native_tools::tool_routes::OfferedRoutes,
     /// The owner's short description of the system-text change (`notes_until_rebuild`):
     /// what a plan note tells the model until the new system text applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -784,6 +786,7 @@ impl Runner {
                 .host_for(&session)
                 .is_ok_and(|host| host.reinstalls_in_place())
                 .then(|| Shared::new(json!(admitted.tool_definitions))),
+            routes: admitted.routes,
             system_note,
             system_changed,
             removed,
@@ -936,6 +939,8 @@ impl Runner {
                 compaction_composition: None,
                 compaction_added: None,
                 tool_definitions: session.frozen.get(HOST_TOOLS).cloned().map(Shared::new),
+                routes: crate::native_tools::tool_routes::frozen(&session.frozen)
+                    .unwrap_or_default(),
                 system_note: None,
                 system_changed: false,
                 removed: Vec::new(),
@@ -1506,6 +1511,7 @@ impl Runner {
             && super::signed_floor::change_moves(&session, pending);
         session.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         session.launch.selections = pending.selections.clone();
+        crate::native_tools::tool_routes::freeze(session.frozen.make_mut(), &pending.routes);
         super::rich_ui::freeze(session.frozen.make_mut(), pending.rich_ui.as_ref());
         super::rich_ui::freeze_answers(
             session.frozen.make_mut(),

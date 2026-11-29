@@ -953,6 +953,7 @@ impl Subject {
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
                 "conformance-stop-outsider":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
+                "conformance-route-target":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
                 "claustrum":{"program":self.vault,"reserved":true,"args":[],"env":{
                     "FIXTURE_EVIDENCE":root.join("vault-metadata.json"),
                     // A crash cut replaces the daemon as well as the runner. The replacement
@@ -1348,8 +1349,8 @@ impl LlmRunnerSubject for Subject {
         routed: bool,
     ) -> Result<Option<String>, HarnessError> {
         if self.host != Host::OpenCode2 || routed {
-            // Only OpenCode's native fork branch is observable here. The module does
-            // not declare tool_routes or admit a plan with tool_items[].routes.
+            // The fork fixture drives only OpenCode's native branch and does not
+            // configure a routed tool item on its parent.
             return Ok(None);
         }
         {
@@ -1823,6 +1824,70 @@ impl LlmRunnerSubject for Subject {
         plan["composition_digest"] = json!(digest);
         Some(fields)
     }
+    fn tool_routes_plan_fields(
+        &self,
+        session: &str,
+        routes: &Value,
+        clash: bool,
+    ) -> Option<Map<String, Value>> {
+        let mut fields = self.send_fields(session, true);
+        let item = &mut fields.get_mut("plan")?["tool_items"][0];
+        item["routes"] = routes.clone();
+        item["params"]["route_fixture"] = json!(if clash { "clash" } else { "marked" });
+        let mut state = self.model.shared.0.lock().unwrap();
+        let start = state.tool_route_calls.len();
+        state.tool_route_starts.insert(session.into(), start);
+        Some(fields)
+    }
+
+    fn tool_routes_schema_pin(&self) -> Option<String> {
+        let schema = json!({"type":"object","properties":{"marker":{"type":"string"}},"required":["marker"]});
+        let digest = cortexkit_role_tool_provider::catalog::schema_digest(&schema).ok()?;
+        cortexkit_role_tool_provider::call::SchemaPin::new("conformance_echo", digest, 1)
+            .encode()
+            .ok()
+    }
+
+    async fn tool_routes_offered_schema(&self, session: &str) -> Result<Value, HarnessError> {
+        let model = self.model(session);
+        let state = self.model.shared.0.lock().unwrap();
+        state
+            .raw
+            .iter()
+            .filter(|request| request.model == model)
+            .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())
+            .find_map(|body| {
+                body["tools"].as_array()?.iter().find_map(|tool| {
+                    if tool["name"]
+                        .as_str()
+                        .is_some_and(|name| name.ends_with("conformance_echo"))
+                    {
+                        return tool.get("input_schema").cloned();
+                    }
+                    (tool["function"]["name"] == "conformance_echo")
+                        .then(|| tool["function"]["parameters"].clone())
+                })
+            })
+            .ok_or_else(|| error("no model request offered conformance_echo"))
+    }
+
+    async fn tool_routes_calls(&self, session: &str) -> Result<Vec<(String, Value)>, HarnessError> {
+        let state = self.model.shared.0.lock().unwrap();
+        let start = state
+            .tool_route_starts
+            .get(session)
+            .ok_or_else(|| error("tool routes case not configured"))?;
+        Ok(state.tool_route_calls[*start..].to_vec())
+    }
+
+    async fn tool_routes_durable_state(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<Vec<u8>, HarnessError> {
+        native::session_rows(&handle.root, session)
+    }
+
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
         if first {
             let mut plan = self.plan();

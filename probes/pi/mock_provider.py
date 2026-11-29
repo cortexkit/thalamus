@@ -184,6 +184,8 @@ class Mock(BaseHTTPRequestHandler):
                            'if [ -e "/dev/fd/$PROBE_TOKEN_FD" ]; then printf "TOKEN_FD_OPEN:"; '
                            'cat <&"$PROBE_TOKEN_FD"; else printf TOKEN_FD_CLOSED; fi')
             arguments = {"command": None if "NULL_ARG" in newest_user else command}
+            if "ROUTED_TOOL_TURN" in newest_user:
+                arguments["machine"] = "workstation"
             delta = {"role": "assistant", "content": None, "tool_calls": [{
                 "index": 0, "id": "call_probe_%d" % len(Mock.requests), "type": "function",
                 "function": {"name": "bash", "arguments": json.dumps(arguments)}}]}

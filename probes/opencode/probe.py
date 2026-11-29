@@ -308,6 +308,9 @@ class Mock(BaseHTTPRequestHandler):
             answer["choices"][0]["finish_reason"] = "tool_calls"
             if "LIVE_EVENTS" in text:
                 answer["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = '{"command":"sleep 0.3; printf PROBE_TOOL","description":"Print a streamed probe marker"}'
+            if "ROUTED_TOOL_TURN" in text:
+                function = answer["choices"][0]["message"]["tool_calls"][0]["function"]
+                function["arguments"] = json.dumps({**json.loads(function["arguments"]), "machine": "workstation"})
         if "LIVE_EVENTS" in text:
             # Leave time to attach after admission, before the provider starts streaming.
             time.sleep(1)

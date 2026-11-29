@@ -213,6 +213,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::tool_call_records::VERSION,
         ),
         (
+            crate::runner::store::tool_call_records::ROUTE_NAMESPACE,
+            crate::runner::store::tool_call_records::ROUTE_VERSION,
+        ),
+        (
             crate::runner::store::handed_back_calls::NAMESPACE,
             crate::runner::store::handed_back_calls::VERSION,
         ),
@@ -560,6 +564,7 @@ mod tests {
                     ("runner_signed_floor", 1_u32),
                     ("runner_statement_seq", 1_u32),
                     ("runner_stop_all", 1_u32),
+                    ("runner_tool_call_routes", 1_u32),
                     ("runner_tool_calls", 1_u32),
                     ("runner_uploads", 1_u32),
                     ("runner_user_commands", 1_u32),

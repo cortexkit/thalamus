@@ -171,6 +171,7 @@ async fn a_turn_reaches_a_subscriber_in_order_whatever_order_its_parts_come_in()
     // The gate ran the call to its end before the host read the answer from the file.
     let key = "msg_order_call/toolu_order";
     let record = ToolCallRecord {
+        tool_route: None,
         call_key: key.into(),
         tool_call_id: "toolu_order".into(),
         incarnation: "this".into(),

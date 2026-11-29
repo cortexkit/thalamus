@@ -2014,6 +2014,7 @@ impl Runner {
         let tools_digest = admitted
             .as_ref()
             .map(|admitted| admitted.tools_digest.clone());
+        let routes = admitted.as_ref().map(|admitted| admitted.routes.clone());
         let mut baseline = match admitted {
             Some(admitted) => admitted.baseline,
             None => Baseline::plan_less(
@@ -2046,6 +2047,9 @@ impl Runner {
         frozen.extend(super::run_params::frozen(&limits));
         if let Some(host_tools) = host_tools {
             frozen.insert(super::session_change::HOST_TOOLS.into(), host_tools);
+        }
+        if let Some(routes) = routes.as_ref() {
+            crate::native_tools::tool_routes::freeze(&mut frozen, routes);
         }
         super::rich_ui::freeze(&mut frozen, rich_ui.as_ref());
         super::rich_ui::freeze_answers(

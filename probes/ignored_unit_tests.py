@@ -253,6 +253,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_head_sender_reports_each_callers_own_grant",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_rich_ui_stamps_only_the_writing_runs_assistant_rows",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_run_usage_counts_a_tool_turn_once",
+    "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_tool_routes_reach_the_model",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_session_usage_does_not_decrease_on_undo",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_system_text_default_requires_the_provider_declaration",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_turn_directives_reads_wake_from_completed_text",
@@ -720,6 +721,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_continuation_is_isolated_and_billed",
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_eighth_request_is_final",
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_timeout_keeps_the_completed_request",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_tool_routes_reach_the_model_and_readers",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_gone_or_undeletable_fork_child_is_settled",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.332, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
@@ -944,6 +946,7 @@ LOCAL_HOST_BINARY = {
     # a required change that can't be installed; the run's first request checked against
     # the change; a route change going ahead with a required tools change pending.
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_takes_an_added_tool_without_a_relaunch",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_tool_routes_reach_the_model",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_applies_changed_tool_definitions_at_the_next_run",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_applies_changed_tool_definitions_and_added_compaction_at_the_next_run",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_applies_changed_tool_definitions_and_added_tool_without_a_relaunch",

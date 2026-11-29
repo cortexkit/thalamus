@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.10.2` in `Cargo.toml`), for OpenCode 2,
+`cortexkit-role-llm-runner` (pinned at `=0.10.4` in `Cargo.toml`), for OpenCode 2,
 Pi, and Claude Code sessions. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -26,7 +26,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `fork_effort`, `serves` | `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `interrupt`, `user_commands`, `streaming`, `retention`, `max_steps`, `max_output_tokens`, `plans`, `adopt`, `queue`, `attachments`, `media_refs`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `fork_effort`, `serves` |
+| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `fork_effort`, `serves` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `interrupt`, `user_commands`, `streaming`, `retention`, `max_steps`, `max_output_tokens`, `plans`, `adopt`, `queue`, `attachments`, `media_refs`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `fork_effort`, `serves` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
@@ -165,6 +165,31 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
 The frozen tools are the session's whole tool surface: the host's built-in tools are
 removed (OpenCode 2) or switched off (Pi). A later send that repeats the plan is a no-op;
 a different plan is `plan_drift`.
+
+### Remote tool calls (`tool_routes`)
+
+OpenCode 2, Pi and Claude Code declare `tool_routes`. The owner enables routing
+by sending a `routes` member on a head plan's tool item. Plans without that
+member keep the same rendered tool definitions. Only tools marked `remote: true`
+in the item's provider catalog gain the optional string argument, typically
+`machine`. The description can point to a list of paired computers; the values
+are not an enum in the schema. A plan with an invalid route or a routing argument
+that clashes with a marked tool's schema is refused before admission.
+
+A call without a machine, or with the value for this computer, uses the plan
+item's provider. An unknown value is an error before dispatch. The runner strips
+the machine from dispatched arguments and uses the original schema pin. A result
+from a different computer ends with one text part, `Ran on <name>.`. The model's
+original arguments remain in the transcript. `run.tool_calls` shows the stripped
+arguments, and tool-call reads name the target in `dispatched_to` and include
+`tool_route: {argument, value}` only for a non-default dispatch.
+
+The runner records the resolved provider before sending, so recovery never follows
+a changed machine mapping. Only an explicit federation code that proves non-delivery,
+such as `fed_not_sent` or `fed_peer_away`, permits retrying a mutating call. The
+allowlist comes from Callosum fed-wire §8.8.1; `fed_partition` and unlisted codes
+do not prove non-delivery, so their outcome is unknown. An explicitly pure call is safe to retry;
+a refusal returned to the running model does not trigger a new automatic retry.
 
 ### Plan changes (`session_change`)
 

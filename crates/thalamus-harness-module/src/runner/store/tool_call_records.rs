@@ -14,9 +14,19 @@ CREATE INDEX harness_runner_tool_call_open ON harness_runner_tool_call(provider,
 CREATE INDEX harness_runner_tool_call_model ON harness_runner_tool_call(session_ref,tool_call_id);",
 }];
 
+pub(crate) const ROUTE_NAMESPACE: &str = "runner_tool_call_routes";
+pub(crate) const ROUTE_VERSION: u32 = 1;
+pub(crate) const ROUTE_MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: ROUTE_VERSION,
+    statements: "ALTER TABLE harness_runner_tool_call ADD COLUMN tool_route TEXT;",
+}];
+
 pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
     if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
         return Err("runner tool call schema ahead".into());
+    }
+    if db.migrate(ROUTE_NAMESPACE, ROUTE_MIGRATIONS)?.store_ahead() {
+        return Err("runner tool call route schema ahead".into());
     }
     Ok(())
 }
@@ -82,13 +92,15 @@ pub(crate) struct ToolCallRecord {
     pub incarnation: String,
     /// The module that serves the tool.
     pub provider: String,
+    /// Explicit selection; `provider` holds the resolved target, not the current plan's mapping.
+    pub tool_route: Option<crate::native_tools::tool_routes::RecordedRoute>,
     pub tool: String,
     /// The exact schema pin sent to the provider.
     pub schema_pin: String,
     /// The digest of the call's arguments (`head_tools::args_digest`).
     pub args_digest: String,
-    /// The call's arguments, kept only for a tool its provider declares `pure`: such a
-    /// call may be sent again after its result was lost, with no host asking.
+    /// Dispatched arguments kept while a call is open. A pure call may need them to
+    /// retry; an explicit route records them after stripping its machine argument.
     pub args: Option<Value>,
     /// The tool's execution mode as its provider declared it when the call was sent
     /// (`pure`, `mutating` or `unfenceable`), or `None` when it declared none.
@@ -115,6 +127,12 @@ pub(crate) struct ToolCallRecord {
 }
 
 impl ToolCallRecord {
+    pub(crate) fn remote_route(
+        &self,
+    ) -> Option<&cortexkit_role_llm_runner::tool_routes::ToolRoute> {
+        self.tool_route.as_ref()?.remote()
+    }
+
     /// The provider accepted the withdrawal but has yet to give a definitive answer.
     /// A stopped or expired host request does not cancel the withdrawal itself.
     pub(crate) fn withdrawal_retry_at(&self) -> Option<u64> {
@@ -177,12 +195,29 @@ impl ToolCallRecord {
                 provider_key: row.get(14)?,
                 dispatches: row.get::<_, i64>(15)? as u64,
                 withdrawal: json(row.get(16)?)?,
+                tool_route: json(row.get(17)?)?
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            17,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
             },
         ))
     }
 }
 
-const COLUMNS: &str = "session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,withdrawal";
+const COLUMNS: &str = "session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,withdrawal,tool_route";
+
+// A routed call's identity is needed for reads as long as its history is kept.
+const PRUNABLE_TOMBSTONE: &str = "state='tombstone' AND (
+    tool_route IS NULL OR json_extract(tool_route,'$.remote') != 1 OR NOT EXISTS (
+        SELECT 1 FROM harness_runner_call_dispatch d
+        WHERE d.session_ref=harness_runner_tool_call.session_ref
+          AND d.call_key=harness_runner_tool_call.call_key))";
 
 /// The provider-side identity of a call still owed a terminal result at retirement.
 pub(crate) struct AwaitedCall {
@@ -193,6 +228,23 @@ pub(crate) struct AwaitedCall {
 }
 
 impl Tx<'_> {
+    /// Read the route selection only if the lane attempted delivery.
+    pub(crate) fn dispatched_route(
+        &self,
+        key: &str,
+    ) -> rusqlite::Result<Option<(String, crate::native_tools::tool_routes::RecordedRoute)>> {
+        let Some(record) = self.tool_call_record(key)? else {
+            return Ok(None);
+        };
+        let Some(route) = record.tool_route else {
+            return Ok(None);
+        };
+        if self.call_dispatch(key)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some((record.provider, route)))
+    }
+
     pub(crate) fn awaited_at_retirement(&self) -> rusqlite::Result<Vec<AwaitedCall>> {
         let mut calls = self.tx.prepare(
             "SELECT provider,provider_key,?2,scope FROM harness_runner_tool_call
@@ -275,8 +327,8 @@ impl Tx<'_> {
         now: u64,
     ) -> rusqlite::Result<bool> {
         let changed = self.tx.execute(
-            "INSERT OR IGNORE INTO harness_runner_tool_call(session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,changed_at) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'dispatched',NULL,?13,?14,?15)",
+            "INSERT OR IGNORE INTO harness_runner_tool_call(session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,changed_at,tool_route) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'dispatched',NULL,?13,?14,?15,?16)",
             params![
                 self.session_ref,
                 record.call_key,
@@ -293,6 +345,7 @@ impl Tx<'_> {
                 record.provider_key,
                 record.dispatches as i64,
                 now as i64,
+                record.tool_route.as_ref().map(|route| serde_json::json!(route).to_string()),
             ],
         )?;
         Ok(changed == 1)
@@ -338,6 +391,20 @@ impl Tx<'_> {
             params![self.session_ref, key, incarnation, dispatches as i64, outcome.to_string(), now as i64],
         )? == 1;
         if changed {
+            // A federation refusal that proves non-delivery supersedes the dispatch
+            // marker written before forwarding. Keep earlier attempts of a pure retry.
+            if dispatches == 1
+                && outcome["outcome"] == "provider_error"
+                && outcome["code"]
+                    .as_str()
+                    .is_some_and(crate::native_tools::tool_routes::never_sent)
+            {
+                self.tx.execute(
+                    "DELETE FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key=?2 AND EXISTS \
+                     (SELECT 1 FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2 AND provider LIKE 'fed:%' AND tool_route IS NOT NULL)",
+                    params![self.session_ref, key],
+                )?;
+            }
             // A timeout, cancellation or transport failure is not a provider answer.
             if matches!(
                 outcome["outcome"].as_str(),
@@ -455,8 +522,8 @@ impl Tx<'_> {
 
     /// The host's history now holds the results of the session's calls named by `keys`,
     /// and of the calls the model named `call_ids`: their records keep only that they ran,
-    /// for [`TOMBSTONE_KEPT_MS`]. A call still out is left alone. Tombstones older than
-    /// that go now.
+    /// for [`TOMBSTONE_KEPT_MS`]. A call still out is left alone. The selection identity of
+    /// a dispatched remote call outlives its result so reads can still name its computer.
     pub(crate) fn tombstone_tool_calls(
         &self,
         keys: &[String],
@@ -481,7 +548,7 @@ impl Tx<'_> {
             )?;
         }
         self.tx.execute(
-            "DELETE FROM harness_runner_tool_call WHERE session_ref=?1 AND state='tombstone' AND changed_at<?2",
+            &format!("DELETE FROM harness_runner_tool_call WHERE session_ref=?1 AND {PRUNABLE_TOMBSTONE} AND changed_at<?2"),
             params![self.session_ref, now.saturating_sub(TOMBSTONE_KEPT_MS) as i64],
         )?;
         Ok(())
@@ -512,13 +579,13 @@ impl Store {
         })?)
     }
 
-    /// Drop every tombstone kept longer than [`TOMBSTONE_KEPT_MS`] before `now`.
+    /// Drop expired tombstones unless reads still need their remote dispatch identity.
     #[track_caller]
     pub(crate) fn prune_tool_call_tombstones(&self, now: u64) -> Result<usize, Error> {
         let _timing = super::WriterTiming::new("");
         Ok(self.db.with_conn_fenced(|tx| {
             tx.execute(
-                "DELETE FROM harness_runner_tool_call WHERE state='tombstone' AND changed_at<?1",
+                &format!("DELETE FROM harness_runner_tool_call WHERE {PRUNABLE_TOMBSTONE} AND changed_at<?1"),
                 params![now.saturating_sub(TOMBSTONE_KEPT_MS) as i64],
             )
         })?)

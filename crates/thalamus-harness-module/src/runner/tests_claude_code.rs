@@ -3440,6 +3440,7 @@ async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
     for id in ["toolu_agrees", "toolu_differs", "toolu_lost"] {
         let key = format!("msg_calls/{id}");
         let record = ToolCallRecord {
+            tool_route: None,
             call_key: key.clone(),
             tool_call_id: id.into(),
             incarnation: "earlier".into(),
@@ -3514,6 +3515,7 @@ async fn a_withdrawn_calls_record_is_kept_beside_the_result_claude_code_stored()
     let reference = rig.reference();
     let key = "msg_held/toolu_held";
     let record = ToolCallRecord {
+        tool_route: None,
         call_key: key.into(),
         tool_call_id: "toolu_held".into(),
         incarnation: "earlier".into(),
@@ -3590,6 +3592,7 @@ async fn an_interrupt_marks_an_earlier_runs_open_call_as_possibly_run() {
     let reference = rig.reference();
     let key = "msg_held/toolu_held";
     let record = ToolCallRecord {
+        tool_route: None,
         call_key: key.into(),
         tool_call_id: "toolu_held".into(),
         incarnation: "earlier".into(),

@@ -12,6 +12,8 @@ use subc_protocol::manifest::ExecutionMode;
 mod away_tests;
 #[path = "resume_withdraw_tests.rs"]
 mod resume_withdraw_tests;
+#[path = "tool_routes_tests.rs"]
+mod tool_routes_tests;
 #[path = "tool_version_tests.rs"]
 mod tool_version_tests;
 
@@ -194,6 +196,14 @@ async fn hosted_with_catalog(
     serve: impl FnOnce(ProviderHandle) -> Arc<dyn Provider>,
     setup: impl FnOnce(&FakeProvider),
 ) -> Hosted {
+    hosted_with_plan(serve, setup, &Source).await
+}
+
+async fn hosted_with_plan(
+    serve: impl FnOnce(ProviderHandle) -> Arc<dyn Provider>,
+    setup: impl FnOnce(&FakeProvider),
+    source: &dyn HeadPlanSource,
+) -> Hosted {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
@@ -212,7 +222,7 @@ async fn hosted_with_catalog(
         "cwd": "/project", "pi_version": "1.4.0",
         "model": {"provider": "test", "id": "test-model", "context_window": 1000, "max_output_tokens": 200}}))
     .unwrap();
-    let (reference, surface) = runner.open_pi_head(&host, &Source, &request).await.unwrap();
+    let (reference, surface) = runner.open_pi_head(&host, source, &request).await.unwrap();
     let key = runner.session(&reference).unwrap().unwrap().key;
     let transport = Arc::new(Transport::default());
     transport.set_ingest(runner.clone());

@@ -221,6 +221,7 @@ fn answer_of(record: &ToolCallRecord) -> Option<Value> {
             if outcome["outcome"] == "outcome_unknown" {
                 outcome["message"] = json!(LOST);
             }
+            crate::native_tools::tool_routes::annotate(&mut outcome, record.remote_route());
             Some(json!({"result": outcome}))
         }
         CallState::Unknown => Some(lost()),
@@ -402,6 +403,8 @@ struct Sending {
     prior: Option<(String, SessionScope)>,
     cancelled: Arc<Mutex<bool>>,
     loop_ticket: Option<super::loops::Ticket>,
+    remote: Option<(String, cortexkit_role_llm_runner::tool_routes::ToolRoute)>,
+    pure: bool,
 }
 
 /// How sending a lost call again went.
@@ -580,19 +583,20 @@ impl HeadTools {
                 return Err(reason);
             }
         };
-        let args = value["args"].clone();
-        let Some(facts) = lane.dispatch_facts(&tool, &args) else {
-            // The lane doesn't offer the tool: the call is refused without reaching any
-            // provider, and nothing is recorded.
-            let reply = json!({"result": Outcome::ProviderError {
-                code: "tool_not_selected".into(),
-                message: "tool not selected at open".into(),
-                detail: Value::Null,
-            }});
-            self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
-            return Ok(Some(reply));
+        let crate::native_tools::tool_routes::Dispatch {
+            facts,
+            args,
+            choice,
+        } = match lane.resolve_dispatch(&tool, &value["args"]) {
+            Ok(dispatch) => dispatch,
+            Err(outcome) => {
+                let reply = json!({"result": outcome});
+                self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
+                return Ok(Some(reply));
+            }
         };
         let mode = self.execution_mode(session, &facts.module_id, &tool).await;
+        let pure_call = mode == Some(ExecutionMode::Pure);
         let step = key
             .strip_suffix(call)
             .and_then(|prefix| prefix.strip_suffix('/'));
@@ -608,10 +612,11 @@ impl HeadTools {
             tool_call_id: call.to_owned(),
             incarnation: self.incarnation.clone(),
             provider: facts.module_id.clone(),
+            tool_route: choice,
             tool: tool.clone(),
             schema_pin: facts.schema_pin.clone(),
             args_digest: asked.args_digest.clone(),
-            args: (mode == Some(ExecutionMode::Pure)).then(|| args.clone()),
+            args: (pure_call || args != value["args"]).then(|| args.clone()),
             execution_mode: mode
                 .and_then(|mode| serde_json::to_value(mode).ok())
                 .and_then(|mode| mode.as_str().map(str::to_owned)),
@@ -648,6 +653,11 @@ impl HeadTools {
                 prior: None,
                 cancelled,
                 loop_ticket,
+                remote: record
+                    .remote_route()
+                    .cloned()
+                    .map(|route| (facts.module_id, route)),
+                pure: pure_call,
             },
             lane,
             tool,
@@ -896,23 +906,33 @@ impl HeadTools {
                 deadline: sent.deadline,
             });
             let late_ready = Arc::new(tokio::sync::Notify::new());
-            let outcome = lane
-                .execute_identified(
-                    target.clone(),
-                    handle,
-                    &tool,
-                    CallIdentity {
-                        tool_call_id: &sent.call,
-                        call_key: &sent.provider_key,
-                        record: Some(&dispatch),
-                        log: Some(log),
-                        cancelled: Some(&sent.cancelled),
-                        upgrade: Some(&runner.daemon_upgrade),
-                        late_ready: Some(late_ready.clone()),
-                    },
-                    args,
-                )
-                .await;
+            let identity = CallIdentity {
+                tool_call_id: &sent.call,
+                call_key: &sent.provider_key,
+                record: Some(&dispatch),
+                log: Some(log),
+                cancelled: Some(&sent.cancelled),
+                upgrade: Some(&runner.daemon_upgrade),
+                late_ready: Some(late_ready.clone()),
+            };
+            let outcome = match &sent.remote {
+                Some((provider, _)) => {
+                    lane.execute_routed(
+                        target.clone(),
+                        handle,
+                        &tool,
+                        identity,
+                        args,
+                        provider,
+                        sent.pure,
+                    )
+                    .await
+                }
+                None => {
+                    lane.execute_identified(target.clone(), handle, &tool, identity, args)
+                        .await
+                }
+            };
             drop(calling);
             // A stored result found just before dispatch replaces the lane's refusal.
             // Keep it until recording the outcome and taking the provider's stored
@@ -926,7 +946,7 @@ impl HeadTools {
                 }
                 return;
             }
-            let outcome = outcome_json(&outcome);
+            let mut outcome = outcome_json(&outcome);
             let committed = write_outcome(&sent.key, sent.deadline, || {
                 runner.settle_tool_call(
                     &sent.reference,
@@ -942,6 +962,10 @@ impl HeadTools {
                     if committed == Some(false) {
                         lost()
                     } else {
+                        crate::native_tools::tool_routes::annotate(
+                            &mut outcome,
+                            sent.remote.as_ref().map(|(_, route)| route),
+                        );
                         json!({"result": outcome})
                     }
                 });
@@ -1439,17 +1463,16 @@ impl HeadTools {
             return Resend::Later;
         };
         let target = target.unwrap_or_else(|| self.notice_target(reference));
-        if !lane
-            .dispatch_facts(&record.tool, &args)
-            .is_some_and(|facts| {
-                facts.module_id == record.provider && facts.schema_pin == record.schema_pin
-            })
-        {
+        let Some(facts) = lane.frozen_destination(
+            &record.tool,
+            &args,
+            &record.provider,
+            &record.schema_pin,
+            record.remote_route(),
+        ) else {
             return Resend::Impossible(settled);
-        }
-        let deadline_ms = lane
-            .dispatch_facts(&record.tool, &args)
-            .map_or(0, |facts| facts.deadline_ms);
+        };
+        let deadline_ms = facts.deadline_ms;
         // The caller already waits on the call here, so a request that reads the record
         // naming this instance finds the wait. Should the record have moved on, `settled`
         // is dropped unsent and the request reads the record again.
@@ -1476,6 +1499,11 @@ impl HeadTools {
                 prior: Some((record.provider_key.clone(), scope)),
                 cancelled,
                 loop_ticket: None,
+                remote: record
+                    .remote_route()
+                    .cloned()
+                    .map(|route| (record.provider.clone(), route)),
+                pure: true,
             },
             lane,
             record.tool.clone(),

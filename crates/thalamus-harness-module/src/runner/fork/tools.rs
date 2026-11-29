@@ -195,6 +195,7 @@ impl FrozenCatalog {
             return None;
         }
         let scope = session.launch.scope.clone()?;
+        let routes = crate::native_tools::tool_routes::frozen(&session.frozen).ok()?;
         let definitions = session
             .frozen
             .get(super::session_change::HOST_TOOLS)?
@@ -212,9 +213,9 @@ impl FrozenCatalog {
                 provider: registration.module_id.clone(),
                 preset: registration.preset.clone(),
                 read_only: tool.read_only,
-                // Runner plan admission rejects `tool_items[].routes`. A property
-                // in the provider's input schema is not evidence of a routing argument.
-                routing_arg: None,
+                routing_arg: routes
+                    .get(&tool.name)
+                    .map(|route| route.routes.argument.clone()),
                 schema_pin,
                 tool_result_v1: tool.result_format == Some(ResultFormat::ToolResultV1),
             };

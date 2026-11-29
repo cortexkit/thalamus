@@ -60,6 +60,7 @@ impl Seeded {
     fn called(&self, key: &str, at: u64) {
         let call = key.rsplit('/').next().unwrap();
         let record = ToolCallRecord {
+            tool_route: None,
             call_key: key.into(),
             tool_call_id: call.into(),
             incarnation: "incarnation".into(),
@@ -344,6 +345,7 @@ async fn unknown_calls_and_numbers_are_refused_by_name() {
         .write("another-session", |tx| {
             tx.record_tool_call(
                 &ToolCallRecord {
+                    tool_route: None,
                     call_key: "msg_foreign/call_1".into(),
                     tool_call_id: "call_1".into(),
                     incarnation: "incarnation".into(),

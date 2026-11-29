@@ -66,6 +66,7 @@ pub struct FakeProvider {
     pub tool_versions: Mutex<BTreeMap<(String, String), ToolVersion>>,
     /// Catalog entries declared read-only for fork dispatch.
     pub read_only_tools: Mutex<BTreeSet<(String, String)>>,
+    pub remote_tools: Mutex<BTreeSet<(String, String)>>,
     /// Per module and tool, the result format its catalog entry declares
     /// (`tool-result/v1` lets the tool hold a call).
     pub result_formats: Mutex<BTreeMap<(String, String), String>>,
@@ -131,6 +132,47 @@ pub struct FakeProvider {
 }
 
 impl FakeProvider {
+    pub fn routed_tool(&self, plan: &mut Value, default: &str, tool: &str, caps: &[&str]) {
+        self.modules
+            .lock()
+            .unwrap()
+            .insert(ROUTED_TEST_PROVIDER.into());
+        self.remote_tools
+            .lock()
+            .unwrap()
+            .insert((default.into(), tool.into()));
+        self.extra.lock().unwrap().insert(
+            ROUTED_TEST_PROVIDER.into(),
+            vec![(
+                tool.into(),
+                caps.iter().map(|cap| (*cap).to_owned()).collect(),
+            )],
+        );
+        self.tool_replies.lock().unwrap().insert(
+            (ROUTED_TEST_PROVIDER.into(), tool.into()),
+            json!({"content":[{"type":"text","text":"PERSONAL_WORKSTATION_REPLY"}]}),
+        );
+        let item = plan["tool_items"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|item| item["provider"] == default)
+            .unwrap();
+        item["routes"] = json!({"argument":"machine", "description":"Computer to run on",
+            "values":[{"value":"workstation","provider":ROUTED_TEST_PROVIDER}]});
+    }
+
+    pub fn assert_routed_tool_call(&self, name: &str, arguments: Value) {
+        let requests = self.requests.lock().unwrap();
+        let sent: Vec<_> = requests
+            .iter()
+            .filter(|(_, body)| body["name"] == name)
+            .collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].0, ROUTED_TEST_PROVIDER);
+        assert_eq!(sent[0].1["arguments"], arguments);
+    }
+
     pub fn with_modules(modules: &[&str]) -> Arc<Self> {
         let provider = Self::default();
         *provider.modules.lock().unwrap() = modules.iter().map(|m| (*m).to_owned()).collect();
@@ -181,6 +223,21 @@ impl FakeProvider {
             woken.await;
         }
     }
+}
+
+pub const ROUTED_TEST_PROVIDER: &str = "fed:0123456789abcdef0123456789abcdef:test-tools";
+
+pub fn record_tool_routes_sample(name: &str, body: &Value) {
+    let Some(dir) = std::env::var_os("THALAMUS_TOOL_ROUTES_SAMPLES") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(name),
+        format!("{}\n", serde_json::to_string_pretty(body).unwrap()),
+    )
+    .unwrap();
 }
 
 /// The `system_text` item a catalog request carries, as JSON, or `None` for a tool request.
@@ -519,6 +576,7 @@ impl Route for FakeRoute {
         {
             let formats = self.provider.result_formats.lock().unwrap().clone();
             let read_only = self.provider.read_only_tools.lock().unwrap().clone();
+            let remote = self.provider.remote_tools.lock().unwrap().clone();
             answer["tools"] = tools
                 .iter()
                 .map(|(name, capabilities)| {
@@ -564,6 +622,9 @@ impl Route for FakeRoute {
                     }
                     if read_only.contains(&(self.module.clone(), name.clone())) {
                         tool["read_only"] = json!(true);
+                    }
+                    if remote.contains(&(self.module.clone(), name.clone())) {
+                        tool["remote"] = json!(true);
                     }
                     tool
                 })

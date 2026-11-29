@@ -237,14 +237,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "conformance-compaction" | "conformance-stop-outsider"
     ) {
         json!([{"role":"tool_provider","tools":[],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
-    } else if id == "conformance-tools" {
+    } else if matches!(
+        id.as_str(),
+        "conformance-tools" | "conformance-route-target"
+    ) {
         json!([{"role":"tool_provider","tools":[{"name":"conformance_echo","execution_mode":"pure","schema":{"type":"object"}}],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
     } else {
         json!([])
     };
     let capabilities = if matches!(
         id.as_str(),
-        "conformance-tools" | "conformance-compaction" | "conformance-stop-outsider"
+        "conformance-tools"
+            | "conformance-compaction"
+            | "conformance-stop-outsider"
+            | "conformance-route-target"
     ) {
         vec!["stop-session/v1"]
     } else {
@@ -271,14 +277,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // remaining fixture modules own the caller scopes.
     let owner = !matches!(
         id.as_str(),
-        "conformance-tools" | "conformance-compaction" | "conformance-stop-outsider"
+        "conformance-tools"
+            | "conformance-compaction"
+            | "conformance-stop-outsider"
+            | "conformance-route-target"
     );
     if owner {
         // Under protocol 0.34 a route bind carries no project, and the runner takes a
         // new session's folder only from its scope, so the owner's scope names it.
         let workdir = std::env::var("CONFORMANCE_WORKDIR")?;
         let mut carriers = vec![
-            json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","conformance-stop-outsider"]}),
+            json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","conformance-stop-outsider","conformance-route-target"]}),
         ];
         // The owner's scope also admits one other module as a carrier to the harness, so
         // a case can open a non-owner's route under the owner's plain scope (the adapter's
@@ -463,7 +472,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             } else if body["name"] == "tool.catalog" {
                 let mut catalog = json!({"generation":"conformance-v1","catalog_digest":"conformance-v1","tools":[{"name":"conformance_echo","description":"Return the scripted conformance result","input_schema":{"type":"object","properties":{},"additionalProperties":true},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":[]}]});
-                if id != "conformance-tools" {
+                if !matches!(
+                    id.as_str(),
+                    "conformance-tools" | "conformance-route-target"
+                ) {
                     catalog["tools"] = json!([]);
                 } else {
                     let fork_read_only = body["arguments"]["params"]["fork_read_only"] == true;
@@ -479,6 +491,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             }
                         }
                         _ => return,
+                    }
+                    if let Some(mode) = body["arguments"]["params"]["route_fixture"].as_str() {
+                        let mut schema = json!({"type":"object","properties":{"marker":{"type":"string"}},"required":["marker"]});
+                        if mode == "clash" {
+                            schema["properties"]["machine"] = json!({"type":"string"});
+                        }
+                        catalog["tools"][0]["schema_digest"] = json!(
+                            cortexkit_role_tool_provider::catalog::schema_digest(&schema).unwrap()
+                        );
+                        catalog["tools"][0]["input_schema"] = schema;
+                        catalog["tools"][0]["semantics"] = json!(1);
+                        catalog["tools"][0]["remote"] = json!(true);
                     }
                     if body["arguments"]["params"]["output_refs"] == true {
                         catalog["tools"][0]["input_schema"]["properties"]["data"] =

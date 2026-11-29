@@ -40,6 +40,7 @@ impl Retirement {
     fn call(&self, key: &str, yielded: bool) {
         let scope = self.session.launch.scope.clone().unwrap();
         let record = ToolCallRecord {
+            tool_route: None,
             call_key: key.into(),
             tool_call_id: key.into(),
             incarnation: "original".into(),

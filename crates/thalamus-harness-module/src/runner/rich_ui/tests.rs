@@ -552,6 +552,7 @@ async fn rich_ui_legacy_records_decode_without_per_item_metadata() {
 #[test]
 fn rich_ui_text_digest_hashes_only_the_answer_bytes() {
     let item = super::super::plan::PlanItem {
+        routes: None,
         provider: "provider".into(),
         preset: None,
         params: Map::new(),

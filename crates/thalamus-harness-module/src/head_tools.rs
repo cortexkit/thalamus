@@ -401,6 +401,8 @@ impl HeadTools {
                 LanePlan {
                     selections: &record.launch.selections,
                     offered: offered.as_ref(),
+                    routes: crate::native_tools::tool_routes::frozen(&record.frozen)
+                        .map_err(|_| "tool_catalog_unavailable")?,
                 },
                 record.session_bind(),
                 self.away.clone(),
@@ -604,7 +606,22 @@ impl HeadTools {
                 return Err(reason);
             }
         };
-        let loop_ticket = match self.begin_loop_call(reference, &tool, &value["args"], None) {
+        let args = match lane.resolve_dispatch(&tool, &value["args"]) {
+            Ok(dispatch) if !dispatch.choice.as_ref().is_some_and(|choice| choice.remote) => {
+                dispatch.args
+            }
+            result => {
+                let outcome = result.err().unwrap_or_else(|| Outcome::ProviderError {
+                    code: "tool_route_requires_call_key".into(),
+                    message: "This call needs a durable key to run on another computer.".into(),
+                    detail: Value::Null,
+                });
+                let reply = json!({"result":outcome});
+                self.unclaim(&running_key, &settled, &answer, reply.clone());
+                return Ok(reply);
+            }
+        };
+        let loop_ticket = match self.begin_loop_call(reference, &tool, &args, None) {
             Ok(ticket) => ticket,
             Err(reply) => {
                 self.unclaim(&running_key, &settled, &answer, reply.clone());
@@ -615,7 +632,7 @@ impl HeadTools {
         let running = self.running.clone();
         let runner = self.runner.clone();
         let reference = reference.to_owned();
-        let (call, key, args) = (call.to_owned(), key.to_owned(), value["args"].clone());
+        let (call, key) = (call.to_owned(), key.to_owned());
         let forget = running_key.clone();
         let calling = self.calling(session, &key, &lane);
         // From here the call is out, and the session's next model request carries its

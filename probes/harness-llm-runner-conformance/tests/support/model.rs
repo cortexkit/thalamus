@@ -28,6 +28,8 @@ pub struct State {
     /// Start of each configured case's provider observations. The kit runs one case at a time.
     pub fork_tools_sessions: BTreeMap<String, usize>,
     pub fork_tool_calls: Vec<Value>,
+    pub tool_route_starts: BTreeMap<String, usize>,
+    pub tool_route_calls: Vec<(String, Value)>,
     pub stop_all: BTreeMap<String, stop_all::Fixture>,
     pub midstream_models: std::collections::BTreeSet<String>,
     pub dispatch_keys: BTreeMap<String, Vec<String>>,
@@ -957,6 +959,13 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         let mut state = shared.0.lock().unwrap();
         if !state.fork_tools_sessions.is_empty() && body["native_call"].is_object() {
             state.fork_tool_calls.push(body.clone());
+        }
+        if !state.tool_route_starts.is_empty() {
+            if let Some(provider) = body["provider"].as_str() {
+                state
+                    .tool_route_calls
+                    .push((provider.to_owned(), body["native_call"].clone()));
+            }
         }
         state.dispatch_pins.insert(
             key.clone(),

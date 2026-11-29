@@ -37,6 +37,7 @@ async fn seeded() -> (Rig, CompactionStore, String) {
     });
     numbers.put(&rig.reference(), &stored).unwrap();
     let record = ToolCallRecord {
+        tool_route: None,
         call_key: KEY.into(),
         tool_call_id: "toolu_citation".into(),
         incarnation: "incarnation".into(),
@@ -122,6 +123,7 @@ async fn claude_code_tag_read_never_invents_a_number_for_an_unnumbered_request()
         .write(&rig.reference(), |tx| {
             tx.record_tool_call(
                 &ToolCallRecord {
+                    tool_route: None,
                     call_key: "msg_before/toolu_before".into(),
                     tool_call_id: "toolu_before".into(),
                     ..tx.tool_call_record(KEY)?.unwrap()

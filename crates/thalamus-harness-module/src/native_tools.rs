@@ -419,6 +419,7 @@ impl SubcProvider {
     }
 }
 pub(crate) mod subc_route;
+pub(crate) mod tool_routes;
 /// The reason a provider's reply holds the call, when the reply is a held reply
 /// this harness should wait on. Only a tool that answers in `tool-result/v1` can
 /// hold a call; a `held` member in any other tool's reply is that tool's own
@@ -621,6 +622,8 @@ fn drain_pushes(mut pushes: mpsc::Receiver<Value>, module_id: String, ended: wat
 pub struct Lane {
     entries: Vec<Arc<OwnerLane>>,
     registrations: Vec<Registration>,
+    routes: tool_routes::OfferedRoutes,
+    routed: std::sync::Mutex<HashMap<(String, String), Arc<OwnerLane>>>,
 }
 
 type DispatchRecorder<'a> = dyn Fn(&str, &str) -> Result<(), ()> + Send + Sync + 'a;
@@ -2530,6 +2533,7 @@ struct OwnerLane {
     tools: Vec<CatalogTool>,
     module_id: String,
     preset: Option<String>,
+    catalog_request: CatalogRequest,
     provider: Arc<dyn Provider>,
     ledger: SharedLedger,
     route: Mutex<Option<SlotRoute>>,
@@ -2552,6 +2556,7 @@ pub(crate) struct LanePlan<'a> {
     pub selections: &'a [Selection],
     /// `None` for sessions that don't have a stored tool surface.
     pub offered: Option<&'a OfferedTools>,
+    pub routes: tool_routes::OfferedRoutes,
 }
 
 /// A lane's route to one module, as its slot holds it.
@@ -2606,6 +2611,7 @@ impl Lane {
             LanePlan {
                 selections,
                 offered: None,
+                routes: Default::default(),
             },
             bind,
             (Arc::default(), None),
@@ -2692,6 +2698,7 @@ impl Lane {
                 selection,
                 &catalog,
                 offered,
+                &plan.routes,
             )?;
             let selected: Vec<_> = entry.tools.iter().map(|t| t.name.clone()).collect();
             for name in &selected {
@@ -2720,6 +2727,8 @@ impl Lane {
         Ok(Arc::new(Self {
             entries,
             registrations,
+            routes: plan.routes,
+            routed: Default::default(),
         }))
     }
     pub fn registrations(&self) -> &[Registration] {
@@ -2728,6 +2737,7 @@ impl Lane {
     pub fn held_calls(&self) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
         self.entries
             .iter()
+            .chain(self.routed.lock().unwrap().values())
             .flat_map(|entry| {
                 entry
                     .held
@@ -2816,7 +2826,11 @@ impl Lane {
             .iter()
             .find(|e| e.tools.iter().any(|t| t.name == name))
         {
-            Some(entry) => entry.execute(runner, session, name, identity, args).await,
+            Some(entry) => {
+                entry
+                    .execute(runner, session, name, identity, args, None)
+                    .await
+            }
             None => Outcome::ProviderError {
                 code: "tool_not_selected".into(),
                 message: "tool not selected at open".into(),
@@ -2827,6 +2841,7 @@ impl Lane {
     pub(crate) fn has_late_results(&self, module: &str) -> bool {
         self.entries
             .iter()
+            .chain(self.routed.lock().unwrap().values())
             .any(|entry| entry.module_id == module && entry.late_results)
     }
     pub async fn cancel(&self, call_id: &str) {
@@ -3023,6 +3038,7 @@ impl OwnerLane {
         selection: &Selection,
         catalog: &CatalogAnswer,
         offered: Option<&[CatalogTool]>,
+        routes: &tool_routes::OfferedRoutes,
     ) -> Result<Arc<Self>, OpenSessionError> {
         let unavailable = || OpenSessionError::NativeCatalogUnavailable {
             module_id: module_id.clone(),
@@ -3044,8 +3060,9 @@ impl OwnerLane {
         for tool in &mut tools {
             // Membership and pins come from the committed surface; the route's catalog
             // still tells us how to wait for and interpret the provider's replies.
-            if let Some(live) =
-                offered.and_then(|_| catalog.tools.iter().find(|live| live.name == tool.name))
+            if let Some(live) = offered
+                .filter(|_| !routes.contains_key(&tool.name))
+                .and_then(|_| catalog.tools.iter().find(|live| live.name == tool.name))
             {
                 tool.reply.clone_from(&live.reply);
                 tool.result_format.clone_from(&live.result_format);
@@ -3067,6 +3084,7 @@ impl OwnerLane {
             held: Default::default(),
             module_id,
             preset: selection.preset.clone(),
+            catalog_request: catalog_request(selection),
             provider: context.provider,
             ledger: context.ledger,
             route: Mutex::new(None),
@@ -3176,6 +3194,7 @@ impl OwnerLane {
         body: Value,
         budget: Duration,
         cancelled: &mut oneshot::Receiver<()>,
+        federated_pure: Option<bool>,
     ) -> ToolReply {
         let call_id = identity.call_key;
         // Only recorded calls can be handed back: their late notice survives restart.
@@ -3254,7 +3273,10 @@ impl OwnerLane {
             other => other,
         };
         ToolReply {
-            result,
+            result: result.map_err(|outcome| match federated_pure {
+                Some(pure) => tool_routes::federation_outcome(outcome, pure),
+                None => outcome,
+            }),
             stopped,
             asked,
         }
@@ -3267,6 +3289,7 @@ impl OwnerLane {
         name: &str,
         identity: CallIdentity<'_>,
         args: Value,
+        federated_pure: Option<bool>,
     ) -> Outcome {
         let call_id = identity.call_key;
         let Some(tool) = self.tools.iter().find(|tool| tool.name == name) else {
@@ -3356,6 +3379,7 @@ impl OwnerLane {
                         body.clone(),
                         deadline.saturating_duration_since(tokio::time::Instant::now()),
                         &mut cancelled,
+                        federated_pure,
                     )
                     .await;
                 if reply.stopped

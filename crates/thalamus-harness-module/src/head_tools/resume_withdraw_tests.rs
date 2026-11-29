@@ -4,6 +4,7 @@ use crate::runner::store::tool_call_records::ToolCallRecord;
 fn seed(hosted: &Hosted, call: &Value, scope: &crate::management::SessionScope) -> ToolCallRecord {
     let key = call["call_key"].as_str().unwrap().to_owned();
     let record = ToolCallRecord {
+        tool_route: None,
         call_key: key.clone(),
         tool_call_id: call["call_id"].as_str().unwrap().to_owned(),
         incarnation: "previous-instance".into(),

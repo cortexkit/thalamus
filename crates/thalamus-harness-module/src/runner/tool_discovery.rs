@@ -108,6 +108,8 @@ pub(super) fn retain_incompatible(
     let Some(installed) = session.frozen.get(HOST_TOOLS).and_then(Value::as_array) else {
         return Ok(());
     };
+    let installed_routes = crate::native_tools::tool_routes::frozen(&session.frozen)
+        .map_err(|error| Refusal::transient(&error.to_string()))?;
     let mut retained = false;
     for (provider, names) in &admitted.tools {
         if refetch.contains(provider) {
@@ -141,6 +143,14 @@ pub(super) fn retain_incompatible(
                 };
             }
             *fresh = current.clone();
+            match installed_routes.get(name) {
+                Some(route) => {
+                    admitted.routes.insert(name.clone(), route.clone());
+                }
+                None => {
+                    admitted.routes.remove(name);
+                }
+            }
             retained = true;
         }
     }
@@ -156,6 +166,7 @@ fn replace_compatible(
     definitions: &mut [Value],
     provider_names: &[String],
     fresh: &[CatalogTool],
+    routes: &crate::native_tools::tool_routes::OfferedRoutes,
 ) -> bool {
     let mut changed = false;
     for definition in definitions {
@@ -169,7 +180,22 @@ fn replace_compatible(
             continue;
         };
         if compatible(version(definition), tool.version) {
-            *definition = serde_json::to_value(tool).expect("a catalog tool is JSON");
+            let mut replacement = serde_json::to_value(tool).expect("a catalog tool is JSON");
+            replacement
+                .as_object_mut()
+                .expect("a catalog tool is an object")
+                .remove("remote");
+            if let Some(frozen) = routes.get(name) {
+                // Route eligibility belongs to the admitted plan. Catalog discovery
+                // cannot turn routing off or install a schema that uses its argument.
+                if !frozen.routes.offered(tool)
+                    || frozen.routes.check_schema(&tool.input_schema, 0).is_err()
+                {
+                    continue;
+                }
+                replacement["input_schema"] = frozen.routes.offer(&tool.input_schema);
+            }
+            *definition = replacement;
             changed = true;
         }
     }
@@ -308,6 +334,9 @@ impl Runner {
                 .or_else(|| session.frozen.get(HOST_TOOLS))
         };
         let mut definitions = tools.and_then(Value::as_array).cloned().unwrap_or_default();
+        let applied_routes = crate::native_tools::tool_routes::frozen(&session.frozen)
+            .map_err(|error| Refusal::transient(&error.to_string()))?;
+        let routes = pending.map_or(&applied_routes, |pending| &pending.routes);
         let mut without_install = Vec::new();
         let mut with_install = Vec::new();
         let deadline = tokio::time::Instant::now() + super::plan::ADMISSION_DEADLINE;
@@ -349,8 +378,9 @@ impl Runner {
                     .find(|reg| reg.module_id == module)
                     .map(|reg| &reg.names),
             };
-            if names.is_some_and(|names| replace_compatible(&mut definitions, names, &answer.tools))
-            {
+            if names.is_some_and(|names| {
+                replace_compatible(&mut definitions, names, &answer.tools, routes)
+            }) {
                 with_install.push((module, answer.catalog_digest));
             } else {
                 without_install.push((module, answer.catalog_digest));
@@ -492,10 +522,20 @@ mod tests {
             tool("added", Some((3, 1, 0))),
             tool("another_provider", Some((3, 2, 0))),
         ];
-        assert!(replace_compatible(&mut definitions, &names, &fresh));
+        assert!(replace_compatible(
+            &mut definitions,
+            &names,
+            &fresh,
+            &Default::default()
+        ));
         assert_eq!(definitions[..2], json(&fresh[..2]));
         assert_eq!(definitions[2..], json(&original[2..]));
-        assert!(!replace_compatible(&mut definitions, &names, &fresh));
+        assert!(!replace_compatible(
+            &mut definitions,
+            &names,
+            &fresh,
+            &Default::default()
+        ));
     }
 
     #[tokio::test]

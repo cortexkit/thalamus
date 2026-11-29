@@ -348,6 +348,7 @@ mod tests {
 
     fn record(key: &str, call: &str) -> ToolCallRecord {
         ToolCallRecord {
+            tool_route: None,
             call_key: key.into(),
             tool_call_id: call.into(),
             incarnation: "run-1".into(),

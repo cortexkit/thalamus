@@ -617,7 +617,13 @@ impl Runner {
                 let id = block["id"].as_str().unwrap_or_default();
                 let name = block["name"].as_str().unwrap_or_default();
                 let keyed = keys.pi(&index, message, id)?;
+                let route = keyed
+                    .as_ref()
+                    .map(|keyed| keys.pi_route_of(tx, keyed))
+                    .transpose()?
+                    .flatten();
                 let dispatched_to = match &keyed {
+                    _ if route.is_some() => route.as_ref().map(|(provider, _)| provider.clone()),
                     Some(keyed) => super::call_identity::dispatch_of(tx, keyed, id, true)?
                         .map(|(module, _)| module),
                     None => None,
@@ -644,6 +650,12 @@ impl Runner {
                     call.result_ordinal = Some(*at);
                 }
                 call.dispatched_to = dispatched_to;
+                if let Some((_, choice)) = route {
+                    call.tool_route = choice.remote().cloned();
+                    if let Some(args) = call.args.as_object_mut() {
+                        args.remove(&choice.selected.argument);
+                    }
+                }
                 call.call_key = keyed.map(|keyed| keyed.key);
                 calls.push(call);
             }
@@ -655,6 +667,13 @@ impl Runner {
                     call.dispatched_to =
                         super::call_identity::dispatch_of(tx, &keyed, &call.tool_call_id, true)?
                             .map(|(module, _)| module);
+                    if let Some((provider, choice)) = keys.pi_route_of(tx, &keyed)? {
+                        call.dispatched_to = Some(provider);
+                        call.tool_route = choice.remote().cloned();
+                        if let Some(args) = call.args.as_object_mut() {
+                            args.remove(&choice.selected.argument);
+                        }
+                    }
                     call.call_key = Some(keyed.key);
                 }
                 calls.push(call);
@@ -820,8 +839,16 @@ impl Runner {
             let live = self.store.snapshot(&session_ref, |tx| {
                 unstored_live_calls(tx, &session.lineage, &run.run_id)
             })?;
-            for (_, mut call) in live {
+            for (mid, mut call) in live {
                 call.dispatched_to = dispatched_to(&call.name, &session.registrations);
+                let key = format!("{mid}/{}", call.tool_call_id);
+                if self
+                    .store
+                    .snapshot(&session_ref, |tx| tx.dispatched_route(&key))?
+                    .is_some()
+                {
+                    call.call_key = Some(key);
+                }
                 run.calls.push(call);
             }
         }
@@ -832,7 +859,7 @@ impl Runner {
         // changed, the whole page is refused `served_bytes_changed`, naming the first one
         // in page order: never a partial page, never a call with missing arguments. A
         // record from an older build that has no part id gets it the same way.
-        let (places, cut_calls) = self.store.snapshot(&session_ref, |tx| {
+        let (places, cut_calls, routes) = self.store.snapshot(&session_ref, |tx| {
             let places = if rebuilt {
                 Vec::new()
             } else {
@@ -844,7 +871,22 @@ impl Runner {
                     cut_calls.insert((ordinal, id), cause);
                 }
             }
-            Ok((places, cut_calls))
+            let mut routes = BTreeMap::new();
+            for (index, call) in run.calls.iter().enumerate().skip(start).take(limit) {
+                let own = places
+                    .get(index)
+                    .map(|(mid, _)| format!("{mid}/{}", call.tool_call_id));
+                for key in call.call_key.iter().chain(&own) {
+                    if let Some(record) = tx.tool_call_record(key)? {
+                        if let Some(choice) = record.tool_route {
+                            let provider = tx.call_dispatch(key)?.map(|(module, _)| module);
+                            routes.insert(index, (provider, choice));
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok((places, cut_calls, routes))
         })?;
         let page = start..(start + limit).min(run.calls.len());
         let wanted: Vec<&str> = page
@@ -891,10 +933,20 @@ impl Runner {
                     None => {}
                 }
             }
+            if let Some((provider, choice)) = routes.get(&index) {
+                call.dispatched_to.clone_from(provider);
+                if provider.is_some() {
+                    call.tool_route = choice.remote().cloned();
+                    if let Some(args) = call.args.as_object_mut() {
+                        args.remove(&choice.selected.argument);
+                    }
+                }
+            }
             let reason = cut_calls.get(&(call.ordinal, call.tool_call_id.clone()));
             if reason.is_some() {
                 call.outcome = outcomes::NOT_EXECUTED.to_owned();
                 call.dispatched_to = None;
+                call.tool_route = None;
             }
             let reason = reason.filter(|cause| cause.as_str() == super::cut_steps::INCOMPLETE);
             let size = serde_json::to_vec(&call).expect("call is JSON").len()

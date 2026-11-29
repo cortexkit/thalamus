@@ -26,6 +26,7 @@ use crate::native_tools::{
 use cortexkit_role_llm_runner::{
     baseline::{AbsentItem, Baseline, BaselineItem},
     errors,
+    tool_routes::{self, ToolRoutes},
 };
 use cortexkit_role_tool_provider::catalog::{composition_digest, CatalogRequest, SystemTextItem};
 use serde_json::{json, Map, Value};
@@ -86,6 +87,7 @@ pub struct PlanItem {
     pub params: Map<String, Value>,
     pub optional: bool,
     pub output_refs: bool,
+    pub routes: Option<ToolRoutes>,
 }
 
 /// A decoded plan that passed every check admission can make without a provider.
@@ -122,6 +124,7 @@ pub struct Admitted {
     pub tools: Vec<(String, Vec<String>)>,
     /// Definitions from the same fetch that supplied the frozen baseline.
     pub tool_definitions: Vec<Value>,
+    pub(crate) routes: crate::native_tools::tool_routes::OfferedRoutes,
     /// SHA-256 over the JCS bytes of `tool_definitions`: what the host registers. A
     /// provider's catalog digest may move with the plan's composition while every
     /// definition stays the same, so a plan change compares this instead.
@@ -168,7 +171,7 @@ fn items(
             !matches!(
                 k.as_str(),
                 "provider" | "preset" | "params" | "optional" | "output_refs"
-            )
+            ) && !(list == "tool_items" && k.as_str() == "routes")
         }) {
             return Err(invalid(format!("{at}.{name}")));
         }
@@ -206,6 +209,11 @@ fn items(
                 .get("output_refs")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            routes: object
+                .get("routes")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|_| invalid(tool_routes::field(index)))?,
         });
     }
     Ok(out)
@@ -364,7 +372,13 @@ impl PlanSpec {
         groups: &[&str],
         cache_policy: bool,
     ) -> Result<Self, Refusal> {
-        check_output_refs(&Value::Object(plan.clone()), groups)?;
+        let plan_value = Value::Object(plan.clone());
+        check_output_refs(&plan_value, groups)?;
+        tool_routes::check_plan(
+            &plan_value,
+            groups.contains(&cortexkit_role_llm_runner::capabilities::TOOL_ROUTES),
+        )
+        .map_err(invalid)?;
         const MEMBERS: &[&str] = &[
             "tool_items",
             "system_text_items",
@@ -573,6 +587,7 @@ pub(super) async fn fetch_with_refetch(
     };
     let mut tools: Vec<(String, Vec<String>)> = Vec::new();
     let mut tool_definitions = Vec::new();
+    let mut routes = crate::native_tools::tool_routes::OfferedRoutes::new();
     let mut tool_catalogs = Vec::new();
     let mut reference_slots = super::output_refs::Catalog::new();
     let mut items = Vec::new();
@@ -583,7 +598,7 @@ pub(super) async fn fetch_with_refetch(
     let mut command_providers: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // System text answered in its provider's tool fetch, by the text item's index.
     let mut combined = BTreeMap::new();
-    for item in &plan.tool_items {
+    for (index, item) in plan.tool_items.iter().enumerate() {
         if !modules.contains(&item.provider) {
             return Err(fetch_unavailable(&item.provider, "unknown_module", None));
         }
@@ -639,7 +654,36 @@ pub(super) async fn fetch_with_refetch(
         }
         let answer = fetched.catalog;
         for tool in &answer.tools {
-            tool_definitions.push(serde_json::to_value(tool).map_err(|_| invalid("tools"))?);
+            let mut definition = serde_json::to_value(tool).map_err(|_| invalid("tools"))?;
+            // The provider's mark controls admission; it is not part of the host surface.
+            definition
+                .as_object_mut()
+                .expect("a catalog tool is an object")
+                .remove("remote");
+            if let Some(route) = item.routes.as_ref().filter(|route| route.offered(tool)) {
+                route
+                    .check_schema(&tool.input_schema, index)
+                    .map_err(invalid)?;
+                if !tool.input_schema.is_object()
+                    || tool
+                        .input_schema
+                        .get("properties")
+                        .is_some_and(|value| !value.is_object())
+                {
+                    return Err(invalid("tools"));
+                }
+                definition["input_schema"] = route.offer(&tool.input_schema);
+                routes.insert(
+                    tool.name.clone(),
+                    crate::native_tools::tool_routes::OfferedRoute {
+                        routes: route.clone(),
+                        late_results: answer.declares(
+                            cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS,
+                        ),
+                    },
+                );
+            }
+            tool_definitions.push(definition);
         }
         if item.output_refs {
             for tool in &answer.tools {
@@ -845,6 +889,7 @@ pub(super) async fn fetch_with_refetch(
         tools_digest: composition_digest(&Value::Array(tool_definitions.clone()))
             .map_err(|_| invalid("tools"))?,
         tool_definitions,
+        routes,
         baseline,
         rich_ui,
         rich_ui_answers,

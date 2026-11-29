@@ -302,6 +302,7 @@ impl Runner {
                     super::session_change::HOST_TOOLS.into(),
                     json!(admitted.tool_definitions),
                 );
+                crate::native_tools::tool_routes::freeze(&mut frozen, &admitted.routes);
                 let tools_digest = admitted.tools_digest.clone();
                 // Core records the attach's model and repeats it on every send.
                 frozen.insert("model".into(), request.recorded_model());

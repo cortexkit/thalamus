@@ -133,17 +133,32 @@ pub(crate) fn index_of<'a>(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CallKeys {
     session: String,
+    /// A hosted Pi worker may have its own journal id under the runner's session name.
+    pi_journal_session: Option<String>,
     imports: Vec<ImportedCalls>,
 }
 
 impl CallKeys {
     pub(crate) fn of(session: &SessionRecord) -> Self {
-        Self::new(session.session.clone(), session.imported_calls.clone())
+        let mut keys = Self::new(session.session.clone(), session.imported_calls.clone());
+        if let Some(store::harness_content::ContentLocator::Pi {
+            session: journal, ..
+        }) = &session.content
+        {
+            if journal != &session.session {
+                keys.pi_journal_session = Some(journal.clone());
+            }
+        }
+        keys
     }
 
     /// The keys of host session `session`, which imported `imports`.
     pub(crate) fn new(session: String, imports: Vec<ImportedCalls>) -> Self {
-        Self { session, imports }
+        Self {
+            session,
+            imports,
+            pi_journal_session: None,
+        }
     }
 
     /// The keys of a session that imported no calls, whose host session id is `session`.
@@ -151,6 +166,7 @@ impl CallKeys {
     pub(crate) fn native(session: &str) -> Self {
         Self {
             session: session.into(),
+            pi_journal_session: None,
             imports: Vec::new(),
         }
     }
@@ -182,6 +198,24 @@ impl CallKeys {
     ) -> rusqlite::Result<Keyed> {
         let own = format!("{}/{mid}/{call}", self.session);
         self.served(index, mid, own, || pi_imported_key(mid, call))
+    }
+
+    pub(super) fn pi_route_of(
+        &self,
+        tx: &store::Tx<'_>,
+        keyed: &Keyed,
+    ) -> rusqlite::Result<Option<(String, crate::native_tools::tool_routes::RecordedRoute)>> {
+        let found = route_of(tx, keyed)?;
+        // Pi's extension keys the dispatch with the journal's session id. Only look up
+        // the new optional route fact under that id; keep serving the existing call key.
+        if let (None, Some(journal), Some(suffix)) = (
+            &found,
+            &self.pi_journal_session,
+            keyed.own.strip_prefix(&self.session),
+        ) {
+            return tx.dispatched_route(&format!("{journal}{suffix}"));
+        }
+        Ok(found)
     }
 
     /// The served key of a call this module keys `own` in message `mid` on a harness whose
@@ -302,6 +336,17 @@ pub(crate) fn dispatch_of(
     Ok(None)
 }
 
+pub(super) fn route_of(
+    tx: &store::Tx<'_>,
+    keyed: &Keyed,
+) -> rusqlite::Result<Option<(String, crate::native_tools::tool_routes::RecordedRoute)>> {
+    let route = tx.dispatched_route(&keyed.key)?;
+    if route.is_none() && keyed.key != keyed.own {
+        return tx.dispatched_route(&keyed.own);
+    }
+    Ok(route)
+}
+
 pub(super) fn attribution_for_entry(
     tx: &store::Tx<'_>,
     keys: &CallKeys,
@@ -323,6 +368,12 @@ pub(super) fn attribution_for_entry(
             .map(|id| {
                 let keyed = keys.claude_code(&index_of(tx), mid, id)?;
                 let mut call = ToolCallAttribution::new(id);
+                if let Some((provider, choice)) = route_of(tx, &keyed)? {
+                    call.tool_route = choice.remote().cloned();
+                    if call.tool_route.is_some() {
+                        call.dispatched_to = Some(provider);
+                    }
+                }
                 call.call_key = Some(keyed.key);
                 call.call_carrier = keyed.carrier;
                 Ok(call)
@@ -353,6 +404,13 @@ pub(super) fn attribution(
                         // runner still holds as running has no answer yet.
                         call.indeterminate = tx.live_tool(mid, &id)?.is_some();
                     }
+                    if let Some((provider, choice)) = keys.pi_route_of(tx, &keyed)? {
+                        if let Some(route) = choice.remote() {
+                            call.dispatched_to = Some(provider);
+                            call.tool_route = Some(route.clone());
+                            call.indeterminate = tx.live_tool(mid, &id)?.is_some();
+                        }
+                    }
                     call.call_key = Some(keyed.key);
                     call.call_carrier = keyed.carrier;
                 }
@@ -371,6 +429,8 @@ pub(super) fn attribution(
                         call.dispatched_to = Some(module);
                         call.indeterminate = item["state"]["status"] == "running";
                     }
+                    call.tool_route =
+                        route_of(tx, &keyed)?.and_then(|(_, choice)| choice.remote().cloned());
                     call.call_key = Some(keyed.key);
                     call.call_carrier = keyed.carrier;
                 }

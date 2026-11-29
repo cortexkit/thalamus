@@ -10,6 +10,55 @@ async fn test_rig() -> Rig {
     rig_with_commit("012345678".into()).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_tool_routes_reach_the_model() {
+    let rig = test_rig().await;
+    let provider = open_tests::provider(&rig.f);
+    let (hosted, owner) = super::on_demand::start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let mut plan = open_tests::head_plan(false, false, false);
+    provider.routed_tool(&mut plan, "aft", "bash", &["shell.exec/v1"]);
+    let (_, result) = completed(
+        &runner,
+        &owner,
+        json!({
+            "send_id":"routed", "prompt":"ROUTED_TOOL_TURN", "plan":plan,
+            "model":{"provider":MODEL,"model":MODEL}
+        }),
+    )
+    .await;
+    provider.assert_routed_tool_call("bash", json!({"command":"printf PROBE_TOOL"}));
+    rig.requested("Ran on workstation.").await;
+    let requests = open_tests::captures(rig.mock.1);
+    assert!(
+        requests.iter().any(|request| request["body"]["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|tool| {
+                tool["function"]["name"] == "bash"
+                    && tool["function"]["parameters"]["properties"]["machine"]
+                        == json!({"type":"string","description":"Computer to run on"})
+            })),
+        "{requests:?}"
+    );
+    let calls = call(
+        &runner,
+        &owner,
+        "run.tool_calls",
+        json!({"run_id":result["run_id"]}),
+    )
+    .await;
+    assert_eq!(
+        calls["calls"][0]["tool_route"]["value"], "workstation",
+        "{calls}"
+    );
+    let describe = call(&runner, &owner, "role.describe", json!({})).await;
+    crate::runner::test_fakes::record_tool_routes_sample("role-describe-pi.json", &describe);
+    hosted.shutdown().await;
+}
+
 async fn call(runner: &Runner, caller: &Binding, method: &str, params: Value) -> Value {
     open_tests::call_as(runner, caller, method, params)
         .await

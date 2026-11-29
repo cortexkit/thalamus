@@ -345,6 +345,7 @@ pub const OPS: &[&str] = &[
 /// checks at attach. Reads serve the apps and Magic Context; run and send status let
 /// any owner follow a turn.
 pub const GROUPS_PI: &[&str] = &[
+    groups::TOOL_ROUTES,
     // Plan notes on Pi go out through anthropic-auth, which places them in the request
     // it signs (pi-extension/thalamus/head/plan-notes.ts hands them over).
     groups::PLAN_NOTES,
@@ -620,6 +621,7 @@ pub const OPS_PI: &[&str] = &[
 /// shape or need plugin behaviour OpenCode 2's plugin doesn't have yet, so they aren't
 /// declared.
 pub const GROUPS_OPENCODE2: &[&str] = &[
+    groups::TOOL_ROUTES,
     groups::SESSION_RETENTION,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
@@ -839,6 +841,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
 /// grant is served on `session.head` (`head_sender`); its named readers are admitted to
 /// reads (`app_readers`).
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
+    groups::TOOL_ROUTES,
     groups::SESSION_RETENTION,
     groups::SEND_IDS,
     groups::CALL_YIELD,

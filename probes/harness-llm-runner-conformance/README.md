@@ -10,7 +10,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.10.2`) and consumes
+production workspace (`cortexkit-role-llm-runner = 0.10.4`) and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.
@@ -104,7 +104,8 @@ attests as `conformance-compaction`, as the session's compaction provider would 
 
 ## Output bounds and cut tool arguments
 
-For llm-runner 0.10.2 §§9.3.1 and 14.7, run the selected host with:
+To check that cut tool arguments never run and output caps end the step
+(llm-runner §§9.3.1 and 14.7), run the selected host with:
 
 ```sh
 KIT_CASES=cut_call_not_run,three_cut_steps_end_run,runner_enforced_cap,finish_reason_output_cap,finish_reason_provider_limit,max_output_tokens_caps_response \
@@ -205,8 +206,20 @@ env -u KIT_FORK_TOOLS KIT_HOST=opencode2 KIT_CASES=fork_tools_undeclared \
 Expect `FILTERED_KIT_RESULT passed` and `FILTERED_KIT_CASES_EXECUTED 6` (enabled)
 or `1` (unset). Check that every `FILTERED_KIT_CASE_RESULT` names a selected case
 and has outcome `PASS`: the executed counter also includes N/A outcomes. The
-separate `fork_tools_routed_call_refused` case is N/A, not a pass, because this
-runner does not declare `tool_routes` or admit routed tool items.
+separate `fork_tools_routed_call_refused` case is N/A, not a pass: the fork
+adapter does not install a routed tool item on the parent of a fork.
+
+## Tool routes
+
+The route fixture marks `conformance_echo` as remotely runnable, supplies its
+unaugmented schema and pin, and registers a second provider in the session's
+scope. The kit reads the augmented schema at the model boundary and the
+provider id and raw arguments at the dispatch boundary.
+
+```sh
+KIT_CASES=tool_routes_admission_refusals,tool_routes_offered_definition,tool_routes_strips_argument \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
 
 ## Claude Code
 
@@ -361,7 +374,7 @@ OpenCode or daemon:
 
 ## Status
 
-This probe uses the kit version pinned in `Cargo.toml` (0.18.4). Run the pinned suite
+This probe uses the kit version pinned in `Cargo.toml` (0.18.6). Run the pinned suite
 against the named host before quoting a result.
 
 The workspace's own checks:

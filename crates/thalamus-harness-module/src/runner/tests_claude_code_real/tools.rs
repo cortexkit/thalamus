@@ -10,6 +10,66 @@ use crate::claude_code::host::{FAILED_RELAUNCHES, STALE_LISTS, SUPPRESSED_RELIST
 use cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
 use serde_json::{json, Value};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_tool_routes_reach_the_model() {
+    let rig = Rig::start_with("real-claude-code-tool-routes", None, &json!({
+        "cc-routes":[
+            {"text":"Calling echo", "tools":[{"name":"mcp__thalamus__echo","input":{"text":"hi","machine":"workstation"}}]},
+            {"text":"Echo answered."}
+        ]
+    })).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-tool-routes");
+    let mut plan = plan();
+    rig.provider.routed_tool(
+        &mut plan,
+        "prefrontal-core",
+        "echo",
+        &["prefrontal-core:knowhow.read/v1"],
+    );
+    let run_id = rig.start_run(&binding,json!({
+        "prompt":"[[script:cc-routes]] route test", "send_id":"routed", "model":model(), "plan":plan
+    })).await;
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.provider
+        .assert_routed_tool_call("echo", json!({"text":"hi"}));
+    let requests = carrying(&rig, "route test");
+    assert!(
+        requests.iter().any(
+            |request| request["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tool| {
+                    tool["name"] == "echo"
+                        && tool["input_schema"]["properties"]["machine"]
+                            == json!({"type":"string","description":"Computer to run on"})
+                })
+        ),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().any(|request| result_texts(request)
+            .last()
+            .is_some_and(|text| text == "Ran on workstation.")),
+        "{requests:?}"
+    );
+    let calls = rig
+        .call(&binding, "run.tool_calls", json!({"run_id":run_id}))
+        .await;
+    assert_eq!(
+        calls["calls"][0]["tool_route"]["value"], "workstation",
+        "{calls}"
+    );
+    let describe = rig.call(&binding, "role.describe", json!({})).await;
+    crate::runner::test_fakes::record_tool_routes_sample(
+        "role-describe-claude-code.json",
+        &describe,
+    );
+}
+
 /// The stand-in's plans for the tool a change adds: `cc-shout` calls it, then answers.
 fn plans() -> Value {
     json!({
