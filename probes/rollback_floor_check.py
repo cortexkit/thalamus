@@ -135,10 +135,6 @@ def read_store(uri: str) -> tuple[list[tuple[str, int]], int]:
         conn.close()
 
 
-def store_versions(path: str) -> dict[str, int]:
-    return store_state(path)[0]
-
-
 def store_state(path: str) -> tuple[dict[str, int], int]:
     # Read-only URI: the live module holds this store, and the check must not write to it.
     try:

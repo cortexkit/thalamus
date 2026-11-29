@@ -2424,9 +2424,7 @@ dependencies = [
 name = "thalamus-harness-pi"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "broca-owner-only",
- "cortexkit-store",
  "libc",
  "rand 0.8.7",
  "serde",
@@ -2434,7 +2432,6 @@ dependencies = [
  "tempfile",
  "thalamus-harness",
  "tokio",
- "tokio-stream",
 ]
 
 [[package]]
@@ -2581,7 +2578,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

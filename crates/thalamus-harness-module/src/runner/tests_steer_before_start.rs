@@ -71,7 +71,7 @@ async fn a_reserved_steer_follows_the_owners_prompt_that_starts_its_run() {
     f.host.step_proven_landings.store(true, Ordering::SeqCst);
     let reference = idle_session(&f).await;
 
-    // AFT's notice may ride a tool result or join a running turn, never start one: on the
+    // A tool provider's notice may ride a tool result or join a running turn, never start one: on the
     // idle session it waits for the next run.
     let waiting = f
         .call(

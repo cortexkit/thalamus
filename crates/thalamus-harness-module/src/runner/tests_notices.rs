@@ -7,7 +7,7 @@ use super::stand_in::{binding_as, fixture, owner, Fixture};
 use super::*;
 use crate::native_tools::{NoticeSender, NoticeTarget, ProviderNotice};
 
-/// A finished background command's notice, as AFT's template words it.
+/// The tool provider's notice that a background command has finished.
 const COMPLETED: &str = "<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task bgb-1 (exit 0)\n    ok\n</system-reminder>";
 /// A watched line's notice.
 const MATCHED: &str = "<system-reminder>\n[BG BASH NOTIFY]\n- task bgb-2 matched \"ready\" (offset 7):\n      > ready\n</system-reminder>";

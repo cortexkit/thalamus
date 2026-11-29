@@ -1,7 +1,8 @@
 # thalamus-harness-module
 
 `ck-thalamus-harness`, the binary that runs as the `thalamus-harness` module, which
-hosts OpenCode 2 sessions on one shared server, Pi heads and Claude Code sessions. It
+hosts OpenCode 2 sessions on a shared heads server and an optional workers server,
+and also hosts Pi heads and Claude Code sessions. It
 serves `llm-runner/v1` for its sessions, records every delivery in the receipt ledger
 and applies Magic Context, CortexKit's context manager, through the compaction
 contract.

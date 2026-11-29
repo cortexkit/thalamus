@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// A rig whose stand-in tool provider answers AFT's `bash` and `edit`.
+/// A rig whose stand-in tool provider answers `bash` and `edit` calls.
 async fn rig(label: &str) -> Rig {
     let rig = Rig::start(label).await;
     for (tool, text) in [("bash", "PROBE_TOOL"), ("edit", "EDITED notes.txt")] {

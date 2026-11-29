@@ -339,9 +339,9 @@ impl SessionBind {
 }
 
 /// The identity a session's tool and command routes bind with, to every module: the
-/// session's own harness and session id. A module keys a session's state by it (AFT its
-/// background tasks and undo history, Magic Context its notes), and one module serving
-/// several roles sees one session under one identity. A session moved here from another
+/// session's own harness and session id. A module keys state such as background tasks,
+/// undo history, or saved notes by it. A module serving several roles sees one session
+/// under one identity. A session moved here from another
 /// host (an agent's long-lived conversation, imported with its history) keeps its
 /// session id but not its harness, so its routes never look like the old host's copy of
 /// the session, which may still run: a background task's completion must reach the moved

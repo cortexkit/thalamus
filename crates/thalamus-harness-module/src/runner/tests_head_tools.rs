@@ -150,7 +150,7 @@ fn notifying_fixture() -> (Fixture, Arc<Notifying>) {
 /// The fixture's session once its first turn ended, under the worker plan fixture
 /// (`broca-worker.json`, whose `bash` tool `aft` serves) naming `aft` as a sender that may
 /// start a run. Answers the session's reference and the session id its routes bind, which
-/// AFT echoes in a push.
+/// the provider echoes in a push.
 async fn idle_session(f: &Fixture) -> (String, String) {
     let mut plan = super::tests::worker_plan();
     plan["senders"] = json!([{"module": "aft", "idle_start": true}]);

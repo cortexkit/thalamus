@@ -5,23 +5,18 @@ edition = "2021"
 publish = false
 description = "Pi adapter for the harness module: per-session RPC host, JSONL client and runner"
 
-# The host and runner slices are built in parallel, so this manifest already lists
-# everything both need; neither slice edits it.
 [dependencies]
 thalamus-harness = { path = "../thalamus-harness" }
-async-trait = { workspace = true }
 libc = "0.2"
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "sync", "time", "macros", "rt"] }
-tokio-stream = { workspace = true, features = ["sync"] }
 
 [target.'cfg(windows)'.dependencies]
 broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
 
 [dev-dependencies]
 thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }
-cortexkit-store = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

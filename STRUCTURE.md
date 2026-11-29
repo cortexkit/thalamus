@@ -8,7 +8,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | Path | What it holds |
 |---|---|
 | `crates/` | The Rust workspace (below). |
-| `opencode2-plugin/thalamus/` | The plugin the module loads into its shared OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against OpenCode 2.3.0's published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` is the compaction view library built to WebAssembly, which stays JavaScript. |
+| `opencode2-plugin/thalamus/` | The plugin the module loads into each OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against the published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` is the compaction view library built to WebAssembly, which stays JavaScript. |
 | `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.7.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The extension has a lockfile because its tests import Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip the text Claude Code adds to each request. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
@@ -37,7 +37,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `wire.rs`, `wire/`, `health.rs`, `logging.rs` | Daemon handshake and manifest, the control connection's reconnect across an in-place daemon upgrade (`wire/upgrade.rs`), the config gate's settings operations, stream-service wiring, frame loop, health and logs. |
 | `runner.rs`, `runner/` | The llm-runner role: admission, sends, runs, reads, subscriptions, plan changes, retention, forks (`runner/fork*`), session exports (`runner/export.rs`) and stop everything (`runner/stop_all.rs`); `runner/store/` holds its records and the message index. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
-| `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the shared server, the driver that ingests its messages, and the endpoint its plugin calls. |
+| `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the heads and optional workers servers, their message intake drivers, and the endpoints their plugins call. |
 | `holder.rs`, `holder/` | Holders: the process that keeps a host (the OpenCode 2 server, each hosted Pi head) across module restarts, its control protocol, its host-call listener and plugin listener, and the module's attachment to it (`holder/attached.rs`). |
 | `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi's host and attach endpoint, journal intake (`pi_head/open/intake.rs`), and core's plan at listed-head attach. `pi_hosted/on_demand.rs` supervises Pi processes started by a send; `pi_hosted/sessions.rs` chooses their journal paths and prepares the shared agent folder; `pi_hosted/billing.rs` maintains their folder declarations. |
 | `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and on-demand calls through tool providers, with the late-results feed and handed-back call notices. Tool-route pushes are drained and dropped. |
@@ -48,7 +48,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `moved_view.rs`, `moved_rows.rs`, `session_rows.rs`, `move_sessions.rs` | Offline commands that help move a session onto the runner; `install-moved-rows` places a moved session's rows file, which the OpenCode 2 driver takes in instead of listing the session (`opencode2/driver/moved.rs`); `move-sessions` copies sessions another runner hosted into this module's store. |
 | `claude_code.rs`, `claude_code/` | The Claude Code host: one process per session, the session-file reader, the loopback gateway, the MCP tool server, tool names, and the roots file Astrocyte reads. |
 | `vault_relay.rs`, `vault_relay/` | The vault relay for auth plugins inside a host. |
-| `bridge/` | The window transport hosts report their stored messages over (`shim_v4.rs`: the routes the Pi extension calls, and the batch types every host's intake hands the runner), and `shim.rs`: the edit types a view applies to a session's stored messages, which the runner uses (`runner/tool_result.rs`), and the migration of an earlier step protocol's journal, the `harness_shim` chain. The current runner adds no journal rows, but the chain keeps the schema so retention can erase rows an older build wrote and a rollback to such a build still opens the store; `move-sessions` still recognizes those old rows. |
+| `bridge/` | The window transport hosts report their stored messages over (`shim_v4.rs`: the routes the Pi extension calls and the batch types every host's intake hands the runner), and `shim.rs`: the edit types a view applies to stored messages and deletion of earlier step-protocol journal rows. The current runner adds no journal rows; the `thalamus` schema keeps the tables for retention and rollback, and `move-sessions` recognizes their old rows. |
 | `runner/stand_in.rs` | The in-memory OpenCode 2 host the shared runner's unit tests run on. |
 
 `test-vectors/` holds pinned sample sets and the store schema baseline; `tests/`
@@ -66,9 +66,9 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
   runner host-neutral.
 - **Compaction**: contract rules in `neutral/`, their wiring in `runner/compaction.rs`,
   and the host's entry mapping in `neutral/<host>.rs`.
-- **Stored state**: a new migration, never an edit to a shipped one, preferably in a
-  namespace of its own; add it to `cli::chain_versions` and read
-  [data model](docs/data-model.md). The schema baseline test refuses an edited migration.
+- **Stored state**: add the next migration to the owning crate's chain; never edit a
+  shipped migration. The schema baseline test compares the migrated schema with a fresh
+  one. See the [data model](docs/data-model.md#adding-a-migration).
 - **Code that needs no daemon or host**: `thalamus-harness`. Launch and protocol code
   for a host: that host's crate.
 - **A public contract change**: its document in `docs/` and its pinned test together,

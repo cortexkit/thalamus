@@ -35,9 +35,7 @@ opt-level = 3
 [workspace.dependencies]
 # Sibling contract crates are git-rev dependencies pinned to a specific pushed
 # commit, not local relative paths. Relative `../sibling` paths only resolve when
-# the siblings sit adjacent to this repo (dev checkout, CI-with-checkout), and they
-# break in an isolated worktree (a delegated worker's tree is not adjacent to the
-# CortexKit projects dir), which made worktree-based work non-building. A git-rev
+# the siblings sit adjacent to this repo, so they break in an isolated worktree. A git rev
 # fetches the whole sibling workspace and resolves its internal path deps inside the
 # fetched tree, so it is reproducible from any location.
 #

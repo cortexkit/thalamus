@@ -1,6 +1,5 @@
-// The rename from prefrontal-core to prefrontal requires readers to accept both
-// spellings before modules restart so stored principals remain usable. Remove this
-// alias table after the fleet has completed the rename; never rewrite stored identities.
+// Accept both the current and former module IDs so stored principals remain usable.
+// Compare aliases at read time; never rewrite stored identities.
 pub(crate) const PREFRONTAL_IDS: [&str; 2] = ["prefrontal", "prefrontal-core"];
 
 pub(crate) fn same_module(left: &str, right: &str) -> bool {

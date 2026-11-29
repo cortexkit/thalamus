@@ -579,9 +579,9 @@ async fn with_no_run_the_owners_urgent_steer_is_an_ordinary_steer() {
     );
 }
 
-/// What each tool provider of the plan answers `tool.stop_session`: AFT stopped a
-/// background command; prefrontal-core paused a consult and couldn't stop a worker, and
-/// says two more items were left out. Magic Context doesn't serve the op.
+/// How the plan's providers answer `tool.stop_session`: one stopped a background command;
+/// another paused a consult, couldn't stop a worker, and left two items out. The notes
+/// provider doesn't serve the op.
 fn answering(f: &Fixture) {
     f.provider
         .stop_session
@@ -1166,7 +1166,7 @@ pub(super) fn waiting_bash(provider: &FakeProvider) -> Arc<tokio::sync::Semaphor
     gate
 }
 
-/// `plan` with AFT's `bash` tagged `call.yield/v1`, and naming `app` as the sender that
+/// `plan` with `bash` tagged `call.yield/v1`, and naming `app` as the sender that
 /// carries the person's messages (with an app's Stop grant) and `aft` as a sender whose
 /// notices may start a run.
 pub(super) fn yielding(mut plan: Value) -> Value {
@@ -1256,7 +1256,7 @@ pub(super) async fn asked_to_hand_back(
     .await
 }
 
-/// Publish the handed-back call `key`'s terminal result on AFT's late-results feed, under
+/// Publish the handed-back call `key`'s terminal result on the provider's late-results feed, under
 /// the scope its route was opened with, as the provider does once the work finishes. The
 /// custodian is the module this process runs as, which carried the call.
 pub(super) fn finish(provider: &FakeProvider, key: &str, text: &str) {
@@ -1436,7 +1436,7 @@ async fn real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call() {
 }
 
 /// The published shape of a stop-all reply on a real host: the turn ended `cancelled`
-/// first, AFT answered with no items, prefrontal-core passed its paused consult through.
+/// first, the shell provider answered with no items, and the consult provider reported a pause.
 fn check_stop_reply(reply: &Value) {
     assert_eq!(
         reply,
@@ -1516,7 +1516,7 @@ async fn real_opencode2_stop_all_ends_the_turn_and_stops_every_provider() {
 }
 
 /// A real Pi head, adopted by core, whose plan core then changes to one marking `app` as
-/// the person's sender and AFT's `bash` as a tool that can hand back, to apply from the
+/// the person's sender and `bash` as a tool that can hand back, to apply from the
 /// next run.
 async fn pi_head_with_person_plan() -> (
     crate::pi_head::open::tests::Fixture,

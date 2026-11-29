@@ -136,7 +136,7 @@ impl Tx<'_> {
     /// (`Runner::discovers_tools_on`); otherwise nothing is written. The admission has just
     /// read each catalog at `fetched_at_ms`, which counts as that provider's last probe:
     /// discovery reads it again a probe interval later, not at the session's first run end.
-    /// A one-shot session (a worker's or a sidekick's) usually ends within that interval,
+    /// A one-shot session usually ends within that interval,
     /// and its owner removes its scope as it ends. Treating it as never probed made its
     /// first run end queue a probe at about that moment, which the owner then refused.
     pub(crate) fn save_tool_catalogs(

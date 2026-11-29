@@ -25,7 +25,7 @@ the user settings and installed by the corresponding section of the deployment
 
 | Harness | Hosts | Settings and deployment section |
 |---|---|---|
-| `opencode2` | OpenCode 2 sessions, all on one shared OpenCode 2 server that the module starts. | `opencode2` |
+| `opencode2` | OpenCode 2 sessions on the shared heads server by default, with a separate workers server when enabled. Each session stays on its recorded server. | `opencode2` |
 | `pi` | One headless Pi process per session. With `pi.hosted_heads` configured, the module starts both listed heads and sessions from a send. | `pi` |
 | `claude-code` | Claude Code sessions (below). | `claude_code` |
 
@@ -106,7 +106,7 @@ For a Pi head, it also asks Prefrontal core for the head's plan when the head at
    declarations, and freezes the result in the session record. A later send carries
    the same plan or none; a plan change goes through `session.refresh`.
 2. **Handoff.** The runner runs the plan's `pre_user` hooks, records the send, its run
-   and a ledger delivery, and the host posts the prompt to the shared server
+   and a ledger delivery, and the host posts the prompt to the session's server
    (`POST /api/session/{id}/prompt`) under a message id the module chose and recorded
    first. The server starts the first time a session needs it. OpenCode runs the model
    loop.
@@ -338,10 +338,11 @@ unreduced until the provider's first view applies.
 
 The module keeps its state in one SQLite store whose path the daemon gives in its
 `HELLO_ACK`, opened through `cortexkit-store` under the daemon's single-writer lease.
-The store holds many independent migration chains; `--migration-chains` prints them,
-and a test requires a fresh start to record exactly those. Migrations only go forward,
-and a migration that has shipped is never edited: a test starts a store from a
-committed schema baseline and requires the same schema a fresh store gets.
+The main store has three migration chains; `--migration-chains` prints them, and a
+test requires a fresh start to record exactly those. In-place upgrades from the old
+chains require the complete squash-point versions. Migrations only go forward, and a
+migration that has shipped is never edited: a test starts a store from a committed
+schema baseline and requires the same schema a fresh store gets.
 
 Before a build is placed, `probes/rollback_floor_check.py` compares the chains it
 reports with the live store and refuses a build that the rollback build could not
@@ -387,16 +388,18 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 - **Hosts.** A host disabled since the last start is stopped through its holder if
   it was carried across the restart; its runs end `interrupted`/`runner_shutdown`.
    When changed launch settings require a replacement, the carried host drains its current
-   turns first. Other launch changes can wait until the next launch. A host whose per-launch
-   vault relay capability cannot be restored also drains and is replaced, with no relay access
-   while it drains. Placement checks report launches with no capability marker; startup also
-   verifies the saved grant in Claustrum.
-  The OpenCode 2 server starts when a session needs it, or at start when
-  live sessions are recorded, under a holder (`<data>/holders/opencode2.json`): the
-  module reaches it only through the holder's host-call listener and never learns its
-  address or password, and a later module instance adopts the holder. A watcher starts
-  it again once its holder reports its exit and is gone; the ended server's runs then end
-  through the new one, as at a start. A server that has answered no
+   turns first. Other launch changes can wait until the next launch. If the vault relay
+   starts, a host whose per-launch grant cannot be restored also drains and is replaced,
+   with no relay access while it drains. If the relay could not start, a missing grant
+   alone does not trigger replacement. Placement checks report launches with no grant
+   marker; startup also verifies the saved grant in Claustrum.
+  Each OpenCode 2 server has its own holder (`opencode2` for heads and
+  `opencode2-workers` for workers). The module reaches a server only through its
+  holder's host-call listener and never learns the server's address or password. A
+  later module instance can adopt the holder. The heads server starts when a session
+  needs it or when startup finds recorded live sessions. The workers server starts
+  on demand and stops after two idle minutes, keeping its session store. An unexpected
+  exit ends only the runs of that server. A server that has answered no
   liveness probe for 120 s (at least 8 in a row) is kept and named degraded on health,
   because stopping it ends every session's turn in flight; the operator's remedy is to
   disable the module and enable it again. A hosted Pi that exits is started again after

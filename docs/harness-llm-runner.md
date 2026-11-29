@@ -117,8 +117,9 @@ from real Claude Code 2.1.318 are in
   folder `problem: "workdir_required"`. Only the owner of a plain scope, one that names
   no flow or run, may start a session under it.
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
-  and fetches the plan (below), creates the native session on the shared server and
-  freezes the plan in the session record.
+  and fetches the plan (below), creates the native session and freezes the plan in its
+  record. With `opencode2.worker_server` enabled, new worker sessions use the workers
+  server; otherwise they use the heads server.
 - **OpenCode 2 heads.** `harness.host_start {send_id, plan, model}` (llm-runner §9.5.1),
   a harness operation outside the role's ops that `role.describe` advertises in its
   `extensions`, starts the head for the native session the route is bound to and

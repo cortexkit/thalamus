@@ -147,7 +147,7 @@ pub(crate) mod display_rules;
 pub(crate) mod entries;
 pub(crate) mod entry_codec;
 pub(crate) mod handed_back_calls;
-// Fork answers' records, in a namespace of their own (`runner::fork`).
+// Fork answer records, kept apart from the head's own records.
 pub(crate) mod forks;
 pub(crate) mod harness_content;
 pub(crate) mod lifetime_numbers;

@@ -79,8 +79,6 @@ cortexkit-role-llm-runner = { workspace = true }
 fusiform-protocol = { workspace = true }
 # Derives Pi and Claude Code step hints' `harness_step_ref` (`runner::step_events`).
 cortexkit-usage-steps = { workspace = true }
-# The previous contract, only to check heads from runners that still serve it while
-# runners move to 0.8 (the app reader's Broca heads).
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 cortexkit-log = { workspace = true }

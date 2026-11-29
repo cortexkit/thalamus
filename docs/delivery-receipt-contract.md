@@ -186,7 +186,7 @@ yet.
 
 ## 8. Schema and moves
 
-The ledger is the `harness_ledger` migration chain (see [data model](data-model.md)).
+The delivery ledger is part of the `thalamus_ledger` migration chain (see [data model](data-model.md)).
 A ledger recorded at a version newer than the binary is refused before it is
 opened: `tests::schema_ahead_is_refused_without_opening_ledger` in
 `thalamus-harness-module`. While a session is frozen for a move to another machine,

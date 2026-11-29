@@ -391,9 +391,8 @@ LOCAL_HOST_BINARY = {
     # is accepted.
     "thalamus-harness-module pi_head::open::tests::intake::real_pi_a_call_closed_without_a_result_is_served_as_an_error_and_can_be_cut",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_session_file_is_rebuilt_exactly_from_its_stream",
-    # A plan offering apply_patch and write but no edit, as the AFT tool provider's catalog
-    # does for GPT models, is admitted on a GPT model id, and its apply_patch call runs in
-    # the module with no permission prompt and its result reaching the model.
+    # A GPT session admits a plan offering apply_patch and write but no edit. Its
+    # apply_patch call runs in the module, and the model gets the result without a prompt.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
      "thalamus-harness-module runner::tests_opencode2_real::auth_plugins::real_opencode2_auth_plugins_update_and_rollback_keep_the_server",
@@ -555,7 +554,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_without_key_delivers_waiting_reminders",
     "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_expired_reminder_never_delivered",
     "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_delivered_reminder_is_not_replaced",
-    # A waiting AFT notice reserved for the run an owner's queued prompt starts goes to the
+    # A waiting tool notice reserved for the run an owner's queued prompt starts goes to the
     # server after that prompt, so the turn starts on the prompt and the run is active.
     "thalamus-harness-module runner::tests_opencode2_real::steer_before_start::real_opencode2_run_started_behind_a_waiting_steer_is_active_while_its_turn_runs",
     # The same server with a stand-in for the Anthropic auth plugin: turn notes fall

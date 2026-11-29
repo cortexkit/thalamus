@@ -442,12 +442,9 @@ async fn macos_disable_after_recovered_crash_seals_active_turn_before_stopping_h
 /// separate barrier uses an owned earlier identity: stopping both real actors did
 /// not keep them alive across module-only SIGKILL, even when the daemon preserved
 /// the module's process group across replacement.
-/// The measured supervisor PID 555 (kernel start 1794422243:892468) and Claude
-/// PID 556 (kernel start 1794422243:896807) were stopped (T) at the cut, sleeping
-/// (S) 55 ms later, and absent 603 ms later; the same daemon and process group 532
-/// survived. The test's SIGCONT-on-drop pause
-/// guards lived in the parent test future past replacement, not in the killed
-/// module. Neither the daemon's crash-carry path nor the supervisor's module-death
+/// The test's SIGCONT-on-drop pause guards live in the parent test future past
+/// replacement, not in the killed module. Neither the daemon's crash-carry path nor
+/// the supervisor's module-death
 /// handler has an explicit Unix SIGCONT. macOS sends SIGHUP then SIGCONT when a
 /// process group becomes orphaned with stopped members; preserving the process
 /// group alone does not preserve a deliberate SIGSTOP across that transition.

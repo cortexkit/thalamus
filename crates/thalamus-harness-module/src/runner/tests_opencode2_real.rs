@@ -1137,9 +1137,9 @@ async fn real_opencode2_sessions_each_get_their_own_plan_tools() {
     rig.running.shutdown().await;
 }
 
-/// A plan that offers `apply_patch` and `write` but no `edit`, as the AFT tool provider's
-/// catalog does for GPT models, is admitted, and the model's `apply_patch` call runs in the
-/// module. The session runs on a GPT model id: OpenCode 2.2.3's patch plugin
+/// A plan that offers `apply_patch` and `write` but no `edit` is admitted, and the model's
+/// `apply_patch` call runs in the module. The session runs on a GPT model id: OpenCode
+/// 2.2.3's patch plugin
 /// (`opencode.tool.patch`, removed with the other built-ins) drops a GPT session's `edit`
 /// and `write`, so the plan's `write` staying on offer shows that plugin is gone.
 /// OpenCode asks no permission for the call: the Thalamus plugin answers any permission

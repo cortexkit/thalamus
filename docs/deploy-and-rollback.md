@@ -151,6 +151,11 @@ contacts a holder, opens the store or starts a host. It prints one JSON object w
     exception: when the module recorded the server's launch settings beside its holder
     record, it applies the change to the running server once a trial launch of a
     separate server proves the new configuration loads, and the host is not listed.
+  - If a carried host needs a per-launch vault relay grant and its record lacks the
+    marker, the check can list it in `replaced` with the prefix `drains, then replaced: `
+    instead of keeping it or draining it for another reason. At startup the module can
+    also check saved grants. It does not replace a host for a missing grant if the
+    relay itself could not start.
   - A `flagged` entry without that prefix is a host adopted as it runs: it keeps its
     settings until its next start, and the module names it in its health detail without
     being degraded.

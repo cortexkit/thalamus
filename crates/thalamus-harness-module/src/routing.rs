@@ -52,9 +52,8 @@ enum DaemonRefusal {
     Park,
 }
 
-/// Classifies every refusal code the pinned daemon (subconscious 3c102c3d, the
-/// `[workspace.metadata.subc-test-daemon]` commit) can return for this relay's call: an
-/// unscoped `route.open` to routing's management surface, then one request on it.
+/// Classifies daemon refusals for the relay: an unscoped `route.open` to routing's
+/// management surface, followed by one request on that route.
 ///
 /// | Code | When the daemon returns it | Class |
 /// |---|---|---|

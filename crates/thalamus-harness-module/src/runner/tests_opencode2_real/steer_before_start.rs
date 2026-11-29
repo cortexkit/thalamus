@@ -1,4 +1,4 @@
-//! A run started behind a steer that waited for it, on the real host. AFT's notice waits
+//! A run started behind a steer that waited for it, on the real host. A provider's notice waits
 //! on the idle session for the next run; the owner's queued prompt starts that run, and
 //! the notice joins it. The run must read `active` while its turn runs, so its model
 //! requests are answered rather than refused as waiting for the run to start.
@@ -72,7 +72,7 @@ async fn real_opencode2_run_started_behind_a_waiting_steer_is_active_while_its_t
         .await;
     assert_eq!(first["state"], "completed", "{first}");
 
-    // AFT's still-running notice, as AFT sends it: it can't start a run, so it waits.
+    // A notice that a tool is still running can't start a run, so it waits.
     let notice = json!({"prompt": "WAITING_NOTICE", "send_id": "aft:bash-reminder:task:1",
         "notice": true, "delivery": ["tool_result", "steer"],
         "dedupe_key": "aft:bash-task:task", "expires_at_ms": now_ms() + 600_000});

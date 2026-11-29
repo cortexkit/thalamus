@@ -15,15 +15,16 @@ Remove credentials and conversation content from logs and examples.
 
 Thalamus runs on one machine, as the user who runs the subconscious daemon. One
 binary, `ck-thalamus-harness`, runs as one module, `thalamus-harness`, which hosts
-OpenCode 2 sessions on one shared OpenCode 2 server, runs Pi heads headless and hosts
-Claude Code sessions. It handles that user's conversations. The OpenCode 2 server and
-each Pi head run under a holder, the module's own executable started in a hidden mode,
-so they outlive a module restart. Each Claude Code session's process runs under a
+OpenCode 2 sessions on a shared heads server and, optionally, a separate workers
+server. It also runs Pi heads headless and hosts Claude Code sessions. It handles
+that user's conversations. Each OpenCode 2 server and Pi head runs under a holder,
+the module's own executable started in a hidden mode, so it outlives a module restart.
+Each Claude Code session's process runs under a
 supervisor the module starts, stays in the module's process group, and is stopped by
-that supervisor when the module dies. Their boundaries are the loopback interface with
-a token on every endpoint, an owner-only socket for the vault relay, the identities the
-daemon attests, and the file permissions of the user's account. Thalamus is not a
-sandbox against a compromised account.
+that supervisor when the module dies. Their boundaries are authenticated loopback
+endpoints, an owner-only socket or named pipe for the vault relay, daemon-attested
+identities, and the user's file permissions. Thalamus is not a sandbox against a
+compromised account.
 
 ### Provider credentials
 
@@ -91,10 +92,10 @@ of its own:
 
 | Endpoint | Caller | Authentication |
 |---|---|---|
-| A holder's control listener, one per OpenCode 2 server or Pi head | Module instances | On each connection the holder sends a fresh nonce, and the module answers with an HMAC-SHA256 of it under the holder's control secret. The secret never crosses the connection. |
+| A holder's control listener, one per OpenCode 2 server or Pi head | Module instances | Version 2 uses fresh nonces from both sides and separate HMAC-SHA256 proofs so the module and holder authenticate each other. Version 1 verifies only the module and is used for records that specify that protocol. The control secret never crosses the connection. |
 | A holder's plugin listener | The OpenCode 2 server's plugin, or a Pi head's extension | A bearer token of 32 random bytes the holder makes when it starts its host, unchanged for the host's life. It reaches the host on an inherited pipe (`THALAMUS_BRIDGE_TOKEN_FD` for OpenCode 2, `THALAMUS_HOLDER_TOKEN_FD` for Pi), never in the environment or a file. A wrong token gets `401 {"error":"unauthorized"}`. The holder passes each request to the attached module instance, which serves only what it hosts: an OpenCode 2 session it does not host gets `{"managed": false}`; a Pi head's opening request must carry that head's launch token, and its other requests must name a session bound to that head. |
-| A holder's host-call listener, for the OpenCode 2 server | Module instances, and the module's offline commands, which only read the server | A bearer token the holder issues to each attached module instance, good for that instance's generation alone, which every request also names. Requests from a displaced generation and tokens the holder never issued are refused before the server sees anything. A reader's token can only read, and ends when the control connection that asked for it closes. |
-| The OpenCode 2 server's own API | Its holder alone | A password the holder makes at each server start, hands the server in its environment and sends as Basic auth. No module instance holds it. |
+| A holder's host-call listener, one per OpenCode 2 server | Module instances, and the module's offline commands, which only read the server | A bearer token the holder issues to each attached module instance, good for that instance's generation alone, which every request also names. Requests from a displaced generation and tokens the holder never issued are refused before the server sees anything. A reader's token can only read, and ends when the control connection that asked for it closes. |
+| Each OpenCode 2 server's own API | Its holder alone | A password the holder makes at each server start, hands the server in its environment and sends as Basic auth. No module instance holds it. |
 | The Claude Code gateway | Claude Code | The request must name a session the module hosts (`x-claude-code-session-id`) and carry that session's launch key (`x-api-key`, or `authorization: Bearer`). Otherwise it gets `401` with an `authentication_error`, and nothing is read from the vault or sent upstream. The gateway also refuses a connection from an address other than loopback. |
 | The Claude Code MCP server (`/mcp`) | Claude Code | Exactly one `x-thalamus-session-token` header holding a session's token, 32 random bytes made when the session is admitted. Anything else, and every request carrying an `Origin` header, gets `403`. |
 
@@ -139,10 +140,11 @@ be signed with hardened runtime and without `get-task-allow`.
 
 ### Hosted programs
 
-The OpenCode 2 server runs with a private home, configuration, data and temporary
-folder. It hosts every OpenCode 2 session in one process, so each plugin it loads,
-an auth plugin included, can act for every session on that server, not only the one
-whose request it handles. Inherited `OPENCODE_*`, `SUBC_*` and `THALAMUS_*` variables and common provider
+Each OpenCode 2 server runs with a private home, configuration, data and temporary
+folder. A plugin, including an auth plugin, can act for every session on its own
+server, not only the one whose request it handles. Both servers use the same module
+identity and can have the same auth plugins; they are not separate credential principals.
+Inherited `OPENCODE_*`, `SUBC_*` and `THALAMUS_*` variables and common provider
 keys are cleared, both OpenCode 2.4.2 project-config switches are pinned, external
 skills are off, and every
 built-in tool is removed, so the model's tools are the plan's, which the module runs
@@ -190,9 +192,9 @@ and the hosted-head records are owner-only
 (`pi_hosted::tests::add_list_and_remove_manage_owner_only_records`). This protects
 against other users, not against processes running as the same user.
 
-Conversation content lives in the hosts' stores: the OpenCode 2 server's database under
-`opencode2-server/` in the module's data folder, each Pi head's session journal, and
-each Claude Code session's journal,
+Conversation content lives in the hosts' stores: the OpenCode 2 databases under
+`opencode2-server/` and `opencode2-worker-server/` in the module's data folder, each
+Pi head's session journal, and each Claude Code session's journal,
 `claude-code/sessions/<id>/config/projects/<project>/<session-id>.jsonl` in the module's
 data folder. The module's own store holds message indexes and digests, uploads,
 compaction views (which include summaries of the conversation) and published event

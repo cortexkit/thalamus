@@ -81,6 +81,7 @@ settings are approved.
 | `payer.declare` | Session declarations, from `claude_code`, `opencode`, `pi`, without repeats. | `["claude_code", "opencode", "pi"]` |
 | `opencode2.enabled`, `pi.enabled`, `claude_code.enabled` | Allow the module to run the host when it is installed. | `true` |
 | `opencode2.fork_tools`, `pi.fork_tools`, `claude_code.fork_tools` | Expose the host's fork tools. | `true` |
+| `opencode2.worker_server` | Place eligible new worker sessions on a separate OpenCode 2 server. | `false` |
 | `opencode2.drain_max_minutes`, `pi.drain_max_minutes` | Minutes to drain a host before replacing it (integer from 0 through 60). | `10` |
 | `pi.sessions_max` | Maximum number of on-demand Pi processes (positive integer). Listed heads do not count. At the limit the supervisor parks the longest-idle eligible process, or refuses the new start as retryable when none can be parked. | `6` |
 | `pi.idle_stop_minutes` | Idle minutes before parking and stopping an on-demand Pi (positive integer). An active run, held message or reservation prevents idling out. The next send starts Pi on the same journal. | `2` |
@@ -93,15 +94,15 @@ which refuses it. Before every stop the daemon sends a drain notice naming its r
 With carrying enabled, a `restart` keeps the held hosts only if it passes the restart
 safety check: the instance the daemon starts next must be able to adopt every held host
 (see [placing a build](deploy-and-rollback.md#32-when-22-answers-restart)). A restart
-that passes leaves the OpenCode 2 server, the hosted Pi heads and their sessions' runs
+that passes leaves the OpenCode 2 servers, the hosted Pi heads and their sessions' runs
 as they are: the module neither seals those runs nor stops those hosts. Only Claude
 Code's active runs end `interrupted`/`runner_shutdown`, and each `claude` is stopped. A
 restart that fails the check, every other reason, an unknown one, and a control
 connection that closes with no notice, end every active run
 `interrupted`/`runner_shutdown` and then stop every host, within 20 seconds of the end
 of the control connection. After sealing the runs, the hosted Pi heads and the shared
-OpenCode 2 server are asked to stop at the same time, so one that does not answer cannot
-use up the other's opportunity to stop. The deadline a drain notice names is not that limit: it is
+OpenCode 2 servers are asked to stop at the same time, so one that does not answer cannot
+use up another's opportunity to stop. The deadline a drain notice names is not that limit: it is
 how long the daemon waits for the module's routes to go quiet before it ends the
 connection. At the next start, a carried host that is now disabled is stopped through
 its holder, ending its runs `interrupted`/`runner_shutdown` and accepting no new sends.
@@ -124,6 +125,12 @@ including an empty list. Otherwise the module uses the providers named by
 `opencode2.hosts.logins`, deduplicated in first-seen order. With neither a list nor any
 login, OpenCode gets no provider override. An explicitly listed provider without a
 matching login stays in the list and is reported as a warning.
+
+`opencode2.worker_server` defaults to `false`. When enabled, a first send with a
+non-head scope stamp can start a new session on the workers server. Explicit
+`harness.host_start` operations still use the heads server. Existing sessions keep
+their recorded server even if the setting is turned off. See the [rollback
+floor](deploy-and-rollback.md#5-roll-back).
 
 User `env` maps cannot set variables that select executable code, that the launcher
 sets or clears, that look like credentials, or that name vault connections or
@@ -189,10 +196,10 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `config.json` | Deployment state (optional); user settings live outside the data folder. |
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |
-| `opencode2-server/`, `hosts/` | The shared server's private state and its process record, which names the server's holder as its owner. |
-| `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the shared server and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log` (the host's output, with its secrets masked, at most 1 MiB per launch), each with `<host id>.holder.log.prev` and `<host id>.host.log.prev`, the previous launch's copy, which each launch replaces. Control secrets live only in Claustrum as `holder.<host id>`, not in this folder. For the shared server only, while an ended server's runs are still to end: `opencode2.ending` (JSON `{"holder", "reason"}`: the ended holder's identity and the reason its runs end with), written before the next server is launched, since that server's holder replaces `opencode2.json`, and removed once those runs have ended; it has no `.json` ending, so no reader takes it for a holder record. It lives outside the store and changes nothing in it. |
+| `opencode2-server/`, `opencode2-worker-server/`, `hosts/` | Private state for the heads and optional workers servers, and their process records, which name their holders as owners. |
+| `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the heads server, `opencode2-workers` for the workers server, and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log` (the host's output, with its secrets masked, at most 1 MiB per launch), each with `<host id>.holder.log.prev` and `<host id>.host.log.prev`, the previous launch's copy, which each launch replaces. Control secrets live only in Claustrum as `holder.<host id>`, not in this folder. For each OpenCode 2 server, `<host id>.ending` records the ended holder's identity and the reason its runs end with. It is written before replacing that holder's record and removed once its runs have ended; it has no `.json` ending, so no reader takes it for a holder record. It lives outside the store and changes nothing in it. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
-| `vault-relay/` | Owner-only: `relay.sock`, the relay's socket, at the same path on every start. The token lives in Claustrum as `vault-relay.token`: reused while any holder record is not proven Gone (by pid and start time), replaced once every record is Gone or there are none. |
+| `vault-relay/` | On Unix, the owner-only directory for `relay.sock`; Windows uses a named pipe instead. The relay issues per-launch tokens. Claustrum keeps a held host's token hash and plugin allowlist so the host can keep using the relay after a module restart. |
 | `claude-code/roots.json` | Claude Code billing roots, including the runner's `owner_session` name from the build that sends request-id step keys; see [Claude Code notes](harness-llm-runner.md#claude-code-notes). |
 | `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
 | `moved-views/` | First views placed by `install-moved-view`. |

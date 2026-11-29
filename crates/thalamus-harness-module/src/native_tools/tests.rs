@@ -143,7 +143,7 @@ impl Provider for FakeAft {
                 {
                     (
                         FrameType::Error,
-                        json!({"code":"invalid_request","message":"scoped AFT call must name catalog preset"}),
+                        json!({"code":"invalid_request","message":"scoped tool call must name catalog preset"}),
                     )
                 } else if state == 1 {
                     (
@@ -194,7 +194,7 @@ impl Provider for FakeAft {
                 }
                 if body["name"] == "bash" && state == 5 {
                     // A finished background command, reported for the session the route
-                    // was bound for, as AFT echoes it, under a task named for the command.
+                    // was bound for, as the provider echoes it, under a task named for the command.
                     let task = format!(
                         "task-{}",
                         body["arguments"]["command"].as_str().unwrap_or("fake")
@@ -225,7 +225,7 @@ pub(crate) fn catalog(budget_ms: u64) -> Value {
     let tools: Vec<_> = ["read", "edit", "write", "bash", "apply_patch", "outline"].into_iter().map(|name| {
         let props = if name == "bash" { json!({"command":{"type":"string"},"description":{"type":"string"}}) } else { json!({"filePath":{"type":"string"}}) };
         let tag = match name { "read" => "code.read/v1", "edit" | "write" | "apply_patch" => "code.edit/v1", "bash" => "shell.exec/v1", _ => "code.outline/v1" };
-        json!({"name":name,"description":format!("AFT OWNER {name}"),"semantics":1,"schema_digest":"a".repeat(64),"capabilities":[tag],
+        json!({"name":name,"description":format!("Owner tool {name}"),"semantics":1,"schema_digest":"a".repeat(64),"capabilities":[tag],
             "input_schema":{"type":"object","properties":props,"additionalProperties":false},
             "reply":{"max_ms":budget_ms}})
     }).collect();

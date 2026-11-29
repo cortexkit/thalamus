@@ -1,8 +1,8 @@
 //! What many worker-shaped sessions at once cost the shared OpenCode 2 server. Each
 //! session runs one capped turn of six `bash` steps and an answer (`LOAD_TURN` in the
-//! stand-in model), every session in its own project folder, as workers and sidekicks
-//! run. The test prints, for each session count, the server's CPU time, how long the
-//! turns took and what the runner asked the server; it asserts only that every turn
+//! stand-in model), each in its own project folder. For each session count, the test
+//! prints the server's CPU time, how long the turns took and what the runner asked
+//! the server; it asserts only that every turn
 //! completed. `THALAMUS_LOAD_SESSIONS` lists the counts, comma-separated.
 use super::*;
 
@@ -13,7 +13,7 @@ fn cpu_ms(pid: u32) -> u64 {
     let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
     // utime and stime are fields 14 and 15 of the whole line, 12 and 13 after the name.
     let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
-    // The Linux build server counts 100 clock ticks a second.
+    // This measurement assumes 100 clock ticks a second.
     ticks * 10
 }
 

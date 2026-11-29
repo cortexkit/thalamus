@@ -19,7 +19,7 @@ pub(crate) fn image_input() -> Value {
     input
 }
 
-/// The hosted plans expose AFT's `read`, not the host's built-in. The stand-in provider
+/// The hosted plans expose the provider's `read`, not the host's built-in. The stand-in provider
 /// returns the PNG file in the same image block that the real provider sends.
 pub(crate) fn plan(provider: &FakeProvider) -> (Value, Vec<u8>) {
     let plan = read_tool::plan(provider);

@@ -397,13 +397,10 @@ Unknown keys and invisible callers receive exactly the same refusal:
 Only a visible caller naming a known key with the wrong event name receives
 `event_name_mismatch`, message `event_name mismatch: expected <stored>, got <given>`.
 
-Canonical bodies and their visibility metadata live in the existing leased SQLite database,
-under migration namespace `harness_events`, version 1. Retention is bounded by seven days from
-local retention and by 10,000 bodies; oldest retained rows are pruned first, including
-unpublished rows. Maintenance runs on the publisher worker and on retrieval. The namespace
-is independent of `harness_ledger`: an older build ignores it rather than interpreting its
-version as a raised ledger floor. The compatibility test opens the unchanged ledger code
-after applying the event migration.
+Canonical bodies and their visibility metadata live in the leased SQLite database, in
+tables part of the `thalamus` migration chain (see [data model](data-model.md)). Retention
+is bounded by seven days and by 10,000 bodies; oldest retained rows are pruned first,
+including unpublished rows. Maintenance runs on the publisher worker and on retrieval.
 
 ### Private-bus smoke test
 

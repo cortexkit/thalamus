@@ -236,7 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )?)?;
             json!({"result":{"plan":plan,"scope":{"selector":{"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"not-carrier","scope_epoch":1}}}})
         } else if body["name"] == "tool.catalog" {
-            json!({"generation":"fixture","catalog_digest":"fixture","tools":[{"name":"read","description":"Private fake AFT read","input_schema":{"type":"object","properties":{"filePath":{"type":"string"}}},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":["code.read/v1"]}]})
+            json!({"generation":"fixture","catalog_digest":"fixture","tools":[{"name":"read","description":"Fixture file reader","input_schema":{"type":"object","properties":{"filePath":{"type":"string"}}},"schema_digest":"a".repeat(64),"semantics":1,"capabilities":["code.read/v1"]}]})
         } else if body["name"] == "read" {
             json!({"content":[{"type":"text","text":"SCOPED_OWNER_EXECUTED"}],"isError":false})
         } else if body["op"] == "health.check" {
