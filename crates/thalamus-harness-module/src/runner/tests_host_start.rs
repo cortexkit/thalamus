@@ -72,7 +72,14 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         ("fallback", describe().to_string()),
         ("fallback-all-limits", describe_with(all_limits).to_string()),
     ] {
-        assert_eq!(unversioned(&now), recorded(name), "{name}");
+        let shipping = recorded(name);
+        // The shipping wire fixtures stay pinned; only test builds advertise the group.
+        let expected = if cfg!(feature = "test-support") && !name.starts_with("fallback") {
+            shipping.replace(r#""serves""#, r#""tool_media_refs","serves""#)
+        } else {
+            shipping.to_owned()
+        };
+        assert_eq!(unversioned(&now), expected, "{name}");
     }
 }
 

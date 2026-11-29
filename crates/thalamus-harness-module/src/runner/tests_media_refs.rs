@@ -451,7 +451,7 @@ async fn tool_media_refs_is_admitted_only_by_declaring_session_read_runners() {
         crate::claude_code::HARNESS,
         "opencode",
     ] {
-        let enabled = harness != "opencode";
+        let enabled = cfg!(feature = "test-support") && harness != "opencode";
         assert_eq!(
             declared_host_groups(harness).contains(&groups::TOOL_MEDIA_REFS),
             enabled,
