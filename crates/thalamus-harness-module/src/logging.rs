@@ -28,8 +28,16 @@ pub fn install_for(module_id: &str) -> Option<cortexkit_log::Handle> {
     let result = logs_dir(module_id)
         .ok_or_else(|| "data_home_unavailable".to_owned())
         .and_then(|dir| {
-            cortexkit_log::init(cortexkit_log::Config::in_dir(module_id, dir))
-                .map_err(|_| "logger_init_failed".to_owned())
+            // `init_with_crates` keeps everything `init` does (the global
+            // subscriber, the writer, rotation, the stderr fallback and the
+            // panic hook) and adds the dependency policy below. `layer` plus
+            // `with_crates` would not install the global subscriber that the
+            // module binary relies on.
+            cortexkit_log::init_with_crates(
+                cortexkit_log::Config::in_dir(module_id, dir),
+                crate_policy(),
+            )
+            .map_err(|_| "logger_init_failed".to_owned())
         });
     match result {
         Ok(handle) => Some(handle),
@@ -39,6 +47,37 @@ pub fn install_for(module_id: &str) -> Option<cortexkit_log::Handle> {
             None
         }
     }
+}
+
+/// Every workspace crate whose events this process emits, in Rust spelling.
+/// With a [`cortexkit_log::Crates`] policy these keep the logger names used
+/// without one, instead of being labelled dependencies.
+const OWN_CRATE_NAMES: [&str; 6] = [
+    "thalamus_harness",
+    "thalamus_harness_module",
+    "thalamus_harness_opencode",
+    "thalamus_harness_pi",
+    "thalamus_high_water",
+    "thalamus_host_supervisor",
+];
+
+/// Dependency ceilings for the fleet logger, shared with plexus's bus layer.
+/// Without a crate policy every event whose target contains `::` renders
+/// under the module's own name, so async-nats 0.50.0's connector retry loop
+/// (`expected INFO, got nothing`, `auth callback failed ...`, `max
+/// reconnection attempts reached`) prints as the module's own ERROR lines on
+/// every ck-bus restart. The policy labels dependency events
+/// `<module>.dep.<crate>` instead, caps async-nats at WARN, and drops the
+/// connector module outright; the bus client's own outage WARN still passes.
+/// The tungstenite pair mirrors plexus for websocket transports; no crate in
+/// this tree uses those crates today, and an absent ceiling name costs nothing.
+fn crate_policy() -> cortexkit_log::Crates {
+    cortexkit_log::Crates::new()
+        .own(OWN_CRATE_NAMES)
+        .ceiling("tungstenite", cortexkit_log::LevelFilter::OFF)
+        .ceiling("tokio_tungstenite", cortexkit_log::LevelFilter::OFF)
+        .ceiling("async_nats", cortexkit_log::LevelFilter::WARN)
+        .ceiling("async_nats::connector", cortexkit_log::LevelFilter::OFF)
 }
 
 pub(crate) fn transition(component: &'static str, was_ready: bool, ready: bool) {
@@ -652,5 +691,94 @@ pub(crate) mod tests {
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert_eq!(logged[0].fields["setup_ms"], "12", "{logged:?}");
         assert_eq!(logged[0].fields["ride_ms"], "-", "{logged:?}");
+    }
+
+    /// Async-nats's connector retry ERRORs stay out of the log while the bus
+    /// client's outage WARN and our own INFO lines still pass. Without the
+    /// crate policy the connector line renders under the module's own name
+    /// and lands in the segment, so this fails on the old `init` path.
+    #[test]
+    fn async_nats_connector_retry_lines_stay_out_while_bus_client_warn_passes() {
+        // Synthetic callsites mirror cortexkit-log's own `module_ceilings`
+        // tests: the `tracing` macros always stamp the calling crate's module
+        // path, so only hand-built metadata can stand in for another crate's
+        // events. The metadata pieces come from `tracing`'s own re-exports and
+        // the layer from the existing dev-dependency, so the test adds no
+        // dependency.
+        use tracing::callsite::{DefaultCallsite, Identifier};
+        use tracing::field::FieldSet;
+        use tracing::metadata::Kind;
+        use tracing::{Dispatch, Event, Level, Metadata};
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::{Layer, Registry};
+
+        macro_rules! event_metadata {
+            ($level:ident, $target:literal, $module_path:expr) => {{
+                static CALLSITE: DefaultCallsite = DefaultCallsite::new(&METADATA);
+                static METADATA: Metadata<'static> = Metadata::new(
+                    "test event",
+                    $target,
+                    Level::$level,
+                    None,
+                    None,
+                    $module_path,
+                    FieldSet::new(&[], Identifier(&CALLSITE)),
+                    Kind::EVENT,
+                );
+                &METADATA
+            }};
+        }
+
+        let connector = event_metadata!(
+            ERROR,
+            "async_nats::connector",
+            Some("async_nats::connector")
+        );
+        let outage = event_metadata!(
+            WARN,
+            "cortexkit_bus_client::outage",
+            Some("cortexkit_bus_client::outage")
+        );
+
+        let temp = tempfile::TempDir::new().expect("temp logs dir");
+        let mut config = cortexkit_log::Config::in_dir(crate::MODULE_ID, temp.path());
+        config.spec = Some("info".to_owned());
+        let (layer, handle) = cortexkit_log::layer(config).expect("logger layer");
+        let layer = layer.with_crates(super::crate_policy());
+
+        assert!(
+            <cortexkit_log::LogLayer as Layer<Registry>>::register_callsite(&layer, connector)
+                .is_never(),
+            "connector retries must be filtered"
+        );
+        assert!(
+            <cortexkit_log::LogLayer as Layer<Registry>>::register_callsite(&layer, outage)
+                .is_always()
+        );
+
+        let dispatch = Dispatch::new(Registry::default().with(layer));
+        // Bypass callsite filtering to exercise the ceiling check on the
+        // write path as well.
+        dispatch.event(&Event::new(connector, &connector.fields().value_set(&[])));
+        dispatch.event(&Event::new(outage, &outage.fields().value_set(&[])));
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info!(target: "health", "harness component readiness changed");
+        });
+
+        let contents = std::fs::read_to_string(handle.path()).expect("log segment readable");
+        let lines: Vec<_> = contents.lines().collect();
+        assert_eq!(lines.len(), 2, "{contents}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(" WARN  thalamus-harness.dep.cortexkit-bus-client:")),
+            "{contents}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(" INFO  thalamus-harness.health:")),
+            "{contents}"
+        );
     }
 }
