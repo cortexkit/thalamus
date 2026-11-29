@@ -3761,83 +3761,6 @@ async fn real_opencode2_a_request_after_a_tool_result_goes_out_without_asking() 
     rig.running.shutdown().await;
 }
 
-/// A session whose plan names no compaction provider has no view and no numbers, and its
-/// requests after a tool result go out without asking all the same: the plugin holds its
-/// last request and joins the appended messages to it, as for a session with a view.
-/// Three turns run, the second and third each with a tool call. Only the session's first
-/// request asks the module for a surface, and each request still carries what the plan's
-/// tool returned.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_a_session_without_a_view_goes_out_without_asking_after_a_tool_result() {
-    let recording = crate::opencode2::retry_observation::start().await;
-    let rig = Rig::start_with("real-opencode2-unasked-unplanned", None).await;
-    rig.provider.tool_replies.lock().unwrap().insert(
-        ("aft".into(), "bash".into()),
-        json!({"content": [{"type": "text", "text": "UNPLANNED_STEP_OUTPUT"}]}),
-    );
-    let binding = rig.binding("ses_unaskedplain001");
-    for (n, prompt) in [
-        "A first turn, with no tool.",
-        "EACH_TOOL, then answer.",
-        "EACH_TOOL once more, then answer.",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut send = json!({"prompt": prompt, "send_id": format!("unplanned-{n}")});
-        if n == 0 {
-            send["model"] = model();
-            send["plan"] = plan(&["aft", "prefrontal-core"]);
-        }
-        let status = rig.turn(&binding, send).await;
-        assert_eq!(status["state"], "completed", "{status}");
-    }
-    let requests = rig.captured_messages();
-    assert_eq!(requests.len(), 5, "{requests:?}");
-    for request in &requests[3..] {
-        assert!(
-            request
-                .iter()
-                .any(|message| message.contains("UNPLANNED_STEP_OUTPUT")),
-            "{request:?}"
-        );
-    }
-    let native = native_of(&rig, &binding);
-    let rows = |kind: &str| -> Vec<Value> {
-        recording
-            .rows(&native)
-            .into_iter()
-            .filter(|row| row["kind"] == kind)
-            .collect()
-    };
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-    while rows("step_report").len() < requests.len() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "a render went unreported: {:?}",
-            rows("step_report")
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let asked: Vec<Value> = rows("step_report")
-        .into_iter()
-        .map(|row| row["asked"].clone())
-        .collect();
-    let went_unasked: Vec<bool> = asked
-        .iter()
-        .map(|asked| asked["unasked_at_ms"].is_u64())
-        .collect();
-    assert_eq!(went_unasked, [false, true, true, true, true], "{asked:?}");
-    assert_eq!(asked[0]["must"], "no_facts", "{asked:?}");
-    let surfaces: std::collections::BTreeSet<String> = rows("step_surface")
-        .into_iter()
-        .map(|row| row["newest"].to_string())
-        .collect();
-    assert_eq!(surfaces.len(), 1, "{surfaces:?}");
-    rig.running.shutdown().await;
-}
-
 /// A reply's output reference resolves to the tool output its own request showed the
 /// model under that number (llm-runner `output_refs`). The session's compaction provider
 /// manages it, so its requests show part numbers; the provider reads the tool result's
@@ -4733,9 +4656,9 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
             "the reminder went out apart from the tool result: {messages}"
         );
     }
-    // The send lands when the call is answered, so nothing waits. The request carrying
-    // the result goes out without asking: the plugin holds the session's last request,
-    // and the reminder came with the call's answer, so nothing is left to ask for.
+    // The send lands when the call is answered, so nothing waits; the request carrying
+    // the result still asks, because this session shows no numbers and so has no kept
+    // request to join to.
     let native = native_of(&rig, &binding);
     let asked = || -> Vec<Value> {
         recording
@@ -4754,7 +4677,7 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert_eq!(asked()[1], Value::Null, "{:?}", asked());
+    assert_eq!(asked()[1], "nothing_to_join", "{:?}", asked());
     // The send reads back delivered, and the session holds it as an entry of its own,
     // delivered with the call it rode.
     let again = rig.call(&provider, "session.send", reminder).await;
@@ -16856,13 +16779,11 @@ async fn real_opencode2_a_report_queued_while_the_module_was_away_is_applied_onc
             .contains(&native),
         "the next run's first request went before the queue"
     );
-    // Only the planted refusal: the first run's own reports of requests that went out
-    // without asking can reach the new instance too, each applied once by its own key.
     let applied: Vec<_> = rig
         .runner
         .outbox_applied()
         .into_iter()
-        .filter(|(session, key)| session == &reference && key == &format!("refused/{first}/1/0"))
+        .filter(|(session, key)| session == &reference && key.contains(&first))
         .collect();
     assert_eq!(
         applied.len(),

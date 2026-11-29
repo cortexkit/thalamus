@@ -99,9 +99,7 @@ impl Runner {
 
     /// Why the first model request of the run a prompt starts must ask the module, when
     /// the prompt is admitted: `plan` when a pending plan change has work at this run's
-    /// start ([`Runner::run_start_owes_plan`]), `structured_output` for a run with
-    /// structured output, `effort_change` for a compacted session whose new effort loses
-    /// its cache, or what [`Runner::step_asks`] names except
+    /// start ([`Runner::run_start_owes_plan`]), or what [`Runner::step_asks`] names except
     /// `send`: a send that waits for a tool result has none to ride at a run's start.
     /// `None` when the run starts with nothing to do at its first request, which then
     /// appends the prompt to the session's last request like any other.
@@ -110,15 +108,6 @@ impl Runner {
             Ok(Some(session)) => {
                 if self.run_start_owes_plan(session_ref, &session.change) {
                     return Some("plan");
-                }
-                // A run with structured output adds its own tool or answer schema to the
-                // surface, which the session's last request didn't go out with.
-                match self.structured_run(session_ref) {
-                    Ok(Some(run)) if run.structured_request.is_some() => {
-                        return Some("structured_output")
-                    }
-                    Ok(_) => {}
-                    Err(_) => return Some("unknown"),
                 }
                 // Hosts can skip asking for an unchanged-model request. A new effort
                 // that loses its cache needs the module's ride before it can go out.
@@ -162,12 +151,9 @@ impl Runner {
             return false;
         };
         // A change that only advances the generation can be committed by run-start
-        // bookkeeping if no note needs to be removed, added or replayed, and the run's
-        // first request then goes out unasked. Not a change that adds a compaction
-        // provider: from its first step on the session is compacted, and the provider's
-        // Setup goes out with a step the module answers.
+        // bookkeeping if no note needs to be removed, added or replayed.
         if change.applies_without_reconcile(pending) {
-            return pending.compaction_added.is_some();
+            return false;
         }
         pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
             || super::plan_notes::aged(change, self.now())
@@ -380,37 +366,6 @@ mod tests {
             rig.advance(super::super::plan_notes::PENDING_CEILING_MS);
             assert_eq!(rig.runner.run_start_asks(&rig.key), None, "{policy}");
         }
-    }
-
-    /// A change that adds a compaction provider asks at a run's start even when it
-    /// changes no surface: the step that applies it sends the provider its Setup.
-    #[tokio::test]
-    async fn a_change_adding_a_compaction_provider_asks_at_a_run_start() {
-        let shape = Shape::Opencode2;
-        let (system, tools) = surface();
-        let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
-        rig.index();
-        rig.step(&system, &tools).await;
-        rig.runner
-            .store
-            .write(&rig.key, |tx| {
-                let mut session: SessionRecord = tx.session()?.unwrap();
-                let mut change = pending(cortexkit_role_llm_runner::rungs::ON_PREFIX_REBUILD);
-                change.tools_changed = false;
-                change.system_changed = false;
-                change.removed.clear();
-                change.system_note = None;
-                change.compaction_added = Some(Box::new(
-                    serde_json::from_value(serde_json::json!({
-                        "provider": "magic-context", "preset": "head"}))
-                    .unwrap(),
-                ));
-                session.change.pending = Some(change);
-                session.change.pending_since_ms = Some(rig.runner.now());
-                tx.put_session(&session, 1)
-            })
-            .unwrap();
-        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
     }
 
     /// Even on an unchanged surface the first request asks if it owes the model a

@@ -96,23 +96,11 @@ export type ShortAnswers = "off" | "on";
 // module's own rule (`opencode2::short_answer` in the module), written again here for
 // the stand-in. The plan items after the message the plugin's kept request ends with,
 // when the request renders under the same plan generation, view and epoch, none of
-// those items is edited, and the plugin's counted numbers are the plan's. A session with
-// no compaction plan is answered short under the same plan generation unless its
-// rides-only plan reaches an appended message.
+// those items is edited, and the plugin's counted numbers are the plan's.
 function heldAnswer(held: Record<string, unknown>, surface: Record<string, any>) {
   const differs = (why: string) => ({ same: false as const, why });
   const plan = surface.plan;
-  if (!plan) {
-    if (surface.install === true) return differs("plan_offered");
-    if (held.generation == null || held.generation !== surface.generation) return differs("plan_changed");
-    if (typeof held.through !== "string") return differs("through_not_planned");
-    if (!Array.isArray(held.tail) || held.tail.some((message: any) => typeof message?.mid !== "string")) return differs("tail_edited");
-    const appended = new Set((held.tail as { mid: string }[]).map((message) => message.mid));
-    const rides = surface.ride_plan ?? {};
-    const reached = [...(rides.items ?? []).map((item: any) => item.mid), ...Object.keys(rides.drop ?? {})];
-    if (reached.some((mid: string) => appended.has(mid))) return differs("tail_edited");
-    return { same: true as const, tail: [] };
-  }
+  if (!plan) return differs("no_plan");
   if (surface.install === true) return differs("plan_offered");
   if (held.generation == null || held.generation !== surface.generation) return differs("plan_changed");
   if (held.view === undefined || held.view !== (surface.view_version ?? null)) return differs("view_changed");
@@ -143,14 +131,10 @@ function heldAnswer(held: Record<string, unknown>, surface: Record<string, any>)
 // id is its place in its message.
 function toolAnswers(asked: Record<string, any> | undefined, before: Record<string, any>, record: StepRecord): "ask" | Map<string, Ride[]> {
   const next = record.surface as Record<string, any>;
-  if (asked === undefined || next.fork || before.fork || next.install === true) return "ask";
+  if (asked === undefined || next.fork || before.fork || next.install === true || next.plan === undefined || before.plan === undefined) return "ask";
   const facts = (surface: Record<string, any>) => JSON.stringify([surface.generation, surface.view_version, surface.render_epoch,
     surface.ride_plan, surface.limits, surface.turn_notes, surface.plan_notes, surface.cache, surface.store_epoch]);
   if (facts(asked) !== facts(next)) return "ask";
-  // A session with no compaction plan: its rides-only plan is among the facts above, so a
-  // send riding a new message has already made the request ask.
-  if (next.plan === undefined && before.plan === undefined) return new Map();
-  if (next.plan === undefined || before.plan === undefined) return "ask";
   const had: any[] = before.plan.items;
   const has: any[] = next.plan.items;
   if (has.length < had.length || had.some((item, index) => item.mid !== has[index].mid || item.item !== has[index].item)) return "ask";
@@ -215,7 +199,7 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
       if (short === "off" || body.step !== true || body.held == null || surface.fork) return surface;
       const held = heldAnswer(body.held as Record<string, unknown>, surface);
       if (!held.same) return { ...surface, held };
-      const { system_text: _text, tools: _tools, plan: _plan, ride_plan: _rides, ...rest } = surface;
+      const { system_text: _text, tools: _tools, plan: _plan, ...rest } = surface;
       found.renders.at(-1)!.short = true;
       return { ...rest, held };
     }

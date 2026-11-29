@@ -112,12 +112,10 @@ export type NotJoined =
 // request was rendered under, the newest stored message it covers, the numbers counting
 // gives the messages this request appends (those that take any), and the first number
 // still free after them. `view` is null for a session whose compaction provider has
-// applied no view yet. A session that renders no numbers (no compaction provider) has
-// no `next`, and its `tail` lists every appended message that has an id, with no
-// numbers: the module checks that no send rides one of them.
+// applied no view yet.
 export type Held = {
   generation: number; view: number | null; epoch: number; through: string;
-  tail: { mid: string; tags: number[] }[]; next?: number;
+  tail: { mid: string; tags: number[] }[]; next: number;
 };
 
 // A request that can be joined from the kept one: the appended messages and their
@@ -131,9 +129,8 @@ export type Prepared = {
   // The first number still free after them, when numbers are known.
   next: number | undefined;
   numbered: readonly Numbered[];
-  // What to tell the module, when the kept request holds a stored message and went out
-  // with a known system text and tools under a known plan generation, and, for a session
-  // that shows numbers, its numbers are known.
+  // What to tell the module, when the session shows numbers and the kept request holds
+  // a stored message and went out with a known system text and tools.
   held: Held | undefined;
   // Whether the kept request holds the stored message `id`.
   holds(id: string): boolean;
@@ -233,7 +230,7 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
       const { next, calls, shown, numbered } = counted;
       const { view, generation, marker, epoch } = rendersUnder;
       const through = last.handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
-      const tells = (!rendersUnder.numbered || (last.next !== undefined && last.calls !== undefined))
+      const tells = rendersUnder.numbered && last.next !== undefined && last.calls !== undefined
         && last.head !== undefined && generation !== null && through !== undefined;
       return {
         under: rendersUnder,
@@ -241,17 +238,12 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
         tail: tail.length,
         next,
         numbered,
-        held: !tells
-          ? undefined
-          : rendersUnder.numbered
-            ? {
-              generation, view, epoch, through, next: next!,
-              tail: numbered.flatMap(({ id, given }) => (id !== undefined && given.length > 0 ? [{ mid: id, tags: given }] : [])),
-            }
-            : {
-              generation, view, epoch, through,
-              tail: tail.flatMap((message) => (typeof message.id === "string" ? [{ mid: message.id, tags: [] }] : [])),
-            },
+        held: tells
+          ? {
+            generation, view, epoch, through, next: next!,
+            tail: numbered.flatMap(({ id, given }) => (id !== undefined && given.length > 0 ? [{ mid: id, tags: given }] : [])),
+          }
+          : undefined,
         // A message the request rendered from rows below OpenCode's compaction marker is in
         // what went out but not in what OpenCode handed over, so both are searched: a plan
         // note after such a message is still in the kept request, and reporting it lost
@@ -277,14 +269,6 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
     },
     // The messages kept as handed over for `session`'s last request.
     handed: (session: string) => kept.get(session)?.handed,
-    // The plan generation `session`'s last request went out under, when one is kept.
-    generation: (session: string) => kept.get(session)?.under.generation,
-    // The names of the tools `session`'s last request went out with, in its order, when
-    // one is kept with its tools.
-    toolNames: (session: string) => {
-      const tools = kept.get(session)?.head?.tools;
-      return tools && typeof tools === "object" ? Object.keys(tools) : undefined;
-    },
     // Whether any request of `session` is kept. None is for a session that has sent
     // nothing since this plugin instance was loaded: OpenCode loads a directory's plugins
     // again after unloading them for an idle hour, and after a restart.

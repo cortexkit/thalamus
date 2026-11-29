@@ -160,21 +160,13 @@ test("a kept request says what it holds and the numbers it counts for the new me
   const seen: [string, number][] = [];
   prepared.render(clean, { finish(messages, calls) { seen.push(...calls); return messages; } });
   assert.deepEqual(seen, [["call_1", 9]]);
-  // Nothing is told for a kept request whose system text and tools aren't held, or whose
-  // next number isn't known.
+  // Nothing is told for a kept request whose system text and tools aren't held, whose
+  // next number isn't known, or that shows no numbers.
   stitcher.keep("ses", under, first, first, 8);
   assert.equal((stitcher.prepare("ses", undefined, handed, under.route) as { held?: unknown }).held, undefined);
   stitcher.keep("ses", under, first, first, undefined, head);
   assert.equal((stitcher.prepare("ses", undefined, first, under.route) as { held?: unknown }).held, undefined);
-  // A session that shows no numbers needs none: it tells the appended messages that have
-  // an id, with no numbers and no next number.
   stitcher.keep("ses", { ...under, numbered: false }, first, first, undefined, head);
-  assert.deepEqual((stitcher.prepare("ses", undefined, handed, under.route) as { held?: unknown }).held, {
-    generation: 2, view: 4, epoch: 3, through: "msg_1",
-    tail: [{ mid: "msg_2", tags: [] }, { mid: "msg_3", tags: [] }],
-  });
-  // Not under an unknown plan generation.
-  stitcher.keep("ses", { ...under, numbered: false, generation: null }, first, first, undefined, head);
   assert.equal((stitcher.prepare("ses", undefined, handed, under.route) as { held?: unknown }).held, undefined);
 });
 
