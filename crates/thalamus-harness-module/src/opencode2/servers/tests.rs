@@ -294,6 +294,7 @@ async fn each_server_prepares_its_own_holder_and_credentials() {
 async fn real_opencode2_enabling_workers_keeps_the_held_heads_server() {
     use crate::holder::compat::{Compat, Expectation};
     use crate::module_secrets::holder_name;
+    use std::fs;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -351,6 +352,29 @@ async fn real_opencode2_enabling_workers_keeps_the_held_heads_server() {
     assert!(secrets.get(&workers_secret).await.unwrap().is_some());
     assert!(workers.catalog_client.borrow().is_none());
 
+    let native = "ses_billingidle0001";
+    let call = workers.fork_client().await.unwrap();
+    call.create_session(native, rig.root.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    drop(call);
+    let copy = crate::runner::store::scenario_copies::Copy {
+        native: native.into(),
+        session_ref: "idle-worker-copy".into(),
+        imported_through_seq: 0,
+        copied_at_ms: 1,
+        caller_principal: subc_protocol::Principal::Direct,
+        content: workers.scenario_copy_locator(native),
+    };
+    runner
+        .store_for_test()
+        .write(&copy.session_ref, |tx| tx.put_scenario_copy(&copy))
+        .unwrap();
+    runner.enable_billing(&rig.root, None).unwrap();
+    let roots = rig.root.join("opencode-sessions/roots.json");
+    let before_idle = fs::read_to_string(&roots).unwrap();
+    assert!(before_idle.contains(native));
+
     let idle = std::time::Duration::from_millis(40);
     host.set_workers_idle_for_test(idle);
     let call = workers.fork_client().await.unwrap();
@@ -369,6 +393,8 @@ async fn real_opencode2_enabling_workers_keeps_the_held_heads_server() {
     assert!(secrets.get(&workers_secret).await.unwrap().is_none());
     assert!(secrets.get(&heads_secret).await.unwrap().is_some());
     assert!(!workers.ending_path().exists());
+    runner.enable_billing(&rig.root, None).unwrap();
+    assert_eq!(fs::read_to_string(roots).unwrap(), before_idle);
     workers.start_server().await.unwrap();
     let restarted = workers.holder_record().unwrap().unwrap();
     assert_ne!(restarted.holder.identity, stopped.holder.identity);

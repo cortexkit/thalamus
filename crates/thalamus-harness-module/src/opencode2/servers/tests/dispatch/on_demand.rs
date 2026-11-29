@@ -46,6 +46,7 @@ async fn recorded_worker() -> (Rig, Binding, String) {
     };
     rig.host = Arc::new(Opencode2Host::new(rig.ledger.clone(), off, &rig.root));
     rig.runner = runner(&rig);
+    rig.runner.enable_billing(&rig.root, None).unwrap();
     rig.workers().set_watch(Watch {
         every: Duration::from_secs(60),
         ..Watch::default()

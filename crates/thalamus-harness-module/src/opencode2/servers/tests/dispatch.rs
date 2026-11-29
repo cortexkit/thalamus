@@ -13,6 +13,7 @@ use subc_protocol::scope::ScopeKind;
 const MODEL: &str = "claude-opus-5";
 const READ_MID: &str = "msg_dispatch_fixture";
 
+mod billing;
 mod on_demand;
 
 fn read_row(server: &str) -> Value {
@@ -44,6 +45,18 @@ async fn serve_with(
     model: &str,
     mut before: impl FnMut(&str) + Send + 'static,
 ) -> Server {
+    serve_answering(host, model, move |request| {
+        before(request);
+        None
+    })
+    .await
+}
+
+async fn serve_answering(
+    host: &Opencode2Host,
+    model: &str,
+    mut answer: impl FnMut(&str) -> Option<(u16, Value)> + Send + 'static,
+) -> Server {
     std::fs::create_dir_all(&host.state_dir).unwrap();
     std::fs::write(host.state_dir.join("opencode.json"), br#"{"plugin":[]}"#).unwrap();
     let copy = format!("ses_copy_{}", host.role.handle_id());
@@ -60,7 +73,9 @@ async fn serve_with(
     let model = model.to_owned();
     let label = host.role.handle_id();
     let server = server_replying(256, false, false, move |request| {
-        before(request);
+        if let Some(response) = answer(request) {
+            return response;
+        }
         let (method, target) = request.split_once(' ').unwrap();
         let path = target.split_ascii_whitespace().next().unwrap();
         match (method, path) {
@@ -314,10 +329,18 @@ async fn worker_server_forks_and_scenario_copies_stay_on_the_parent_server() {
         let fork: ForkRecord = serde_json::from_value(json!({
             "fork_id":id, "session_ref":binding.session_ref().unwrap(),
             "principal":"prefrontal-core", "head":native, "child":format!("ses_fork_{id}"),
+            "owner_principal":"prefrontal-core",
             "model":{"providerID":"anthropic", "id":MODEL},
             "prepared_at_ms":1, "active_at_ms":1
         }))
         .unwrap();
+        let reference = binding.session_ref().unwrap();
+        rig.runner
+            .store_for_test()
+            .write(&reference, |tx| {
+                tx.put_fork(&fork.fork_id, &fork.child, &fork)
+            })
+            .unwrap();
         asked(own);
         asked(other);
         registered
@@ -334,6 +357,54 @@ async fn worker_server_forks_and_scenario_copies_stay_on_the_parent_server() {
         );
         assert!(hit(&asked(own), "POST", native, "/fork"));
         assert!(asked(other).is_empty());
+
+        let roots = billing::roots(&rig.root);
+        let entry = billing::entry(&roots, server.role);
+        let other_entry = billing::entry(
+            &roots,
+            if kind == ScopeKind::Head {
+                ServerRole::Workers
+            } else {
+                ServerRole::Heads
+            },
+        );
+        let copy_id = copy["session_id"].as_str().unwrap();
+        for (child, owner) in [
+            (fork.child.as_str(), "prefrontal-core"),
+            (copy_id, crate::MODULE_ID),
+        ] {
+            assert_eq!(billing::item(entry, child)["owner_principal"], owner);
+            assert!(billing::item(other_entry, child).is_null());
+        }
+        let copy_binding = self::binding(&rig, copy_id, kind);
+        let copy_ref = copy_binding.session_ref().unwrap();
+        assert_eq!(
+            rig.runner.recorded_content_locator(&copy_ref).unwrap(),
+            server.scenario_copy_locator(copy_id)
+        );
+        if kind == ScopeKind::Worker {
+            let plan = plan();
+            call(&rig, &copy_binding, "harness.host_start", json!({"send_id":"open-copy", "plan":plan, "model":{"provider":"anthropic", "model":MODEL}})).await.unwrap();
+            call(
+                &rig,
+                &copy_binding,
+                "session.adopt",
+                json!({"send_id":"adopt-copy", "plan":plan}),
+            )
+            .await
+            .unwrap();
+            assert_server(&rig, &copy_binding, server);
+            let roots = billing::roots(&rig.root);
+            let item = billing::item(billing::entry(&roots, server.role), copy_id);
+            assert_eq!(item["session_ref"], copy_ref);
+            assert_eq!(item["owner_principal"], "prefrontal-core");
+            assert_eq!(item["imported_through_seq"], 1);
+            assert!(hit(&asked(own), "GET", copy_id, ""));
+            assert!(
+                asked(other).is_empty(),
+                "opening a workers copy contacted heads"
+            );
+        }
     }
 }
 
@@ -343,11 +414,18 @@ async fn worker_server_record_survives_scope_change_relaunch_and_disabling_place
     rig.runner = runner(&rig);
     let heads = serve(&rig.host, MODEL).await;
     let workers = serve(rig.workers(), MODEL).await;
+    rig.runner.enable_billing(&rig.root, None).unwrap();
     let mut worker = binding(&rig, "kept-worker", ScopeKind::Worker);
     send(&rig, &worker, "first", true).await.unwrap();
     let original = assert_server(&rig, &worker, rig.workers());
     let native = &original.host.as_ref().unwrap().id.0;
     let reference = worker.session_ref().unwrap();
+    let roots = billing::roots(&rig.root);
+    let workers_before = billing::entry(&roots, ServerRole::Workers).clone();
+    assert_eq!(
+        billing::item(&workers_before, native)["session_ref"],
+        reference
+    );
 
     worker.stamp.as_mut().unwrap().kind = ScopeKind::Head;
     send(&rig, &worker, "now-a-head", false).await.unwrap();
@@ -378,6 +456,7 @@ async fn worker_server_record_survives_scope_change_relaunch_and_disabling_place
     install(&rig.host, &heads);
     install(rig.workers(), &workers);
     rig.runner = runner(&rig);
+    rig.runner.enable_billing(&rig.root, None).unwrap();
     rig.runner.recover().await.unwrap();
     assert_server(&rig, &worker, rig.workers());
     assert!(hit(&asked(&workers), "GET", native, ""));
@@ -425,6 +504,10 @@ async fn worker_server_record_survives_scope_change_relaunch_and_disabling_place
     assert!(
         hit(&head_calls, "POST", &fresh.host.unwrap().id.0, "/prompt"),
         "{head_calls:?}"
+    );
+    assert_eq!(
+        billing::entry(&billing::roots(&rig.root), ServerRole::Workers),
+        &workers_before
     );
 }
 
@@ -510,25 +593,87 @@ impl crate::compaction::client::Transport for ReadEverything {
     }
 }
 
+#[derive(Default)]
+struct Watermark(Mutex<Option<u64>>);
+
+#[async_trait::async_trait]
+impl crate::compaction::client::Transport for Watermark {
+    async fn request(
+        &self,
+        body: Vec<u8>,
+        _budget: std::time::Duration,
+    ) -> Result<Vec<u8>, crate::compaction::client::Error> {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"method":"watermark.get","params":{}})
+        );
+        Ok(
+            serde_json::to_vec(&json!({"result":{"watermark_ms":*self.0.lock().unwrap()}}))
+                .unwrap(),
+        )
+    }
+}
+
 #[tokio::test]
 async fn worker_server_retention_deletes_from_the_recorded_server() {
     let mut rig = Rig::new(true);
     rig.runner = runner(&rig);
     let heads = serve(&rig.host, MODEL).await;
     let workers = serve(rig.workers(), MODEL).await;
+    let watermark = Arc::new(Watermark::default());
     rig.runner
-        .enable_billing(&rig.root, Some(Arc::new(ReadEverything)))
+        .enable_billing(&rig.root, Some(watermark.clone()))
         .unwrap();
     let binding = binding(&rig, "retire-worker", ScopeKind::Worker);
     send(&rig, &binding, "retire-worker", true).await.unwrap();
     let record = assert_server(&rig, &binding, rig.workers());
-    let native = &record.host.unwrap().id.0;
+    let id = record.host.unwrap().id;
+    let native = &id.0;
+    let reference = binding.session_ref().unwrap();
     asked(&heads);
     asked(&workers);
     rig.runner
-        .retire_and_clean_for_test(&binding.session_ref().unwrap())
+        .retire_and_clean_for_test(&reference)
         .await
         .unwrap();
+    let declaration = || {
+        billing::item(
+            billing::entry(&billing::roots(&rig.root), ServerRole::Workers),
+            native,
+        )
+        .clone()
+    };
+    let done = declaration();
+    assert_eq!(done["state"], "done");
+    let done_at = done["done_at_ms"].as_u64().unwrap();
+    assert!(!hit(&asked(&workers), "DELETE", native, ""));
+
+    *watermark.0.lock().unwrap() = Some(done_at + 59_999);
+    rig.runner.billing_watermark_forget().await;
+    assert!(!rig
+        .workers()
+        .retirement_reader_ready(&rig.runner, &reference, &record.key, &id)
+        .await
+        .unwrap());
+    rig.runner.sweep_visits_next(&reference);
+    rig.runner.sweep().await;
+    assert!(!hit(&asked(&workers), "DELETE", native, ""));
+    assert_eq!(
+        declaration(),
+        done,
+        "republication changed the first done timestamp"
+    );
+
+    *watermark.0.lock().unwrap() = Some(done_at + 60_000);
+    rig.runner.billing_watermark_forget().await;
+    assert!(rig
+        .workers()
+        .retirement_reader_ready(&rig.runner, &reference, &record.key, &id)
+        .await
+        .unwrap());
+    rig.runner.sweep_visits_next(&reference);
+    rig.runner.sweep().await;
     assert!(hit(&asked(&workers), "DELETE", native, ""));
     assert!(asked(&heads).is_empty());
+    assert!(declaration().is_null());
 }

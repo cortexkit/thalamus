@@ -67,8 +67,9 @@ pub(crate) mod held;
 mod idle;
 mod servers;
 pub(crate) use idle::{worker_host, CallClient};
+pub(crate) use servers::ServerRole;
 pub(crate) use servers::{expects_workers, holder_of_session};
-use servers::{Module, ServerRole, WorkerServer};
+use servers::{Module, WorkerServer};
 #[cfg(test)]
 mod missed_rows;
 #[cfg(test)]
@@ -4136,7 +4137,9 @@ impl Host for Opencode2Host {
         if client.active(&session.0).await? {
             return Ok(false);
         }
-        runner.billing_permits_shared_retirement(reference).await
+        runner
+            .billing_permits_shared_retirement(reference, self.role)
+            .await
     }
 
     /// The server's own export of the session (`/api/experimental/session/:id/export`),

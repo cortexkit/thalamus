@@ -8,6 +8,7 @@ impl Opencode2Host {
         request: DeliveryRequest,
     ) -> Result<Receipt, crate::runner::host::HandoverError> {
         use crate::runner::host::{HandoverError, Host};
+        self.check_worker_billing(key, &request.session)?;
         if self.config.loader.is_none() {
             return self
                 .deliver(key, request)

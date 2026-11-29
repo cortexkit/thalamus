@@ -2,12 +2,13 @@
 //!
 //! The roots file follows Astrocyte's contract for Thalamus's OpenCode sessions
 //! (`docs/thalamus-opencode-sessions-contract.md` in astrocyte, version 1): one entry per
-//! private server's data folder, and one `kind: "shared"` entry for the shared
-//! OpenCode 2 server's store, listing that store's sessions. A finished session is
+//! private server's data folder, and one `kind: "shared"` entry per shared
+//! OpenCode 2 store, listing that store's sessions. A finished session is
 //! marked `done`, and its folder or its rows in the shared store are erased only once
 //! Astrocyte's read watermark is past its `done_at_ms` plus the grace period.
+use super::store::harness_content::ContentLocator;
 use super::*;
-use crate::compaction::client::Transport;
+use crate::{compaction::client::Transport, opencode2::ServerRole};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -107,11 +108,15 @@ impl Document {
         })
     }
 
-    fn shared_sessions(&self) -> impl Iterator<Item = &SharedSession> {
-        self.roots.iter().flat_map(|entry| match entry {
-            Entry::Shared(shared) => shared.sessions.as_slice(),
-            Entry::Folder(_) => &[],
+    fn shared_stores(&self) -> impl Iterator<Item = &Shared> {
+        self.roots.iter().filter_map(|entry| match entry {
+            Entry::Shared(shared) => Some(shared),
+            Entry::Folder(_) => None,
         })
+    }
+
+    fn shared_sessions(&self) -> impl Iterator<Item = &SharedSession> {
+        self.shared_stores().flat_map(|shared| &shared.sessions)
     }
 
     /// When the session `reference` was first published done, folder or shared.
@@ -141,10 +146,22 @@ pub(crate) struct ForkItem {
     pub(crate) owner_principal: String,
     /// The fork takes no more questions and has none in flight.
     pub(crate) finished: bool,
+    pub(crate) parent: String,
+    pub(crate) content: Option<ContentLocator>,
 }
 
-/// Where the shared OpenCode 2 server keeps its store, under the module root.
+#[cfg(test)]
 const SHARED_STORE: &str = "opencode2-server/data/opencode";
+
+struct SharedStore {
+    server: PathBuf,
+    path: PathBuf,
+}
+
+struct Published {
+    document: Document,
+    missing_worker_store: bool,
+}
 
 /// The folder the published roots file lives in, created owner-only on first use.
 fn sessions_directory(root: &Path) -> std::io::Result<PathBuf> {
@@ -167,7 +184,9 @@ fn sessions_directory(root: &Path) -> std::io::Result<PathBuf> {
 pub(crate) struct Billing {
     module_root: PathBuf,
     directory: PathBuf,
-    document: Mutex<Document>,
+    published: Mutex<Published>,
+    heads: SharedStore,
+    workers: SharedStore,
     publication: Mutex<()>,
     transport: Option<Arc<dyn Transport>>,
     watermark: tokio::sync::Mutex<(Option<u64>, Option<u64>)>,
@@ -185,6 +204,7 @@ pub(crate) struct Billing {
 pub(super) struct DeclaredPart {
     harness: String,
     native: Option<String>,
+    server: Option<String>,
     folder: Option<String>,
     head: bool,
     owner: Principal,
@@ -203,6 +223,11 @@ pub(super) fn declared_part(session: &SessionRecord) -> DeclaredPart {
                     .or_else(|| session.launch.native_id.as_ref().map(|id| id.0.clone()))
             })
             .flatten(),
+        server: session
+            .content
+            .as_ref()
+            .and_then(ContentLocator::server)
+            .map(str::to_owned),
         folder: (!shared)
             .then(|| session.host.as_ref().map(|host| host.host.id.0.clone()))
             .flatten(),
@@ -242,10 +267,20 @@ impl Billing {
         if document.version != 1 {
             return Err("unsupported OpenCode billing roots version".into());
         }
+        let canonical_root = module_root.canonicalize()?;
+        let shared_store = |role: ServerRole| SharedStore {
+            server: module_root.join(role.handle_id()),
+            path: canonical_root.join(role.handle_id()).join("data/opencode"),
+        };
         Ok(Self {
-            module_root: module_root.canonicalize()?,
+            heads: shared_store(ServerRole::Heads),
+            workers: shared_store(ServerRole::Workers),
+            module_root: canonical_root,
             directory,
-            document: Mutex::new(document),
+            published: Mutex::new(Published {
+                document,
+                missing_worker_store: false,
+            }),
             publication: Mutex::new(()),
             transport,
             watermark: tokio::sync::Mutex::new((None, None)),
@@ -256,6 +291,17 @@ impl Billing {
             #[cfg(test)]
             writer_hold: Mutex::new(Duration::ZERO),
         })
+    }
+
+    fn shared_path(&self, server: Option<&str>) -> Option<&Path> {
+        let Some(server) = server else {
+            // Old records and unadopted heads copies have no separate server locator.
+            return Some(&self.heads.path);
+        };
+        [&self.heads, &self.workers]
+            .into_iter()
+            .find(|store| store.server == Path::new(server))
+            .map(|store| store.path.as_path())
     }
 
     /// Serialize publications before taking their read snapshots, so an earlier
@@ -275,13 +321,19 @@ impl Billing {
             hook();
         }
         let document = self
-            .document
+            .published
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .document
             .clone();
         let previous_shared: BTreeMap<_, _> = document
-            .shared_sessions()
-            .map(|item| (item.session_ref.as_str(), item))
+            .shared_stores()
+            .flat_map(|store| {
+                store
+                    .sessions
+                    .iter()
+                    .map(|item| ((store.path.as_path(), item.session_ref.as_str()), item))
+            })
             .collect();
         let mut previous_folders: BTreeMap<&str, Vec<&Root>> = BTreeMap::new();
         let mut previous_paths = BTreeMap::new();
@@ -293,40 +345,51 @@ impl Billing {
             previous_paths.insert((root.path.as_path(), root.session_ref.as_str()), root);
         }
         let mut roots = BTreeMap::new();
-        let mut done_at = None;
-        let mut shared: Vec<SharedSession> = Vec::new();
+        let mut folder_done_at = None;
+        let mut shared: BTreeMap<&Path, Vec<SharedSession>> = BTreeMap::new();
+        let session_servers: BTreeMap<_, _> = sessions
+            .iter()
+            .filter_map(|(reference, session)| {
+                Some((reference.as_str(), session.content.as_ref()?.server()?))
+            })
+            .collect();
         let mut copies: BTreeMap<_, _> = copies
             .into_iter()
             .map(|copy| (copy.session_ref.clone(), copy))
             .collect();
-        for (reference, session) in sessions {
-            let session = declared_part(&session);
+        for (reference, record) in &sessions {
+            let session = declared_part(record);
             if session.harness == crate::opencode2::HARNESS {
+                let copy = copies.remove(reference);
+                let server = session
+                    .server
+                    .as_deref()
+                    .or_else(|| copy.as_ref()?.content.as_ref()?.server());
+                let Some(path) = self.shared_path(server) else {
+                    continue;
+                };
+                let previous = previous_shared.get(&(path, reference.as_str()));
                 // OpenCode's own id: the live handle's, else the one published before
                 // (a host being relaunched has no handle until it is back).
                 let Some(native) = session
                     .native
-                    .clone()
-                    .or_else(|| copies.get(&reference).map(|copy| copy.native.clone()))
-                    .or_else(|| {
-                        previous_shared
-                            .get(reference.as_str())
-                            .map(|item| item.session.clone())
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| copy.as_ref().map(|copy| copy.native.clone()))
+                    .or_else(|| previous.map(|item| item.session.clone()))
+                    .or_else(|| match &record.content {
+                        Some(ContentLocator::Opencode2 { session, .. }) => Some(session.clone()),
+                        _ => None,
                     })
                 else {
                     continue;
                 };
-                let previous = previous_shared
-                    .get(reference.as_str())
-                    .filter(|item| item.session == native);
+                let previous = previous.filter(|item| item.session == native);
                 // An agent's long-lived head stays active on the default keep-forever policy.
                 let timestamp = previous
                     .filter(|_| !session.head)
                     .and_then(|item| item.done_at_ms);
-                if done == Some(reference.as_str()) && !session.head {
-                    done_at = timestamp;
-                }
-                shared.push(SharedSession {
+                shared.entry(path).or_default().push(SharedSession {
                     session: native,
                     session_ref: reference.clone(),
                     owner_principal: session.owner_principal()?,
@@ -339,9 +402,7 @@ impl Billing {
                     }
                     .into(),
                     done_at_ms: timestamp,
-                    imported_through_seq: copies
-                        .remove(&reference)
-                        .map(|copy| copy.imported_through_seq),
+                    imported_through_seq: copy.map(|copy| copy.imported_through_seq),
                 });
                 continue;
             }
@@ -367,7 +428,7 @@ impl Billing {
                             });
                         if done == Some(reference.as_str()) && !head {
                             root.state = "done".into();
-                            done_at = root.done_at_ms;
+                            folder_done_at = root.done_at_ms;
                         }
                         if roots.insert(root.path.clone(), root).is_some() {
                             return Err("duplicate OpenCode billing folder".into());
@@ -412,7 +473,7 @@ impl Billing {
                 previous.and_then(|root| root.done_at_ms)
             };
             if done == Some(reference.as_str()) {
-                done_at = timestamp;
+                folder_done_at = timestamp;
             }
             let root = Root {
                 path: path.clone(),
@@ -431,12 +492,17 @@ impl Billing {
             }
         }
         for (reference, copy) in copies {
+            let Some(path) =
+                self.shared_path(copy.content.as_ref().and_then(ContentLocator::server))
+            else {
+                continue;
+            };
             let owner_principal = match copy.caller_principal {
                 Principal::Direct => crate::MODULE_ID.to_owned(),
                 Principal::Reserved { module_id } => module_id,
                 Principal::Unverified => return Err("scenario copy owner is not attested".into()),
             };
-            shared.push(SharedSession {
+            shared.entry(path).or_default().push(SharedSession {
                 session: copy.native,
                 session_ref: reference,
                 owner_principal,
@@ -445,16 +511,20 @@ impl Billing {
                 imported_through_seq: Some(copy.imported_through_seq),
             });
         }
-        // A fork's child is done once the fork has finished; `done` naming a fork only
-        // asks when it was first published done.
+        // A fork's child is done once the fork has finished, in its parent's store.
         for fork in forks {
+            let server = fork
+                .content
+                .as_ref()
+                .and_then(ContentLocator::server)
+                .or_else(|| session_servers.get(fork.parent.as_str()).copied());
+            let Some(path) = self.shared_path(server) else {
+                continue;
+            };
             let timestamp = previous_shared
-                .get(fork.fork_id.as_str())
+                .get(&(path, fork.fork_id.as_str()))
                 .and_then(|item| item.done_at_ms);
-            if done == Some(fork.fork_id.as_str()) {
-                done_at = timestamp;
-            }
-            shared.push(SharedSession {
+            shared.entry(path).or_default().push(SharedSession {
                 session: fork.child,
                 session_ref: fork.fork_id,
                 owner_principal: fork.owner_principal,
@@ -469,21 +539,20 @@ impl Billing {
             });
         }
         let mut entries: Vec<Entry> = roots.into_values().map(Entry::Folder).collect();
-        // The shared store is declared while it holds a session of ours and exists.
-        // It is resolved like a folder, so a symlink can't point the entry elsewhere.
-        if !shared.is_empty() {
-            let expected = self.module_root.join(SHARED_STORE);
-            if let Ok(path) = expected.canonicalize() {
-                if path != expected {
-                    return Err("the shared OpenCode 2 store's path contains a symlink".into());
-                }
-                shared.sort_by(|a, b| a.session_ref.cmp(&b.session_ref));
-                entries.push(Entry::Shared(Shared {
-                    path,
-                    kind: "shared".into(),
-                    sessions: shared,
-                }));
+        // A missing or redirected store is never declared. Check each path on its
+        // own so a workers-store problem cannot suppress the heads declaration.
+        let mut missing_worker_store = false;
+        for (expected, mut sessions) in shared {
+            if !expected.canonicalize().is_ok_and(|path| path == expected) {
+                missing_worker_store |= expected == self.workers.path;
+                continue;
             }
+            sessions.sort_by(|a, b| a.session_ref.cmp(&b.session_ref));
+            entries.push(Entry::Shared(Shared {
+                path: expected.to_owned(),
+                kind: "shared".into(),
+                sessions,
+            }));
         }
         let mut next = Document {
             version: 1,
@@ -498,7 +567,7 @@ impl Billing {
                     if root.state == "done" && root.done_at_ms.is_none() {
                         root.done_at_ms = Some(now);
                         if done == Some(root.session_ref.as_str()) {
-                            done_at = root.done_at_ms;
+                            folder_done_at = root.done_at_ms;
                         }
                     }
                 }
@@ -506,18 +575,25 @@ impl Billing {
                     for item in &mut shared.sessions {
                         if item.state == "done" && item.done_at_ms.is_none() {
                             item.done_at_ms = Some(now);
-                            if done == Some(item.session_ref.as_str()) {
-                                done_at = item.done_at_ms;
-                            }
                         }
                     }
                 }
             }
         }
+        // A timestamp from a dropped entry cannot authorize an erase. Astrocyte
+        // may not have read the rows while that store was missing from the file.
+        let done_at = folder_done_at.or_else(|| {
+            next.shared_sessions()
+                .find(|item| done == Some(item.session_ref.as_str()))
+                .and_then(|item| item.done_at_ms)
+        });
         if document != next || !self.directory.join("roots.json").exists() {
             self.write(&serde_json::to_vec(&next)?, install)?;
-            *self.document.lock().unwrap_or_else(|p| p.into_inner()) = next;
         }
+        *self.published.lock().unwrap_or_else(|p| p.into_inner()) = Published {
+            document: next,
+            missing_worker_store,
+        };
         Ok(done_at)
     }
 
@@ -596,7 +672,14 @@ impl Billing {
     }
 
     fn health_reason(&self, now: u64) -> Option<String> {
-        let document = self.document.lock().unwrap_or_else(|p| p.into_inner());
+        let published = self.published.lock().unwrap_or_else(|p| p.into_inner());
+        if published.missing_worker_store {
+            return Some(format!(
+                "OpenCode 2 workers billing store is unavailable: {}",
+                self.workers.path.display()
+            ));
+        }
+        let document = &published.document;
         let overdue =
             |done: Option<u64>| done.is_some_and(|done| now.saturating_sub(done) > OVERDUE_MS);
         (document.folders().any(|root| overdue(root.done_at_ms))
@@ -613,12 +696,11 @@ pub(super) fn owner_principal(session: &SessionRecord) -> Result<String, Error> 
 }
 
 impl Runner {
-    /// The last possible native write precedes publication of a quiescent session as
-    /// done. The watermark only covers records strictly before it, and already
-    /// accounts for the reader's visibility grace period.
+    /// A quiescent session must be published done before the watermark can free it.
     pub(crate) async fn billing_permits_shared_retirement(
         &self,
         reference: &str,
+        role: ServerRole,
     ) -> Result<bool, Error> {
         let done_at = self.publish_billing(Some(reference))?;
         let billing = self
@@ -627,10 +709,53 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         match (billing, done_at) {
+            // Give the workers-store reader its full visibility grace period. Preserve
+            // explicit heads release's existing strict watermark, which assumes the
+            // reader has already accounted for that grace period.
+            (Some(billing), Some(done_at)) if role == ServerRole::Workers => {
+                Ok(billing.permits(done_at, self.now()).await)
+            }
             (Some(billing), Some(done_at)) => Ok(billing
                 .permits_with(done_at, self.now(), |watermark| watermark > done_at)
                 .await),
             _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn billing_allows_worker_delivery(&self, reference: &str, native: &str) -> bool {
+        let billing = self
+            .billing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(billing) = billing else {
+            return false;
+        };
+        let declared = || {
+            billing
+                .published
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .document
+                .shared_stores()
+                .find(|store| store.path == billing.workers.path)
+                .is_some_and(|store| {
+                    store
+                        .sessions
+                        .iter()
+                        .any(|item| item.session_ref == reference && item.session == native)
+                })
+        };
+        if declared() {
+            return true;
+        }
+        // Refresh on a retry so a repaired store does not need another send or sweep.
+        match self.publish_billing(None) {
+            Ok(_) => declared(),
+            Err(error) => {
+                tracing::warn!(target: "runner", %error, "worker prompt is waiting for billing publication");
+                false
+            }
         }
     }
 
@@ -740,8 +865,8 @@ impl Runner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()?;
-        let document = billing.document.lock().unwrap_or_else(|p| p.into_inner());
-        document.done_at(reference)
+        let published = billing.published.lock().unwrap_or_else(|p| p.into_inner());
+        published.document.done_at(reference)
     }
 
     pub(super) async fn billing_permits_delete(

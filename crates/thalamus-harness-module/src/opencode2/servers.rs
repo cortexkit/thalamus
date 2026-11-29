@@ -8,7 +8,7 @@ use std::{path::Path, sync::atomic::AtomicU64};
 mod tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ServerRole {
+pub(crate) enum ServerRole {
     Heads,
     Workers,
 }
@@ -22,7 +22,7 @@ impl ServerRole {
     }
 
     // The HostHandle id and the folder name are both persisted.
-    pub(super) fn handle_id(self) -> &'static str {
+    pub(crate) fn handle_id(self) -> &'static str {
         match self {
             Self::Heads => "opencode2-server",
             Self::Workers => "opencode2-worker-server",
@@ -62,6 +62,42 @@ pub(crate) fn holder_of_session(
 }
 
 impl Opencode2Host {
+    pub(crate) fn scenario_copy_locator(&self, session: &str) -> Option<ContentLocator> {
+        // Old copies already imply heads; only workers copies need a stored locator.
+        (self.role == ServerRole::Workers).then(|| ContentLocator::Opencode2 {
+            session: session.to_owned(),
+            server: self.server_key(),
+        })
+    }
+
+    pub(super) fn check_worker_billing(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<(), crate::runner::host::HandoverError> {
+        use crate::runner::host::HandoverError;
+        if self.role != ServerRole::Workers {
+            return Ok(());
+        }
+        let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(());
+        };
+        let reference = self
+            .attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|attached| &attached.session == session)
+            .map(|attached| attached.reference.clone())
+            .ok_or(HandoverError::Adapter(DeliverError::SessionGone))?;
+        // A recovered send can reach handover without doing its original publication.
+        if runner.billing_allows_worker_delivery(&reference, &session.0) {
+            Ok(())
+        } else {
+            Err(HandoverError::HostNotReady)
+        }
+    }
+
     pub(super) fn uses_split_endpoints(&self) -> bool {
         self.role == ServerRole::Workers || self.workers.is_some()
     }

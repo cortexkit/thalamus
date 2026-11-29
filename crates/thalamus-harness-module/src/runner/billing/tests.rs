@@ -307,6 +307,8 @@ async fn roots_bytes_are_pinned_in_both_session_orders() {
             fork_id: "d".into(),
             owner_principal: "fork-owner".into(),
             finished: true,
+            parent: "a".into(),
+            content: None,
         }];
         let copies = vec![super::super::store::scenario_copies::Copy {
             native: "ses_c".into(),
@@ -314,6 +316,7 @@ async fn roots_bytes_are_pinned_in_both_session_orders() {
             imported_through_seq: 9,
             copied_at_ms: 1,
             caller_principal: Principal::Direct,
+            content: None,
         }];
         assert_eq!(
             billing
@@ -338,4 +341,55 @@ async fn roots_bytes_are_pinned_in_both_session_orders() {
         let expected = expected.replace('/', r"\\");
         assert_eq!(normalized, expected);
     }
+}
+
+#[tokio::test]
+async fn two_shared_stores_match_the_astrocyte_sample() {
+    let f = fixture();
+    let template = seed(&f).await;
+    let root = f._dir.path().canonicalize().unwrap();
+    let session = |role: ServerRole, native: &str| {
+        let server = root.join(role.handle_id());
+        std::fs::create_dir_all(server.join("data/opencode")).unwrap();
+        let mut session = template.clone();
+        session.host.as_mut().unwrap().native_id.0 = native.into();
+        session.content = Some(ContentLocator::Opencode2 {
+            session: native.into(),
+            server: server.to_str().unwrap().into(),
+        });
+        session
+    };
+    let sessions = vec![
+        (
+            "workers-fixture".into(),
+            session(ServerRole::Workers, "ses_fixture_workers"),
+        ),
+        (
+            "heads-fixture".into(),
+            session(ServerRole::Heads, "ses_fixture_heads"),
+        ),
+    ];
+    let billing = Billing::open(&root, None).unwrap();
+    assert_eq!(
+        billing
+            .publish(
+                || Ok((sessions, vec![], vec![])),
+                |temporary| {
+                    std::fs::rename(temporary, billing.directory.join("roots.json"))?;
+                    Ok(())
+                },
+                Some("workers-fixture"),
+                &|| 1234,
+            )
+            .unwrap(),
+        Some(1234)
+    );
+    let sample = include_str!("../../opencode2/testdata/two-shared-billing-roots.json").trim_end();
+    let json_path = serde_json::to_string(&root).unwrap();
+    let recorded = String::from_utf8(bytes(&f))
+        .unwrap()
+        .replace(json_path.trim_matches('"'), "/example/thalamus");
+    #[cfg(windows)]
+    let recorded = recorded.replace(r"\\", "/");
+    assert_eq!(recorded, sample);
 }

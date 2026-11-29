@@ -1,6 +1,14 @@
 use super::{store::harness_content::ContentLocator, store::scenario_copies::Copy, Runner};
 use serde_json::{json, Value};
 
+fn copy_reference(native: &str) -> String {
+    cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+        runner: crate::runner_module(crate::opencode2::HARNESS),
+        harness: crate::opencode2::HARNESS,
+        session: native,
+    })
+}
+
 impl Runner {
     pub(crate) async fn copy_scenario(
         &self,
@@ -29,18 +37,14 @@ impl Runner {
             .server_for_content(source.as_ref())
             .map_err(|error| unavailable(error.to_string()))?;
         let (id, messages, through) = server.copy_scenario(native).await?;
-        let reference =
-            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-                runner: crate::runner_module(crate::opencode2::HARNESS),
-                harness: crate::opencode2::HARNESS,
-                session: &id,
-            });
+        let reference = copy_reference(&id);
         let copy = Copy {
             native: id.clone(),
             session_ref: reference.clone(),
             imported_through_seq: through,
             copied_at_ms: self.now(),
             caller_principal: subc_protocol::Principal::Direct,
+            content: server.scenario_copy_locator(&id),
         };
         self.store
             .write(&reference, |tx| tx.put_scenario_copy(&copy))
@@ -59,6 +63,13 @@ impl Runner {
                 .session(&reference)
                 .map_err(|refusal| refusal.message)?
                 .and_then(|session| session.content));
+        }
+        // A copy can itself be copied before it has a runner session record.
+        if let Some(content) = self
+            .store
+            .snapshot(&copy_reference(native), |tx| tx.scenario_copy_content())?
+        {
+            return Ok(Some(content));
         }
         // Retired sessions are no longer indexed by native id, but their rows may
         // still be present. With no recorded locator, keep the native heads lookup.
@@ -112,6 +123,7 @@ mod tests {
             imported_through_seq: 47,
             copied_at_ms: 123,
             caller_principal: subc_protocol::Principal::Direct,
+            content: None,
         };
         f.runner
             .store

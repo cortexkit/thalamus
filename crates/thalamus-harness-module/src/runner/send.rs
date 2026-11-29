@@ -1900,7 +1900,16 @@ impl Runner {
                 .into(),
             scope,
             native_id: head.clone(),
-            server: None,
+            // Starting an existing copy attaches to its native content. A fresh
+            // head start has no copy locator and keeps the host's default placement.
+            server: if head.is_some() {
+                self.store
+                    .snapshot(session_ref, |tx| tx.scenario_copy_content())?
+                    .filter(|content| content.harness() == binding.harness())
+                    .and_then(|content| content.server().map(str::to_owned))
+            } else {
+                None
+            },
             open_id: launch_id(session_ref, lineage_no, 0),
             no_tools: limits.no_tools,
             submit: None,

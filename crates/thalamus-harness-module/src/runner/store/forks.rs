@@ -47,18 +47,28 @@ pub(crate) fn billing_forks(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<crate::runner::billing::ForkItem>> {
     let records = conn
-        .prepare("SELECT record FROM harness_runner_fork ORDER BY fork_id")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .map(|text| decode::<BillingFork>(&text?))
+        .prepare("SELECT f.record, f.session_ref, s.locator FROM harness_runner_fork f
+                  LEFT JOIN harness_runner_content_source s ON s.session_ref=f.session_ref ORDER BY f.fork_id")?
+        .query_map([], |row| {
+            Ok((
+                decode::<BillingFork>(&row.get::<_, String>(0)?)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.as_deref().map(decode).transpose()?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(records
         .into_iter()
-        .filter(|fork| !fork.child_deleted && !crate::runner::fork::billed_by_rows(&fork.child))
-        .map(|fork| crate::runner::billing::ForkItem {
+        .filter(|(fork, _, _)| {
+            !fork.child_deleted && !crate::runner::fork::billed_by_rows(&fork.child)
+        })
+        .map(|(fork, parent, content)| crate::runner::billing::ForkItem {
             child: fork.child,
             fork_id: fork.fork_id,
             owner_principal: fork.owner_principal,
             finished: fork.finished_at_ms.is_some(),
+            parent,
+            content,
         })
         .collect())
 }
