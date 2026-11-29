@@ -361,7 +361,10 @@ impl Http {
     /// The response body exactly as the server sent it, for readers that must pass its
     /// rows on without re-encoding them (re-encoding would reorder an object's keys).
     /// `None` when the server answers 404; a reply over `cap` bytes is refused as
-    /// [`ClientError::TooLarge`].
+    /// [`ClientError::TooLarge`]. A failed HTTP answer is read by [`Self::refused`], as
+    /// [`Self::json_sent`] reads one, so a holder's refusal that proves the request never
+    /// reached the server keeps that proof. A timeout or a lost connection stays
+    /// [`ClientError::Transport`], which proves nothing.
     pub(crate) async fn raw_json(
         &self,
         path: &str,
@@ -374,7 +377,7 @@ impl Http {
                 return Ok(None);
             }
             if !response.status().is_success() || !json_content_type(&response) {
-                return Err(ClientError::InvalidResponse);
+                return Err(self.refused(response).await);
             }
             let bytes = Limited::new(response.into_body(), cap)
                 .collect()
