@@ -707,6 +707,8 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
     let mut same = held_with(data.path(), "second", &[], Some(expected.clone()));
     let dir = flagged.dir.clone();
     let mut compat = crate::wire::start_compat(data.path(), crate::config::tests::at(data.path()));
+    // Isolate the digest verdicts from the relay check: these sleepers have no vault.
+    compat.source = None;
     // Keep exercising the flagged policy with an explicit expectation; the real
     // startup now drains OpenCode when its launch changes.
     compat
