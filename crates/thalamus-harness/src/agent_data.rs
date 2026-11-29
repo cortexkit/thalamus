@@ -186,9 +186,6 @@ pub struct StreamPage {
     pub stream_end: u64,
 }
 
-#[cfg(feature = "test-support")]
-pub mod allocation_probe;
-
 /// An in-process adapter interface, not the session-door JSON protocol. Adapters
 /// must verify Engram durably holds the recorded baseline during cover, admit the source bytes,
 /// and read exactly the bytes selected by Entorhinal's sealed cut. Current-prefix
