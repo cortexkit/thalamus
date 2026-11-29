@@ -1,0 +1,147 @@
+use super::identity;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io;
+use std::os::windows::io::{AsHandle, OwnedHandle};
+use std::path::Path;
+use std::process::ExitStatus;
+use std::sync::Arc;
+use std::time::Duration;
+use thalamus_harness::process_identity::{
+    windows_inheritable, WindowsLaunch, WindowsOwnedChild, WindowsStdio,
+};
+use tokio::sync::Mutex;
+
+pub type ChildStdin = tokio::fs::File;
+pub type ChildStdout = tokio::fs::File;
+
+pub(super) fn set_system_environment(env: &mut BTreeMap<String, String>) {
+    // Keep Windows system commands available without searching the module's PATH
+    // or passing any of the module user's profile, credentials or shell settings.
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let system = Path::new(&root).join("System32");
+        env.insert("PATH".into(), system.to_string_lossy().into_owned());
+        env.insert("SystemRoot".into(), root);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn windows_claude_stdio_uses_pipes_and_stdin_close_stops_its_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = super::super::environment(dir.path());
+        env.insert("THALAMUS_TEST_PIPE".into(), "probe".into());
+        let executable = Path::new(&env["SystemRoot"]).join(r"System32\cmd.exe");
+        let (child, mut stdin, stdout) = spawn(
+            &executable,
+            [
+                "/d",
+                "/q",
+                "/c",
+                "set /p THALAMUS_TEST_PIPE= & set THALAMUS_TEST_PIPE & set /p done=",
+            ],
+            dir.path(),
+            env,
+            |_| Ok(()),
+        )
+        .unwrap();
+        stdin.write_all(b"from-thalamus\r\n").await.unwrap();
+        stdin.flush().await.unwrap();
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
+        // Stop even if cmd.exe didn't echo, so no pipe reader is left blocked.
+        child.stop(move || drop(stdin)).await.unwrap();
+        assert_eq!(
+            line.unwrap().unwrap().as_deref(),
+            Some("THALAMUS_TEST_PIPE=from-thalamus")
+        );
+        child.wait().await.unwrap();
+    }
+}
+
+/// Shared by the session's stop and reap paths. Only the handle to this launch's job
+/// can stop it; the on-disk identity is for proving an earlier launch is gone.
+#[derive(Clone)]
+pub struct Child(Arc<Mutex<Option<WindowsOwnedChild>>>);
+
+impl Child {
+    #[cfg(test)]
+    pub fn discard(&mut self) {
+        if let Ok(mut owned) = self.0.try_lock() {
+            owned.take();
+        }
+    }
+
+    pub async fn stop(&self, close_stdin: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let child = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(owned) = child.0.blocking_lock().as_mut() {
+                owned.stop(close_stdin)?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    pub async fn wait(&self) -> io::Result<ExitStatus> {
+        loop {
+            {
+                let mut child = self.0.lock().await;
+                let owned = child.as_ref().ok_or_else(|| {
+                    io::Error::other("Claude Code's exit status was already collected")
+                })?;
+                let status = owned.try_wait();
+                if !matches!(status, Ok(None)) {
+                    // Closing the job also ends any descendants the leader left behind.
+                    child.take();
+                    return status.map(Option::unwrap);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+pub(super) fn spawn(
+    executable: &Path,
+    args: impl IntoIterator<Item = impl Into<OsString>>,
+    working_dir: &Path,
+    environment: BTreeMap<String, String>,
+    record: impl FnOnce(&identity::ProcessIdentity) -> io::Result<()>,
+) -> Result<(Child, ChildStdin, ChildStdout), identity::IdentityError> {
+    let (stdin_read, stdin_write) = io::pipe()?;
+    let (stdout_read, stdout_write) = io::pipe()?;
+    let stdin = windows_inheritable(stdin_read.as_handle())?;
+    let stdout = windows_inheritable(stdout_write.as_handle())?;
+    let stderr = windows_inheritable(File::options().write(true).open("NUL")?.as_handle())?;
+    let args: Vec<_> = args.into_iter().map(Into::into).collect();
+    let environment: Vec<_> = environment
+        .into_iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect();
+    let owned = WindowsOwnedChild::spawn_recorded(
+        WindowsLaunch {
+            executable,
+            args: &args,
+            environment: Some(&environment),
+            working_dir: Some(working_dir),
+            stdio: WindowsStdio {
+                stdin: stdin.as_handle(),
+                stdout: stdout.as_handle(),
+                stderr: stderr.as_handle(),
+            },
+            inherited_handles: &[],
+        },
+        record,
+    )?;
+    Ok((
+        Child(Arc::new(Mutex::new(Some(owned)))),
+        ChildStdin::from_std(File::from(OwnedHandle::from(stdin_write))),
+        ChildStdout::from_std(File::from(OwnedHandle::from(stdout_read))),
+    ))
+}

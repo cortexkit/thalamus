@@ -431,9 +431,11 @@ struct TurnEnd {
 /// signals that stop it.
 struct Live {
     /// `None` once closed: by a stop, or after a write that didn't finish.
-    stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
+    stdin: tokio::sync::Mutex<Option<process::ChildStdin>>,
     #[cfg(unix)]
     owned: thalamus_harness::process_identity::OwnedProcess,
+    #[cfg(windows)]
+    owned: process::Child,
     exited: tokio::sync::watch::Receiver<bool>,
     /// The process's start count.
     generation: u64,

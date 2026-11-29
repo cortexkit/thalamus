@@ -331,13 +331,21 @@ impl ClaudeCodeHost {
         }) else {
             return;
         };
-        #[cfg(not(unix))]
-        {
-            // No Windows launch can create a live owned child.
-            drop(live);
-        }
-        #[cfg(unix)]
         Self::stop_owned(session, live).await;
+    }
+
+    #[cfg(windows)]
+    async fn stop_owned(session: &Session, live: Arc<Live>) {
+        let input = live.clone();
+        let stopped = live.owned.stop(move || {
+            // If a writer is blocked, continue the job's stop without waiting for it.
+            if let Ok(mut stdin) = input.stdin.try_lock() {
+                stdin.take();
+            }
+        });
+        if let Err(error) = stopped.await {
+            tracing::warn!(target: "claude_code", session = %session.reference, %error, "Claude Code's job did not stop cleanly");
+        }
     }
 
     #[cfg(unix)]
@@ -547,7 +555,7 @@ impl std::fmt::Display for WriteError {
     }
 }
 
-async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Result<(), String> {
+async fn write_line(stdin: &mut process::ChildStdin, line: &str) -> Result<(), String> {
     stdin
         .write_all(format!("{line}\n").as_bytes())
         .await
@@ -603,6 +611,8 @@ pub(super) fn install(
         state.generation
     };
     let (exited_tx, exited) = tokio::sync::watch::channel(false);
+    #[cfg(windows)]
+    let owned = started.child.clone();
     tokio::spawn(read_events(
         Arc::downgrade(session),
         started.stdout,
@@ -621,6 +631,8 @@ pub(super) fn install(
         stdin: tokio::sync::Mutex::new(Some(started.stdin)),
         #[cfg(unix)]
         owned: started.process,
+        #[cfg(windows)]
+        owned,
         exited,
         generation,
     }));
@@ -630,7 +642,7 @@ pub(super) fn install(
 /// Follow a process's stdout: turns opening and closing, and each prompt's progress.
 async fn read_events(
     session: Weak<Session>,
-    stdout: tokio::process::ChildStdout,
+    stdout: process::ChildStdout,
     generation: u64,
     host: Weak<ClaudeCodeHost>,
 ) {
@@ -686,12 +698,14 @@ async fn read_events(
 /// ([`State::exited`]).
 async fn wait_for_exit(
     (session, host): (Weak<Session>, Weak<ClaudeCodeHost>),
-    mut child: thalamus_harness::process_identity::OwnedAsyncChild,
+    child: process::Child,
     generation: u64,
     exited: tokio::sync::watch::Sender<bool>,
     tools: Arc<super::mcp::Server>,
     registration: Registration,
 ) {
+    #[cfg(unix)]
+    let mut child = child;
     let status = child.wait().await;
     let _ = exited.send(true);
     let Some(session) = session.upgrade() else {

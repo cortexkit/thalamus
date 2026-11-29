@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Download on a networked builder, then stage the verified archive on Windows:
+#   fetch.sh download <bundle-directory> [version]
+#   fetch.sh stage <bundle-directory> <destination-directory> [version]
+# Neither mode runs Claude Code or any npm package scripts. Set
+# THALAMUS_CLAUDE_CODE_BIN to <destination-directory>/claude.exe for the tests.
+mode=${1:-}
+case "$mode:$#" in
+    download:2|download:3) version=${3:-2.1.332} ;;
+    stage:3|stage:4) version=${4:-2.1.332} ;;
+    *) echo "Usage: $0 download <bundle> [version] | stage <bundle> <destination> [version]" >&2; exit 2 ;;
+esac
+case "$version" in
+    2.1.332)
+        integrity='sha512-BqPm3Fqw8LqRooC8QZUVAfaepl+jNb7JV1yp1atCyoU6kpm1CZ7z/6+IUHsrD8ljq/K2yb13obMw0mo3BA5dzw=='
+        ;;
+    *) echo "No verified Claude Code Windows x64 download for $version" >&2; exit 2 ;;
+esac
+archive=claude-code-win32-x64-$version.tgz
+bundle=$2
+
+verify() {
+    node - "$1" "$integrity" <<'JS'
+const { createHash } = require('node:crypto');
+const { createReadStream } = require('node:fs');
+const [path, expected] = process.argv.slice(2);
+(async () => {
+    const hash = createHash('sha512');
+    for await (const chunk of createReadStream(path)) hash.update(chunk);
+    const actual = 'sha512-' + hash.digest('base64');
+    if (actual !== expected) throw new Error(`SHA-512 mismatch for ${path}: ${actual}`);
+    console.log(`${actual}  ${path}`);
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+JS
+}
+
+case "$mode" in
+    download)
+        mkdir -p "$bundle"
+        stage=$(mktemp -d "$bundle/.fetch.XXXXXX")
+        trap 'rm -rf "$stage"' EXIT
+        curl --fail --location --retry 3 --silent --show-error \
+            --output "$stage/$archive" "https://registry.npmjs.org/@anthropic-ai/claude-code-win32-x64/-/$archive"
+        verify "$stage/$archive"
+        mv -f "$stage/$archive" "$bundle/$archive"
+        ;;
+    stage)
+        verify "$bundle/$archive"
+        destination=$3
+        mkdir -p "$destination"
+        stage=$(mktemp -d "$destination/.extract.XXXXXX")
+        trap 'rm -rf "$stage"' EXIT
+        tar -xzf "$bundle/$archive" -C "$stage" package/claude.exe
+        mv -f "$stage/package/claude.exe" "$destination/claude.exe"
+        echo "Staged Windows x64 Claude Code $version: $destination/claude.exe"
+        ;;
+esac

@@ -11,10 +11,20 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::time::Duration;
-use thalamus_harness::process_identity::{self as identity, OwnedAsyncChild};
+use thalamus_harness::process_identity as identity;
 use tokio::io::AsyncReadExt;
+
+#[cfg(unix)]
+pub use thalamus_harness::process_identity::OwnedAsyncChild as Child;
+#[cfg(unix)]
+pub use tokio::process::{ChildStdin, ChildStdout};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{Child, ChildStdin, ChildStdout};
 
 /// The Claude Code version staged for new installs.
 pub const PINNED_VERSION: &str = "2.1.332";
@@ -30,7 +40,7 @@ const VERSION_GRACE: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug)]
 pub struct Spec {
     pub executable: PathBuf,
-    /// The session's private folder: HOME, XDG folders, TMPDIR and Claude Code's config
+    /// The session's private folder: the home, temp and Claude Code config
     /// folder all live under it, and it outlives the process so `--resume` finds the
     /// session file again.
     pub folder: PathBuf,
@@ -245,17 +255,8 @@ impl Spec {
 /// keep Claude Code from compacting, updating or reporting anything, and what the
 /// module's MCP server needs for the plan's tools to reach the model whole.
 pub fn environment(folder: &Path) -> BTreeMap<String, String> {
-    let home = folder.join("home");
     let path = |p: PathBuf| p.to_string_lossy().into_owned();
     let mut env = BTreeMap::from([
-        ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
-        ("LANG".to_owned(), "C.UTF-8".to_owned()),
-        ("HOME".to_owned(), path(home.clone())),
-        ("XDG_CONFIG_HOME".to_owned(), path(home.join(".config"))),
-        ("XDG_DATA_HOME".to_owned(), path(home.join(".local/share"))),
-        ("XDG_STATE_HOME".to_owned(), path(home.join(".local/state"))),
-        ("XDG_CACHE_HOME".to_owned(), path(home.join(".cache"))),
-        ("TMPDIR".to_owned(), path(folder.join("tmp"))),
         ("CLAUDE_CONFIG_DIR".to_owned(), path(config_dir(folder))),
         // Where the mod reads each run's model and effort ([`run_selection_file`]).
         (
@@ -280,6 +281,14 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
             "1".to_owned(),
         ),
     ]);
+    #[cfg(unix)]
+    env.extend([
+        ("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned()),
+        ("LANG".to_owned(), "C.UTF-8".to_owned()),
+    ]);
+    #[cfg(windows)]
+    windows::set_system_environment(&mut env);
+    env.extend(private_directories(folder).map(|(name, dir)| (name.to_owned(), path(dir))));
     env.extend(
         super::mcp::ENVIRONMENT
             .iter()
@@ -288,19 +297,38 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
     env
 }
 
+#[cfg(unix)]
+fn private_directories(folder: &Path) -> [(&'static str, PathBuf); 6] {
+    let home = folder.join("home");
+    [
+        ("HOME", home.clone()),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_DATA_HOME", home.join(".local/share")),
+        ("XDG_STATE_HOME", home.join(".local/state")),
+        ("XDG_CACHE_HOME", home.join(".cache")),
+        ("TMPDIR", folder.join("tmp")),
+    ]
+}
+
+#[cfg(windows)]
+fn private_directories(folder: &Path) -> [(&'static str, PathBuf); 5] {
+    let home = folder.join("home");
+    [
+        ("USERPROFILE", home.clone()),
+        ("APPDATA", home.join("AppData").join("Roaming")),
+        ("LOCALAPPDATA", home.join("AppData").join("Local")),
+        ("TEMP", folder.join("tmp")),
+        ("TMP", folder.join("tmp")),
+    ]
+}
+
 /// Make `folder` and the folders Claude Code is pointed at, readable by this user alone.
 pub fn prepare_folder(folder: &Path) -> std::io::Result<()> {
-    let home = folder.join("home");
-    for dir in [
-        folder.to_path_buf(),
-        home.clone(),
-        home.join(".config"),
-        home.join(".local/share"),
-        home.join(".local/state"),
-        home.join(".cache"),
-        folder.join("tmp"),
-        config_dir(folder),
-    ] {
+    for dir in [folder.to_path_buf()]
+        .into_iter()
+        .chain(private_directories(folder).map(|(_, dir)| dir))
+        .chain([config_dir(folder)])
+    {
         #[cfg(unix)]
         std::fs::create_dir_all(&dir)?;
         #[cfg(windows)]
@@ -325,31 +353,10 @@ pub fn parse_version(output: &str) -> Option<&str> {
 /// Refuse `executable` unless it is one of [`SUPPORTED_VERSIONS`], asked under the same
 /// private environment the sessions run under (in `folder`).
 pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), String> {
-    if cfg!(windows) {
-        return Err(super::UNSUPPORTED.into());
-    }
     prepare_folder(folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
-    let mut probe = tokio::process::Command::new(executable);
-    probe
-        .arg("--version")
-        .current_dir(folder)
-        .env_clear()
-        .envs(environment(folder))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let output = tokio::time::timeout(VERSION_GRACE, async {
-        let mut child =
-            OwnedAsyncChild::spawn_watched_with(&mut probe, &[], identity::HostEnvironment::Clear)
-                .map_err(|error| error.to_string())?;
-        let mut stdout = child.stdout.take().ok_or("no stdout")?;
-        let mut bytes = Vec::new();
-        let (status, _) = tokio::try_join!(child.wait(), stdout.read_to_end(&mut bytes))
-            .map_err(|error| error.to_string())?;
-        Ok::<_, String>((status, bytes))
-    })
-    .await
-    .map_err(|_| "claude --version didn't answer".to_owned())??;
+    let output = tokio::time::timeout(VERSION_GRACE, probe_version(executable, folder))
+        .await
+        .map_err(|_| "claude --version didn't answer".to_owned())??;
     let text = String::from_utf8_lossy(&output.1);
     match parse_version(&text) {
         Some(version) if output.0.success() && SUPPORTED_VERSIONS.contains(&version) => Ok(()),
@@ -362,29 +369,75 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), Strin
     }
 }
 
-/// A started Claude Code: its stdin and stdout, and the authority to signal its process.
+#[cfg(unix)]
+async fn probe_version(
+    executable: &Path,
+    folder: &Path,
+) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    let mut probe = tokio::process::Command::new(executable);
+    probe
+        .arg("--version")
+        .current_dir(folder)
+        .env_clear()
+        .envs(environment(folder))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = Child::spawn_watched_with(&mut probe, &[], identity::HostEnvironment::Clear)
+        .map_err(|error| error.to_string())?;
+    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+    read_version_output(child.wait(), &mut stdout).await
+}
+
+#[cfg(windows)]
+async fn probe_version(
+    executable: &Path,
+    folder: &Path,
+) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    let (child, stdin, mut stdout) = windows::spawn(
+        executable,
+        ["--version"],
+        folder,
+        environment(folder),
+        |_| Ok(()),
+    )
+    .map_err(|error| error.to_string())?;
+    drop(stdin);
+    read_version_output(child.wait(), &mut stdout).await
+}
+
+async fn read_version_output(
+    wait: impl std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
+    stdout: &mut ChildStdout,
+) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    let mut bytes = Vec::new();
+    let (status, _) = tokio::try_join!(wait, stdout.read_to_end(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    Ok((status, bytes))
+}
+
+/// A started Claude Code: its stdin and stdout, and the authority to stop it.
 pub struct Started {
-    pub stdin: tokio::process::ChildStdin,
-    pub stdout: tokio::process::ChildStdout,
+    pub stdin: ChildStdin,
+    pub stdout: ChildStdout,
     #[cfg(unix)]
     pub process: identity::OwnedProcess,
     /// Waits for the process to exit and reaps it.
-    pub child: OwnedAsyncChild,
+    pub child: Child,
 }
 
-/// Start Claude Code as `spec` says, in the module's process group, watched so it stops when
-/// the module does. Its pid and start time are written to [`launch_record_file`] once its
-/// identity is captured and before it is let go to run Claude Code, so a later launch of the
-/// session, by this module or the next one, knows which process it must outlast
-/// ([`earlier_launch`]). If the module dies before the record is written, the process never
-/// runs Claude Code: its supervisor stops it.
+/// Start Claude Code under the module's containment, recording its exact identity before it
+/// is let go to run. A later launch must prove that process is gone ([`earlier_launch`]).
+/// The Unix supervisor or the Windows job stops the child if the module dies.
 pub fn start(spec: &Spec) -> Result<Started, String> {
-    if cfg!(windows) {
-        return Err(super::UNSUPPORTED.into());
-    }
     prepare_folder(&spec.folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
     spec.write_launch_files()
         .map_err(|error| format!("Claude Code's launch files: {error}"))?;
+    start_owned(spec)
+}
+
+#[cfg(unix)]
+fn start_owned(spec: &Spec) -> Result<Started, String> {
     let mut command = tokio::process::Command::new(&spec.executable);
     command
         .args(spec.arguments())
@@ -401,19 +454,12 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
         stop_report: Some(stop_report_file(&spec.folder)),
         keeper: false,
     };
-    let mut child = OwnedAsyncChild::spawn_watched_recorded(
+    let mut child = Child::spawn_watched_recorded(
         &mut command,
         &[],
         identity::HostEnvironment::Clear,
         &options,
-        |launched| {
-            #[cfg(test)]
-            tests::launch_point("before_record", launched);
-            record_launch(&spec.folder, launched)?;
-            #[cfg(test)]
-            tests::launch_point("after_record", launched);
-            Ok(())
-        },
+        |launched| record_before_release(&spec.folder, launched),
     )
     .map_err(|error| format!("starting Claude Code: {error}"))?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -423,10 +469,40 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
     Ok(Started {
         stdin,
         stdout,
-        #[cfg(unix)]
         process: child.process(),
         child,
     })
+}
+
+#[cfg(windows)]
+fn start_owned(spec: &Spec) -> Result<Started, String> {
+    let (child, stdin, stdout) = windows::spawn(
+        &spec.executable,
+        spec.arguments(),
+        &spec.project,
+        spec.environment(),
+        |launched| record_before_release(&spec.folder, launched),
+    )
+    .map_err(|error| format!("starting Claude Code: {error}"))?;
+    Ok(Started {
+        stdin,
+        stdout,
+        child,
+    })
+}
+
+fn record_before_release(
+    folder: &Path,
+    launched: &identity::ProcessIdentity,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    #[cfg(test)]
+    tests::launch_point("before_record", launched);
+    record_launch(folder, launched)?;
+    #[cfg(target_os = "linux")]
+    #[cfg(test)]
+    tests::launch_point("after_record", launched);
+    Ok(())
 }
 
 /// How long a stop waits after each step: closing stdin (Claude Code ends a headless
@@ -441,6 +517,7 @@ pub fn launch_record_file(folder: &Path) -> PathBuf {
 
 /// What the last stop of the session's Claude Code found it had started: its direct
 /// children before each signal, which no stop signals.
+#[cfg(unix)]
 pub fn stop_report_file(folder: &Path) -> PathBuf {
     folder.join("stop-report.json")
 }
@@ -510,12 +587,14 @@ pub fn earlier_launch(folder: &Path) -> Result<Option<identity::ProcessIdentity>
 /// The stop report the module writes when it stops Claude Code itself, in the shape the
 /// supervisor writes its own (`thalamus-host-supervisor`'s `stop_report`): Claude Code's
 /// direct children before each signal, which are only reported.
+#[cfg(unix)]
 pub struct StopReport {
     path: PathBuf,
     host: u32,
     phases: Vec<Value>,
 }
 
+#[cfg(unix)]
 impl StopReport {
     pub fn new(folder: &Path, host: u32) -> Self {
         Self {
@@ -686,18 +765,27 @@ pub(crate) mod tests {
     #[test]
     fn the_environment_is_built_from_nothing() {
         let env = spec(false).environment();
-        for (name, file) in [
-            ("HOME", "home"),
+        #[cfg(unix)]
+        let platform = [("HOME", "home"), ("TMPDIR", "tmp")];
+        #[cfg(windows)]
+        let platform = [
+            ("USERPROFILE", "home"),
+            ("APPDATA", "home/AppData/Roaming"),
+            ("LOCALAPPDATA", "home/AppData/Local"),
+            ("TEMP", "tmp"),
+            ("TMP", "tmp"),
+        ];
+        for (name, file) in platform.into_iter().chain([
             ("CLAUDE_CONFIG_DIR", "config"),
-            ("TMPDIR", "tmp"),
             (RUN_SELECTION_ENV, "run-selection.json"),
-        ] {
+        ]) {
             assert_eq!(
                 Path::new(&env[name]),
                 Path::new(&format!("/data/claude-code/sessions/s/{file}")),
                 "{name}"
             );
         }
+        #[cfg(unix)]
         assert!(Path::new(&env["XDG_CONFIG_HOME"]).starts_with("/data/claude-code/sessions/s/home"));
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
         // Claude Code never compacts by itself, and `/compact` stays a command for the
@@ -721,11 +809,39 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_start_records_the_native_process_before_reaping_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\where.exe");
+        let spec = Spec {
+            executable,
+            folder: dir.path().join("session"),
+            project: dir.path().to_path_buf(),
+            ..spec(false)
+        };
+        // where.exe rejects Claude Code's arguments. It still has to run under a job
+        // and leave an exact identity, even if it exits before the parent is scheduled.
+        let started = start(&spec).unwrap();
+        let recorded = earlier_launch(&spec.folder).unwrap().unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(10), started.child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!status.success());
+        assert!(recorded.pid > 4);
+        assert!(identity::proven_gone(&recorded));
+    }
+
     /// A stand-in module process sets this to stop at a named point of [`start`]: before
     /// the launch record is written, or after it and before the process is let go to run.
+    #[cfg(target_os = "linux")]
     type LaunchHook = Box<dyn Fn(&str, &identity::ProcessIdentity) + Send>;
+    #[cfg(target_os = "linux")]
     static LAUNCH_HOOK: std::sync::Mutex<Option<LaunchHook>> = std::sync::Mutex::new(None);
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn launch_point(point: &str, launched: &identity::ProcessIdentity) {
         if let Some(hook) = LAUNCH_HOOK
             .lock()

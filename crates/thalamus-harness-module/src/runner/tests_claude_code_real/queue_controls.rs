@@ -1,5 +1,6 @@
 //! Direct stream-json probes: the runner does not yet send these queue controls.
 use super::*;
+use crate::claude_code::process::{Child, ChildStdin, ChildStdout};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -13,8 +14,8 @@ struct Probe {
     root: PathBuf,
     out: PathBuf,
     spec: crate::claude_code::process::Spec,
-    stdin: tokio::process::ChildStdin,
-    child: thalamus_harness::process_identity::OwnedAsyncChild,
+    stdin: ChildStdin,
+    child: Child,
     events: Vec<Value>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
     _server: Kill,
@@ -89,9 +90,7 @@ impl Probe {
         }
     }
 
-    fn read_stdout(
-        stdout: tokio::process::ChildStdout,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
+    fn read_stdout(stdout: ChildStdout) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stdout).lines();
@@ -238,7 +237,10 @@ impl Probe {
     }
 
     async fn stop(&mut self) {
+        #[cfg(unix)]
         let _ = self.child.start_kill();
+        #[cfg(windows)]
+        let _ = self.child.stop(|| {}).await;
         let _ = self.child.wait().await;
     }
 
@@ -326,7 +328,10 @@ impl Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = self.child.start_kill();
+        #[cfg(windows)]
+        self.child.discard();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

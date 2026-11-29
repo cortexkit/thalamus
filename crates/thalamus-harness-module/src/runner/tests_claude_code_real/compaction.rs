@@ -4,6 +4,7 @@
 //! marker, a module restart and a `--resume`, refusing what it can't render, and leaving a
 //! session whose plan names no compaction provider as it was.
 use super::*;
+use crate::claude_code::process::{ChildStdin, ChildStdout};
 
 #[path = "compaction/host_rows.rs"]
 mod host_rows;
@@ -14,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 /// Wait up to `wait` for the next stdout event of `lines` that `wanted` takes.
 async fn next_event(
-    lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<ChildStdout>>,
     wait: Duration,
     wanted: impl Fn(&Value) -> bool,
 ) -> Value {
@@ -34,7 +35,7 @@ async fn next_event(
 }
 
 /// Write `line` to a Claude Code process's input.
-async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) {
+async fn write_line(stdin: &mut ChildStdin, line: &str) {
     stdin
         .write_all(format!("{line}\n").as_bytes())
         .await
@@ -108,7 +109,10 @@ async fn claude_codes_limits(root: &Path, port: u16, model: &str) -> (u64, u64) 
         event["type"] == "control_response"
     })
     .await;
+    #[cfg(unix)]
     let _ = started.child.start_kill();
+    #[cfg(windows)]
+    let _ = started.child.stop(move || drop(started.stdin)).await;
     let window = find(&usage, "maxTokens")
         .and_then(Value::as_u64)
         .unwrap_or_else(|| panic!("{model}: get_context_usage named no maxTokens: {usage}"));

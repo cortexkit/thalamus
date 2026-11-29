@@ -3,9 +3,9 @@
 //! and steers on stdin, stops a turn with Claude Code's interrupt, resumes a session after
 //! a module restart, and serves the session's history from Claude Code's own session file.
 //!
-//! These need the pinned Claude Code (`probes/claude-code-linux/fetch.sh` on Linux or
-//! `probes/macos-hosts/fetch.sh` on macOS; name the binary in `THALAMUS_CLAUDE_CODE_BIN`)
-//! and `python3`. Each
+//! These need the pinned Claude Code (`probes/claude-code-linux/fetch.sh` on Linux,
+//! `probes/claude-code-windows/fetch.sh` on Windows or `probes/macos-hosts/fetch.sh` on macOS;
+//! name the binary in `THALAMUS_CLAUDE_CODE_BIN`) and `python3`. Each
 //! session gets its own private HOME and config folder under the test's scratch folder,
 //! its launch secret as API key, the module's mod, and the loopback stand-in as its model
 //! in the gateway's place; nothing reaches a real account. The plan's one tool, `echo`,
@@ -318,7 +318,10 @@ impl Rig {
         tokio::task::JoinHandle<()>,
         Arc<mcp::Server>,
     ) {
+        #[cfg(unix)]
         let host = ClaudeCodeHost::new(ledger.clone(), config.clone(), root);
+        #[cfg(windows)]
+        let host = ClaudeCodeHost::synthetic(ledger.clone(), config.clone(), root);
         let plans: Arc<dyn crate::native_tools::Provider> = if config.fork_tools {
             Arc::new(forks::tools_tests::ReadOnlyEcho(ProviderHandle(
                 provider.clone(),
