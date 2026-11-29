@@ -118,11 +118,15 @@ export function createAsks() {
     // A prompt of the session was admitted, and the module's answer said whether the
     // first request of the run it starts has anything to ask for (`run_start.asks`: a
     // reason, or null for none). An answer that says nothing leaves that request asking.
-    admitted(session: string, answer: { asks?: unknown } | undefined) {
+    // `planChanged`: the plan generation the run starts under isn't the one the kept
+    // request went out under, so the run's first request asks for it: with the reason
+    // the admission names, or else as `run:plan_changed`.
+    admitted(session: string, answer: { asks?: unknown } | undefined, planChanged = false) {
       const state = sessions.get(session);
       if (!state) return;
       if (typeof answer?.asks === "string") state.waits = `run:${answer.asks}`;
-      state.runStart = answer !== undefined && answer !== null && answer.asks === null;
+      else if (planChanged) state.waits = "run:plan_changed";
+      state.runStart = !planChanged && answer !== undefined && answer !== null && answer.asks === null;
     },
     forget(session: string) {
       sessions.delete(session);

@@ -4733,9 +4733,9 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
             "the reminder went out apart from the tool result: {messages}"
         );
     }
-    // The send lands when the call is answered, so nothing waits; the request carrying
-    // the result still asks, because this session shows no numbers and so has no kept
-    // request to join to.
+    // The send lands when the call is answered, so nothing waits. The request carrying
+    // the result goes out without asking: the plugin holds the session's last request,
+    // and the reminder came with the call's answer, so nothing is left to ask for.
     let native = native_of(&rig, &binding);
     let asked = || -> Vec<Value> {
         recording
@@ -4754,7 +4754,7 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert_eq!(asked()[1], "nothing_to_join", "{:?}", asked());
+    assert_eq!(asked()[1], Value::Null, "{:?}", asked());
     // The send reads back delivered, and the session holds it as an entry of its own,
     // delivered with the call it rode.
     let again = rig.call(&provider, "session.send", reminder).await;
@@ -16856,11 +16856,13 @@ async fn real_opencode2_a_report_queued_while_the_module_was_away_is_applied_onc
             .contains(&native),
         "the next run's first request went before the queue"
     );
+    // Only the planted refusal: the first run's own reports of requests that went out
+    // without asking can reach the new instance too, each applied once by its own key.
     let applied: Vec<_> = rig
         .runner
         .outbox_applied()
         .into_iter()
-        .filter(|(session, key)| session == &reference && key.contains(&first))
+        .filter(|(session, key)| session == &reference && key == &format!("refused/{first}/1/0"))
         .collect();
     assert_eq!(
         applied.len(),

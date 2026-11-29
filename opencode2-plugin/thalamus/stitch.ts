@@ -277,6 +277,8 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
     },
     // The messages kept as handed over for `session`'s last request.
     handed: (session: string) => kept.get(session)?.handed,
+    // The plan generation `session`'s last request went out under, when one is kept.
+    generation: (session: string) => kept.get(session)?.under.generation,
     // Whether any request of `session` is kept. None is for a session that has sent
     // nothing since this plugin instance was loaded: OpenCode loads a directory's plugins
     // again after unloading them for an idle hour, and after a restart.

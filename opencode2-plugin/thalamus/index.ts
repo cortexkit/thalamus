@@ -741,8 +741,15 @@ export function createThalamus({
   };
   // What the module said, admitting a prompt, about the first request of the run the
   // prompt starts: a reason it must ask, or none (`Surface.run_start`). Also called by a
-  // replay of recorded requests, which admits no prompt.
-  const promptAdmitted = (session: string, runStart: Surface["run_start"]) => asks.admitted(session, runStart);
+  // replay of recorded requests, which admits no prompt. `generation` is the plan
+  // generation the admission answered under. A change can apply between the session's
+  // last request and the prompt (a flush, a refresh applied at once, a change the run's
+  // start commits), and the kept request went out under the generation before it: the
+  // run's first request is then not joined from it.
+  const promptAdmitted = (session: string, runStart: Surface["run_start"], generation?: number) => {
+    const kept = stitcher.generation(session);
+    asks.admitted(session, runStart, Number.isSafeInteger(generation) && kept !== undefined && kept !== generation);
+  };
   // A structured-output run ends at its counted `submit_result` call. OpenCode starts each
   // call as its part finishes streaming, so a call the model emitted after
   // `submit_result` starts after it: it waits here for that answer, then goes to the
@@ -979,7 +986,7 @@ export function createThalamus({
   async function admit(ctx: HostContext, sessionID: string) {
     const surface = await surfaceOf(sessionID);
     runOver.delete(sessionID);
-    promptAdmitted(sessionID, surface.run_start);
+    promptAdmitted(sessionID, surface.run_start, surface.generation);
     takeRunCache(sessionID, surface.cache);
     await ensure(ctx, surface.tools);
   }
