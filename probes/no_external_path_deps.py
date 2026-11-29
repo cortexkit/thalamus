@@ -5,7 +5,7 @@ A dependency taken by path from a sibling checkout (`../subconscious`, `../commo
 builds from whatever that checkout holds today. When the sibling publishes a new
 version, this repository's Cargo.lock still records the old one, and every
 `--locked` gate fails until someone refreshes it. A clone with no sibling checkout
-can't build at all. The fleet rule is that published crates come from crates.io, and
+can't build at all. This repository takes published crates from crates.io, and
 anything unpublished is taken as a git dependency pinned to a full commit.
 
 The question is put to Cargo, not to the manifests: `cargo metadata` resolves every

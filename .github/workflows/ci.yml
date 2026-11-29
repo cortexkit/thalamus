@@ -23,8 +23,7 @@ env:
 # can't change the toolchain under a gate.
 jobs:
   # Linux-only. The Windows build check is in scripts/gate.sh, and the tests that drive
-  # a real OpenCode, Pi or Claude Code are separate manual gates (they need those
-  # binaries, not CI). macOS stays the development platform (local cargo test + clippy).
+  # a real OpenCode, Pi or Claude Code need their host binaries and run separately.
   test:
     name: Test (ubuntu)
     runs-on: ubuntu-24.04
@@ -206,7 +205,7 @@ jobs:
 
       # A dependency taken by path from a sibling checkout builds from whatever that
       # checkout holds, so a new release there leaves this Cargo.lock stale and every
-      # --locked gate fails until someone refreshes it. The fleet rule is crates.io for
+      # --locked gate fails until someone refreshes it. This repository uses crates.io for
       # published crates and a full-commit git pin for the rest. The probe asks Cargo
       # which packages it took from a path and refuses any outside this repository,
       # after first proving it refuses a planted one.

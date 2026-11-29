@@ -9,8 +9,8 @@
 //! before it kept them, every forwarded call opened a new TCP connection, and each closed
 //! one held a local port in TIME_WAIT. This probe seeds a session of
 //! `SUBSCRIBE_REPLAY_MESSAGES` messages (80,000 by default, every reply carrying one tool
-//! call), lets the runner take it in, then replays its whole event log as prefrontal does
-//! (reopening from the last cursor whenever a stream ends with an error) while a second
+//! call), lets the runner take it in, then replays its whole event log, reopening from the
+//! last cursor whenever a stream ends with an error, while a second
 //! task makes ordinary reads through the holder. It prints:
 //!
 //! - `SUBSCRIBE_REPLAY_PHASE`: frames, streams, stream errors by text, the module's

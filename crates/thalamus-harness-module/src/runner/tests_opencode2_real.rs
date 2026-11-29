@@ -5894,8 +5894,8 @@ async fn real_opencode2_a_relayed_agent_notice_reaches_compaction_as_the_agents_
     }
     rig.running.shutdown().await;
 }
-/// A tool call its provider holds, as Basal's codemode holds a call until a person
-/// consents, completes on OpenCode 2 once the provider settles it: the module keeps the
+/// A tool call its provider holds (for example, while waiting for approval) completes on
+/// OpenCode 2 once the provider settles it: the module keeps the
 /// call open, collects the provider's late result, and the model's next request carries
 /// that result as the call's output.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2,7 +2,6 @@
 """Offline Codex 0.144.0 protocol probes; only synthetic providers and private homes."""
 import argparse
 import json
-import os
 from pathlib import Path
 import queue
 import signal

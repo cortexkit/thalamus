@@ -10,7 +10,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `crates/` | The Rust workspace (below). |
 | `opencode2-plugin/thalamus/` | The plugin the module loads into each OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against the published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` is the compaction view library built to WebAssembly, which stays JavaScript. |
 | `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.7.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The extension has a lockfile because its tests import Pi itself. |
-| `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip the text Claude Code adds to each request. |
+| `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip Claude Code's injected text, handle compaction markers, and apply the run's selected model and effort. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
 | `scripts/` | `gate.sh` and `gate-parallel.sh` (serial and parallel landing checks), `check-cortexkit-layout.sh`, and `release/` (release build, macOS signing/notarization, and ZIP asset packaging). |
 | `tests/support/` | Test helpers shared across crates. |
@@ -23,7 +23,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | Crate | What it holds |
 |---|---|
 | `thalamus-harness-module` | The `ck-thalamus-harness` binary: the `thalamus-harness` module and its offline commands. |
-| `thalamus-harness` | Host-independent parts: the adapter contract, the delivery ledger and the runner's base chain (`ledger/`), process identity, session-event v1 types and vectors, and the agent-data store. |
+| `thalamus-harness` | Host-independent parts: shared harness types, the delivery ledger and the runner's base chain (`ledger/`), process identity, session-event v1 types and vectors, and the agent-data store. |
 | `thalamus-harness-opencode` | Launches private OpenCode 2 servers and checks their versions (`host`), and the client for the OpenCode 2 server's API (`v2`, over the loopback client in `http`). |
 | `thalamus-harness-pi` | Pi launch and stop ladder, the RPC client, and read-only readers of Pi's session journal (`content`, `history`). |
 | `thalamus-high-water` | `store.high-water`: detects an older store put back in place and keeps never-reused numbers unused; also the shared `restore-install` command. |
@@ -92,15 +92,16 @@ npm typechecks and `node --test` suites, repository probes (`ckdev_test_names.py
 suites in `ci.yml` except the pin-reachability suite. The subconscious checkout must contain the
 daemon commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`.
 Pin reachability fetches from GitHub, so run `python3 probes/pin_reachability.py` on a
-networked machine or leave it to CI.
+networked machine or leave it to CI. CI also runs the release-script ShellCheck step,
+which is not in the landing gate.
 
 ### CI
 
 `.github/workflows/ci.yml` runs on pushes to `main` and `train/**`, pull requests,
 `workflow_dispatch` and `workflow_call`: formatting, watchdog unit tests, layout check,
-Clippy, workspace tests, the `keeper-test-seams` start-gap test, `npm ci` / typecheck /
-Node 24 suites for `pi-extension/thalamus`, `opencode2-plugin/thalamus` and
-`claude-code-plugin/thalamus`, `cargo nextest` across `kind(test)` with
+Clippy, workspace tests, the `keeper-test-seams` start-gap test, `npm ci` and typecheck
+for `pi-extension/thalamus` and `opencode2-plugin/thalamus`, Node 24 suites for those
+packages and `claude-code-plugin/thalamus`, `cargo nextest` across `kind(test)` with
 `THALAMUS_SUBCONSCIOUS_ROOT` set to the pinned subconscious checkout, and the Python
 probes and their unit suites, in the steps that follow the real-daemon tests. The
 [workflow's](.github/workflows/ci.yml) step names are the list of those checks; read
@@ -144,7 +145,7 @@ Tests that inject holder failures also require `THALAMUS_TEST_HOLDER_IMAGE` to n
 
 | Probe | Refuses |
 |---|---|
-| `scripts/check-cortexkit-layout.sh` | A tracked file under `.cortexkit/` other than `release-notes/`, `skills/`, `rules/`, `WORKER.md` and top-level project settings files (`.cortexkit/<module>.jsonc`), or a `git ls-files` that fails. |
+| `scripts/check-cortexkit-layout.sh` | A tracked file under `.cortexkit/` other than `release-notes/`, `skills/`, `rules/`, `WORKER.md` and top-level project settings files (`.cortexkit/<module>.jsonc`); a failed ignore-rule control or `git ls-files`. |
 | `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, a CI daemon checkout that disagrees with `[workspace.metadata.subc-test-daemon]`, or a test daemon older than a linked subc crate. |
 | `probes/no_external_path_deps.py` | A Cargo path dependency outside this repository. |
 | `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not in its register: neither `cargo test` nor the nextest slice would run it. |

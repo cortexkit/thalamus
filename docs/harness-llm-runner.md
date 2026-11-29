@@ -36,6 +36,11 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 | `step_hooks` | `["pre_user"]` | `["pre_user"]` |
 | `extensions` | `["harness.host_start"]` | none |
 
+Claude Code has the OpenCode 2 base declaration above with three fewer operations
+(`session.output_refs`, `session.output_ref_read`, `session.export`) and three fewer
+capability groups (`output_refs`, `refresh_relaunch`, `history_intake`). Its delivery
+modes use `turn_system`, not `turn_system_cleared`.
+
 A legacy `delivery: "queue"` send (or an absent delivery) behind an active turn waits
 in the runner as `["idle_start"]`, answering `pending` with a `submission_id` and no
 run yet, and starts its own turn once the active turn ends. On OpenCode 2 and Claude Code,
@@ -350,22 +355,28 @@ the request it signs.
   blocks and descriptors reads serve it as stored. Pi doesn't declare
   `media_only_send`: its image-only RPC prompt still journals an empty text block,
   whereas `media_only_send` requires media parts alone.
+- **Claude Code uploads**. The same upload operations accept PNG, JPEG, WebP and PDF.
+  Claude Code accepts an upload-only send. Reads refer to the media Claude Code
+  records in its session file, which can differ from the original upload if Claude
+  Code resizes it.
 - **Media references** (all three hosts). A `session.read` or raw `session.history` read with
   `media: "media_refs"` serves each message as an inline read does, with the same pages
   and limits, except that a photo or file holding its own bytes becomes, in place, the
   `media_ref` a `descriptors` read serves for it. Large text, tool arguments and
   reasoning stay inline, and a file named only by URL stays as it is. A tool's output
   stays exactly as the inline read serves it, its pictures as omission markers, unless
-  the read asks `tool_media: "refs"` (below). The ref's
+  a `session.read` asks `tool_media: "refs"` (below). The ref's
   `sha256` is what `session.media_read` takes. A runner not declaring the group
   refuses the mode as `invalid_params` naming `media`. Display rows carry each photo as a
   file part with the same reference on every host.
-- **Tool-result pictures** (`tool_media_refs`, all three hosts). An exact read that also
-  asks `tool_media: "refs"` lists a picture a tool returned (a `read` of a PNG, say)
-  under its call as a `media_ref`, with the shape photos have. The bytes stay in the
-  host's store: OpenCode 2's tool file, Pi's tool-result image data, Claude Code's
-  tool-result source. `session.media_read` serves them by the ref's `sha256`. A runner
-  not declaring the group refuses the option as `invalid_params`.
+- **Tool-result pictures** (`tool_media_refs`, all three hosts). A `session.read` with
+  `media: "media_refs"` and `tool_media: "refs"` lists an indexed picture a tool returned
+  (a `read` of a PNG, say) under its call as a `media_ref`, with the shape photos have.
+  Unindexed pictures still appear as omission markers. The bytes stay in the host's
+  store: OpenCode 2's tool file, Pi's tool-result image data, Claude Code's tool-result
+  source. `session.media_read` serves them by the ref's `sha256`. Other read modes,
+  `session.history`, and runners not declaring the group refuse the option as
+  `invalid_params` naming `tool_media`.
 - **Hand-back** (`call_yield`, all three hosts). A plan may mark one sender `person: true`, the
   app that carries the person's own messages. When that sender steers, and its send is
   neither a `notice` nor words spoken for an agent, the runner first stores the send. It

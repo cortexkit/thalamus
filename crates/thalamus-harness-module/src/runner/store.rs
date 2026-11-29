@@ -135,9 +135,6 @@ impl Drop for WriteWatch {
     }
 }
 
-pub(in crate::runner) mod retention;
-pub(crate) mod retention_fence;
-// Entry storage is installed but does not replace the legacy session record yet.
 pub(crate) mod call_identity;
 pub(crate) mod call_times;
 pub(crate) mod dead_lines;
@@ -147,6 +144,8 @@ pub(crate) mod display_rules;
 pub(crate) mod entries;
 pub(crate) mod entry_codec;
 pub(crate) mod handed_back_calls;
+pub(in crate::runner) mod retention;
+pub(crate) mod retention_fence;
 // Fork answer records, kept apart from the head's own records.
 pub(crate) mod forks;
 pub(crate) mod harness_content;

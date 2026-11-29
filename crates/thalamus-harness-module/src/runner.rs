@@ -3341,7 +3341,7 @@ impl Runner {
             ops::SESSION_SEND_STATUS | ops::SEND_STATUS => {
                 Box::pin(async move { text(self.send_status(binding, &params).await?) })
             }
-            ops::SESSION_ADOPT if GROUPS.contains(&groups::ADOPT) => {
+            ops::SESSION_ADOPT => {
                 Box::pin(async move { text(self.adopt(binding, &params).await?) })
             }
             ops::SESSION_RETRACT => {

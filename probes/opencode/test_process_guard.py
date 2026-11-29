@@ -1,5 +1,4 @@
 """Regression tests for private process-group cleanup and stale PID validation."""
-import io
 import json
 import os
 from pathlib import Path

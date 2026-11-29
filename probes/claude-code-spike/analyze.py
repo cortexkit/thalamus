@@ -118,7 +118,7 @@ def apply_string_rule(msgs: list[dict]) -> list[dict]:
 
 
 def journal_checks(name: str, reqs: list[dict], sessions: dict[str, str]):
-    """Q2: rebuild each main request from the session file."""
+    """Rebuild each main request from the session file."""
     journals = {k: R.Journal.parse(v) for k, v in sessions.items()}
     listing = ", ".join("%s (%d lines)" % (k.split("/")[-1], len(v.splitlines())) for k, v in sessions.items())
     say(f"  session files: {listing}")
@@ -254,7 +254,7 @@ def mod_injection_summary(name: str, evs: list[dict]):
 
 
 def rows_only_checks(name: str, reqs: list[dict], sessions: dict[str, str]):
-    """Q2, the older way: user/assistant rows only."""
+    """Reconstruct requests using only user and assistant rows."""
     res = []
     for r in reqs:
         if r.get("kind") != "main":
@@ -289,7 +289,7 @@ def rows_only_upto(lines, wire):
 
 
 def stability_checks(name: str, reqs: list[dict]):
-    """Q3: is request N's history unchanged in request N+1?"""
+    """Check whether each request's history is unchanged in the next request."""
     by_sess: dict = {}
     for r in reqs:
         if r.get("kind") == "main":

@@ -445,7 +445,7 @@ def sc_types(sc: Scenario):
 
 
 def sc_q1_today(sc: Scenario):
-    """Q1/Q2: `/compact` under today's DISABLE_COMPACT=1."""
+    """Run `/compact` under DISABLE_COMPACT=1."""
     p = sc.start("today", compaction="DISABLE_COMPACT", env={"CCPROBE_RECORD": "full"})
     history(p)
     compact(sc, p, "/compact " + marker("today", 4))
@@ -455,8 +455,10 @@ def sc_q1_today(sc: Scenario):
 
 
 def sc_q1_auto(sc: Scenario):
-    """Q1, Q3, Q4: `/compact <marker>` under DISABLE_AUTO_COMPACT=1, answered by the planned
-    hook with the marker alone; two turns after it; then `--resume` and one more turn."""
+    """Run `/compact <marker>` under DISABLE_AUTO_COMPACT=1 with a marker-only hook.
+
+    Send two more turns, then `--resume` and send another turn.
+    """
     env = {"CCPROBE_RECORD": "full"}
     p = sc.start("auto", env=env)
     history(p)
@@ -470,7 +472,7 @@ def sc_q1_auto(sc: Scenario):
 
 
 def sc_q1_twice(sc: Scenario):
-    """Q3/Q4: two markers in a row, a turn between them, then `--resume`."""
+    """Write two markers with a turn between them, then `--resume`."""
     env = {"CCPROBE_RECORD": "full"}
     p = sc.start("auto", env=env)
     history(p)
@@ -485,7 +487,7 @@ def sc_q1_twice(sc: Scenario):
 
 
 def sc_q1_disable_slash(sc: Scenario):
-    """Q1: does `--disable-slash-commands` stop `/compact` (and other commands) on stdin?"""
+    """Check whether `--disable-slash-commands` stops commands read from stdin."""
     for compaction in ("DISABLE_AUTO_COMPACT", "DISABLE_COMPACT"):
         sc.session = str(uuid.uuid4())
         p = sc.start(f"noslash-{compaction}", compaction=compaction, extra_args=["--disable-slash-commands"],
@@ -498,7 +500,7 @@ def sc_q1_disable_slash(sc: Scenario):
 
 
 def sc_q1_escape(sc: Scenario):
-    """Q1: the host's escape. The marked line reaches the model as text; the same line
+    """Test the host's escape. The marked line reaches the model as text; the same line
     without the mark is the command."""
     p = sc.start("escape", env={"CCPROBE_RECORD": "full"})
     history(p)
@@ -519,7 +521,7 @@ CONTROL_GUESSES = [
 
 
 def sc_q1_control(sc: Scenario):
-    """Q1: a control_request that compacts? Each guess's answer is recorded."""
+    """Record the response to each candidate compaction control request."""
     p = sc.start("control", env={"CCPROBE_RECORD": "full"})
     history(p)
     for request in CONTROL_GUESSES:
@@ -529,7 +531,7 @@ def sc_q1_control(sc: Scenario):
 
 
 def sc_q1_plugin(sc: Scenario):
-    """Q1: can the mod start a compaction itself (`$.session.compact` from turn.complete)?"""
+    """Check whether the mod can call `$.session.compact` from `turn.complete`."""
     p = sc.start("plugin", env={"CCPROBE_PLUGIN_COMPACT": "1", "CCPROBE_RECORD": "full"})
     p.turn("[[script:plain]] first")
     time.sleep(3)
@@ -543,7 +545,7 @@ HOOK_MODES = ["native", "skip", "throw", "empty-object", "messages-empty", "mess
 
 
 def sc_q2_mode(sc: Scenario, mode: str):
-    """Q2: one hook answer for `/compact <marker>`, then one turn."""
+    """Answer `/compact <marker>` with the selected hook response, then send a turn."""
     p = sc.start(mode, env={"CCPROBE_COMPACT": mode, "CCPROBE_RECORD": "full"})
     history(p)
     compact(sc, p, "/compact " + marker(mode, 4))
@@ -552,8 +554,10 @@ def sc_q2_mode(sc: Scenario, mode: str):
 
 
 def sc_q2_inputs(sc: Scenario):
-    """Q2: what `instructions` the hook gets for differently written `/compact` lines; the
-    planned hook refuses each that is not exactly a marker."""
+    """Record the hook's `instructions` for different `/compact` lines.
+
+    The hook refuses any instructions that are not exactly a marker.
+    """
     p = sc.start("inputs", env={"CCPROBE_RECORD": "full"})
     history(p)
     for line in ("/compact", "/compact keep the file names", "/compact   " + marker("spaced", 4) + "  ",
@@ -565,7 +569,7 @@ def sc_q2_inputs(sc: Scenario):
 
 
 def sc_q5_keep(sc: Scenario, mode: str):
-    """Q5: the marker plus kept messages, a turn after, then `--resume` and one turn."""
+    """Keep messages with the marker, then send a turn before and after `--resume`."""
     env = {"CCPROBE_COMPACT": mode, "CCPROBE_RECORD": "full"}
     p = sc.start("keep", env=env)
     p.turn("[[script:echo]] call the echo tool")
@@ -580,7 +584,7 @@ def sc_q5_keep(sc: Scenario, mode: str):
 
 
 def sc_q6(sc: Scenario, plan: str):
-    """Q6: `/compact <marker>` written while a turn's model request is held."""
+    """Write `/compact <marker>` while a turn's model request is held."""
     p = sc.start("during", env={"CCPROBE_RECORD": "full"})
     history(p)
     n = p.results()
@@ -601,7 +605,7 @@ def sc_q6(sc: Scenario, plan: str):
 
 
 def sc_q7(sc: Scenario, compaction: str, how: str, env: dict | None = None):
-    """Q7: does Claude Code itself refuse or cut a request as the conversation grows?"""
+    """Check whether Claude Code refuses or cuts a request as the history grows."""
     p = sc.start(how, compaction=compaction, env={"CCPROBE_RECORD": "full", **(env or {})})
     p.turn("[[script:plain]] warm up")
     if how.startswith("usage-"):
@@ -618,7 +622,7 @@ def sc_q7(sc: Scenario, compaction: str, how: str, env: dict | None = None):
 
 
 def sc_q7_gradual(sc: Scenario, compaction: str, turns: int = 30, chars: int = 160_000):
-    """Q7: the history's bytes grow past the window (each prompt about 40,000 tokens by
+    """Grow the history past the window (each prompt about 40,000 tokens by
     Claude Code's own estimate) while every response reports 1,000 input tokens."""
     p = sc.start("gradual", compaction=compaction, env={"CCPROBE_RECORD": "brief"})
     filler = ("lorem ipsum dolor sit amet " * (chars // 27 + 1))[:chars]
@@ -637,7 +641,7 @@ def sc_q7_gradual(sc: Scenario, compaction: str, turns: int = 30, chars: int = 1
 
 
 def sc_q7_then_compact(sc: Scenario):
-    """Q7: once Claude Code refuses at its blocking limit, does `/compact <marker>` let the
+    """Once Claude Code refuses at its blocking limit, does `/compact <marker>` let the
     next turn go out?"""
     p = sc.start("blocked", env={"CCPROBE_RECORD": "brief"})
     p.turn("[[script:plain]] warm up")
@@ -650,7 +654,7 @@ def sc_q7_then_compact(sc: Scenario):
 
 
 def sc_q8(sc: Scenario, messages: int):
-    """Q8: the cost of one `/compact <marker>` round on a session of `messages` messages."""
+    """Measure one `/compact <marker>` round on a session of `messages` messages."""
     env = {"CCPROBE_RECORD": "brief"}
     p = sc.start("build", env=env)
     t0 = time.time()

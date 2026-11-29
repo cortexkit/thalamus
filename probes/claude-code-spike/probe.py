@@ -423,14 +423,14 @@ def sc_types(run: Run):
 
 
 def sc_print_mode(run: Run):
-    """Q1: does a --plugin-dir mod load in a plain -p run? Q5 baseline."""
+    """Check whether a --plugin-dir mod loads in a plain -p run."""
     run.print_run("print-text", "[[script:one-tool]] run the echo", ["--dangerously-skip-permissions"])
     run.print_run("print-stream", "[[script:plain]] say something",
                   ["--output-format", "stream-json", "--verbose", "--include-hook-events"])
 
 
 def sc_stream_basic(run: Run):
-    """Q2-Q4: a multi-turn stream-json session with tool calls, then resume."""
+    """Run a multi-turn stream-json session with tool calls, then resume it."""
     s = run.stream("stream", ["--permission-mode", "bypassPermissions", "--replay-user-messages",
                               "--include-hook-events"])
     for prompt in ("[[script:two-rounds]] read a and b, then write c",
@@ -453,7 +453,7 @@ def sc_stream_basic(run: Run):
 
 
 def sc_steer_interrupt(run: Run):
-    """Q4: input while a turn runs (a steer), and an interrupt."""
+    """Send input during a turn (a steer), then interrupt."""
     s = run.stream("stream", ["--permission-mode", "bypassPermissions", "--replay-user-messages",
                               "--include-hook-events"])
     n0 = s.results()
@@ -509,7 +509,7 @@ def sc_steer_interrupt(run: Run):
 
 
 def sc_compact(run: Run, mode: str, keep: str = "2", resume: bool = False):
-    """Q1/Q2: a compaction through the mod's session.compact hook."""
+    """Request a compaction through the mod's session.compact hook."""
     env = {"CCSPIKE_COMPACT": mode, "CCSPIKE_KEEP": keep}
     s = run.stream("stream", ["--permission-mode", "bypassPermissions", "--include-hook-events"], env)
     for prompt in ("[[script:two-rounds]] read a and b, then write c",
@@ -533,7 +533,7 @@ def sc_compact(run: Run, mode: str, keep: str = "2", resume: bool = False):
 
 
 def sc_surface(run: Run):
-    """Q5: plan tools only (over MCP), built-ins off, own system prompt."""
+    """Use plan tools only (over MCP), with built-ins off and a custom system prompt."""
     mcp = {"mcpServers": {"plan": {"type": "stdio", "command": "python3",
                                    "args": [str(HERE / "mcp_stub.py"), str(run.out / "mcp.log")]}}}
     common = ["--tools", "", "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
@@ -552,7 +552,7 @@ def sc_surface(run: Run):
 
 
 def sc_autocompact(run: Run, label: str, tokens: int, args: list[str], env: dict | None = None):
-    """Q6: does a reply reporting `tokens` input tokens trigger compaction?"""
+    """Check whether a reply reporting `tokens` input tokens triggers compaction."""
     s = run.stream(label, ["--permission-mode", "bypassPermissions", *args], env)
     # Some history first, so a compaction has turns to summarise.
     s.turn("[[script:one-tool]] warm up")
@@ -567,7 +567,7 @@ def sc_autocompact(run: Run, label: str, tokens: int, args: list[str], env: dict
 
 
 def sc_interactive(run: Run):
-    """Q4: a person attaches to the session in a terminal."""
+    """Attach to the session from a terminal."""
     s = run.stream("headless", ["--permission-mode", "bypassPermissions"])
     s.turn("[[script:one-tool]] headless turn one")
     sid = s.session_id()
@@ -622,7 +622,7 @@ def sc_compact_plugin(run: Run):
 
 
 def sc_surface_strip(run: Run):
-    """Q5: the restricted surface again, with the mod removing what it can."""
+    """Use the restricted tool and prompt surface with the stripping mod loaded."""
     mcp = {"mcpServers": {"plan": {"type": "stdio", "command": "python3",
                                    "args": [str(HERE / "mcp_stub.py"), str(run.out / "mcp.log")]}}}
     common = ["--tools", "", "--strict-mcp-config", "--mcp-config", json.dumps(mcp),

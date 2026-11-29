@@ -1,6 +1,6 @@
 //! The Pi host launches one RPC child and a private agent directory per session. Pi's
 //! shutdown probe found that EOF/SIGTERM stops its shell tools, while SIGKILL leaves them
-//! behind. Launch and shutdown behavior was measured on Pi 1.1.0 and again on the pinned 1.3.0.
+//! behind. Launch and shutdown behavior was measured on Pi 1.1.0 and again on Pi 1.3.0.
 //!
 //! One Pi process serves one session. The module owns it through its stdin pipe: closing
 //! stdin is Pi's clean shutdown, and a module crash closes it too, so Pi never outlives

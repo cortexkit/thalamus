@@ -14,10 +14,8 @@ import type { RelayOptions, VaultClient, VaultError } from "../vault.ts";
 
 export const TOKEN = "a".repeat(64);
 
-// Claustrum's own published examples (claustrum
-// crates/credentials-module/tests/fixtures/enrollment_wire_contract.json): the
-// `credential.get` reply with every optional field present, a listing row, and the uniform
-// refusal.
+// Vault wire examples: a `credential.get` reply with every optional field present,
+// a listing row, and the uniform refusal.
 export const RECEIPT = '{"result":{"account_id":"00000000-0000-4000-8000-000000000000","credential_id":"oauth:anthropic","email":"consumer@example.invalid","expires_at_ms":1900000000000,"org_name":"Example Org","payload":[102,105,120,116,117,114,101,45,110,111,116,45,97,45,115,101,99,114,101,116],"project_id":"example-project-000000","record_version":42}}';
 export const LISTING = '{"result":{"credentials":[{"account_id":"00000000-0000-4000-8000-000000000000","auth_method":"oauth","categories":["anthropic-native","llm-provider"],"email":"consumer@example.invalid","id":"oauth:anthropic","operations":["read"],"org_name":"Example Org","plan_tier":"max_20x","plan_tier_source":"operator","provider_ids":["anthropic","claude-code"],"record_version":232,"refresh_adapter":"anthropic","serves":["anthropic"],"state":"active","type":"oauth"}],"grant_tuples":[{"operation":"read","selector":"llm-provider","selector_kind":"category"}],"grants":1,"view":"0GMjpr28i6Slz1xMqyevm73ZGL6qMU/yR0DehAT6OsA="}}';
 export const NOT_FOUND = '{"result":{"error":{"class":"permanent","code":"not_found"}}}';

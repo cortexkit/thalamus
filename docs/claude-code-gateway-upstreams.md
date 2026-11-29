@@ -90,11 +90,11 @@ Model Context Protocol (MCP) denials targeting the `thalamus` server or
 its tools, and forced login/provider policies refuse the host
 as `host_policy_refused`, naming the setting and its document, and degrade module health.
 `allowManagedHooksOnly` restricts hooks for `true`, `"true"`, or invalid non-null values;
-`false`, `"false"`, and an unset/null value do not add a restriction. Our `--plugin-dir`
+`false`, `"false"`, and an unset/null value do not add a restriction. Thalamus's `--plugin-dir`
 plugin is not a managed plugin, so its compaction hook cannot run under this restriction.
 A later clean
 launch check clears that health reason. Managed bearer tokens and `apiKeyHelper` are
-allowed: they do not authenticate a request without our launch key and their credential
+allowed: they do not authenticate a request without the gateway's launch key and their credential
 headers are removed before forwarding.
 
 For policy invisible in those documents, a process exiting before a gateway request reports

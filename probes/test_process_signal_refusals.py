@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import json
 import os
 from pathlib import Path
 import signal
@@ -51,13 +50,6 @@ def definitions(relative, names, namespace):
     return namespace
 
 
-def body_of(relative, name):
-    """The unparsed body of one function, for running a loop out of its module."""
-    tree = ast.parse((ROOT / relative).read_text())
-    node = next(item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == name)
-    return tree, node
-
-
 class Recorder:
     """A signal sink that records instead of delivering."""
 
@@ -72,16 +64,8 @@ class Recorder:
         self.calls.append(("killpg", args))
         return None
 
-    def process_kill(self, *args, **kwargs):
-        self.calls.append(("process.kill", args))
-        return None
-
-    def subprocess_run(self, *args, **kwargs):
-        self.calls.append(("subprocess.run", args))
-        return types.SimpleNamespace(stdout="", returncode=0, stderr="")
-
     def dispatched(self):
-        return [call for call in self.calls if call[0] != "subprocess.run"]
+        return self.calls
 
 
 class _RecordingOS:

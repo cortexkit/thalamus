@@ -1,10 +1,7 @@
 //! A stand-in vault behind the relay's [`Vault`] seam: the only fake the relay's tests
-//! use. Its replies are claustrum's own published examples (claustrum
-//! `crates/credentials-module/tests/fixtures/enrollment_wire_contract.json`, and
-//! `docs/wire-contract-v1.md` §5a for `usage.report_scoped`, and the login condition
-//! vectors for condition reports and clears), widened with rows of the
-//! same shape so every share has members and non-members. It records every request
-//! body, so a test can check what the module sent.
+//! use. Its replies follow the vault's credential, usage and login condition wire
+//! examples, with extra rows so every share has members and non-members. It records
+//! every request body, so a test can check what the module sent.
 
 use super::server::NOT_FOUND;
 use super::vault::{End, Failure, Service, Stream, Vault};
