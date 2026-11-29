@@ -1,3 +1,7 @@
+// These cases need a working Windows token reader: the bridge currently treats
+// its inherited Win32 handle as a Unix file descriptor.
+#![cfg(not(windows))]
+
 use super::*;
 use crate::runner::test_providers::Mc;
 

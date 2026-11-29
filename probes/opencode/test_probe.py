@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import probe
+import process_guard
 from process_guard import ProcessGroupManager
 
 
@@ -18,7 +19,7 @@ class ProbeTests(unittest.TestCase):
             def private_manager(name):
                 return stack.enter_context(ProcessGroupManager(name, private_dir=Path(folder) / "private"))
 
-            with (patch.object(probe, "ProcessGroupManager", side_effect=private_manager),
+            with (patch.object(process_guard, "ProcessGroupManager", side_effect=private_manager),
                   patch.object(probe.shutil, "which", return_value="/example/opencode"),
                   patch.object(probe.subprocess, "check_output", return_value="stub version"),
                   patch.object(probe, "listener_9999", return_value=None),

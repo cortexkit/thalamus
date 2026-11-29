@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(all(test, target_os = "linux"))]
 use std::process::Child;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, feature = "test-support")))]
 use std::process::Command;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -19,7 +19,12 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +62,11 @@ const RECORD_PREFIX: &str = "opencode-host-";
 const RECORD_SCHEMA: u32 = 2;
 const STARTUP_LOG_FILE: &str = "server.log";
 /// The previous server's log, kept across one relaunch.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 const PREVIOUS_LOG_FILE: &str = "server.log.previous";
 
 #[derive(Clone)]
@@ -128,7 +137,11 @@ pub struct LoginOutcome {
 }
 
 /// How long one unattended login may take before the launch is refused.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 const LOGIN_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -586,6 +599,11 @@ async fn probe_version(
         .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        private_dir(&probe_root.join("tmp"))?;
+        probe.envs(windows_private_environment(&probe_root));
+    }
     let output = tokio::time::timeout_at(deadline, probe.output())
         .await
         .map_err(|_| HostError::StartupTimeout)??;
@@ -920,7 +938,11 @@ const LOGINS_DONE: &str = "logins-done.json";
 /// gone, its enrollment not approved yet) leaves only that provider unusable, so it
 /// doesn't stop the host, which may serve many sessions; it is tried again at the next
 /// start. Only being unable to run logins at all refuses the launch.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn login(
     executable: &Path,
     state_dir: &Path,
@@ -1000,7 +1022,6 @@ fn login(
             ])
             .current_dir(state_dir)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("HOME", state_dir.join("home"))
             .env("XDG_CONFIG_HOME", state_dir.join("config"))
             .env("XDG_DATA_HOME", state_dir.join("data"))
@@ -1016,6 +1037,17 @@ fn login(
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         seal_project_config(&mut command);
+        #[cfg(unix)]
+        command.env("PATH", "/usr/bin:/bin");
+        #[cfg(windows)]
+        {
+            command.envs(windows_private_environment(state_dir));
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                command
+                    .env("SystemRoot", &root)
+                    .env("PATH", Path::new(&root).join("System32"));
+            }
+        }
         plugin_environment(&mut command, config);
         let mut child = command.spawn()?;
         let started = std::time::Instant::now();
@@ -1087,7 +1119,12 @@ pub fn recorded_login_outcomes(state_dir: &Path) -> Vec<LoginOutcome> {
 
 /// The `plugin` entries for the host's own plugins, in the order OpenCode loads them: the
 /// vault accessor first, when the host has one, then `config.plugins`.
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn host_plugin_entries(config: &HostConfig) -> Result<Vec<serde_json::Value>, HostError> {
     config
         .vault_accessor
@@ -1104,7 +1141,12 @@ impl Drop for ConnectionTask {
     }
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn random_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -1127,10 +1169,17 @@ fn prepare_spawn(config: HostConfig, probed: Probed) -> Result<HostHandle, HostE
 
 /// The `file://` URI OpenCode's `plugin` setting takes, percent-encoding all but a safe set.
 pub fn file_uri(path: &Path) -> Result<String, HostError> {
+    #[cfg(windows)]
+    return windows_file_uri(path);
+    #[cfg(not(windows))]
+    Ok(format!("file://{}", encode_path(path)?))
+}
+
+fn encode_path(path: &Path) -> Result<String, HostError> {
     let path = path
         .to_str()
         .ok_or_else(|| HostError::Health("plugin path is not UTF-8".into()))?;
-    let encoded: String = path
+    Ok(path
         .bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
@@ -1139,11 +1188,55 @@ pub fn file_uri(path: &Path) -> Result<String, HostError> {
                 format!("%{b:02X}")
             }
         })
-        .collect();
-    Ok(format!("file://{encoded}"))
+        .collect())
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(windows)]
+fn windows_file_uri(path: &Path) -> Result<String, HostError> {
+    use std::path::{Component, Prefix};
+
+    let mut parts = path.components();
+    let (authority, root) = match parts.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                (String::new(), format!("{}:", char::from(drive)))
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => (
+                encode_path(Path::new(server))?,
+                encode_path(Path::new(share))?,
+            ),
+            _ => {
+                return Err(HostError::InvalidLaunch(
+                    "invalid plugin path prefix".into(),
+                ))
+            }
+        },
+        _ => {
+            return Err(HostError::InvalidLaunch(
+                "plugin path has no drive or share".into(),
+            ))
+        }
+    };
+    if !path.is_absolute() {
+        return Err(HostError::InvalidLaunch(
+            "plugin path is not absolute".into(),
+        ));
+    }
+    // A canonical Windows path may have a verbatim prefix, which does not belong in a file URI.
+    let mut uri = format!("file://{authority}/{root}");
+    for part in parts.filter(|part| *part != Component::RootDir) {
+        uri.push('/');
+        uri.push_str(&encode_path(Path::new(part.as_os_str()))?);
+    }
+    Ok(uri)
+}
+
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn disable_automations(settings: &mut serde_json::Value, version: &str) {
     settings["experimental"] = serde_json::json!({"automations": false});
     // OpenCode 2.4 defaults automations on and ignores the old switch. Earlier versions
@@ -1156,7 +1249,12 @@ fn disable_automations(settings: &mut serde_json::Value, version: &str) {
 /// The private configuration file for one launch. It takes the legacy keys (`plugin`,
 /// `provider`, `model`, `enabled_providers`), which OpenCode 2 migrates, and `compaction`
 /// and `plugins`, its switches for host compaction and built-ins.
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn launch_settings(
     bridge: Option<&BridgeLaunch>,
     version: &str,
@@ -1216,7 +1314,11 @@ fn launch_settings(
 
 /// A host's private tree, prepared for a launch: its state folder with its private HOME and
 /// XDG roots, its configuration and auth files, and the session folder it serves from.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 struct Tree {
     state_dir: PathBuf,
     executable: PathBuf,
@@ -1225,7 +1327,11 @@ struct Tree {
     config_path: PathBuf,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn prepare_tree(
     config: &HostConfig,
     bridge: Option<&BridgeLaunch>,
@@ -1340,6 +1446,16 @@ pub const LAUNCH_ENV: LaunchEnv = LaunchEnv {
         "XDG_CACHE_HOME",
         "TMPDIR",
         "SHELL",
+        #[cfg(windows)]
+        "USERPROFILE",
+        #[cfg(windows)]
+        "APPDATA",
+        #[cfg(windows)]
+        "LOCALAPPDATA",
+        #[cfg(windows)]
+        "TMP",
+        #[cfg(windows)]
+        "TEMP",
         "CORTEXKIT_VAULT_HOST",
     ],
 };
@@ -1360,13 +1476,21 @@ impl LaunchEnv {
     }
 
     pub fn owns(&self, name: &str) -> bool {
+        #[cfg(windows)]
+        let upper = name.to_ascii_uppercase();
+        #[cfg(windows)]
+        let name = upper.as_str();
         self.clears(name) || self.set.contains(&name)
     }
 }
 
 /// The server's environment on `command`, apart from its password and its plugin's link,
 /// which whoever starts it sets.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
     // SUBC_* identifies the daemon-supervised harness module, not its OpenCode child.
     // Remove that identity so the private server has no daemon credentials.
@@ -1376,9 +1500,10 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
     // variables carry its hosted marker) takes no vault connection from here either.
     let relayed = config.env.contains_key("CORTEXKIT_VAULT_HOST");
     for (key, _) in std::env::vars_os() {
-        if LAUNCH_ENV.clears(&key.to_string_lossy())
-            || (relayed && key == "CLAUSTRUM_SUBC_CONNECTION")
-        {
+        let name = key.to_string_lossy();
+        #[cfg(windows)]
+        let name = name.to_ascii_uppercase();
+        if LAUNCH_ENV.clears(&name) || (relayed && name == "CLAUSTRUM_SUBC_CONNECTION") {
             command.env_remove(key);
         }
     }
@@ -1397,11 +1522,31 @@ fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
     // this config.
     command
         .env("TMPDIR", tree.state_dir.join("tmp"))
-        .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
-        .env("SHELL", "/bin/sh");
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "true");
+    #[cfg(unix)]
+    command.env("SHELL", "/bin/sh");
+    #[cfg(windows)]
+    command
+        .envs(windows_private_environment(&tree.state_dir))
+        .env_remove("SHELL");
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(windows)]
+fn windows_private_environment(state: &Path) -> [(&'static str, PathBuf); 5] {
+    [
+        ("USERPROFILE", state.join("home")),
+        ("APPDATA", state.join("config")),
+        ("LOCALAPPDATA", state.join("data")),
+        ("TEMP", state.join("tmp")),
+        ("TMP", state.join("tmp")),
+    ]
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn seal_project_config(command: &mut std::process::Command) {
     // Pin both names recognized by OpenCode 2.4.2. Project settings, Claude
     // instructions, and external skills have separate discovery switches.
@@ -1412,7 +1557,11 @@ fn seal_project_config(command: &mut std::process::Command) {
         .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn plugin_environment(command: &mut std::process::Command, config: &HostConfig) {
     for (name, value) in &config.env {
         match name.as_str() {
@@ -1494,7 +1643,13 @@ pub async fn prepare_held(
         .as_ref()
         .map(fs::canonicalize)
         .transpose()?;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    // The Windows test build can launch and read the catalog, but the bridge
+    // cannot yet forward turns. Keep shipping Windows builds on the refusal path.
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "test-support")
+    )))]
     {
         let _ = (
             config,
@@ -1507,7 +1662,11 @@ pub async fn prepare_held(
         );
         Err(HostError::UnsupportedPlatform)
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, feature = "test-support")
+    ))]
     tokio::task::spawn_blocking(move || {
         before_database(&probed.version).map_err(HostError::DatabaseBackup)?;
         prepare_held_sync(config, probed, bridge, resume, plugin_dir, accessor_dir)
@@ -1516,7 +1675,11 @@ pub async fn prepare_held(
     .map_err(|e| HostError::Worker(e.to_string()))?
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn prepare_held_sync(
     config: HostConfig,
     probed: Probed,
@@ -1550,9 +1713,14 @@ fn prepare_held_sync(
         &mut login_outcomes,
     )?;
     // The whole environment the server would inherit, as a launch from here gives it.
-    let mut env: std::collections::BTreeMap<String, String> = std::env::vars_os()
+    #[cfg(windows)]
+    let inherited = identity::windows_launch_environment(&command, false)?.into_iter();
+    #[cfg(not(windows))]
+    let inherited = std::env::vars_os();
+    let mut env: std::collections::BTreeMap<String, String> = inherited
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect();
+    #[cfg(not(windows))]
     for (key, value) in command.get_envs() {
         let Some(key) = key.to_str() else { continue };
         match value.and_then(|value| value.to_str()) {
@@ -1661,7 +1829,12 @@ where
 
 /// The server's configuration file, without its instructions: [`launch_settings`], with the
 /// host's own plugins ([`host_plugin_entries`]) loaded before the bridge.
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, feature = "test-support")
+))]
 fn server_settings(
     config: &HostConfig,
     bridge: Option<&BridgeLaunch>,

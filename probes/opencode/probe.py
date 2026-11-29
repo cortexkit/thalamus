@@ -25,10 +25,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from process_guard import ProcessGroupManager, ensure_private_port  # noqa: E402
 
 
 def free_port():
+    from process_guard import ensure_private_port
+
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -456,6 +457,9 @@ def run(discover=False, v2_plugin=False, process_only=False, auth=False):
     before = listener_9999()
     print("OPERATOR_BEFORE", before, flush=True)
     print("VERSION", subprocess.check_output([binary, "--version"], text=True).strip(), flush=True)
+    # The stand-in provider imports Mock on Windows, where the Unix process guard cannot load.
+    from process_guard import ProcessGroupManager
+
     manager = ProcessGroupManager("opencode1-probe")
     root = manager.new_runtime_dir(prefix="thalamus-opencode-probe-")
     process = None
