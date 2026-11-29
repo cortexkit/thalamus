@@ -334,6 +334,8 @@ const NOT_COMPARED: &[(&str, &str)] = &[
     ("harness_runner_adopt", "record"),
     // Where the host's content is read from: the server's state folder, one per rig.
     ("harness_runner_content_source", "locator"),
+    // When admission read each tool catalog: the moment each runner admitted the plan.
+    ("harness_runner_tool_catalog_probe", "attempted_at_ms"),
 ];
 
 /// The server and file intakes store the same history and session events, but only

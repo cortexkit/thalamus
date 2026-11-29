@@ -1,3 +1,4 @@
+use cortexkit_test_support::ckdev_binary;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -79,7 +80,8 @@ async fn windows_second_module_adopts_and_stops_the_same_held_host() {
     let pins = data.path().join("host-supervisor");
     std::fs::create_dir(&pins).unwrap();
     let module = pins.join("test-module.exe");
-    std::fs::copy(env!("CARGO_BIN_EXE_ck-thalamus-harness"), &module).unwrap();
+    let staged = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    std::fs::copy(&staged, &module).unwrap();
     let secret = holder::secret::random_hex(32);
     let first = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", FIXTURE, "--nocapture"])

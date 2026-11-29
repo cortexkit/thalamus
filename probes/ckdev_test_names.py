@@ -17,7 +17,10 @@ none disclaims the inherited macOS privacy responsibility or starts a new sessio
 In crate source trees, the direct `program: std::env::current_exe().unwrap()` field
 of a qualified `holder::LaunchSpec { ... }` literal is an ordinary child self-spawn.
 This exception does not cover integration-test trees, Cargo binary paths, target
-paths, or daemon configs and calls surrounding or nested inside the literal.
+paths, or daemon configs and calls surrounding or nested inside the literal. The one
+integration-test file the exception covers is named in HOLDER_SELF_SPAWN_TESTS; that
+file compiles only on Windows, where no daemon launches its test executable and no
+macOS privacy prompt exists.
 
 Exit 0 when every inspected Rust source is safe.
 Exit 1 for an unapproved production name or an unpublished daemon program path.
@@ -54,6 +57,15 @@ HARNESS_BINARY_CALLERS = {
     # on converted settings with and without the daemon's config gate.
     Path("crates/thalamus-harness-module/tests/real_daemon_e2e/config_gate.rs"),
     Path("crates/thalamus-harness-module/tests/real_daemon_e2e/live_upgrade.rs"),
+    # Copies the module binary ckdev_binary staged into the holder's image folder, so a
+    # second test process can adopt and stop the host that the first test process's
+    # holder kept.
+    Path("crates/thalamus-harness-module/tests/host_supervisor/windows.rs"),
+}
+# Integration-test files whose `holder::LaunchSpec` re-runs the test executable as the
+# held host, as unit tests in a crate source tree do. Each compiles only on Windows.
+HOLDER_SELF_SPAWN_TESTS = {
+    Path("crates/thalamus-harness-module/tests/host_supervisor/windows.rs"),
 }
 HARNESS_BINARY_STAGING = re.compile(
     r'\s*(?:let\s+\w+\s*=\s*)?ckdev_binary\(env!\("CARGO_BIN_EXE_ck-thalamus-harness"\)\);?\s*'
@@ -177,7 +189,7 @@ def holder_self_spawn_fields(tokens: list[tuple[str, int]], source_path: Path | 
     # The first source/test tree below the crate selects its role. An integration
     # fixture's nested src directory must not turn it into a unit-test source.
     tree = next((part for part in source_path.parts[2:-1] if part in {"src", "tests"}), None)
-    if tree != "src":
+    if tree != "src" and source_path not in HOLDER_SELF_SPAWN_TESTS:
         return set()
     fields, delimiters = set(), []
     for i, (value, _) in enumerate(tokens):

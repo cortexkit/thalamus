@@ -51,8 +51,11 @@ pub fn install_for(module_id: &str) -> Option<cortexkit_log::Handle> {
 
 /// Every workspace crate whose events this process emits, in Rust spelling.
 /// With a [`cortexkit_log::Crates`] policy these keep the logger names used
-/// without one, instead of being labelled dependencies.
-const OWN_CRATE_NAMES: [&str; 6] = [
+/// without one, instead of being labelled dependencies. `ck_thalamus_harness`
+/// is the binary's own crate (`main.rs`): without it the module's start and
+/// stop lines would count as a dependency's INFO and be dropped.
+const OWN_CRATE_NAMES: [&str; 7] = [
+    "ck_thalamus_harness",
     "thalamus_harness",
     "thalamus_harness_module",
     "thalamus_harness_opencode",
@@ -694,7 +697,8 @@ pub(crate) mod tests {
     }
 
     /// Async-nats's connector retry ERRORs stay out of the log while the bus
-    /// client's outage WARN and our own INFO lines still pass. Without the
+    /// client's outage WARN and our own INFO lines still pass, including the
+    /// binary crate's (`main.rs` logs the module's start and stop). Without the
     /// crate policy the connector line renders under the module's own name
     /// and lands in the segment, so this fails on the old `init` path.
     #[test]
@@ -739,6 +743,7 @@ pub(crate) mod tests {
             "cortexkit_bus_client::outage",
             Some("cortexkit_bus_client::outage")
         );
+        let module_start = event_metadata!(INFO, "lifecycle", Some("ck_thalamus_harness"));
 
         let temp = tempfile::TempDir::new().expect("temp logs dir");
         let mut config = cortexkit_log::Config::in_dir(crate::MODULE_ID, temp.path());
@@ -755,19 +760,34 @@ pub(crate) mod tests {
             <cortexkit_log::LogLayer as Layer<Registry>>::register_callsite(&layer, outage)
                 .is_always()
         );
+        assert!(
+            <cortexkit_log::LogLayer as Layer<Registry>>::register_callsite(&layer, module_start)
+                .is_always(),
+            "the binary's own INFO lines must pass"
+        );
 
         let dispatch = Dispatch::new(Registry::default().with(layer));
         // Bypass callsite filtering to exercise the ceiling check on the
         // write path as well.
         dispatch.event(&Event::new(connector, &connector.fields().value_set(&[])));
         dispatch.event(&Event::new(outage, &outage.fields().value_set(&[])));
+        dispatch.event(&Event::new(
+            module_start,
+            &module_start.fields().value_set(&[]),
+        ));
         tracing::dispatcher::with_default(&dispatch, || {
             tracing::info!(target: "health", "harness component readiness changed");
         });
 
         let contents = std::fs::read_to_string(handle.path()).expect("log segment readable");
         let lines: Vec<_> = contents.lines().collect();
-        assert_eq!(lines.len(), 2, "{contents}");
+        assert_eq!(lines.len(), 3, "{contents}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(" INFO  thalamus-harness.lifecycle:")),
+            "{contents}"
+        );
         assert!(
             lines
                 .iter()
