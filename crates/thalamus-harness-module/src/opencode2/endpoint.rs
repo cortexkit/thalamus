@@ -1263,6 +1263,13 @@ impl Endpoint {
                     if let Some(generation) = surface["generation"].as_u64() {
                         self.runner.request_handed(reference, generation);
                     }
+                    // The tools' digest, which the plugin keeps with the request it sends and
+                    // names back when it next holds it (`held.tools`), so a run whose tools
+                    // differ under the same plan generation is answered in full.
+                    if surface["tools"].is_array() {
+                        surface["tools_digest"] =
+                            json!(super::short_answer::tools_digest(&surface["tools"]));
+                    }
                     // What the plugin is told of the request it holds. Last, so everything
                     // above works on the whole surface.
                     if let Some(held) = held_answer {

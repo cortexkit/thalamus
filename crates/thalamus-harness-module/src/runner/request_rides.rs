@@ -299,6 +299,38 @@ fn waiting_for_a_result(
 }
 
 impl Runner {
+    /// Whether a send of the session waits to join a running turn as a steer: one the
+    /// next run's start can't deliver itself (it lists no `idle_start`, or another send
+    /// starts the run), so the run's first model step delivers it, at the boundary
+    /// [`super::delivery::choose`] picks a steer for. A run whose first request went out
+    /// without asking would leave such a send waiting through the whole run.
+    pub(crate) fn steer_waits(&self, session_ref: &str) -> Result<bool, Error> {
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        if sends.is_empty() {
+            return Ok(false);
+        }
+        let Some((lineage, harness)) = self.store.read(session_ref, |tx| {
+            tx.session_projection::<(String, String)>(&["$.lineage", "$.harness"])
+        })?
+        else {
+            return Ok(false);
+        };
+        let describe = self.delivery_describe(&harness);
+        let now = self.now();
+        Ok(sends.iter().any(|send| {
+            send.lineage == lineage
+                && send.state == SendState::Accepted
+                && send.delivery.is_empty()
+                && send.prompt.is_some()
+                && send.ordered.as_ref().is_some_and(|ordered| {
+                    !ordered.withdraw_requested
+                        && !ordered.expires_at_ms.is_some_and(|at| now >= at)
+                        && super::delivery::choose(ordered, true, false, false, &describe)
+                            == Some(Mode::Steer)
+                })
+        }))
+    }
+
     /// Whether a send of the session waits for a model request that sends a tool result
     /// for the first time, on a model that takes turn notes or not: what
     /// [`Self::land_request_rides`] would find to land at such a request now.

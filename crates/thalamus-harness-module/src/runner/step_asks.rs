@@ -99,7 +99,9 @@ impl Runner {
 
     /// Why the first model request of the run a prompt starts must ask the module, when
     /// the prompt is admitted: `plan` when a pending plan change has work at this run's
-    /// start ([`Runner::run_start_owes_plan`]), `structured_output` for a run with
+    /// start ([`Runner::run_start_owes_plan`]), `steer` when a send waits to join the run
+    /// as a steer, which only an asked step delivers ([`Runner::steer_waits`]),
+    /// `structured_output` for a run with
     /// structured output, `effort_change` for a compacted session whose new effort loses
     /// its cache, or what [`Runner::step_asks`] names except
     /// `send`: a send that waits for a tool result has none to ride at a run's start.
@@ -110,6 +112,11 @@ impl Runner {
             Ok(Some(session)) => {
                 if self.run_start_owes_plan(session_ref, &session.change) {
                     return Some("plan");
+                }
+                match self.steer_waits(session_ref) {
+                    Ok(true) => return Some("steer"),
+                    Ok(false) => {}
+                    Err(_) => return Some("unknown"),
                 }
                 // A run with structured output adds its own tool or answer schema to the
                 // surface, which the session's last request didn't go out with.

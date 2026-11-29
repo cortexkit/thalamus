@@ -46,6 +46,10 @@ pub(crate) enum Differs {
     /// OpenCode sends the reasoning of a reply that failed as plain text, which the
     /// plugin then counts and the plan doesn't.
     NumbersDiffer,
+    /// The request's tools aren't the ones the plugin's kept request went out with. A run
+    /// with structured output adds a tool its next run drops, under the same plan
+    /// generation, so the generation alone can't tell.
+    ToolsChanged,
 }
 
 impl Differs {
@@ -59,8 +63,26 @@ impl Differs {
             Differs::LeafUnread => "leaf_unread",
             Differs::TailEdited => "tail_edited",
             Differs::NumbersDiffer => "numbers_differ",
+            Differs::ToolsChanged => "tools_changed",
         }
     }
+}
+
+/// A short digest of the tools a surface carries, which an answer in full names as
+/// `tools_digest` and a plugin echoes back as `held.tools` with the request it kept.
+/// Only the module computes it, so its form needs to be stable within one build only:
+/// a digest from another build differs, and the request is answered in full.
+pub(crate) fn tools_digest(tools: &Value) -> String {
+    let bytes = serde_json::to_vec(tools).unwrap_or_default();
+    cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes)[..16].to_owned()
+}
+
+/// Whether the tools the plugin's kept request went out with (`held.tools`) are the
+/// surface's. A plugin that names none (Pi's extension, and plugins from before this
+/// member) gets no check.
+fn tools_differ(held: &Value, surface: &Value) -> bool {
+    held.get("tools")
+        .is_some_and(|digest| digest.as_str() != Some(tools_digest(&surface["tools"]).as_str()))
 }
 
 /// The plan items of the messages a request appends to what its plugin holds, or why the
@@ -86,6 +108,9 @@ pub(crate) fn tail<'a>(
     let same = |member: &str, of: &str| held.get(member).is_some_and(|value| *value == surface[of]);
     if held["generation"].is_null() || !same("generation", "generation") {
         return Err(Differs::PlanChanged);
+    }
+    if tools_differ(held, surface) {
+        return Err(Differs::ToolsChanged);
     }
     if !same("view", "view_version") {
         return Err(Differs::ViewChanged);
@@ -161,6 +186,9 @@ fn unplanned(held: &Value, surface: &Value) -> Result<(), Differs> {
     if held["generation"].is_null() || held["generation"] != surface["generation"] {
         return Err(Differs::PlanChanged);
     }
+    if tools_differ(held, surface) {
+        return Err(Differs::ToolsChanged);
+    }
     if !held["through"].is_string() {
         return Err(Differs::ThroughNotPlanned);
     }
@@ -191,14 +219,15 @@ fn unplanned(held: &Value, surface: &Value) -> Result<(), Differs> {
 /// the auth plugin places a note itself, and the plugin appends every ride it is given
 /// to its tool result, where it would stay in every later request), or why the request
 /// is answered in full. An answer that is the same also drops the system text, the
-/// tools and the rides-only plan, which the plugin holds; [`plan_and_notes`] never put
-/// the plan in it.
+/// tools (and their digest) and the rides-only plan, which the plugin holds;
+/// [`plan_and_notes`] never put the plan in it.
 pub(crate) fn answer(surface: &mut Value, held: Result<Value, Differs>) {
     match held {
         Ok(items) => {
             surface["held"] = json!({"same": true, "tail": items});
             if let Some(members) = surface.as_object_mut() {
-                for held_by_plugin in ["system_text", "tools", "plan", "ride_plan"] {
+                for held_by_plugin in ["system_text", "tools", "tools_digest", "plan", "ride_plan"]
+                {
                     members.remove(held_by_plugin);
                 }
             }
@@ -558,6 +587,49 @@ mod tests {
         assert_eq!(
             why(with("tail", json!([{"tags": []}]))),
             Differs::TailEdited
+        );
+    }
+
+    /// A run with structured output adds a tool its next run drops, under the same plan
+    /// generation. A plugin that names the digest of its kept request's tools is answered
+    /// in full when they aren't the surface's, numbered or not; one that names none is
+    /// answered on the other rules alone.
+    #[test]
+    fn a_request_whose_tools_changed_is_answered_in_full() {
+        let kept = json!([{"name": "board"}, {"name": "submit_result"}]);
+        let now = json!([{"name": "board"}]);
+        let unplanned = json!({"managed": true, "generation": 4, "system_text": "text",
+            "tools": now});
+        let mut unnumbered = json!({"generation": 4, "view": null, "epoch": 0, "through": "msg_a",
+            "tail": [{"mid": "msg_b", "tags": []}]});
+        assert_eq!(tail(&unnumbered, &unplanned, None), Ok(&[][..]));
+        unnumbered["tools"] = json!(tools_digest(&kept));
+        assert_eq!(
+            tail(&unnumbered, &unplanned, None),
+            Err(Differs::ToolsChanged)
+        );
+        unnumbered["tools"] = json!(tools_digest(&now));
+        assert_eq!(tail(&unnumbered, &unplanned, None), Ok(&[][..]));
+
+        let plan = three();
+        let mut numbered = held();
+        numbered["tools"] = json!(tools_digest(&kept));
+        let mut surface = surface();
+        surface["tools"] = now.clone();
+        assert_eq!(
+            tail(&numbered, &surface, Some(&plan)),
+            Err(Differs::ToolsChanged)
+        );
+        numbered["tools"] = json!(tools_digest(&now));
+        assert!(tail(&numbered, &surface, Some(&plan)).is_ok());
+
+        let mut full = unplanned.clone();
+        full["tools_digest"] = json!(tools_digest(&now));
+        answered(&unnumbered, &mut full, None);
+        assert_eq!(full["held"], json!({"same": true, "tail": []}));
+        assert!(
+            full.get("tools_digest").is_none(),
+            "the plugin holds the digest"
         );
     }
 

@@ -85,8 +85,9 @@ export type Sent = {
   beside: unknown;
 };
 
-// A request's system text and tools as they were sent.
-export type Head = { system: unknown; tools: unknown };
+// A request's system text and tools as they were sent, and the module's digest of the
+// tools when its answer named one (`Surface.tools_digest`).
+export type Head = { system: unknown; tools: unknown; digest?: string };
 
 // The numbers one appended message was given: the message's id (a tool message has
 // none), and the numbers its own parts took, in order. A tool call's number is given in
@@ -114,10 +115,13 @@ export type NotJoined =
 // still free after them. `view` is null for a session whose compaction provider has
 // applied no view yet. A session that renders no numbers (no compaction provider) has
 // no `next`, and its `tail` lists every appended message that has an id, with no
-// numbers: the module checks that no send rides one of them.
+// numbers: the module checks that no send rides one of them. `tools` is the module's
+// digest of the tools the kept request went out with, when its answer named one: a run
+// whose tools differ under the same plan generation (structured output adds a tool its
+// next run drops) is then answered in full.
 export type Held = {
   generation: number; view: number | null; epoch: number; through: string;
-  tail: { mid: string; tags: number[] }[]; next?: number;
+  tail: { mid: string; tags: number[] }[]; next?: number; tools?: string;
 };
 
 // A request that can be joined from the kept one: the appended messages and their
@@ -235,6 +239,7 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
       const through = last.handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
       const tells = (!rendersUnder.numbered || (last.next !== undefined && last.calls !== undefined))
         && last.head !== undefined && generation !== null && through !== undefined;
+      const tools = last.head?.digest !== undefined ? { tools: last.head.digest } : {};
       return {
         under: rendersUnder,
         head: last.head,
@@ -245,11 +250,11 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
           ? undefined
           : rendersUnder.numbered
             ? {
-              generation, view, epoch, through, next: next!,
+              generation, view, epoch, through, next: next!, ...tools,
               tail: numbered.flatMap(({ id, given }) => (id !== undefined && given.length > 0 ? [{ mid: id, tags: given }] : [])),
             }
             : {
-              generation, view, epoch, through,
+              generation, view, epoch, through, ...tools,
               tail: tail.flatMap((message) => (typeof message.id === "string" ? [{ mid: message.id, tags: [] }] : [])),
             },
         // A message the request rendered from rows below OpenCode's compaction marker is in

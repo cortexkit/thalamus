@@ -1272,7 +1272,7 @@ export function createThalamus({
     lap("tools");
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
     const sent: readonly Message[] = event.messages;
-    const head = { system: event.system, tools: event.tools };
+    const head: Head = { system: event.system, tools: event.tools, digest: surface.tools_digest };
     // Why the request went out in full rather than joined: nothing kept to join to, or
     // the module's answer saying what changed since the kept request.
     timing.joined = { not: recorded ? "recorded" : "not" in prepared ? prepared.not : surface.held?.same === false ? surface.held.why : "unanswered" };
@@ -1368,7 +1368,7 @@ export function createThalamus({
   // known. Never throws: a request it can't keep leaves the session with nothing kept,
   // and the next request is rendered in full.
   function keepRendered(sessionID: string, handed: readonly Message[], sent: readonly Message[],
-    head: { system: unknown; tools: unknown }, surface: Surface, marker: string | null, epoch: number, route: string) {
+    head: Head, surface: Surface, marker: string | null, epoch: number, route: string) {
     try {
       const plan = surface.plan;
       const under: RenderedUnder = {

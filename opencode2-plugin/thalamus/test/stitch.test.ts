@@ -176,6 +176,10 @@ test("a kept request says what it holds and the numbers it counts for the new me
   // Not under an unknown plan generation.
   stitcher.keep("ses", { ...under, numbered: false, generation: null }, first, first, undefined, head);
   assert.equal((stitcher.prepare("ses", undefined, handed, under.route) as { held?: unknown }).held, undefined);
+  // The module's digest of the kept request's tools goes back with it, so a run whose
+  // tools changed is answered in full.
+  stitcher.keep("ses", { ...under, numbered: false }, first, first, undefined, { ...head, digest: "0123456789abcdef" });
+  assert.equal((stitcher.prepare("ses", undefined, handed, under.route) as { held?: { tools?: string } }).held?.tools, "0123456789abcdef");
 });
 
 test("a kept request holds the messages it rendered from rows below OpenCode's compaction marker", () => {

@@ -123,6 +123,10 @@ export type Surface = {
   generation?: number;
   system_text?: string | null;
   tools?: PlanTool[];
+  // A digest of `tools`, on an answer that carries them: the plugin keeps it with the
+  // request it sends and names it back as `Held.tools`, so the module can tell when a
+  // run's tools are no longer the kept request's.
+  tools_digest?: string;
   // A plan change offered for install on this request, which the plugin confirms.
   install?: boolean;
   plan?: HostPlan;
