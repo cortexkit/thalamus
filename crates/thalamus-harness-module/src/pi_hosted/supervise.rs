@@ -816,7 +816,7 @@ struct Running {
 }
 
 /// One head's task outside a supervisor, for a test that orders heads itself.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn spawn_head(
     record: HeadRecord,
     settings: Arc<Settings>,

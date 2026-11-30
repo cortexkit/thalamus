@@ -1175,7 +1175,7 @@ LOCAL_STRESS = {
 }
 
 WINDOWS_ONLY = {
-    "thalamus-harness process_identity::owned_windows::tests::node22_reads_the_inherited_token_from_descriptor_three",
+    "thalamus-harness process_identity::owned_windows::tests::node_reads_the_inherited_token_from_descriptor_three",
 }
 
 

@@ -164,9 +164,9 @@ fn opencode2_launch_keeps_legacy_startup_info_arguments_and_environment() {
 }
 
 #[test]
-#[ignore = "needs a native Windows Node 22 executable (THALAMUS_TEST_NODE22)"]
-fn node22_reads_the_inherited_token_from_descriptor_three() {
-    let node = std::fs::canonicalize(std::env::var_os("THALAMUS_TEST_NODE22").unwrap()).unwrap();
+#[ignore = "needs a native Windows Node 22.19 or newer (THALAMUS_TEST_NODE)"]
+fn node_reads_the_inherited_token_from_descriptor_three() {
+    let node = std::fs::canonicalize(std::env::var_os("THALAMUS_TEST_NODE").unwrap()).unwrap();
     let (stdin, mut writer) = io::pipe().unwrap();
     writer.write_all(b"RPC input").unwrap();
     drop(writer);
@@ -184,7 +184,8 @@ fn node22_reads_the_inherited_token_from_descriptor_three() {
     let script = r#"
         const assert = require('node:assert/strict');
         const fs = require('node:fs');
-        assert.match(process.versions.node, /^22\./);
+        const [major, minor] = process.versions.node.split('.').map(Number);
+        assert(major > 22 || (major === 22 && minor >= 19), process.versions.node);
         assert.equal(fs.readFileSync(0, 'utf8'), 'RPC input');
         assert.equal(fs.readFileSync(3, 'utf8'), 'descriptor three token');
         fs.closeSync(3);

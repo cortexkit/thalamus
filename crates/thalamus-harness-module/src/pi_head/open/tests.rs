@@ -1608,6 +1608,7 @@ pub(crate) fn windows_pi_command(node: &Path, pi: &Path, home: &Path, temp: &Pat
     let mut command = Command::new(std::fs::canonicalize(node).expect("node.exe"));
     command
         .arg(std::fs::canonicalize(pi).expect("Pi npm CLI entry"))
+        .env_clear()
         .env("USERPROFILE", home)
         .env("TMP", temp)
         .env("TEMP", temp);
@@ -1689,6 +1690,8 @@ async fn start_real_pi_on(
     );
     #[cfg(unix)]
     let mut command = Command::new(&pi);
+    #[cfg(unix)]
+    command.env_clear();
     #[cfg(windows)]
     let mut command = {
         let node = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
@@ -1721,7 +1724,6 @@ async fn start_real_pi_on(
             model.1,
         ])
         .current_dir(cwd.map_or_else(|| root.path().join("work"), Path::to_path_buf))
-        .env_clear()
         .env("PATH", std::env::var("PATH").unwrap())
         .env("HOME", root.path().join("home"))
         .env("TMPDIR", root.path().join("tmp"))

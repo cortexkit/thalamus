@@ -436,7 +436,7 @@ impl Billing {
         parse_acks(&bytes)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn move_fixture_binding(&self, from: &Path, to: &Path) {
         let mut slot = self.source.lock();
         let current = self.loaded(&mut slot).unwrap();

@@ -76,7 +76,9 @@ fn first_session(pi: &Path, node: &Path, home: &Path, agent: &Path, work: &Path)
     #[cfg(windows)]
     let mut command = open_tests::windows_pi_command(&node.join("node.exe"), pi, home, home);
     #[cfg(unix)]
-    command.env("PATH", format!("{}:/usr/bin:/bin", node.display()));
+    command
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", node.display()));
     #[cfg(windows)]
     command.env("PATH", node);
     let mut child = command
@@ -94,7 +96,6 @@ fn first_session(pi: &Path, node: &Path, home: &Path, agent: &Path, work: &Path)
             "probe",
         ])
         .current_dir(work)
-        .env_clear()
         .env("HOME", home)
         .env("PI_CODING_AGENT_DIR", agent)
         .env("PI_OFFLINE", "1")
