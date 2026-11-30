@@ -8,9 +8,9 @@ installed ck-* executable, operator daemon, vault, harness host or provider quot
 is used.
 
 The harness fixture calls the normal `wire::run` implementation with a
-feature-gated observation callback. Configuration must enable `session_events`,
-the daemon must supply storage, and the configured manager must create its real
-publisher before the callback can run. The callback injects the same Pi `Idle`
+feature-gated observation callback. The fixture writes a format-2 deployment with
+no installed hosts. The daemon supplies storage, and the module starts its real
+publisher without a `session_events` setting. The callback injects the same Pi `Idle`
 `AdapterEvent` twice through `Publisher::observe`; it does not replace the bus,
 credential RPC, durable body store, route handler or encoder.
 
@@ -27,6 +27,14 @@ The daemon supplies its own SQLite storage descriptor to the supervised module,
 as it does in production. The fixture does not supply a descriptor or a storage fallback.
 
 ## Run the smoke test
+
+The full smoke currently stops before opening storage with `claustrum module
+secrets refused startup`. The private signer in `cortexkit-bus-testkit` 0.9.6
+does not serve the module-secret operations Thalamus now requires. The command
+below exercises the full path once the testkit supplies those operations. The
+separate `hostless_fixture_config_passes_offline_preflight` test checks that the
+fixture's deployment passes the real module's configuration preflight without
+starting the daemon or bus.
 
 From the Thalamus repository root, with `nats-server` >= 2.10 on `PATH`, point
 `daemon_checkout` at a checkout of subconscious beside this one or supply your own

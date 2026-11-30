@@ -500,12 +500,9 @@ const CLAUDE_CODE_SYSTEM_TEXT: &str = "Conformance system text: answer as the sc
 
 /// Whether this run gives Claude Code sessions the default plan as OpenCode 2 sessions
 /// get it, with no system text: its environment sets `KIT_CLAUDE_CODE_PLAIN_PLAN` to `1`.
-/// The module holds every model request of a Claude Code session whose plan has no system
-/// text (`plan_text_missing`: the gateway finds no `system` block equal to the empty text
-/// Claude Code was launched with), so its turns end `error`. By default every plan the
-/// adapter builds for a Claude Code session without a system text of its own carries
-/// [`CLAUDE_CODE_SYSTEM_TEXT`] ([`Subject::claude_code_system_text`]), so the cases test
-/// everything else; this switch runs them on the plain plans, where that defect shows.
+/// By default a plan without its own system text gets [`CLAUDE_CODE_SYSTEM_TEXT`]
+/// ([`Subject::claude_code_system_text`]). The switch exercises the gateway path that
+/// accepts the host's billing and SDK lines without any plan text.
 fn claude_code_plain_plan() -> bool {
     std::env::var_os("KIT_CLAUDE_CODE_PLAIN_PLAN").is_some_and(|value| value == "1")
 }

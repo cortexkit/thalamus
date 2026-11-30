@@ -101,7 +101,8 @@ For a Pi head, it also asks Prefrontal core for the head's plan when the head at
 
 1. **Send.** The session's owner calls `session.send` on a route bound to the session.
    The session is named by its `session_ref`, derived from the module id, the harness
-   and the native session id. The first send admits it: the runner checks the plan,
+   and the session id in the route binding, which can differ from the host's native id.
+   The first send admits it: the runner checks the plan,
    fetches each tool item's catalog (`tool.catalog`) and the system text from the
    providers the plan names, under the route's scope, checks the step-transform
    declarations, and freezes the result in the session record. A later send carries

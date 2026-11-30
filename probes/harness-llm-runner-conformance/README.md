@@ -194,17 +194,17 @@ KIT_HOST=opencode2 KIT_FORK_TOOLS=1 \
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 
-`KIT_FORK_TOOLS=1` sets `fork_tools: true` in the selected host's generated module
-configuration. Without it, the runner keeps the host default. Run the negative
-control separately:
+`KIT_FORK_TOOLS=1` sets `fork_tools: true` in the selected host's generated user
+settings. OpenCode 2 already enables it by default; set `KIT_FORK_TOOLS=0` for
+the negative control:
 
 ```sh
-env -u KIT_FORK_TOOLS KIT_HOST=opencode2 KIT_CASES=fork_tools_undeclared \
+KIT_FORK_TOOLS=0 KIT_HOST=opencode2 KIT_CASES=fork_tools_undeclared \
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 
 Expect `FILTERED_KIT_RESULT passed` and `FILTERED_KIT_CASES_EXECUTED 6` (enabled)
-or `1` (unset). Check that every `FILTERED_KIT_CASE_RESULT` names a selected case
+or `1` (disabled). Check that every `FILTERED_KIT_CASE_RESULT` names a selected case
 and has outcome `PASS`: the executed counter also includes N/A outcomes. The
 separate `fork_tools_routed_call_refused` case is N/A, not a pass: the fork
 adapter does not install a routed tool item on the parent of a fork.
@@ -245,12 +245,12 @@ it, as for the other hosts, so `conformance-tools`
 serves them as it does for OpenCode 2. Every session runs on a full Claude model id
 (`claude-opus-5-script-<n>`) under provider `anthropic`, the only ids the host takes.
 
-The module holds every model request of a Claude Code session whose plan has no system
-text (`plan_text_missing`), so its turns end `error`. Every plan the adapter builds
-without a system text of its own therefore carries one fixed system text
-(`conformance-tools` answers it verbatim), so the cases test everything else.
-`KIT_CLAUDE_CODE_PLAIN_PLAN=1` leaves it out, so the cases run on the plans OpenCode 2
-sessions get and the defect shows.
+The adapter supplies fixed system text for Claude Code plans that have none of
+their own (`conformance-tools` answers it verbatim).
+`KIT_CLAUDE_CODE_PLAIN_PLAN=1` leaves that text out, exercising the gateway's
+empty-plan path. The gateway accepts a request with only Claude Code's billing
+header and SDK line in its system prompt; unexpected system text is still refused
+as `plan_text_missing`.
 
 What OpenCode 2 sessions get from the shared server, Claude Code sessions get from
 their own files (`tests/support/claude_code.rs`): a notice's carrying tool result is

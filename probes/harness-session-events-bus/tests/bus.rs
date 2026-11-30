@@ -37,6 +37,32 @@ mod session_events {
                 .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()))
             }
 
+            fn write_deployment(path: &Path) {
+                // The module needs storage and a publisher, but no harness host.
+                std::fs::write(path, json!({"format": 2}).to_string()).unwrap();
+            }
+
+            #[test]
+            fn hostless_fixture_config_passes_offline_preflight() {
+                let root = tempfile::tempdir().unwrap();
+                let data = root.path();
+                let config = data.join("config.json");
+                assert!(std::env::var_os("THALAMUS_HARNESS_CONFIG").is_none());
+                write_deployment(&config);
+                let holders = data.join("holders");
+                std::fs::create_dir(&holders).unwrap();
+                let exit = thalamus_harness_module::staging::run(
+                    vec![
+                        "--holders".into(),
+                        holders.into_os_string(),
+                        "--data".into(),
+                        data.as_os_str().to_owned(),
+                    ],
+                    &data.join("settings.jsonc"),
+                );
+                assert_eq!(exit, 0, "the fixture deployment must parse successfully");
+            }
+
             #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             #[ignore = "requires CK_SUBC_BIN, CK_BUS_BIN and NATS >=2.10; see this probe's README"]
             async fn private_daemon_publication_smoke() {
@@ -50,14 +76,7 @@ mod session_events {
                 let fixture = env!("CARGO_BIN_EXE_session-events-fixture");
                 // No host is opened: the supervised test build injects a Pi AdapterEvent
                 // at Publisher::observe, after the normal configured module startup.
-                std::fs::write(
-                    &config,
-                    json!({
-                        "session_events":true, "executable":fixture, "plugin":config
-                    })
-                    .to_string(),
-                )
-                .unwrap();
+                write_deployment(&config);
                 let mut harness = Module::new("thalamus-harness", fixture);
                 harness.reserved = true;
                 harness.env.insert(

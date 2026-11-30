@@ -7,11 +7,12 @@ sessions and how this runner behaves where the contract leaves a choice; the con
 crate defines every op, member and code.
 
 Every op is a `{method, params}` request on a session-bound management route. The
-route's binding names the harness and the native session; the runner keys the session
-by its `session_ref`, computed by the contract's `session_ref` from the module id
-(`thalamus-harness`), the harness and the native session id, never the folder. A reply is the contract's `{result: reply}` envelope; a refusal is an error
-frame with the bare `{code, message, detail?}` body, and records nothing of the refused
-request. Any method not
+route's binding names the harness and session. The runner computes `session_ref`
+from the module id (`thalamus-harness`), the harness and the session id in the
+binding, never the folder. That id may differ from the host's native id for a
+session created by a send. A reply is the contract's `{result: reply}` envelope;
+a refusal is an error frame with the bare `{code, message, detail?}` body and
+records nothing of the refused request. Any method not
 listed here or in the [module surface](module-surface.md#4-management-operations) is
 refused as `invalid_request`.
 
@@ -915,8 +916,10 @@ is the run's first request, which renders under the change it is offered; the pr
 is set up again at the next request, since its calls were refused until the plugin
 confirmed it had installed the change's tools and system text for that request. Once
 Setup answers `ready`, requests render the existing history unreduced until the
-provider applies its first view, and a request that wouldn't fit asks the provider for a
-view first (an `over_limit` ride). The flow is described in the
+provider applies its first view. The runner requests a new view (`compaction.ride`
+with cause `over_limit`) after a model provider rejects a request for its length,
+not on the basis of its own size estimate.
+The flow is described in the
 [architecture](../ARCHITECTURE.md#compaction).
 
 On Claude Code the module's gateway renders each main-thread request from the view, and
