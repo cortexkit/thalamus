@@ -1291,11 +1291,7 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         holds_send_gate: bool,
     ) -> Result<host::HostState, Error> {
-        let _move_activity = self
-            .store
-            .cuts
-            .gate
-            .enter(session_ref, crate::agent_data::freeze::Work::Write)?;
+        self.store.cuts.gate.check(session_ref)?;
         #[cfg(test)]
         let load = super::tests_sweep_cost::work("observe initial full record load");
         let session = self
@@ -1363,6 +1359,7 @@ impl Runner {
             )
             .await?;
         let mut relaunched = false;
+        let mut _move_relaunch = None;
         if matches!(
             state,
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted)
@@ -1375,6 +1372,12 @@ impl Runner {
             {
                 return Ok(host::HostState::Unknown);
             }
+            _move_relaunch = Some(
+                self.store
+                    .cuts
+                    .gate
+                    .enter(session_ref, crate::agent_data::freeze::Work::Write)?,
+            );
             match self
                 .session_io(session_ref, guard, self.relaunch(session_ref, &mut session))
                 .await?

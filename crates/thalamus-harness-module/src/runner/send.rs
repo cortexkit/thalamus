@@ -979,8 +979,7 @@ impl Runner {
         catch_up: bool,
     ) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
-        let _move_activity =
-            self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
+        self.check_move_write(&session_ref)?;
         if !provider_notice
             && !super::recovery_reads::local_only()
             && params.get("template").is_none_or(Value::is_null)
@@ -995,6 +994,8 @@ impl Runner {
         let mut send_gate = Some(self.send_gate(&session_ref).await);
         // The send gate serializes intake even while host I/O releases the session lock.
         let mut _guard = Some(self.lock(&session_ref).await);
+        let _move_activity =
+            self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
         super::send_clock::mark("gate");
         let object = params.as_object().cloned().unwrap_or_default();
         // An unkeyed send is refused first, by who sent it, before any other check reads
@@ -3140,9 +3141,9 @@ impl Runner {
     }
 
     async fn hand_over_accepted(&self, session_ref: &str, send_id: &str) -> Result<(), Refusal> {
+        let mut guard = Some(self.lock(session_ref).await);
         let _move_activity =
             self.move_activity(session_ref, crate::agent_data::freeze::Work::Write)?;
-        let mut guard = Some(self.lock(session_ref).await);
         let (session, send, run) = self.store.read(session_ref, |tx| {
             let send: Option<SendRecord> = tx.send(send_id)?;
             let run = send
@@ -3484,6 +3485,8 @@ impl Runner {
             return Ok(json!({"started": true, "applied_plan_digest": sent}));
         }
         let native = NativeSessionId(binding.identity.session.clone());
+        let _move_activity =
+            self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
         self.admit(
             binding,
             &session_ref,
@@ -3764,6 +3767,8 @@ impl Runner {
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id.clone(), &run))?;
         if let Some(host) = &session.host {
+            let _move_activity =
+                self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
             let target = self.host_for(&session)?;
             let interrupt = target.interrupt(&session.key, &host.id);
             // The host is stopped with the session's lock released. Stopping a turn can

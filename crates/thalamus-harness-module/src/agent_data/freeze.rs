@@ -5,7 +5,7 @@ use crate::{runner::Refusal, Error};
 use cortexkit_store::SqliteStore;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 pub(crate) const CODE: &str = "session_moving";
@@ -39,16 +39,22 @@ pub(crate) enum Work {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Gate(Arc<RwLock<State>>);
+pub(crate) struct Gate(Option<Arc<Mutex<State>>>);
 
 #[derive(Default)]
-pub(crate) struct State {
-    pub frozen: BTreeMap<String, String>,
-    active: BTreeMap<String, [usize; 3]>,
+struct State {
+    frozen: BTreeMap<String, String>,
+    active: BTreeMap<Arc<str>, [usize; 3]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Blocked {
+    Frozen,
+    Active(Work),
 }
 
 impl State {
-    pub(crate) fn pending(&self, session: &str) -> Option<Work> {
+    fn pending(&self, session: &str) -> Option<Work> {
         let counts = self.active.get(session)?;
         if counts[Work::Compaction as usize] > 0 {
             Some(Work::Compaction)
@@ -56,6 +62,18 @@ impl State {
             Some(Work::Tool)
         } else {
             Some(Work::Write)
+        }
+    }
+
+    fn blocked(&self, session: &str, same_cut: Option<&str>) -> Option<Blocked> {
+        if self
+            .frozen
+            .get(session)
+            .is_some_and(|cut| Some(cut.as_str()) != same_cut)
+        {
+            Some(Blocked::Frozen)
+        } else {
+            self.pending(session).map(Blocked::Active)
         }
     }
 
@@ -70,46 +88,165 @@ impl State {
 impl Gate {
     pub(crate) fn load(store: &SqliteStore) -> Result<Self, Error> {
         let frozen = cuts::active_freezes(store)?;
-        Ok(Self(Arc::new(RwLock::new(State {
+        // A build that cannot start a move still respects a freeze left in the store.
+        if !super::DECLARED && !cfg!(test) && frozen.is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(Self(Some(Arc::new(Mutex::new(State {
             frozen,
             active: Default::default(),
-        }))))
+        })))))
     }
 
-    pub(crate) fn read(&self) -> RwLockReadGuard<'_, State> {
-        self.0.read().unwrap_or_else(|poison| poison.into_inner())
+    fn lock(&self) -> Option<MutexGuard<'_, State>> {
+        self.0
+            .as_ref()
+            .map(|state| state.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
-    pub(crate) fn exclusive(&self) -> RwLockWriteGuard<'_, State> {
-        self.0.write().unwrap_or_else(|poison| poison.into_inner())
+    pub(crate) fn has_freezes(&self) -> bool {
+        self.lock().is_some_and(|state| !state.frozen.is_empty())
     }
 
-    /// Hold through the existing store transaction; no lookup against SQLite is needed.
-    pub(crate) fn writer(&self, session: &str) -> Result<RwLockReadGuard<'_, State>, Frozen> {
-        let gate = self.read();
-        gate.check(session)?;
-        Ok(gate)
+    pub(crate) fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn blocked(&self, session: &str, same_cut: Option<&str>) -> Option<Blocked> {
+        self.lock()?.blocked(session, same_cut)
+    }
+
+    /// Runner writes check this inside the store's writer, which also serializes freezes.
+    pub(crate) fn check(&self, session: &str) -> Result<(), Frozen> {
+        match self.lock() {
+            Some(state) => state.check(session),
+            None => Ok(()),
+        }
     }
 
     /// An operation that can write outside a store transaction (for example, launch a
     /// harness run) remains visible to prepare across its awaits.
     pub(crate) fn enter(&self, session: &str, work: Work) -> Result<Activity, Frozen> {
-        let mut gate = self.exclusive();
-        gate.check(session)?;
-        gate.active.entry(session.to_owned()).or_default()[work as usize] += 1;
-        Ok(Activity(self.clone(), session.to_owned(), work))
+        let Some(state) = self.0.as_ref() else {
+            return Ok(Activity(None));
+        };
+        let key: Arc<str> = session.into();
+        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        state.check(session)?;
+        state.active.entry(key.clone()).or_default()[work as usize] += 1;
+        Ok(Activity(Some((self.clone(), key, work))))
+    }
+
+    /// Called only from the fenced writer, after checking durable busy state. Checking
+    /// the in-memory activity counts and closing admission must be one critical section.
+    pub(crate) fn reserve(
+        &self,
+        cut: &str,
+        sessions: &[&str],
+    ) -> Result<Reservation, Vec<(usize, Blocked)>> {
+        let mut state = self
+            .lock()
+            .expect("only a move-enabled runner can reserve a freeze");
+        let blocked: Vec<_> = sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, session)| state.blocked(session, Some(cut)).map(|reason| (i, reason)))
+            .collect();
+        if !blocked.is_empty() {
+            return Err(blocked);
+        }
+        let mut added = Vec::new();
+        for &session in sessions {
+            if !state.frozen.contains_key(session) {
+                state.frozen.insert(session.to_owned(), cut.to_owned());
+                added.push(session.to_owned());
+            }
+        }
+        Ok(Reservation {
+            gate: self.clone(),
+            added,
+            cut: cut.to_owned(),
+        })
+    }
+
+    pub(crate) fn thaw<'a>(&self, cut: &str, sessions: impl IntoIterator<Item = &'a str>) {
+        if let Some(mut state) = self.lock() {
+            for session in sessions {
+                if state.frozen.get(session).is_some_and(|owner| owner == cut) {
+                    state.frozen.remove(session);
+                }
+            }
+        }
     }
 }
 
-pub(crate) struct Activity(Gate, String, Work);
+pub(crate) struct Activity(Option<(Gate, Arc<str>, Work)>);
 
 impl Drop for Activity {
     fn drop(&mut self) {
-        let mut gate = self.0.exclusive();
-        let counts = gate.active.get_mut(&self.1).expect("entered move gate");
-        counts[self.2 as usize] -= 1;
+        let Some((gate, session, work)) = &self.0 else {
+            return;
+        };
+        let mut state = gate.lock().expect("entered move gate");
+        let counts = state.active.get_mut(session).expect("entered move gate");
+        counts[*work as usize] -= 1;
         if *counts == [0; 3] {
-            gate.active.remove(&self.1);
+            state.active.remove(session);
+        }
+    }
+}
+
+/// A provisional freeze rolls back on a failed transaction, but must not reopen a
+/// session whose freeze was already durable before the retry.
+pub(crate) struct Reservation {
+    gate: Gate,
+    added: Vec<String>,
+    cut: String,
+}
+
+impl Reservation {
+    pub(crate) fn committed(mut self) {
+        self.added.clear();
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.added.is_empty() {
+            self.gate
+                .thaw(&self.cut, self.added.iter().map(String::as_str));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_check_and_activity_cost() {
+        use std::{hint::black_box, time::Instant};
+
+        if std::env::var_os("THALAMUS_MEASURE_MOVE_GATE").is_none() {
+            return;
+        }
+        let enabled = Gate(Some(Arc::new(Mutex::new(State::default()))));
+        let disabled = Gate::default();
+        let key = "a0f4e704988dc2e82b6c3e2476ae9b7c";
+        const ITERATIONS: u32 = 200_000;
+        for (name, gate) in [("enabled", enabled), ("disabled", disabled)] {
+            let gate = black_box(gate);
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                black_box(gate.check(black_box(key))).unwrap();
+            }
+            let check = start.elapsed().as_nanos() / u128::from(ITERATIONS);
+            let start = Instant::now();
+            for _ in 0..ITERATIONS {
+                drop(black_box(gate.enter(black_box(key), Work::Write).unwrap()));
+            }
+            let activity = start.elapsed().as_nanos() / u128::from(ITERATIONS);
+            eprintln!("{name} gate: {ITERATIONS} calls each; check {check} ns, enter+drop {activity} ns per call (mean)");
         }
     }
 }

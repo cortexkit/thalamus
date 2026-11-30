@@ -1247,6 +1247,11 @@ impl Runner {
         };
         // Keep sends out of the boundary while the host installs the tools, but let
         // history ingest and plan admission take the session lock while it works.
+        let _move_activity = self
+            .store
+            .cuts
+            .gate
+            .enter(session_ref, crate::agent_data::freeze::Work::Write)?;
         if pending.tools_changed && between_runs {
             let _send_gate = if holds_send_gate {
                 None

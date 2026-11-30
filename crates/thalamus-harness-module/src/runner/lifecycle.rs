@@ -559,6 +559,8 @@ impl Runner {
             && session.ended_reason.is_none()
             && !(session.has_session_retention() && self.expiry(reference, &session).is_some())
         {
+            let _move_activity =
+                self.move_activity(reference, crate::agent_data::freeze::Work::Write)?;
             let previous = session.clone();
             self.host_uncaptured(reference)?;
             drop(guard.take());
@@ -623,6 +625,8 @@ impl Runner {
             && session.expired_at.is_none()
             && self.expiry(reference, &session).is_none()
         {
+            let _move_activity =
+                self.move_activity(reference, crate::agent_data::freeze::Work::Write)?;
             self.host_uncaptured(reference)?;
             // The relaunch runs without the session's lock, and an operation that commits
             // meanwhile (a plan change accepted, say) changes members the relaunch never
@@ -936,6 +940,11 @@ impl Runner {
         }
         let runner = self.self_ref.upgrade().ok_or("runner is shutting down")?;
         let reference_owned = reference.to_owned();
+        let move_activity = self
+            .store
+            .cuts
+            .gate
+            .enter(reference, crate::agent_data::freeze::Work::Write)?;
         let owned_guard = guard.take().ok_or("parking needs a guarded session")?;
         let stopping = session.clone();
         let stopping_host = self.host_for(&stopping)?.clone();
@@ -943,6 +952,7 @@ impl Runner {
         // Stop is the destructive transition: keep this session's guard through
         // its outcome write. An owned task keeps that fence if its waiter is cancelled.
         let operation = tokio::spawn(async move {
+            let _move_activity = move_activity;
             use futures_util::FutureExt;
             let host = stopping.host.as_ref().expect("host checked above");
             let stop = async {

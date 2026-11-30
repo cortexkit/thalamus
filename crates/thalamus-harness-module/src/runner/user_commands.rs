@@ -564,6 +564,8 @@ impl Runner {
             next_pull_ms: now.saturating_add(PULL_MS),
             terminal_ms: None,
         };
+        let move_activity =
+            self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
         self.store
             .write(&session_ref, |tx| tx.put_user_command(&record))?;
         let body = json!({"name":"user_command.invoke", "call_key":record.call_key,
@@ -582,6 +584,7 @@ impl Runner {
             let answer = runner
                 .forward_command(&session_ref, route, record, body)
                 .await;
+            drop(move_activity);
             completion.finish(answer);
         });
         flight.track(&task);

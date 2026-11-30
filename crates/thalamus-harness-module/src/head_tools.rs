@@ -526,10 +526,11 @@ impl HeadTools {
         op: ToolOp,
         value: &Value,
     ) -> Result<Value, &'static str> {
-        let _move_activity = self
-            .runner
-            .move_activity(reference, crate::agent_data::freeze::Work::Tool)
-            .map_err(|_| crate::agent_data::freeze::CODE)?;
+        if op != ToolOp::Wait {
+            self.runner
+                .check_move_write(reference)
+                .map_err(|_| crate::agent_data::freeze::CODE)?;
+        }
         let target = self.notice_target(reference);
         let call = value["call_id"]
             .as_str()
@@ -554,6 +555,7 @@ impl HeadTools {
         let running_key = (session.to_owned(), key.to_owned());
         match op {
             ToolOp::Cancel => {
+                let _move_activity = self.begin_tool_write(reference)?;
                 if let Some(call) = self.running.lock().unwrap().get(&running_key) {
                     *call.cancelled.lock().unwrap() = true;
                 }
@@ -582,6 +584,7 @@ impl HeadTools {
         // same call (the host asking again after its first request timed out) that arrives
         // while this one still freezes the lane or reads the session then finds the key and
         // waits on this call's answer, instead of running the call a second time.
+        let move_activity = self.begin_tool_write(reference)?;
         let (settled, answer) = tokio::sync::watch::channel(None);
         let cancelled = Arc::new(Mutex::new(false));
         let already = {
@@ -601,6 +604,7 @@ impl HeadTools {
             }
         };
         if let Some(already) = already {
+            drop(move_activity);
             return Ok(self.settle(running_key, already).await);
         }
         if let Some(reply) = self.interrupt_tool_answer(reference) {
@@ -690,6 +694,9 @@ impl HeadTools {
             if let Some(ticket) = loop_ticket {
                 ticket.answered(Some(&result));
             }
+            // This token belongs to the call, not the host's execute/wait request or
+            // the answer kept around in case the host has not collected it yet.
+            drop(move_activity);
             let _ = settled.send(Some(json!({"result": result})));
             late_ready.notify_one();
             // The host collects the answer with its next request; one it never asks for
@@ -704,6 +711,15 @@ impl HeadTools {
             }
         });
         Ok(self.settle(running_key, answer).await)
+    }
+
+    fn begin_tool_write(
+        &self,
+        reference: &str,
+    ) -> Result<crate::agent_data::freeze::Activity, &'static str> {
+        self.runner
+            .move_activity(reference, crate::agent_data::freeze::Work::Tool)
+            .map_err(|_| crate::agent_data::freeze::CODE)
     }
 
     fn well_formed_id(id: &&str) -> bool {

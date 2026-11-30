@@ -131,6 +131,11 @@ impl Runner {
                 return Err("a pending Stop's exact native host is still Unknown".into());
             }
             let key = intent.op_id(reference);
+            let _move_activity = self
+                .store
+                .cuts
+                .gate
+                .enter(reference, crate::agent_data::freeze::Work::Write)?;
             let settled = self
                 .session_io(
                     reference,

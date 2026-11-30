@@ -2806,7 +2806,11 @@ impl Runner {
                 ));
             }
         }
-        if let Some(answer) = compaction
+        let applying = method == cortexkit_role_compaction::ops::SESSION_APPLY_VIEW;
+        let move_activity = applying
+            .then(|| self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write))
+            .transpose()?;
+        let served = compaction
             .sessions
             .serve(
                 &session_ref,
@@ -2818,8 +2822,9 @@ impl Runner {
                 window.as_ref(),
             )
             .await
-            .map_err(wire)?
-        {
+            .map_err(wire)?;
+        drop(move_activity);
+        if let Some(answer) = served {
             if method == cortexkit_role_compaction::ops::SESSION_ENTRIES {
                 self.read_answered(&session_ref);
             }

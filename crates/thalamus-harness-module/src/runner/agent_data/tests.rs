@@ -12,6 +12,34 @@ use std::sync::Arc;
 
 const CUT: &str = "0123456789abcdef0123456789abcdef";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::runner) enum GateEdge {
+    PrepareWaiting,
+    PrepareChecked,
+    WriterWaiting,
+}
+
+type Hook = (GateEdge, Box<dyn FnOnce()>);
+thread_local! {
+    static GATE_EDGE: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::runner) fn at_gate_edge(edge: GateEdge) {
+    let hook = GATE_EDGE.with_borrow_mut(|hook| {
+        hook.as_ref()
+            .is_some_and(|(at, _)| *at == edge)
+            .then(|| hook.take())
+            .flatten()
+    });
+    if let Some((_, run)) = hook {
+        run();
+    }
+}
+
+fn on_gate_edge(edge: GateEdge, run: impl FnOnce() + 'static) {
+    GATE_EDGE.with_borrow_mut(|hook| assert!(hook.replace((edge, Box::new(run))).is_none()));
+}
+
 fn request(op: &str, refs: &[Ref]) -> Request {
     let params = if op == "busy" {
         json!({"refs":refs})
@@ -19,6 +47,138 @@ fn request(op: &str, refs: &[Ref]) -> Request {
         json!({"refs":refs,"cutId":CUT})
     };
     Request::decode(&format!("agent_data.{op}"), &params).unwrap()
+}
+
+fn prepare_request(reference: &Ref) -> CutRequest {
+    let Request::Prepare(request) = request("prepare", std::slice::from_ref(reference)) else {
+        unreachable!("prepare request")
+    };
+    request
+}
+
+#[tokio::test]
+async fn writer_first_prepare_sees_committed_work_and_other_activity_stays_open() {
+    let (f, _, reference) = idle().await;
+    let (holding, held) = std::sync::mpsc::channel();
+    let (unblock, blocked) = std::sync::mpsc::channel();
+    let (waiting, waited) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let runner = &f.runner;
+        let key = reference.r#ref.as_str();
+        let write = scope.spawn(move || {
+            runner.store.write(key, |tx| {
+                let mut sends: Vec<crate::runner::SendRecord> = tx.sends()?;
+                assert_eq!(sends.len(), 1);
+                let mut send = sends.pop().expect("the fixture sent one prompt");
+                send.state = crate::runner::SendState::Accepted;
+                send.delivered = None;
+                holding.send(()).unwrap();
+                blocked.recv().unwrap();
+                tx.put_send(&send.send_id, &send)
+            })
+        });
+        held.recv().unwrap();
+
+        let req = prepare_request(&reference);
+        let prepare = scope.spawn(move || {
+            on_gate_edge(GateEdge::PrepareWaiting, move || waiting.send(()).unwrap());
+            runner.freeze_move_sessions(&req)
+        });
+        waited.recv().unwrap();
+        // A separate session can enter and leave while SQLite's writer is occupied.
+        drop(runner.move_activity("unrelated", Work::Write).unwrap());
+        unblock.send(()).unwrap();
+        write.join().unwrap().unwrap();
+        let refused = prepare.join().unwrap().unwrap_err();
+        assert_eq!(refused.code.as_str(), "busy");
+        assert_eq!(
+            refused.detail.unwrap()["refs"][0]["reason_code"],
+            "send_queued"
+        );
+        assert!(!runner.store.cuts.gate.has_freezes());
+    });
+}
+
+#[tokio::test]
+async fn prepare_first_refuses_a_queued_writer_before_its_callback_runs() {
+    let (f, _, reference) = idle().await;
+    let (holding, held) = std::sync::mpsc::channel();
+    let (unblock, blocked) = std::sync::mpsc::channel();
+    let (waiting, waited) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let runner = &f.runner;
+        let req = prepare_request(&reference);
+        let prepare = scope.spawn(move || {
+            on_gate_edge(GateEdge::PrepareChecked, move || {
+                holding.send(()).unwrap();
+                blocked.recv().unwrap();
+            });
+            runner.freeze_move_sessions(&req)
+        });
+        held.recv().unwrap();
+        assert!(
+            runner.check_move_write(&reference.r#ref).is_ok(),
+            "admission is not frozen yet"
+        );
+        let key = reference.r#ref.as_str();
+        let write = scope.spawn(move || {
+            on_gate_edge(GateEdge::WriterWaiting, move || waiting.send(()).unwrap());
+            runner
+                .store
+                .write::<()>(key, |_| panic!("a queued writer ran after prepare"))
+        });
+        waited.recv().unwrap();
+        unblock.send(()).unwrap();
+        prepare.join().unwrap().unwrap();
+        assert_eq!(
+            Refusal::from(write.join().unwrap().unwrap_err()).code,
+            "session_moving"
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_rolled_back_freeze_reopens_admission() {
+    let (f, _, reference) = idle().await;
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER test_fail_freeze BEFORE INSERT ON runner_move_freeze
+         BEGIN SELECT RAISE(ABORT, 'no freeze row'); END;",
+            )
+        })
+        .unwrap();
+    let refusal = f
+        .runner
+        .freeze_move_sessions(&prepare_request(&reference))
+        .unwrap_err();
+    assert_eq!(refusal.code.as_str(), "unavailable");
+    assert!(!f.runner.store.cuts.gate.has_freezes());
+    assert_eq!(
+        cut(&f.runner, "status", &reference).await.unwrap(),
+        json!({"step":"none"})
+    );
+    f.runner.store.write(&reference.r#ref, |_| Ok(())).unwrap();
+}
+
+#[tokio::test]
+async fn an_open_idle_watch_does_not_block_prepare() {
+    let (f, binding, reference) = idle().await;
+    let _producer = stream(&f, &Arc::new(StandInDoor::new()));
+    let mut watch = f
+        .runner
+        .subscribe(&binding, &json!({"from":"start"}))
+        .await
+        .unwrap();
+    while !f.runner.poll(&mut watch).unwrap().is_empty() {}
+    let mut waiting = Box::pin(f.runner.next_events(&mut watch));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert_eq!(
+        cut(&f.runner, "prepare", &reference).await.unwrap()["items"][0]["frozen"],
+        true
+    );
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    cut(&f.runner, "abort", &reference).await.unwrap();
 }
 
 async fn start() -> (Fixture, Binding, Ref) {
@@ -246,7 +406,7 @@ async fn prepare_refuses_active_run_and_queued_send_without_freezing() {
     let refused = cut(&f.runner, "prepare", &reference).await.unwrap_err();
     assert_eq!(refused.code.as_str(), "busy");
     assert_eq!(refused.detail.unwrap()["refs"][0]["ref"], reference.r#ref);
-    assert!(f.runner.store.cuts.gate.read().frozen.is_empty());
+    assert!(!f.runner.store.cuts.gate.has_freezes());
     f.host.answer(&f.host.only(), "Settled");
     f.observe(&reference.r#ref).await;
 
@@ -275,7 +435,7 @@ async fn prepare_refuses_active_run_and_queued_send_without_freezing() {
         refused.detail.unwrap()["refs"][0]["reason_code"],
         "send_queued"
     );
-    assert!(f.runner.store.cuts.gate.read().frozen.is_empty());
+    assert!(!f.runner.store.cuts.gate.has_freezes());
     enqueue.abort();
     assert!(enqueue.await.unwrap_err().is_cancelled());
 }
@@ -288,7 +448,7 @@ async fn refused_cover_reopens_but_a_lost_reply_keeps_the_pending_freeze() {
     let producer = stream(&f, &door);
     let refusal = cut(&f.runner, "prepare", &reference).await.unwrap_err();
     assert_eq!(refusal.code.as_str(), "unavailable");
-    assert!(f.runner.store.cuts.gate.read().frozen.is_empty());
+    assert!(!f.runner.store.cuts.gate.has_freezes());
     assert_eq!(
         cut(&f.runner, "status", &reference).await.unwrap(),
         json!({"step":"none"})

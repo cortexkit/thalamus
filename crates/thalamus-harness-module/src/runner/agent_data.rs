@@ -1,8 +1,8 @@
-use super::{ops, Binding, Refusal, Runner, SessionRecord};
+use super::{ops, Binding, Refusal, Runner, SessionRecord, HOST_START_EXTENSION};
 use crate::{
     agent_data::{
         self as data, cuts,
-        freeze::{Activity, State, Work},
+        freeze::{Activity, Blocked, Work},
     },
     agent_streams::{
         self,
@@ -24,7 +24,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const COVER_LIMIT: Duration = Duration::from_secs(10 * 60);
 const TOOL_BUSY: (&str, &str) = (
@@ -37,20 +37,43 @@ impl Runner {
         let _ = self.move_cover.set(cover);
     }
 
-    pub(super) fn enter_move_operation(
+    /// Refuse known writes before waiting for recovery. The dispatcher must not own an
+    /// activity count: even reads can wait there, and a poll is not a write. The store
+    /// checks again inside its writer; host mutations that can outlive a store call enter where
+    /// the work actually starts.
+    pub(super) fn check_move_operation(
         &self,
         binding: &Binding,
         method: &str,
-    ) -> Result<Option<Activity>, Refusal> {
-        if method == ops::ROLE_DESCRIBE
-            || super::recovery_reads::stored_read(method)
-            || super::fork::OPS.contains(&method)
-            || matches!(method, "session.entries" | "session.applied_view")
+    ) -> Result<(), Refusal> {
+        if self.store.cuts.gate.enabled()
+            && matches!(
+                method,
+                ops::SESSION_SEND
+                    | HOST_START_EXTENSION
+                    | ops::SESSION_ADOPT
+                    | ops::SESSION_RETRACT
+                    | ops::RUN_CANCEL
+                    | ops::SESSION_STOP_ALL
+                    | ops::SESSION_USER_COMMAND
+                    | ops::SESSION_UPLOAD_BEGIN
+                    | ops::SESSION_UPLOAD_APPEND
+                    | ops::SESSION_UPLOAD_COMMIT
+                    | ops::SESSION_REFRESH
+                    | ops::SESSION_REFRESH_POLICY
+                    | ops::SESSION_FLUSH_PREFIX
+                    | ops::SESSION_RELEASE
+                    | ops::SESSION_PROMOTE
+                    | "session.apply_view"
+            )
         {
-            return Ok(None);
+            self.check_move_write(&binding.session_ref()?)?;
         }
-        self.move_activity(&binding.session_ref()?, Work::Write)
-            .map(Some)
+        Ok(())
+    }
+
+    pub(crate) fn check_move_write(&self, reference: &str) -> Result<(), Refusal> {
+        self.store.cuts.gate.check(reference).map_err(Into::into)
     }
 
     pub(crate) fn move_activity(&self, reference: &str, work: Work) -> Result<Activity, Refusal> {
@@ -106,20 +129,13 @@ impl Runner {
                     .store
                     .snapshot(&reference.r#ref, |tx| tx.session::<SessionRecord>())
                     .map_err(cuts::store_error)?;
-                session
-                    .filter(|s| {
-                        agent_streams::is_agent_head(s)
-                            && data::REF_KINDS
-                                .contains(&(s.harness.as_str(), reference.ref_kind.as_str()))
-                    })
-                    .ok_or_else(|| unknown_ref(reference))
+                held_session(reference, session)
             })
             .collect()
     }
 
     fn move_busy(&self, refs: &Refs) -> Result<Value, ErrorBody> {
         let cuts = &self.store.cuts;
-        let gate = cuts.gate.read();
         self.move_sessions(refs)?;
         let busy = cuts
             .db
@@ -127,12 +143,15 @@ impl Runner {
                 refs.as_slice()
                     .iter()
                     .map(|reference| {
-                        Ok(match reason(conn, &gate, &reference.r#ref, None)? {
-                            Some((code, text)) => BusyEntry::new(BusyState::Busy)
-                                .with_reason_code(code)
-                                .with_reason(text),
-                            None => BusyEntry::new(BusyState::Idle),
-                        })
+                        let durable = durable_reason(conn, &reference.r#ref)?;
+                        Ok(
+                            match reason(cuts.gate.blocked(&reference.r#ref, None), durable) {
+                                Some((code, text)) => BusyEntry::new(BusyState::Busy)
+                                    .with_reason_code(code)
+                                    .with_reason(text),
+                                None => BusyEntry::new(BusyState::Idle),
+                            },
+                        )
                     })
                     .collect::<rusqlite::Result<_>>()
             })
@@ -143,61 +162,85 @@ impl Runner {
     fn freeze_move_sessions(&self, req: &CutRequest) -> Result<Vec<Head>, ErrorBody> {
         let cuts = &self.store.cuts;
         let id = req.cut_id.as_str();
-        let mut gate = cuts.gate.exclusive();
-        let sessions = self.move_sessions(&req.refs)?;
-        let busy = cuts
+        let refs = req.refs.as_slice();
+        let keys: Vec<_> = refs
+            .iter()
+            .map(|reference| reference.r#ref.as_str())
+            .collect();
+        #[cfg(test)]
+        tests::at_gate_edge(tests::GateEdge::PrepareWaiting);
+        let (heads, reservation) = cuts
             .db
             .with_conn_fenced(|tx| {
-                let mut busy = Vec::new();
-                for reference in req.refs.as_slice() {
-                    if let Some((code, text)) = reason(tx, &gate, &reference.r#ref, Some(id))? {
-                        busy.push(
-                            BusyRef::new(&reference.ref_kind, &reference.r#ref, text)
-                                .with_reason_code(code),
-                        );
-                    }
+                let mut sessions = Vec::with_capacity(refs.len());
+                for reference in refs {
+                    // This is the same snapshot that will acquire the cut, not an earlier
+                    // read that might miss a writer changing the session before prepare.
+                    let session = self
+                        .store
+                        .reading(tx, &reference.r#ref)
+                        .session::<SessionRecord>()?;
+                    match held_session(reference, session) {
+                        Ok(session) => sessions.push(session),
+                        Err(refusal) => return Ok(Err(refusal)),
+                    };
                 }
-                if !busy.is_empty() {
-                    return Ok(Err(busy));
+                let durable: Vec<_> = keys
+                    .iter()
+                    .map(|key| durable_reason(tx, key))
+                    .collect::<rusqlite::Result<_>>()?;
+                if durable.iter().any(Option::is_some) {
+                    return Ok(Err(busy_reply(
+                        refs,
+                        keys.iter()
+                            .zip(durable)
+                            .enumerate()
+                            .filter_map(|(i, (key, durable))| {
+                                reason(cuts.gate.blocked(key, Some(id)), durable).map(|r| (i, r))
+                            }),
+                    )));
                 }
-                let heads = req
-                    .refs
-                    .as_slice()
+                let heads = refs
                     .iter()
                     .zip(sessions.iter())
                     .map(|(r, s)| producer::head_of(&r.r#ref, s))
                     .collect::<Option<Vec<_>>>();
-                if let Some(heads) = &heads {
-                    cuts::begin(
-                        tx,
-                        id,
-                        &req.refs,
-                        heads.iter().zip(&sessions).map(|(head, session)| {
-                            (
-                                head.session_ref.as_str(),
-                                session.session.as_str(),
-                                head.native.as_str(),
-                            )
-                        }),
-                    )?;
-                }
-                Ok(Ok(heads))
+                let Some(heads) = heads else {
+                    return Ok(Err(data::unavailable(
+                        "a session's harness history is not available",
+                    )));
+                };
+                // Publish before the writer is released. The reservation rolls back just
+                // the new in-memory entries if either the SQL or its commit fails.
+                #[cfg(test)]
+                tests::at_gate_edge(tests::GateEdge::PrepareChecked);
+                let reservation = match cuts.gate.reserve(id, &keys) {
+                    Ok(reservation) => reservation,
+                    Err(blocked) => {
+                        return Ok(Err(busy_reply(
+                            refs,
+                            blocked.into_iter().filter_map(|(i, blocked)| {
+                                reason(Some(blocked), None).map(|r| (i, r))
+                            }),
+                        )))
+                    }
+                };
+                cuts::begin(
+                    tx,
+                    id,
+                    &req.refs,
+                    heads.iter().zip(&sessions).map(|(head, session)| {
+                        (
+                            head.session_ref.as_str(),
+                            session.session.as_str(),
+                            head.native.as_str(),
+                        )
+                    }),
+                )?;
+                Ok(Ok((heads, reservation)))
             })
-            .map_err(cuts::store_error)?;
-        let heads = busy
-            .map_err(|busy| {
-                ErrorBody::with_typed_detail(
-                    Detail::Busy(BusyDetail::new(busy)),
-                    "one or more sessions are busy",
-                )
-            })?
-            .ok_or_else(|| data::unavailable("a session's harness history is not available"))?;
-        gate.frozen.extend(
-            req.refs
-                .as_slice()
-                .iter()
-                .map(|r| (r.r#ref.clone(), id.to_owned())),
-        );
+            .map_err(cuts::store_error)??;
+        reservation.committed();
         Ok(heads)
     }
 
@@ -217,7 +260,7 @@ impl Runner {
         }) {
             Ok(reply) => Ok(reply),
             Err(refusal) => {
-                cuts.cancel_prepare(req.cut_id.as_str())?;
+                cuts.cancel_prepare(req.cut_id.as_str(), &req.refs)?;
                 Err(refusal)
             }
         }
@@ -257,31 +300,52 @@ fn unknown_ref(reference: &Ref) -> ErrorBody {
     )
 }
 
-fn reason(
-    conn: &Connection,
-    gate: &State,
-    session: &str,
-    same_cut: Option<&str>,
-) -> rusqlite::Result<Option<(&'static str, &'static str)>> {
-    if gate
-        .frozen
-        .get(session)
-        .is_some_and(|cut| Some(cut.as_str()) != same_cut)
-    {
-        return Ok(Some((
+fn held_session(
+    reference: &Ref,
+    session: Option<SessionRecord>,
+) -> Result<SessionRecord, ErrorBody> {
+    session
+        .filter(|s| {
+            agent_streams::is_agent_head(s)
+                && data::REF_KINDS.contains(&(s.harness.as_str(), reference.ref_kind.as_str()))
+        })
+        .ok_or_else(|| unknown_ref(reference))
+}
+
+type BusyReason = (&'static str, &'static str);
+
+fn busy_reply(refs: &[Ref], busy: impl Iterator<Item = (usize, BusyReason)>) -> ErrorBody {
+    let refs = busy
+        .map(|(i, (code, text))| {
+            let reference = &refs[i];
+            BusyRef::new(&reference.ref_kind, &reference.r#ref, text).with_reason_code(code)
+        })
+        .collect();
+    ErrorBody::with_typed_detail(
+        Detail::Busy(BusyDetail::new(refs)),
+        "one or more sessions are busy",
+    )
+}
+
+fn reason(blocked: Option<Blocked>, durable: Option<BusyReason>) -> Option<BusyReason> {
+    match blocked {
+        Some(Blocked::Frozen) => Some((
             "session_moving",
             "the session is frozen for an agent-data cut",
-        )));
+        )),
+        Some(Blocked::Active(Work::Compaction)) => {
+            Some(("compaction_wait", "the session is waiting for compaction"))
+        }
+        Some(Blocked::Active(Work::Tool)) => Some(TOOL_BUSY),
+        Some(Blocked::Active(Work::Write)) => durable.or(Some((
+            reason_codes::TURN_IN_FLIGHT,
+            "a session operation is still writing",
+        ))),
+        None => durable,
     }
-    if matches!(gate.pending(session), Some(Work::Compaction)) {
-        return Ok(Some((
-            "compaction_wait",
-            "the session is waiting for compaction",
-        )));
-    }
-    if matches!(gate.pending(session), Some(Work::Tool)) {
-        return Ok(Some(TOOL_BUSY));
-    }
+}
+
+fn durable_reason(conn: &Connection, session: &str) -> rusqlite::Result<Option<BusyReason>> {
     let reason: u8 = conn.query_row(
         "SELECT CASE
             WHEN EXISTS(SELECT 1 FROM harness_runner_tool_call WHERE session_ref=?1 AND state IN ('dispatched','held'))
@@ -303,10 +367,6 @@ fn reason(
         3 => Some((
             reason_codes::SEND_QUEUED,
             "a send is waiting to be delivered",
-        )),
-        _ if gate.pending(session).is_some() => Some((
-            reason_codes::TURN_IN_FLIGHT,
-            "a session operation is still writing",
         )),
         _ => None,
     })

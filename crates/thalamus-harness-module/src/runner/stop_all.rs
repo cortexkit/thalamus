@@ -127,6 +127,8 @@ impl Runner {
         };
         let providers = stop_providers(&session, addressed.as_ref());
         let replies = if ended {
+            let _move_activity =
+                self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
             self.ask_providers_to_stop(&session, &providers, &request.request_id, deadline)
                 .await
         } else {

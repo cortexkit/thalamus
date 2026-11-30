@@ -542,13 +542,17 @@ impl HeadTools {
         asked: &Fingerprint,
         until: Instant,
     ) -> Result<Option<Value>, &'static str> {
+        let move_activity = self.begin_tool_write(reference)?;
         let map_key = (reference.to_owned(), key.to_owned());
         // The key is claimed before anything below waits, so a repeated `execute` that
         // comes while this one is still being checked waits on this call's answer.
         let (settled, answer, cancelled) = match self.claim(&map_key, asked.clone()) {
             Ok(claimed) => claimed,
             Err((_, claimed)) if claimed != *asked => return Err(KEY_CONFLICT),
-            Err((already, _)) => return Ok(self.answer_of_wait(&map_key, already, until).await),
+            Err((already, _)) => {
+                drop(move_activity);
+                return Ok(self.answer_of_wait(&map_key, already, until).await);
+            }
         };
         if let Some(reply) = self.interrupt_tool_answer(reference) {
             self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
@@ -640,6 +644,8 @@ impl HeadTools {
                 return Err("shim_unavailable");
             }
         }
+        // The dispatched record now supplies the busy reason, even if nobody is waiting.
+        drop(move_activity);
         self.send_keyed(
             target,
             Sending {
@@ -1522,6 +1528,7 @@ impl HeadTools {
         session: &str,
         key: &str,
     ) -> Result<Value, &'static str> {
+        let _move_activity = self.begin_tool_write(reference)?;
         let record = self
             .runner
             .tool_call_record(reference, key)

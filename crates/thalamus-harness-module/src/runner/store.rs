@@ -1598,10 +1598,18 @@ impl Store {
         let line_changed = std::cell::Cell::new(false);
         let timing = WriterTiming::new(session_ref);
         let launch_commits = std::cell::RefCell::new(Vec::new());
-        let move_write = self.cuts.gate.writer(session_ref)?;
+        let mut frozen = None;
+        #[cfg(test)]
+        super::agent_data::tests::at_gate_edge(super::agent_data::tests::GateEdge::WriterWaiting);
         let result = self
             .db
             .with_conn_fenced(|tx| {
+                // Prepare takes the same writer. Check after it is acquired so a queued
+                // write cannot use an admission check made before the freeze committed.
+                if let Err(refusal) = self.cuts.gate.check(session_ref) {
+                    frozen = Some(refusal);
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
                 #[cfg(test)]
                 let _holding = Holding::writer();
                 let mut handle = Tx {
@@ -1687,8 +1695,10 @@ impl Store {
                     session_records,
                 ))
             })
-            .map_err(|error| typed_store_error(changed.into_inner(), error));
-        drop(move_write);
+            .map_err(|error| match frozen {
+                Some(refusal) => refusal.into(),
+                None => typed_store_error(changed.into_inner(), error),
+            });
         drop(timing);
         let (
             value,
@@ -2138,7 +2148,7 @@ impl Store {
             .map_err(|error| typed_store_error(changed.into_inner(), error))
     }
     /// A handle for reading in `tx`: it queues no events and admits nothing.
-    fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {
+    pub(super) fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {
         Tx {
             launch_commits: None,
             tx,

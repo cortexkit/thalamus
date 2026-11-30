@@ -25,7 +25,7 @@ pub(crate) struct Cuts {
 impl Cuts {
     pub(crate) fn open(db: Arc<SqliteStore>) -> Result<Self, crate::Error> {
         let gate = Gate::load(&db)?;
-        if !gate.read().frozen.is_empty() {
+        if gate.has_freezes() {
             db.with_conn_fenced(|tx| fences::restore(tx))?;
         }
         Ok(Self {
@@ -110,35 +110,46 @@ impl Cuts {
 
     pub(crate) fn finish_abort(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
         let id = request.cut_id().expect("abort has a cut").as_str();
-        let mut gate = self.gate.exclusive();
-        self.db
-            .with_conn_fenced(|tx| {
-                fences::remove(tx, id)?;
-                tx.execute("DELETE FROM runner_move_freeze WHERE cut_id=?1", [id])?;
-                finish(tx, request, Step::Aborted, reply)
-            })
-            .map_err(store_error)?;
-        gate.frozen.retain(|_, cut| cut != id);
-        Ok(())
+        self.finish_thaw(id, request.refs().expect("abort has refs"), |tx| {
+            finish(tx, request, Step::Aborted, reply)
+        })
     }
 
-    pub(crate) fn cancel_prepare(&self, id: &str) -> Result<(), ErrorBody> {
-        let mut gate = self.gate.exclusive();
+    pub(crate) fn cancel_prepare(&self, id: &str, refs: &Refs) -> Result<(), ErrorBody> {
+        self.finish_thaw(id, refs, |tx| {
+            if cut(tx, id)?.0 != Step::None {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            tx.execute(
+                "DELETE FROM runner_move_cut WHERE cut_id=?1 AND step='none'",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn finish_thaw(
+        &self,
+        id: &str,
+        refs: &Refs,
+        finish: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+    ) -> Result<(), ErrorBody> {
         self.db
             .with_conn_fenced(|tx| {
-                if cut(tx, id)?.0 != Step::None {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
                 fences::remove(tx, id)?;
                 tx.execute("DELETE FROM runner_move_freeze WHERE cut_id=?1", [id])?;
-                tx.execute(
-                    "DELETE FROM runner_move_cut WHERE cut_id=?1 AND step='none'",
-                    [id],
-                )?;
-                Ok(())
+                finish(tx)
             })
             .map_err(store_error)?;
-        gate.frozen.retain(|_, cut| cut != id);
+        // Keep admission closed through commit: opening before it would let external
+        // work start even if SQLite rolled back the thaw. A racing writer can be refused
+        // once more, but cannot slip through a freeze that is still durable.
+        self.gate.thaw(
+            id,
+            refs.as_slice()
+                .iter()
+                .map(|reference| reference.r#ref.as_str()),
+        );
         Ok(())
     }
 }

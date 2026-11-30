@@ -55,6 +55,11 @@ impl Runner {
         {
             return Ok(Some(Ok(receipt)));
         }
+        let _move_activity = self
+            .store
+            .cuts
+            .gate
+            .enter(session_ref, crate::agent_data::freeze::Work::Write)?;
         self.session_io(session_ref, guard, host.hand_over(key, request))
             .await
             .map(Some)

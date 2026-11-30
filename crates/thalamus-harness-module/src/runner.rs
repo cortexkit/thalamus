@@ -3021,7 +3021,7 @@ impl Runner {
         if !params.is_object() {
             return Err(Refusal::invalid("params"));
         }
-        let _move_activity = self.enter_move_operation(binding, method)?;
+        self.check_move_operation(binding, method)?;
         // A compaction provider's own route carries only its three ops, admitted to the
         // session's provider alone (compaction contract W2.5).
         if binding.serves_compaction_provider() {
