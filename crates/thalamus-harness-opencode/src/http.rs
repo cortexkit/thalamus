@@ -21,8 +21,8 @@ pub struct ServerEndpoint {
 /// A server reached through its holder's host-call listener. The holder alone knows the
 /// server's address and password: this names the listener and a bearer token the holder
 /// issued for one module instance's generation (or, with no generation, a read-only grant).
-/// Every mutation sent this way carries a fresh op id, so the holder keeps it as an op
-/// record and never sends it twice.
+/// Mutations carry an operation ID. The holder checks it against retained records;
+/// a retry of a durably keyed operation reuses its original ID.
 #[derive(Clone)]
 pub struct HolderEndpoint {
     pub base_url: String,
@@ -48,8 +48,8 @@ pub mod holder_headers {
     pub const GENERATION: &str = "x-thalamus-generation";
     pub const OP: &str = "x-thalamus-op";
     pub const CONFLICT: &str = "x-thalamus-conflict";
-    /// `1` on a mutation whose op id is never sent again, so the holder drops its record
-    /// once it is done.
+    /// `1` if the caller does not plan to reuse the operation ID. The holder drops
+    /// the record when the operation is done.
     pub const ONCE: &str = "x-thalamus-op-once";
     /// What the mutation is about in the server's own terms (an input's message id), so
     /// its outcome can be read from the server later.

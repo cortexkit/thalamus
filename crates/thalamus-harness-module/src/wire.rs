@@ -437,13 +437,9 @@ pub(crate) fn sweep_in_flight(
     Ok(())
 }
 
-/// Everything a start opens after the ledger: session events, the runner with the hosts
-/// the configuration names (a send naming another harness is refused `invalid_params
-/// {field: "harness"}`), its routing relay and billing, and compaction. Each applies its
-/// own migration chains to the store, so a start's chains are the ones this function and
-/// [`open_ledger`] apply together.
-/// What a start opens after the ledger: the runner, its session-event publisher, and the
-/// OpenCode 2, Claude Code and Pi hosts when the configuration names them.
+/// What [`open_runner`] assembles after the ledger opens: the runner, its session-event
+/// publisher and routing relay, and adapters for the OpenCode 2, Claude Code and Pi
+/// hosts named by the configuration.
 pub(crate) struct OpenedRunner {
     pub runner: Arc<crate::runner::Runner>,
     pub events: Arc<crate::session_events::Publisher>,
@@ -2510,13 +2506,6 @@ async fn serve_control<R: AsyncRead + Unpin>(
     result
 }
 
-/// The method and params of a request this module's `llm-runner/v1` surface serves.
-/// The runner operation a request frame carries, decided by its method and never by
-/// its size, so a large runner request is never answered by the management parser.
-/// `None` when the frame is not a runner operation. A runner operation whose frame is
-/// above [`RUNNER_FRAME_LIMIT`] is refused `invalid_params`, naming its size and the
-/// limit; the transport closes a connection that sends such a frame before it gets
-/// here, so this only guards a transport that does not.
 /// Stop the `session.subscribe` streams opened on the route `key`, which has closed. A
 /// stream on a quiet session sends nothing, so it would never notice its route had gone
 /// and would hold its slot until the module restarts.
@@ -2534,6 +2523,10 @@ fn end_subscriptions(
     });
 }
 
+/// Extract the method and parameters of a request recognized by the runner. Return
+/// `None` if the request cannot be decoded or is not recognized. For recognized
+/// requests, refuse frames above [`RUNNER_FRAME_LIMIT`] as `invalid_params` rather
+/// than passing them to the management parser.
 pub(crate) fn runner_operation(
     frame: &Frame,
 ) -> Option<Result<(String, serde_json::Value), crate::runner::Refusal>> {
@@ -2559,8 +2552,8 @@ pub(crate) fn runner_operation(
     Some(Ok((method, params)))
 }
 
-/// The RESPONSE frame of a `compaction-runner/v1` reply: the body is the op's answer
-/// object as the runner encoded it (compaction contract W1.1).
+/// The RESPONSE frame of a `compaction-runner/v1` reply contains the answer object
+/// as the runner encoded it, without a `result` envelope.
 pub(crate) fn bare_reply(request: &Frame, text: &str) -> Result<Frame, Error> {
     Ok(Frame::build_with_version(
         request.header.ver,

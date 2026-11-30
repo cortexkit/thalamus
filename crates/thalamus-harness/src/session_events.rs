@@ -6,9 +6,9 @@
 //! `crates/thalamus-harness/tests/vectors/session-events-v1.json`.
 //!
 //! The guarantees are carried by the types, not by convention:
-//! - every string on the wire is a validated token (`SessionRef`, `TurnToken`, `ScopeOwner`,
-//!   `ScopeRef`, `Detail`), refused on decode and impossible to construct with any other
-//!   value, so no message text, tool argument, credential or path fits in a payload;
+//! - free-form payloads are not part of the schema. String fields other than enum tags
+//!   have validated shapes (`SessionRef`, `TurnToken`, `ScopeOwner`, `ScopeRef`, `Detail`);
+//!   validation checks the shape, not whether a caller put sensitive data in a token;
 //! - a turn's ending is one enum (`Ending`), so a failed turn without an error class, or an
 //!   error class on a turn that did not fail, cannot be built, encoded or decoded;
 //! - decoding refuses unknown fields and unknown enum values, so a consumer never acts on a
@@ -248,8 +248,7 @@ token!(
 );
 
 token!(
-    /// A machine code refining an error class, matching `^[a-z0-9_]{1,64}$`. The narrow
-    /// alphabet keeps prose (messages, paths, credentials) out of the field.
+    /// A machine code refining an error class, matching `^[a-z0-9_]{1,64}$`.
     Detail,
     |v| {
         let allowed = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_');
@@ -637,8 +636,8 @@ pub struct Observation {
 /// is `strong`, the outcome is the one the host reported. When it is `weak` or `none`, the
 /// outcome must be the adapter's reconciled value (`Observation::reconciled_outcome`); with
 /// no reconciled value, no `turn_ended` is published at all, even though the adapter event
-/// carries an outcome field, because that value is only a guess. Such a turn has a
-/// `turn_started` and no `turn_ended`.
+/// carries an outcome field, because that value is only a guess. An independently
+/// mapped `turn_started` is unaffected.
 pub fn from_adapter_event(
     binding: &SessionBinding,
     event: &AdapterEvent,

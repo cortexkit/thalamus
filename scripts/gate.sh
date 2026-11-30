@@ -1,17 +1,18 @@
 #!/bin/bash
-# The serial landing gate: every check CI runs except pin reachability, which needs
-# GitHub (run `python3 probes/pin_reachability.py` on a networked machine). Run this
-# script from a clean checkout of exactly the commit:
+# The serial Linux landing gate. It overlaps with CI but does not run every CI job;
+# for example, CI checks release shell scripts with ShellCheck. Run pin reachability
+# separately with `python3 probes/pin_reachability.py` on a networked machine.
+# Run this script from a clean checkout of exactly the commit:
 #   scripts/gate.sh <full sha> <path to a subconscious checkout> [part]
 # Parts: lint, tests (including Cargo-list probes), start-gap, daemon, plugins.
 # Without a part it retains the serial order and LINUX_GATE_OK marker. A selected
 # part prints only GATE_PART_OK <part> <sha>, never the whole-gate marker.
 # Pass the path to a subconscious checkout containing the daemon revision pinned in
 # Cargo.toml, under [workspace.metadata.subc-test-daemon].
-# Fast checks run first (formatting, every lockfile, lint), then the Windows check,
-# every workspace unit and integration test, the real-daemon suite, the OpenCode
-# plugin's suites and the repository probes. The last line, LINUX_GATE_OK <sha>, is
-# printed only when every step passed; a landing pushes only after it.
+# Formatting, lockfile and lint checks come first, then the Windows check, workspace
+# tests, a test of holder exit before it acknowledges startup, real-daemon tests,
+# plugin checks and repository probes.
+# The last line, LINUX_GATE_OK <sha>, marks success for the serial gate.
 set -u
 SHA=${1:?usage: scripts/gate.sh <full sha> <subconscious repository>}
 SUBC_REPO=${2:?usage: scripts/gate.sh <full sha> <subconscious repository>}
@@ -94,7 +95,7 @@ THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked "${rd[@]}" -E 'kind(t
   --failure-output final >$T/daemon 2>&1 \
   || { grep -E 'FAIL|Summary' $T/daemon | tail; tail -400 $T/daemon; fail "real-daemon suite"; }
 grep -E 'Summary' $T/daemon | tail -1
-# This case opts in through test-support; leave the ordinary integration slice on the shipping surface.
+# These upgrade cases opt in through test-support; the preceding run uses default features.
 THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked -p thalamus-harness-module --features test-support \
   --test real_daemon_e2e --run-ignored only \
   -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session) | test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_with_containment_carry)' \
@@ -118,8 +119,7 @@ for pkg in pi-extension/thalamus opencode2-plugin/thalamus; do
   npm run --silent --prefix $pkg typecheck >$T/tsc 2>&1 || fail "$pkg typecheck" $T/tsc
 done
 echo "typecheck: pi-extension and opencode2-plugin passed"
-# Every Node suite CI lists (Pi extension, Claude reminder helpers), read
-# from ci.yml so the list stays in one place.
+# Read CI's inline Node test commands from ci.yml so the list stays in one place.
 grep -oE 'node --test .*' .github/workflows/ci.yml | sort -u > $T/nodesuites
 while read -r cmd; do
   bash -c "$cmd" >$T/node 2>&1 || fail "$cmd" $T/node
@@ -134,7 +134,7 @@ done
 scripts/check-cortexkit-layout.sh >$T/layout 2>&1 || fail "cortexkit layout" $T/layout
 }
 probe_unit_tests() {
-# Read the probe unit tests from ci.yml so the list stays in one place.
+# Read CI's inline Python unittest commands from ci.yml so the list stays in one place.
 # Pin reachability runs separately.
 grep -oE 'python3 -m unittest .*' .github/workflows/ci.yml | grep -v pin_reachability | sort -u > $T/unittests
 while read -r cmd; do

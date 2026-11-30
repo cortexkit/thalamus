@@ -856,7 +856,7 @@ where
 
 /// The file in a host's folder listing the logins that have succeeded there, as
 /// `[provider, method]` pairs, so a login added to the configuration later still runs
-/// when the host resumes, and one that ran is not run again.
+/// when the host next launches. Only recorded successes are skipped.
 const LOGINS_DONE: &str = "logins-done.json";
 
 /// Run the `config.logins` that haven't succeeded in this host's folder yet, with
@@ -865,10 +865,9 @@ const LOGINS_DONE: &str = "logins-done.json";
 /// then the auth plugins), so the login method comes from the auth plugin and nothing
 /// else; each login must exit 0 within [`LOGIN_DEADLINE`], and is recorded once it has.
 ///
-/// Records the outcome of each login. One provider's login failing (its vault account
-/// gone, its enrollment not approved yet) leaves only that provider unusable, so it
-/// doesn't stop the host, which may serve many sessions; it is tried again at the next
-/// start. Only being unable to run logins at all refuses the launch.
+/// A nonzero exit or timeout is recorded and does not stop the remaining logins.
+/// An error preparing or running a command, or reading or persisting the login
+/// files, can still refuse the launch.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn login(
     executable: &Path,

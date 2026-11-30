@@ -190,15 +190,15 @@ impl Writer {
     }
 }
 
-/// Publish a fresh owner-only file atomically and durably: a new 0600 file in a 0700
-/// directory, flushed to the drive before it is renamed over the old one, then the
-/// directory flushed on Unix so the rename itself survives a power loss. Windows
+/// On Unix, publish a fresh file with mode at most 0600, removing any group and other
+/// permissions from its directory. Flush the file before renaming it over the old one,
+/// then flush the directory to make the rename durable. Windows
 /// uses a protected owner+SYSTEM DACL and flushes file contents, but cannot fsync
 /// directory entries, so a published rename may not survive power loss. Rust's `sync_all`
 /// issues `F_FULLFSYNC` on macOS, where plain `fsync` leaves data in the drive's cache.
 ///
-/// The temporary file is opened with `create_new`, so an existing file or link at that
-/// name is never followed or reused.
+/// The temporary file is opened with `create_new`. An existing entry refuses the open;
+/// error cleanup still attempts to remove the temporary pathname.
 fn replace_private(path: &Path, bytes: &[u8], _writer: &Writer) -> std::io::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};

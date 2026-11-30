@@ -1255,11 +1255,9 @@ def main() -> int:
 
     # A registered replay can leave the ignored set two ways, and only one is benign.
     # If the test is still in the full listing it simply lost its #[ignore] and the
-    # registry needs a line removed. If it is absent from the listing entirely it no
-    # longer exists -- a `mod x_tests;` line deleted takes its whole file with it and
-    # rustc says nothing, because an undeclared module is not an error. The suite then
-    # SHRINKS instead of failing: measured here, dropping one mod line took the run from
-    # 836 tests to 831 while still reporting "ok. 174 passed".
+    # registry needs a line removed. Otherwise the test is no longer listed. For
+    # example, removing a module declaration can remove its whole test file from
+    # the suite without making the remaining tests fail.
     vanished = [name for name in departed if name not in every]
     unignored = [name for name in departed if name in every]
 
