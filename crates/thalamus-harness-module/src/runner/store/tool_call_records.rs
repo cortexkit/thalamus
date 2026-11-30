@@ -1,7 +1,8 @@
 //! Durable plan tool-call records, one per session and call key (`head_tools`). The
 //! runner records an attempt before dispatch and can replay its recorded outcome when
-//! `execute` is repeated. Recovery can send a pure call again under a new provider key
-//! if the previous outcome was lost. Older builds can open the store without this table.
+//! `execute` is repeated. If the previous outcome was lost, recovery can resend a call
+//! the provider declared read-only (`pure`), under a new provider key. Older builds can
+//! open the store without this table.
 use super::*;
 
 /// How long a call's record is kept once the host's history holds the call's result: the

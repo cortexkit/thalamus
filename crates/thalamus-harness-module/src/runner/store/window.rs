@@ -1,7 +1,7 @@
 //! The retained transcript and its lifetime, content-free message identity index.
 //! An intake retry on the same line does not replace an existing entry with the
-//! host's later copy. Reads use the entry's stored seal; an explicit reseal can
-//! change which form of a reply is served.
+//! host's later copy. A body fetched from the host must match the entry's stored
+//! digest. Reply cleanup can deliberately change the served body and its digest.
 use super::{params, transcript::NewEntry, OptionalExtension, Tx};
 use crate::runner::SessionRecord;
 use crate::sqlite_integer::{optional_sql_i64, read_u64, sql_i64};
