@@ -702,12 +702,31 @@ impl Runner {
         reference: &str,
         role: ServerRole,
     ) -> Result<bool, Error> {
-        let done_at = self.publish_billing(Some(reference))?;
         let billing = self
             .billing
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        // Once the file on disk says the session is done, its time never changes, so
+        // the check reads it from there. Publishing again would read every session
+        // record once per waiting session on every retention pass, until Astrocyte's
+        // watermark passes. The retention sweep still publishes once at the start of
+        // each pass, so a store dropped from the file is dropped before any session in
+        // it is checked.
+        let published = billing.as_ref().and_then(|billing| {
+            billing
+                .published
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .document
+                .shared_sessions()
+                .find(|item| item.session_ref == reference && item.state == "done")
+                .and_then(|item| item.done_at_ms)
+        });
+        let done_at = match published {
+            Some(done_at) => Some(done_at),
+            None => self.publish_billing(Some(reference))?,
+        };
         match (billing, done_at) {
             // Give the workers-store reader its full visibility grace period. Preserve
             // explicit heads release's existing strict watermark, which assumes the

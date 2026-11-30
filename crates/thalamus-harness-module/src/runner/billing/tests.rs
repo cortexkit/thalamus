@@ -394,3 +394,27 @@ async fn two_shared_stores_match_the_astrocyte_sample() {
     let recorded = recorded.replace(r"\\", "/");
     assert_eq!(recorded, sample);
 }
+
+#[tokio::test]
+async fn a_session_published_done_is_checked_without_reading_every_record_again() {
+    let f = fixture();
+    enable(&f);
+    seed(&f).await;
+    let reference = owner().session_ref().unwrap();
+    let role = crate::opencode2::ServerRole::Heads;
+    f.runner
+        .billing_permits_shared_retirement(&reference, role)
+        .await
+        .unwrap();
+    let done_at = shared(&f)[0]["done_at_ms"].clone();
+    assert!(done_at.is_u64(), "{done_at}");
+    billing(&f).publish_reads.store(0, Ordering::SeqCst);
+    for _ in 0..3 {
+        f.runner
+            .billing_permits_shared_retirement(&reference, role)
+            .await
+            .unwrap();
+    }
+    assert_eq!(billing(&f).publish_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(shared(&f)[0]["done_at_ms"], done_at);
+}
